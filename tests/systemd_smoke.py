@@ -1328,7 +1328,23 @@ def main():
             assert property_value(unit, 'Description').endswith('[release=' + release_id + ']')
             assert not property_value(unit, 'DropInPaths')
         assert property_value('agmi.service', 'TimeoutStopUSec') == 'infinity'
-        assert active('agmi.service') == runtime
+        if active('agmi.service') != runtime:
+            journal_out = subprocess.run(
+                ['journalctl', '--user', '-u', 'agmi.service', '-n', '25', '--no-pager'],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+            raise AssertionError((
+                'agmi.service active state mismatch',
+                dict(
+                    expected=runtime,
+                    active_state=property_value('agmi.service', 'ActiveState'),
+                    sub_state=property_value('agmi.service', 'SubState'),
+                    result=property_value('agmi.service', 'Result'),
+                    exec_main_status=property_value('agmi.service', 'ExecMainStatus'),
+                    main_pid=property_value('agmi.service', 'MainPID'),
+                ),
+                journal_out,
+            ))
         assert active('agmi-health.timer') == timer
         assert property_value('agmi.service', 'RuntimeDirectory') == 'agmi'
         assert property_value('agmi.service', 'RuntimeDirectoryMode') == '0700'

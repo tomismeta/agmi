@@ -499,18 +499,16 @@ fn dir_fd_is_inside_state(
     if dir_id == state_id {
         return Ok(true);
     }
+    #[cfg(target_os = "linux")]
+    let parent_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let parent_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     let dotdot = c"..";
     let mut cur_id = dir_id;
     let mut cur_fd = dir_fd;
     let mut owned: Option<File> = None;
     for _ in 0..256 {
-        let next_fd = unsafe {
-            libc::openat(
-                cur_fd,
-                dotdot.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
+        let next_fd = unsafe { libc::openat(cur_fd, dotdot.as_ptr(), parent_flags) };
         if next_fd < 0 {
             return Err(io::Error::last_os_error());
         }
