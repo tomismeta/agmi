@@ -64,6 +64,17 @@ impl AnswerLane {
         self.read.is_some() || self.model.busy() || self.answerloop.busy()
     }
 
+    pub(super) fn answerloop_occupied(&self) -> bool {
+        self.answerloop.occupied()
+    }
+
+    pub(super) fn finalize_stalled_once(
+        &mut self,
+        services: &mut AnswerServices<'_>,
+    ) -> Result<()> {
+        services.finalize_stalled_once_answerloop(&mut self.answerloop)
+    }
+
     pub(super) fn collect(&mut self, services: &mut AnswerServices<'_>) -> Result<()> {
         services.collect_reconciliation()?;
         services.collect_model(&mut self.model)?;

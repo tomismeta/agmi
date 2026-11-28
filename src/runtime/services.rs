@@ -196,6 +196,12 @@ impl AnswerServices<'_> {
         self.host
             .retire_answerloop(slot, key, reason, invalidate_run)
     }
+    pub(super) fn finalize_stalled_once_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+    ) -> Result<()> {
+        self.host.finalize_stalled_once_answerloop(slot)
+    }
     pub(super) async fn cancel_answerloop(
         &mut self,
         slot: &mut AnswerLoopSlot,

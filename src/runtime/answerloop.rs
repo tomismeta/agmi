@@ -522,8 +522,9 @@ impl AnswerLoopSlot {
     }
 
     /// Finalize an active run cleanly when a slot request fails prelaunch setup or
-    /// `--once` cannot start another handle: commit any valid incumbent rather than
-    /// crashing `run_loop` or discarding verified work via `InterruptedRecovery`.
+    /// `--once` cannot make further handle progress: commit any valid incumbent when
+    /// active rather than crashing `run_loop` or discarding verified work via
+    /// `InterruptedRecovery`. Never leaves `operations.state = 'loop_active'` orphaned.
     fn finalize_stage_blocked(&mut self, host: &mut HostAccess, stage: Stage) -> Result<()> {
         let Some(run) = self.run.take() else {
             return Ok(());
@@ -533,6 +534,36 @@ impl AnswerLoopSlot {
             .operation(run.op.id)?
             .is_none_or(|op| op.state != "loop_active")
         {
+            return Ok(());
+        }
+        if Self::run_invalidated(host, &run)? {
+            let retired = host
+                .store
+                .answerloop_run(run.op.id)?
+                .is_some_and(|r| r.retired_at.is_some());
+            host.store.close_answerloop_without_winner(
+                &host.config,
+                &run.binding,
+                if retired {
+                    StopReason::Retired
+                } else {
+                    StopReason::Invalidated
+                },
+                true,
+            )?;
+            return Ok(());
+        }
+        if !host.active(LaneId::Answer)? {
+            host.store.close_answerloop_without_winner(
+                &host.config,
+                &run.binding,
+                if now() >= run.run_deadline_at {
+                    StopReason::AbortedDeadline
+                } else {
+                    StopReason::InterruptedRecovery
+                },
+                false,
+            )?;
             return Ok(());
         }
         let slots = host.store.answerloop_slots(run.op.id)?;
@@ -553,20 +584,91 @@ impl AnswerLoopSlot {
                 "stop_reason": stop_reason.as_str(),
                 "slots_executed": slots.len(),
             });
-            host.store.commit_answerloop_winner(
-                &host.config,
-                &run.binding,
-                inc_id,
-                stop_reason,
-                &sanitized,
-            )?;
-        } else {
+            if host
+                .store
+                .commit_answerloop_winner(
+                    &host.config,
+                    &run.binding,
+                    inc_id,
+                    stop_reason,
+                    &sanitized,
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        // Fallback when no incumbent exists or winner commit failed (e.g. concurrent pause
+        // or missing/redacted draft): close cleanly so `loop_active` is never orphaned.
+        if host
+            .store
+            .operation(run.op.id)?
+            .is_some_and(|op| op.state == "loop_active")
+        {
+            let invalidated = Self::run_invalidated(host, &run).unwrap_or(false);
+            let retired = invalidated
+                && host
+                    .store
+                    .answerloop_run(run.op.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.retired_at.is_some());
+            let reason = if retired {
+                StopReason::Retired
+            } else if invalidated {
+                StopReason::Invalidated
+            } else {
+                StopReason::AbortedPrelaunch
+            };
             host.store.close_answerloop_without_winner(
                 &host.config,
                 &run.binding,
-                StopReason::AbortedPrelaunch,
-                false,
+                reason,
+                invalidated,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Called by `HostAccess::run_loop` in `--once` mode ONLY when all lanes are idle
+    /// (`!self.any_handles()`) and an AnswerLoop run is still occupied. Retires any
+    /// unlaunched `Pending` slot as `NotStarted` and finalizes cleanly (committing any
+    /// verified incumbent when active so `--once` can still submit it).
+    fn finalize_stalled_once(&mut self, host: &mut HostAccess) -> Result<()> {
+        let mut blocked_stage = Stage::Pitch;
+        if let Some(run) = self.run.as_mut()
+            && let Some(slot) = run.slot.as_ref()
+            && matches!(slot.flight, SlotFlight::Pending)
+        {
+            let slot = run.slot.take().expect("stalled pending loop slot");
+            blocked_stage = slot.stage;
+            Self::finish_not_started_slot(
+                host,
+                run,
+                &slot,
+                NativeReasonCode::PendingRetired.as_str(),
+            )?;
+            self.clear_if_closed(host)?;
+        }
+        if let Some(run) = self.run.as_ref()
+            && run.slot.is_none()
+        {
+            if let Ok(Some(run_rec)) = host.store.answerloop_run(run.op.id)
+                && let Ok(slots) = host.store.answerloop_slots(run.op.id)
+                && let Ok(rem) = host.store.answerloop_remaining_work_budget(
+                    &host.config,
+                    run.op.id,
+                    &run.op.key,
+                )
+            {
+                match next_directive(&run_rec.plan, &slots, rem, now()) {
+                    LoopDirective::RunPitch { .. } => blocked_stage = Stage::Pitch,
+                    LoopDirective::RunSharpen { .. } => blocked_stage = Stage::Sharpen,
+                    LoopDirective::RunSelect { .. } => blocked_stage = Stage::Select,
+                    _ => {}
+                }
+            }
+            self.finalize_stage_blocked(host, blocked_stage)?;
         }
         Ok(())
     }
@@ -578,15 +680,9 @@ impl AnswerLoopSlot {
         let kind = LaneId::Answer;
         if !host.permit_current()? {
             host.start_identity(kind)?;
-            if host.once.is_some() && !host.any_handles() {
-                self.finalize_stage_blocked(host, plan.stage)?;
-            }
             return Ok(true);
         }
         let Some((account, lane)) = host.lane_gates(kind)? else {
-            if host.once.is_some() && !host.any_handles() {
-                self.finalize_stage_blocked(host, plan.stage)?;
-            }
             return Ok(true);
         };
         host.reload()?;
@@ -600,11 +696,6 @@ impl AnswerLoopSlot {
             return Ok(true);
         }
         if !host.active(kind)? || !host.permit_current()? {
-            drop(lane);
-            drop(account);
-            if host.once.is_some() && !host.any_handles() {
-                self.finalize_stage_blocked(host, plan.stage)?;
-            }
             return Ok(true);
         }
         let remaining_run_secs = run.run_deadline_at.saturating_sub(now());
@@ -666,9 +757,6 @@ impl AnswerLoopSlot {
                     == 0
             {
                 return Ok(false);
-            }
-            if host.once.is_some() && !host.any_handles() {
-                self.finalize_stage_blocked(host, plan.stage)?;
             }
             return Ok(true);
         };
@@ -828,17 +916,9 @@ impl AnswerLoopSlot {
         }
         if !host.permit_current()? {
             host.start_identity(kind)?;
-            if host.once.is_some() && !host.any_handles() {
-                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
-                self.advance(host)?;
-            }
             return Ok(());
         }
         let Some((account, lane)) = host.lane_gates(kind)? else {
-            if host.once.is_some() && !host.any_handles() {
-                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
-                self.advance(host)?;
-            }
             return Ok(());
         };
         host.reload()?;
@@ -855,12 +935,6 @@ impl AnswerLoopSlot {
             || !host.scoped_observation_current(kind, &observation)?
             || !host.preparation_allowed(kind, run.request.epoch)?
         {
-            drop(lane);
-            drop(account);
-            if host.once.is_some() && !host.any_handles() {
-                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
-                self.advance(host)?;
-            }
             return Ok(());
         }
         let stamp = host.admission_stamp(kind)?;
@@ -880,14 +954,15 @@ impl AnswerLoopSlot {
             slot.slot_id,
             effective_deadline_unix,
         )? {
-            let expired = Self::pending_expired(run, slot);
-            drop(lane);
-            drop(account);
-            if expired || (host.once.is_some() && !host.any_handles()) {
-                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
-                if host.once.is_some() {
-                    self.advance(host)?;
-                }
+            if Self::pending_expired(run, slot) {
+                drop(lane);
+                drop(account);
+                return self.retire_pending(
+                    host,
+                    &key,
+                    NativeReasonCode::PendingRetired.as_str(),
+                    false,
+                );
             }
             return Ok(());
         }
@@ -1408,6 +1483,13 @@ impl HostAccess {
         invalidate_run: bool,
     ) -> Result<()> {
         slot.retire_pending(self, key, reason, invalidate_run)
+    }
+
+    pub(in crate::runtime) fn finalize_stalled_once_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+    ) -> Result<()> {
+        slot.finalize_stalled_once(self)
     }
 
     pub(in crate::runtime) async fn cancel_answerloop(

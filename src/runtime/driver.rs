@@ -505,6 +505,17 @@ impl HostAccess {
                     continue;
                 }
                 if once && !self.any_handles() {
+                    if self.lanes.answer.answerloop_occupied() {
+                        let mut lanes = std::mem::take(&mut self.lanes);
+                        let res = lanes
+                            .answer
+                            .finalize_stalled_once(&mut AnswerServices::new(self));
+                        self.lanes = lanes;
+                        res?;
+                        if self.store.work_revision()? != before {
+                            continue;
+                        }
+                    }
                     break;
                 }
                 let wake = Arc::clone(&self.wake);
