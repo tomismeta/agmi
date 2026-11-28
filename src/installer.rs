@@ -2812,10 +2812,16 @@ mod native {
             self.failure = "release_invalid";
             let selected = fs::read_link(self.root.join("current"))?;
             let id = selected.to_str().context("invalid installed release")?;
-            let executable = validate_release_metadata(&self.root.join(id), id, false)?;
+            let release = self.root.join(id);
+            let executable = validate_release_metadata(&release, id, true)?;
             ensure!(
                 selected_replay_fence_capable(&executable, true),
                 installer_preflight_error("selected_replay_fence_required")
+            );
+            let manifest = fs::read_to_string(release.join("MANIFEST"))?;
+            ensure!(
+                metadata(&manifest, "journal_schema")?.parse::<i64>()? == CURRENT_JOURNAL_FORMAT,
+                "incompatible journal schema"
             );
             if let Some(record) = update_state::read(&self.root)? {
                 verified_pinned_executable(
