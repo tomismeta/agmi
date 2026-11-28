@@ -19,12 +19,18 @@ pub(super) fn query_indexes_present(db: &Connection) -> Result<bool> {
          'events_operation',
          'risk_admissions_operation',
          'manual_grants_lookup',
-         'operations_answer_history'
+         'operations_answer_history',
+         'answerloop_run_work_key',
+         'answerloop_run_active',
+         'answerloop_run_unretired',
+         'answerloop_slot_operation',
+         'answerloop_material_operation',
+         'answerloop_material_expiry'
         )",
         [],
         |row| row.get(0),
     )?;
-    Ok(count == 9)
+    Ok(count == 15)
 }
 
 /// Rebuildable access paths, shared by fresh journals and validated writer opens.
@@ -52,7 +58,19 @@ pub(super) fn initialize_query_indexes(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS operations_answer_history
          ON operations(kind,id DESC)
          WHERE kind='answer' AND payload IS NOT NULL
-         AND state IN ('final','confirmed','queued','unknown','included_pending');",
+         AND state IN ('final','confirmed','queued','unknown','included_pending');
+         CREATE INDEX IF NOT EXISTS answerloop_run_work_key
+         ON answerloop_run(work_key COLLATE NOCASE,operation_id DESC);
+         CREATE INDEX IF NOT EXISTS answerloop_run_active
+         ON answerloop_run(status) WHERE status='active';
+         CREATE INDEX IF NOT EXISTS answerloop_run_unretired
+         ON answerloop_run(operation_id) WHERE retired_at IS NULL;
+         CREATE INDEX IF NOT EXISTS answerloop_slot_operation
+         ON answerloop_slot(operation_id,slot_index);
+         CREATE INDEX IF NOT EXISTS answerloop_material_operation
+         ON answerloop_material(operation_id,role);
+         CREATE INDEX IF NOT EXISTS answerloop_material_expiry
+         ON answerloop_material(expires_at) WHERE content_text IS NOT NULL;",
     )?;
     Ok(())
 }
@@ -203,4 +221,51 @@ CREATE TABLE IF NOT EXISTS risk_accounting_snapshots (
  dispatch_sequence INTEGER PRIMARY KEY REFERENCES risk_admissions(dispatch_sequence),
  witness_revision INTEGER NOT NULL, unresolved_count INTEGER NOT NULL,
  eligible_count INTEGER NOT NULL, exempt_count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS answerloop_run (
+ operation_id INTEGER PRIMARY KEY REFERENCES operations(id),
+ database_id TEXT NOT NULL, work_key TEXT NOT NULL, epoch INTEGER NOT NULL,
+ producer_revision TEXT NOT NULL, plan_json TEXT NOT NULL, plan_digest TEXT NOT NULL,
+ rubric_digest TEXT NOT NULL, run_deadline_at INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK(status IN (
+  'active','completed_winner','completed_no_winner','retired',
+  'aborted_budget','aborted_deadline','aborted_unknown','aborted_error'
+ )),
+ incumbent_slot_id INTEGER, winner_slot_id INTEGER, winner_proof_digest TEXT,
+ stop_reason TEXT, retired_at INTEGER, retired_reason TEXT,
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ FOREIGN KEY(operation_id,incumbent_slot_id) REFERENCES answerloop_slot(operation_id,id),
+ FOREIGN KEY(operation_id,winner_slot_id) REFERENCES answerloop_slot(operation_id,id));
+CREATE TABLE IF NOT EXISTS answerloop_slot (
+ id INTEGER PRIMARY KEY,
+ operation_id INTEGER NOT NULL REFERENCES answerloop_run(operation_id),
+ slot_index INTEGER NOT NULL,
+ stage TEXT NOT NULL CHECK(stage IN ('pitch','sharpen','select')),
+ round INTEGER NOT NULL DEFAULT 0,
+ parent_slot_id INTEGER, incumbent_slot_id INTEGER, challenger_slot_id INTEGER,
+ presentation_order TEXT CHECK(presentation_order IS NULL OR presentation_order IN ('incumbent_first','challenger_first')),
+ requested_route_json TEXT NOT NULL, observed_route_json TEXT,
+ invocation_id TEXT NOT NULL UNIQUE, launch_at INTEGER, completed_at INTEGER,
+ execution TEXT NOT NULL CHECK(execution IN ('reserved','not_started','completed','unknown')),
+ outcome TEXT NOT NULL CHECK(outcome IN ('pending','captured','invalid','not_started','unknown','skipped')),
+ decision TEXT CHECK(decision IS NULL OR decision IN ('candidate_valid','candidate_invalid','keep_incumbent','promote_challenger','no_decision')),
+ reason_code TEXT, answer_digest TEXT, input_material_id INTEGER, output_material_id INTEGER,
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ UNIQUE(operation_id,slot_index),
+ UNIQUE(operation_id,id),
+ FOREIGN KEY(operation_id,parent_slot_id) REFERENCES answerloop_slot(operation_id,id),
+ FOREIGN KEY(operation_id,incumbent_slot_id) REFERENCES answerloop_slot(operation_id,id),
+ FOREIGN KEY(operation_id,challenger_slot_id) REFERENCES answerloop_slot(operation_id,id),
+ FOREIGN KEY(operation_id,input_material_id) REFERENCES answerloop_material(operation_id,id),
+ FOREIGN KEY(operation_id,output_material_id) REFERENCES answerloop_material(operation_id,id));
+CREATE TABLE IF NOT EXISTS answerloop_material (
+ id INTEGER PRIMARY KEY,
+ operation_id INTEGER NOT NULL REFERENCES answerloop_run(operation_id),
+ role TEXT NOT NULL CHECK(role IN (
+  'frozen_request','guidance_core','guidance_user','guidance_sharpen',
+  'guidance_select','rubric','draft_answer','select_rationale'
+ )),
+ content_digest TEXT NOT NULL, content_text TEXT,
+ redacted_reason TEXT CHECK(redacted_reason IS NULL OR redacted_reason IN ('retention_expired','operator_redacted','not_captured')),
+ byte_len INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+ UNIQUE(operation_id,id));
 ";

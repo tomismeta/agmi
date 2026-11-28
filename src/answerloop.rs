@@ -1,0 +1,750 @@
+//! Pure-Rust AnswerLoop multi-step preparation policy.
+//!
+//! Deterministic state machine: proposes the next stage, winner commit, or
+//! non-winner close from frozen plan settings and observed slot outcomes.
+//! Never accesses SQLite, spawns processes, reads credentials, or submits work.
+
+#![allow(dead_code)] // Temporary during Deliverable #1 before solver/simulator/runtime wiring.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub(crate) const BUNDLED_RUBRIC: &str = include_str!("../defaults/answerloop_rubric.md");
+pub(crate) const BUNDLED_SHARPEN_GUIDANCE: &str = include_str!("../defaults/answerloop_sharpen.md");
+pub(crate) const BUNDLED_SELECT_GUIDANCE: &str = include_str!("../defaults/answerloop_select.md");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stage {
+    Pitch,
+    Sharpen,
+    Select,
+}
+
+impl Stage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pitch => "pitch",
+            Self::Sharpen => "sharpen",
+            Self::Select => "select",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pitch" => Some(Self::Pitch),
+            "sharpen" => Some(Self::Sharpen),
+            "select" => Some(Self::Select),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SlotExecution {
+    Reserved,
+    NotStarted,
+    Completed,
+    Unknown,
+}
+
+impl SlotExecution {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reserved => "reserved",
+            Self::NotStarted => "not_started",
+            Self::Completed => "completed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "reserved" => Some(Self::Reserved),
+            "not_started" => Some(Self::NotStarted),
+            "completed" => Some(Self::Completed),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SlotOutcome {
+    Pending,
+    Captured,
+    Invalid,
+    NotStarted,
+    Unknown,
+    Skipped,
+}
+
+impl SlotOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Captured => "captured",
+            Self::Invalid => "invalid",
+            Self::NotStarted => "not_started",
+            Self::Unknown => "unknown",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "captured" => Some(Self::Captured),
+            "invalid" => Some(Self::Invalid),
+            "not_started" => Some(Self::NotStarted),
+            "unknown" => Some(Self::Unknown),
+            "skipped" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SlotDecision {
+    CandidateValid,
+    CandidateInvalid,
+    KeepIncumbent,
+    PromoteChallenger,
+    NoDecision,
+}
+
+impl SlotDecision {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::CandidateValid => "candidate_valid",
+            Self::CandidateInvalid => "candidate_invalid",
+            Self::KeepIncumbent => "keep_incumbent",
+            Self::PromoteChallenger => "promote_challenger",
+            Self::NoDecision => "no_decision",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "candidate_valid" => Some(Self::CandidateValid),
+            "candidate_invalid" => Some(Self::CandidateInvalid),
+            "keep_incumbent" => Some(Self::KeepIncumbent),
+            "promote_challenger" => Some(Self::PromoteChallenger),
+            "no_decision" => Some(Self::NoDecision),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PresentationOrder {
+    IncumbentFirst,
+    ChallengerFirst,
+}
+
+impl PresentationOrder {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::IncumbentFirst => "incumbent_first",
+            Self::ChallengerFirst => "challenger_first",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "incumbent_first" => Some(Self::IncumbentFirst),
+            "challenger_first" => Some(Self::ChallengerFirst),
+            _ => None,
+        }
+    }
+
+    /// Map a raw pairwise `Select` choice (`"A"`, `"B"`, `"tie"`) into a canonical
+    /// `(SlotDecision, &'static str)` relative to incumbent vs challenger.
+    pub(crate) fn resolve_choice(
+        self,
+        choice: SelectChoice,
+        model_reason: SelectReasonCode,
+    ) -> (SlotDecision, &'static str) {
+        match choice {
+            SelectChoice::Tie => (SlotDecision::KeepIncumbent, "incumbent_kept_tie"),
+            SelectChoice::A => match self {
+                Self::IncumbentFirst => (SlotDecision::KeepIncumbent, model_reason.as_str()),
+                Self::ChallengerFirst => (SlotDecision::PromoteChallenger, model_reason.as_str()),
+            },
+            SelectChoice::B => match self {
+                Self::IncumbentFirst => (SlotDecision::PromoteChallenger, model_reason.as_str()),
+                Self::ChallengerFirst => (SlotDecision::KeepIncumbent, model_reason.as_str()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SelectChoice {
+    A,
+    B,
+    #[serde(rename = "tie")]
+    Tie,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SelectReasonCode {
+    StrongerMechanism,
+    BetterConstraintFit,
+    HigherOriginality,
+    ClearerPrecision,
+    TieEquivalent,
+    ChallengerRegression,
+    InsufficientEvidence,
+}
+
+impl SelectReasonCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::StrongerMechanism => "stronger_mechanism",
+            Self::BetterConstraintFit => "better_constraint_fit",
+            Self::HigherOriginality => "higher_originality",
+            Self::ClearerPrecision => "clearer_precision",
+            Self::TieEquivalent => "tie_equivalent",
+            Self::ChallengerRegression => "challenger_regression",
+            Self::InsufficientEvidence => "insufficient_evidence",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StopReason {
+    PlanCompleted,
+    BudgetHeadroomExhausted,
+    DeadlineReachedWithIncumbent,
+    IncumbentKeptAfterSlotUnknown,
+    PrelaunchStoppedSelect,
+    PrelaunchStoppedAdditionalPitches,
+    PrelaunchStoppedSharpen,
+    NoValidCandidate,
+    AbortedBudget,
+    AbortedDeadline,
+    AbortedUnknown,
+    AbortedPrelaunch,
+    InterruptedRecovery,
+    Retired,
+    Invalidated,
+}
+
+impl StopReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlanCompleted => "plan_completed",
+            Self::BudgetHeadroomExhausted => "budget_headroom_exhausted",
+            Self::DeadlineReachedWithIncumbent => "deadline_reached_with_incumbent",
+            Self::IncumbentKeptAfterSlotUnknown => "incumbent_kept_after_slot_unknown",
+            Self::PrelaunchStoppedSelect => "prelaunch_stopped_select",
+            Self::PrelaunchStoppedAdditionalPitches => "prelaunch_stopped_additional_pitches",
+            Self::PrelaunchStoppedSharpen => "prelaunch_stopped_sharpen",
+            Self::NoValidCandidate => "no_valid_candidate",
+            Self::AbortedBudget => "aborted_budget",
+            Self::AbortedDeadline => "aborted_deadline",
+            Self::AbortedUnknown => "aborted_unknown",
+            Self::AbortedPrelaunch => "aborted_prelaunch",
+            Self::InterruptedRecovery => "interrupted_recovery",
+            Self::Retired => "retired",
+            Self::Invalidated => "invalidated",
+        }
+    }
+
+    pub(crate) const fn run_status_without_winner(self) -> &'static str {
+        match self {
+            Self::AbortedBudget => "aborted_budget",
+            Self::AbortedDeadline => "aborted_deadline",
+            Self::AbortedUnknown => "aborted_unknown",
+            Self::Retired => "retired",
+            Self::AbortedPrelaunch | Self::InterruptedRecovery | Self::Invalidated => {
+                "aborted_error"
+            }
+            _ => "completed_no_winner",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FrozenPlan {
+    pub database_id: String,
+    pub operation_id: i64,
+    pub work_key: String,
+    pub pitch_count: u32,
+    pub max_sharpen_rounds: u32,
+    pub max_calls_per_run: u32,
+    pub slot_timeout_seconds: u64,
+    pub run_deadline_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedSlot {
+    pub id: i64,
+    pub slot_index: u32,
+    pub stage: Stage,
+    pub round: u32,
+    pub parent_slot_id: Option<i64>,
+    pub incumbent_slot_id: Option<i64>,
+    pub challenger_slot_id: Option<i64>,
+    pub launch_at: Option<i64>,
+    pub execution: SlotExecution,
+    pub outcome: SlotOutcome,
+    pub decision: Option<SlotDecision>,
+}
+
+impl ObservedSlot {
+    pub(crate) fn charges_budget(&self) -> bool {
+        matches!(
+            self.execution,
+            SlotExecution::Completed | SlotExecution::Unknown
+        ) || (self.execution == SlotExecution::Reserved && self.launch_at.is_some())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoopDirective {
+    Wait,
+    RunPitch {
+        slot_index: u32,
+        pitch_index: u32,
+    },
+    RunSharpen {
+        slot_index: u32,
+        round: u32,
+        parent_slot_id: i64,
+    },
+    RunSelect {
+        slot_index: u32,
+        round: u32,
+        incumbent_slot_id: i64,
+        challenger_slot_id: i64,
+        presentation_order: PresentationOrder,
+    },
+    CommitWinner {
+        slot_id: i64,
+        stop_reason: StopReason,
+    },
+    CloseNoWinner {
+        stop_reason: StopReason,
+    },
+}
+
+/// Deterministic keyed presentation order to prevent A/B position bias in pairwise `Select`.
+pub(crate) fn deterministic_presentation_order(
+    database_id: &str,
+    operation_id: i64,
+    slot_index: u32,
+) -> PresentationOrder {
+    let mut digest = Sha256::new();
+    digest.update(b"agmi.answerloop.order");
+    digest.update((database_id.len() as u64).to_le_bytes());
+    digest.update(database_id.as_bytes());
+    digest.update(operation_id.to_le_bytes());
+    digest.update(slot_index.to_le_bytes());
+    if digest.finalize()[0] & 1 == 0 {
+        PresentationOrder::IncumbentFirst
+    } else {
+        PresentationOrder::ChallengerFirst
+    }
+}
+
+/// Derive the current verified incumbent slot purely from ordered observed slots.
+pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
+    let mut incumbent: Option<i64> = None;
+    for slot in slots {
+        match (slot.stage, slot.decision) {
+            (Stage::Pitch, Some(SlotDecision::CandidateValid)) if incumbent.is_none() => {
+                incumbent = Some(slot.id);
+            }
+            (Stage::Select, Some(SlotDecision::PromoteChallenger)) => {
+                if let Some(challenger) = slot.challenger_slot_id {
+                    incumbent = Some(challenger);
+                }
+            }
+            _ => {}
+        }
+    }
+    incumbent
+}
+
+/// Pure-Rust deterministic transition function for an active AnswerLoop run.
+pub(crate) fn next_directive(
+    plan: &FrozenPlan,
+    slots: &[ObservedSlot],
+    remaining_work_budget: u64,
+    now_at: i64,
+) -> LoopDirective {
+    // Rule 1: Never launch two slots concurrently in one run.
+    if slots.iter().any(|s| s.execution == SlotExecution::Reserved) {
+        return LoopDirective::Wait;
+    }
+
+    let incumbent = derive_incumbent(slots);
+    let next_slot_index = slots
+        .last()
+        .map_or(0, |slot| slot.slot_index.saturating_add(1));
+    let used_calls = slots.iter().filter(|s| s.charges_budget()).count() as u32;
+    let remaining_run_calls = plan.max_calls_per_run.saturating_sub(used_calls);
+    let remaining_calls =
+        remaining_run_calls.min(remaining_work_budget.min(u64::from(u32::MAX)) as u32);
+
+    // Rule 2: Any Unknown slot stops all further inference in this run.
+    // A proven incumbent may stand; an uncompared or select_unknown challenger is never promoted.
+    if slots.iter().any(|s| s.execution == SlotExecution::Unknown) {
+        return match incumbent {
+            Some(slot_id) => LoopDirective::CommitWinner {
+                slot_id,
+                stop_reason: StopReason::IncumbentKeptAfterSlotUnknown,
+            },
+            None => LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::AbortedUnknown,
+            },
+        };
+    }
+
+    // Rule 3: Run wall-clock deadline reached.
+    if now_at >= plan.run_deadline_at {
+        return match incumbent {
+            Some(slot_id) => LoopDirective::CommitWinner {
+                slot_id,
+                stop_reason: StopReason::DeadlineReachedWithIncumbent,
+            },
+            None => LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::AbortedDeadline,
+            },
+        };
+    }
+
+    // Rule 5 (checked before Rule 4): If any Select failed prelaunch (NotStarted),
+    // halt immediately so broken select_model routes cannot burn paid calls.
+    if slots
+        .iter()
+        .any(|s| s.stage == Stage::Select && s.execution == SlotExecution::NotStarted)
+    {
+        return match incumbent {
+            Some(slot_id) => LoopDirective::CommitWinner {
+                slot_id,
+                stop_reason: StopReason::PrelaunchStoppedSelect,
+            },
+            None => LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::AbortedPrelaunch,
+            },
+        };
+    }
+
+    // Rule 4: Pending pairwise comparison for the most recent valid challenger.
+    if let Some(inc) = incumbent
+        && let Some(challenger) = slots
+            .iter()
+            .rev()
+            .find(|s| matches!(s.stage, Stage::Pitch | Stage::Sharpen))
+        && challenger.decision == Some(SlotDecision::CandidateValid)
+        && challenger.id != inc
+    {
+        let already_compared = slots.iter().any(|s| {
+            s.stage == Stage::Select
+                && s.incumbent_slot_id == Some(inc)
+                && s.challenger_slot_id == Some(challenger.id)
+                && matches!(
+                    s.decision,
+                    Some(SlotDecision::KeepIncumbent | SlotDecision::PromoteChallenger)
+                )
+        });
+        if !already_compared {
+            if remaining_calls >= 1 {
+                return LoopDirective::RunSelect {
+                    slot_index: next_slot_index,
+                    round: challenger.round,
+                    incumbent_slot_id: inc,
+                    challenger_slot_id: challenger.id,
+                    presentation_order: deterministic_presentation_order(
+                        &plan.database_id,
+                        plan.operation_id,
+                        next_slot_index,
+                    ),
+                };
+            }
+            return LoopDirective::CommitWinner {
+                slot_id: inc,
+                stop_reason: StopReason::BudgetHeadroomExhausted,
+            };
+        }
+    }
+
+    // Rule 6: Phase 1 — Pitching.
+    let pitches_attempted = slots.iter().filter(|s| s.stage == Stage::Pitch).count() as u32;
+    if pitches_attempted < plan.pitch_count {
+        if slots
+            .iter()
+            .rev()
+            .find(|s| s.stage == Stage::Pitch)
+            .is_some_and(|s| s.execution == SlotExecution::NotStarted)
+        {
+            return match incumbent {
+                Some(slot_id) => LoopDirective::CommitWinner {
+                    slot_id,
+                    stop_reason: StopReason::PrelaunchStoppedAdditionalPitches,
+                },
+                None => LoopDirective::CloseNoWinner {
+                    stop_reason: StopReason::AbortedPrelaunch,
+                },
+            };
+        }
+        if let Some(inc) = incumbent {
+            if remaining_calls < 2 {
+                return LoopDirective::CommitWinner {
+                    slot_id: inc,
+                    stop_reason: StopReason::BudgetHeadroomExhausted,
+                };
+            }
+        } else if remaining_calls < 1 {
+            return LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::AbortedBudget,
+            };
+        }
+        return LoopDirective::RunPitch {
+            slot_index: next_slot_index,
+            pitch_index: pitches_attempted,
+        };
+    }
+
+    // Rule 7: Phase 2 — Sharpening.
+    let Some(inc) = incumbent else {
+        return LoopDirective::CloseNoWinner {
+            stop_reason: StopReason::NoValidCandidate,
+        };
+    };
+    let sharpen_rounds_attempted =
+        slots.iter().filter(|s| s.stage == Stage::Sharpen).count() as u32;
+    if sharpen_rounds_attempted < plan.max_sharpen_rounds {
+        if slots
+            .iter()
+            .rev()
+            .find(|s| s.stage == Stage::Sharpen)
+            .is_some_and(|s| s.execution == SlotExecution::NotStarted)
+        {
+            return LoopDirective::CommitWinner {
+                slot_id: inc,
+                stop_reason: StopReason::PrelaunchStoppedSharpen,
+            };
+        }
+        if remaining_calls < 2 {
+            return LoopDirective::CommitWinner {
+                slot_id: inc,
+                stop_reason: StopReason::BudgetHeadroomExhausted,
+            };
+        }
+        return LoopDirective::RunSharpen {
+            slot_index: next_slot_index,
+            round: sharpen_rounds_attempted + 1,
+            parent_slot_id: inc,
+        };
+    }
+
+    // Rule 8: Normal completion with verified incumbent.
+    LoopDirective::CommitWinner {
+        slot_id: inc,
+        stop_reason: StopReason::PlanCompleted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(pitches: u32, sharpens: u32, max_calls: u32) -> FrozenPlan {
+        FrozenPlan {
+            database_id: "0123456789abcdef0123456789abcdef".into(),
+            operation_id: 42,
+            work_key: "epoch-7".into(),
+            pitch_count: pitches,
+            max_sharpen_rounds: sharpens,
+            max_calls_per_run: max_calls,
+            slot_timeout_seconds: 300,
+            run_deadline_at: 10_000,
+        }
+    }
+
+    fn slot(
+        id: i64,
+        slot_index: u32,
+        stage: Stage,
+        execution: SlotExecution,
+        outcome: SlotOutcome,
+        decision: Option<SlotDecision>,
+    ) -> ObservedSlot {
+        ObservedSlot {
+            id,
+            slot_index,
+            stage,
+            round: 0,
+            parent_slot_id: None,
+            incumbent_slot_id: None,
+            challenger_slot_id: None,
+            launch_at: matches!(execution, SlotExecution::Completed | SlotExecution::Unknown)
+                .then_some(1_000),
+            execution,
+            outcome,
+            decision,
+        }
+    }
+
+    #[test]
+    fn pitch_zero_invalid_then_pitch_one_valid_becomes_incumbent_without_self_select() {
+        let p = plan(2, 0, 6);
+        let s0 = slot(
+            10,
+            0,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Invalid,
+            Some(SlotDecision::CandidateInvalid),
+        );
+        assert_eq!(
+            next_directive(&p, std::slice::from_ref(&s0), 10, 1_000),
+            LoopDirective::RunPitch {
+                slot_index: 1,
+                pitch_index: 1
+            }
+        );
+        let s1 = slot(
+            11,
+            1,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        assert_eq!(derive_incumbent(&[s0.clone(), s1.clone()]), Some(11));
+        assert_eq!(
+            next_directive(&p, &[s0, s1], 10, 1_000),
+            LoopDirective::CommitWinner {
+                slot_id: 11,
+                stop_reason: StopReason::PlanCompleted
+            }
+        );
+    }
+
+    #[test]
+    fn select_unknown_keeps_verified_incumbent_and_stops_inference() {
+        let p = plan(2, 2, 10);
+        let s0 = slot(
+            1,
+            0,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        let s1 = slot(
+            2,
+            1,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        let mut s2 = slot(
+            3,
+            2,
+            Stage::Select,
+            SlotExecution::Unknown,
+            SlotOutcome::Unknown,
+            Some(SlotDecision::NoDecision),
+        );
+        s2.incumbent_slot_id = Some(1);
+        s2.challenger_slot_id = Some(2);
+        assert_eq!(
+            next_directive(&p, &[s0, s1, s2], 10, 1_000),
+            LoopDirective::CommitWinner {
+                slot_id: 1,
+                stop_reason: StopReason::IncumbentKeptAfterSlotUnknown
+            }
+        );
+    }
+
+    #[test]
+    fn select_not_started_halts_immediately_before_spending_more_calls() {
+        let p = plan(3, 2, 10);
+        let s0 = slot(
+            1,
+            0,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        let s1 = slot(
+            2,
+            1,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        let mut s2 = slot(
+            3,
+            2,
+            Stage::Select,
+            SlotExecution::NotStarted,
+            SlotOutcome::NotStarted,
+            Some(SlotDecision::KeepIncumbent),
+        );
+        s2.incumbent_slot_id = Some(1);
+        s2.challenger_slot_id = Some(2);
+        assert_eq!(
+            next_directive(&p, &[s0, s1, s2], 10, 1_000),
+            LoopDirective::CommitWinner {
+                slot_id: 1,
+                stop_reason: StopReason::PrelaunchStoppedSelect
+            }
+        );
+    }
+
+    #[test]
+    fn headroom_reservation_requires_two_calls_before_optional_pitch_or_sharpen() {
+        let p = plan(2, 1, 10);
+        let s0 = slot(
+            1,
+            0,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        // Only 1 remaining work-key budget left -> cannot afford Pitch + Select.
+        assert_eq!(
+            next_directive(&p, &[s0], 1, 1_000),
+            LoopDirective::CommitWinner {
+                slot_id: 1,
+                stop_reason: StopReason::BudgetHeadroomExhausted
+            }
+        );
+    }
+
+    #[test]
+    fn pairwise_presentation_order_maps_ties_to_incumbent_and_flips_ab() {
+        assert_eq!(
+            PresentationOrder::IncumbentFirst
+                .resolve_choice(SelectChoice::Tie, SelectReasonCode::TieEquivalent),
+            (SlotDecision::KeepIncumbent, "incumbent_kept_tie")
+        );
+        assert_eq!(
+            PresentationOrder::ChallengerFirst
+                .resolve_choice(SelectChoice::A, SelectReasonCode::StrongerMechanism),
+            (SlotDecision::PromoteChallenger, "stronger_mechanism")
+        );
+        assert_eq!(
+            PresentationOrder::IncumbentFirst
+                .resolve_choice(SelectChoice::A, SelectReasonCode::ClearerPrecision),
+            (SlotDecision::KeepIncumbent, "clearer_precision")
+        );
+    }
+}

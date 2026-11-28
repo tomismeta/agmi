@@ -20,6 +20,7 @@ pub(crate) fn default_hermes_api_url() -> String {
 }
 
 pub(crate) const MAX_GUIDANCE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ANSWERLOOP_GUIDANCE_BYTES: usize = 16 * 1024;
 
 /// Only source-defined selectors and messages may cross the CLI error boundary.
 /// Parser errors, file paths and configuration values are deliberately excluded.
@@ -450,7 +451,7 @@ pub struct AnswerConfig {
     pub model: ModelConfig,
     pub timeouts: ModelTimeouts,
     pub schedule: Schedule,
-    pub preparation: Preparation,
+    pub preparation: AnswerPreparation,
     pub participation: AnswerParticipation,
 }
 
@@ -682,6 +683,254 @@ fn is_one(value: &u32) -> bool {
     *value == 1
 }
 
+fn default_pitch_count() -> u32 {
+    1
+}
+
+fn default_material_retention_days() -> u32 {
+    30
+}
+
+fn default_material_max_runs() -> u32 {
+    500
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageModelOverride {
+    pub harness: Harness,
+    pub executable: PathBuf,
+    pub model: String,
+    pub reasoning: String,
+    #[serde(default = "default_hermes_api_url")]
+    pub hermes_api_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omp: Option<OmpConfig>,
+}
+
+impl StageModelOverride {
+    pub(crate) fn to_model_config(&self, base: &ModelConfig) -> ModelConfig {
+        ModelConfig {
+            harness: self.harness,
+            executable: self.executable.clone(),
+            model: self.model.clone(),
+            reasoning: self.reasoning.clone(),
+            hermes_api_url: self.hermes_api_url.clone(),
+            omp: self.omp.clone(),
+            guidance_file: base.guidance_file.clone(),
+            core_guidance_file: base.core_guidance_file.clone(),
+            core_guidance: Arc::clone(&base.core_guidance),
+            guidance: Arc::clone(&base.guidance),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnswerLoopConfig {
+    pub enabled: bool,
+    #[serde(default = "default_pitch_count")]
+    pub pitch_count: u32,
+    pub max_sharpen_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls_per_run: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_model: Option<StageModelOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpen_model: Option<StageModelOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_model: Option<StageModelOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rubric_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpen_guidance_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_guidance_file: Option<PathBuf>,
+    #[serde(default = "default_material_retention_days")]
+    pub material_retention_days: u32,
+    #[serde(default = "default_material_max_runs")]
+    pub material_max_runs: u32,
+    #[serde(skip)]
+    pub(crate) rubric: Arc<str>,
+    #[serde(skip)]
+    pub(crate) sharpen_guidance: Arc<str>,
+    #[serde(skip)]
+    pub(crate) select_guidance: Arc<str>,
+}
+
+impl Default for AnswerLoopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pitch_count: 1,
+            max_sharpen_rounds: 0,
+            max_calls_per_run: None,
+            slot_timeout_seconds: None,
+            run_timeout_seconds: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            rubric_file: None,
+            sharpen_guidance_file: None,
+            select_guidance_file: None,
+            material_retention_days: 30,
+            material_max_runs: 500,
+            rubric: Arc::from(""),
+            sharpen_guidance: Arc::from(""),
+            select_guidance: Arc::from(""),
+        }
+    }
+}
+
+impl std::fmt::Debug for AnswerLoopConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnswerLoopConfig")
+            .field("enabled", &self.enabled)
+            .field("pitch_count", &self.pitch_count)
+            .field("max_sharpen_rounds", &self.max_sharpen_rounds)
+            .field("max_calls_per_run", &self.max_calls_per_run)
+            .field("slot_timeout_seconds", &self.slot_timeout_seconds)
+            .field("run_timeout_seconds", &self.run_timeout_seconds)
+            .field("pitch_model", &self.pitch_model)
+            .field("sharpen_model", &self.sharpen_model)
+            .field("select_model", &self.select_model)
+            .field("rubric_file", &self.rubric_file)
+            .field("sharpen_guidance_file", &self.sharpen_guidance_file)
+            .field("select_guidance_file", &self.select_guidance_file)
+            .field("material_retention_days", &self.material_retention_days)
+            .field("material_max_runs", &self.material_max_runs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnswerLoopConfig {
+    pub(crate) fn has_overrides(&self) -> bool {
+        self.pitch_model.is_some()
+            || self.sharpen_model.is_some()
+            || self.select_model.is_some()
+            || self.rubric_file.is_some()
+            || self.sharpen_guidance_file.is_some()
+            || self.select_guidance_file.is_some()
+    }
+
+    /// Stock 1-pitch / 0-sharpen without overrides normalizes to the native single-shot path.
+    pub(crate) fn is_effective(&self) -> bool {
+        self.enabled
+            && !(self.pitch_count == 1 && self.max_sharpen_rounds == 0 && !self.has_overrides())
+    }
+
+    pub(crate) fn derived_max_calls(&self) -> u32 {
+        self.max_calls_per_run.unwrap_or_else(|| {
+            self.pitch_count
+                .saturating_mul(2)
+                .saturating_sub(1)
+                .saturating_add(self.max_sharpen_rounds.saturating_mul(2))
+                .clamp(1, 32)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffectiveAnswerLoop {
+    pub pitch_count: u32,
+    pub max_sharpen_rounds: u32,
+    pub max_calls_per_run: u32,
+    pub slot_timeout_seconds: u64,
+    pub run_timeout_seconds: u64,
+    pub pitch_model: ModelConfig,
+    pub sharpen_model: ModelConfig,
+    pub select_model: ModelConfig,
+    pub rubric: Arc<str>,
+    pub sharpen_guidance: Arc<str>,
+    pub select_guidance: Arc<str>,
+    pub material_retention_days: u32,
+    pub material_max_runs: u32,
+}
+
+impl EffectiveAnswerLoop {
+    fn append_route(digest: &mut Sha256, model: &ModelConfig) -> Result<()> {
+        if model.harness == Harness::Omp {
+            let bytes = serde_json::to_vec(&(
+                model.harness,
+                &model.executable,
+                &model.model,
+                &model.reasoning,
+                &model.omp,
+            ))?;
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(&bytes);
+        } else {
+            let bytes = serde_json::to_vec(&(
+                model.harness,
+                &model.executable,
+                &model.model,
+                &model.reasoning,
+                &model.hermes_api_url,
+            ))?;
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(&bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_digest(&self, digest: &mut Sha256) -> Result<()> {
+        digest.update(b"agmi.answerloop.effective");
+        digest.update(self.pitch_count.to_le_bytes());
+        digest.update(self.max_sharpen_rounds.to_le_bytes());
+        digest.update(self.max_calls_per_run.to_le_bytes());
+        digest.update(self.slot_timeout_seconds.to_le_bytes());
+        digest.update(self.run_timeout_seconds.to_le_bytes());
+        Self::append_route(digest, &self.pitch_model)?;
+        Self::append_route(digest, &self.sharpen_model)?;
+        Self::append_route(digest, &self.select_model)?;
+        for text in [&self.rubric, &self.sharpen_guidance, &self.select_guidance] {
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text.as_bytes());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnswerPreparation {
+    pub while_blocked: bool,
+    pub retry_uncertain: bool,
+    pub max_attempts_per_work: CountLimit,
+    #[serde(skip_serializing_if = "is_one")]
+    pub max_uncertain_replacements_per_work: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_loop: Option<AnswerLoopConfig>,
+}
+
+impl Default for AnswerPreparation {
+    fn default() -> Self {
+        let base = Preparation::default();
+        Self {
+            while_blocked: base.while_blocked,
+            retry_uncertain: base.retry_uncertain,
+            max_attempts_per_work: base.max_attempts_per_work,
+            max_uncertain_replacements_per_work: base.max_uncertain_replacements_per_work,
+            answer_loop: None,
+        }
+    }
+}
+
+impl AnswerPreparation {
+    pub fn base(&self) -> Preparation {
+        Preparation {
+            while_blocked: self.while_blocked,
+            retry_uncertain: self.retry_uncertain,
+            max_attempts_per_work: self.max_attempts_per_work,
+            max_uncertain_replacements_per_work: self.max_uncertain_replacements_per_work,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParticipationMode {
@@ -839,7 +1088,7 @@ impl Config {
         lanes.judge.timeouts = model_timeouts;
         lanes.mine.timeouts.read_http_seconds = read_http_seconds;
         lanes.answer.preparation.retry_uncertain = true;
-        lanes.judge.preparation = lanes.answer.preparation;
+        lanes.judge.preparation = lanes.answer.preparation.base();
         config
     }
 
@@ -947,12 +1196,59 @@ impl Config {
                 }
             }
         }
-        config.guidance_loaded = [
-            &config.capabilities.answer.model,
-            &config.capabilities.judge.model,
-        ]
-        .iter()
-        .all(|model| model.guidance_file.is_none() && model.core_guidance_file.is_none());
+        if let Some(loop_cfg) = &mut config.capabilities.answer.preparation.answer_loop {
+            for stage in [
+                &mut loop_cfg.pitch_model,
+                &mut loop_cfg.sharpen_model,
+                &mut loop_cfg.select_model,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if stage.executable.components().count() > 1 {
+                    stage.executable = resolve_path(root, &stage.executable);
+                }
+                if let Some(omp) = &mut stage.omp {
+                    for path in [&mut omp.agent_dir, &mut omp.provider_discovery_cwd]
+                        .into_iter()
+                        .flatten()
+                    {
+                        *path = resolve_path(root, path);
+                    }
+                }
+            }
+            for path in [
+                &mut loop_cfg.rubric_file,
+                &mut loop_cfg.sharpen_guidance_file,
+                &mut loop_cfg.select_guidance_file,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !path.as_os_str().is_empty() && !path.starts_with("~") {
+                    *path = resolve_path(root, path);
+                }
+            }
+        }
+        let loop_needs_files = config
+            .capabilities
+            .answer
+            .preparation
+            .answer_loop
+            .as_ref()
+            .is_some_and(|loop_cfg| {
+                loop_cfg.is_effective()
+                    && (loop_cfg.rubric_file.is_some()
+                        || loop_cfg.sharpen_guidance_file.is_some()
+                        || loop_cfg.select_guidance_file.is_some())
+            });
+        config.guidance_loaded = !loop_needs_files
+            && [
+                &config.capabilities.answer.model,
+                &config.capabilities.judge.model,
+            ]
+            .iter()
+            .all(|model| model.guidance_file.is_none() && model.core_guidance_file.is_none());
         if load_guidance {
             for (kind, model) in [
                 (LaneId::Answer, &mut config.capabilities.answer.model),
@@ -972,6 +1268,43 @@ impl Config {
                             "Core guidance must not be empty."
                         )
                     );
+                }
+            }
+            if let Some(loop_cfg) = &mut config.capabilities.answer.preparation.answer_loop
+                && loop_cfg.is_effective()
+            {
+                if let Some(path) = &loop_cfg.rubric_file {
+                    loop_cfg.rubric = read_guidance_bounded(
+                        path,
+                        LaneId::Answer,
+                        "rubric",
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
+                    ensure!(
+                        !loop_cfg.rubric.trim().is_empty(),
+                        ConfigDiagnostic::guidance(
+                            "guidance_empty",
+                            LaneId::Answer,
+                            "rubric",
+                            "AnswerLoop rubric must not be empty."
+                        )
+                    );
+                }
+                if let Some(path) = &loop_cfg.sharpen_guidance_file {
+                    loop_cfg.sharpen_guidance = read_guidance_bounded(
+                        path,
+                        LaneId::Answer,
+                        "sharpen",
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
+                }
+                if let Some(path) = &loop_cfg.select_guidance_file {
+                    loop_cfg.select_guidance = read_guidance_bounded(
+                        path,
+                        LaneId::Answer,
+                        "select",
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
                 }
             }
             config.validate_core_guidance()?;
@@ -994,15 +1327,20 @@ impl Config {
                 )
             );
             if let Some(preparation) = self.preparation(kind) {
+                let max_finite = if kind == LaneId::Answer { 32 } else { 8 };
                 ensure!(
                     preparation
                         .max_attempts_per_work
                         .finite()
-                        .is_none_or(|limit| (1..=8).contains(&limit)),
+                        .is_none_or(|limit| (1..=max_finite).contains(&limit)),
                     ConfigDiagnostic::model(
                         kind,
                         "preparation.max_attempts_per_work",
-                        "Preparation attempts must be between 1 and 8 or unbounded."
+                        if kind == LaneId::Answer {
+                            "Preparation attempts must be between 1 and 32 or unbounded."
+                        } else {
+                            "Preparation attempts must be between 1 and 8 or unbounded."
+                        }
                     )
                 );
                 ensure!(
@@ -1013,6 +1351,138 @@ impl Config {
                         "Uncertain replacements must be between 0 and 8."
                     )
                 );
+            }
+        }
+        if let Some(loop_cfg) = &self.capabilities.answer.preparation.answer_loop {
+            ensure!(
+                (1..=8).contains(&loop_cfg.pitch_count),
+                ConfigDiagnostic::model(
+                    LaneId::Answer,
+                    "preparation.answer_loop.pitch_count",
+                    "AnswerLoop pitch_count must be between 1 and 8."
+                )
+            );
+            ensure!(
+                loop_cfg.max_sharpen_rounds <= 6,
+                ConfigDiagnostic::model(
+                    LaneId::Answer,
+                    "preparation.answer_loop.max_sharpen_rounds",
+                    "AnswerLoop max_sharpen_rounds must be between 0 and 6."
+                )
+            );
+            ensure!(
+                loop_cfg
+                    .max_calls_per_run
+                    .is_none_or(|limit| (1..=32).contains(&limit)),
+                ConfigDiagnostic::model(
+                    LaneId::Answer,
+                    "preparation.answer_loop.max_calls_per_run",
+                    "AnswerLoop max_calls_per_run must be between 1 and 32."
+                )
+            );
+            ensure!(
+                (1..=365).contains(&loop_cfg.material_retention_days),
+                ConfigDiagnostic::model(
+                    LaneId::Answer,
+                    "preparation.answer_loop.material_retention_days",
+                    "AnswerLoop material_retention_days must be between 1 and 365."
+                )
+            );
+            ensure!(
+                (10..=10_000).contains(&loop_cfg.material_max_runs),
+                ConfigDiagnostic::model(
+                    LaneId::Answer,
+                    "preparation.answer_loop.material_max_runs",
+                    "AnswerLoop material_max_runs must be between 10 and 10000."
+                )
+            );
+            ensure!(
+                !(loop_cfg.enabled
+                    && loop_cfg.pitch_count == 1
+                    && loop_cfg.max_sharpen_rounds == 0
+                    && loop_cfg.has_overrides()),
+                ConfigDiagnostic::model(
+                    LaneId::Answer,
+                    "preparation.answer_loop",
+                    "Stock 1-pitch/0-sharpen AnswerLoop cannot specify stage overrides; disable AnswerLoop or configure multi-step counts."
+                )
+            );
+            if loop_cfg.is_effective() {
+                let effective_max_calls = self
+                    .capabilities
+                    .answer
+                    .preparation
+                    .max_attempts_per_work
+                    .finite()
+                    .map_or(loop_cfg.derived_max_calls(), |work_cap| {
+                        loop_cfg.derived_max_calls().min(work_cap)
+                    });
+                ensure!(
+                    effective_max_calls >= 3,
+                    ConfigDiagnostic::model(
+                        LaneId::Answer,
+                        "preparation.max_attempts_per_work",
+                        "Enabled AnswerLoop requires at least 3 calls (intersected max_attempts_per_work and max_calls_per_run)."
+                    )
+                );
+                let slot_timeout = loop_cfg
+                    .slot_timeout_seconds
+                    .unwrap_or(self.capabilities.answer.timeouts.model_seconds);
+                validate_duration(
+                    "capabilities.answer.preparation.answer_loop.slot_timeout_seconds",
+                    slot_timeout,
+                    false,
+                )?;
+                if let Some(run_timeout) = loop_cfg.run_timeout_seconds {
+                    validate_duration(
+                        "capabilities.answer.preparation.answer_loop.run_timeout_seconds",
+                        run_timeout,
+                        false,
+                    )?;
+                    ensure!(
+                        run_timeout >= slot_timeout && run_timeout <= 3600,
+                        ConfigDiagnostic::model(
+                            LaneId::Answer,
+                            "preparation.answer_loop.run_timeout_seconds",
+                            "AnswerLoop run_timeout_seconds must be at least slot_timeout_seconds and at most 3600."
+                        )
+                    );
+                }
+                for stage in [
+                    &loop_cfg.pitch_model,
+                    &loop_cfg.sharpen_model,
+                    &loop_cfg.select_model,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let resolved = stage.to_model_config(&self.capabilities.answer.model);
+                    validate_model_route(LaneId::Answer, &resolved)?;
+                }
+                if check_guidance_paths {
+                    for (layer, path) in [
+                        ("rubric", &loop_cfg.rubric_file),
+                        ("sharpen", &loop_cfg.sharpen_guidance_file),
+                        ("select", &loop_cfg.select_guidance_file),
+                    ] {
+                        let Some(path) = path else { continue };
+                        ensure!(
+                            !path.as_os_str().is_empty()
+                                && !path.starts_with("~")
+                                && !path
+                                    .as_os_str()
+                                    .to_string_lossy()
+                                    .chars()
+                                    .any(char::is_control),
+                            ConfigDiagnostic::guidance(
+                                "guidance_path_invalid",
+                                LaneId::Answer,
+                                layer,
+                                "Guidance paths must be nonempty absolute or config-relative paths without control characters or a tilde."
+                            )
+                        );
+                    }
+                }
             }
         }
         ensure!(
@@ -1088,69 +1558,7 @@ impl Config {
             (LaneId::Answer, &self.capabilities.answer.model),
             (LaneId::Judge, &self.capabilities.judge.model),
         ] {
-            if model.harness == Harness::Omp {
-                model.omp_selection().map_err(|error| match error {
-                    OmpSelectionError::Route => ConfigDiagnostic::model(
-                        kind,
-                        "model",
-                        "Omp requires a provider/model route with nonempty identifier segments.",
-                    ),
-                    OmpSelectionError::Effort => ConfigDiagnostic::model(
-                        kind,
-                        "reasoning",
-                        "Omp reasoning must be off, minimal, low, medium, high, xhigh or max.",
-                    ),
-                    OmpSelectionError::ToolEnabled => ConfigDiagnostic::model(
-                        kind,
-                        "model",
-                        "Omp's OpenRouter online modifier enables web search and is not supported.",
-                    ),
-                })?;
-                if let Some(omp) = &model.omp {
-                    omp.validate().map_err(|_| {
-                        ConfigDiagnostic::model(kind, "omp", "Invalid omp native route.")
-                    })?;
-                }
-            } else {
-                ensure!(
-                    model.omp.is_none(),
-                    ConfigDiagnostic::model(kind, "omp", "Omp settings require the omp harness.")
-                );
-                for (field, value) in [("model", &model.model), ("reasoning", &model.reasoning)] {
-                    ensure!(
-                        !value.trim().is_empty()
-                            && value.len() <= 256
-                            && !value.chars().any(char::is_control),
-                        ConfigDiagnostic::model(
-                            kind,
-                            field,
-                            "Model and reasoning settings must be nonempty, at most 256 bytes and contain no control characters."
-                        )
-                    );
-                }
-            }
-            // The URL is present in saved config and diagnostics even when the harness ignores it.
-            let api_url = reqwest::Url::parse(&model.hermes_api_url).map_err(|_| {
-                ConfigDiagnostic::model(kind, "hermes_api_url", "Invalid Hermes API URL.")
-            })?;
-            ensure!(
-                model.hermes_api_url.len() <= 2048
-                    && !model
-                        .hermes_api_url
-                        .chars()
-                        .any(|c| c.is_whitespace() || c.is_control())
-                    && !model.hermes_api_url.contains('\\')
-                    && api_url.scheme() == "https"
-                    && api_url.username().is_empty()
-                    && api_url.password().is_none()
-                    && api_url.query().is_none()
-                    && api_url.fragment().is_none(),
-                ConfigDiagnostic::model(
-                    kind,
-                    "hermes_api_url",
-                    "Hermes API URL requires HTTPS without credentials, query or fragment."
-                )
-            );
+            validate_model_route(kind, model)?;
             if check_guidance_paths {
                 for (layer, path) in [
                     ("user", &model.guidance_file),
@@ -1174,10 +1582,6 @@ impl Config {
                     );
                 }
             }
-            ensure!(
-                !model.executable.as_os_str().is_empty(),
-                ConfigDiagnostic::model(kind, "executable", "Model executable is empty.")
-            );
         }
         for kind in LaneId::ALL {
             let schedule = self.schedule(kind);
@@ -1383,10 +1787,75 @@ impl Config {
         }
         Ok(())
     }
+    pub(crate) fn effective_answer_loop(&self) -> Option<EffectiveAnswerLoop> {
+        let loop_cfg = self.capabilities.answer.preparation.answer_loop.as_ref()?;
+        if !loop_cfg.is_effective() {
+            return None;
+        }
+        let max_calls_per_run = self
+            .capabilities
+            .answer
+            .preparation
+            .max_attempts_per_work
+            .finite()
+            .map_or(loop_cfg.derived_max_calls(), |work_cap| {
+                loop_cfg.derived_max_calls().min(work_cap)
+            });
+        let slot_timeout_seconds = loop_cfg
+            .slot_timeout_seconds
+            .unwrap_or(self.capabilities.answer.timeouts.model_seconds);
+        let run_timeout_seconds = loop_cfg.run_timeout_seconds.unwrap_or_else(|| {
+            slot_timeout_seconds
+                .saturating_mul(u64::from(max_calls_per_run))
+                .min(1800)
+                .max(slot_timeout_seconds)
+        });
+        let base_model = &self.capabilities.answer.model;
+        let pitch_model = loop_cfg
+            .pitch_model
+            .as_ref()
+            .map_or_else(|| base_model.clone(), |s| s.to_model_config(base_model));
+        let sharpen_model = loop_cfg
+            .sharpen_model
+            .as_ref()
+            .map_or_else(|| base_model.clone(), |s| s.to_model_config(base_model));
+        let select_model = loop_cfg
+            .select_model
+            .as_ref()
+            .map_or_else(|| base_model.clone(), |s| s.to_model_config(base_model));
+        let rubric = if loop_cfg.rubric_file.is_some() {
+            Arc::clone(&loop_cfg.rubric)
+        } else {
+            Arc::from(crate::answerloop::BUNDLED_RUBRIC)
+        };
+        Some(EffectiveAnswerLoop {
+            pitch_count: loop_cfg.pitch_count,
+            max_sharpen_rounds: loop_cfg.max_sharpen_rounds,
+            max_calls_per_run,
+            slot_timeout_seconds,
+            run_timeout_seconds,
+            pitch_model,
+            sharpen_model,
+            select_model,
+            rubric,
+            sharpen_guidance: Arc::clone(&loop_cfg.sharpen_guidance),
+            select_guidance: Arc::clone(&loop_cfg.select_guidance),
+            material_retention_days: loop_cfg.material_retention_days,
+            material_max_runs: loop_cfg.material_max_runs,
+        })
+    }
+
     pub fn revision(&self) -> Result<String> {
         ensure!(self.guidance_loaded, "model guidance has not been loaded");
         let mut digest = Sha256::new();
-        digest.update(serde_json::to_vec(self)?);
+        let effective_loop = self.effective_answer_loop();
+        if effective_loop.is_none() && self.capabilities.answer.preparation.answer_loop.is_some() {
+            let mut normalized = self.clone();
+            normalized.capabilities.answer.preparation.answer_loop = None;
+            digest.update(serde_json::to_vec(&normalized)?);
+        } else {
+            digest.update(serde_json::to_vec(self)?);
+        }
         for model in [
             &self.capabilities.answer.model,
             &self.capabilities.judge.model,
@@ -1395,6 +1864,9 @@ impl Config {
             digest.update(model.guidance.as_bytes());
             digest.update((model.core_guidance.len() as u64).to_le_bytes());
             digest.update(model.core_guidance.as_bytes());
+        }
+        if let Some(eff) = &effective_loop {
+            eff.append_digest(&mut digest)?;
         }
         Ok(format!("{:x}", digest.finalize()))
     }
@@ -1468,7 +1940,7 @@ impl Config {
     }
     pub fn preparation(&self, kind: LaneId) -> Option<Preparation> {
         match kind {
-            LaneId::Answer => Some(self.capabilities.answer.preparation),
+            LaneId::Answer => Some(self.capabilities.answer.preparation.base()),
             LaneId::Judge => Some(self.capabilities.judge.preparation),
             LaneId::Mine => None,
         }
@@ -1515,14 +1987,32 @@ impl Config {
                 digest.update((guidance.len() as u64).to_le_bytes());
                 digest.update(guidance.as_bytes());
             }
+            if kind == LaneId::Answer
+                && let Some(eff) = self.effective_answer_loop()
+            {
+                eff.append_digest(&mut digest)?;
+            }
         }
         Ok(format!("{:x}", digest.finalize()))
     }
     pub fn lane_revision(&self, kind: LaneId) -> Result<String> {
         let mut digest = Sha256::new();
         digest.update(kind.as_str().as_bytes());
+        let effective_loop = (kind == LaneId::Answer)
+            .then(|| self.effective_answer_loop())
+            .flatten();
         digest.update(match kind {
-            LaneId::Answer => serde_json::to_vec(&self.capabilities.answer)?,
+            LaneId::Answer => {
+                if effective_loop.is_none()
+                    && self.capabilities.answer.preparation.answer_loop.is_some()
+                {
+                    let mut normalized = self.capabilities.answer.clone();
+                    normalized.preparation.answer_loop = None;
+                    serde_json::to_vec(&normalized)?
+                } else {
+                    serde_json::to_vec(&self.capabilities.answer)?
+                }
+            }
             LaneId::Judge => serde_json::to_vec(&self.capabilities.judge)?,
             LaneId::Mine => serde_json::to_vec(&self.capabilities.mine)?,
         });
@@ -1533,8 +2023,87 @@ impl Config {
                 digest.update(guidance.as_bytes());
             }
         }
+        if let Some(eff) = &effective_loop {
+            eff.append_digest(&mut digest)?;
+        }
         Ok(format!("{:x}", digest.finalize()))
     }
+}
+
+fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
+    ensure!(
+        !model
+            .executable
+            .as_os_str()
+            .to_string_lossy()
+            .chars()
+            .any(char::is_control)
+            && !model.executable.starts_with("~")
+            && !model.executable.as_os_str().is_empty(),
+        ConfigDiagnostic::model(kind, "executable", "Model executable is invalid.")
+    );
+    if model.harness == Harness::Omp {
+        model.omp_selection().map_err(|error| match error {
+            OmpSelectionError::Route => ConfigDiagnostic::model(
+                kind,
+                "model",
+                "Omp requires a provider/model route with nonempty identifier segments.",
+            ),
+            OmpSelectionError::Effort => ConfigDiagnostic::model(
+                kind,
+                "reasoning",
+                "Omp reasoning must be off, minimal, low, medium, high, xhigh or max.",
+            ),
+            OmpSelectionError::ToolEnabled => ConfigDiagnostic::model(
+                kind,
+                "model",
+                "Omp's OpenRouter online modifier enables web search and is not supported.",
+            ),
+        })?;
+        if let Some(omp) = &model.omp {
+            omp.validate()
+                .map_err(|_| ConfigDiagnostic::model(kind, "omp", "Invalid omp native route."))?;
+        }
+    } else {
+        ensure!(
+            model.omp.is_none(),
+            ConfigDiagnostic::model(kind, "omp", "Omp settings require the omp harness.")
+        );
+        for (field, value) in [("model", &model.model), ("reasoning", &model.reasoning)] {
+            ensure!(
+                !value.trim().is_empty()
+                    && value.len() <= 256
+                    && !value.chars().any(char::is_control),
+                ConfigDiagnostic::model(
+                    kind,
+                    field,
+                    "Model and reasoning settings must be nonempty, at most 256 bytes and contain no control characters."
+                )
+            );
+        }
+    }
+    // The URL is present in saved config and diagnostics even when the harness ignores it.
+    let api_url = reqwest::Url::parse(&model.hermes_api_url)
+        .map_err(|_| ConfigDiagnostic::model(kind, "hermes_api_url", "Invalid Hermes API URL."))?;
+    ensure!(
+        model.hermes_api_url.len() <= 2048
+            && !model
+                .hermes_api_url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            && !model.hermes_api_url.contains('\\')
+            && api_url.scheme() == "https"
+            && api_url.username().is_empty()
+            && api_url.password().is_none()
+            && api_url.query().is_none()
+            && api_url.fragment().is_none(),
+        ConfigDiagnostic::model(
+            kind,
+            "hermes_api_url",
+            "Hermes API URL requires HTTPS without credentials, query or fragment."
+        )
+    );
+    Ok(())
 }
 
 fn validate_duration(field: &'static str, seconds: u64, allow_zero: bool) -> Result<()> {
@@ -1558,8 +2127,17 @@ fn validate_duration(field: &'static str, seconds: u64, allow_zero: bool) -> Res
 }
 
 pub(crate) fn read_guidance(path: &Path, kind: LaneId, layer: &'static str) -> Result<Arc<str>> {
+    read_guidance_bounded(path, kind, layer, MAX_GUIDANCE_BYTES)
+}
+
+pub(crate) fn read_guidance_bounded(
+    path: &Path,
+    kind: LaneId,
+    layer: &'static str,
+    max_bytes: usize,
+) -> Result<Arc<str>> {
     let bytes =
-        crate::fs_util::read_bounded_regular(path, MAX_GUIDANCE_BYTES, false).map_err(|error| {
+        crate::fs_util::read_bounded_regular(path, max_bytes, false).map_err(|error| {
             match error {
                 crate::fs_util::RegularReadError::NotFound => ConfigDiagnostic::guidance(
                     "guidance_missing",
@@ -1577,7 +2155,7 @@ pub(crate) fn read_guidance(path: &Path, kind: LaneId, layer: &'static str) -> R
                     "guidance_too_large",
                     kind,
                     layer,
-                    "Model guidance exceeds 64 KiB.",
+                    "Model guidance exceeds its allowed size limit.",
                 ),
                 crate::fs_util::RegularReadError::Io => ConfigDiagnostic::guidance(
                     "guidance_unreadable",
@@ -2634,5 +3212,231 @@ mod tests {
             };
             assert!(model.omp_selection().is_err(), "{bad_route}");
         }
+    }
+
+    #[test]
+    fn answerloop_omitted_disabled_and_stock_preserve_exact_revision_parity_and_skip_file_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = temp.path().join("core.md");
+        std::fs::write(&core, "Answer the supplied task.").unwrap();
+        let base_toml = format!(
+            "state_dir = {}\n[network]\nbase_url = \"http://127.0.0.1:8080\"\nchain = \"poa-test\"\n\
+             [capabilities.answer]\nmode = \"read_only\"\n\
+             [capabilities.answer.model]\nharness = \"hermes\"\nexecutable = \"hermes\"\nmodel = \"openai/test\"\nreasoning = \"high\"\ncore_guidance_file = {}\n",
+            serde_json::to_string(&temp.path().join("state").display().to_string()).unwrap(),
+            serde_json::to_string(&core.display().to_string()).unwrap(),
+        );
+        let p_omitted = temp.path().join("omitted.toml");
+        std::fs::write(&p_omitted, &base_toml).unwrap();
+        let c_omitted = Config::load(&p_omitted).unwrap();
+
+        let p_disabled = temp.path().join("disabled.toml");
+        std::fs::write(
+            &p_disabled,
+            format!(
+                "{base_toml}\n[capabilities.answer.preparation.answer_loop]\nenabled = false\npitch_count = 3\nmax_sharpen_rounds = 2\n\
+                 rubric_file = \"/nonexistent/answerloop/rubric.md\"\n\
+                 sharpen_guidance_file = \"/nonexistent/sharpen.md\"\n\
+                 select_guidance_file = \"/nonexistent/select.md\"\n"
+            ),
+        )
+        .unwrap();
+        let c_disabled = Config::load(&p_disabled).unwrap();
+
+        let p_stock = temp.path().join("stock.toml");
+        std::fs::write(
+            &p_stock,
+            format!(
+                "{base_toml}\n[capabilities.answer.preparation]\nmax_attempts_per_work = 3\n\
+                 [capabilities.answer.preparation.answer_loop]\nenabled = true\npitch_count = 1\nmax_sharpen_rounds = 0\n"
+            ),
+        )
+        .unwrap();
+        let c_stock = Config::load(&p_stock).unwrap();
+        let mut c_omitted_3 = c_omitted.clone();
+        c_omitted_3
+            .capabilities
+            .answer
+            .preparation
+            .max_attempts_per_work = 3.into();
+
+        assert!(c_omitted.effective_answer_loop().is_none());
+        assert!(c_disabled.effective_answer_loop().is_none());
+        assert!(c_stock.effective_answer_loop().is_none());
+        assert_eq!(
+            c_omitted.revision().unwrap(),
+            c_disabled.revision().unwrap()
+        );
+        assert_eq!(
+            c_omitted.lane_revision(LaneId::Answer).unwrap(),
+            c_disabled.lane_revision(LaneId::Answer).unwrap()
+        );
+        assert_eq!(
+            c_omitted.producer_revision(LaneId::Answer).unwrap(),
+            c_disabled.producer_revision(LaneId::Answer).unwrap()
+        );
+        assert_eq!(c_omitted_3.revision().unwrap(), c_stock.revision().unwrap());
+        assert_eq!(
+            c_omitted_3.lane_revision(LaneId::Answer).unwrap(),
+            c_stock.lane_revision(LaneId::Answer).unwrap()
+        );
+        assert_eq!(
+            c_omitted_3.producer_revision(LaneId::Answer).unwrap(),
+            c_stock.producer_revision(LaneId::Answer).unwrap()
+        );
+        let p_stock_override = temp.path().join("stock-override.toml");
+        std::fs::write(
+            &p_stock_override,
+            format!(
+                "{base_toml}\n[capabilities.answer.preparation]\nmax_attempts_per_work = 3\n\
+                 [capabilities.answer.preparation.answer_loop]\nenabled = true\npitch_count = 1\nmax_sharpen_rounds = 0\n\
+                 [capabilities.answer.preparation.answer_loop.pitch_model]\nharness = \"hermes\"\nexecutable = \"/bin/echo\"\nmodel = \"openai/other\"\nreasoning = \"high\"\n"
+            ),
+        )
+        .unwrap();
+        assert!(Config::load(&p_stock_override).is_err());
+    }
+
+    #[test]
+    fn answerloop_validation_bounds_ceilings_and_diagnostic_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = temp.path().join("core.md");
+        let rubric = temp.path().join("rubric.md");
+        let big = temp.path().join("big.md");
+        std::fs::write(&core, "Answer the supplied task.").unwrap();
+        std::fs::write(&rubric, "Prefer accuracy over fluff.").unwrap();
+        std::fs::write(&big, "x".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES + 1)).unwrap();
+
+        let make_cfg = |prep: &str, al: &str| {
+            let path = temp.path().join("cfg.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "state_dir = {}\n[network]\nbase_url = \"http://127.0.0.1:8080\"\nchain = \"poa-test\"\n\
+                     [capabilities.answer]\nmode = \"read_only\"\n\
+                     [capabilities.answer.model]\nharness = \"hermes\"\nexecutable = \"hermes\"\nmodel = \"openai/test\"\nreasoning = \"high\"\ncore_guidance_file = {}\n\
+                     [capabilities.answer.preparation]\n{prep}\n\
+                     [capabilities.answer.preparation.answer_loop]\n{al}\n",
+                    serde_json::to_string(&temp.path().join("state").display().to_string()).unwrap(),
+                    serde_json::to_string(&core.display().to_string()).unwrap(),
+                ),
+            )
+            .unwrap();
+            Config::load(&path)
+        };
+
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 2",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 33",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1"
+            )
+            .is_err()
+        );
+        let valid = make_cfg(
+            "max_attempts_per_work = 32",
+            &format!(
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nrun_timeout_seconds = 600\nrubric_file = {}",
+                serde_json::to_string(&rubric.display().to_string()).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(valid.effective_answer_loop().is_some());
+        assert!(
+            valid
+                .capabilities
+                .answer
+                .preparation
+                .answer_loop
+                .as_ref()
+                .unwrap()
+                .rubric
+                .contains("Prefer accuracy")
+        );
+
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                &format!(
+                    "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nrubric_file = {}",
+                    serde_json::to_string(&big.display().to_string()).unwrap()
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nrun_timeout_seconds = 10"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 0\nmax_sharpen_rounds = 1"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 9\nmax_sharpen_rounds = 1"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 7"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nmaterial_retention_days = 0"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nmaterial_retention_days = 366"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nmaterial_max_runs = 9"
+            )
+            .is_err()
+        );
+
+        let mut judge_9 = valid.clone();
+        judge_9.capabilities.judge.preparation.max_attempts_per_work = 9.into();
+        assert!(judge_9.validate().is_err());
+
+        let serialized_json = serde_json::to_string(&valid).unwrap();
+        assert!(!serialized_json.contains("Prefer accuracy"));
+        let reparsed: Config = toml::from_str(&toml::to_string(&valid).unwrap()).unwrap();
+        assert_eq!(
+            reparsed
+                .capabilities
+                .answer
+                .preparation
+                .answer_loop
+                .as_ref()
+                .unwrap()
+                .pitch_count,
+            2
+        );
     }
 }

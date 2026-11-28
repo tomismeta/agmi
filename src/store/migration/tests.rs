@@ -2020,7 +2020,10 @@ fn upgrade_marker4_and_source3_preflight_do_not_require_or_change_the_future_pau
                 UpgradeKind::Conversion
             }
         );
-        assert_eq!(inspected.journal_format, Some(if current { 4 } else { 3 }));
+        assert_eq!(
+            inspected.journal_format,
+            Some(if current { CURRENT_JOURNAL_FORMAT } else { 3 })
+        );
         assert_eq!(inspected.paused, Some(false));
         validate_upgrade_proposal(&fixture.path, &json!({})).unwrap();
         assert_eq!(
@@ -2091,11 +2094,11 @@ fn upgrade_pending_discovery_preserves_canonical_target_token_and_prerequisites_
         let before = upgrade_inspection_evidence(&fixture);
         let inspected = inspect_upgrade(&fixture.path).unwrap();
         assert_eq!(inspected.kind, UpgradeKind::Pending);
-        assert_eq!(inspected.journal_format, Some(4));
+        assert_eq!(inspected.journal_format, Some(CURRENT_JOURNAL_FORMAT));
         let pending = inspected.pending.unwrap();
         assert_eq!(pending, status(&fixture.config.state_dir).unwrap());
         assert_eq!(pending["token"], proposal["token"]);
-        assert_eq!(pending["target_journal_format"], 4);
+        assert_eq!(pending["target_journal_format"], CURRENT_JOURNAL_FORMAT);
         assert_eq!(pending["recovery_supported"], true);
         assert_eq!(pending["recovery_prerequisite"].is_string(), pre_gate);
         assert!(pending.get("candidate_toml").is_none());
@@ -2423,4 +2426,117 @@ fn runtime_policy_publishes_local_process_identity_without_external_probes() {
                 .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         )
     );
+}
+
+#[test]
+fn format4_to_5_migration_preserves_lane_control_gates_and_creates_answerloop_tables() {
+    // Build a realistic format-4 journal by migrating from format-3 and setting
+    // control.version = 4 + removing AnswerLoop tables (authentic pre-AnswerLoop state).
+    let fixture = current_upgrade_fixture();
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS answerloop_material;
+         DROP TABLE IF EXISTS answerloop_slot;
+         DROP TABLE IF EXISTS answerloop_run;
+         UPDATE control SET version=4, paused=0 WHERE singleton=1;
+         UPDATE lane_control SET paused=1, control_revision=5 WHERE lane='judge';",
+    )
+    .unwrap();
+    let lane_control_before: Vec<(String, i64, i64, i64, i64)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT lane,paused,control_revision,gate_device,gate_inode FROM lane_control ORDER BY lane",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let ops_before: Vec<(i64, String, String, String)> = {
+        let mut stmt = db
+            .prepare("SELECT id,kind,work_key,state FROM operations ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    drop(db);
+
+    let inspected = inspect_upgrade(&fixture.path).unwrap();
+    assert_eq!(inspected.kind, UpgradeKind::Conversion);
+    assert_eq!(inspected.journal_format, Some(4));
+    assert_eq!(inspected.paused, Some(false));
+    assert_eq!(
+        automatic_upgrade(&fixture.path).unwrap(),
+        AutomaticUpgrade::Preserving
+    );
+
+    // Durable global pause is required before conversion preview/apply (just like updater cutover).
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    db.execute("UPDATE control SET paused=1 WHERE singleton=1", [])
+        .unwrap();
+    drop(db);
+
+    let proposal = preview(&fixture.path, &json!({})).unwrap();
+    assert!(proposal["token"].as_str().is_some());
+    apply(
+        &fixture.path,
+        &proposal["request"],
+        proposal["token"].as_str().unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    let (version, paused): (i64, i64) = db
+        .query_row(
+            "SELECT version,paused FROM control WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(version, CURRENT_JOURNAL_FORMAT);
+    assert_eq!(paused, 1);
+    assert!(table_exists(&db, "answerloop_run").unwrap());
+    assert!(table_exists(&db, "answerloop_slot").unwrap());
+    assert!(table_exists(&db, "answerloop_material").unwrap());
+    let lane_control_after: Vec<(String, i64, i64, i64, i64)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT lane,paused,control_revision,gate_device,gate_inode FROM lane_control ORDER BY lane",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    assert_eq!(lane_control_after, lane_control_before);
+    let ops_after: Vec<(i64, String, String, String)> = {
+        let mut stmt = db
+            .prepare("SELECT id,kind,work_key,state FROM operations ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(ops_after, ops_before);
+    drop(db);
+
+    let config = Config::load(&fixture.path).unwrap();
+    let _ro = Store::read_only(&config).unwrap().unwrap();
+    let (_lock, _rw) = AccountLock::acquire(&config).unwrap();
 }

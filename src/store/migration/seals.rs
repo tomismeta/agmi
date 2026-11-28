@@ -50,7 +50,7 @@ pub(super) fn target(token: &str, sealed: &Value) -> Result<i64> {
             .context("invalid sealed target journal format")?
     };
     ensure!(
-        historical || target == CURRENT_JOURNAL_FORMAT,
+        historical || matches!(target, 4 | CURRENT_JOURNAL_FORMAT),
         "unsupported sealed target journal format; matching migration implementation required"
     );
     let source = sealed["snapshot"]["source_schema"].as_i64();
@@ -145,7 +145,10 @@ pub(super) fn target(token: &str, sealed: &Value) -> Result<i64> {
             (source, branch),
             (Some(1), "initial_adoption")
                 | (Some(2), "legacy_adoption" | "established_authority")
-                | (Some(3 | CURRENT_JOURNAL_FORMAT), "established_authority")
+                | (
+                    Some(3 | 4 | CURRENT_JOURNAL_FORMAT),
+                    "established_authority"
+                )
         ),
         "sealed source authority branch mismatch"
     );
@@ -293,7 +296,7 @@ pub(super) fn prepare_storage(db: &Connection) -> Result<()> {
     ensure!(phase == "complete", MigrationError::Pending);
     let sealed: Value = serde_json::from_str(&raw)?;
     ensure!(
-        matches!(target(&token, &sealed)?, 3 | CURRENT_JOURNAL_FORMAT),
+        matches!(target(&token, &sealed)?, 3 | 4 | CURRENT_JOURNAL_FORMAT),
         "unsupported predecessor target"
     );
     db.execute(

@@ -1540,11 +1540,11 @@ mod native {
         ensure!(
             candidate == CURRENT_JOURNAL_FORMAT
                 && if migration_only {
-                    stopped && matches!(installed, 2 | 3)
+                    stopped && matches!(installed, 2..=4)
                 } else {
                     installed == CURRENT_JOURNAL_FORMAT
                 },
-            "journal crossing requires explicit stopped format2/3-to-current migration-only activation; downgrades are forbidden"
+            "journal crossing requires explicit stopped format2/3/4-to-current migration-only activation; downgrades are forbidden"
         );
         Ok(())
     }
@@ -2456,9 +2456,9 @@ mod native {
                                     &fs::read_to_string(release.join("MANIFEST"))?,
                                     "journal_schema"
                                 )?,
-                                "2" | "3"
+                                "2" | "3" | "4"
                             ),
-                            "migration-only requires a retained format2 or format3 release"
+                            "migration-only requires a retained format2, format3 or format4 release"
                         );
                         retained_binary = release.join("agmi");
                         retained_binary.as_path()
@@ -2553,7 +2553,7 @@ mod native {
                     if self.maintenance() {
                         (1..=CURRENT_JOURNAL_FORMAT).contains(&format)
                     } else if self.migration_only {
-                        matches!(format, 1..=3)
+                        matches!(format, 1..=4)
                     } else {
                         complete && format == CURRENT_JOURNAL_FORMAT
                     },

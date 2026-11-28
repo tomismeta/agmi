@@ -28,6 +28,39 @@ pub(crate) struct ModelRetryAssessment {
     pub blocker: Option<&'static str>,
 }
 
+#[allow(dead_code)] // Temporary during Deliverable #1 before runtime wiring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExcludedReservation {
+    #[default]
+    None,
+    NativeOperation(i64),
+    AnswerLoopSlot(i64),
+    AnswerLoopRun(i64),
+}
+
+impl ExcludedReservation {
+    fn native_op(self) -> Option<i64> {
+        match self {
+            Self::NativeOperation(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn loop_slot(self) -> Option<i64> {
+        match self {
+            Self::AnswerLoopSlot(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn loop_run(self) -> Option<i64> {
+        match self {
+            Self::AnswerLoopRun(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ModelRetryFacts {
     total: u64,
@@ -41,15 +74,18 @@ impl Store {
         db: &Connection,
         kind: LaneId,
         key: &str,
-        excluding_reservation: Option<i64>,
+        excluding_reservation: ExcludedReservation,
     ) -> Result<ModelRetryFacts> {
         // The work-key index bounds this scan to one logical work item. Immutable
         // native completion is authoritative, not mutable diagnostic evidence or
-        // scheduling state. Legacy incomplete attempts remain possibly running.
+        // scheduling state. AnswerLoop parent rows are excluded from legacy native
+        // counts (their per-slot charges live in `answerloop_slot`), while their
+        // `next_at` cooldown backoff is preserved alongside native rows.
         Ok(db.query_row(
-            "WITH attempts AS (
+            "WITH all_ops AS (
                 SELECT o.id,o.state,o.next_at,o.payload,o.job_id,o.txid,
                     e.model_attempt,
+                    EXISTS(SELECT 1 FROM answerloop_run r WHERE r.operation_id=o.id) AS is_loop_parent,
                     json_extract(e.model_attempt,'$.completion.execution') AS execution,
                     json_extract(e.model_attempt,'$.launch') AS launch,
                     CASE WHEN e.model_attempt IS NULL THEN
@@ -63,28 +99,61 @@ impl Store {
                     WHERE l.operation_id=o.id AND l.payload_reused=1)
                 AND NOT (e.model_attempt IS NULL AND
                     json_extract(o.request,'$.local_abstention') IS NOT NULL)
-            ), classified AS (
+            ), native_classified AS (
                 SELECT *,CASE WHEN execution IN ('not_started','completed') THEN execution
                     WHEN execution IS NOT NULL THEN 'unknown'
                     ELSE COALESCE(legacy_execution,
                         CASE WHEN launch IS NOT NULL THEN 'unknown' ELSE 'not_started' END) END AS certainty
-                FROM attempts
+                FROM all_ops WHERE is_loop_parent=0
+            ), loop_slots AS (
+                SELECT
+                    CASE
+                        WHEN s.execution IN ('not_started','completed','unknown') THEN s.execution
+                        WHEN s.execution='reserved' AND s.launch_at IS NOT NULL THEN 'unknown'
+                        ELSE 'not_started'
+                    END AS certainty,
+                    (s.execution='reserved' AND s.launch_at IS NULL
+                        AND (?4 IS NULL OR s.id!=?4)) AS is_reserved
+                FROM answerloop_slot s
+                JOIN answerloop_run r ON r.operation_id=s.operation_id
+                WHERE ?1='answer' AND r.work_key=?2 COLLATE NOCASE
+            ), active_runs AS (
+                SELECT COUNT(*) AS count
+                FROM answerloop_run r
+                WHERE ?1='answer' AND r.work_key=?2 COLLATE NOCASE AND r.status='active'
+                  AND NOT EXISTS(SELECT 1 FROM answerloop_slot s
+                                 WHERE s.operation_id=r.operation_id AND s.execution='reserved')
+                  AND (?5 IS NULL OR r.operation_id!=?5)
+                  AND (?4 IS NULL OR NOT EXISTS(SELECT 1 FROM answerloop_slot s
+                                                WHERE s.id=?4 AND s.operation_id=r.operation_id))
             ) SELECT
-                COALESCE(SUM(certainty!='not_started'),0),
-                COALESCE(SUM(certainty='unknown'),0),
-                COALESCE(SUM(model_attempt IS NOT NULL AND execution IS NULL AND launch IS NULL
-                    AND state='generating' AND (?3 IS NULL OR id!=?3)),0),
-                COALESCE(MAX(CASE WHEN payload IS NULL AND job_id IS NULL AND txid IS NULL
+                COALESCE((SELECT SUM(certainty!='not_started') FROM native_classified),0)
+                  + COALESCE((SELECT SUM(certainty!='not_started') FROM loop_slots),0),
+                COALESCE((SELECT SUM(certainty='unknown') FROM native_classified),0)
+                  + COALESCE((SELECT SUM(certainty='unknown') FROM loop_slots),0),
+                COALESCE((SELECT SUM(model_attempt IS NOT NULL AND execution IS NULL AND launch IS NULL
+                    AND state='generating' AND (?3 IS NULL OR id!=?3)) FROM native_classified),0)
+                  + COALESCE((SELECT SUM(is_reserved) FROM loop_slots),0)
+                  + (SELECT count FROM active_runs),
+                COALESCE((SELECT MAX(CASE WHEN payload IS NULL AND job_id IS NULL AND txid IS NULL
                     AND state IN ('rejected','model_unknown','superseded_model_unknown','retry_model',
-                        'prelaunch_failed','discarded','abandoned_model') THEN next_at ELSE 0 END),0)
-            FROM classified",
-            params![kind.as_str(), key, excluding_reservation],
-            |row| Ok(ModelRetryFacts {
-                total: row.get(0)?,
-                unresolved: row.get(1)?,
-                reserved: row.get(2)?,
-                next_at: row.get(3)?,
-            }),
+                        'prelaunch_failed','discarded','abandoned_model') THEN next_at ELSE 0 END)
+                    FROM all_ops),0)",
+            params![
+                kind.as_str(),
+                key,
+                excluding_reservation.native_op(),
+                excluding_reservation.loop_slot(),
+                excluding_reservation.loop_run(),
+            ],
+            |row| {
+                Ok(ModelRetryFacts {
+                    total: row.get(0)?,
+                    unresolved: row.get(1)?,
+                    reserved: row.get(2)?,
+                    next_at: row.get(3)?,
+                })
+            },
         )?)
     }
 
@@ -94,7 +163,7 @@ impl Store {
         key: &str,
         preparation: Preparation,
         at: i64,
-        excluding_reservation: Option<i64>,
+        excluding_reservation: ExcludedReservation,
     ) -> Result<ModelRetryAssessment> {
         let facts = Self::model_retry_facts_in(db, kind, key, excluding_reservation)?;
         let blocker = if !preparation
@@ -134,7 +203,7 @@ impl Store {
         config: &Config,
         at: i64,
     ) -> Result<ModelRetryAssessment> {
-        Self::model_retry_assessment_in(&self.db, kind, key, config, at, None)
+        Self::model_retry_assessment_in(&self.db, kind, key, config, at, ExcludedReservation::None)
     }
 
     pub(super) fn model_retry_assessment_in(
@@ -143,7 +212,7 @@ impl Store {
         key: &str,
         config: &Config,
         at: i64,
-        excluding_reservation: Option<i64>,
+        excluding_reservation: ExcludedReservation,
     ) -> Result<ModelRetryAssessment> {
         Self::assess_model_retry_in(
             db,
@@ -165,7 +234,7 @@ impl Store {
         key: &str,
         config: &Config,
         at: i64,
-        excluding_reservation: Option<i64>,
+        excluding_reservation: ExcludedReservation,
         policy: &Value,
     ) -> Result<ModelRetryAssessment> {
         let mut preparation = config
@@ -192,13 +261,13 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn model_budget_used(&self, kind: LaneId, key: &str) -> Result<u32> {
-        let facts = Self::model_retry_facts_in(&self.db, kind, key, None)?;
+        let facts = Self::model_retry_facts_in(&self.db, kind, key, ExcludedReservation::None)?;
         Ok(u32::try_from(facts.total.saturating_add(facts.reserved)).unwrap_or(u32::MAX))
     }
 
     #[cfg(test)]
     pub(crate) fn model_retry_not_before(&self, kind: LaneId, key: &str) -> Result<i64> {
-        Ok(Self::model_retry_facts_in(&self.db, kind, key, None)?.next_at)
+        Ok(Self::model_retry_facts_in(&self.db, kind, key, ExcludedReservation::None)?.next_at)
     }
 
     pub(crate) fn retry_models(&mut self, config: &Config) -> Result<()> {
@@ -333,7 +402,7 @@ impl Store {
                             entry.key(),
                             config,
                             at,
-                            None,
+                            ExcludedReservation::None,
                         )?
                         .retry_eligible;
                         *entry.insert(eligible)

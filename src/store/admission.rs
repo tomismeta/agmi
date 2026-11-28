@@ -175,6 +175,12 @@ impl Store {
         if !Self::validate_admission_in(&tx, config, account, lane_guard, stamp, None)? {
             return Ok(None);
         }
+        if let Some((original, true)) = retry
+            && lane == LaneId::Answer
+            && !Self::verify_answerloop_origin_in(&tx, config, original.id, None)?
+        {
+            return Ok(None);
+        }
         let id = Self::begin_linked_in(
             &tx,
             lane,
@@ -414,6 +420,12 @@ impl Store {
             }
             if Self::challenge_contradicts_ready_in(db, op, candidate.stamp)? {
                 exclusions[index] = Some("challenge_observation_changed");
+                continue;
+            }
+            if op.kind == LaneId::Answer
+                && !Self::verify_answerloop_origin_in(db, config, op.id, op.payload.as_ref())?
+            {
+                exclusions[index] = Some("answerloop_origin_retired");
                 continue;
             }
             if Self::risk_decision_at(db, config, op, cutoff)?.is_none() {

@@ -8,6 +8,7 @@
 //! for installation, configuration, and upgrades.
 
 pub mod admin;
+pub(crate) mod answerloop;
 pub mod capability;
 pub mod config;
 pub mod doctor;

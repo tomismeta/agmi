@@ -410,12 +410,13 @@ impl WorkTiming {
     fn issue(&self, work: &Value, at: i64) -> Option<&'static str> {
         match work["state"].as_str() {
             Some("unknown") => None,
-            Some("generating") => (model_overdue(work, at, self.poll, self.model) == Some(true))
-                .then_some(if model_awaiting_admission(work) {
-                    "pending_model_execution_expired"
-                } else {
-                    "model_work_overdue"
-                }),
+            Some("generating" | "loop_active") => (model_overdue(work, at, self.poll, self.model)
+                == Some(true))
+            .then_some(if model_awaiting_admission(work) {
+                "pending_model_execution_expired"
+            } else {
+                "model_work_overdue"
+            }),
             Some("dispatching")
                 if work["http_deadline"].as_i64().map_or(
                     age(&work["updated_at"], at).is_some_and(|seconds| {
@@ -625,7 +626,7 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         let timing = work["kind"]
             .as_str()
             .and_then(|lane| work_timing(status, lane, options));
-        if work["state"] == "generating"
+        if matches!(work["state"].as_str(), Some("generating" | "loop_active"))
             && let Some(timing) = timing.as_ref()
             && model_overdue(work, at, timing.poll, timing.model).is_none()
         {
@@ -693,7 +694,10 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         .as_array()
         .into_iter()
         .flatten()
-        .any(|row| row["state"] == "generating" && row["count"].as_u64().unwrap_or(0) > 0);
+        .any(|row| {
+            matches!(row["state"].as_str(), Some("generating" | "loop_active"))
+                && row["count"].as_u64().unwrap_or(0) > 0
+        });
     let admission = status["admission_blocked"].as_bool();
     // Final readiness is reduced only after required component findings are known.
     if admission == Some(true) && options.expect_participation {
@@ -2183,6 +2187,7 @@ fn current_work(status: &Value, lane: &str) -> bool {
                     work["state"].as_str(),
                     Some(
                         "unknown"
+                            | "loop_active"
                             | "generating"
                             | "generated"
                             | "prepared"
@@ -2761,7 +2766,7 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                         break;
                     }
                     let timely = match pending["state"].as_str() {
-                        Some("generating") => {
+                        Some("generating" | "loop_active") => {
                             timing.as_ref().and_then(|timing| {
                                 model_overdue(pending, at, timing.poll, timing.model)
                             }) == Some(false)
@@ -2855,8 +2860,10 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                 pending["kind"] == name && pending["nonblocking_for_fresh_work"] != true
             })
         {
-            if pending["state"] == "generating"
-                && let Some(timing) = timing.as_ref()
+            if matches!(
+                pending["state"].as_str(),
+                Some("generating" | "loop_active")
+            ) && let Some(timing) = timing.as_ref()
                 && model_overdue(pending, at, timing.poll, timing.model).is_none()
             {
                 finding = (

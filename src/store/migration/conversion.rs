@@ -1,17 +1,23 @@
 use super::*;
 
-pub(super) fn add_current_state(db: &Connection, gates: &LaneGateSet) -> Result<()> {
+pub(super) fn add_current_state(db: &Connection, source: i64, gates: &LaneGateSet) -> Result<()> {
     initialize_schema(db)?;
     super::super::schema::add_current_columns(db)?;
-    initialize_lane_state(db, gates)?;
+    if source < 4 {
+        initialize_lane_state(db, gates)?;
+    }
     Ok(())
 }
 
 pub(super) fn validate_source(db: &Connection, version: i64) -> Result<()> {
-    ensure!(
-        !table_exists(db, "lane_control")?,
-        "legacy journal contains current lane authority; hybrid format requires explicit recovery"
-    );
+    if version < 4 {
+        ensure!(
+            !table_exists(db, "lane_control")?,
+            "legacy journal contains current lane authority; hybrid format requires explicit recovery"
+        );
+    } else {
+        validate_required_lane_state(db)?;
+    }
     if version == 3 {
         // These were mandatory format3 tables. Sparse historical schedule rows
         // are not lane authority; only the new format provisions a required set.

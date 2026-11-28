@@ -273,8 +273,16 @@ impl Store {
         if !Self::validate_admission_in(&tx, config, account, lane_guard, stamp, None)? {
             return Ok(None);
         }
-        if !Self::model_retry_admission_in(&tx, lane, key, config, now(), None, policy)?
-            .retry_eligible
+        if !Self::model_retry_admission_in(
+            &tx,
+            lane,
+            key,
+            config,
+            now(),
+            crate::store::model_retry::ExcludedReservation::None,
+            policy,
+        )?
+        .retry_eligible
         {
             return Ok(None);
         }
@@ -395,7 +403,7 @@ impl Store {
             &key,
             config,
             admitted_at,
-            Some(binding.operation_id),
+            crate::store::model_retry::ExcludedReservation::NativeOperation(binding.operation_id),
             &policy,
         )?
         .retry_eligible
@@ -656,8 +664,16 @@ impl Store {
         if !generation_current
             || !matches!(
                 state.as_str(),
-                "generating" | "generated" | "prepared" | "retry"
+                "loop_active" | "generating" | "generated" | "prepared" | "retry"
             )
+        {
+            return Ok(false);
+        }
+        if state == "loop_active" {
+            return Self::answerloop_run_active_in(db, config, binding.operation_id);
+        }
+        if binding.lane_id == LaneId::Answer
+            && !Self::verify_answerloop_origin_in(db, config, binding.operation_id, None)?
         {
             return Ok(false);
         }
@@ -670,6 +686,11 @@ impl Store {
                 != Some(config.producer_revision(binding.lane_id)?.as_str())
         {
             return Ok(false);
+        }
+        if binding.lane_id == LaneId::Answer
+            && Self::is_answerloop_operation_in(db, binding.operation_id)?
+        {
+            return Self::verify_answerloop_origin_in(db, config, binding.operation_id, None);
         }
         let Some((_, record)) = read_attempt_in(db, binding.operation_id)? else {
             // Legacy producers have no immutable input/route proof.
@@ -743,6 +764,7 @@ impl Store {
             });
             replace_attempt_in(db, id, &previous, &record)?;
         }
+        Self::recover_interrupted_answerloop_in(db)?;
         Ok(())
     }
 }

@@ -579,7 +579,7 @@ pub(crate) fn inspect_upgrade(path: &Path) -> Result<UpgradeInspection> {
         if global {
             matches!(version, 1 | 2)
         } else {
-            matches!(version, 3 | CURRENT_JOURNAL_FORMAT)
+            matches!(version, 3 | 4 | CURRENT_JOURNAL_FORMAT)
         },
         "configuration shape does not match the supported source journal format"
     );
@@ -709,7 +709,7 @@ pub(crate) fn validate_upgrade_proposal(path: &Path, input: &Value) -> Result<()
 }
 
 fn inspect_source_authority(config: &Config, db: &Connection, version: i64) -> Result<()> {
-    if version == CURRENT_JOURNAL_FORMAT {
+    if version >= 4 {
         validate_required_lane_state(db)?;
     } else {
         conversion::validate_source(db, version)?;
@@ -740,11 +740,11 @@ fn inspect_source_authority(config: &Config, db: &Connection, version: i64) -> R
                 "journal binding continuity mismatch"
             );
             let writer = lock_path(config, "writer")?;
-            if version == CURRENT_JOURNAL_FORMAT || binding.writer_inode.is_some() {
+            if version >= 4 || binding.writer_inode.is_some() {
                 binding.check_writer(&writer, &fs::symlink_metadata(&writer)?)?;
             }
             let admission = lock_path(config, "admission")?;
-            if version == CURRENT_JOURNAL_FORMAT || binding.admission_inode.is_some() {
+            if version >= 4 || binding.admission_inode.is_some() {
                 binding.check_admission(&admission, &fs::symlink_metadata(&admission)?)?;
             } else if version == 3 {
                 // Format3 preview requires this existing gate, but may anchor it later.
@@ -942,7 +942,10 @@ fn snapshot(
         let sealed: Value = serde_json::from_str(&raw)?;
         ensure!(
             phase == "complete"
-                && matches!(seals::target(&token, &sealed)?, 3 | CURRENT_JOURNAL_FORMAT),
+                && matches!(
+                    seals::target(&token, &sealed)?,
+                    3 | 4 | CURRENT_JOURNAL_FORMAT
+                ),
             "only a completed supported predecessor may be superseded"
         );
         result["predecessor"] = json!({"phase":phase,"token":token,"sealed_raw":raw});
@@ -967,7 +970,7 @@ fn snapshot(
             "per-lane conversion requires an explicit durable global pause before preview"
         );
     }
-    if version == CURRENT_JOURNAL_FORMAT {
+    if version >= 4 {
         validate_required_lane_state(db)?;
     } else {
         conversion::validate_source(db, version)?;
@@ -1095,7 +1098,7 @@ fn preview_value(
             state.get("source_schema").is_none()
                 || matches!(
                     state["source_schema"].as_i64(),
-                    Some(3 | CURRENT_JOURNAL_FORMAT)
+                    Some(3 | 4 | CURRENT_JOURNAL_FORMAT)
                 )
         },
         "configuration shape does not match the supported source journal format"
@@ -1179,7 +1182,10 @@ pub fn apply(
         let initial = preview_value(&path, &p, input, Some(db), &locks)?;
         approved(&initial, expected_token, accept_risk_change)?;
         locks.lanes = Some(
-            if initial["snapshot"]["source_schema"] == CURRENT_JOURNAL_FORMAT {
+            if initial["snapshot"]["source_schema"]
+                .as_i64()
+                .is_some_and(|v| v >= 4)
+            {
                 open_required_lane_gates(&p.config, db, &locks.admission, &locks.writer)?
             } else {
                 provision_lane_gates(
@@ -1241,7 +1247,7 @@ fn seal_conversion(
         conversion::convert(db, &p.config, &preview["snapshot"])?;
     }
     if source < CURRENT_JOURNAL_FORMAT {
-        conversion::add_current_state(db, gates)?;
+        conversion::add_current_state(db, source, gates)?;
         db.execute(
             "UPDATE control SET version=?1 WHERE singleton=1",
             [CURRENT_JOURNAL_FORMAT],
@@ -1685,7 +1691,7 @@ fn finish(
         json!({"phase":"complete","token":token,"target_journal_format":target,
         "further_migration_required":target != CURRENT_JOURNAL_FORMAT || toml::from_str::<toml::Value>(new)?.get("schema_version").is_some(),
         "recovery_prerequisite":authority_prerequisite(target, &sealed),
-        "paused":if s["source_schema"] == CURRENT_JOURNAL_FORMAT { s["paused"].clone() } else { json!(true) },"generation":sealed["sealed_generation"],"participation_resumed":false}),
+        "paused":if s["source_schema"].as_i64().is_some_and(|v| v >= 4) { s["paused"].clone() } else { json!(true) },"generation":sealed["sealed_generation"],"participation_resumed":false}),
     )
 }
 /// Explicit state location keeps recovery available when the installed config conflicts.

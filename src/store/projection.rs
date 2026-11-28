@@ -852,9 +852,17 @@ impl Store {
                 "operation_outcomes":outcomes,"correctness":"not_verified","payment":"not_verified","finality":"not_verified"});
         }
         let mut statement = self.db.prepare(
-            "SELECT o.kind,json_extract(e.model_attempt,'$.completion.outcome'),COUNT(*)
-             FROM operation_evidence e JOIN operations o ON o.id=e.operation_id
-             WHERE e.model_attempt IS NOT NULL GROUP BY o.kind,json_extract(e.model_attempt,'$.completion.outcome')")?;
+            "SELECT lane,outcome,SUM(count) FROM (
+                SELECT o.kind AS lane,json_extract(e.model_attempt,'$.completion.outcome') AS outcome,COUNT(*) AS count
+                FROM operation_evidence e JOIN operations o ON o.id=e.operation_id
+                WHERE e.model_attempt IS NOT NULL
+                GROUP BY o.kind,json_extract(e.model_attempt,'$.completion.outcome')
+                UNION ALL
+                SELECT 'answer' AS lane,s.outcome AS outcome,COUNT(*) AS count
+                FROM answerloop_slot s
+                GROUP BY s.outcome
+             ) GROUP BY lane,outcome",
+        )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let lane: String = row.get(0)?;
@@ -1115,8 +1123,8 @@ impl Store {
             } = context;
             let epoch = scope.epoch;
             let mut candidates = self.db.prepare("SELECT id,state,request ->> '$.solver.epoch',work_key FROM operations WHERE kind=?1
-                AND state IN ('generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed','model_unknown')
-                ORDER BY CASE WHEN state IN ('generating','generated','prepared','retry','dispatching') THEN 0 ELSE 1 END,id DESC")?;
+                AND state IN ('loop_active','generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed','model_unknown')
+                ORDER BY CASE WHEN state IN ('loop_active','generating','generated','prepared','retry','dispatching') THEN 0 ELSE 1 END,id DESC")?;
             let mut candidates = candidates.query([kind.as_str()])?;
             let mut id = None;
             while let Some(candidate) = candidates.next()? {
@@ -1218,7 +1226,7 @@ impl Store {
             if let Some(op) = &op {
                 next = Some(op.next_at.max(backoff.next_at).max(now()));
                 match op.state.as_str() {
-                    "generating" => {
+                    "generating" | "loop_active" => {
                         let pending:bool=self.db.query_row("SELECT COALESCE(json_extract(evidence,'$.state')='awaiting_admission',0)
                             FROM operation_evidence WHERE operation_id=?1",[op.id],|r|r.get(0)).optional()?.unwrap_or(false);
                         phase = if pending {
@@ -1419,7 +1427,7 @@ impl Store {
                      FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
                      WHERE o.kind=?1 AND (?2 IS NULL OR o.request ->> '$.solver.epoch' = ?2)
                      AND (?3 IS NULL OR o.work_key=?3)
-                     AND (e.model_attempt IS NOT NULL OR o.state IN ('model_unknown','superseded_model_unknown','abandoned_model','retry_model','prelaunch_failed','rejected'))
+                     AND (e.model_attempt IS NOT NULL OR EXISTS(SELECT 1 FROM answerloop_run r WHERE r.operation_id=o.id) OR o.state IN ('loop_active','model_unknown','superseded_model_unknown','abandoned_model','retry_model','prelaunch_failed','rejected'))
                      ORDER BY o.id DESC LIMIT 1",
                     params![kind.as_str(),answer_epoch,work_key],
                     |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()
@@ -1772,7 +1780,7 @@ impl Store {
                 AND missing.resource=o.id || ':' || o.binding_revision
                 AND missing.operation_id=o.id AND missing.binding_revision=o.binding_revision
                 AND missing.retired=0 AND missing.status=404 AND ?1
-            WHERE o.state IN ('generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed') ORDER BY o.id")?;
+            WHERE o.state IN ('loop_active','generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed') ORDER BY o.id")?;
         let mut rows = statement.query([reads_truncated])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
@@ -1887,7 +1895,7 @@ impl Store {
             }
             if matches!(
                 state.as_str(),
-                "generating" | "generated" | "prepared" | "retry"
+                "loop_active" | "generating" | "generated" | "prepared" | "retry"
             ) {
                 let mut captured = entry.clone();
                 if let Some(policy) = &captured_policy {

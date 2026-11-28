@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod accounting;
 mod admission;
+pub(crate) mod answerloop;
 mod lane_control;
 mod model_attempt;
 mod model_retry;
@@ -39,6 +40,8 @@ pub(crate) use reads::{
     DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey, ReconciliationPass,
 };
 use schema::initialize_schema;
+#[cfg(test)]
+mod answerloop_tests;
 #[cfg(test)]
 mod atomic_tests;
 #[cfg(test)]
@@ -1086,7 +1089,8 @@ struct WaitEvidence {
 impl WaitEvidence {
     fn projection(&self, state: &str, effect_since: Option<i64>, current: i64) -> Value {
         let valid = |at: Option<i64>| at.filter(|at| *at >= 0 && *at <= current);
-        let generating = valid(self.generating).filter(|_| state == "generating");
+        let generating =
+            valid(self.generating).filter(|_| matches!(state, "generating" | "loop_active"));
         let captured = valid(self.captured).filter(|_| {
             matches!(state, "generated" | "prepared")
                 && self.dispatch.is_none()
@@ -1800,7 +1804,7 @@ impl Store {
         // Retained unresolved native work stays busy independent of eligibility.
         let unresolved: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM operations WHERE state IN
-            ('generating','model_unknown','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed'))",
+            ('loop_active','generating','model_unknown','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed'))",
             [],
             |row| row.get(0),
         )?;
@@ -1829,8 +1833,15 @@ impl Store {
                 "judge" => LaneId::Judge,
                 _ => continue,
             };
-            if Self::model_retry_assessment_in(&self.db, lane, &key, config, at, None)?
-                .retry_eligible
+            if Self::model_retry_assessment_in(
+                &self.db,
+                lane,
+                &key,
+                config,
+                at,
+                model_retry::ExcludedReservation::None,
+            )?
+            .retry_eligible
             {
                 return Ok(true);
             }
@@ -1902,8 +1913,8 @@ impl Store {
         }))
     }
 
-    pub(crate) fn control(&self) -> Result<Control> {
-        Ok(self.db.query_row(
+    pub(super) fn control_in(conn: &Connection) -> Result<Control> {
+        Ok(conn.query_row(
             "SELECT paused,generation FROM control WHERE singleton=1",
             [],
             |row| {
@@ -1913,6 +1924,10 @@ impl Store {
                 })
             },
         )?)
+    }
+
+    pub(crate) fn control(&self) -> Result<Control> {
+        Self::control_in(&self.db)
     }
 
     pub(crate) fn set_paused(
@@ -2136,6 +2151,7 @@ impl Store {
         let (state, request) = intent;
         let event = match state {
             "generating" | "prepared" => state,
+            "loop_active" if kind == LaneId::Answer => "answerloop_started",
             "abstained" if kind == LaneId::Judge && retry.is_none() => {
                 "assignment_evidence_insufficient"
             }
@@ -2156,7 +2172,7 @@ impl Store {
         }
         let unresolved: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM operations WHERE kind=?1 AND state IN
-            ('generating','generated','prepared','retry'))",
+            ('loop_active','generating','generated','prepared','retry'))",
             [kind.as_str()],
             |row| row.get(0),
         )?;
@@ -2215,7 +2231,7 @@ impl Store {
             .filter(|(_, reuse)| *reuse)
             .map(|(original, _)| original.id);
         tx.execute("INSERT INTO operation_timing(operation_id,retry_not_before,generation_started_at,model_captured_at)
-            VALUES(?1,0,CASE WHEN ?2='generating' THEN ?3 END,
+            VALUES(?1,0,CASE WHEN ?2 IN ('generating','loop_active') THEN ?3 END,
                 (SELECT model_captured_at FROM operation_timing WHERE operation_id=?4))",
             params![id,state,now(),reused_model])?;
         Ok(id)
@@ -2622,7 +2638,7 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn pending(&self) -> Result<Option<Operation>> {
         let id: Option<i64> = self.db.query_row("SELECT id FROM operations WHERE state IN
-            ('generating','generated','prepared','dispatching','queued','unknown','included_pending','retry') ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?;
+            ('loop_active','generating','generated','prepared','dispatching','queued','unknown','included_pending','retry') ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?;
         match id {
             Some(id) => self.operation(id),
             None => Ok(None),
@@ -3145,7 +3161,7 @@ impl Store {
             .db
             .query_row(
                 "SELECT id FROM operations WHERE kind=?1 AND state IN
-            ('generating','generated','prepared','retry') ORDER BY id LIMIT 1",
+            ('loop_active','generating','generated','prepared','retry') ORDER BY id LIMIT 1",
                 [kind.as_str()],
                 |r| r.get(0),
             )
@@ -3679,7 +3695,7 @@ impl Store {
             "SELECT operation_id,code,at FROM
              (SELECT id,operation_id,code,at FROM events ORDER BY id DESC LIMIT 2000)
              WHERE operation_id IS NOT NULL AND code IN
-             ('generating','model_result_captured','submission_queued','job_pending','dispatch_intent')
+             ('generating','answerloop_started','model_result_captured','answerloop_winner_committed','submission_queued','job_pending','dispatch_intent')
              ORDER BY id DESC",
         )?;
         let mut rows = statement.query([])?;
@@ -3688,8 +3704,8 @@ impl Store {
             let entry = evidence.entry(row.get(0)?).or_default();
             let code = row.get_ref(1)?.as_str()?;
             let slot = match code {
-                "generating" => &mut entry.generating,
-                "model_result_captured" => &mut entry.captured,
+                "generating" | "answerloop_started" => &mut entry.generating,
+                "model_result_captured" | "answerloop_winner_committed" => &mut entry.captured,
                 "submission_queued" | "job_pending" => &mut entry.queued,
                 _ => &mut entry.dispatch,
             };
@@ -3699,7 +3715,7 @@ impl Store {
         }
         let mut statement = self.db.prepare("SELECT t.operation_id,t.generation_started_at,t.model_captured_at,t.queued_since,t.dispatch_started_at
             FROM operations o JOIN operation_timing t ON t.operation_id=o.id
-            WHERE o.state IN ('generating','generated','prepared','dispatching','queued','unknown','included_pending')")?;
+            WHERE o.state IN ('loop_active','generating','generated','prepared','dispatching','queued','unknown','included_pending')")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let entry = evidence.entry(row.get(0)?).or_default();
