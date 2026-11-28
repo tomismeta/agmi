@@ -929,10 +929,21 @@ fn read_credential(path: &Path) -> Result<HeaderValue> {
     }
     #[cfg(not(unix))]
     anyhow::bail!("private credential permission checks require a Unix platform");
-    let mut bytes = crate::fs_util::ScrubBytes(Vec::new());
-    file.take(4097)
-        .read_to_end(&mut bytes.0)
-        .map_err(|_| anyhow::anyhow!("cannot read credential file"))?;
+    let mut bytes = crate::fs_util::ScrubBytes::with_capacity(4097);
+    let mut limited = file.take(4097);
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|_| anyhow::anyhow!("cannot read credential file"))?;
+        if n == 0 {
+            break;
+        }
+        let room = 4097usize.saturating_sub(bytes.0.len());
+        let take = n.min(room);
+        bytes.0.extend_from_slice(&chunk[..take]);
+        crate::fs_util::wipe_bytes(&mut chunk[..n]);
+    }
     Ok(parse_credential(&bytes.0)?)
 }
 

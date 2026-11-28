@@ -249,6 +249,10 @@ artifact!(GradeArtifact);
 pub struct SelectArtifact {
     pub choice: crate::answerloop::SelectChoice,
     pub reason_code: crate::answerloop::SelectReasonCode,
+    pub grade_a: u8,
+    pub grade_b: u8,
+    pub preserves_rules_a: bool,
+    pub preserves_rules_b: bool,
     pub rationale: String,
     pub provider: String,
     pub model: String,
@@ -260,6 +264,10 @@ impl std::fmt::Debug for SelectArtifact {
         f.debug_struct("SelectArtifact")
             .field("choice", &self.choice)
             .field("reason_code", &self.reason_code)
+            .field("grade_a", &self.grade_a)
+            .field("grade_b", &self.grade_b)
+            .field("preserves_rules_a", &self.preserves_rules_a)
+            .field("preserves_rules_b", &self.preserves_rules_b)
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("run_id", &self.run_id)
@@ -788,6 +796,10 @@ mod tests {
         let valid_select = json!({
             "choice": "B",
             "reason_code": "stronger_mechanism",
+            "grade_a": 2,
+            "grade_b": 3,
+            "preserves_rules_a": true,
+            "preserves_rules_b": true,
             "rationale": "Candidate B explains the concrete causal mechanism clearly."
         })
         .to_string();
@@ -797,13 +809,25 @@ mod tests {
             sel.reason_code,
             crate::answerloop::SelectReasonCode::StrongerMechanism
         );
+        assert_eq!((sel.grade_a, sel.grade_b), (2, 3));
+        assert!(sel.preserves_rules_a && sel.preserves_rules_b);
 
-        // Unknown field, bad choice, or short rationale -> Completed/Invalid (`artifact_select_invalid`).
+        // Unknown field, bad choice, contradictory reason/grade/rule verdicts, or short rationale -> Completed/Invalid.
         for bad in [
-            r#"{"choice":"A","reason_code":"stronger_mechanism","rationale":"Valid length rationale text.","extra":1}"#,
-            r#"{"choice":"C","reason_code":"stronger_mechanism","rationale":"Valid length rationale text."}"#,
-            r#"{"choice":"A","reason_code":"made_up_reason","rationale":"Valid length rationale text."}"#,
-            r#"{"choice":"A","reason_code":"stronger_mechanism","rationale":"too short"}"#,
+            r#"{"choice":"A","reason_code":"stronger_mechanism","grade_a":3,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Valid length rationale text.","extra":1}"#,
+            r#"{"choice":"C","reason_code":"stronger_mechanism","grade_a":3,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Valid length rationale text."}"#,
+            r#"{"choice":"A","reason_code":"made_up_reason","grade_a":3,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Valid length rationale text."}"#,
+            r#"{"choice":"A","reason_code":"stronger_mechanism","grade_a":3,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"too short"}"#,
+            // Contradictory winner choice with insufficient_evidence or tie_equivalent.
+            r#"{"choice":"B","reason_code":"insufficient_evidence","grade_a":2,"grade_b":3,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Contradictory insufficient evidence verdict."}"#,
+            r#"{"choice":"A","reason_code":"tie_equivalent","grade_a":2,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Contradictory tie reason on winner choice."}"#,
+            // Contradictory tie with winner reason or unequal grades.
+            r#"{"choice":"tie","reason_code":"stronger_mechanism","grade_a":2,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Contradictory winner reason on tie choice."}"#,
+            r#"{"choice":"tie","reason_code":"tie_equivalent","grade_a":3,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Contradictory unequal grades on tie choice."}"#,
+            // Winner has lower grade or fails rule preservation, or grade out of 0..=3 range.
+            r#"{"choice":"B","reason_code":"stronger_mechanism","grade_a":3,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Winner has lower grade than loser."}"#,
+            r#"{"choice":"A","reason_code":"stronger_mechanism","grade_a":3,"grade_b":2,"preserves_rules_a":false,"preserves_rules_b":true,"rationale":"Winner dropped mandatory enforcement rule."}"#,
+            r#"{"choice":"A","reason_code":"stronger_mechanism","grade_a":4,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Grade exceeds MinePOA 0..=3 scale."}"#,
         ] {
             let err = validate_select_artifact(bad).err().unwrap();
             assert!(completed_artifact_invalid(&err), "{bad}");

@@ -395,25 +395,12 @@ fn identity_guard(
 }
 fn guidance_target(config_path: &Path, config: &Config, target: &Path) -> Result<PathBuf> {
     let target = absolute_target(target)?;
-    let credential = &config.network.credential_file;
-    let credential_target = if credential.as_os_str().is_empty() {
-        None
-    } else {
-        // A missing credential parent must not prevent local guidance setup.
-        // Existing symlink aliases still reserve their actual credential target.
-        Some(
-            fs::canonicalize(credential)
-                .ok()
-                .or_else(|| absolute_target(credential).ok())
-                .unwrap_or_else(|| crate::fs_util::canonicalize_existing_prefix(credential)),
-        )
-    };
-    // The whole journal directory is reserved, including SQLite companions and locks.
-    let state = crate::fs_util::canonicalize_existing_prefix(&config.state_dir);
-    if target == config_path
-        || credential_target.as_ref() == Some(&target)
-        || target.starts_with(state)
-    {
+    if crate::fs_util::is_reserved_target(
+        config_path,
+        &config.network.credential_file,
+        &config.state_dir,
+        &target,
+    ) {
         return Err(error(
             "admin_unsafe_target",
             "Guidance cannot target configuration, credentials or durable state files.",

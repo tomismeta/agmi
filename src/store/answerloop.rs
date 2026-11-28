@@ -224,6 +224,34 @@ impl Store {
         }))
     }
 
+    /// Follow `operation_links` (`payload_reused = 1` ONLY) back to the root origin
+    /// operation ID (failing closed if depth exceeds 64).
+    pub(crate) fn payload_origin_operation_id(&self, operation_id: i64) -> Result<i64> {
+        let root_id: i64 = self.db.query_row(
+            "WITH RECURSIVE chain(id, depth) AS (
+                SELECT ?1, 0
+                UNION ALL
+                SELECT l.retry_of, c.depth + 1
+                FROM chain c
+                JOIN operation_links l ON l.operation_id = c.id AND l.payload_reused = 1
+                WHERE c.depth < 64
+             )
+             SELECT id FROM chain ORDER BY depth DESC LIMIT 1",
+            [operation_id],
+            |row| row.get(0),
+        )?;
+        let truncated: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_links WHERE operation_id=?1 AND payload_reused=1)",
+            [root_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !truncated,
+            "payload_reused retry chain exceeded depth limit"
+        );
+        Ok(root_id)
+    }
+
     /// Follow `operation_links` (`payload_reused = 1` ONLY) back to the root origin.
     /// Fails closed (`Err`) if the chain exceeds depth 64 (or cycles) while still
     /// having another `payload_reused = 1` parent. Returns `Ok(Some(root_id))` if

@@ -59,22 +59,29 @@ pub fn credential_input(path: Option<&Path>, stdin: bool) -> Result<crate::fs_ut
 
 fn credential_input_inner(path: Option<&Path>, stdin: bool) -> Result<crate::fs_util::ScrubBytes> {
     if let Some(path) = path {
-        let bytes = crate::fs_util::ScrubBytes(
-            admin::read_optional(path, true)?.context("credential file is missing")?,
-        );
-        ensure!(bytes.0.len() <= 4096, "credential exceeds 4096 bytes");
+        let bytes = crate::fs_util::read_bounded_regular_scrubbed(path, 4096, true)
+            .map_err(|_| anyhow::anyhow!("cannot read bounded private credential file"))?;
         return Ok(bytes);
     }
     if !stdin {
         return prompt_credential();
     }
-    let mut bytes = crate::fs_util::ScrubBytes(Vec::new());
-    std::io::stdin()
-        .lock()
-        .take(4097)
-        .read_to_end(&mut bytes.0)
-        .context("cannot read credential from stdin")?;
-    ensure!(bytes.0.len() <= 4096, "credential exceeds 4096 bytes");
+    let mut bytes = crate::fs_util::ScrubBytes::with_capacity(4097);
+    let mut limited = std::io::stdin().lock().take(4097);
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = limited
+            .read(&mut chunk)
+            .context("cannot read credential from stdin")?;
+        if n == 0 {
+            break;
+        }
+        let room = 4097usize.saturating_sub(bytes.0.len());
+        let take = n.min(room);
+        bytes.0.extend_from_slice(&chunk[..take]);
+        crate::fs_util::wipe_bytes(&mut chunk[..n]);
+        ensure!(bytes.0.len() <= 4096, "credential exceeds 4096 bytes");
+    }
     Ok(bytes)
 }
 
@@ -157,7 +164,7 @@ fn hidden_line(prompt: &str) -> Result<crate::fs_util::ScrubBytes> {
     );
     terminal.file.write_all(prompt.as_bytes())?;
     terminal.file.flush()?;
-    let mut bytes = crate::fs_util::ScrubBytes(Vec::new());
+    let mut bytes = crate::fs_util::ScrubBytes::with_capacity(4097);
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(LifecycleError {

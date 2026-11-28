@@ -1218,7 +1218,7 @@ fn configuration_check_identifies_guidance_route_and_layer_without_private_value
     let mut config = agmi::config::Config::default();
     config.state_dir = dir.path().join("uncreated-state");
     config.network.address = "poa111111111111111111111111111111111".into();
-    config.network.credential_file = dir.path().join(marker);
+    config.network.credential_file = dir.path().join("credential.secret");
     for (kind, layer) in [
         ("answer", "core"),
         ("answer", "user"),

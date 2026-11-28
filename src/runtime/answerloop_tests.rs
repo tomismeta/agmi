@@ -66,10 +66,21 @@ elif kind == "select":
         if "Pitch draft 2" in text:
             return 2
         return 1
-    choice = "A" if rank(cand_a) > rank(cand_b) else ("B" if rank(cand_b) > rank(cand_a) else "tie")
+    ra = rank(cand_a)
+    rb = rank(cand_b)
+    if ra > rb:
+        choice, reason = "A", "stronger_mechanism"
+    elif rb > ra:
+        choice, reason = "B", "stronger_mechanism"
+    else:
+        choice, reason = "tie", "tie_equivalent"
     out = json.dumps({{
         "choice": choice,
-        "reason_code": "stronger_mechanism",
+        "reason_code": reason,
+        "grade_a": ra,
+        "grade_b": rb,
+        "preserves_rules_a": True,
+        "preserves_rules_b": True,
         "rationale": "Selected candidate provides stronger mechanism and clearer precision for the rubric.",
     }})
 else:
@@ -312,7 +323,7 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
         run_timeout_seconds: Some(300),
         ..AnswerLoopConfig::default()
     });
-    let (temp, mut host, _stop) = fixture_with(config);
+    let (temp, mut host, stop) = fixture_with(config);
     let counter = temp.path().join("calls.txt");
     let exe = write_fake_solver(temp.path(), &counter, None);
     host.ctx.config.capabilities.answer.model.executable = exe;
@@ -337,10 +348,23 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
         Arc::clone(&submit_count),
     );
 
-    tokio::time::timeout(Duration::from_secs(20), host.run_loop(true))
+    let stop_flag = Arc::clone(&submit_count);
+    let stopper = tokio::spawn(async move {
+        for _ in 0..400 {
+            if stop_flag.load(Ordering::SeqCst) >= 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = stop.send(true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(20), host.run_loop(false))
         .await
         .unwrap()
         .unwrap();
+    stopper.abort();
     server.abort();
 
     let calls: usize = std::fs::read_to_string(&counter)
@@ -675,5 +699,199 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
     assert!(
         !host.can_reuse_answer_payload(op_id).unwrap(),
         "re-enabling AnswerLoop must never revive a retired origin for payload reuse"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_once_refuses_fresh_multicall_run_and_dispatches_existing_winner() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(30),
+        run_timeout_seconds: Some(300),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
+
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_mock_minepoa(
+        listener,
+        host.ctx.config.network.address.clone(),
+        host.ctx.config.network.chain.clone(),
+        Arc::clone(&submitted),
+        Arc::clone(&submit_count),
+    );
+
+    // Part 1: Under `--once`, fresh multi-call AnswerLoop MUST NOT launch 5 calls (0 launches).
+    tokio::time::timeout(Duration::from_secs(10), host.run_loop(true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !counter.exists(),
+        "--once must never start a fresh multi-call AnswerLoop"
+    );
+    assert_eq!(submit_count.load(Ordering::SeqCst), 0);
+
+    // Part 2: Seed an already-committed AnswerLoop winner (`state = 'generated'`);
+    // `--once` MUST dispatch the already-authorized payload with 0 model launches.
+    let words = vec!["burn".to_owned()];
+    let fingerprint =
+        crate::store::digest(serde_json::to_vec(&(42u64, &words, 10usize, 200usize)).unwrap());
+    let work_key = format!("42:{fingerprint}");
+    let challenge = Challenge {
+        epoch: 42,
+        words,
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint,
+    };
+    let input = host
+        .ctx
+        .challenge_input(LaneId::Answer, &challenge)
+        .unwrap();
+    let req_val = serde_json::to_value(&input).unwrap();
+    let stamp = host.ctx.admission_stamp(LaneId::Answer).unwrap();
+    let (account, lane) = host.ctx.lane_gates(LaneId::Answer).unwrap().unwrap();
+    let policy = json!({
+        "model": &host.ctx.config.capabilities.answer.model,
+        "lane_revision": stamp.lane_config_revision,
+        "producer_revision": host.ctx.config.producer_revision(LaneId::Answer).unwrap(),
+    });
+    let (_op, binding) = host
+        .ctx
+        .store
+        .begin_answerloop_preparation(
+            &host.ctx.config,
+            &account,
+            &lane,
+            &stamp,
+            AnswerLoopRunDraft {
+                work_key: &work_key,
+                epoch: 42,
+                request: &req_val,
+                frozen_request_json: &serde_json::to_string(&req_val).unwrap(),
+                core_guidance: "Answer concisely.",
+                user_guidance: "",
+                sharpen_guidance: crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
+                select_guidance: crate::answerloop::BUNDLED_SELECT_GUIDANCE,
+                rubric: crate::answerloop::BUNDLED_RUBRIC,
+                policy: &policy,
+                retry: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let s0 = host
+        .ctx
+        .store
+        .reserve_answerloop_slot(
+            &host.ctx.config,
+            &account,
+            &lane,
+            &stamp,
+            &binding,
+            AnswerLoopSlotReservation {
+                slot_index: 0,
+                stage: Stage::Pitch,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: None,
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{}",
+                invocation_id: "inv-once-precommitted",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        host.ctx
+            .store
+            .admit_answerloop_slot_launch(
+                &host.ctx.config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                s0,
+                now() + 60,
+            )
+            .unwrap()
+    );
+    host.ctx
+        .store
+        .finish_answerloop_slot(
+            &host.ctx.config,
+            &binding,
+            AnswerLoopSlotOutcome {
+                slot_id: s0,
+                observed_route_json: None,
+                execution: SlotExecution::Completed,
+                outcome: SlotOutcome::Captured,
+                decision: Some(SlotDecision::CandidateValid),
+                reason_code: "ok",
+                draft_answer: Some("Pre-committed AnswerLoop winner explains burn cleanly."),
+                select_rationale: None,
+            },
+        )
+        .unwrap();
+    host.ctx
+        .store
+        .commit_answerloop_winner(
+            &host.ctx.config,
+            &binding,
+            s0,
+            StopReason::PlanCompleted,
+            &json!({"provider":"answerloop"}),
+        )
+        .unwrap();
+    drop(lane);
+    drop(account);
+
+    tokio::time::timeout(Duration::from_secs(10), host.run_loop(true))
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    assert!(
+        !counter.exists(),
+        "--once must still launch 0 model calls when dispatching existing winner"
+    );
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        submitted.lock().unwrap().as_slice(),
+        ["Pre-committed AnswerLoop winner explains burn cleanly."]
     );
 }

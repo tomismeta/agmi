@@ -15,6 +15,12 @@ pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
 /// Owned sensitive byte buffer that scrubs its storage on drop via `zeroize`.
 pub struct ScrubBytes(pub Vec<u8>);
 
+impl ScrubBytes {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+}
+
 impl std::ops::Deref for ScrubBytes {
     type Target = [u8];
     fn deref(&self) -> &Self::Target {
@@ -89,14 +95,61 @@ pub fn read_bounded_regular(
     if metadata.len() > max_bytes as u64 {
         return Err(RegularReadError::TooLarge);
     }
-    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(max_bytes));
+    let mut bytes = Vec::with_capacity(max_bytes.saturating_add(1));
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| RegularReadError::Io)?;
     if bytes.len() > max_bytes {
+        wipe_bytes(&mut bytes);
         return Err(RegularReadError::TooLarge);
     }
     Ok(bytes)
+}
+
+/// Open and read a sensitive regular file into a preallocated `ScrubBytes` buffer
+/// without reallocation so intermediate copies are never left unwiped on the heap.
+pub(crate) fn read_bounded_regular_scrubbed(
+    path: &Path,
+    max_bytes: usize,
+    require_private: bool,
+) -> Result<ScrubBytes, RegularReadError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => validate_regular_metadata(&metadata, require_private)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(RegularReadError::NotFound);
+        }
+        Err(_) => return Err(RegularReadError::Io),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path).map_err(map_open_error)?;
+    let metadata = file.metadata().map_err(|_| RegularReadError::Io)?;
+    validate_regular_metadata(&metadata, require_private)?;
+    if metadata.len() > max_bytes as u64 {
+        return Err(RegularReadError::TooLarge);
+    }
+    let mut buf = ScrubBytes::with_capacity(max_bytes.saturating_add(1));
+    let mut limited = file.take((max_bytes + 1) as u64);
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = limited.read(&mut chunk).map_err(|_| RegularReadError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let room = max_bytes.saturating_add(1).saturating_sub(buf.0.len());
+        let take = n.min(room);
+        buf.0.extend_from_slice(&chunk[..take]);
+        wipe_bytes(&mut chunk[..n]);
+        if buf.0.len() > max_bytes {
+            return Err(RegularReadError::TooLarge);
+        }
+    }
+    Ok(buf)
 }
 
 /// Read a bounded, non-private shared regular file (such as a system-installed
@@ -121,11 +174,12 @@ pub(crate) fn read_bounded_shared(
     if metadata.len() > max_bytes as u64 {
         return Err(RegularReadError::TooLarge);
     }
-    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(max_bytes));
+    let mut bytes = Vec::with_capacity(max_bytes.saturating_add(1));
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| RegularReadError::Io)?;
     if bytes.len() > max_bytes {
+        wipe_bytes(&mut bytes);
         return Err(RegularReadError::TooLarge);
     }
     Ok(bytes)
@@ -196,6 +250,111 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], prefix: &str) -> io::Resul
     fs::rename(&guard.0, path)?;
     sync_directory(parent)?;
     Ok(())
+}
+
+/// Atomically publish a new private 0600 file WITHOUT replacing any existing file.
+/// Fails with `ErrorKind::AlreadyExists` if `path` already exists (including symlinks).
+pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8], prefix: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (guard, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let name = parent.join(format!(".{prefix}-{}-{serial}.tmp", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        match options.open(&name) {
+            Ok(file) => break (TempGuard(name), file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    // POSIX link(2) atomically binds `path` iff it does not exist, never overwriting.
+    fs::hard_link(&guard.0, path)?;
+    drop(guard);
+    sync_directory(parent)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Shared reserved-target policy for guidance, rubric, and simulation output paths.
+/// Rejects `config_path`, `credential_file`, and anything inside `state_dir` using BOTH
+/// canonical path comparison AND OS file/directory identity (`dev`, `ino`), protecting
+/// against symlinks, hardlinks, and case-insensitive volumes (e.g. macOS APFS).
+pub(crate) fn is_reserved_target(
+    config_path: &Path,
+    credential_file: &Path,
+    state_dir: &Path,
+    target: &Path,
+) -> bool {
+    let resolved_target = canonicalize_existing_prefix(target);
+    let resolved_config = canonicalize_existing_prefix(config_path);
+    let resolved_state = canonicalize_existing_prefix(state_dir);
+    let resolved_cred = (!credential_file.as_os_str().is_empty()).then(|| {
+        fs::canonicalize(credential_file)
+            .unwrap_or_else(|_| canonicalize_existing_prefix(credential_file))
+    });
+    if resolved_target == resolved_config
+        || resolved_cred.as_ref() == Some(&resolved_target)
+        || resolved_target.starts_with(&resolved_state)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let config_id = file_identity(config_path).or_else(|| file_identity(&resolved_config));
+        let cred_id = (!credential_file.as_os_str().is_empty()).then(|| {
+            file_identity(credential_file)
+                .or_else(|| resolved_cred.as_deref().and_then(file_identity))
+        });
+        let cred_id = cred_id.flatten();
+        let state_id = file_identity(state_dir).or_else(|| file_identity(&resolved_state));
+
+        let target_ids = [
+            file_identity(target),
+            file_identity(&resolved_target),
+            fs::symlink_metadata(target).ok().map(|meta| {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            }),
+        ];
+        for tid in target_ids.into_iter().flatten() {
+            if config_id == Some(tid) || cred_id == Some(tid) || state_id == Some(tid) {
+                return true;
+            }
+        }
+        // Walk ancestors of both raw and resolved target paths so non-existent children
+        // under case-folded or hardlinked aliases of `state_dir` are also rejected.
+        if let Some(sid) = state_id {
+            for base in [target, resolved_target.as_path()] {
+                for ancestor in base.ancestors() {
+                    if ancestor.as_os_str().is_empty() {
+                        break;
+                    }
+                    if file_identity(ancestor) == Some(sid) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Resolve symlinks component-by-component before collapsing `..` (including missing tails),
@@ -348,5 +507,54 @@ mod tests {
         let mut buf = b"pk_secret_value".to_vec();
         wipe_bytes(&mut buf);
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn atomic_write_new_never_replaces_and_reserved_target_matches_inode_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report.json");
+        atomic_write_new(&report, b"first", "test").unwrap();
+        assert_eq!(fs::read(&report).unwrap(), b"first");
+        let err = atomic_write_new(&report, b"second", "test").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&report).unwrap(), b"first");
+
+        let config = dir.path().join("config.toml");
+        let cred = dir.path().join("credential.txt");
+        let state = dir.path().join("state");
+        fs::write(&config, "").unwrap();
+        fs::write(&cred, "pk_secret").unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        assert!(is_reserved_target(&config, &cred, &state, &cred));
+        assert!(is_reserved_target(
+            &config,
+            &cred,
+            &state,
+            &state.join("nested/file.json")
+        ));
+        #[cfg(unix)]
+        {
+            // Hardlink alias to credential has a different path string but identical (dev, ino).
+            let hard = dir.path().join("innocent-looking.md");
+            fs::hard_link(&cred, &hard).unwrap();
+            assert!(is_reserved_target(&config, &cred, &state, &hard));
+
+            // On case-insensitive volumes (e.g. macOS APFS), differently-cased aliases share
+            // the same (dev, ino) and must also be rejected for both files and state_dir children.
+            let upper_cred = dir.path().join("CREDENTIAL.TXT");
+            if fs::metadata(&upper_cred).is_ok() {
+                assert!(is_reserved_target(&config, &cred, &state, &upper_cred));
+            }
+            let upper_state = dir.path().join("STATE");
+            if fs::metadata(&upper_state).is_ok() {
+                assert!(is_reserved_target(
+                    &config,
+                    &cred,
+                    &state,
+                    &upper_state.join("future-report.json")
+                ));
+            }
+        }
     }
 }

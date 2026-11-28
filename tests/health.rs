@@ -2777,3 +2777,75 @@ fn compact_diagnostics_preserves_canonical_work_fields_and_strips_private_extras
     assert_eq!(finding["binding_revision"], 7);
     assert!(finding.get("private_extra").is_none());
 }
+
+#[test]
+fn compact_diagnostics_keeps_prerequisite_with_authorized_command_and_updates_list_truncation() {
+    use serde_json::json;
+
+    let filler = "x".repeat(400);
+    let prereq = json!({
+        "kind": "instruction",
+        "authorization_required": false,
+        "disposition": "inspect",
+        "message": "Inspect evidence and stop the controller before running recover-model."
+    });
+    let recover = json!({
+        "kind": "command",
+        "authorization_required": true,
+        "disposition": "recover",
+        "argv": ["agmi", "recover-model", "--operation", "42"]
+    });
+    let mut report = json!({
+        "healthy": false,
+        "attention_required": true,
+        "effective_capabilities": { "answer": { "padding": filler.repeat(30) } },
+        "work": {
+            "answer": {
+                "next_actions": [prereq.clone(), recover.clone()],
+                "findings": {
+                    "items": [
+                        {"target": "lane", "state": "unknown", "reason": "a"},
+                        {"target": "lane", "state": "unknown", "reason": "b"},
+                        {"target": "lane", "state": "unknown", "reason": "c"}
+                    ],
+                    "truncated": false
+                }
+            }
+        }
+    });
+    agmi::health::compact_diagnostics(&mut report);
+    let actions = report["work"]["answer"]["next_actions"].as_array().unwrap();
+    // Prerequisite instruction MUST NOT be dropped while its authorization_required command remains.
+    let has_recover = actions.iter().any(|a| a["authorization_required"] == true);
+    let has_prereq = actions.iter().any(|a| a == &prereq);
+    assert!(has_recover && has_prereq, "actions={actions:?}");
+
+    // Under extreme budget pressure where bound() truncates findings.items to <=2,
+    // findings.truncated MUST be updated to true.
+    let mut dense = json!({
+        "healthy": false,
+        "issues": vec![filler.clone(); 64],
+        "warnings": vec![filler.clone(); 64],
+        "diagnostics": vec![json!({"code": filler, "message": filler, "next_actions": [prereq, recover]}); 32],
+        "work": {
+            "answer": {
+                "findings": {
+                    "items": [
+                        {"target": "lane", "state": "unknown", "reason": filler},
+                        {"target": "lane", "state": "unknown", "reason": filler},
+                        {"target": "lane", "state": "unknown", "reason": filler}
+                    ],
+                    "truncated": false
+                }
+            }
+        }
+    });
+    agmi::health::compact_diagnostics(&mut dense);
+    if let Some(findings) = dense["work"]["answer"].get("findings")
+        && findings["items"]
+            .as_array()
+            .is_some_and(|rows| rows.len() < 3)
+    {
+        assert_eq!(findings["truncated"], true);
+    }
+}

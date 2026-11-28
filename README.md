@@ -38,9 +38,10 @@ Download `agmi-<tag>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the
 verify and install:
 
 ```sh
-sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf agmi-*-x86_64-unknown-linux-musl.tar.gz agmi
-install -Dm0755 agmi "$HOME/.local/bin/agmi"
+ARCHIVE="agmi-<tag>-x86_64-unknown-linux-musl.tar.gz"
+grep -F "  $ARCHIVE" SHA256SUMS | sha256sum --strict -c - \
+  && tar -xzf "$ARCHIVE" agmi \
+  && install -Dm0755 agmi "$HOME/.local/bin/agmi"
 ```
 
 Add `~/.local/bin` to your `PATH`. Checksums verify integrity under GitHub
@@ -122,9 +123,11 @@ binary and register `agmi.service` and `agmi-health.timer`, then
 
 **AnswerLoop** is an optional, default-off multi-step answer preparation loop
 (`Pitch` -> `Select` -> `Sharpen` -> `Select`) that refines candidate answers
-before committing a single winning draft for submission. When disabled, `agmi`
-preserves exact native single-shot behavior with zero extra inference calls or
-SQLite writes.
+before committing a single winning draft for submission. On a journal where
+AnswerLoop has never been enabled, `agmi` preserves exact native single-shot
+behavior with zero extra inference calls or AnswerLoop SQLite writes; disabling
+a previously enabled loop intentionally retires any unsent winners and lets
+retained loop material expire cleanly.
 
 - **Preview offline (read-only, never submits to MinePOA):**
   ```sh

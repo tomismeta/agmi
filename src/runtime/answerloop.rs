@@ -1,7 +1,7 @@
 use super::*;
 use crate::answerloop::{
-    LoopDirective, PresentationOrder, SlotDecision, SlotExecution, SlotOutcome, Stage, StopReason,
-    derive_incumbent, next_directive,
+    LoopDirective, PresentationOrder, SelectVerdict, SlotDecision, SlotExecution, SlotOutcome,
+    Stage, StopReason, derive_incumbent, next_directive,
 };
 use crate::config::EffectiveAnswerLoop;
 use crate::runtime::answer::AnswerLoopInputMatch;
@@ -45,6 +45,7 @@ struct ActiveSlot {
     slot_id: i64,
     stage: Stage,
     presentation_order: Option<PresentationOrder>,
+    require_strict_upgrade: bool,
     request_digest: String,
     flight: SlotFlight,
     pending: Option<PendingLaunch>,
@@ -144,7 +145,11 @@ impl AnswerLoopSlot {
         observation: &Observation,
     ) -> Result<bool> {
         let kind = LaneId::Answer;
-        if self.run.is_some()
+        // Never start a fresh multi-call AnswerLoop under `--once`: the single-shot
+        // command spend allowance is at most one model call per lane. Already-authorized
+        // reconciliation and dispatch continue unaffected.
+        if host.once.is_some()
+            || self.run.is_some()
             || !host.model_allowed(kind)
             || !host.active(kind)?
             || host.store.preparation(kind)?.is_some()
@@ -261,9 +266,6 @@ impl AnswerLoopSlot {
         };
         drop(lane);
         drop(account);
-        if let Some(plan) = host.once.as_mut() {
-            plan.lane_mut(kind).model = false;
-        }
         let run_rec = host
             .store
             .answerloop_run(op.id)?
@@ -466,6 +468,7 @@ impl AnswerLoopSlot {
                             incumbent_slot_id: None,
                             challenger_slot_id: None,
                             presentation_order: None,
+                            require_strict_upgrade: false,
                         },
                     )?;
                     if started_async {
@@ -487,6 +490,7 @@ impl AnswerLoopSlot {
                             incumbent_slot_id: Some(parent_slot_id),
                             challenger_slot_id: None,
                             presentation_order: None,
+                            require_strict_upgrade: false,
                         },
                     )?;
                     if started_async {
@@ -500,6 +504,9 @@ impl AnswerLoopSlot {
                     challenger_slot_id,
                     presentation_order,
                 } => {
+                    let require_strict_upgrade = slots
+                        .iter()
+                        .any(|s| s.id == challenger_slot_id && s.stage == Stage::Sharpen);
                     let started_async = self.start_slot(
                         host,
                         SlotPlan {
@@ -510,6 +517,7 @@ impl AnswerLoopSlot {
                             incumbent_slot_id: Some(incumbent_slot_id),
                             challenger_slot_id: Some(challenger_slot_id),
                             presentation_order: Some(presentation_order),
+                            require_strict_upgrade,
                         },
                     )?;
                     if started_async {
@@ -678,6 +686,10 @@ impl AnswerLoopSlot {
     /// finished synchronously and was immediately recorded so the caller can re-evaluate.
     fn start_slot(&mut self, host: &mut HostContext, plan: SlotPlan) -> Result<bool> {
         let kind = LaneId::Answer;
+        // Defense in depth: never launch AnswerLoop model slots under `--once`.
+        if host.once.is_some() {
+            return Ok(true);
+        }
         if !host.permit_current()? {
             host.start_identity(kind)?;
             return Ok(true);
@@ -764,6 +776,7 @@ impl AnswerLoopSlot {
             slot_id,
             stage: plan.stage,
             presentation_order: plan.presentation_order,
+            require_strict_upgrade: plan.require_strict_upgrade,
             request_digest,
             flight: SlotFlight::Admitting,
             pending: None,
@@ -1318,7 +1331,17 @@ impl AnswerLoopSlot {
                         observed_provider = Some(sel.provider);
                         observed_model = Some(sel.model);
                         observed_run_id = Some(sel.run_id);
-                        let (dec, rsn) = order.resolve_choice(sel.choice, sel.reason_code);
+                        let (dec, rsn) = order.resolve_verdict(
+                            SelectVerdict {
+                                choice: sel.choice,
+                                reason_code: sel.reason_code,
+                                grade_a: sel.grade_a,
+                                grade_b: sel.grade_b,
+                                preserves_rules_a: sel.preserves_rules_a,
+                                preserves_rules_b: sel.preserves_rules_b,
+                            },
+                            slot.require_strict_upgrade,
+                        );
                         select_rationale = Some(sel.rationale);
                         (
                             SlotExecution::Completed,
@@ -1431,6 +1454,7 @@ struct SlotPlan {
     incumbent_slot_id: Option<i64>,
     challenger_slot_id: Option<i64>,
     presentation_order: Option<PresentationOrder>,
+    require_strict_upgrade: bool,
 }
 
 impl HostContext {

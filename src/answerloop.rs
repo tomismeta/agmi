@@ -153,6 +153,16 @@ pub(crate) enum PresentationOrder {
     ChallengerFirst,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectVerdict {
+    pub(crate) choice: SelectChoice,
+    pub(crate) reason_code: SelectReasonCode,
+    pub(crate) grade_a: u8,
+    pub(crate) grade_b: u8,
+    pub(crate) preserves_rules_a: bool,
+    pub(crate) preserves_rules_b: bool,
+}
+
 impl PresentationOrder {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -161,24 +171,64 @@ impl PresentationOrder {
         }
     }
 
-    /// Map a raw pairwise `Select` choice (`"A"`, `"B"`, `"tie"`) into a canonical
-    /// `(SlotDecision, &'static str)` relative to incumbent vs challenger.
-    pub(crate) fn resolve_choice(
+    /// Map a validated pairwise `Select` verdict into `(SlotDecision, &'static str)`
+    /// relative to incumbent vs challenger.
+    ///
+    /// When `require_strict_upgrade` is `true` (Sharpen promotion), the challenger is
+    /// promoted ONLY when it preserves rules AND achieves a strictly higher local rubric
+    /// grade than the incumbent (`challenger_grade > incumbent_grade`). Contradictory
+    /// reasons or rule-losing challengers never promote.
+    pub(crate) fn resolve_verdict(
         self,
-        choice: SelectChoice,
-        model_reason: SelectReasonCode,
+        verdict: SelectVerdict,
+        require_strict_upgrade: bool,
     ) -> (SlotDecision, &'static str) {
-        match choice {
-            SelectChoice::Tie => (SlotDecision::KeepIncumbent, "incumbent_kept_tie"),
-            SelectChoice::A => match self {
-                Self::IncumbentFirst => (SlotDecision::KeepIncumbent, model_reason.as_str()),
-                Self::ChallengerFirst => (SlotDecision::PromoteChallenger, model_reason.as_str()),
-            },
-            SelectChoice::B => match self {
-                Self::IncumbentFirst => (SlotDecision::PromoteChallenger, model_reason.as_str()),
-                Self::ChallengerFirst => (SlotDecision::KeepIncumbent, model_reason.as_str()),
-            },
+        let reason_is_tie = matches!(
+            verdict.reason_code,
+            SelectReasonCode::TieEquivalent | SelectReasonCode::InsufficientEvidence
+        );
+        if verdict.choice == SelectChoice::Tie {
+            return (SlotDecision::KeepIncumbent, "incumbent_kept_tie");
         }
+        if reason_is_tie {
+            return (
+                SlotDecision::KeepIncumbent,
+                "incumbent_kept_contradictory_reason",
+            );
+        }
+        let (incumbent_grade, challenger_grade, challenger_preserves) = match self {
+            Self::IncumbentFirst => (verdict.grade_a, verdict.grade_b, verdict.preserves_rules_b),
+            Self::ChallengerFirst => (verdict.grade_b, verdict.grade_a, verdict.preserves_rules_a),
+        };
+        let picks_challenger = matches!(
+            (self, verdict.choice),
+            (Self::IncumbentFirst, SelectChoice::B) | (Self::ChallengerFirst, SelectChoice::A)
+        );
+        if !picks_challenger {
+            return (SlotDecision::KeepIncumbent, verdict.reason_code.as_str());
+        }
+        if !challenger_preserves {
+            return (
+                SlotDecision::KeepIncumbent,
+                "incumbent_kept_rules_not_preserved",
+            );
+        }
+        if require_strict_upgrade && challenger_grade <= incumbent_grade {
+            return (
+                SlotDecision::KeepIncumbent,
+                "incumbent_kept_no_grade_improvement",
+            );
+        }
+        if challenger_grade < incumbent_grade {
+            return (
+                SlotDecision::KeepIncumbent,
+                "incumbent_kept_lower_grade_challenger",
+            );
+        }
+        (
+            SlotDecision::PromoteChallenger,
+            verdict.reason_code.as_str(),
+        )
     }
 }
 
@@ -739,20 +789,119 @@ mod tests {
     }
 
     #[test]
-    fn pairwise_presentation_order_maps_ties_to_incumbent_and_flips_ab() {
+    fn pairwise_presentation_order_enforces_symmetry_strict_upgrade_and_contradiction_guards() {
+        let tie = SelectVerdict {
+            choice: SelectChoice::Tie,
+            reason_code: SelectReasonCode::TieEquivalent,
+            grade_a: 2,
+            grade_b: 2,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        };
         assert_eq!(
-            PresentationOrder::IncumbentFirst
-                .resolve_choice(SelectChoice::Tie, SelectReasonCode::TieEquivalent),
+            PresentationOrder::IncumbentFirst.resolve_verdict(tie, true),
             (SlotDecision::KeepIncumbent, "incumbent_kept_tie")
         );
         assert_eq!(
-            PresentationOrder::ChallengerFirst
-                .resolve_choice(SelectChoice::A, SelectReasonCode::StrongerMechanism),
+            PresentationOrder::ChallengerFirst.resolve_verdict(tie, true),
+            (SlotDecision::KeepIncumbent, "incumbent_kept_tie")
+        );
+
+        // Contradictory winner choice with insufficient_evidence never promotes in either order.
+        for (order, choice) in [
+            (PresentationOrder::IncumbentFirst, SelectChoice::B),
+            (PresentationOrder::ChallengerFirst, SelectChoice::A),
+        ] {
+            let contradictory = SelectVerdict {
+                choice,
+                reason_code: SelectReasonCode::InsufficientEvidence,
+                grade_a: 2,
+                grade_b: 2,
+                preserves_rules_a: true,
+                preserves_rules_b: true,
+            };
+            assert_eq!(
+                order.resolve_verdict(contradictory, false),
+                (
+                    SlotDecision::KeepIncumbent,
+                    "incumbent_kept_contradictory_reason"
+                )
+            );
+        }
+
+        // Sharpen promotion requires strictly higher grade AND rules preserved in both orders.
+        let equal_grade_a_wins = SelectVerdict {
+            choice: SelectChoice::A,
+            reason_code: SelectReasonCode::StrongerMechanism,
+            grade_a: 2,
+            grade_b: 2,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        };
+        // Peer pitch select may promote on equal grade; sharpen select requires strict grade gain.
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.resolve_verdict(equal_grade_a_wins, false),
             (SlotDecision::PromoteChallenger, "stronger_mechanism")
         );
         assert_eq!(
-            PresentationOrder::IncumbentFirst
-                .resolve_choice(SelectChoice::A, SelectReasonCode::ClearerPrecision),
+            PresentationOrder::ChallengerFirst.resolve_verdict(equal_grade_a_wins, true),
+            (
+                SlotDecision::KeepIncumbent,
+                "incumbent_kept_no_grade_improvement"
+            )
+        );
+
+        // Rule-losing challenger never promotes even with a higher grade.
+        for (order, choice, pa, pb, ga, gb) in [
+            (
+                PresentationOrder::IncumbentFirst,
+                SelectChoice::B,
+                true,
+                false,
+                2,
+                3,
+            ),
+            (
+                PresentationOrder::ChallengerFirst,
+                SelectChoice::A,
+                false,
+                true,
+                3,
+                2,
+            ),
+        ] {
+            let rule_lost = SelectVerdict {
+                choice,
+                reason_code: SelectReasonCode::StrongerMechanism,
+                grade_a: ga,
+                grade_b: gb,
+                preserves_rules_a: pa,
+                preserves_rules_b: pb,
+            };
+            assert_eq!(
+                order.resolve_verdict(rule_lost, true),
+                (
+                    SlotDecision::KeepIncumbent,
+                    "incumbent_kept_rules_not_preserved"
+                )
+            );
+        }
+
+        // Strictly higher grade + rules preserved promotes challenger in both orders.
+        let strict_b = SelectVerdict {
+            choice: SelectChoice::B,
+            reason_code: SelectReasonCode::ClearerPrecision,
+            grade_a: 2,
+            grade_b: 3,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        };
+        assert_eq!(
+            PresentationOrder::IncumbentFirst.resolve_verdict(strict_b, true),
+            (SlotDecision::PromoteChallenger, "clearer_precision")
+        );
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.resolve_verdict(strict_b, true),
             (SlotDecision::KeepIncumbent, "clearer_precision")
         );
     }

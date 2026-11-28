@@ -531,11 +531,27 @@ impl Store {
                 );
             }
         }
-        let restrictions = if ops_by_id
-            .values()
-            .any(|(op, _, _)| op.job_id.is_some() || op.txid.is_some())
-        {
-            Some(reads::ReadRestrictionCache::load(&self.db, config)?)
+        let mut restriction_targets: Vec<String> = Vec::new();
+        for (op, _, _) in ops_by_id.values() {
+            if let Some(job_id) = op.job_id.as_deref()
+                && let Ok(key) = reads::ReadRestrictionCache::target_key(Endpoint::Job, job_id)
+            {
+                restriction_targets.push(key);
+            }
+            if let Some(txid) = op.txid.as_deref()
+                && let Ok(key) = reads::ReadRestrictionCache::target_key(Endpoint::Receipt, txid)
+            {
+                restriction_targets.push(key);
+            }
+        }
+        let restrictions = if !restriction_targets.is_empty() {
+            restriction_targets.sort();
+            restriction_targets.dedup();
+            Some(reads::ReadRestrictionCache::load_for_targets(
+                &self.db,
+                config,
+                &restriction_targets,
+            )?)
         } else {
             None
         };

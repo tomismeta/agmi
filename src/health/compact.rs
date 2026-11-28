@@ -874,35 +874,43 @@ pub fn compact_diagnostics(data: &mut Value) {
     let mut omitted = Vec::new();
     let mut fits = within_budget(&out);
     if !fits {
-        let keep_action = |item: &Value| {
-            item["kind"] != "instruction"
-                || item["authorization_required"] == true
-                || item["message"]
-                    == "Use --verbose to see the full command for this configuration."
+        let trim_action_list = |list: &mut Vec<Value>| -> bool {
+            let has_authorized = list
+                .iter()
+                .any(|item| item["authorization_required"] == true);
+            let before = list.len();
+            list.retain(|item| {
+                if item["kind"] != "instruction" {
+                    return true;
+                }
+                // Preserve prerequisite instructions alongside any authorization-required
+                // recovery command so an operator never sees e.g. `recover-model` without
+                // its inspect/stop-controller warning.
+                has_authorized
+                    || item["authorization_required"] == true
+                    || item["message"]
+                        == "Use --verbose to see the full command for this configuration."
+            });
+            list.len() != before
         };
         let mut trimmed_actions = false;
         if let Some(rows) = out["diagnostics"].as_array_mut() {
             for row in rows {
                 if let Some(list) = row["next_actions"].as_array_mut() {
-                    let before = list.len();
-                    list.retain(keep_action);
-                    if list.len() != before {
-                        trimmed_actions = true;
-                    }
+                    trimmed_actions |= trim_action_list(list);
                 }
             }
         }
         for lane in LANES {
             if let Some(list) = out["work"][lane]["next_actions"].as_array_mut() {
-                let before = list.len();
-                list.retain(keep_action);
-                if list.len() != before {
-                    trimmed_actions = true;
-                }
+                trimmed_actions |= trim_action_list(list);
             }
             if let Some(list) =
                 out["work"][lane]["background_recovery"]["next_actions"].as_array_mut()
                 && !list.is_empty()
+                && !list
+                    .iter()
+                    .any(|item| item["authorization_required"] == true)
             {
                 list.clear();
                 trimmed_actions = true;
@@ -1051,7 +1059,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         fits = within_budget(&out);
     }
     if !fits {
-        fn bound(value: &mut Value) {
+        fn bound(value: &mut Value) -> bool {
             match value {
                 Value::String(text) if text.len() > 64 => {
                     let mut end = 64;
@@ -1059,22 +1067,54 @@ pub fn compact_diagnostics(data: &mut Value) {
                         end -= 1;
                     }
                     text.truncate(end);
+                    false
                 }
                 Value::Object(object) if object.get("kind").is_some_and(|v| v == "command") => {
                     *value = verbose_command();
+                    false
                 }
                 Value::Array(rows) => {
-                    rows.truncate(2);
+                    let has_authorized = rows
+                        .iter()
+                        .any(|row| row.get("authorization_required") == Some(&Value::Bool(true)));
+                    let shortened = if has_authorized && rows.len() > 2 {
+                        // Never keep an authorization-required recovery command after
+                        // truncating away its prerequisite instruction: collapse the
+                        // entire action list to the verbose placeholder together.
+                        *rows = vec![verbose_command()];
+                        true
+                    } else if rows.len() > 2 {
+                        rows.truncate(2);
+                        true
+                    } else {
+                        false
+                    };
                     for row in rows {
                         bound(row);
                     }
+                    shortened
                 }
                 Value::Object(object) => {
-                    for child in object.values_mut() {
-                        bound(child);
+                    let mut child_list_shortened = false;
+                    for (key, child) in object.iter_mut() {
+                        if key != "truncated" && key != "details_truncated" && bound(child) {
+                            child_list_shortened = true;
+                        }
                     }
+                    if child_list_shortened {
+                        if object.get("truncated").is_some_and(Value::is_boolean) {
+                            object.insert("truncated".into(), json!(true));
+                        }
+                        if object
+                            .get("details_truncated")
+                            .is_some_and(Value::is_boolean)
+                        {
+                            object.insert("details_truncated".into(), json!(true));
+                        }
+                    }
+                    false
                 }
-                _ => {}
+                _ => false,
             }
         }
         bound(&mut out);

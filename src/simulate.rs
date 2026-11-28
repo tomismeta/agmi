@@ -6,8 +6,8 @@
 
 use crate::answerloop::{
     BUNDLED_RUBRIC, BUNDLED_SELECT_GUIDANCE, BUNDLED_SHARPEN_GUIDANCE, FrozenPlan, LoopDirective,
-    ObservedSlot, PresentationOrder, SlotDecision, SlotExecution, SlotOutcome, Stage,
-    deterministic_presentation_order, layer_stage_guidance, next_directive,
+    ObservedSlot, PresentationOrder, SelectChoice, SelectVerdict, SlotDecision, SlotExecution,
+    SlotOutcome, Stage, deterministic_presentation_order, layer_stage_guidance, next_directive,
 };
 use crate::capability::LaneId;
 use crate::config::{Config, Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, ModelConfig};
@@ -17,9 +17,9 @@ use crate::solver::contract::{
 };
 use crate::solver::{
     InferenceStart, PreflightCompletion, PreflightStart, SelectRequest, SharpenRequest,
-    SolverRequest, start_preflight,
+    SolverRequest, new_invocation_id, start_preflight,
 };
-use crate::store::{Store, now};
+use crate::store::{OperationState, Store, now};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -67,6 +67,55 @@ pub struct SimulateAnswerOptions {
     pub confirm: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoricalPayloadStatus {
+    None,
+    PreparedOnly,
+    PossiblySent,
+    ConfirmedSubmitted,
+}
+
+impl HistoricalPayloadStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PreparedOnly => "prepared_only",
+            Self::PossiblySent => "possibly_sent",
+            Self::ConfirmedSubmitted => "confirmed_submitted",
+        }
+    }
+
+    const fn baseline_label(self) -> &'static str {
+        match self {
+            Self::ConfirmedSubmitted => "historical_submitted",
+            Self::PossiblySent => "historical_possibly_sent",
+            Self::PreparedOnly | Self::None => "historical_prepared",
+        }
+    }
+
+    fn classify(op: &crate::store::Operation, has_answer: bool) -> Self {
+        if !has_answer {
+            return Self::None;
+        }
+        match OperationState::parse(&op.state) {
+            Some(
+                OperationState::Queued
+                | OperationState::IncludedPending
+                | OperationState::Confirmed
+                | OperationState::Completed
+                | OperationState::Final,
+            ) => Self::ConfirmedSubmitted,
+            Some(OperationState::Rejected | OperationState::Refused | OperationState::Expired)
+                if op.job_id.is_some() || op.txid.is_some() =>
+            {
+                Self::ConfirmedSubmitted
+            }
+            Some(OperationState::Dispatching | OperationState::Unknown) => Self::PossiblySent,
+            _ => Self::PreparedOnly,
+        }
+    }
+}
+
 struct ReconstructedInputs {
     operation_id: i64,
     work_key: String,
@@ -76,6 +125,7 @@ struct ReconstructedInputs {
     max_chars: usize,
     history: Vec<String>,
     submitted_answer: Option<String>,
+    payload_status: HistoricalPayloadStatus,
     historical_was_answerloop: bool,
     core_guidance: String,
     user_guidance: String,
@@ -86,6 +136,7 @@ struct ReconstructedInputs {
     pitch_count: u32,
     max_sharpen_rounds: u32,
     max_calls: u32,
+    budget_override: Option<Value>,
     slot_timeout_seconds: u64,
     run_timeout_seconds: u64,
     pitch_model: ModelConfig,
@@ -99,17 +150,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn reserved_target(config_path: &Path, config: &Config, target: &Path) -> bool {
-    let resolved_target = crate::fs_util::canonicalize_existing_prefix(target);
-    let resolved_config = crate::fs_util::canonicalize_existing_prefix(config_path);
-    let resolved_state = crate::fs_util::canonicalize_existing_prefix(&config.state_dir);
-    let resolved_cred = (!config.network.credential_file.as_os_str().is_empty()).then(|| {
-        std::fs::canonicalize(&config.network.credential_file).unwrap_or_else(|_| {
-            crate::fs_util::canonicalize_existing_prefix(&config.network.credential_file)
-        })
-    });
-    resolved_target == resolved_config
-        || resolved_cred.as_ref() == Some(&resolved_target)
-        || resolved_target.starts_with(&resolved_state)
+    crate::fs_util::is_reserved_target(
+        config_path,
+        &config.network.credential_file,
+        &config.state_dir,
+        target,
+    )
 }
 
 fn validate_private_dir(dir: &Path, create: bool) -> Result<()> {
@@ -163,10 +209,9 @@ fn validate_report_destination(
             !reserved_target(config_path, config, target),
             "simulation --output cannot target configuration, credentials, or production state_dir"
         );
-        if let Ok(meta) = std::fs::symlink_metadata(target) {
-            ensure!(
-                !meta.file_type().is_symlink() && meta.is_file(),
-                "simulation --output cannot be a symlink or directory"
+        if std::fs::symlink_metadata(target).is_ok() {
+            bail!(
+                "simulation --output already exists; refusing to replace an existing file or symlink"
             );
         }
         let parent = target
@@ -320,6 +365,7 @@ fn reconstruct_inputs(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
+    let payload_status = HistoricalPayloadStatus::classify(&op, submitted_answer.is_some());
     if opts.start_from == StartFrom::Submitted {
         ensure!(
             submitted_answer.is_some(),
@@ -327,7 +373,16 @@ fn reconstruct_inputs(
         );
     }
 
-    let historical_run = store.answerloop_run(opts.operation_id)?;
+    let origin_operation_id = store.payload_origin_operation_id(opts.operation_id)?;
+    let origin_op = if origin_operation_id == opts.operation_id {
+        op.clone()
+    } else {
+        store
+            .operation(origin_operation_id)?
+            .context("payload-reuse origin operation not found")?
+    };
+    let origin_solver_val = &origin_op.request["solver"];
+    let historical_run = store.answerloop_run(origin_operation_id)?;
     let historical_was_answerloop = historical_run.is_some();
 
     let base_answer_model = &config.capabilities.answer.model;
@@ -335,7 +390,7 @@ fn reconstruct_inputs(
 
     let (core_guidance, user_guidance, rubric, sharpen_guidance, select_guidance, provenance) =
         if historical_was_answerloop {
-            let mats = store.answerloop_materials_by_role(opts.operation_id)?;
+            let mats = store.answerloop_materials_by_role(origin_operation_id)?;
             let require_mat = |role: &str| -> Result<String> {
                 match mats.get(role) {
                     Some(Some(text)) => Ok(text.clone()),
@@ -385,6 +440,8 @@ fn reconstruct_inputs(
                 select,
                 json!({
                     "origin_kind": "historical_answerloop",
+                    "origin_operation_id": origin_operation_id,
+                    "historical_payload_status": payload_status.as_str(),
                     "core_guidance": "historical_captured",
                     "user_guidance": "historical_captured",
                     "rubric": rubric_src,
@@ -393,15 +450,22 @@ fn reconstruct_inputs(
                 }),
             )
         } else {
-            let core = solver_val
+            let core = origin_solver_val
                 .get("core_guidance")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    solver_val
+                        .get("core_guidance")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
                 .context("historical native operation missing non-empty solver.core_guidance")?
                 .to_owned();
-            let user = solver_val
+            let user = origin_solver_val
                 .get("guidance")
                 .and_then(Value::as_str)
+                .or_else(|| solver_val.get("guidance").and_then(Value::as_str))
                 .unwrap_or("")
                 .to_owned();
             let (rubric, rubric_src) = if let Some(path) = &opts.rubric_file {
@@ -485,6 +549,8 @@ fn reconstruct_inputs(
                 select,
                 json!({
                     "origin_kind": "historical_native",
+                    "origin_operation_id": origin_operation_id,
+                    "historical_payload_status": payload_status.as_str(),
                     "core_guidance": "historical_captured",
                     "user_guidance": "historical_captured",
                     "rubric": rubric_src,
@@ -531,6 +597,20 @@ fn reconstruct_inputs(
             .saturating_add(max_sharpen_rounds.saturating_mul(2))
             .clamp(1, 32)
     };
+    let cli_count_override = opts.pitch_count.is_some() || opts.max_sharpen_rounds.is_some();
+    let configured_cap = configured_al.and_then(|al| al.max_calls_per_run);
+    let (max_calls, budget_override) = match configured_cap {
+        Some(cfg_cap) if !cli_count_override => (derived_calls.min(cfg_cap).max(1), None),
+        Some(cfg_cap) if derived_calls > cfg_cap => (
+            derived_calls,
+            Some(json!({
+                "configured_max_calls_per_run": cfg_cap,
+                "effective_loop_max_calls": derived_calls,
+                "reason": "cli_stage_count_override",
+            })),
+        ),
+        _ => (derived_calls, None),
+    };
     let slot_timeout_seconds = configured_al
         .and_then(|al| al.slot_timeout_seconds)
         .unwrap_or(config.capabilities.answer.timeouts.model_seconds)
@@ -539,7 +619,7 @@ fn reconstruct_inputs(
         .and_then(|al| al.run_timeout_seconds)
         .unwrap_or_else(|| {
             slot_timeout_seconds
-                .saturating_mul(u64::from(derived_calls.saturating_add(1)))
+                .saturating_mul(u64::from(max_calls.saturating_add(1)))
                 .min(3600)
                 .max(slot_timeout_seconds)
         });
@@ -576,6 +656,7 @@ fn reconstruct_inputs(
         max_chars,
         history,
         submitted_answer,
+        payload_status,
         historical_was_answerloop,
         core_guidance,
         user_guidance,
@@ -585,7 +666,8 @@ fn reconstruct_inputs(
         provenance,
         pitch_count,
         max_sharpen_rounds,
-        max_calls: derived_calls,
+        max_calls,
+        budget_override,
         slot_timeout_seconds,
         run_timeout_seconds,
         pitch_model,
@@ -673,10 +755,13 @@ where
         "start_from": opts.start_from.as_str(),
         "historical_was_answerloop": inputs.historical_was_answerloop,
         "historical_submitted_present": inputs.submitted_answer.is_some(),
+        "historical_payload_status": inputs.payload_status.as_str(),
         "pitch_count": if opts.start_from == StartFrom::Submitted { 0 } else { inputs.pitch_count },
         "max_sharpen_rounds": inputs.max_sharpen_rounds,
+        "loop_max_calls": inputs.max_calls,
         "planned_max_calls": planned_total_calls,
         "comparison_select_planned": comparison_planned,
+        "budget_override": inputs.budget_override,
         "source_provenance": inputs.provenance,
         "stage_routes": {
             "pitch": if opts.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&inputs.pitch_model) },
@@ -694,23 +779,29 @@ where
     }
 
     let started_at = now();
+    let nonce = new_invocation_id()?;
     let run_id = format!(
         "sim-{}-{}-{}",
         inputs.operation_id,
         started_at,
         &sha256_hex(
             format!(
-                "{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}",
                 inputs.database_id,
                 inputs.operation_id,
                 started_at,
-                opts.start_from.as_str()
+                opts.start_from.as_str(),
+                nonce,
             )
             .as_bytes()
         )[..12]
     );
     let run_deadline_at =
         started_at.saturating_add(inputs.run_timeout_seconds.min(i64::MAX as u64) as i64);
+    let clamped_stage_timeout = || {
+        let remaining_secs = u64::try_from(run_deadline_at.saturating_sub(now())).unwrap_or(1);
+        Duration::from_secs(inputs.slot_timeout_seconds.min(remaining_secs).max(1))
+    };
     let plan_max_calls = if opts.start_from == StartFrom::Submitted {
         // The seeded historical incumbent occupies one Completed slot in the pure
         // transition log without consuming a live simulated model call.
@@ -800,7 +891,7 @@ where
                     candidate_author: None,
                     author_history: None,
                 })?);
-                let timeout = Duration::from_secs(inputs.slot_timeout_seconds);
+                let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.pitch_model.clone(), timeout).await?;
                 let exec = map_execution(comp.evidence.execution);
                 let outcome = map_outcome(comp.evidence.outcome);
@@ -878,7 +969,7 @@ where
                     core_guidance: inputs.core_guidance.clone(),
                     sharpen_guidance: inputs.sharpen_guidance.clone(),
                 })?);
-                let timeout = Duration::from_secs(inputs.slot_timeout_seconds);
+                let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.sharpen_model.clone(), timeout).await?;
                 let exec = map_execution(comp.evidence.execution);
                 let outcome = map_outcome(comp.evidence.outcome);
@@ -963,32 +1054,57 @@ where
                     core_guidance: inputs.core_guidance.clone(),
                     select_guidance: inputs.select_guidance.clone(),
                 })?);
-                let timeout = Duration::from_secs(inputs.slot_timeout_seconds);
+                let require_strict_upgrade = observed_slots
+                    .iter()
+                    .any(|s| s.id == challenger_slot_id && s.stage == Stage::Sharpen);
+                let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.select_model.clone(), timeout).await?;
                 let exec = map_execution(comp.evidence.execution);
                 let outcome = map_outcome(comp.evidence.outcome);
                 if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                     calls_used = calls_used.saturating_add(1);
                 }
-                let (decision, reason, rationale) = match comp.result {
+                let (decision, reason, rationale, grades) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
-                        let (dec, rsn) =
-                            presentation_order.resolve_choice(sel.choice, sel.reason_code);
-                        (Some(dec), rsn.to_owned(), Some(sel.rationale))
+                        let (dec, rsn) = presentation_order.resolve_verdict(
+                            SelectVerdict {
+                                choice: sel.choice,
+                                reason_code: sel.reason_code,
+                                grade_a: sel.grade_a,
+                                grade_b: sel.grade_b,
+                                preserves_rules_a: sel.preserves_rules_a,
+                                preserves_rules_b: sel.preserves_rules_b,
+                            },
+                            require_strict_upgrade,
+                        );
+                        (
+                            Some(dec),
+                            rsn.to_owned(),
+                            Some(sel.rationale),
+                            Some(json!({
+                                "grade_a": sel.grade_a,
+                                "grade_b": sel.grade_b,
+                                "preserves_rules_a": sel.preserves_rules_a,
+                                "preserves_rules_b": sel.preserves_rules_b,
+                            })),
+                        )
                     }
                     _ if exec == SlotExecution::NotStarted => (
                         Some(SlotDecision::KeepIncumbent),
                         "incumbent_kept_select_not_started".to_owned(),
+                        None,
                         None,
                     ),
                     _ if exec == SlotExecution::Completed => (
                         Some(SlotDecision::KeepIncumbent),
                         "incumbent_kept_select_invalid".to_owned(),
                         None,
+                        None,
                     ),
                     _ => (
                         Some(SlotDecision::NoDecision),
                         "select_unknown".to_owned(),
+                        None,
                         None,
                     ),
                 };
@@ -1018,6 +1134,7 @@ where
                     "outcome": outcome.as_str(),
                     "decision": decision.map(SlotDecision::as_str),
                     "reason_code": reason,
+                    "rubric_verdict": grades,
                     "select_rationale": rationale,
                 }));
             }
@@ -1033,13 +1150,16 @@ where
         if submitted == sim_winner {
             simulated_local_comparison = json!({
                 "official_grade": false,
-                "basis": "identical_to_historical_submitted",
+                "historical_payload_status": inputs.payload_status.as_str(),
+                "basis": "identical_to_historical_baseline",
+                "preferred": "tie",
                 "decision": "keep_incumbent",
                 "reason_code": "tie_equivalent",
             });
         } else if now() >= run_deadline_at {
             simulated_local_comparison = json!({
                 "official_grade": false,
+                "historical_payload_status": inputs.payload_status.as_str(),
                 "basis": "skipped_run_deadline_reached",
                 "preferred": "undecided",
             });
@@ -1066,9 +1186,7 @@ where
                 core_guidance: inputs.core_guidance.clone(),
                 select_guidance: inputs.select_guidance.clone(),
             })?);
-            let remaining_secs = u64::try_from(run_deadline_at.saturating_sub(now())).unwrap_or(1);
-            let timeout =
-                Duration::from_secs(inputs.slot_timeout_seconds.min(remaining_secs).max(1));
+            let timeout = clamped_stage_timeout();
             let comp = runner(req, inputs.select_model.clone(), timeout).await?;
             let exec = map_execution(comp.evidence.execution);
             if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
@@ -1076,23 +1194,43 @@ where
             }
             simulated_local_comparison = match comp.result {
                 Ok(NativeArtifact::Select(sel)) => {
-                    let (dec, rsn) = order.resolve_choice(sel.choice, sel.reason_code);
-                    let preferred = match dec {
-                        SlotDecision::PromoteChallenger => "simulated_winner",
-                        SlotDecision::KeepIncumbent => "historical_submitted",
-                        _ => "undecided",
+                    let (dec, rsn) = order.resolve_verdict(
+                        SelectVerdict {
+                            choice: sel.choice,
+                            reason_code: sel.reason_code,
+                            grade_a: sel.grade_a,
+                            grade_b: sel.grade_b,
+                            preserves_rules_a: sel.preserves_rules_a,
+                            preserves_rules_b: sel.preserves_rules_b,
+                        },
+                        false,
+                    );
+                    let preferred = if sel.choice == SelectChoice::Tie {
+                        "tie"
+                    } else {
+                        match dec {
+                            SlotDecision::PromoteChallenger => "simulated_winner",
+                            SlotDecision::KeepIncumbent => inputs.payload_status.baseline_label(),
+                            _ => "undecided",
+                        }
                     };
                     json!({
                         "official_grade": false,
+                        "historical_payload_status": inputs.payload_status.as_str(),
                         "presentation_order": order.as_str(),
                         "preferred": preferred,
                         "decision": dec.as_str(),
                         "reason_code": rsn,
+                        "grade_a": sel.grade_a,
+                        "grade_b": sel.grade_b,
+                        "preserves_rules_a": sel.preserves_rules_a,
+                        "preserves_rules_b": sel.preserves_rules_b,
                         "rationale": sel.rationale,
                     })
                 }
                 _ => json!({
                     "official_grade": false,
+                    "historical_payload_status": inputs.payload_status.as_str(),
                     "presentation_order": order.as_str(),
                     "preferred": "undecided",
                     "execution": exec.as_str(),
@@ -1121,6 +1259,7 @@ where
         "start_from": opts.start_from.as_str(),
         "submits_to_minepoa": false,
         "mutates_production_journal": false,
+        "historical_payload_status": inputs.payload_status.as_str(),
         "source_provenance": inputs.provenance,
         "stop_reason": stop_reason.as_str(),
         "calls_used": calls_used,
@@ -1132,8 +1271,15 @@ where
         "slots": slot_reports,
     });
     let report_bytes = serde_json::to_vec_pretty(&report)?;
-    crate::fs_util::atomic_write(&report_path, &report_bytes, "agmi-sim")
-        .context("cannot write private simulation report")?;
+    crate::fs_util::atomic_write_new(&report_path, &report_bytes, "agmi-sim")
+        .context("cannot publish private simulation report without replacement")?;
+
+    // Keep free-form model rationale prose strictly inside the private 0600 report file;
+    // stdout carries only structured decisions, typed reason codes, and the report path.
+    let mut stdout_comparison = simulated_local_comparison;
+    if let Some(obj) = stdout_comparison.as_object_mut() {
+        obj.remove("rationale");
+    }
 
     Ok(json!({
         "private": true,
@@ -1146,12 +1292,13 @@ where
         "report_path": report_path,
         "operation_id": inputs.operation_id,
         "start_from": opts.start_from.as_str(),
+        "historical_payload_status": inputs.payload_status.as_str(),
         "source_provenance": inputs.provenance,
         "stop_reason": stop_reason.as_str(),
         "calls_used": calls_used,
         "winner_slot_id": winner_slot_id,
         "winner_digest": winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
-        "simulated_local_comparison": simulated_local_comparison,
+        "simulated_local_comparison": stdout_comparison,
     }))
 }
 
@@ -1376,10 +1523,19 @@ mod tests {
     }
 
     fn fake_ok_select(choice: SelectChoice) -> NativeCompletion {
+        let (reason_code, grade_a, grade_b) = match choice {
+            SelectChoice::A => (SelectReasonCode::StrongerMechanism, 3, 2),
+            SelectChoice::B => (SelectReasonCode::StrongerMechanism, 2, 3),
+            SelectChoice::Tie => (SelectReasonCode::TieEquivalent, 2, 2),
+        };
         NativeCompletion {
             result: Ok(NativeArtifact::Select(SelectArtifact {
                 choice,
-                reason_code: SelectReasonCode::StrongerMechanism,
+                reason_code,
+                grade_a,
+                grade_b,
+                preserves_rules_a: true,
+                preserves_rules_b: true,
                 rationale: "Selected draft explains concrete mechanism clearly.".into(),
                 provider: "test".into(),
                 model: "openai/test".into(),
@@ -1758,5 +1914,226 @@ mod tests {
             );
             std::fs::set_permissions(&sim_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn simulator_no_overwrite_unique_ids_reuse_chain_ties_budget_and_stdout_privacy() {
+        let (dir, config, _native_id, loop_id) = sim_fixture();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let db_path = config.state_dir.join("state.sqlite3");
+
+        // H3: Existing regular --output file MUST be rejected before any model calls (never overwritten).
+        let private_dir = dir.path().join("private-out");
+        std::fs::create_dir_all(&private_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let existing_guidance = private_dir.join("active-guidance.md");
+        std::fs::write(&existing_guidance, "DO NOT OVERWRITE").unwrap();
+        let mut overwrite_calls = 0u32;
+        assert!(
+            simulate_answer_with_runner(
+                &config_path,
+                &config,
+                &SimulateAnswerOptions {
+                    operation_id: loop_id,
+                    pitch_count: Some(2),
+                    max_sharpen_rounds: Some(0),
+                    pitch_model: None,
+                    sharpen_model: None,
+                    select_model: None,
+                    rubric_file: None,
+                    sharpen_guidance_file: None,
+                    select_guidance_file: None,
+                    start_from: StartFrom::Fresh,
+                    output: Some(existing_guidance.clone()),
+                    confirm: true,
+                },
+                |_, _, _| {
+                    overwrite_calls += 1;
+                    async { unreachable!("must reject existing --output before launching solver") }
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(overwrite_calls, 0);
+        assert_eq!(
+            std::fs::read_to_string(&existing_guidance).unwrap(),
+            "DO NOT OVERWRITE"
+        );
+
+        // 11. H3 + M1 + M3: Two runs in the same second get unique report paths; Tie reports "tie";
+        //     rationale stays inside the private 0600 report file and NEVER appears on stdout JSON!
+        let run_tie = |op_id: i64| {
+            let cfg_path = config_path.clone();
+            let cfg = config.clone();
+            async move {
+                simulate_answer_with_runner(
+                    &cfg_path,
+                    &cfg,
+                    &SimulateAnswerOptions {
+                        operation_id: op_id,
+                        pitch_count: Some(2),
+                        max_sharpen_rounds: Some(0),
+                        pitch_model: None,
+                        sharpen_model: None,
+                        select_model: None,
+                        rubric_file: None,
+                        sharpen_guidance_file: None,
+                        select_guidance_file: None,
+                        start_from: StartFrom::Fresh,
+                        output: None,
+                        confirm: true,
+                    },
+                    |req, _, _| {
+                        let resp = match req {
+                            NativeRequest::Answer(_) => {
+                                fake_ok_answer("Simulated tie state and journal candidate.")
+                            }
+                            NativeRequest::Select(_) => fake_ok_select(SelectChoice::Tie),
+                            _ => unreachable!(),
+                        };
+                        async move { Ok(resp) }
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let r1 = run_tie(loop_id).await;
+        let r2 = run_tie(loop_id).await;
+        assert_ne!(r1["run_id"], r2["run_id"]);
+        assert_ne!(r1["report_path"], r2["report_path"]);
+        assert_eq!(r1["simulated_local_comparison"]["preferred"], "tie");
+        assert!(
+            r1["simulated_local_comparison"].get("rationale").is_none(),
+            "stdout summary must omit private rationale prose"
+        );
+        let report_file: Value = serde_json::from_str(
+            &std::fs::read_to_string(r1["report_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            report_file["simulated_local_comparison"]["rationale"].is_string(),
+            "private 0600 report must retain rationale"
+        );
+
+        // 12. M1: Payload-reuse retry follows origin's AnswerLoop materials and distinguishes
+        //     `generated` (`prepared_only`) from `final` (`confirmed_submitted`).
+        let db = Connection::open(&db_path).unwrap();
+        let reuse_payload = json!({"answer": "Historical AnswerLoop state and journal winner."});
+        let loop_req_json: String = db
+            .query_row(
+                "SELECT request FROM operations WHERE id=?1",
+                [loop_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer','51:loop','generated',?1,?2,1,'rev',0,2,2)",
+            params![loop_req_json, serde_json::to_string(&reuse_payload).unwrap()],
+        )
+        .unwrap();
+        let reuse_id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES(?1,?2,1)",
+            params![reuse_id, loop_id],
+        )
+        .unwrap();
+        drop(db);
+        let reuse_preview = simulate_answer_with_runner(
+            &config_path,
+            &config,
+            &SimulateAnswerOptions {
+                operation_id: reuse_id,
+                pitch_count: None,
+                max_sharpen_rounds: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reuse_preview["historical_was_answerloop"], true);
+        assert_eq!(reuse_preview["historical_payload_status"], "prepared_only");
+        assert_eq!(
+            reuse_preview["source_provenance"]["origin_operation_id"],
+            loop_id
+        );
+
+        // 13. M2: Configured max_calls_per_run is honored when CLI counts are not overridden,
+        //     and explicit CLI override is disclosed in preview.
+        let mut capped_cfg = config.clone();
+        capped_cfg
+            .capabilities
+            .answer
+            .preparation
+            .answer_loop
+            .as_mut()
+            .unwrap()
+            .max_calls_per_run = Some(3);
+        let capped_preview = simulate_answer_with_runner(
+            &config_path,
+            &capped_cfg,
+            &SimulateAnswerOptions {
+                operation_id: loop_id,
+                pitch_count: None,
+                max_sharpen_rounds: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped_preview["loop_max_calls"], 3);
+        assert!(capped_preview["budget_override"].is_null());
+
+        let override_preview = simulate_answer_with_runner(
+            &config_path,
+            &capped_cfg,
+            &SimulateAnswerOptions {
+                operation_id: loop_id,
+                pitch_count: Some(2),
+                max_sharpen_rounds: Some(1),
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(override_preview["loop_max_calls"], 5);
+        assert_eq!(
+            override_preview["budget_override"]["configured_max_calls_per_run"],
+            3
+        );
     }
 }

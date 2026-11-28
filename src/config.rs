@@ -1267,14 +1267,30 @@ impl Config {
             .iter()
             .all(|model| model.guidance_file.is_none() && model.core_guidance_file.is_none());
         if load_guidance {
+            let cred_file = config.network.credential_file.clone();
+            let state_dir = config.state_dir.clone();
+            let check_reserved = |target: &Path, kind: LaneId, layer: &'static str| -> Result<()> {
+                ensure!(
+                    !crate::fs_util::is_reserved_target(&absolute, &cred_file, &state_dir, target),
+                    ConfigDiagnostic::guidance(
+                        "guidance_reserved_target",
+                        kind,
+                        layer,
+                        "Guidance cannot target configuration, credentials, or durable state files."
+                    )
+                );
+                Ok(())
+            };
             for (kind, model) in [
                 (LaneId::Answer, &mut config.capabilities.answer.model),
                 (LaneId::Judge, &mut config.capabilities.judge.model),
             ] {
                 if let Some(path) = &model.guidance_file {
+                    check_reserved(path, kind, "user")?;
                     model.guidance = read_guidance(path, kind, "user")?;
                 }
                 if let Some(path) = &model.core_guidance_file {
+                    check_reserved(path, kind, "core")?;
                     model.core_guidance = read_guidance(path, kind, "core")?;
                     ensure!(
                         !model.core_guidance.trim().is_empty(),
@@ -1291,6 +1307,7 @@ impl Config {
                 && loop_cfg.is_effective()
             {
                 if let Some(path) = &loop_cfg.rubric_file {
+                    check_reserved(path, LaneId::Answer, "rubric")?;
                     loop_cfg.rubric = read_guidance_bounded(
                         path,
                         LaneId::Answer,
@@ -1308,6 +1325,7 @@ impl Config {
                     );
                 }
                 if let Some(path) = &loop_cfg.sharpen_guidance_file {
+                    check_reserved(path, LaneId::Answer, "sharpen")?;
                     loop_cfg.sharpen_guidance = read_guidance_bounded(
                         path,
                         LaneId::Answer,
@@ -1316,6 +1334,7 @@ impl Config {
                     )?;
                 }
                 if let Some(path) = &loop_cfg.select_guidance_file {
+                    check_reserved(path, LaneId::Answer, "select")?;
                     loop_cfg.select_guidance = read_guidance_bounded(
                         path,
                         LaneId::Answer,
@@ -3577,5 +3596,68 @@ mod tests {
         crate::admin::validate_complete(&valid_path, &mut meta).unwrap();
         assert!(meta.guidance_loaded);
         assert_eq!(meta.revision().unwrap(), loaded.revision().unwrap());
+
+        // Hand-edited TOML pointing ANY guidance or AnswerLoop file at credential_file,
+        // config.toml, or anything inside state_dir MUST be rejected before reading bytes.
+        let cred_file = temp.path().join("credential.secret");
+        std::fs::write(&cred_file, "pk_never_leak_to_model\n").unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let state_note = state_dir.join("journal-note.md");
+        std::fs::write(&state_note, "internal state file").unwrap();
+
+        for (field, target) in [
+            ("guidance_file", &cred_file),
+            ("core_guidance_file", &cred_file),
+            ("guidance_file", &state_note),
+        ] {
+            let bad_cfg = temp.path().join(format!("bad-{field}.toml"));
+            let core_line = if field == "core_guidance_file" {
+                String::new()
+            } else {
+                format!(
+                    "core_guidance_file = {}\n",
+                    serde_json::to_string(&core.display().to_string()).unwrap()
+                )
+            };
+            std::fs::write(
+                &bad_cfg,
+                format!(
+                    "state_dir = {}\n[network]\nbase_url = \"http://127.0.0.1:8080\"\nchain = \"poa-test\"\ncredential_file = {}\n\
+                     [capabilities.answer]\nmode = \"read_only\"\n\
+                     [capabilities.answer.model]\nharness = \"hermes\"\nexecutable = \"hermes\"\nmodel = \"openai/test\"\nreasoning = \"high\"\n{core_line}{field} = {}\n",
+                    serde_json::to_string(&state_dir.display().to_string()).unwrap(),
+                    serde_json::to_string(&cred_file.display().to_string()).unwrap(),
+                    serde_json::to_string(&target.display().to_string()).unwrap(),
+                ),
+            )
+            .unwrap();
+            let err = Config::load(&bad_cfg).unwrap_err();
+            let diag = err.downcast_ref::<ConfigDiagnostic>().unwrap();
+            assert_eq!(diag.reason, "guidance_reserved_target");
+        }
+
+        // AnswerLoop rubric_file pointing at credential_file.
+        let bad_al = temp.path().join("bad-al-cred.toml");
+        std::fs::write(
+            &bad_al,
+            format!(
+                "state_dir = {}\n[network]\nbase_url = \"http://127.0.0.1:8080\"\nchain = \"poa-test\"\ncredential_file = {}\n\
+                 [capabilities.answer]\nmode = \"read_only\"\n\
+                 [capabilities.answer.model]\nharness = \"hermes\"\nexecutable = \"hermes\"\nmodel = \"openai/test\"\nreasoning = \"high\"\ncore_guidance_file = {}\n\
+                 [capabilities.answer.preparation]\nmax_attempts_per_work = 6\n\
+                 [capabilities.answer.preparation.answer_loop]\nenabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nrubric_file = {}\n",
+                serde_json::to_string(&state_dir.display().to_string()).unwrap(),
+                serde_json::to_string(&cred_file.display().to_string()).unwrap(),
+                serde_json::to_string(&core.display().to_string()).unwrap(),
+                serde_json::to_string(&cred_file.display().to_string()).unwrap(),
+            ),
+        )
+        .unwrap();
+        let err = Config::load(&bad_al).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConfigDiagnostic>().unwrap().reason,
+            "guidance_reserved_target"
+        );
     }
 }

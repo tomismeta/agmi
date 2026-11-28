@@ -894,38 +894,60 @@ fn parse_restriction_basis(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Preloaded read-class restriction floors for one authority/origin so paged
-/// operation inspection avoids per-row SQL and URL-parsing overhead.
+/// Preloaded read-class restriction floors for one authority/origin scoped strictly to
+/// the account-wide floor plus the requested page's distinct job/receipt resource targets.
 pub(super) struct ReadRestrictionCache {
     account_authenticated: Option<(i64, Option<&'static str>)>,
     resources: std::collections::HashMap<String, (i64, Option<&'static str>)>,
 }
 
 impl ReadRestrictionCache {
-    pub(super) fn load(db: &Connection, config: &Config) -> Result<Self> {
+    pub(super) fn load_for_targets(
+        db: &Connection,
+        config: &Config,
+        targets: &[String],
+    ) -> Result<Self> {
         let origin = reqwest::Url::parse(&config.network.base_url)?
             .origin()
             .ascii_serialization();
         let authority = format!("{}\n{}", config.network.chain, config.network.address);
-        let mut account_authenticated: Option<(i64, Option<&'static str>)> = None;
+        let account_authenticated: Option<(i64, Option<&'static str>)> = db
+            .query_row(
+                "SELECT not_before,basis FROM request_restrictions
+                 WHERE authority=?1 AND origin=?2 AND read_class!=0
+                   AND scope='account_authenticated'
+                 ORDER BY not_before DESC LIMIT 1",
+                params![authority, origin],
+                |r| {
+                    let not_before: i64 = r.get(0)?;
+                    let basis = parse_restriction_basis(r.get_ref(1)?.as_str()?);
+                    Ok((not_before, basis))
+                },
+            )
+            .optional()?;
         let mut resources: std::collections::HashMap<String, (i64, Option<&'static str>)> =
-            std::collections::HashMap::new();
-        let mut stmt = db.prepare(
-            "SELECT scope,target,not_before,basis FROM request_restrictions
-             WHERE authority=?1 AND origin=?2 AND read_class!=0
-               AND scope IN ('account_authenticated','resource')",
-        )?;
-        let mut rows = stmt.query(params![authority, origin])?;
-        while let Some(r) = rows.next()? {
-            let scope = r.get_ref(0)?.as_str()?;
-            let not_before: i64 = r.get(2)?;
-            let basis = parse_restriction_basis(r.get_ref(3)?.as_str()?);
-            if scope == "account_authenticated" {
-                if account_authenticated.is_none_or(|(cur, _)| not_before > cur) {
-                    account_authenticated = Some((not_before, basis));
-                }
-            } else {
-                let target: String = r.get(1)?;
+            std::collections::HashMap::with_capacity(targets.len());
+        for chunk in targets.chunks(256) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT target,not_before,basis FROM request_restrictions
+                 WHERE authority=?1 AND origin=?2 AND read_class!=0
+                   AND scope='resource' AND target IN ({placeholders})"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+            bind_params.push(&authority);
+            bind_params.push(&origin);
+            for target in chunk {
+                bind_params.push(target);
+            }
+            let mut rows = stmt.query(bind_params.as_slice())?;
+            while let Some(r) = rows.next()? {
+                let target: String = r.get(0)?;
+                let not_before: i64 = r.get(1)?;
+                let basis = parse_restriction_basis(r.get_ref(2)?.as_str()?);
                 match resources.get(&target) {
                     Some((cur, _)) if *cur >= not_before => {}
                     _ => {
@@ -938,6 +960,10 @@ impl ReadRestrictionCache {
             account_authenticated,
             resources,
         })
+    }
+
+    pub(super) fn target_key(endpoint: Endpoint, raw: &str) -> Result<String> {
+        resource_target(endpoint, raw)
     }
 
     pub(super) fn floor(

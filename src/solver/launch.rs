@@ -155,6 +155,10 @@ fn validated_result(
             Ok(NativeArtifact::Select(SelectArtifact {
                 choice: artifact.choice,
                 reason_code: artifact.reason_code,
+                grade_a: artifact.grade_a,
+                grade_b: artifact.grade_b,
+                preserves_rules_a: artifact.preserves_rules_a,
+                preserves_rules_b: artifact.preserves_rules_b,
                 rationale: artifact.rationale,
                 provider,
                 model,
