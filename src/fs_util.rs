@@ -2,18 +2,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroize;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Best-effort volatile scrub of sensitive bytes in memory.
+/// Best-effort volatile scrub of sensitive bytes in memory via `zeroize`.
 pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(byte, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
+    bytes.zeroize();
 }
 
 /// Owned sensitive byte buffer that scrubs its storage on drop.

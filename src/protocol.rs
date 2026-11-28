@@ -950,19 +950,30 @@ fn parse_credential(bytes: &[u8]) -> std::result::Result<HeaderValue, Credential
     struct Credential {
         api_key: String,
     }
-    let parsed;
-    let token = if text.trim_start().starts_with('{') {
-        parsed = serde_json::from_str::<Credential>(text).map_err(|_| CredentialFormatError)?;
-        parsed.api_key.as_str()
+    let mut parsed = if text.trim_start().starts_with('{') {
+        Some(serde_json::from_str::<Credential>(text).map_err(|_| CredentialFormatError)?)
     } else {
-        text
+        None
     };
-    if !token.starts_with("pk_") || token.len() < 4 || !safe_segment(token, 4096) {
-        return Err(CredentialFormatError);
+    let result = {
+        let token = parsed
+            .as_ref()
+            .map_or(text, |credential| credential.api_key.as_str());
+        if !token.starts_with("pk_") || token.len() < 4 || !safe_segment(token, 4096) {
+            Err(CredentialFormatError)
+        } else {
+            HeaderValue::from_str(token)
+                .map(|mut key| {
+                    key.set_sensitive(true);
+                    key
+                })
+                .map_err(|_| CredentialFormatError)
+        }
+    };
+    if let Some(credential) = parsed.as_mut() {
+        zeroize::Zeroize::zeroize(&mut credential.api_key);
     }
-    let mut key = HeaderValue::from_str(token).map_err(|_| CredentialFormatError)?;
-    key.set_sensitive(true);
-    Ok(key)
+    result
 }
 
 pub(crate) const GRADE_REASONING_LENGTH: std::ops::RangeInclusive<usize> = 10..=500;

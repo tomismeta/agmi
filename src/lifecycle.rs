@@ -624,17 +624,21 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
                 );
             }
         }
-        let existing_credential = admin::read_optional(&config.network.credential_file, true)?;
+        let existing_credential = admin::read_optional(&config.network.credential_file, true)?
+            .map(crate::fs_util::ScrubBytes);
         if options.credential_file.is_none() {
             ensure!(
                 existing_credential
-                    .as_deref()
-                    .is_none_or(|existing| existing == bytes.0.as_slice()),
+                    .as_ref()
+                    .is_none_or(|existing| existing.0.as_slice() == bytes.0.as_slice()),
                 "managed credential differs from verified input; existing credentials are never overwritten"
             );
         } else {
             ensure!(
-                existing_credential.as_deref() == Some(bytes.0.as_slice()),
+                existing_credential
+                    .as_ref()
+                    .map(|existing| existing.0.as_slice())
+                    == Some(bytes.0.as_slice()),
                 "credential changed during verification; retry"
             );
         }
