@@ -812,8 +812,10 @@ impl Store {
                         matches!(
                             outcome.decision,
                             Some(SlotDecision::KeepIncumbent | SlotDecision::PromoteChallenger)
-                        ),
-                        "completed captured select requires keep_incumbent or promote_challenger"
+                        ) || (outcome.decision == Some(SlotDecision::NoDecision)
+                            && outcome.reason_code
+                                == crate::answerloop::INCUMBENT_DISQUALIFIED_REASON),
+                        "completed captured select requires keep_incumbent, promote_challenger, or incumbent_disqualified no_decision"
                     );
                 }
                 if outcome.decision == Some(SlotDecision::PromoteChallenger) {
@@ -975,20 +977,13 @@ impl Store {
         } else if outcome.execution == SlotExecution::Completed
             && outcome.outcome == SlotOutcome::Captured
         {
-            let new_incumbent = match (stage, decision) {
-                (Stage::Pitch, Some(SlotDecision::CandidateValid))
-                    if incumbent_slot_id.is_none() =>
-                {
-                    Some(outcome.slot_id)
-                }
-                (Stage::Select, Some(SlotDecision::PromoteChallenger)) => challenger_slot_id,
-                _ => None,
-            };
-            if let Some(inc_id) = new_incumbent {
+            let slots_after = Self::answerloop_slots_in(&tx, binding.operation_id)?;
+            let derived_incumbent = derive_incumbent(&slots_after);
+            if derived_incumbent != incumbent_slot_id {
                 tx.execute(
                     "UPDATE answerloop_run SET incumbent_slot_id=?2,updated_at=?3
                      WHERE operation_id=?1 AND status='active' AND retired_at IS NULL",
-                    params![binding.operation_id, inc_id, at],
+                    params![binding.operation_id, derived_incumbent, at],
                 )?;
             }
         }
@@ -1472,7 +1467,7 @@ impl Store {
     ) -> Result<Vec<ObservedSlot>> {
         let mut stmt = db.prepare(
             "SELECT id,slot_index,stage,round,parent_slot_id,incumbent_slot_id,
-                    challenger_slot_id,launch_at,execution,outcome,decision
+                    challenger_slot_id,launch_at,execution,outcome,decision,reason_code
              FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
         )?;
         let mut out = Vec::new();
@@ -1488,6 +1483,9 @@ impl Store {
                 .get::<_, Option<String>>(10)?
                 .map(|raw| SlotDecision::parse(&raw).context("invalid answerloop decision"))
                 .transpose()?;
+            let reason_code: Option<String> = r.get(11)?;
+            let incumbent_disqualified =
+                reason_code.as_deref() == Some(crate::answerloop::INCUMBENT_DISQUALIFIED_REASON);
             out.push(ObservedSlot {
                 id: r.get(0)?,
                 slot_index: u32::try_from(r.get::<_, i64>(1)?)?,
@@ -1500,6 +1498,7 @@ impl Store {
                 execution,
                 outcome,
                 decision,
+                incumbent_disqualified,
             });
         }
         Ok(out)
@@ -1708,20 +1707,53 @@ impl Store {
             "SELECT id,role,content_digest,content_text,redacted_reason,byte_len,created_at,expires_at
              FROM answerloop_material WHERE operation_id=?1 ORDER BY id ASC",
         )?;
+        let mut select_verdicts = std::collections::HashMap::<i64, Value>::new();
         let materials = mat_stmt
             .query_map([operation_id], |r| {
-                Ok(json!({
-                    "material_id": r.get::<_, i64>(0)?,
-                    "role": r.get::<_, String>(1)?,
-                    "content_digest": r.get::<_, String>(2)?,
-                    "content_text": r.get::<_, Option<String>>(3)?,
-                    "redacted_reason": r.get::<_, Option<String>>(4)?,
-                    "byte_len": r.get::<_, i64>(5)?,
-                    "created_at": r.get::<_, i64>(6)?,
-                    "expires_at": r.get::<_, i64>(7)?,
-                }))
+                let mat_id: i64 = r.get(0)?;
+                let role: String = r.get(1)?;
+                let content_text: Option<String> = r.get(3)?;
+                Ok((
+                    mat_id,
+                    role.clone(),
+                    content_text.clone(),
+                    json!({
+                        "material_id": mat_id,
+                        "role": role,
+                        "content_digest": r.get::<_, String>(2)?,
+                        "content_text": content_text,
+                        "redacted_reason": r.get::<_, Option<String>>(4)?,
+                        "byte_len": r.get::<_, i64>(5)?,
+                        "created_at": r.get::<_, i64>(6)?,
+                        "expires_at": r.get::<_, i64>(7)?,
+                    }),
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let materials: Vec<Value> = materials
+            .into_iter()
+            .map(|(mat_id, role, content_text, value)| {
+                if role == "select_rationale"
+                    && let Some(raw) = content_text.as_deref()
+                    && let Some(verdict) = crate::answerloop::decode_select_verdict(raw)
+                {
+                    select_verdicts.insert(mat_id, verdict);
+                }
+                value
+            })
+            .collect();
+        let slots: Vec<Value> = slots
+            .into_iter()
+            .map(|mut slot_val| {
+                if slot_val["stage"] == "select"
+                    && let Some(mat_id) = slot_val["output_material_id"].as_i64()
+                    && let Some(verdict) = select_verdicts.get(&mat_id)
+                {
+                    slot_val["rubric_verdict"] = verdict.clone();
+                }
+                slot_val
+            })
+            .collect();
         Ok(Some(json!({
             "operation_id": run.operation_id,
             "database_id": run.database_id,

@@ -255,12 +255,40 @@ pub fn compact_diagnostics(data: &mut Value) {
         let Some(rows) = value.as_array() else {
             return json!([]);
         };
-        if rows.len() > 4 {
-            *truncated = true;
+        // Pair each authorization-required command with its adjacent qualification or
+        // prerequisite instruction as an atomic unit BEFORE applying the 4-action cutoff
+        // so e.g. `lane resume` is never retained without its scope warning.
+        let is_auth_cmd =
+            |row: &Value| row["kind"] == "command" && row["authorization_required"] == true;
+        let is_qual_instr =
+            |row: &Value| row["kind"] == "instruction" && row["authorization_required"] != true;
+        let mut units: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut idx = 0;
+        while idx < rows.len() {
+            let pair = idx + 1 < rows.len()
+                && ((is_auth_cmd(&rows[idx]) && is_qual_instr(&rows[idx + 1]))
+                    || (is_qual_instr(&rows[idx]) && is_auth_cmd(&rows[idx + 1])));
+            if pair {
+                units.push(idx..idx + 2);
+                idx += 2;
+            } else {
+                units.push(idx..idx + 1);
+                idx += 1;
+            }
+        }
+        let mut selected: Vec<&Value> = Vec::new();
+        for unit in units {
+            if selected.len() + unit.len() <= 4 {
+                for row in &rows[unit] {
+                    selected.push(row);
+                }
+            } else {
+                *truncated = true;
+            }
         }
         json!(
-            rows.iter()
-                .take(4)
+            selected
+                .into_iter()
                 .map(|row| {
                     let mut action = fields(
                         row,
@@ -1031,6 +1059,15 @@ pub fn compact_diagnostics(data: &mut Value) {
                 ],
                 &mut truncated,
             );
+            if work["intervention"]["blocker_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                // Pass 5 omits blocker_ids; never leave release_truncated=false when
+                // nonempty blocker IDs were dropped.
+                intervention["release_truncated"] = json!(true);
+                truncated = true;
+            }
             observation(&mut intervention, &work["intervention"], &mut truncated);
             let mut background = fields(
                 &work["background_recovery"],

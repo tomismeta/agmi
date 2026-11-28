@@ -765,7 +765,11 @@ fn validate_select_artifact(output: &str) -> Result<RawSelectArtifact> {
         SelectReasonCode::TieEquivalent | SelectReasonCode::InsufficientEvidence
     );
     let consistent = match artifact.choice {
-        SelectChoice::Tie => reason_is_tie && artifact.grade_a == artifact.grade_b,
+        SelectChoice::Tie => {
+            reason_is_tie
+                && artifact.grade_a == artifact.grade_b
+                && artifact.preserves_rules_a == artifact.preserves_rules_b
+        }
         SelectChoice::A => {
             !reason_is_tie && artifact.preserves_rules_a && artifact.grade_a >= artifact.grade_b
         }

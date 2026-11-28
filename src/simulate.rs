@@ -136,6 +136,8 @@ struct ReconstructedInputs {
     pitch_count: u32,
     max_sharpen_rounds: u32,
     max_calls: u32,
+    work_attempt_cap: Option<u32>,
+    configured_max_calls_per_run: Option<u32>,
     budget_override: Option<Value>,
     slot_timeout_seconds: u64,
     run_timeout_seconds: u64,
@@ -236,12 +238,25 @@ fn read_cli_guidance_file(
     path: &Path,
     required_nonblank: bool,
 ) -> Result<String> {
-    ensure!(
-        !reserved_target(config_path, config, path),
-        "simulation guidance file cannot target configuration, credentials, or state_dir"
-    );
-    let bytes = crate::fs_util::read_bounded_regular(path, MAX_ANSWERLOOP_GUIDANCE_BYTES, false)
-        .map_err(|_| anyhow::anyhow!("cannot read bounded regular guidance file"))?;
+    let reserved = crate::fs_util::ReservedContext {
+        config_path,
+        credential_file: &config.network.credential_file,
+        state_dir: &config.state_dir,
+    };
+    let bytes = crate::fs_util::read_bounded_regular_checked(
+        path,
+        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+        false,
+        &reserved,
+    )
+    .map_err(|err| match err {
+        crate::fs_util::RegularReadError::ReservedTarget => {
+            anyhow::anyhow!(
+                "simulation guidance file cannot target configuration, credentials, or state_dir"
+            )
+        }
+        _ => anyhow::anyhow!("cannot read bounded regular guidance file"),
+    })?;
     let text = String::from_utf8(bytes).context("guidance file is not valid UTF-8")?;
     ensure!(
         !text.contains('\0'),
@@ -368,8 +383,10 @@ fn reconstruct_inputs(
     let payload_status = HistoricalPayloadStatus::classify(&op, submitted_answer.is_some());
     if opts.start_from == StartFrom::Submitted {
         ensure!(
-            submitted_answer.is_some(),
-            "--start-from submitted requires a recorded operations.payload.answer"
+            submitted_answer.is_some()
+                && payload_status == HistoricalPayloadStatus::ConfirmedSubmitted,
+            "--start-from submitted requires a confirmed submitted operation (found {})",
+            payload_status.as_str()
         );
     }
 
@@ -599,12 +616,29 @@ fn reconstruct_inputs(
     };
     let cli_count_override = opts.pitch_count.is_some() || opts.max_sharpen_rounds.is_some();
     let configured_cap = configured_al.and_then(|al| al.max_calls_per_run);
-    let (max_calls, budget_override) = match configured_cap {
-        Some(cfg_cap) if !cli_count_override => (derived_calls.min(cfg_cap).max(1), None),
-        Some(cfg_cap) if derived_calls > cfg_cap => (
+    let work_attempt_cap = config
+        .capabilities
+        .answer
+        .preparation
+        .max_attempts_per_work
+        .finite();
+    // Mirror Config::effective_answer_loop() live intersection of derived_calls,
+    // max_calls_per_run, and preparation.max_attempts_per_work unless CLI flags
+    // explicitly override stage counts.
+    let live_effective_cap = match (configured_cap, work_attempt_cap) {
+        (Some(c), Some(w)) => Some(c.min(w)),
+        (Some(c), None) => Some(c),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    };
+    let (max_calls, budget_override) = match live_effective_cap {
+        Some(live_cap) if !cli_count_override => (derived_calls.min(live_cap).max(1), None),
+        Some(live_cap) if derived_calls > live_cap => (
             derived_calls,
             Some(json!({
-                "configured_max_calls_per_run": cfg_cap,
+                "live_effective_max_calls": live_cap,
+                "configured_max_calls_per_run": configured_cap,
+                "work_attempt_cap": work_attempt_cap,
                 "effective_loop_max_calls": derived_calls,
                 "reason": "cli_stage_count_override",
             })),
@@ -615,12 +649,13 @@ fn reconstruct_inputs(
         .and_then(|al| al.slot_timeout_seconds)
         .unwrap_or(config.capabilities.answer.timeouts.model_seconds)
         .min(3600);
+    // Match Config::effective_answer_loop() default run_timeout_seconds formula exactly.
     let run_timeout_seconds = configured_al
         .and_then(|al| al.run_timeout_seconds)
         .unwrap_or_else(|| {
             slot_timeout_seconds
-                .saturating_mul(u64::from(max_calls.saturating_add(1)))
-                .min(3600)
+                .saturating_mul(u64::from(max_calls))
+                .min(1800)
                 .max(slot_timeout_seconds)
         });
 
@@ -667,6 +702,8 @@ fn reconstruct_inputs(
         pitch_count,
         max_sharpen_rounds,
         max_calls,
+        work_attempt_cap,
+        configured_max_calls_per_run: configured_cap,
         budget_override,
         slot_timeout_seconds,
         run_timeout_seconds,
@@ -742,6 +779,15 @@ where
         .max_calls
         .saturating_add(u32::from(comparison_planned));
 
+    let effective_limits = json!({
+        "loop_max_calls": inputs.max_calls,
+        "comparison_select_planned": comparison_planned,
+        "planned_total_calls": planned_total_calls,
+        "slot_timeout_seconds": inputs.slot_timeout_seconds,
+        "run_timeout_seconds": inputs.run_timeout_seconds,
+        "work_attempt_cap": inputs.work_attempt_cap,
+        "configured_max_calls_per_run": inputs.configured_max_calls_per_run,
+    });
     let preview = json!({
         "mode": if opts.confirm { "confirmed" } else { "dry_run" },
         "confirmed": opts.confirm,
@@ -761,6 +807,7 @@ where
         "loop_max_calls": inputs.max_calls,
         "planned_max_calls": planned_total_calls,
         "comparison_select_planned": comparison_planned,
+        "effective_limits": effective_limits,
         "budget_override": inputs.budget_override,
         "source_provenance": inputs.provenance,
         "stage_routes": {
@@ -845,6 +892,7 @@ where
             execution: SlotExecution::Completed,
             outcome: SlotOutcome::Captured,
             decision: Some(SlotDecision::CandidateValid),
+            incumbent_disqualified: false,
         });
         slot_reports.push(json!({
             "slot_id": next_slot_id,
@@ -929,6 +977,7 @@ where
                     execution: exec,
                     outcome,
                     decision,
+                    incumbent_disqualified: false,
                 });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
@@ -1005,6 +1054,7 @@ where
                     execution: exec,
                     outcome,
                     decision,
+                    incumbent_disqualified: false,
                 });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
@@ -1120,6 +1170,8 @@ where
                     execution: exec,
                     outcome,
                     decision,
+                    incumbent_disqualified: reason
+                        == crate::answerloop::INCUMBENT_DISQUALIFIED_REASON,
                 });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
@@ -1260,6 +1312,7 @@ where
         "submits_to_minepoa": false,
         "mutates_production_journal": false,
         "historical_payload_status": inputs.payload_status.as_str(),
+        "effective_limits": effective_limits,
         "source_provenance": inputs.provenance,
         "stop_reason": stop_reason.as_str(),
         "calls_used": calls_used,
@@ -2072,6 +2125,75 @@ mod tests {
         assert_eq!(
             reuse_preview["source_provenance"]["origin_operation_id"],
             loop_id
+        );
+        // Medium #2: --start-from submitted MUST reject unsent `prepared_only` drafts.
+        assert!(
+            simulate_answer_with_runner(
+                &config_path,
+                &config,
+                &SimulateAnswerOptions {
+                    operation_id: reuse_id,
+                    pitch_count: None,
+                    max_sharpen_rounds: Some(1),
+                    pitch_model: None,
+                    sharpen_model: None,
+                    select_model: None,
+                    rubric_file: None,
+                    sharpen_guidance_file: None,
+                    select_guidance_file: None,
+                    start_from: StartFrom::Submitted,
+                    output: None,
+                    confirm: false,
+                },
+                |_, _, _| async { unreachable!() },
+            )
+            .await
+            .is_err()
+        );
+
+        // Medium #3: Default simulation intersects preparation.max_attempts_per_work AND derives
+        // the exact same run_timeout_seconds as live Config::effective_answer_loop().
+        let mut work_capped_cfg = config.clone();
+        work_capped_cfg.capabilities.answer.timeouts.model_seconds = 60;
+        work_capped_cfg
+            .capabilities
+            .answer
+            .preparation
+            .max_attempts_per_work = 3.into();
+        let al = work_capped_cfg
+            .capabilities
+            .answer
+            .preparation
+            .answer_loop
+            .as_mut()
+            .unwrap();
+        al.run_timeout_seconds = None;
+        al.max_calls_per_run = None;
+        let work_capped_preview = simulate_answer_with_runner(
+            &config_path,
+            &work_capped_cfg,
+            &SimulateAnswerOptions {
+                operation_id: loop_id,
+                pitch_count: None,
+                max_sharpen_rounds: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(work_capped_preview["effective_limits"]["loop_max_calls"], 3);
+        assert_eq!(
+            work_capped_preview["effective_limits"]["run_timeout_seconds"],
+            180
         );
 
         // 13. M2: Configured max_calls_per_run is honored when CLI counts are not overridden,

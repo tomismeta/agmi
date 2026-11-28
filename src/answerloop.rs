@@ -153,6 +153,12 @@ pub(crate) enum PresentationOrder {
     ChallengerFirst,
 }
 
+/// Canonical `Select` reason code recorded when pairwise inspection determines the
+/// incumbent itself violates hard challenge/operator rules and no valid challenger
+/// replaces it. `derive_incumbent` permanently disqualifies that incumbent so it
+/// can never become dispatchable.
+pub(crate) const INCUMBENT_DISQUALIFIED_REASON: &str = "incumbent_disqualified_rules_not_preserved";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SelectVerdict {
     pub(crate) choice: SelectChoice,
@@ -161,6 +167,43 @@ pub(crate) struct SelectVerdict {
     pub(crate) grade_b: u8,
     pub(crate) preserves_rules_a: bool,
     pub(crate) preserves_rules_b: bool,
+}
+
+/// Encode structured private `Select` evidence (grades, rule preservation, choice,
+/// reason code, and rationale) for persistence in `answerloop_material` (`select_rationale`).
+pub(crate) fn encode_select_evidence(verdict: SelectVerdict, rationale: &str) -> String {
+    serde_json::json!({
+        "choice": verdict.choice,
+        "reason_code": verdict.reason_code,
+        "grade_a": verdict.grade_a,
+        "grade_b": verdict.grade_b,
+        "preserves_rules_a": verdict.preserves_rules_a,
+        "preserves_rules_b": verdict.preserves_rules_b,
+        "rationale": rationale,
+    })
+    .to_string()
+}
+
+/// Extract typed `rubric_verdict` metadata from a persisted `select_rationale` material.
+pub(crate) fn decode_select_verdict(raw: &str) -> Option<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    if obj.contains_key("grade_a")
+        && obj.contains_key("grade_b")
+        && obj.contains_key("preserves_rules_a")
+        && obj.contains_key("preserves_rules_b")
+    {
+        Some(serde_json::json!({
+            "choice": obj.get("choice"),
+            "reason_code": obj.get("reason_code"),
+            "grade_a": obj.get("grade_a"),
+            "grade_b": obj.get("grade_b"),
+            "preserves_rules_a": obj.get("preserves_rules_a"),
+            "preserves_rules_b": obj.get("preserves_rules_b"),
+        }))
+    } else {
+        None
+    }
 }
 
 impl PresentationOrder {
@@ -174,10 +217,14 @@ impl PresentationOrder {
     /// Map a validated pairwise `Select` verdict into `(SlotDecision, &'static str)`
     /// relative to incumbent vs challenger.
     ///
-    /// When `require_strict_upgrade` is `true` (Sharpen promotion), the challenger is
-    /// promoted ONLY when it preserves rules AND achieves a strictly higher local rubric
-    /// grade than the incumbent (`challenger_grade > incumbent_grade`). Contradictory
-    /// reasons or rule-losing challengers never promote.
+    /// - A candidate explicitly found to violate rules (`!preserves_rules`) can NEVER
+    ///   win or be kept as incumbent. If the incumbent itself fails rule preservation
+    ///   and no qualifying challenger replaces it, returns
+    ///   `(SlotDecision::NoDecision, INCUMBENT_DISQUALIFIED_REASON)` so the incumbent
+    ///   is durably disqualified and cannot become dispatchable.
+    /// - When `require_strict_upgrade` is `true` (Sharpen promotion) and the incumbent
+    ///   preserves rules, the challenger is promoted ONLY when it preserves rules AND
+    ///   achieves a strictly higher local rubric grade (`challenger_grade > incumbent_grade`).
     pub(crate) fn resolve_verdict(
         self,
         verdict: SelectVerdict,
@@ -187,6 +234,41 @@ impl PresentationOrder {
             verdict.reason_code,
             SelectReasonCode::TieEquivalent | SelectReasonCode::InsufficientEvidence
         );
+        let (incumbent_grade, challenger_grade, incumbent_preserves, challenger_preserves) =
+            match self {
+                Self::IncumbentFirst => (
+                    verdict.grade_a,
+                    verdict.grade_b,
+                    verdict.preserves_rules_a,
+                    verdict.preserves_rules_b,
+                ),
+                Self::ChallengerFirst => (
+                    verdict.grade_b,
+                    verdict.grade_a,
+                    verdict.preserves_rules_b,
+                    verdict.preserves_rules_a,
+                ),
+            };
+        let picks_challenger = matches!(
+            (self, verdict.choice),
+            (Self::IncumbentFirst, SelectChoice::B) | (Self::ChallengerFirst, SelectChoice::A)
+        );
+
+        // If the incumbent itself violates hard rules, it must NEVER be kept.
+        if !incumbent_preserves {
+            if picks_challenger
+                && !reason_is_tie
+                && challenger_preserves
+                && challenger_grade >= incumbent_grade
+            {
+                return (
+                    SlotDecision::PromoteChallenger,
+                    verdict.reason_code.as_str(),
+                );
+            }
+            return (SlotDecision::NoDecision, INCUMBENT_DISQUALIFIED_REASON);
+        }
+
         if verdict.choice == SelectChoice::Tie {
             return (SlotDecision::KeepIncumbent, "incumbent_kept_tie");
         }
@@ -196,14 +278,6 @@ impl PresentationOrder {
                 "incumbent_kept_contradictory_reason",
             );
         }
-        let (incumbent_grade, challenger_grade, challenger_preserves) = match self {
-            Self::IncumbentFirst => (verdict.grade_a, verdict.grade_b, verdict.preserves_rules_b),
-            Self::ChallengerFirst => (verdict.grade_b, verdict.grade_a, verdict.preserves_rules_a),
-        };
-        let picks_challenger = matches!(
-            (self, verdict.choice),
-            (Self::IncumbentFirst, SelectChoice::B) | (Self::ChallengerFirst, SelectChoice::A)
-        );
         if !picks_challenger {
             return (SlotDecision::KeepIncumbent, verdict.reason_code.as_str());
         }
@@ -352,6 +426,7 @@ pub(crate) struct ObservedSlot {
     pub execution: SlotExecution,
     pub outcome: SlotOutcome,
     pub decision: Option<SlotDecision>,
+    pub incumbent_disqualified: bool,
 }
 
 impl ObservedSlot {
@@ -411,19 +486,37 @@ pub(crate) fn deterministic_presentation_order(
 }
 
 /// Derive the current verified incumbent slot purely from ordered observed slots.
+/// Any candidate explicitly disqualified by a rule-violation `Select` verdict is
+/// permanently excluded and can never remain incumbent or become dispatchable.
 pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
     let mut incumbent: Option<i64> = None;
+    let mut disqualified = std::collections::HashSet::new();
     for slot in slots {
         if slot.execution != SlotExecution::Completed || slot.outcome != SlotOutcome::Captured {
             continue;
         }
         match (slot.stage, slot.decision) {
-            (Stage::Pitch, Some(SlotDecision::CandidateValid)) if incumbent.is_none() => {
+            (Stage::Pitch, Some(SlotDecision::CandidateValid))
+                if incumbent.is_none() && !disqualified.contains(&slot.id) =>
+            {
                 incumbent = Some(slot.id);
             }
             (Stage::Select, Some(SlotDecision::PromoteChallenger)) => {
-                if let Some(challenger) = slot.challenger_slot_id {
+                if let Some(challenger) = slot.challenger_slot_id
+                    && !disqualified.contains(&challenger)
+                {
                     incumbent = Some(challenger);
+                }
+            }
+            (Stage::Select, Some(SlotDecision::NoDecision)) if slot.incumbent_disqualified => {
+                if let Some(inc) = slot.incumbent_slot_id {
+                    disqualified.insert(inc);
+                    if incumbent == Some(inc) {
+                        incumbent = None;
+                    }
+                }
+                if let Some(chal) = slot.challenger_slot_id {
+                    disqualified.insert(chal);
                 }
             }
             _ => {}
@@ -652,6 +745,7 @@ mod tests {
             execution,
             outcome,
             decision,
+            incumbent_disqualified: false,
         }
     }
 
@@ -904,6 +998,65 @@ mod tests {
             PresentationOrder::ChallengerFirst.resolve_verdict(strict_b, true),
             (SlotDecision::KeepIncumbent, "clearer_precision")
         );
+
+        // High #2: Tie where BOTH candidates violate rules must disqualify the incumbent
+        // in both presentation orders and drive next_directive to CloseNoWinner (no dispatchable payload).
+        let both_violate = SelectVerdict {
+            choice: SelectChoice::Tie,
+            reason_code: SelectReasonCode::TieEquivalent,
+            grade_a: 2,
+            grade_b: 2,
+            preserves_rules_a: false,
+            preserves_rules_b: false,
+        };
+        for order in [
+            PresentationOrder::IncumbentFirst,
+            PresentationOrder::ChallengerFirst,
+        ] {
+            let (dec, rsn) = order.resolve_verdict(both_violate, false);
+            assert_eq!(dec, SlotDecision::NoDecision);
+            assert_eq!(rsn, INCUMBENT_DISQUALIFIED_REASON);
+
+            let p0 = slot(
+                1,
+                0,
+                Stage::Pitch,
+                SlotExecution::Completed,
+                SlotOutcome::Captured,
+                Some(SlotDecision::CandidateValid),
+            );
+            let mut p1 = slot(
+                2,
+                1,
+                Stage::Pitch,
+                SlotExecution::Completed,
+                SlotOutcome::Captured,
+                Some(SlotDecision::CandidateValid),
+            );
+            p1.round = 1;
+            let sel = ObservedSlot {
+                id: 3,
+                slot_index: 2,
+                stage: Stage::Select,
+                round: 1,
+                parent_slot_id: None,
+                incumbent_slot_id: Some(1),
+                challenger_slot_id: Some(2),
+                launch_at: Some(1_000),
+                execution: SlotExecution::Completed,
+                outcome: SlotOutcome::Captured,
+                decision: Some(dec),
+                incumbent_disqualified: rsn == INCUMBENT_DISQUALIFIED_REASON,
+            };
+            let history = [p0, p1, sel];
+            assert_eq!(derive_incumbent(&history), None);
+            assert_eq!(
+                next_directive(&plan(2, 1, 6), &history, 6, 1_500),
+                LoopDirective::CloseNoWinner {
+                    stop_reason: StopReason::NoValidCandidate,
+                }
+            );
+        }
     }
 
     #[test]

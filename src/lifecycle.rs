@@ -52,6 +52,24 @@ fn safe_lifecycle_error(
     }
 }
 
+fn read_existing_credential_scrubbed(path: &Path) -> Result<Option<crate::fs_util::ScrubBytes>> {
+    match crate::fs_util::read_bounded_regular_scrubbed(path, 4096, true) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(crate::fs_util::RegularReadError::NotFound) => Ok(None),
+        Err(crate::fs_util::RegularReadError::UnsafeFile) => {
+            anyhow::bail!("existing credential must be a private regular file")
+        }
+        Err(crate::fs_util::RegularReadError::TooLarge) => {
+            anyhow::bail!("existing credential exceeds 4096 bytes")
+        }
+        Err(
+            crate::fs_util::RegularReadError::ReservedTarget | crate::fs_util::RegularReadError::Io,
+        ) => {
+            anyhow::bail!("cannot read existing credential file")
+        }
+    }
+}
+
 pub fn credential_input(path: Option<&Path>, stdin: bool) -> Result<crate::fs_util::ScrubBytes> {
     credential_input_inner(path, stdin).map_err(|error| safe_lifecycle_error(error,
         "credential_input_unavailable", "Cannot read a bounded private credential. Use a private file, stdin or a controlling terminal; never put a key in arguments."))
@@ -630,8 +648,8 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
                 );
             }
         }
-        let existing_credential = admin::read_optional(&config.network.credential_file, true)?
-            .map(crate::fs_util::ScrubBytes);
+        let existing_credential =
+            read_existing_credential_scrubbed(&config.network.credential_file)?;
         if options.credential_file.is_none() {
             ensure!(
                 existing_credential
@@ -685,10 +703,8 @@ async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value>
                 }
                 .into());
         }
-        let old = crate::fs_util::ScrubBytes(
-            admin::read_optional(&config.network.credential_file, true)?
-                .context("existing credential is missing")?,
-        );
+        let old = read_existing_credential_scrubbed(&config.network.credential_file)?
+            .context("existing credential is missing")?;
         // Reject paths that could overwrite configuration or durable state.
         let target = fs::canonicalize(&config.network.credential_file)
             .context("cannot resolve credential target")?;

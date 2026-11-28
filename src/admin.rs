@@ -274,6 +274,33 @@ pub(crate) fn read_optional(path: &Path, private: bool) -> Result<Option<Vec<u8>
         Ok(bytes) => Ok(Some(bytes)),
         Err(crate::fs_util::RegularReadError::NotFound) => Ok(None),
         Err(crate::fs_util::RegularReadError::UnsafeFile) => Err(unsafe_file()),
+        Err(crate::fs_util::RegularReadError::ReservedTarget) => Err(error(
+            "admin_unsafe_target",
+            "Guidance cannot target configuration, credentials or durable state files.",
+        )),
+        Err(crate::fs_util::RegularReadError::TooLarge) => Err(invalid()),
+        Err(crate::fs_util::RegularReadError::Io) => Err(io_error()),
+    }
+}
+fn read_optional_guidance(
+    config_path: &Path,
+    config: &Config,
+    path: &Path,
+    private: bool,
+) -> Result<Option<Vec<u8>>> {
+    let reserved = crate::fs_util::ReservedContext {
+        config_path,
+        credential_file: &config.network.credential_file,
+        state_dir: &config.state_dir,
+    };
+    match crate::fs_util::read_bounded_regular_checked(path, MAX_INPUT_BYTES, private, &reserved) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(crate::fs_util::RegularReadError::NotFound) => Ok(None),
+        Err(crate::fs_util::RegularReadError::UnsafeFile) => Err(unsafe_file()),
+        Err(crate::fs_util::RegularReadError::ReservedTarget) => Err(error(
+            "admin_unsafe_target",
+            "Guidance cannot target configuration, credentials or durable state files.",
+        )),
         Err(crate::fs_util::RegularReadError::TooLarge) => Err(invalid()),
         Err(crate::fs_util::RegularReadError::Io) => Err(io_error()),
     }
@@ -426,7 +453,7 @@ pub(crate) fn validate_complete(path: &Path, config: &mut Config) -> Result<()> 
     let load = |target: &Option<PathBuf>, core: bool| -> Result<std::sync::Arc<str>> {
         if let Some(target) = target {
             let target = guidance_target(&path, config, target)?;
-            let bytes = read_optional(&target, true)?.ok_or_else(|| {
+            let bytes = read_optional_guidance(&path, config, &target, true)?.ok_or_else(|| {
                 error(
                     "admin_guidance_missing",
                     "A configured guidance file is missing.",
@@ -453,12 +480,13 @@ pub(crate) fn validate_complete(path: &Path, config: &mut Config) -> Result<()> 
             |target: &Option<PathBuf>, required_nonblank: bool| -> Result<std::sync::Arc<str>> {
                 if let Some(target) = target {
                     let target = guidance_target(&path, config, target)?;
-                    let bytes = read_optional(&target, true)?.ok_or_else(|| {
-                        error(
-                            "admin_guidance_missing",
-                            "A configured guidance file is missing.",
-                        )
-                    })?;
+                    let bytes =
+                        read_optional_guidance(&path, config, &target, true)?.ok_or_else(|| {
+                            error(
+                                "admin_guidance_missing",
+                                "A configured guidance file is missing.",
+                            )
+                        })?;
                     if bytes.len() > crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES {
                         return Err(invalid());
                     }
@@ -894,7 +922,7 @@ pub fn guidance_show(path: &Path, kind: &str, layer: &str) -> Result<Value> {
     let config = parse(source_path, &bytes)?;
     let (target, configured) = selected_target(&path, &config, kind, layer)?;
     let _guidance_lock = lock.additional_shared(&target)?;
-    let guidance = read_optional(&target, true)?;
+    let guidance = read_optional_guidance(&path, &config, &target, true)?;
     let content = guidance
         .as_ref()
         .map(|b| validate_guidance_bytes(b).map(|s| s.to_string()))
@@ -940,7 +968,7 @@ pub fn guidance_set(
     config.validate().map_err(|_| invalid())?;
     let (target, configured) = selected_target(&path, &config, kind, layer)?;
     let _guidance_lock = lock.additional(&target)?;
-    let old = read_optional(&target, true)?;
+    let old = read_optional_guidance(&path, &config, &target, true)?;
     let old_revision = old
         .as_ref()
         .map(|b| digest(b))

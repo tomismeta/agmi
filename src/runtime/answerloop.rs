@@ -1331,18 +1331,20 @@ impl AnswerLoopSlot {
                         observed_provider = Some(sel.provider);
                         observed_model = Some(sel.model);
                         observed_run_id = Some(sel.run_id);
-                        let (dec, rsn) = order.resolve_verdict(
-                            SelectVerdict {
-                                choice: sel.choice,
-                                reason_code: sel.reason_code,
-                                grade_a: sel.grade_a,
-                                grade_b: sel.grade_b,
-                                preserves_rules_a: sel.preserves_rules_a,
-                                preserves_rules_b: sel.preserves_rules_b,
-                            },
-                            slot.require_strict_upgrade,
-                        );
-                        select_rationale = Some(sel.rationale);
+                        let verdict = SelectVerdict {
+                            choice: sel.choice,
+                            reason_code: sel.reason_code,
+                            grade_a: sel.grade_a,
+                            grade_b: sel.grade_b,
+                            preserves_rules_a: sel.preserves_rules_a,
+                            preserves_rules_b: sel.preserves_rules_b,
+                        };
+                        let (dec, rsn) =
+                            order.resolve_verdict(verdict, slot.require_strict_upgrade);
+                        select_rationale = Some(crate::answerloop::encode_select_evidence(
+                            verdict,
+                            &sel.rationale,
+                        ));
                         (
                             SlotExecution::Completed,
                             SlotOutcome::Captured,

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Install the verified prebuilt Linux x86-64 static `agmi` binary.
 # Honors optional AGMI_VERSION (e.g. vX.Y.Z) and AGMI_INSTALL_DIR (default: ~/.local/bin).
+# Requires curl, tar, awk, mktemp, and sha256sum (or shasum).
 set -eu
 
 REPO="tomismeta/agmi"
@@ -14,12 +15,21 @@ if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
   exit 1
 fi
 
-for tool in curl sha256sum tar install mktemp grep; do
+for tool in curl tar awk mktemp mkdir cp chmod mv; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf 'Missing required tool: %s\n' "$tool" >&2
     exit 1
   fi
 done
+
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA_CHECK="sha256sum -c -"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA_CHECK="shasum -a 256 -c -"
+else
+  printf 'Missing required checksum tool: sha256sum or shasum\n' >&2
+  exit 1
+fi
 
 if [ -n "${AGMI_VERSION:-}" ]; then
   TAG="$AGMI_VERSION"
@@ -49,21 +59,43 @@ ARCHIVE="agmi-${TAG}-x86_64-unknown-linux-musl.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+STAGE=""
+cleanup() {
+  rm -rf "${TMP:-}"
+  if [ -n "${STAGE:-}" ]; then
+    rm -f "$STAGE"
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 printf 'Downloading %s...\n' "$ARCHIVE"
 curl --proto '=https' --tlsv1.2 -fsSL -o "${TMP}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
 curl --proto '=https' --tlsv1.2 -fsSL -o "${TMP}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 
-MATCH="$(grep -F "  ${ARCHIVE}" "${TMP}/SHA256SUMS" || true)"
+# Require exactly one SHA256SUMS line whose filename field equals ARCHIVE verbatim.
+MATCH="$(
+  awk -v f="$ARCHIVE" '
+    NF == 2 && $2 == f { print; c++ }
+    END { exit (c == 1 ? 0 : 1) }
+  ' "${TMP}/SHA256SUMS"
+)"
 if [ -z "$MATCH" ]; then
-  printf 'SHA256SUMS does not contain an entry for %s\n' "$ARCHIVE" >&2
+  printf 'SHA256SUMS must contain exactly one entry for %s\n' "$ARCHIVE" >&2
   exit 1
 fi
-printf '%s\n' "$MATCH" | (cd "$TMP" && sha256sum --strict -c -)
+printf '%s\n' "$MATCH" | (cd "$TMP" && eval "$SHA_CHECK")
 
 tar -xzf "${TMP}/${ARCHIVE}" -C "$TMP" agmi
-install -Dm0755 "${TMP}/agmi" "${INSTALL_DIR}/agmi"
+mkdir -p "$INSTALL_DIR"
+# Stage beside the destination and atomically rename into place.
+STAGE="$(mktemp "${INSTALL_DIR}/.agmi.install.XXXXXX")"
+cp "${TMP}/agmi" "$STAGE"
+chmod 0755 "$STAGE"
+mv -f "$STAGE" "${INSTALL_DIR}/agmi"
+STAGE=""
 
 printf 'Installed %s (%s)\n' "${INSTALL_DIR}/agmi" "$("${INSTALL_DIR}/agmi" --version)"
 case ":${PATH:-}:" in

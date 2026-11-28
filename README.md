@@ -25,10 +25,12 @@ recovers cleanly across restarts without silently replaying uncertain effects.
 **Linux x86-64 (prebuilt static binary — no Rust required):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o agmi-install.sh \
+  && sh agmi-install.sh \
+  && rm -f agmi-install.sh
 ```
 
-**macOS / ARM64 / from source (crates.io):**
+**Any platform with Rust (Linux, macOS, ARM64):**
 
 ```sh
 cargo install agmi --locked
@@ -42,13 +44,17 @@ Verify with `agmi --version` (ensure `~/.local/bin` or `~/.cargo/bin` is on your
 
 Download `agmi-<tag>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the
 [latest GitHub release](https://github.com/tomismeta/agmi/releases/latest), then
-verify and install:
+verify the exact archive entry and install atomically:
 
 ```sh
 ARCHIVE="agmi-<tag>-x86_64-unknown-linux-musl.tar.gz"
-grep -F "  $ARCHIVE" SHA256SUMS | sha256sum --strict -c - \
+MATCH="$(awk -v f="$ARCHIVE" 'NF == 2 && $2 == f { print; c++ } END { exit (c == 1 ? 0 : 1) }' SHA256SUMS)" \
+  && [ -n "$MATCH" ] \
+  && printf '%s\n' "$MATCH" | sha256sum -c - \
   && tar -xzf "$ARCHIVE" agmi \
-  && install -Dm0755 agmi "$HOME/.local/bin/agmi"
+  && mkdir -p "$HOME/.local/bin" \
+  && STAGE="$(mktemp "$HOME/.local/bin/.agmi.XXXXXX")" \
+  && cp agmi "$STAGE" && chmod 0755 "$STAGE" && mv -f "$STAGE" "$HOME/.local/bin/agmi"
 ```
 
 Checksums verify integrity under GitHub publisher trust.

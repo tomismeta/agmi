@@ -2848,4 +2848,46 @@ fn compact_diagnostics_keeps_prerequisite_with_authorized_command_and_updates_li
     {
         assert_eq!(findings["truncated"], true);
     }
+
+    // Medium #4: 4-action cutoff never retains `lane resume` without its following scope warning,
+    // and Pass 5 sets release_truncated=true if nonempty blocker_ids are omitted.
+    let lane_resume = json!({
+        "kind": "command",
+        "authorization_required": true,
+        "argv": ["agmi", "lane", "resume", "answer", "--expected-control", "tok"]
+    });
+    let scope_warning = json!({
+        "kind": "instruction",
+        "authorization_required": false,
+        "message": "This removes only the selected lane override."
+    });
+    let mut paired = json!({
+        "healthy": false,
+        "work": {
+            "answer": {
+                "intervention": {
+                    "status": "operator_required",
+                    "reason": "manual",
+                    "blocker_ids": [101, 102],
+                    "release_truncated": false
+                },
+                "next_actions": [
+                    {"kind": "command", "authorization_required": false, "argv": ["agmi", "status"]},
+                    {"kind": "command", "authorization_required": false, "argv": ["agmi", "health"]},
+                    {"kind": "command", "authorization_required": false, "argv": ["agmi", "lane", "show", "answer"]},
+                    lane_resume.clone(),
+                    scope_warning.clone()
+                ]
+            }
+        }
+    });
+    agmi::health::compact_diagnostics(&mut paired);
+    let kept = paired["work"]["answer"]["next_actions"].as_array().unwrap();
+    let kept_resume = kept.iter().any(|a| a == &lane_resume);
+    let kept_warn = kept.iter().any(|a| a == &scope_warning);
+    assert!(
+        !kept_resume || kept_warn,
+        "lane resume cannot survive 4-action cutoff without its scope warning: {kept:?}"
+    );
+    assert_eq!(paired["presentation"]["truncated"], true);
 }

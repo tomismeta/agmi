@@ -50,8 +50,17 @@ impl Drop for ScrubBytes {
 pub enum RegularReadError {
     NotFound,
     UnsafeFile,
+    ReservedTarget,
     TooLarge,
     Io,
+}
+
+/// Reserved configuration, credential, and durable-state boundaries checked
+/// both by path/parent identity and against an opened file descriptor's inode.
+pub(crate) struct ReservedContext<'a> {
+    pub(crate) config_path: &'a Path,
+    pub(crate) credential_file: &'a Path,
+    pub(crate) state_dir: &'a Path,
 }
 
 fn map_open_error(error: io::Error) -> RegularReadError {
@@ -92,6 +101,98 @@ pub fn read_bounded_regular(
     let file = options.open(path).map_err(map_open_error)?;
     let metadata = file.metadata().map_err(|_| RegularReadError::Io)?;
     validate_regular_metadata(&metadata, require_private)?;
+    if metadata.len() > max_bytes as u64 {
+        return Err(RegularReadError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(max_bytes.saturating_add(1));
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| RegularReadError::Io)?;
+    if bytes.len() > max_bytes {
+        wipe_bytes(&mut bytes);
+        return Err(RegularReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Open a regular file through a pinned parent directory descriptor (`openat` +
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix) and verify the **opened descriptor's**
+/// `(dev, ino)` against `reserved` BEFORE reading any bytes, closing TOCTOU races on
+/// writable intermediate directories.
+pub(crate) fn read_bounded_regular_checked(
+    path: &Path,
+    max_bytes: usize,
+    require_private: bool,
+    reserved: &ReservedContext<'_>,
+) -> Result<Vec<u8>, RegularReadError> {
+    if is_reserved_target(
+        reserved.config_path,
+        reserved.credential_file,
+        reserved.state_dir,
+        path,
+    ) {
+        return Err(RegularReadError::ReservedTarget);
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().ok_or(RegularReadError::UnsafeFile)?;
+        let parent_c = CString::new(parent.as_os_str().as_bytes())
+            .map_err(|_| RegularReadError::UnsafeFile)?;
+        let name_c = CString::new(name.as_bytes()).map_err(|_| RegularReadError::UnsafeFile)?;
+
+        let dir_fd = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(map_open_error(io::Error::last_os_error()));
+        }
+        let dir_file = unsafe { File::from_raw_fd(dir_fd) };
+        let dir_meta = dir_file.metadata().map_err(|_| RegularReadError::Io)?;
+        let dir_id = (dir_meta.dev(), dir_meta.ino());
+        if let Some(state_id) = reserved_state_identity(reserved.state_dir)
+            && (dir_id == state_id || path_ancestors_match_id(parent, state_id))
+        {
+            return Err(RegularReadError::ReservedTarget);
+        }
+
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        drop(dir_file);
+        if fd < 0 {
+            return Err(map_open_error(io::Error::last_os_error()));
+        }
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        options.open(path).map_err(map_open_error)?
+    };
+
+    let metadata = file.metadata().map_err(|_| RegularReadError::Io)?;
+    validate_regular_metadata(&metadata, require_private)?;
+    #[cfg(unix)]
+    if opened_fd_is_reserved(&metadata, reserved) {
+        return Err(RegularReadError::ReservedTarget);
+    }
     if metadata.len() > max_bytes as u64 {
         return Err(RegularReadError::TooLarge);
     }
@@ -293,10 +394,81 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
+#[cfg(unix)]
+fn reserved_state_identity(state_dir: &Path) -> Option<(u64, u64)> {
+    let resolved = canonicalize_existing_prefix(state_dir);
+    file_identity(state_dir).or_else(|| file_identity(&resolved))
+}
+
+#[cfg(unix)]
+fn path_ancestors_match_id(path: &Path, state_id: (u64, u64)) -> bool {
+    let resolved = canonicalize_existing_prefix(path);
+    for base in [path, resolved.as_path()] {
+        for ancestor in base.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if file_identity(ancestor) == Some(state_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let opened_id = (metadata.dev(), metadata.ino());
+    let resolved_config = canonicalize_existing_prefix(reserved.config_path);
+    let config_id = file_identity(reserved.config_path).or_else(|| file_identity(&resolved_config));
+    if config_id == Some(opened_id) {
+        return true;
+    }
+    if !reserved.credential_file.as_os_str().is_empty() {
+        let resolved_cred = fs::canonicalize(reserved.credential_file)
+            .unwrap_or_else(|_| canonicalize_existing_prefix(reserved.credential_file));
+        let cred_id =
+            file_identity(reserved.credential_file).or_else(|| file_identity(&resolved_cred));
+        if cred_id == Some(opened_id) {
+            return true;
+        }
+    }
+    if reserved_state_identity(reserved.state_dir) == Some(opened_id) {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn same_parent_case_insensitive_name(a: &Path, b: &Path) -> bool {
+    let (Some(name_a), Some(name_b)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    if !name_a
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&name_b.to_string_lossy())
+    {
+        return false;
+    }
+    let parent_a = a
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_b = b
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match (file_identity(parent_a), file_identity(parent_b)) {
+        (Some(id_a), Some(id_b)) => id_a == id_b,
+        _ => canonicalize_existing_prefix(parent_a) == canonicalize_existing_prefix(parent_b),
+    }
+}
+
 /// Shared reserved-target policy for guidance, rubric, and simulation output paths.
 /// Rejects `config_path`, `credential_file`, and anything inside `state_dir` using BOTH
 /// canonical path comparison AND OS file/directory identity (`dev`, `ino`), protecting
-/// against symlinks, hardlinks, and case-insensitive volumes (e.g. macOS APFS).
+/// against symlinks, hardlinks, and case-insensitive volumes (including absent names).
 pub(crate) fn is_reserved_target(
     config_path: &Path,
     credential_file: &Path,
@@ -324,7 +496,7 @@ pub(crate) fn is_reserved_target(
                 .or_else(|| resolved_cred.as_deref().and_then(file_identity))
         });
         let cred_id = cred_id.flatten();
-        let state_id = file_identity(state_dir).or_else(|| file_identity(&resolved_state));
+        let state_id = reserved_state_identity(state_dir);
 
         let target_ids = [
             file_identity(target),
@@ -339,19 +511,21 @@ pub(crate) fn is_reserved_target(
                 return true;
             }
         }
+        // Reserve absent config/credential names relative to their actual parent directory
+        // so case-insensitive aliases cannot occupy a missing credential path.
+        if same_parent_case_insensitive_name(&resolved_target, &resolved_config)
+            || resolved_cred
+                .as_deref()
+                .is_some_and(|cred| same_parent_case_insensitive_name(&resolved_target, cred))
+        {
+            return true;
+        }
         // Walk ancestors of both raw and resolved target paths so non-existent children
         // under case-folded or hardlinked aliases of `state_dir` are also rejected.
-        if let Some(sid) = state_id {
-            for base in [target, resolved_target.as_path()] {
-                for ancestor in base.ancestors() {
-                    if ancestor.as_os_str().is_empty() {
-                        break;
-                    }
-                    if file_identity(ancestor) == Some(sid) {
-                        return true;
-                    }
-                }
-            }
+        if let Some(sid) = state_id
+            && path_ancestors_match_id(target, sid)
+        {
+            return true;
         }
     }
     false
@@ -555,6 +729,31 @@ mod tests {
                     &upper_state.join("future-report.json")
                 ));
             }
+            // Low #2: Absent credential name is reserved relative to its parent directory
+            // even under a different casing on case-insensitive volumes.
+            let absent_cred = dir.path().join("absent_key.txt");
+            let absent_upper = dir.path().join("ABSENT_KEY.TXT");
+            assert!(is_reserved_target(
+                &config,
+                &absent_cred,
+                &state,
+                &absent_upper
+            ));
+
+            // High #1: Checked open-fd reader refuses reserved credential before reading bytes.
+            let ctx = ReservedContext {
+                config_path: &config,
+                credential_file: &cred,
+                state_dir: &state,
+            };
+            assert_eq!(
+                read_bounded_regular_checked(&cred, 4096, false, &ctx),
+                Err(RegularReadError::ReservedTarget)
+            );
+            assert_eq!(
+                read_bounded_regular_checked(&hard, 4096, false, &ctx),
+                Err(RegularReadError::ReservedTarget)
+            );
         }
     }
 }

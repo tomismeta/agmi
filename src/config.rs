@@ -1137,6 +1137,7 @@ impl Config {
                     ConfigDiagnostic::new("file_too_large", "Configuration exceeds 64 KiB.")
                 }
                 crate::fs_util::RegularReadError::UnsafeFile
+                | crate::fs_util::RegularReadError::ReservedTarget
                 | crate::fs_util::RegularReadError::Io => ConfigDiagnostic::new(
                     "file_unreadable",
                     "Cannot open configuration; inspect the selected file and its access permissions.",
@@ -1269,29 +1270,20 @@ impl Config {
         if load_guidance {
             let cred_file = config.network.credential_file.clone();
             let state_dir = config.state_dir.clone();
-            let check_reserved = |target: &Path, kind: LaneId, layer: &'static str| -> Result<()> {
-                ensure!(
-                    !crate::fs_util::is_reserved_target(&absolute, &cred_file, &state_dir, target),
-                    ConfigDiagnostic::guidance(
-                        "guidance_reserved_target",
-                        kind,
-                        layer,
-                        "Guidance cannot target configuration, credentials, or durable state files."
-                    )
-                );
-                Ok(())
+            let reserved = crate::fs_util::ReservedContext {
+                config_path: &absolute,
+                credential_file: &cred_file,
+                state_dir: &state_dir,
             };
             for (kind, model) in [
                 (LaneId::Answer, &mut config.capabilities.answer.model),
                 (LaneId::Judge, &mut config.capabilities.judge.model),
             ] {
                 if let Some(path) = &model.guidance_file {
-                    check_reserved(path, kind, "user")?;
-                    model.guidance = read_guidance(path, kind, "user")?;
+                    model.guidance = read_guidance_checked(path, kind, "user", &reserved)?;
                 }
                 if let Some(path) = &model.core_guidance_file {
-                    check_reserved(path, kind, "core")?;
-                    model.core_guidance = read_guidance(path, kind, "core")?;
+                    model.core_guidance = read_guidance_checked(path, kind, "core", &reserved)?;
                     ensure!(
                         !model.core_guidance.trim().is_empty(),
                         ConfigDiagnostic::guidance(
@@ -1307,12 +1299,12 @@ impl Config {
                 && loop_cfg.is_effective()
             {
                 if let Some(path) = &loop_cfg.rubric_file {
-                    check_reserved(path, LaneId::Answer, "rubric")?;
-                    loop_cfg.rubric = read_guidance_bounded(
+                    loop_cfg.rubric = read_guidance_bounded_checked(
                         path,
                         LaneId::Answer,
                         "rubric",
                         MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                        &reserved,
                     )?;
                     ensure!(
                         !loop_cfg.rubric.trim().is_empty(),
@@ -1325,21 +1317,21 @@ impl Config {
                     );
                 }
                 if let Some(path) = &loop_cfg.sharpen_guidance_file {
-                    check_reserved(path, LaneId::Answer, "sharpen")?;
-                    loop_cfg.sharpen_guidance = read_guidance_bounded(
+                    loop_cfg.sharpen_guidance = read_guidance_bounded_checked(
                         path,
                         LaneId::Answer,
                         "sharpen",
                         MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                        &reserved,
                     )?;
                 }
                 if let Some(path) = &loop_cfg.select_guidance_file {
-                    check_reserved(path, LaneId::Answer, "select")?;
-                    loop_cfg.select_guidance = read_guidance_bounded(
+                    loop_cfg.select_guidance = read_guidance_bounded_checked(
                         path,
                         LaneId::Answer,
                         "select",
                         MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                        &reserved,
                     )?;
                 }
             }
@@ -2223,44 +2215,54 @@ fn validate_duration(field: &'static str, seconds: u64, allow_zero: bool) -> Res
     Ok(())
 }
 
-pub(crate) fn read_guidance(path: &Path, kind: LaneId, layer: &'static str) -> Result<Arc<str>> {
-    read_guidance_bounded(path, kind, layer, MAX_GUIDANCE_BYTES)
+fn read_guidance_checked(
+    path: &Path,
+    kind: LaneId,
+    layer: &'static str,
+    reserved: &crate::fs_util::ReservedContext<'_>,
+) -> Result<Arc<str>> {
+    read_guidance_bounded_checked(path, kind, layer, MAX_GUIDANCE_BYTES, reserved)
 }
 
-pub(crate) fn read_guidance_bounded(
+fn read_guidance_bounded_checked(
     path: &Path,
     kind: LaneId,
     layer: &'static str,
     max_bytes: usize,
+    reserved: &crate::fs_util::ReservedContext<'_>,
 ) -> Result<Arc<str>> {
-    let bytes =
-        crate::fs_util::read_bounded_regular(path, max_bytes, false).map_err(|error| {
-            match error {
-                crate::fs_util::RegularReadError::NotFound => ConfigDiagnostic::guidance(
-                    "guidance_missing",
-                    kind,
-                    layer,
-                    "Cannot open model guidance; inspect the configured file and its access permissions.",
-                ),
-                crate::fs_util::RegularReadError::UnsafeFile => ConfigDiagnostic::guidance(
-                    "guidance_not_regular",
-                    kind,
-                    layer,
-                    "Model guidance must be a regular file.",
-                ),
-                crate::fs_util::RegularReadError::TooLarge => ConfigDiagnostic::guidance(
-                    "guidance_too_large",
-                    kind,
-                    layer,
-                    "Model guidance exceeds its allowed size limit.",
-                ),
-                crate::fs_util::RegularReadError::Io => ConfigDiagnostic::guidance(
-                    "guidance_unreadable",
-                    kind,
-                    layer,
-                    "Cannot read model guidance file.",
-                ),
-            }
+    let bytes = crate::fs_util::read_bounded_regular_checked(path, max_bytes, false, reserved)
+        .map_err(|error| match error {
+            crate::fs_util::RegularReadError::NotFound => ConfigDiagnostic::guidance(
+                "guidance_missing",
+                kind,
+                layer,
+                "Cannot open model guidance; inspect the configured file and its access permissions.",
+            ),
+            crate::fs_util::RegularReadError::UnsafeFile => ConfigDiagnostic::guidance(
+                "guidance_not_regular",
+                kind,
+                layer,
+                "Model guidance must be a regular file.",
+            ),
+            crate::fs_util::RegularReadError::ReservedTarget => ConfigDiagnostic::guidance(
+                "guidance_reserved_target",
+                kind,
+                layer,
+                "Guidance cannot target configuration, credentials, or durable state files.",
+            ),
+            crate::fs_util::RegularReadError::TooLarge => ConfigDiagnostic::guidance(
+                "guidance_too_large",
+                kind,
+                layer,
+                "Model guidance exceeds its allowed size limit.",
+            ),
+            crate::fs_util::RegularReadError::Io => ConfigDiagnostic::guidance(
+                "guidance_unreadable",
+                kind,
+                layer,
+                "Cannot read model guidance file.",
+            ),
         })?;
     validate_guidance_bytes(&bytes).map_err(|_| {
         ConfigDiagnostic::guidance(
@@ -3074,11 +3076,19 @@ mod tests {
     fn guidance_rejects_binary_oversized_and_nonregular_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("guidance");
+        let cfg = dir.path().join("config.toml");
+        let cred = dir.path().join("cred.secret");
+        let state = dir.path().join("state");
+        let reserved = crate::fs_util::ReservedContext {
+            config_path: &cfg,
+            credential_file: &cred,
+            state_dir: &state,
+        };
         std::fs::write(&path, [0xff]).unwrap();
-        assert!(read_guidance(&path, LaneId::Answer, "user").is_err());
+        assert!(read_guidance_checked(&path, LaneId::Answer, "user", &reserved).is_err());
         std::fs::write(&path, vec![b'a'; MAX_GUIDANCE_BYTES + 1]).unwrap();
-        assert!(read_guidance(&path, LaneId::Answer, "user").is_err());
-        assert!(read_guidance(dir.path(), LaneId::Answer, "user").is_err());
+        assert!(read_guidance_checked(&path, LaneId::Answer, "user", &reserved).is_err());
+        assert!(read_guidance_checked(dir.path(), LaneId::Answer, "user", &reserved).is_err());
     }
 
     #[test]

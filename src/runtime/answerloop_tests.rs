@@ -408,6 +408,13 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
         5
     );
     assert!(inspected["answerloop"]["winner_proof_digest"].is_string());
+    // Medium #1: Live private inspect exposes blind A/B grades and rule-preservation flags.
+    let sel_slot = &inspected["answerloop"]["slots"][2];
+    assert_eq!(sel_slot["stage"], "select");
+    assert!(sel_slot["rubric_verdict"]["grade_a"].is_u64());
+    assert!(sel_slot["rubric_verdict"]["grade_b"].is_u64());
+    assert_eq!(sel_slot["rubric_verdict"]["preserves_rules_a"], true);
+    assert_eq!(sel_slot["rubric_verdict"]["preserves_rules_b"], true);
 
     // Public status & operations_list MUST NEVER leak drafts, rationales, or rubric text.
     let public_status =
@@ -894,4 +901,250 @@ async fn answerloop_once_refuses_fresh_multicall_run_and_dispatches_existing_win
         submitted.lock().unwrap().as_slice(),
         ["Pre-committed AnswerLoop winner explains burn cleanly."]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatchable_payload() {
+    for order in [
+        PresentationOrder::IncumbentFirst,
+        PresentationOrder::ChallengerFirst,
+    ] {
+        let mut config = Config::default();
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.judge.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Off;
+        config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+        config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+        config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+            enabled: true,
+            pitch_count: 2,
+            max_sharpen_rounds: 0,
+            slot_timeout_seconds: Some(30),
+            run_timeout_seconds: Some(300),
+            ..AnswerLoopConfig::default()
+        });
+        let (_temp, mut host, _stop) = fixture_with(config);
+        let words = vec!["burn".to_owned()];
+        let fingerprint =
+            crate::store::digest(serde_json::to_vec(&(42u64, &words, 10usize, 200usize)).unwrap());
+        let work_key = format!("42:{fingerprint}");
+        let challenge = Challenge {
+            epoch: 42,
+            words,
+            answered: false,
+            min_chars: 10,
+            max_chars: 200,
+            fingerprint,
+        };
+        let input = host
+            .ctx
+            .challenge_input(LaneId::Answer, &challenge)
+            .unwrap();
+        let req_val = serde_json::to_value(&input).unwrap();
+        let stamp = host.ctx.admission_stamp(LaneId::Answer).unwrap();
+        let (account, lane) = host.ctx.lane_gates(LaneId::Answer).unwrap().unwrap();
+        let policy = json!({
+            "model": &host.ctx.config.capabilities.answer.model,
+            "lane_revision": stamp.lane_config_revision,
+            "producer_revision": host.ctx.config.producer_revision(LaneId::Answer).unwrap(),
+        });
+        let (op, binding) = host
+            .ctx
+            .store
+            .begin_answerloop_preparation(
+                &host.ctx.config,
+                &account,
+                &lane,
+                &stamp,
+                AnswerLoopRunDraft {
+                    work_key: &work_key,
+                    epoch: 42,
+                    request: &req_val,
+                    frozen_request_json: &serde_json::to_string(&req_val).unwrap(),
+                    core_guidance: "Answer concisely.",
+                    user_guidance: "",
+                    sharpen_guidance: crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
+                    select_guidance: crate::answerloop::BUNDLED_SELECT_GUIDANCE,
+                    rubric: crate::answerloop::BUNDLED_RUBRIC,
+                    policy: &policy,
+                    retry: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let reserve_and_finish_pitch =
+            |host: &mut HostAccess, slot_index: u32, text: &str| -> i64 {
+                let sid = host
+                    .ctx
+                    .store
+                    .reserve_answerloop_slot(
+                        &host.ctx.config,
+                        &account,
+                        &lane,
+                        &stamp,
+                        &binding,
+                        AnswerLoopSlotReservation {
+                            slot_index,
+                            stage: Stage::Pitch,
+                            round: slot_index,
+                            parent_slot_id: None,
+                            incumbent_slot_id: None,
+                            challenger_slot_id: None,
+                            presentation_order: None,
+                            requested_route_json: "{}",
+                            invocation_id: &format!("inv-disq-{order:?}-{slot_index}"),
+                            input_material_id: None,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    host.ctx
+                        .store
+                        .admit_answerloop_slot_launch(
+                            &host.ctx.config,
+                            &account,
+                            &lane,
+                            &stamp,
+                            &binding,
+                            sid,
+                            now() + 60,
+                        )
+                        .unwrap()
+                );
+                host.ctx
+                    .store
+                    .finish_answerloop_slot(
+                        &host.ctx.config,
+                        &binding,
+                        AnswerLoopSlotOutcome {
+                            slot_id: sid,
+                            observed_route_json: None,
+                            execution: SlotExecution::Completed,
+                            outcome: SlotOutcome::Captured,
+                            decision: Some(SlotDecision::CandidateValid),
+                            reason_code: "ok",
+                            draft_answer: Some(text),
+                            select_rationale: None,
+                        },
+                    )
+                    .unwrap();
+                sid
+            };
+        let s0 = reserve_and_finish_pitch(&mut host, 0, "Pitch 0 burn draft violating rule.");
+        let s1 = reserve_and_finish_pitch(&mut host, 1, "Pitch 1 burn draft violating rule.");
+
+        let sel_id = host
+            .ctx
+            .store
+            .reserve_answerloop_slot(
+                &host.ctx.config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                AnswerLoopSlotReservation {
+                    slot_index: 2,
+                    stage: Stage::Select,
+                    round: 1,
+                    parent_slot_id: None,
+                    incumbent_slot_id: Some(s0),
+                    challenger_slot_id: Some(s1),
+                    presentation_order: Some(order),
+                    requested_route_json: "{}",
+                    invocation_id: &format!("inv-disq-{order:?}-select"),
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            host.ctx
+                .store
+                .admit_answerloop_slot_launch(
+                    &host.ctx.config,
+                    &account,
+                    &lane,
+                    &stamp,
+                    &binding,
+                    sel_id,
+                    now() + 60,
+                )
+                .unwrap()
+        );
+        let verdict = SelectVerdict {
+            choice: crate::answerloop::SelectChoice::Tie,
+            reason_code: crate::answerloop::SelectReasonCode::TieEquivalent,
+            grade_a: 2,
+            grade_b: 2,
+            preserves_rules_a: false,
+            preserves_rules_b: false,
+        };
+        let (dec, rsn) = order.resolve_verdict(verdict, false);
+        let encoded = crate::answerloop::encode_select_evidence(
+            verdict,
+            "Both drafts fail required enforcement rules despite similar structure.",
+        );
+        host.ctx
+            .store
+            .finish_answerloop_slot(
+                &host.ctx.config,
+                &binding,
+                AnswerLoopSlotOutcome {
+                    slot_id: sel_id,
+                    observed_route_json: None,
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(dec),
+                    reason_code: rsn,
+                    draft_answer: None,
+                    select_rationale: Some(&encoded),
+                },
+            )
+            .unwrap();
+
+        // Incumbent MUST be cleared in SQLite; committing s0 MUST fail closed!
+        let run_rec = host.ctx.store.answerloop_run(op.id).unwrap().unwrap();
+        assert_eq!(run_rec.incumbent_slot_id, None);
+        assert!(
+            host.ctx
+                .store
+                .commit_answerloop_winner(
+                    &host.ctx.config,
+                    &binding,
+                    s0,
+                    StopReason::PlanCompleted,
+                    &json!({}),
+                )
+                .is_err(),
+            "disqualified incumbent must never commit to a dispatchable payload"
+        );
+
+        let slots = host.ctx.store.answerloop_slots(op.id).unwrap();
+        assert_eq!(
+            next_directive(&run_rec.plan, &slots, 6, now()),
+            LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::NoValidCandidate,
+            }
+        );
+        host.ctx
+            .store
+            .close_answerloop_without_winner(
+                &host.ctx.config,
+                &binding,
+                StopReason::NoValidCandidate,
+                false,
+            )
+            .unwrap();
+        let closed = host.ctx.store.operation(op.id).unwrap().unwrap();
+        assert!(
+            closed.payload.is_none(),
+            "no dispatchable payload may exist"
+        );
+        assert_ne!(closed.state, "generated");
+        drop(lane);
+        drop(account);
+    }
 }
