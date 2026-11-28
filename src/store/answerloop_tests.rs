@@ -705,7 +705,7 @@ fn off_restart_on_cannot_revive_direct_or_payload_reused_winners_and_late_slot_c
     let retired = store
         .retire_answerloop_runs(&config, "answerloop_disabled")
         .unwrap();
-    assert_eq!(retired, 1);
+    assert_eq!(retired, 2);
 
     // Already-sent op1 stays 'unknown' with job_id intact for reconciliation.
     let op1_after = store.operation(committed.id).unwrap().unwrap();

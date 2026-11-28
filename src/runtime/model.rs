@@ -166,6 +166,9 @@ impl ModelSlot {
         let request = match request {
             NativeRequest::Answer(_) => NativeRequest::Answer(AnswerTask::new(wire)?),
             NativeRequest::Grade(_) => NativeRequest::Grade(GradeTask::new(wire)?),
+            NativeRequest::Sharpen(_) | NativeRequest::Select(_) => {
+                unreachable!("AnswerLoop slots use AnswerLoop executor, not single-shot ModelSlot")
+            }
         };
         let input = json!({"solver":request.request(),"challenge_fingerprint":fingerprint});
         let stamp = host.admission_stamp(kind)?;

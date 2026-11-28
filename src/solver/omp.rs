@@ -91,12 +91,12 @@ pub(super) fn prepare(
     scratch: &Path,
     deadline: ExecutionDeadline,
 ) -> Result<Prepared> {
-    let request_json = String::from_utf8(encode_request(request.request())?)
+    let request_json = String::from_utf8(request.encode_payload()?)
         .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
     prepare_json(
         model,
         request_json,
-        SECURITY_AND_OUTPUT,
+        request.policy_prompt(),
         invocation_id,
         scratch,
         deadline,

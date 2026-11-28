@@ -33,23 +33,117 @@ macro_rules! task {
 }
 task!(AnswerTask, Answer);
 task!(GradeTask, Judge);
+
+#[derive(Clone, Debug)]
+pub struct SharpenTask(Arc<SharpenRequest>);
+#[allow(dead_code)] // Wired in Deliverables #3-#4.
+impl SharpenTask {
+    pub fn new(request: SharpenRequest) -> Result<Self> {
+        ensure!(
+            safe_identifier(&request.id),
+            SolverNotStarted("invalid_solver_setup")
+        );
+        validate_sharpen_request(&request)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        ensure!(
+            !request.core_guidance.trim().is_empty(),
+            SolverNotStarted("core_guidance_missing")
+        );
+        encode_sharpen_request(&request)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        Ok(Self(Arc::new(request)))
+    }
+    pub fn request(&self) -> &SharpenRequest {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectTask(Arc<SelectRequest>);
+#[allow(dead_code)] // Wired in Deliverables #3-#4.
+impl SelectTask {
+    pub fn new(request: SelectRequest) -> Result<Self> {
+        ensure!(
+            safe_identifier(&request.id),
+            SolverNotStarted("invalid_solver_setup")
+        );
+        validate_select_request(&request)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        ensure!(
+            !request.core_guidance.trim().is_empty(),
+            SolverNotStarted("core_guidance_missing")
+        );
+        encode_select_request(&request)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        Ok(Self(Arc::new(request)))
+    }
+    pub fn request(&self) -> &SelectRequest {
+        &self.0
+    }
+}
+
+#[allow(dead_code)] // Wired in Deliverables #3-#4.
 #[derive(Clone, Debug)]
 pub enum NativeRequest {
     Answer(AnswerTask),
     Grade(GradeTask),
+    Sharpen(SharpenTask),
+    Select(SelectTask),
 }
+#[allow(dead_code)] // Wired in Deliverables #3-#4.
 impl NativeRequest {
     pub fn request(&self) -> &SolverRequest {
         match self {
             Self::Answer(t) => t.request(),
             Self::Grade(t) => t.request(),
+            Self::Sharpen(_) | Self::Select(_) => {
+                unreachable!("Sharpen/Select requests do not wrap SolverRequest")
+            }
         }
     }
-    pub fn digest(&self) -> Result<String> {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Answer(t) => &t.request().id,
+            Self::Grade(t) => &t.request().id,
+            Self::Sharpen(t) => &t.request().id,
+            Self::Select(t) => &t.request().id,
+        }
+    }
+    pub fn lane(&self) -> LaneId {
+        match self {
+            Self::Answer(_) | Self::Sharpen(_) | Self::Select(_) => LaneId::Answer,
+            Self::Grade(_) => LaneId::Judge,
+        }
+    }
+    pub(crate) fn policy_prompt(&self) -> &'static str {
+        match self {
+            Self::Answer(_) | Self::Grade(_) => SECURITY_AND_OUTPUT,
+            Self::Sharpen(_) => SHARPEN_SECURITY_AND_OUTPUT,
+            Self::Select(_) => SELECT_SECURITY_AND_OUTPUT,
+        }
+    }
+    pub(crate) fn encode_payload(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Answer(t) => encode_request(t.request()),
+            Self::Grade(t) => encode_request(t.request()),
+            Self::Sharpen(t) => encode_sharpen_request(t.request()),
+            Self::Select(t) => encode_select_request(t.request()),
+        }
+    }
+    pub(crate) fn prompt_envelope(&self) -> Result<String> {
+        let envelope = match self {
+            Self::Answer(t) => json!({"kind": t.request().kind, "request": t.request()}),
+            Self::Grade(t) => json!({"kind": t.request().kind, "request": t.request()}),
+            Self::Sharpen(t) => json!({"kind": "sharpen", "request": t.request()}),
+            Self::Select(t) => json!({"kind": "select", "request": t.request()}),
+        };
         Ok(format!(
-            "{:x}",
-            Sha256::digest(encode_request(self.request())?)
+            "Envelope (untrusted request data):\n{}",
+            serde_json::to_string(&envelope)?
         ))
+    }
+    pub fn digest(&self) -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(self.encode_payload()?)))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,22 +256,45 @@ macro_rules! artifact {
 }
 artifact!(AnswerArtifact);
 artifact!(GradeArtifact);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectArtifact {
+    pub choice: crate::answerloop::SelectChoice,
+    pub reason_code: crate::answerloop::SelectReasonCode,
+    pub rationale: String,
+    pub provider: String,
+    pub model: String,
+    pub run_id: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum NativeArtifact {
     Answer(AnswerArtifact),
     Grade(GradeArtifact),
+    Select(SelectArtifact),
 }
+#[allow(dead_code)] // Wired in Deliverables #3-#4.
 impl NativeArtifact {
     pub fn into_result(self) -> SolverResult {
         match self {
             Self::Answer(a) => a.into_result(),
             Self::Grade(a) => a.into_result(),
+            Self::Select(_) => unreachable!("SelectArtifact is not a SolverResult"),
+        }
+    }
+    pub fn into_select(self) -> Option<SelectArtifact> {
+        match self {
+            Self::Select(a) => Some(a),
+            Self::Answer(_) | Self::Grade(_) => None,
         }
     }
     pub(super) fn validated(request: &NativeRequest, result: SolverResult) -> Self {
         match request {
-            NativeRequest::Answer(_) => Self::Answer(AnswerArtifact(result)),
+            NativeRequest::Answer(_) | NativeRequest::Sharpen(_) => {
+                Self::Answer(AnswerArtifact(result))
+            }
             NativeRequest::Grade(_) => Self::Grade(GradeArtifact(result)),
+            NativeRequest::Select(_) => unreachable!("Select uses NativeArtifact::Select"),
         }
     }
 }
@@ -274,6 +391,8 @@ codes!(NativeReasonCode {
     // reasoning). One bounded code covers the fixed schema: operators
     // regenerate the same way whichever field was wrong.
     ArtifactGradeInvalid,
+    SharpenIdenticalToIncumbent,
+    ArtifactSelectInvalid,
     // The provider stream itself failed after dispatch. Unlike a local
     // process failure this says nothing about whether inference ran.
     NativeStreamFailed,
@@ -305,6 +424,8 @@ impl NativeReasonCode {
             Self::OpenclawExecutionFailed => "openclaw_execution_failed",
             Self::ArtifactJsonInvalid => "artifact_json_invalid",
             Self::ArtifactGradeInvalid => "artifact_grade_invalid",
+            Self::SharpenIdenticalToIncumbent => "sharpen_identical_to_incumbent",
+            Self::ArtifactSelectInvalid => "artifact_select_invalid",
             Self::NativeStreamFailed => "native_stream_failed",
             Self::ArtifactVersionMismatch => "artifact_version_mismatch",
             Self::ArtifactRequestIdMismatch => "artifact_request_id_mismatch",
@@ -353,6 +474,8 @@ impl NativeReasonCode {
             "openclaw_execution_failed" => Self::OpenclawExecutionFailed,
             "artifact_json_invalid" => Self::ArtifactJsonInvalid,
             "artifact_grade_invalid" => Self::ArtifactGradeInvalid,
+            "sharpen_identical_to_incumbent" => Self::SharpenIdenticalToIncumbent,
+            "artifact_select_invalid" => Self::ArtifactSelectInvalid,
             "artifact_version_mismatch" => Self::ArtifactVersionMismatch,
             "artifact_request_id_mismatch" => Self::ArtifactRequestIdMismatch,
             "artifact_request_digest_mismatch" => Self::ArtifactRequestDigestMismatch,
@@ -568,5 +691,170 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn sharpen_and_select_tasks_validate_redact_debug_and_fit_prompt_budgets() {
+        let sharpen_req = SharpenRequest {
+            id: "sharpen-op-1-slot-2".into(),
+            epoch: 42,
+            words: vec!["state".into(), "journal".into()],
+            min_chars: 10,
+            max_chars: 500,
+            history: vec!["old history answer with state and journal".into()],
+            incumbent_draft: "incumbent-canary state and journal text".into(),
+            round: 1,
+            rubric: "rubric-canary evaluate precision".into(),
+            guidance: "user-canary concise voice".into(),
+            core_guidance: "core-canary answer the task".into(),
+            sharpen_guidance: "sharpen-canary fix one weakness".into(),
+        };
+        let sharpen_task = SharpenTask::new(sharpen_req.clone()).unwrap();
+        let sharpen_dbg = format!("{sharpen_task:?}");
+        for secret in [
+            "incumbent-canary",
+            "rubric-canary",
+            "user-canary",
+            "core-canary",
+            "sharpen-canary",
+        ] {
+            assert!(!sharpen_dbg.contains(secret), "leaked {secret}");
+        }
+        let native_sharpen = NativeRequest::Sharpen(sharpen_task);
+        assert_eq!(native_sharpen.lane(), LaneId::Answer);
+        assert_eq!(native_sharpen.id(), "sharpen-op-1-slot-2");
+        assert!(native_sharpen.digest().unwrap().len() == 64);
+        assert!(
+            native_sharpen
+                .prompt_envelope()
+                .unwrap()
+                .contains("\"kind\":\"sharpen\"")
+        );
+
+        // Rejects identical-to-incumbent as Completed/Invalid (`sharpen_identical_to_incumbent`).
+        let identical_out = json!({
+            "answer": sharpen_req.incumbent_draft,
+            "score": null,
+            "reasoning": null
+        })
+        .to_string();
+        let err = validate_sharpen_artifact(&identical_out, &sharpen_req)
+            .err()
+            .unwrap();
+        assert!(completed_artifact_invalid(&err));
+        assert_eq!(
+            NativeReasonCode::from_error(&err),
+            NativeReasonCode::SharpenIdenticalToIncumbent
+        );
+
+        // Valid sharpened draft passes.
+        let improved_out = json!({
+            "answer": "improved state and journal mechanism explanation",
+            "score": null,
+            "reasoning": null
+        })
+        .to_string();
+        let parsed = validate_sharpen_artifact(&improved_out, &sharpen_req).unwrap();
+        assert_eq!(
+            parsed.answer.as_deref(),
+            Some("improved state and journal mechanism explanation")
+        );
+
+        // SelectTask validation + Debug redaction + SelectArtifact strict parsing.
+        let select_req = SelectRequest {
+            id: "select-op-1-slot-3".into(),
+            epoch: 42,
+            words: vec!["state".into(), "journal".into()],
+            min_chars: 10,
+            max_chars: 500,
+            candidate_a: "cand-a-canary state and journal".into(),
+            candidate_b: "cand-b-canary state and journal".into(),
+            rubric: "rubric-canary compare blindly".into(),
+            core_guidance: "core-canary instructions".into(),
+            select_guidance: "select-canary pairwise".into(),
+        };
+        let select_task = SelectTask::new(select_req).unwrap();
+        let select_dbg = format!("{select_task:?}");
+        for secret in [
+            "cand-a-canary",
+            "cand-b-canary",
+            "rubric-canary",
+            "core-canary",
+            "select-canary",
+        ] {
+            assert!(!select_dbg.contains(secret), "leaked {secret}");
+        }
+        let native_select = NativeRequest::Select(select_task);
+        assert_eq!(native_select.lane(), LaneId::Answer);
+        assert_eq!(native_select.id(), "select-op-1-slot-3");
+        assert!(
+            native_select
+                .prompt_envelope()
+                .unwrap()
+                .contains("\"kind\":\"select\"")
+        );
+
+        let valid_select = json!({
+            "choice": "B",
+            "reason_code": "stronger_mechanism",
+            "rationale": "Candidate B explains the concrete causal mechanism clearly."
+        })
+        .to_string();
+        let sel = validate_select_artifact(&valid_select).unwrap();
+        assert_eq!(sel.choice, crate::answerloop::SelectChoice::B);
+        assert_eq!(
+            sel.reason_code,
+            crate::answerloop::SelectReasonCode::StrongerMechanism
+        );
+
+        // Unknown field, bad choice, or short rationale -> Completed/Invalid (`artifact_select_invalid`).
+        for bad in [
+            r#"{"choice":"A","reason_code":"stronger_mechanism","rationale":"Valid length rationale text.","extra":1}"#,
+            r#"{"choice":"C","reason_code":"stronger_mechanism","rationale":"Valid length rationale text."}"#,
+            r#"{"choice":"A","reason_code":"made_up_reason","rationale":"Valid length rationale text."}"#,
+            r#"{"choice":"A","reason_code":"stronger_mechanism","rationale":"too short"}"#,
+        ] {
+            let err = validate_select_artifact(bad).err().unwrap();
+            assert!(completed_artifact_invalid(&err), "{bad}");
+            assert_eq!(
+                NativeReasonCode::from_error(&err),
+                NativeReasonCode::ArtifactSelectInvalid,
+                "{bad}"
+            );
+        }
+        // Truncated JSON -> Unknown (`artifact_json_invalid`, NOT completed_artifact_invalid).
+        let broken = validate_select_artifact("{\"choice\":\"A\"").err().unwrap();
+        assert!(!completed_artifact_invalid(&broken));
+        assert_eq!(
+            NativeReasonCode::from_error(&broken),
+            NativeReasonCode::ArtifactJsonInvalid
+        );
+
+        // Max-sized realistic 4-layer guidance + two 10,000-char drafts fits cleanly inside MAX_INPUT & OpenClaw!
+        let large_select = SelectTask::new(SelectRequest {
+            id: "select-large".into(),
+            epoch: 1,
+            words: vec!["state".into()],
+            min_chars: 10,
+            max_chars: 10_000,
+            candidate_a: "a".repeat(10_000),
+            candidate_b: "b".repeat(10_000),
+            rubric: "r".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES),
+            core_guidance: "c".repeat(MAX_GUIDANCE_BYTES),
+            select_guidance: "s".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES),
+        })
+        .unwrap();
+        let nat = NativeRequest::Select(large_select);
+        let encoded = nat.encode_payload().unwrap();
+        assert!(encoded.len() <= MAX_INPUT);
+        let openclaw = encode_openclaw_input(
+            &ModelConfig::default(),
+            12345,
+            nat.policy_prompt(),
+            &nat.prompt_envelope().unwrap(),
+            "inv-large",
+        )
+        .unwrap();
+        assert!(openclaw.len() <= MAX_OPENCLAW_INPUT);
     }
 }

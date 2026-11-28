@@ -751,6 +751,20 @@ impl Store {
             "answerloop slot finish requires terminal execution and outcome"
         );
         ensure!(
+            match outcome.execution {
+                SlotExecution::NotStarted => outcome.outcome == SlotOutcome::NotStarted,
+                SlotExecution::Unknown => outcome.outcome == SlotOutcome::Unknown,
+                SlotExecution::Completed => {
+                    matches!(
+                        outcome.outcome,
+                        SlotOutcome::Captured | SlotOutcome::Invalid
+                    )
+                }
+                SlotExecution::Reserved => false,
+            },
+            "answerloop slot execution and outcome mismatch"
+        );
+        ensure!(
             launch_at.is_some() || outcome.execution == SlotExecution::NotStarted,
             "unlaunched answerloop slot can only finalize as not_started"
         );
@@ -765,6 +779,17 @@ impl Store {
                     outcome.draft_answer.is_none(),
                     "select slot cannot carry draft_answer"
                 );
+                if outcome.execution == SlotExecution::Completed
+                    && outcome.outcome == SlotOutcome::Captured
+                {
+                    ensure!(
+                        matches!(
+                            outcome.decision,
+                            Some(SlotDecision::KeepIncumbent | SlotDecision::PromoteChallenger)
+                        ),
+                        "completed captured select requires keep_incumbent or promote_challenger"
+                    );
+                }
                 if outcome.decision == Some(SlotDecision::PromoteChallenger) {
                     ensure!(
                         challenger_slot_id.is_some()
@@ -1257,6 +1282,7 @@ impl Store {
              WHERE retired_at IS NULL",
             params![at, reason],
         )? as u64;
+        let mut affected = retired;
         let mut emitted = false;
 
         // Close active runs that have NO in-flight reserved slot immediately;
@@ -1297,6 +1323,7 @@ impl Store {
                 params![at, op_id],
             )?;
             emitted = true;
+            affected = affected.saturating_add(1);
         }
 
         // Discard unsent `generated`/`prepared`/`retry` operations whose direct
@@ -1331,6 +1358,7 @@ impl Store {
                 params![at, op_id],
             )?;
             emitted = true;
+            affected = affected.saturating_add(1);
         }
         if emitted {
             Self::capture_and_trim_transition_events(&tx)?;
@@ -1338,7 +1366,7 @@ impl Store {
 
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
-        Ok(retired)
+        Ok(affected)
     }
 
     /// Startup crash recovery for unfinished AnswerLoop slots and `loop_active` runs.

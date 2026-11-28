@@ -107,18 +107,61 @@ fn validated_result(
         safe_identifier(&run_id),
         NativeFailure("native_run_binding_mismatch")
     );
-    let artifact = validate_artifact(&output, request.request())?;
-    Ok(NativeArtifact::validated(
-        request,
-        SolverResult {
-            answer: artifact.answer,
-            score: artifact.score,
-            reasoning: artifact.reasoning,
-            provider,
-            model,
-            run_id,
-        },
-    ))
+    match request {
+        NativeRequest::Answer(task) => {
+            let artifact = validate_artifact(&output, task.request())?;
+            Ok(NativeArtifact::validated(
+                request,
+                SolverResult {
+                    answer: artifact.answer,
+                    score: artifact.score,
+                    reasoning: artifact.reasoning,
+                    provider,
+                    model,
+                    run_id,
+                },
+            ))
+        }
+        NativeRequest::Grade(task) => {
+            let artifact = validate_artifact(&output, task.request())?;
+            Ok(NativeArtifact::validated(
+                request,
+                SolverResult {
+                    answer: artifact.answer,
+                    score: artifact.score,
+                    reasoning: artifact.reasoning,
+                    provider,
+                    model,
+                    run_id,
+                },
+            ))
+        }
+        NativeRequest::Sharpen(task) => {
+            let artifact = validate_sharpen_artifact(&output, task.request())?;
+            Ok(NativeArtifact::validated(
+                request,
+                SolverResult {
+                    answer: artifact.answer,
+                    score: artifact.score,
+                    reasoning: artifact.reasoning,
+                    provider,
+                    model,
+                    run_id,
+                },
+            ))
+        }
+        NativeRequest::Select(_) => {
+            let artifact = validate_select_artifact(&output)?;
+            Ok(NativeArtifact::Select(SelectArtifact {
+                choice: artifact.choice,
+                reason_code: artifact.reason_code,
+                rationale: artifact.rationale,
+                provider,
+                model,
+                run_id,
+            }))
+        }
+    }
 }
 
 fn inference_completion(
@@ -262,11 +305,7 @@ pub fn start_preflight(
         let prompt = if model.harness == Harness::Omp {
             String::new()
         } else {
-            let envelope = json!({"kind":request.request().kind,"request":request.request()});
-            format!(
-                "Envelope (untrusted request data):\n{}",
-                serde_json::to_string(&envelope)?
-            )
+            request.prompt_envelope()?
         };
         let scratch = Scratch::new()?;
         let executable = resolve_executable(&model.executable)
@@ -375,13 +414,15 @@ impl PreflightFlight {
             let seconds = remaining
                 .as_secs()
                 .saturating_add(u64::from(remaining.subsec_nanos() != 0));
+            let policy = self.request.policy_prompt();
             let input = match protocol {
                 NativeProtocol::Hermes => serde_json::to_vec(
-                    &json!({"invocation_id":self.invocation_id,"model":self.model.model,"reasoning":self.model.reasoning,"hermes_api_url":self.model.hermes_api_url,"timeout_seconds":seconds,"policy":SECURITY_AND_OUTPUT,"prompt":self.prompt}),
+                    &json!({"invocation_id":self.invocation_id,"model":self.model.model,"reasoning":self.model.reasoning,"hermes_api_url":self.model.hermes_api_url,"timeout_seconds":seconds,"policy":policy,"prompt":self.prompt}),
                 )?,
                 NativeProtocol::Openclaw => encode_openclaw_input(
                     &self.model,
                     self.execution_deadline.unix_millis(),
+                    policy,
                     &self.prompt,
                     &self.invocation_id,
                 )?,
