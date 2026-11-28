@@ -53,15 +53,26 @@ async fn missing_and_slow_jobs_never_own_healthy_same_lane_or_other_lane_slots()
         });
         runtime.plan().unwrap();
         collect_until(&mut runtime, |runtime| {
-            runtime.store.operation(good.id).unwrap().unwrap().state == "included_pending"
-                && runtime.store.operation(answer.id).unwrap().unwrap().state == "included_pending"
+            runtime.ctx.store.operation(good.id).unwrap().unwrap().state == "included_pending"
+                && runtime
+                    .ctx
+                    .store
+                    .operation(answer.id)
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    == "included_pending"
         })
         .await;
         let bad_key = Store::operation_read_key(&bad).unwrap();
         if slow {
-            assert_eq!(runtime.store.read_backoff(&bad_key).unwrap().failures, 0);
+            assert_eq!(
+                runtime.ctx.store.read_backoff(&bad_key).unwrap().failures,
+                0
+            );
             assert_eq!(
                 runtime
+                    .ctx
                     .store
                     .operation(bad.id)
                     .unwrap()
@@ -74,14 +85,15 @@ async fn missing_and_slow_jobs_never_own_healthy_same_lane_or_other_lane_slots()
         }
         server.await.unwrap();
         collect_until(&mut runtime, |runtime| {
-            runtime.store.read_backoff(&bad_key).unwrap().failures == 1
+            runtime.ctx.store.read_backoff(&bad_key).unwrap().failures == 1
         })
         .await;
-        let retained = runtime.store.operation(bad.id).unwrap().unwrap();
+        let retained = runtime.ctx.store.operation(bad.id).unwrap().unwrap();
         assert_eq!(retained.state, "unknown");
         assert_eq!(retained.job_id.as_deref(), Some("missing-a"));
         assert_eq!(
             runtime
+                .ctx
                 .store
                 .read_backoff(&Store::operation_read_key(&good).unwrap())
                 .unwrap()
@@ -90,6 +102,7 @@ async fn missing_and_slow_jobs_never_own_healthy_same_lane_or_other_lane_slots()
         );
         assert_eq!(
             runtime
+                .ctx
                 .store
                 .read_backoff(&Store::operation_read_key(&answer).unwrap())
                 .unwrap()
@@ -97,9 +110,13 @@ async fn missing_and_slow_jobs_never_own_healthy_same_lane_or_other_lane_slots()
             0
         );
         runtime.evaluate_read(&bad_key, false).unwrap();
-        assert_eq!(runtime.store.read_backoff(&bad_key).unwrap().failures, 2);
+        assert_eq!(
+            runtime.ctx.store.read_backoff(&bad_key).unwrap().failures,
+            2
+        );
         assert_eq!(
             runtime
+                .ctx
                 .store
                 .read_backoff(&HostAccess::discovery_key(LaneId::Answer))
                 .unwrap()
@@ -141,18 +158,20 @@ async fn stale_job_minima_ingest_before_binding_cas_and_split_queued_headers_sta
         assert!(flight.take().is_none(), "headers are not a completion");
         assert!(
             runtime
+                .ctx
                 .store
-                .request_not_before(&runtime.config, Endpoint::Answer, None)
+                .request_not_before(&runtime.ctx.config, Endpoint::Answer, None)
                 .unwrap()
                 <= now()
         );
         original.txid = Some("d".repeat(64));
         original.state = "included_pending".into();
         runtime
+            .ctx
             .store
             .seed_transition_for_test(&original, "fixture_advanced_binding")
             .unwrap();
-        let advanced = runtime.store.operation(original.id).unwrap().unwrap();
+        let advanced = runtime.ctx.store.operation(original.id).unwrap().unwrap();
         let current_key = Store::operation_read_key(&advanced).unwrap();
         stream.write_all(body.as_bytes()).await.unwrap();
         let result = read_result(&mut runtime, &mut flight).await;
@@ -160,30 +179,38 @@ async fn stale_job_minima_ingest_before_binding_cas_and_split_queued_headers_sta
             runtime.finish_read(&flight, result).unwrap().is_none(),
             "a stale binding may retain restrictions but not reach state bookkeeping"
         );
-        let current = runtime.store.operation(original.id).unwrap().unwrap();
+        let current = runtime.ctx.store.operation(original.id).unwrap().unwrap();
         assert_eq!(current.state, "included_pending");
         assert_eq!(current.binding_revision, advanced.binding_revision);
         assert_eq!(
-            runtime.store.read_backoff(&current_key).unwrap().failures,
+            runtime
+                .ctx
+                .store
+                .read_backoff(&current_key)
+                .unwrap()
+                .failures,
             0
         );
         let effect_floor = runtime
+            .ctx
             .store
-            .request_not_before(&runtime.config, Endpoint::Answer, None)
+            .request_not_before(&runtime.ctx.config, Endpoint::Answer, None)
             .unwrap();
         assert_eq!(effect_floor > now(), shared);
         assert!(
             runtime
+                .ctx
                 .store
-                .request_not_before(&runtime.config, Endpoint::Job, Some("old-job"))
+                .request_not_before(&runtime.ctx.config, Endpoint::Job, Some("old-job"))
                 .unwrap()
                 > now()
         );
         if !shared {
             assert!(
                 runtime
+                    .ctx
                     .store
-                    .request_not_before(&runtime.config, Endpoint::Job, Some("new-job"))
+                    .request_not_before(&runtime.ctx.config, Endpoint::Job, Some("new-job"))
                     .unwrap()
                     <= now()
             );
@@ -214,8 +241,9 @@ async fn body_failure_retains_header_limit_and_bare_429_uses_shared_fixed_cooldo
         let result = read_result(&mut runtime, &mut flight).await;
         runtime.finish_read(&flight, result).unwrap();
         let floor = runtime
+            .ctx
             .store
-            .request_not_before(&runtime.config, Endpoint::Answer, None)
+            .request_not_before(&runtime.ctx.config, Endpoint::Answer, None)
             .unwrap();
         assert!(floor >= now() + if interrupted { 39 } else { 29 });
     }
@@ -233,7 +261,8 @@ async fn once_launches_only_entry_due_recoveries_and_never_waits_for_future_work
     let a = seed_bound(&mut runtime, LaneId::Judge, "one", "first");
     let b = seed_bound(&mut runtime, LaneId::Judge, "two", "second");
     let future = seed_bound(&mut runtime, LaneId::Answer, "future", "future");
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
         "UPDATE operations SET next_at=?1 WHERE id=?2",
         rusqlite::params![now() + 3600, future.id],
@@ -257,15 +286,21 @@ async fn once_launches_only_entry_due_recoveries_and_never_waits_for_future_work
         .unwrap();
     server.await.unwrap();
     assert_eq!(
-        runtime.store.operation(a.id).unwrap().unwrap().state,
+        runtime.ctx.store.operation(a.id).unwrap().unwrap().state,
         "queued"
     );
     assert_eq!(
-        runtime.store.operation(b.id).unwrap().unwrap().state,
+        runtime.ctx.store.operation(b.id).unwrap().unwrap().state,
         "queued"
     );
     assert_eq!(
-        runtime.store.operation(future.id).unwrap().unwrap().state,
+        runtime
+            .ctx
+            .store
+            .operation(future.id)
+            .unwrap()
+            .unwrap()
+            .state,
         "unknown"
     );
 }
@@ -284,7 +319,8 @@ async fn once_keeps_entry_recoveries_when_newer_bound_work_arrives() {
     runtime.once = Some(OncePlan::capture(&mut runtime).unwrap());
     let later = seed_bound(&mut runtime, LaneId::Judge, "later", "later");
     runtime.plan().unwrap();
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     for op in [first, second, later.clone()] {
         let started: bool = db
             .query_row(
@@ -310,37 +346,49 @@ async fn once_keeps_entry_recoveries_when_newer_bound_work_arrives() {
 #[test]
 fn lane_error_backoff_and_model_settings_are_independent() {
     let (_temp, mut runtime, _stop) = fixture();
-    runtime.config.capabilities.answer.schedule.retry_seconds = 2;
+    runtime
+        .ctx
+        .config
+        .capabilities
+        .answer
+        .schedule
+        .retry_seconds = 2;
     runtime
         .config
         .capabilities
         .answer
         .schedule
         .backoff_max_seconds = 3;
-    runtime.config.capabilities.judge.schedule.retry_seconds = 20;
+    runtime.ctx.config.capabilities.judge.schedule.retry_seconds = 20;
     runtime
         .config
         .capabilities
         .judge
         .schedule
         .backoff_max_seconds = 80;
-    runtime.config.capabilities.answer.timeouts.model_seconds = 17;
-    runtime.config.capabilities.judge.timeouts.model_seconds = 91;
+    runtime
+        .ctx
+        .config
+        .capabilities
+        .answer
+        .timeouts
+        .model_seconds = 17;
+    runtime.ctx.config.capabilities.judge.timeouts.model_seconds = 91;
     let answer = HostAccess::discovery_key(LaneId::Answer);
     let judge = HostAccess::discovery_key(LaneId::Judge);
     runtime.evaluate_read(&answer, false).unwrap();
     runtime.evaluate_read(&answer, false).unwrap();
     runtime.evaluate_read(&judge, false).unwrap();
-    let a = runtime.store.read_backoff(&answer).unwrap();
-    let j = runtime.store.read_backoff(&judge).unwrap();
+    let a = runtime.ctx.store.read_backoff(&answer).unwrap();
+    let j = runtime.ctx.store.read_backoff(&judge).unwrap();
     assert_eq!(a.failures, 2);
     assert_eq!(j.failures, 1);
     assert!(a.next_at < j.next_at);
     runtime.evaluate_read(&judge, true).unwrap();
-    assert_eq!(runtime.store.read_backoff(&answer).unwrap().failures, 2);
-    assert_eq!(runtime.config.model_seconds(LaneId::Answer), Some(17));
-    assert_eq!(runtime.config.model_seconds(LaneId::Judge), Some(91));
-    assert_eq!(runtime.config.model_seconds(LaneId::Mine), None);
+    assert_eq!(runtime.ctx.store.read_backoff(&answer).unwrap().failures, 2);
+    assert_eq!(runtime.ctx.config.model_seconds(LaneId::Answer), Some(17));
+    assert_eq!(runtime.ctx.config.model_seconds(LaneId::Judge), Some(91));
+    assert_eq!(runtime.ctx.config.model_seconds(LaneId::Mine), None);
 }
 
 #[tokio::test]
@@ -358,7 +406,7 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
         .discovery_backoff_max_seconds = Some(30);
     let (_temp, mut runtime, _stop) = fixture_with(config);
     let key = HostAccess::discovery_key(LaneId::Answer);
-    let cadence = runtime.store.next_at(LaneId::Answer).unwrap();
+    let cadence = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     let mut flight = runtime
         .launch_read(LaneId::Answer, key.clone(), Endpoint::Challenge, None, None)
         .unwrap()
@@ -373,33 +421,36 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
             .unwrap()
             .is_none()
     );
-    assert_eq!(runtime.store.next_at(LaneId::Answer).unwrap(), cadence);
-    let original = runtime.store.read_backoff(&key).unwrap();
+    assert_eq!(runtime.ctx.store.next_at(LaneId::Answer).unwrap(), cadence);
+    let original = runtime.ctx.store.read_backoff(&key).unwrap();
     let floor = runtime
+        .ctx
         .store
-        .request_not_before(&runtime.config, Endpoint::Challenge, None)
+        .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
         .unwrap();
     assert!(original.next_at > floor && floor > now());
     // Simulate the duplicated retry timestamp left by a previous runtime.
     runtime
+        .ctx
         .store
         .defer_until(LaneId::Answer, original.next_at)
         .unwrap();
-    let mut changed = runtime.config.clone();
+    let mut changed = runtime.ctx.config.clone();
     changed.capabilities.answer.schedule.discovery_retry_seconds = Some(1);
     changed
         .capabilities
         .answer
         .schedule
         .discovery_backoff_max_seconds = Some(1);
-    std::fs::write(&runtime.config_path, toml::to_string(&changed).unwrap()).unwrap();
+    std::fs::write(&runtime.ctx.config_path, toml::to_string(&changed).unwrap()).unwrap();
     runtime.reload().unwrap();
-    let shortened = runtime.store.read_backoff(&key).unwrap();
+    let shortened = runtime.ctx.store.read_backoff(&key).unwrap();
     assert!(shortened.next_at < floor);
     assert_eq!(
         runtime
+            .ctx
             .store
-            .discovery_next_at(&runtime.config, LaneId::Answer, &shortened)
+            .discovery_next_at(&runtime.ctx.config, LaneId::Answer, &shortened)
             .unwrap(),
         floor
     );
@@ -411,35 +462,41 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
             .discovery
     );
     assert_eq!(
-        runtime.store.status(&runtime.config).unwrap()["work"]["answer"]["next_at"],
+        runtime.ctx.store.status(&runtime.ctx.config).unwrap()["work"]["answer"]["next_at"],
         floor
     );
 
-    let config = runtime.config.clone();
-    let path = runtime.config_path.clone();
+    let config = runtime.ctx.config.clone();
+    let path = runtime.ctx.config_path.clone();
     let protocol = Arc::clone(&runtime.protocol);
     drop(runtime);
     let store = Store::open(&config).unwrap();
     let (_stop, stop) = watch::channel(false);
     let mut runtime = HostAccess::new(path, config, protocol, store, stop, true).unwrap();
-    runtime.store.reschedule_all_reads(&runtime.config).unwrap();
-    assert_eq!(runtime.store.read_backoff(&key).unwrap(), shortened);
+    runtime
+        .ctx
+        .store
+        .reschedule_all_reads(&runtime.ctx.config)
+        .unwrap();
+    assert_eq!(runtime.ctx.store.read_backoff(&key).unwrap(), shortened);
     assert_eq!(
         runtime
+            .ctx
             .store
-            .request_not_before(&runtime.config, Endpoint::Challenge, None)
+            .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
             .unwrap(),
         floor
     );
     assert!(!runtime.discovery_allowed(LaneId::Answer).unwrap());
     assert_eq!(
-        runtime.store.status(&runtime.config).unwrap()["work"]["answer"]["next_at"],
+        runtime.ctx.store.status(&runtime.ctx.config).unwrap()["work"]["answer"]["next_at"],
         floor
     );
 
     // Advance the persisted deadlines, not wall time, to exercise eligibility
     // after the minimum while the obsolete lane timestamp is still in the future.
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
         "UPDATE read_state SET last_failure_at=?1 WHERE owner='answer' AND purpose='discovery'",
         [now() - 3],
@@ -447,8 +504,12 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
     .unwrap();
     db.execute("UPDATE request_restrictions SET not_before=?1", [now() - 1])
         .unwrap();
-    runtime.store.reschedule_all_reads(&runtime.config).unwrap();
-    assert!(runtime.store.next_at(LaneId::Answer).unwrap() > now());
+    runtime
+        .ctx
+        .store
+        .reschedule_all_reads(&runtime.ctx.config)
+        .unwrap();
+    assert!(runtime.ctx.store.next_at(LaneId::Answer).unwrap() > now());
     assert!(runtime.discovery_allowed(LaneId::Answer).unwrap());
     assert!(
         OncePlan::capture(&mut runtime)
@@ -457,7 +518,7 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
             .discovery
     );
     assert!(
-        runtime.store.status(&runtime.config).unwrap()["work"]["answer"]["next_at"]
+        runtime.ctx.store.status(&runtime.ctx.config).unwrap()["work"]["answer"]["next_at"]
             .as_i64()
             .unwrap()
             <= now()
@@ -494,21 +555,24 @@ async fn prepared_revalidation_projects_retry_and_api_floors_without_ordinary_ca
         .observe_challenge(LaneId::Answer, &flight, &response)
         .unwrap();
     let floor = runtime
+        .ctx
         .store
-        .request_not_before(&runtime.config, Endpoint::Challenge, None)
+        .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
         .unwrap();
     let op = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Answer,
             "8:prepared-timing",
             "prepared",
             &json!({"solver":request(LaneId::Answer)}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Answer).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
         )
         .unwrap();
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let assert_states = |runtime: &HostAccess, expected: i64| {
         for state in ["prepared", "generated", "retry"] {
             db.execute(
@@ -516,29 +580,30 @@ async fn prepared_revalidation_projects_retry_and_api_floors_without_ordinary_ca
                 rusqlite::params![state, op.id],
             )
             .unwrap();
-            let status = runtime.store.status(&runtime.config).unwrap();
+            let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
             assert_eq!(
                 status["work"]["answer"]["next_at"], expected,
                 "{state}: {status}"
             );
         }
     };
-    let retry = runtime.store.read_backoff(&key).unwrap().next_at;
+    let retry = runtime.ctx.store.read_backoff(&key).unwrap().next_at;
     assert!(retry > floor && floor > now());
     runtime
+        .ctx
         .store
         .defer_until(LaneId::Answer, retry + 300)
         .unwrap();
     assert_states(&runtime, retry);
 
-    let mut changed = runtime.config.clone();
+    let mut changed = runtime.ctx.config.clone();
     changed.capabilities.answer.schedule.discovery_retry_seconds = Some(1);
     changed
         .capabilities
         .answer
         .schedule
         .discovery_backoff_max_seconds = Some(1);
-    std::fs::write(&runtime.config_path, toml::to_string(&changed).unwrap()).unwrap();
+    std::fs::write(&runtime.ctx.config_path, toml::to_string(&changed).unwrap()).unwrap();
     runtime.reload().unwrap();
     assert_states(&runtime, floor);
     // A shorter operation blocker must not hide the later read/API floor.
@@ -551,35 +616,42 @@ async fn prepared_revalidation_projects_retry_and_api_floors_without_ordinary_ca
     db.execute("UPDATE operations SET next_at=0 WHERE id=?1", [op.id])
         .unwrap();
 
-    let config = runtime.config.clone();
-    let path = runtime.config_path.clone();
+    let config = runtime.ctx.config.clone();
+    let path = runtime.ctx.config_path.clone();
     let protocol = Arc::clone(&runtime.protocol);
     drop(runtime);
     let store = Store::open(&config).unwrap();
     let (_stop, stop) = watch::channel(false);
     let runtime = HostAccess::new(path, config, protocol, store, stop, true).unwrap();
-    runtime.store.reschedule_all_reads(&runtime.config).unwrap();
+    runtime
+        .ctx
+        .store
+        .reschedule_all_reads(&runtime.ctx.config)
+        .unwrap();
     assert_states(&runtime, floor);
 
     db.execute("UPDATE request_restrictions SET not_before=?1", [now() - 1])
         .unwrap();
     runtime.evaluate_read(&key, true).unwrap();
-    assert!(runtime.store.next_at(LaneId::Answer).unwrap() > now());
+    assert!(runtime.ctx.store.next_at(LaneId::Answer).unwrap() > now());
     for state in ["prepared", "generated", "retry"] {
         db.execute(
             "UPDATE operations SET state=?1 WHERE id=?2",
             rusqlite::params![state, op.id],
         )
         .unwrap();
-        let status = runtime.store.status(&runtime.config).unwrap();
+        let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
         let work = &status["work"]["answer"];
         assert_eq!(work["admission"]["allowed"], true, "{status}");
         assert_eq!(work["reason"], "fresh_evidence_required");
         assert!(work["next_at"].as_i64().unwrap() <= now());
     }
-    assert!(runtime.store.read_started(&key).unwrap());
-    assert!(runtime.store.status(&runtime.config).unwrap()["work"]["answer"]["next_at"].is_null());
-    runtime.store.cancel_read(&key).unwrap();
+    assert!(runtime.ctx.store.read_started(&key).unwrap());
+    assert!(
+        runtime.ctx.store.status(&runtime.ctx.config).unwrap()["work"]["answer"]["next_at"]
+            .is_null()
+    );
+    runtime.ctx.store.cancel_read(&key).unwrap();
 }
 
 #[tokio::test]
@@ -598,25 +670,26 @@ async fn shutdown_cancels_discovery_before_draining_sent_effect() {
         no_discovery(&runtime);
         identity_fixture(&mut runtime, &listener).await;
         let op = runtime
+            .ctx
             .store
             .seed_operation_for_test(
                 LaneId::Mine,
                 "8:mine",
                 "prepared",
                 &json!({"solver":request(LaneId::Mine)}),
-                runtime.store.control().unwrap(),
-                &runtime.config.lane_revision(LaneId::Mine).unwrap(),
+                runtime.ctx.store.control().unwrap(),
+                &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
             )
             .unwrap();
         offer_mine(&mut runtime, op.clone());
         runtime.arbitrate().unwrap();
         let (effect_stream, _) = accept(&listener).await;
-        runtime.store.defer_until(LaneId::Answer, 0).unwrap();
+        runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
         runtime.plan().unwrap();
         let (_read_stream, path) = accept(&listener).await;
         assert!(path.contains("/challenge"));
         stop.send(true).unwrap();
-        let config = runtime.config.clone();
+        let config = runtime.ctx.config.clone();
         let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
         let observe = async {
             tokio::time::timeout(Duration::from_secs(1), async {
@@ -656,7 +729,7 @@ async fn shutdown_cancels_discovery_before_draining_sent_effect() {
         tokio::join!(shutdown, observe);
         assert!(!runtime.any_handles());
         assert_eq!(
-            runtime.store.operation(op.id).unwrap().unwrap().state,
+            runtime.ctx.store.operation(op.id).unwrap().unwrap().state,
             if completed { "completed" } else { "unknown" }
         );
         assert!(AccountAdmissionGuard::try_acquire(&config).is_ok());
@@ -683,14 +756,15 @@ async fn failed_submissions_keep_typed_categories_without_resolving_uncertainty(
         no_discovery(&runtime);
         identity_fixture(&mut runtime, &listener).await;
         let op = runtime
+            .ctx
             .store
             .seed_operation_for_test(
                 LaneId::Mine,
                 "8:mine",
                 "prepared",
                 &json!({"solver":request(LaneId::Mine)}),
-                runtime.store.control().unwrap(),
-                &runtime.config.lane_revision(LaneId::Mine).unwrap(),
+                runtime.ctx.store.control().unwrap(),
+                &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
             )
             .unwrap();
         offer_mine(&mut runtime, op.clone());
@@ -703,11 +777,11 @@ async fn failed_submissions_keep_typed_categories_without_resolving_uncertainty(
         .context("private request https://private.invalid/?token=never-retain");
         let effect = runtime.effect.take().unwrap();
         runtime.finish_effect(effect, Err(error)).unwrap();
-        let current = runtime.store.operation(op.id).unwrap().unwrap();
+        let current = runtime.ctx.store.operation(op.id).unwrap().unwrap();
         assert_eq!(current.state, "unknown");
         assert!(current.job_id.is_none() && current.txid.is_none());
         let db =
-            rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+            rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
         let encoded: String = db
             .query_row(
                 "SELECT evidence FROM operation_evidence WHERE operation_id=?1",
@@ -731,9 +805,10 @@ async fn failed_submissions_keep_typed_categories_without_resolving_uncertainty(
             )
             .unwrap();
         assert_eq!(intents, 1);
-        assert!(AccountAdmissionGuard::try_acquire(&runtime.config).is_ok());
+        assert!(AccountAdmissionGuard::try_acquire(&runtime.ctx.config).is_ok());
         assert!(
-            crate::store::LaneAdmissionGuard::try_acquire(&runtime.config, LaneId::Mine).is_ok()
+            crate::store::LaneAdmissionGuard::try_acquire(&runtime.ctx.config, LaneId::Mine)
+                .is_ok()
         );
     }
 }
@@ -750,24 +825,28 @@ async fn lane_only_reload_preserves_identity_permit_but_shared_policy_and_creden
         stream,
         200,
         None,
-        json!({"address":runtime.config.network.address,"chain_id":runtime.config.network.chain}),
+        json!({"address":runtime.ctx.config.network.address,"chain_id":runtime.ctx.config.network.chain}),
     )
     .await;
     collect_until(&mut runtime, |runtime| runtime.permit_current().unwrap()).await;
     let epoch = runtime.authority_epoch;
-    let mut changed = runtime.config.clone();
+    let mut changed = runtime.ctx.config.clone();
     changed.capabilities.judge.schedule.retry_seconds += 1;
-    std::fs::write(&runtime.config_path, toml::to_string(&changed).unwrap()).unwrap();
+    std::fs::write(&runtime.ctx.config_path, toml::to_string(&changed).unwrap()).unwrap();
     runtime.reload().unwrap();
     assert_eq!(runtime.authority_epoch, epoch);
     assert!(runtime.permit_current().unwrap());
     changed.identity.retry_seconds += 1;
-    std::fs::write(&runtime.config_path, toml::to_string(&changed).unwrap()).unwrap();
+    std::fs::write(&runtime.ctx.config_path, toml::to_string(&changed).unwrap()).unwrap();
     runtime.reload().unwrap();
     assert_ne!(runtime.authority_epoch, epoch);
     assert!(!runtime.permit_current().unwrap());
     let policy_epoch = runtime.authority_epoch;
-    std::fs::write(&runtime.config.network.credential_file, "pk_test_changed").unwrap();
+    std::fs::write(
+        &runtime.ctx.config.network.credential_file,
+        "pk_test_changed",
+    )
+    .unwrap();
     runtime.reload().unwrap();
     assert_ne!(runtime.authority_epoch, policy_epoch);
 }
@@ -788,7 +867,7 @@ async fn idle_identity_refresh_remains_supervised_only_and_does_not_clear_reject
     let (stream, _) = accept(&listener).await;
     reply(stream, 401, None, json!({"error":"unauthorized"})).await;
     collect_until(&mut runtime, |runtime| runtime.identity.is_none()).await;
-    assert!(!runtime.store.identity_refresh_needed().unwrap());
+    assert!(!runtime.ctx.store.identity_refresh_needed().unwrap());
     runtime.refresh_idle_identity().unwrap();
     assert!(runtime.identity.is_none());
     assert!(!runtime.permit_current().unwrap());
@@ -798,7 +877,7 @@ async fn idle_identity_refresh_remains_supervised_only_and_does_not_clear_reject
 fn exclusion_discards_only_unsent_artifacts_not_possibly_sent_judgments() {
     let (_temp, mut runtime, _stop) = fixture();
     let sent = seed_bound(&mut runtime, LaneId::Judge, &"a".repeat(64), "sent-job");
-    runtime.config.capabilities.judge.excluded_assignments = vec![sent.key.clone()];
+    runtime.ctx.config.capabilities.judge.excluded_assignments = vec![sent.key.clone()];
     assert!(
         runtime
             .current_preparation(LaneId::Judge)
@@ -807,6 +886,7 @@ fn exclusion_discards_only_unsent_artifacts_not_possibly_sent_judgments() {
     );
     assert_eq!(
         runtime
+            .ctx
             .store
             .operation(sent.id)
             .unwrap()
@@ -817,14 +897,15 @@ fn exclusion_discards_only_unsent_artifacts_not_possibly_sent_judgments() {
     );
     let key = "b".repeat(64);
     let prepared = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Judge,
             &key,
             "prepared",
             &json!({}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Judge).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Judge).unwrap(),
         )
         .unwrap();
     runtime
@@ -840,7 +921,13 @@ fn exclusion_discards_only_unsent_artifacts_not_possibly_sent_judgments() {
             .is_none()
     );
     assert_eq!(
-        runtime.store.operation(prepared.id).unwrap().unwrap().state,
+        runtime
+            .ctx
+            .store
+            .operation(prepared.id)
+            .unwrap()
+            .unwrap()
+            .state,
         "discarded"
     );
 }
@@ -859,13 +946,16 @@ fn queued_cadence_never_creates_an_effect_retry_and_expiry_retires_its_binding()
         pending.status = 202;
         pending.retry_after_seconds = Some(600);
         runtime.recovery_response(&mut op, &key, &pending).unwrap();
-        let mut current = runtime.store.operation(op.id).unwrap().unwrap();
+        let mut current = runtime.ctx.store.operation(op.id).unwrap().unwrap();
         assert_eq!(current.state, "queued");
         assert_eq!(current.job_id.as_deref(), Some("j1"));
         assert_eq!(Store::operation_read_key(&current).as_ref(), Some(&key));
-        assert_eq!(runtime.store.read_backoff(&key).unwrap().failures, 0);
-        assert_eq!(runtime.store.read_backoff(&other_key).unwrap().failures, 1);
-        let schedule = runtime.config.schedule(LaneId::Judge);
+        assert_eq!(runtime.ctx.store.read_backoff(&key).unwrap().failures, 0);
+        assert_eq!(
+            runtime.ctx.store.read_backoff(&other_key).unwrap().failures,
+            1
+        );
+        let schedule = runtime.ctx.config.schedule(LaneId::Judge);
         let local_delay = schedule
             .queued_job_polling
             .map_or(schedule.retry_seconds, |policy| policy.initial_seconds)
@@ -876,8 +966,9 @@ fn queued_cadence_never_creates_an_effect_retry_and_expiry_retires_its_binding()
         );
         assert!(
             !runtime
+                .ctx
                 .store
-                .admission_allowed(&runtime.config, &current)
+                .admission_allowed(&runtime.ctx.config, &current)
                 .unwrap()
         );
         let mut expiry = response(json!({"state":"expired","error":"job_expired"}));
@@ -885,13 +976,13 @@ fn queued_cadence_never_creates_an_effect_retry_and_expiry_retires_its_binding()
         runtime
             .recovery_response(&mut current, &key, &expiry)
             .unwrap();
-        let expired = runtime.store.operation(op.id).unwrap().unwrap();
+        let expired = runtime.ctx.store.operation(op.id).unwrap().unwrap();
         assert_eq!(expired.state, "retry");
         assert!(expired.job_id.is_none());
         assert!(expired.binding_revision > current.binding_revision);
-        assert!(!runtime.store.read_current(&key).unwrap());
+        assert!(!runtime.ctx.store.read_current(&key).unwrap());
         runtime.recovery_response(&mut op, &key, &pending).unwrap();
-        let retained = runtime.store.operation(op.id).unwrap().unwrap();
+        let retained = runtime.ctx.store.operation(op.id).unwrap().unwrap();
         assert_eq!(retained.state, "retry");
         assert!(retained.job_id.is_none());
         assert_eq!(retained.binding_revision, expired.binding_revision);
@@ -921,6 +1012,7 @@ fn malformed_pending_and_unproven_expiry_keep_the_bound_job_uncertain() {
         let mut op = seed_bound(&mut runtime, LaneId::Judge, "original", "j1");
         op.state = "queued".into();
         runtime
+            .ctx
             .store
             .seed_transition_for_test(&op, "fixture_pending")
             .unwrap();
@@ -930,16 +1022,17 @@ fn malformed_pending_and_unproven_expiry_keep_the_bound_job_uncertain() {
         runtime
             .recovery_response(&mut op, &key, &uncertain)
             .unwrap();
-        let retained = runtime.store.operation(op.id).unwrap().unwrap();
+        let retained = runtime.ctx.store.operation(op.id).unwrap().unwrap();
         assert_eq!(retained.state, "unknown");
         assert_eq!(retained.job_id.as_deref(), Some("j1"));
         assert!(retained.txid.is_none());
         assert_eq!(Store::operation_read_key(&retained).as_ref(), Some(&key));
-        assert_eq!(runtime.store.read_backoff(&key).unwrap().failures, 1);
+        assert_eq!(runtime.ctx.store.read_backoff(&key).unwrap().failures, 1);
         assert!(
             !runtime
+                .ctx
                 .store
-                .admission_allowed(&runtime.config, &retained)
+                .admission_allowed(&runtime.ctx.config, &retained)
                 .unwrap()
         );
     }
@@ -948,15 +1041,15 @@ fn malformed_pending_and_unproven_expiry_keep_the_bound_job_uncertain() {
 #[test]
 fn invalid_reload_keeps_effective_snapshot_and_cap_lowering_keeps_unknowns() {
     let (_temp, mut runtime, _stop) = fixture();
-    let original = runtime.config.revision().unwrap();
+    let original = runtime.ctx.config.revision().unwrap();
     std::fs::write(
-        &runtime.config_path,
+        &runtime.ctx.config_path,
         "[capabilities.answer]\nmode = 'invalid'\n",
     )
     .unwrap();
     runtime.reload().unwrap();
     assert!(runtime.reload_blocked);
-    assert_eq!(runtime.config.revision().unwrap(), original);
+    assert_eq!(runtime.ctx.config.revision().unwrap(), original);
     let unknown = seed_bound(&mut runtime, LaneId::Judge, "retained", "retained-job");
     runtime
         .config
@@ -968,7 +1061,13 @@ fn invalid_reload_keeps_effective_snapshot_and_cap_lowering_keeps_unknowns() {
     runtime.reload().unwrap();
     assert!(!runtime.reload_blocked);
     assert_eq!(
-        runtime.store.operation(unknown.id).unwrap().unwrap().state,
+        runtime
+            .ctx
+            .store
+            .operation(unknown.id)
+            .unwrap()
+            .unwrap()
+            .state,
         "unknown"
     );
 }

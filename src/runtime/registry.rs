@@ -1,4 +1,4 @@
-use super::host::HostAccess;
+use super::host::HostContext;
 use super::*;
 use super::{answer::AnswerLane, judge::JudgeLane, mine::MineLane};
 
@@ -47,14 +47,14 @@ pub(super) enum NativeLane<'a> {
 }
 
 impl NativeLane<'_> {
-    pub(super) fn collect(&mut self, host: &mut HostAccess) -> Result<()> {
+    pub(super) fn collect(&mut self, host: &mut HostContext) -> Result<()> {
         match self {
             Self::Answer(lane) => lane.collect(&mut AnswerServices::new(host)),
             Self::Judge(lane) => lane.collect(&mut GradeServices::new(host)),
             Self::Mine(lane) => lane.collect(&mut MineServices::new(host)),
         }
     }
-    pub(super) fn advance(&mut self, host: &mut HostAccess) -> Result<()> {
+    pub(super) fn advance(&mut self, host: &mut HostContext) -> Result<()> {
         match self {
             Self::Answer(lane) => lane.plan(&mut AnswerServices::new(host)),
             Self::Judge(lane) => lane.plan(&mut GradeServices::new(host)),
@@ -63,7 +63,7 @@ impl NativeLane<'_> {
     }
     pub(super) async fn stop(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         match self {

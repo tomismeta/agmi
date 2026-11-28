@@ -372,7 +372,7 @@ pub(super) struct AdmissionObservationKey {
     pub(super) valid_until: Option<i64>,
 }
 
-pub(super) struct HostAccess {
+pub(super) struct HostContext {
     config_path: PathBuf,
     config: Config,
     protocol: Arc<Protocol>,
@@ -385,7 +385,6 @@ pub(super) struct HostAccess {
     authority_epoch: u64,
     sequence: u64,
     wake: Arc<Notify>,
-    lanes: NativeLanes,
     recovery: Vec<Recovery>,
     reconciliation_pass: crate::store::ReconciliationPass,
     identity: Option<IdentityRead>,
@@ -396,6 +395,26 @@ pub(super) struct HostAccess {
     answerloop_prune_needed: bool,
     last_runtime_state: Option<(RuntimeStateKey, Instant)>,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
+}
+
+/// Top-level runtime owner separating shared host context from per-lane actors
+/// so lane transitions borrow `&mut self.ctx` and `&mut self.lanes` disjointly.
+pub(super) struct HostAccess {
+    pub(super) ctx: HostContext,
+    pub(super) lanes: NativeLanes,
+}
+
+impl std::ops::Deref for HostAccess {
+    type Target = HostContext;
+    fn deref(&self) -> &Self::Target {
+        &self.ctx
+    }
+}
+
+impl std::ops::DerefMut for HostAccess {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ctx
+    }
 }
 
 fn authority_fingerprint(config: &Config, protocol: &Protocol) -> Result<String> {

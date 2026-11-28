@@ -137,7 +137,7 @@ impl AnswerLoopSlot {
 
     fn begin(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         challenge: &Challenge,
         key: &str,
         retry: Option<&Operation>,
@@ -290,7 +290,7 @@ impl AnswerLoopSlot {
         Ok(true)
     }
 
-    fn collect(&mut self, host: &mut HostAccess) -> Result<()> {
+    fn collect(&mut self, host: &mut HostContext) -> Result<()> {
         let Some(run) = self.run.as_mut() else {
             return Ok(());
         };
@@ -370,7 +370,7 @@ impl AnswerLoopSlot {
         Ok(())
     }
 
-    fn advance(&mut self, host: &mut HostAccess) -> Result<()> {
+    fn advance(&mut self, host: &mut HostContext) -> Result<()> {
         // Bound synchronous transitions per tick (e.g. immediate prelaunch failure ->
         // CommitWinner or CloseNoWinner) so we resolve cleanly without spinning.
         for _ in 0..8 {
@@ -525,7 +525,7 @@ impl AnswerLoopSlot {
     /// `--once` cannot make further handle progress: commit any valid incumbent when
     /// active rather than crashing `run_loop` or discarding verified work via
     /// `InterruptedRecovery`. Never leaves `operations.state = 'loop_active'` orphaned.
-    fn finalize_stage_blocked(&mut self, host: &mut HostAccess, stage: Stage) -> Result<()> {
+    fn finalize_stage_blocked(&mut self, host: &mut HostContext, stage: Stage) -> Result<()> {
         let Some(run) = self.run.take() else {
             return Ok(());
         };
@@ -630,11 +630,11 @@ impl AnswerLoopSlot {
         Ok(())
     }
 
-    /// Called by `HostAccess::run_loop` in `--once` mode ONLY when all lanes are idle
+    /// Called by `HostContext::run_loop` in `--once` mode ONLY when all lanes are idle
     /// (`!self.any_handles()`) and an AnswerLoop run is still occupied. Retires any
     /// unlaunched `Pending` slot as `NotStarted` and finalizes cleanly (committing any
     /// verified incumbent when active so `--once` can still submit it).
-    fn finalize_stalled_once(&mut self, host: &mut HostAccess) -> Result<()> {
+    fn finalize_stalled_once(&mut self, host: &mut HostContext) -> Result<()> {
         let mut blocked_stage = Stage::Pitch;
         if let Some(run) = self.run.as_mut()
             && let Some(slot) = run.slot.as_ref()
@@ -676,7 +676,7 @@ impl AnswerLoopSlot {
     /// Reserve a slot and launch preflight. Returns `Ok(true)` if an async handle
     /// was started (or we should stop advancing this tick), `Ok(false)` if preflight
     /// finished synchronously and was immediately recorded so the caller can re-evaluate.
-    fn start_slot(&mut self, host: &mut HostAccess, plan: SlotPlan) -> Result<bool> {
+    fn start_slot(&mut self, host: &mut HostContext, plan: SlotPlan) -> Result<bool> {
         let kind = LaneId::Answer;
         if !host.permit_current()? {
             host.start_identity(kind)?;
@@ -799,7 +799,7 @@ impl AnswerLoopSlot {
     }
 
     fn build_slot_request<'a>(
-        host: &HostAccess,
+        host: &HostContext,
         run: &'a ActiveRun,
         plan: &SlotPlan,
     ) -> Result<(NativeRequest, &'a crate::config::ModelConfig)> {
@@ -883,7 +883,7 @@ impl AnswerLoopSlot {
 
     fn launch_matched(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         key: PendingLoopKey,
         observation: Observation,
         revision: String,
@@ -971,7 +971,7 @@ impl AnswerLoopSlot {
 
     fn start_admitted(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         observation: Observation,
         deadline: crate::solver::ExecutionDeadline,
         account: AccountAdmissionGuard,
@@ -1024,7 +1024,7 @@ impl AnswerLoopSlot {
 
     fn retire_pending(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         key: &PendingLoopKey,
         reason: &'static str,
         invalidate_run: bool,
@@ -1049,7 +1049,7 @@ impl AnswerLoopSlot {
 
     async fn cancel(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         self.collect(host)?;
@@ -1102,7 +1102,7 @@ impl AnswerLoopSlot {
     }
 
     fn final_start_current(
-        host: &HostAccess,
+        host: &HostContext,
         run: &ActiveRun,
         observation: &Observation,
     ) -> Result<bool> {
@@ -1114,7 +1114,7 @@ impl AnswerLoopSlot {
             && host.scoped_observation_current(LaneId::Answer, observation)?)
     }
 
-    fn check_run_alive(&mut self, host: &HostAccess) -> Result<bool> {
+    fn check_run_alive(&mut self, host: &HostContext) -> Result<bool> {
         let Some(run) = self.run.as_ref() else {
             return Ok(false);
         };
@@ -1128,12 +1128,12 @@ impl AnswerLoopSlot {
         Ok(alive)
     }
 
-    fn clear_if_closed(&mut self, host: &HostAccess) -> Result<()> {
+    fn clear_if_closed(&mut self, host: &HostContext) -> Result<()> {
         let _ = self.check_run_alive(host)?;
         Ok(())
     }
 
-    fn run_invalidated(host: &HostAccess, run: &ActiveRun) -> Result<bool> {
+    fn run_invalidated(host: &HostContext, run: &ActiveRun) -> Result<bool> {
         let Some(run_rec) = host.store.answerloop_run(run.op.id)? else {
             return Ok(true);
         };
@@ -1147,7 +1147,7 @@ impl AnswerLoopSlot {
             || host.config.producer_revision(LaneId::Answer)? != run.producer_revision)
     }
 
-    fn close_invalidated(&mut self, host: &mut HostAccess) -> Result<()> {
+    fn close_invalidated(&mut self, host: &mut HostContext) -> Result<()> {
         let Some(run) = self.run.take() else {
             return Ok(());
         };
@@ -1176,7 +1176,7 @@ impl AnswerLoopSlot {
     }
 
     fn finish_not_started_slot(
-        host: &mut HostAccess,
+        host: &mut HostContext,
         run: &ActiveRun,
         slot: &ActiveSlot,
         reason: &'static str,
@@ -1206,7 +1206,7 @@ impl AnswerLoopSlot {
     }
 
     fn capture_slot(
-        host: &mut HostAccess,
+        host: &mut HostContext,
         run: &ActiveRun,
         slot: &ActiveSlot,
         comp: NativeCompletion,
@@ -1433,7 +1433,7 @@ struct SlotPlan {
     presentation_order: Option<PresentationOrder>,
 }
 
-impl HostAccess {
+impl HostContext {
     pub(in crate::runtime) fn answerloop_enabled(&self) -> bool {
         self.config.effective_answer_loop().is_some()
     }

@@ -5,7 +5,7 @@ use crate::runtime::registry::lane_index;
 use crate::solver::contract::{AnswerTask, GradeTask};
 use crate::store::{AdmissionObservation, LaneAdmissionGuard, PreparationInputs};
 
-impl HostAccess {
+impl HostContext {
     pub(in crate::runtime) fn answer_config(&self) -> &AnswerConfig {
         &self.config.capabilities.answer
     }
@@ -534,7 +534,10 @@ impl HostAccess {
             .is_some();
         Ok(begun)
     }
-    pub(in crate::runtime) fn record_admission_observations(&mut self) -> Result<()> {
+    pub(in crate::runtime) fn record_admission_observations(
+        &mut self,
+        lanes: &NativeLanes,
+    ) -> Result<()> {
         const OBSERVATION_REFRESH: Duration = Duration::from_secs(15);
         let current_instant = Instant::now();
         let observed_at = now();
@@ -553,7 +556,7 @@ impl HostAccess {
                 reasons.push("identity_unverified");
             }
             let mut valid_until = None;
-            if let Some(ready) = self.lanes.ready(id) {
+            if let Some(ready) = lanes.ready(id) {
                 if !self.ready_current(ready)? {
                     reasons.push("ready_stale");
                 }

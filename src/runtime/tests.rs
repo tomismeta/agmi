@@ -10,7 +10,7 @@ fn response(body: Value) -> Response {
     }
 }
 pub(in crate::runtime) fn store(runtime: &mut HostAccess) -> &mut Store {
-    &mut runtime.store
+    &mut runtime.ctx.store
 }
 
 pub(in crate::runtime) fn fixture_with(
@@ -68,14 +68,14 @@ pub(super) fn fixture() -> (tempfile::TempDir, HostAccess, watch::Sender<bool>) 
 }
 fn persist(runtime: &HostAccess) {
     std::fs::write(
-        &runtime.config_path,
-        toml::to_string(&runtime.config).unwrap(),
+        &runtime.ctx.config_path,
+        toml::to_string(&runtime.ctx.config).unwrap(),
     )
     .unwrap();
 }
 fn no_discovery(runtime: &HostAccess) {
     for kind in LaneId::ALL {
-        runtime.store.defer(kind, 3600).unwrap();
+        runtime.ctx.store.defer(kind, 3600).unwrap();
     }
 }
 fn seed_bound(runtime: &mut HostAccess, kind: LaneId, key: &str, job: &str) -> Operation {
@@ -84,23 +84,25 @@ fn seed_bound(runtime: &mut HostAccess, kind: LaneId, key: &str, job: &str) -> O
         challenge_fingerprint: Some("fixture".into()),
     };
     let op = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             kind,
             key,
             "prepared",
             &serde_json::to_value(input).unwrap(),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(kind).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(kind).unwrap(),
         )
         .unwrap();
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
         "UPDATE operations SET state='unknown',job_id=?1,binding_revision=1,next_at=0 WHERE id=?2",
         rusqlite::params![job, op.id],
     )
     .unwrap();
-    runtime.store.operation(op.id).unwrap().unwrap()
+    runtime.ctx.store.operation(op.id).unwrap().unwrap()
 }
 pub(in crate::runtime) async fn accept(
     listener: &tokio::net::TcpListener,
@@ -475,7 +477,11 @@ mod regressions;
 pub(in crate::runtime) fn observation(runtime: &HostAccess, lane: LaneId) -> Observation {
     let completed = Instant::now();
     let completed_at = now();
-    let seconds = runtime.config.schedule(lane).observation_max_age_seconds;
+    let seconds = runtime
+        .ctx
+        .config
+        .schedule(lane)
+        .observation_max_age_seconds;
     Observation {
         stamp: runtime.admission_stamp(lane).unwrap(),
         admit_before: completed + Duration::from_secs(seconds),
@@ -486,7 +492,7 @@ pub(in crate::runtime) fn offer_mine(runtime: &mut HostAccess, op: Operation) {
     let ready = runtime
         .mine_ready(
             crate::protocol::MineIntent,
-            runtime.store.operation_binding(&op).unwrap(),
+            runtime.ctx.store.operation_binding(&op).unwrap(),
             observation(runtime, LaneId::Mine),
         )
         .unwrap();
@@ -500,7 +506,7 @@ pub(super) async fn identity_fixture(runtime: &mut HostAccess, listener: &tokio:
         stream,
         200,
         None,
-        json!({"address":runtime.config.network.address,"chain_id":runtime.config.network.chain}),
+        json!({"address":runtime.ctx.config.network.address,"chain_id":runtime.ctx.config.network.chain}),
     )
     .await;
     collect_until(runtime, |runtime| runtime.permit_current().unwrap()).await;
@@ -508,7 +514,7 @@ pub(super) async fn identity_fixture(runtime: &mut HostAccess, listener: &tokio:
 
 pub(super) fn task_request(runtime: &HostAccess, kind: LaneId) -> SolverRequest {
     let mut request = request(kind);
-    let model = runtime.config.model(kind).unwrap();
+    let model = runtime.ctx.config.model(kind).unwrap();
     request.guidance = model.guidance.to_string();
     request.core_guidance = model.core_guidance.to_string();
     if kind == LaneId::Judge {

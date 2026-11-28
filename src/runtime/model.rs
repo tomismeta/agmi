@@ -96,7 +96,7 @@ impl ModelSlot {
     }
     fn begin(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         request: NativeRequest,
         fingerprint: Option<String>,
         key: &str,
@@ -269,7 +269,7 @@ impl ModelSlot {
         }
         Ok(true)
     }
-    fn collect(&mut self, host: &mut HostAccess) -> Result<()> {
+    fn collect(&mut self, host: &mut HostContext) -> Result<()> {
         if let Some(work) = self.work.as_ref()
             && matches!(work.stage, Stage::Pending)
             && Self::pending_expired(work)
@@ -331,7 +331,7 @@ impl ModelSlot {
     // Only role-specific lane match tokens reach this private common implementation.
     fn launch_matched(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         key: PendingWorkKey,
         observation: Observation,
         revision: String,
@@ -396,7 +396,7 @@ impl ModelSlot {
     }
     fn start_admitted(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         observation: Observation,
         deadline: crate::solver::ExecutionDeadline,
         account: AccountAdmissionGuard,
@@ -446,7 +446,7 @@ impl ModelSlot {
         })
     }
     fn final_start_current(
-        host: &HostAccess,
+        host: &HostContext,
         work: &ModelWork,
         observation: &Observation,
     ) -> Result<bool> {
@@ -463,7 +463,7 @@ impl ModelSlot {
     }
     fn retire(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         key: &PendingWorkKey,
         reason: &'static str,
     ) -> Result<()> {
@@ -477,7 +477,7 @@ impl ModelSlot {
         Self::finish_not_started(host, &work, reason)
     }
     fn finish_not_started(
-        host: &mut HostAccess,
+        host: &mut HostContext,
         work: &ModelWork,
         reason: &'static str,
     ) -> Result<()> {
@@ -538,7 +538,7 @@ impl ModelSlot {
         }
     }
     fn capture(
-        host: &mut HostAccess,
+        host: &mut HostContext,
         work: &ModelWork,
         mut completion: NativeCompletion,
     ) -> Result<()> {
@@ -594,7 +594,7 @@ impl ModelSlot {
     }
     async fn cancel(
         &mut self,
-        host: &mut HostAccess,
+        host: &mut HostContext,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         // Drain any published completion without advancing pending work.
@@ -631,7 +631,7 @@ impl ModelSlot {
         Self::capture(host, &work, completion)
     }
 }
-fn model_retry_deadline(host: &HostAccess, op: &Operation) -> Result<i64> {
+fn model_retry_deadline(host: &HostContext, op: &Operation) -> Result<i64> {
     let schedule = host.config.schedule(op.kind);
     let attempts = host.store.attempt_count(op.kind, &op.key)?;
     let multiplier = 1_u64
@@ -645,7 +645,7 @@ fn model_retry_deadline(host: &HostAccess, op: &Operation) -> Result<i64> {
             .saturating_add(host.jitter(op.kind, "model-retry")),
     ))
 }
-impl HostAccess {
+impl HostContext {
     pub(in crate::runtime) fn begin_answer_model(
         &mut self,
         slot: &mut AnswerModelSlot,

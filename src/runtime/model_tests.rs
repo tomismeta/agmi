@@ -2,7 +2,7 @@ use super::*;
 use crate::runtime::host::tests::{fixture_with, identity_fixture, observation, task_request};
 
 fn attempt(host: &HostAccess, id: i64) -> Value {
-    let db = rusqlite::Connection::open(host.config.state_dir.join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(host.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let text: String = db
         .query_row(
             "SELECT model_attempt FROM operation_evidence WHERE operation_id=?1",
@@ -13,10 +13,10 @@ fn attempt(host: &HostAccess, id: i64) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 fn control(host: &HostAccess, lane: LaneId, paused: bool) {
-    let status = crate::store::lane_control_status(&host.config, lane).unwrap();
+    let status = crate::store::lane_control_status(&host.ctx.config, lane).unwrap();
     let token = status["desired"]["control_token"].as_str().unwrap();
     let ack = crate::store::set_lane_paused(
-        &host.config,
+        &host.ctx.config,
         lane,
         paused,
         token,
@@ -61,10 +61,17 @@ async fn started_preflight_pause_pending_and_fresh_launch_keep_one_immutable_pro
     .unwrap();
     std::fs::write(&executable,format!("#!/bin/sh\nprintf started > '{}'\nwhile ! test -f '{}'; do sleep 0.01; done\nprintf '%s' '{}'\n",discovery.display(),release.display(),command)).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    host.config.capabilities.answer.model.executable = executable;
-    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.ctx.config.capabilities.answer.model.executable = executable;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
     host.reload().unwrap();
-    host.store.runtime_state(&host.config, false).unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
     identity_fixture(&mut host, &listener).await;
     let original_observation = observation(&host, LaneId::Answer);
     let mut slot = AnswerModelSlot::default();
@@ -155,7 +162,8 @@ async fn started_preflight_pause_pending_and_fresh_launch_keep_one_immutable_pro
         "an old match may not be retagged after resume"
     );
     let fresh = observation(&host, LaneId::Answer);
-    let gate = crate::store::LaneAdmissionGuard::try_acquire(&host.config, LaneId::Answer).unwrap();
+    let gate =
+        crate::store::LaneAdmissionGuard::try_acquire(&host.ctx.config, LaneId::Answer).unwrap();
     slot.0
         .launch_matched(
             &mut host,
@@ -192,14 +200,15 @@ async fn started_preflight_pause_pending_and_fresh_launch_keep_one_immutable_pro
     .unwrap();
     assert!(inference.exists());
     assert_eq!(
-        host.store
+        host.ctx
+            .store
             .attempt_count(LaneId::Answer, "8:fixture")
             .unwrap(),
         1
     );
     assert_eq!(attempt(&host, id)["producer"], producer);
     assert_eq!(
-        host.store.operation(id).unwrap().unwrap().state,
+        host.ctx.store.operation(id).unwrap().unwrap().state,
         "model_unknown"
     );
     let terminal = attempt(&host, id);
@@ -215,7 +224,7 @@ async fn started_preflight_pause_pending_and_fresh_launch_keep_one_immutable_pro
         terminal["producer"]["requested"]["model"],
         terminal["completion"]["reported"]["model"]["value"]
     );
-    host.store.recover().unwrap();
+    host.ctx.store.recover().unwrap();
     assert_eq!(attempt(&host, id)["producer"], producer);
     assert_eq!(attempt(&host, id), terminal);
 }
@@ -244,7 +253,7 @@ async fn unavailable_native_route_finishes_evidence_without_inference_or_retry_a
         .unwrap()
     );
     assert!(!slot.occupied());
-    let db = rusqlite::Connection::open(host.config.state_dir.join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(host.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let id: i64 = db
         .query_row(
             "SELECT id FROM operations WHERE work_key='8:missing'",
@@ -257,17 +266,19 @@ async fn unavailable_native_route_finishes_evidence_without_inference_or_retry_a
     assert!(record["launch"].is_null());
     assert!(record["completion"]["reported"]["model"].is_null());
     assert_eq!(
-        host.store.operation(id).unwrap().unwrap().state,
+        host.ctx.store.operation(id).unwrap().unwrap().state,
         "prelaunch_failed"
     );
     let binding = host
+        .ctx
         .store
-        .operation_binding(&host.store.operation(id).unwrap().unwrap())
+        .operation_binding(&host.ctx.store.operation(id).unwrap().unwrap())
         .unwrap();
-    let mut op = host.store.operation(id).unwrap().unwrap();
+    let mut op = host.ctx.store.operation(id).unwrap().unwrap();
     op.state = "dispatching".into();
     assert!(
-        host.store
+        host.ctx
+            .store
             .complete_reconciliation(&binding, &op, "forbidden_dispatch")
             .is_err()
     );
@@ -317,10 +328,17 @@ async fn pending_fixture(
     for path in [&interpreter, &executable] {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    host.config.capabilities.answer.model.executable = executable;
-    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.ctx.config.capabilities.answer.model.executable = executable;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
     host.reload().unwrap();
-    host.store.runtime_state(&host.config, false).unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
     identity_fixture(&mut host, &listener).await;
     let observed = observation(&host, LaneId::Answer);
     let task = AnswerTask::new(task_request(&host, LaneId::Answer)).unwrap();
@@ -371,7 +389,7 @@ async fn paused_pending_deadline_expires_without_spawn_or_renewal() {
     assert_eq!(terminal["completion"]["execution"], "not_started");
     assert_eq!(terminal["completion"]["reason_code"], "pending_retired");
     assert_eq!(
-        host.store.operation(id).unwrap().unwrap().state,
+        host.ctx.store.operation(id).unwrap().unwrap().state,
         "discarded"
     );
     control(&host, LaneId::Answer, false);
@@ -388,7 +406,8 @@ async fn paused_pending_deadline_expires_without_spawn_or_renewal() {
     assert!(!inference.exists());
     assert_eq!(attempt(&host, id), terminal);
     assert_eq!(
-        host.store
+        host.ctx
+            .store
             .attempt_count(LaneId::Answer, "8:deadline")
             .unwrap(),
         1
@@ -409,9 +428,10 @@ async fn committed_launch_with_stale_final_bounds_finishes_once_without_spawning
         let mut observed = observation(&host, LaneId::Answer);
         let (account, lane) = host.lane_gates(LaneId::Answer).unwrap().unwrap();
         assert!(
-            host.store
+            host.ctx
+                .store
                 .admit_model_launch(
-                    &host.config,
+                    &host.ctx.config,
                     &account,
                     &lane,
                     &observed.stamp,
@@ -449,7 +469,7 @@ async fn committed_launch_with_stale_final_bounds_finishes_once_without_spawning
         assert_eq!(terminal["completion"]["outcome"], "not_started");
         assert!(terminal["completion"]["inference_spawned_at"].is_null());
         assert_eq!(
-            host.store.operation(id).unwrap().unwrap().state,
+            host.ctx.store.operation(id).unwrap().unwrap().state,
             "discarded"
         );
         let fresh = observation(&host, LaneId::Answer);
@@ -470,7 +490,8 @@ async fn committed_launch_with_stale_final_bounds_finishes_once_without_spawning
             "{stale}: no duplicate immutable launch"
         );
         assert_eq!(
-            host.store
+            host.ctx
+                .store
                 .attempt_count(LaneId::Answer, "8:deadline")
                 .unwrap(),
             1
@@ -532,7 +553,7 @@ exec sleep 60
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let model = &mut host.config.capabilities.answer.model;
+        let model = &mut host.ctx.config.capabilities.answer.model;
         model.harness = Harness::Omp;
         model.executable = executable;
         model.model = "fixture/model".into();
@@ -540,9 +561,16 @@ exec sleep 60
             provider_discovery_cwd: Some("/".into()),
             ..Default::default()
         });
-        std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+        std::fs::write(
+            &host.ctx.config_path,
+            toml::to_string(&host.ctx.config).unwrap(),
+        )
+        .unwrap();
         host.reload().unwrap();
-        host.store.runtime_state(&host.config, false).unwrap();
+        host.ctx
+            .store
+            .runtime_state(&host.ctx.config, false)
+            .unwrap();
         identity_fixture(&mut host, &listener).await;
 
         let observation = observation(&host, LaneId::Answer);
@@ -593,7 +621,7 @@ exec sleep 60
         stop.send(true).unwrap();
         host.shutdown().await.unwrap();
 
-        let op = host.store.operation(id).unwrap().unwrap();
+        let op = host.ctx.store.operation(id).unwrap().unwrap();
         let completion = &attempt(&host, id)["completion"];
         if refusal {
             assert_eq!(op.state, "prelaunch_failed");
@@ -611,7 +639,10 @@ exec sleep 60
             "not_requested"
         );
         assert!(host.effect.is_none());
-        assert_eq!(host.store.attempt_count(LaneId::Answer, KEY).unwrap(), 1);
+        assert_eq!(
+            host.ctx.store.attempt_count(LaneId::Answer, KEY).unwrap(),
+            1
+        );
         let pid: i32 = std::fs::read_to_string(marker)
             .unwrap()
             .trim()
@@ -703,10 +734,17 @@ async fn shutdown_native_cleanup_keeps_original_deadline_and_effect_gates() {
             )
             .unwrap();
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-            host.config.capabilities.answer.model.executable = executable;
-            std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+            host.ctx.config.capabilities.answer.model.executable = executable;
+            std::fs::write(
+                &host.ctx.config_path,
+                toml::to_string(&host.ctx.config).unwrap(),
+            )
+            .unwrap();
             host.reload().unwrap();
-            host.store.runtime_state(&host.config, false).unwrap();
+            host.ctx
+                .store
+                .runtime_state(&host.ctx.config, false)
+                .unwrap();
             identity_fixture(&mut host, &listener).await;
             let release = crate::solver::pause_native_cleanup_for_test().await;
             let observation = observation(&host, LaneId::Answer);
@@ -776,21 +814,22 @@ async fn shutdown_native_cleanup_keeps_original_deadline_and_effect_gates() {
             let scratch = PathBuf::from(owner.next().unwrap());
             host.lanes.answer = crate::runtime::answer::AnswerLane::with_model_for_test(slot);
             let effect = host
+                .ctx
                 .store
                 .seed_operation_for_test(
                     LaneId::Mine,
                     "8:shutdown-effect",
                     "prepared",
                     &json!({"solver":request(LaneId::Mine)}),
-                    host.store.control().unwrap(),
-                    &host.config.lane_revision(LaneId::Mine).unwrap(),
+                    host.ctx.store.control().unwrap(),
+                    &host.ctx.config.lane_revision(LaneId::Mine).unwrap(),
                 )
                 .unwrap();
             offer_mine(&mut host, effect.clone());
             host.arbitrate().unwrap();
             let (stream, _) = accept(&listener).await;
             stop.send(true).unwrap();
-            let config = host.config.clone();
+            let config = host.ctx.config.clone();
             let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
             let observer = async {
                 tokio::time::timeout(Duration::from_millis(500), async {
@@ -830,11 +869,11 @@ async fn shutdown_native_cleanup_keeps_original_deadline_and_effect_gates() {
             };
             tokio::join!(shutdown, observer);
             assert_eq!(
-                host.store.operation(effect.id).unwrap().unwrap().state,
+                host.ctx.store.operation(effect.id).unwrap().unwrap().state,
                 if completed { "completed" } else { "unknown" }
             );
             assert_eq!(
-                host.store.operation(id).unwrap().unwrap().state,
+                host.ctx.store.operation(id).unwrap().unwrap().state,
                 if running {
                     "model_unknown"
                 } else {
@@ -905,8 +944,9 @@ async fn unbounded_once_still_reserves_at_most_one_model_attempt_per_lane() {
     );
     assert!(!slot.occupied());
     let first = host
+        .ctx
         .store
-        .model_retry_assessment(LaneId::Answer, "8:once", &host.config, now())
+        .model_retry_assessment(LaneId::Answer, "8:once", &host.ctx.config, now())
         .unwrap();
     assert_eq!((first.total_attempts, first.unresolved_attempts), (0, 0));
     assert_eq!(first.blocker, Some("model_retry_cooldown"));
@@ -920,11 +960,17 @@ async fn unbounded_once_still_reserves_at_most_one_model_attempt_per_lane() {
             .unwrap()
     );
     assert_eq!(
-        host.store.attempt_count(LaneId::Answer, "8:once").unwrap(),
+        host.ctx
+            .store
+            .attempt_count(LaneId::Answer, "8:once")
+            .unwrap(),
         1
     );
     assert_eq!(
-        host.store.attempt_count(LaneId::Answer, "8:other").unwrap(),
+        host.ctx
+            .store
+            .attempt_count(LaneId::Answer, "8:other")
+            .unwrap(),
         0
     );
 }

@@ -1,24 +1,24 @@
-use super::host::HostAccess;
+use super::host::HostContext;
 use super::*;
 use crate::config::{AnswerConfig, JudgeConfig};
 use crate::solver::contract::{AnswerTask, GradeTask};
 
-// Possession of HostAccess is required to construct a service. Its constructor and
+// Possession of HostContext is required to construct a service. Its constructor and
 // backing authority live in the sibling host module, never in a controller.
 pub(super) struct AnswerServices<'a> {
-    host: &'a mut HostAccess,
+    host: &'a mut HostContext,
 }
 pub(super) struct GradeServices<'a> {
-    host: &'a mut HostAccess,
+    host: &'a mut HostContext,
 }
 pub(super) struct MineServices<'a> {
-    host: &'a mut HostAccess,
+    host: &'a mut HostContext,
 }
 
 macro_rules! common_services {
     ($service:ident, $lane:ident) => {
         impl<'a> $service<'a> {
-            pub(super) fn new(host: &'a mut HostAccess) -> Self {
+            pub(super) fn new(host: &'a mut HostContext) -> Self {
                 Self { host }
             }
             pub(super) fn observation(&self, flight: &ReadFlight) -> Result<Observation> {

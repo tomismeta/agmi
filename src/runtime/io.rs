@@ -57,7 +57,7 @@ pub(in crate::runtime) struct Recovery {
     pub(in crate::runtime) reads: Vec<RecoveryRead>,
 }
 impl Recovery {
-    pub(in crate::runtime) fn collect(&mut self, runtime: &mut HostAccess) -> Result<()> {
+    pub(in crate::runtime) fn collect(&mut self, runtime: &mut HostContext) -> Result<()> {
         let mut index = 0;
         while index < self.reads.len() {
             let Some(result) = self.reads[index].flight.take() else {
@@ -79,7 +79,7 @@ impl Recovery {
 
     pub(in crate::runtime) fn plan(
         &mut self,
-        runtime: &mut HostAccess,
+        runtime: &mut HostContext,
         kind: LaneId,
     ) -> Result<()> {
         if runtime.stopping() || self.reads.len() >= 2 {
@@ -169,7 +169,7 @@ impl Recovery {
 
     pub(in crate::runtime) async fn cancel(
         &mut self,
-        runtime: &mut HostAccess,
+        runtime: &mut HostContext,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         for read in &mut self.reads {
@@ -187,7 +187,7 @@ impl Recovery {
     }
 }
 
-impl HostAccess {
+impl HostContext {
     pub(in crate::runtime) fn meta(
         &mut self,
         kind: Option<LaneId>,
@@ -639,7 +639,7 @@ mod recovery_tests {
     use super::super::tests::{accept, fixture_with, reply};
     use super::*;
 
-    fn seed(runtime: &mut HostAccess, db: &rusqlite::Connection, job: &str) -> Operation {
+    fn seed(runtime: &mut HostContext, db: &rusqlite::Connection, job: &str) -> Operation {
         let op = runtime
             .store
             .seed_operation_for_test(
@@ -659,7 +659,7 @@ mod recovery_tests {
     }
 
     async fn capture_job_dispute(
-        runtime: &mut HostAccess,
+        runtime: &mut HostContext,
         listener: &tokio::net::TcpListener,
         op: &Operation,
         minimum: u64,

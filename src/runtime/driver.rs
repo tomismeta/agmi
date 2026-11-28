@@ -26,35 +26,39 @@ impl HostAccess {
         let answerloop_prune_needed = config.effective_answer_loop().is_some()
             || store.has_unredacted_answerloop_material()?;
         Ok(Self {
-            config_path,
-            config,
-            protocol,
-            store,
-            stop,
-            controller,
-            reload_blocked: false,
-            authority,
-            authority_instance,
-            authority_epoch,
-            sequence: 0,
-            wake: Arc::new(Notify::new()),
+            ctx: HostContext {
+                config_path,
+                config,
+                protocol,
+                store,
+                stop,
+                controller,
+                reload_blocked: false,
+                authority,
+                authority_instance,
+                authority_epoch,
+                sequence: 0,
+                wake: Arc::new(Notify::new()),
+                recovery: LaneId::ALL
+                    .into_iter()
+                    .map(|_| Recovery::default())
+                    .collect(),
+                reconciliation_pass: Default::default(),
+                identity: None,
+                permit: None,
+                effect: None,
+                once: None,
+                identity_nonblocking: false,
+                answerloop_prune_needed,
+                last_runtime_state: None,
+                last_admission_observations: std::array::from_fn(|_| None),
+            },
             lanes: NativeLanes::default(),
-            recovery: LaneId::ALL
-                .into_iter()
-                .map(|_| Recovery::default())
-                .collect(),
-            reconciliation_pass: Default::default(),
-            identity: None,
-            permit: None,
-            effect: None,
-            once: None,
-            identity_nonblocking: false,
-            answerloop_prune_needed,
-            last_runtime_state: None,
-            last_admission_observations: std::array::from_fn(|_| None),
         })
     }
+}
 
+impl HostContext {
     pub(in crate::runtime) fn stopping(&self) -> bool {
         *self.stop.borrow()
     }
@@ -389,28 +393,36 @@ impl HostAccess {
             && self.scoped_observation_current(ready.op.kind, &ready.observation)?
             && self.draft_current(&ready.op)?)
     }
-    pub(in crate::runtime) fn any_handles(&self) -> bool {
+    pub(in crate::runtime) fn any_host_handles(&self) -> bool {
         self.identity.is_some()
             || self.effect.is_some()
-            || self.lanes.busy()
             || self
                 .recovery
                 .iter()
                 .any(|recovery| !recovery.reads.is_empty())
     }
+}
+
+impl HostAccess {
+    pub(in crate::runtime) fn discovery_key(kind: LaneId) -> ReadKey {
+        HostContext::discovery_key(kind)
+    }
+    pub(in crate::runtime) fn any_handles(&self) -> bool {
+        self.ctx.any_host_handles() || self.lanes.busy()
+    }
     pub(in crate::runtime) async fn collect(&mut self) -> Result<()> {
-        self.collect_identity()?;
-        self.collect_effect()?;
-        let mut lanes = std::mem::take(&mut self.lanes);
-        let result = lanes.iter_mut().try_for_each(|mut lane| lane.collect(self));
-        self.lanes = lanes;
-        result
+        self.ctx.collect_identity()?;
+        self.ctx.collect_effect()?;
+        self.lanes
+            .iter_mut()
+            .try_for_each(|mut lane| lane.collect(&mut self.ctx))
     }
     pub(in crate::runtime) fn plan(&mut self) -> Result<()> {
-        self.refresh_idle_identity()?;
-        self.store.retry_models(&self.config)?;
-        if self.controller && self.answerloop_prune_needed {
+        self.ctx.refresh_idle_identity()?;
+        self.ctx.store.retry_models(&self.ctx.config)?;
+        if self.ctx.controller && self.ctx.answerloop_prune_needed {
             let max_runs = self
+                .ctx
                 .config
                 .capabilities
                 .answer
@@ -418,20 +430,21 @@ impl HostAccess {
                 .answer_loop
                 .as_ref()
                 .map_or(500, |al| al.material_max_runs);
-            self.store.prune_answerloop_material(max_runs, now())?;
-            if self.config.effective_answer_loop().is_none()
-                && !self.store.has_unredacted_answerloop_material()?
+            self.ctx.store.prune_answerloop_material(max_runs, now())?;
+            if self.ctx.config.effective_answer_loop().is_none()
+                && !self.ctx.store.has_unredacted_answerloop_material()?
             {
-                self.answerloop_prune_needed = false;
+                self.ctx.answerloop_prune_needed = false;
             }
         }
-        let mut lanes = std::mem::take(&mut self.lanes);
-        self.reconciliation_pass = Default::default();
-        let result = lanes.iter_mut().try_for_each(|mut lane| lane.advance(self));
-        self.lanes = lanes;
-        self.reconciliation_pass = Default::default();
+        self.ctx.reconciliation_pass = Default::default();
+        let result = self
+            .lanes
+            .iter_mut()
+            .try_for_each(|mut lane| lane.advance(&mut self.ctx));
+        self.ctx.reconciliation_pass = Default::default();
         result?;
-        self.record_admission_observations()?;
+        self.ctx.record_admission_observations(&self.lanes)?;
         self.arbitrate()
     }
 
@@ -439,38 +452,39 @@ impl HostAccess {
         let min_budget = LaneId::ALL
             .into_iter()
             .map(|kind| {
-                self.config
+                self.ctx
+                    .config
                     .schedule(kind)
                     .poll_seconds
-                    .min(self.config.timeouts(kind).http_seconds)
-                    .min(self.config.timeouts(kind).read_http_seconds)
+                    .min(self.ctx.config.timeouts(kind).http_seconds)
+                    .min(self.ctx.config.timeouts(kind).read_http_seconds)
             })
             .min()
             .unwrap_or(30);
         let heartbeat_refresh = Duration::from_secs((min_budget / 2).clamp(1, 15));
         let key = RuntimeStateKey {
-            revision: self.config.revision()?,
-            reload_blocked: self.reload_blocked,
+            revision: self.ctx.config.revision()?,
+            reload_blocked: self.ctx.reload_blocked,
             once,
-            account_generation: self.store.control()?.generation,
-            authority_epoch: self.authority_epoch,
+            account_generation: self.ctx.store.control()?.generation,
+            authority_epoch: self.ctx.authority_epoch,
         };
         let now_instant = Instant::now();
-        match &mut self.last_runtime_state {
+        match &mut self.ctx.last_runtime_state {
             Some((last_key, last_written)) if *last_key == key => {
                 if now_instant.duration_since(*last_written) >= heartbeat_refresh {
-                    self.store.heartbeat()?;
+                    self.ctx.store.heartbeat()?;
                     *last_written = now_instant;
                 }
             }
             _ => {
-                self.store.runtime_state_for_instance(
-                    &self.config,
-                    self.reload_blocked,
+                self.ctx.store.runtime_state_for_instance(
+                    &self.ctx.config,
+                    self.ctx.reload_blocked,
                     once,
-                    Some(&self.authority_instance),
+                    Some(&self.ctx.authority_instance),
                 )?;
-                self.last_runtime_state = Some((key, now_instant));
+                self.ctx.last_runtime_state = Some((key, now_instant));
             }
         }
         Ok(())
@@ -479,13 +493,14 @@ impl HostAccess {
     pub(in crate::runtime) async fn run_loop(&mut self, once: bool) -> Result<()> {
         self.last_runtime_state = None;
         self.identity_nonblocking = self.controller && !once;
-        if self.controller && self.config.effective_answer_loop().is_none() {
-            self.store
-                .retire_answerloop_runs(&self.config, "answerloop_disabled")?;
+        if self.ctx.controller && self.ctx.config.effective_answer_loop().is_none() {
+            self.ctx
+                .store
+                .retire_answerloop_runs(&self.ctx.config, "answerloop_disabled")?;
         }
         self.store.reschedule_all_reads(&self.config)?;
         if once {
-            let plan = OncePlan::capture(self);
+            let plan = OncePlan::capture(&mut self.ctx);
             self.reconciliation_pass = Default::default();
             self.once = Some(plan?);
         }
@@ -506,13 +521,10 @@ impl HostAccess {
                 }
                 if once && !self.any_handles() {
                     if self.lanes.answer.answerloop_occupied() {
-                        let mut lanes = std::mem::take(&mut self.lanes);
-                        let res = lanes
+                        self.lanes
                             .answer
-                            .finalize_stalled_once(&mut AnswerServices::new(self));
-                        self.lanes = lanes;
-                        res?;
-                        if self.store.work_revision()? != before {
+                            .finalize_stalled_once(&mut AnswerServices::new(&mut self.ctx))?;
+                        if self.ctx.store.work_revision()? != before {
                             continue;
                         }
                     }
@@ -576,11 +588,9 @@ impl HostAccess {
             record(self.store.cancel_read(&read.flight.key));
         }
         self.permit = None;
-        let mut lanes = std::mem::take(&mut self.lanes);
-        for mut lane in lanes.iter_mut() {
-            record(lane.stop(self, deadline).await);
+        for mut lane in self.lanes.iter_mut() {
+            record(lane.stop(&mut self.ctx, deadline).await);
         }
-        self.lanes = lanes;
         // Only an already-sent effect needs a drain window. Unrelated reads and
         // model work have been cancelled without releasing its admission gates.
         while self.effect.is_some() {
@@ -640,7 +650,7 @@ pub(in crate::runtime) struct OncePlan {
     pub(in crate::runtime) cutoff: AdmissionCutoff,
 }
 impl OncePlan {
-    pub(in crate::runtime) fn capture(runtime: &mut HostAccess) -> Result<Self> {
+    pub(in crate::runtime) fn capture(runtime: &mut HostContext) -> Result<Self> {
         let cutoff = runtime.store.admission_cutoff()?;
         let entry_at = cutoff.at;
         let capture = |kind| -> Result<OnceLane> {
@@ -742,12 +752,13 @@ mod tests {
                 }
                 let (_temp, mut runtime, _stop) = fixture_with(config);
                 identity_fixture(&mut runtime, &listener).await;
-                runtime.store.defer(lane, 3600).unwrap();
+                runtime.ctx.store.defer(lane, 3600).unwrap();
                 let original = parse_challenge(&challenge_response(8, false)).unwrap();
                 let input = serde_json::to_value(runtime.challenge_input(lane, &original).unwrap())
                     .unwrap();
-                let revision = runtime.config.lane_revision(lane).unwrap();
+                let revision = runtime.ctx.config.lane_revision(lane).unwrap();
                 let mut prior = runtime
+                    .ctx
                     .store
                     .seed_operation_for_test(
                         lane,
@@ -758,12 +769,13 @@ mod tests {
                         },
                         "prepared",
                         &input,
-                        runtime.store.control().unwrap(),
+                        runtime.ctx.store.control().unwrap(),
                         &revision,
                     )
                     .unwrap();
                 prior.state = "dispatching".into();
                 runtime
+                    .ctx
                     .store
                     .seed_transition_for_test(&prior, "fixture_prior_dispatch")
                     .unwrap();
@@ -778,17 +790,19 @@ mod tests {
                     prior.txid = Some("a".repeat(64));
                 }
                 runtime
+                    .ctx
                     .store
                     .seed_transition_for_test(&prior, "fixture_prior_effect")
                     .unwrap();
                 let mut draft = runtime
+                    .ctx
                     .store
                     .seed_operation_for_test(
                         lane,
                         "8:draft",
                         "prepared",
                         &input,
-                        runtime.store.control().unwrap(),
+                        runtime.ctx.store.control().unwrap(),
                         &revision,
                     )
                     .unwrap();
@@ -798,6 +812,7 @@ mod tests {
                     draft.next_at = now() + 3600;
                 }
                 runtime
+                    .ctx
                     .store
                     .seed_transition_for_test(&draft, "fixture_unsent_draft")
                     .unwrap();
@@ -838,22 +853,32 @@ mod tests {
                     .unwrap();
                 }
                 if scenario != "operation_floor" {
-                    let status = runtime.store.status(&runtime.config).unwrap();
+                    let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
                     let assessment = &status["lane_participation"][lane.as_str()]["assessment"];
                     assert_eq!(
                         assessment["valid_until"].as_i64().unwrap(),
                         assessment["observed_at"].as_i64().unwrap()
-                            + runtime.config.schedule(lane).observation_max_age_seconds as i64,
+                            + runtime
+                                .ctx
+                                .config
+                                .schedule(lane)
+                                .observation_max_age_seconds as i64,
                     );
                 }
-                let retained = runtime.store.operation(draft.id).unwrap().unwrap();
+                let retained = runtime.ctx.store.operation(draft.id).unwrap().unwrap();
                 let retired = matches!(scenario, "capacity_changed" | "accepted");
                 assert_eq!(
                     retained.state,
                     if retired { "discarded" } else { "prepared" }
                 );
                 assert_eq!(
-                    runtime.store.operation(prior.id).unwrap().unwrap().state,
+                    runtime
+                        .ctx
+                        .store
+                        .operation(prior.id)
+                        .unwrap()
+                        .unwrap()
+                        .state,
                     prior.state
                 );
                 if !retired {
@@ -884,9 +909,9 @@ mod tests {
         let (_temp, mut runtime, _stop) = fixture_with(config);
         // Cross the former protocol offset ceiling using real page progress,
         // then require the reopened runtime to fetch the persisted tail.
-        runtime.store.set_judge_inventory_offset(9_700).unwrap();
-        let config = runtime.config.clone();
-        let path = runtime.config_path.clone();
+        runtime.ctx.store.set_judge_inventory_offset(9_700).unwrap();
+        let config = runtime.ctx.config.clone();
+        let path = runtime.ctx.config_path.clone();
         let server = tokio::spawn(async move {
             for offset in [9_700, 9_800, 9_900, 10_000, 10_100] {
                 let (stream, request) = accept(&listener).await;
@@ -919,7 +944,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(runtime.store.judge_inventory_offset().unwrap(), 10_100);
+        assert_eq!(runtime.ctx.store.judge_inventory_offset().unwrap(), 10_100);
         drop(runtime);
         let (_writer, store) = AccountLock::acquire(&config).unwrap();
         assert_eq!(store.judge_inventory_offset().unwrap(), 10_100);
@@ -981,7 +1006,7 @@ mod tests {
         );
         assert_eq!(observation.admit_before_unix, flight.completed_at + 40);
         runtime.discovered(LaneId::Answer).unwrap();
-        assert!(runtime.store.next_at(LaneId::Answer).unwrap() <= now() + 21);
+        assert!(runtime.ctx.store.next_at(LaneId::Answer).unwrap() <= now() + 21);
         let mut expired = observation;
         expired.admit_before = Instant::now() - Duration::from_secs(1);
         assert!(

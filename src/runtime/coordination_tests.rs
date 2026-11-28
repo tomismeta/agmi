@@ -7,7 +7,7 @@ async fn identity(runtime: &mut HostAccess, listener: &tokio::net::TcpListener) 
         stream,
         200,
         None,
-        json!({"address":runtime.config.network.address,"chain_id":runtime.config.network.chain}),
+        json!({"address":runtime.ctx.config.network.address,"chain_id":runtime.ctx.config.network.chain}),
     )
     .await;
     collect_until(runtime, |runtime| runtime.permit_current().unwrap()).await;
@@ -24,8 +24,9 @@ async fn effect_guard_is_retained_through_bookkeeping_while_recovery_progresses(
     let (_temp, mut runtime, _stop) = fixture_with(config);
     no_discovery(&runtime);
     identity(&mut runtime, &listener).await;
-    let control = runtime.store.control().unwrap();
+    let control = runtime.ctx.store.control().unwrap();
     let op = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Mine,
@@ -33,12 +34,12 @@ async fn effect_guard_is_retained_through_bookkeeping_while_recovery_progresses(
             "prepared",
             &json!({"solver":request(LaneId::Mine)}),
             control,
-            &runtime.config.lane_revision(LaneId::Mine).unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
         )
         .unwrap();
     offer_mine(&mut runtime, op.clone());
     let busy_lane =
-        crate::store::LaneAdmissionGuard::try_acquire(&runtime.config, LaneId::Mine).unwrap();
+        crate::store::LaneAdmissionGuard::try_acquire(&runtime.ctx.config, LaneId::Mine).unwrap();
     runtime.arbitrate().unwrap();
     assert!(
         runtime.effect.is_none(),
@@ -48,20 +49,22 @@ async fn effect_guard_is_retained_through_bookkeeping_while_recovery_progresses(
         runtime.permit_current().unwrap(),
         "no effect intent means no identity consumption"
     );
-    let deferred = runtime.store.operation(op.id).unwrap().unwrap();
+    let deferred = runtime.ctx.store.operation(op.id).unwrap().unwrap();
     assert_eq!(deferred.state, "prepared");
-    assert_eq!(runtime.store.database_identity().unwrap().1, 0);
+    assert_eq!(runtime.ctx.store.database_identity().unwrap().1, 0);
     assert!(runtime.lanes.ready(LaneId::Mine).is_some());
     drop(busy_lane);
     runtime.arbitrate().unwrap();
     let (effect_stream, _) = accept(&listener).await;
     assert!(runtime.effect.is_some());
     assert!(runtime.gate().unwrap().is_none());
-    assert!(AccountAdmissionGuard::try_acquire(&runtime.config).is_err());
-    assert!(crate::store::LaneAdmissionGuard::try_acquire(&runtime.config, LaneId::Mine).is_err());
+    assert!(AccountAdmissionGuard::try_acquire(&runtime.ctx.config).is_err());
+    assert!(
+        crate::store::LaneAdmissionGuard::try_acquire(&runtime.ctx.config, LaneId::Mine).is_err()
+    );
     for unrelated in [LaneId::Answer, LaneId::Judge] {
         let gate =
-            crate::store::LaneAdmissionGuard::try_acquire(&runtime.config, unrelated).unwrap();
+            crate::store::LaneAdmissionGuard::try_acquire(&runtime.ctx.config, unrelated).unwrap();
         drop(gate);
     }
     let recovery = seed_bound(
@@ -76,6 +79,7 @@ async fn effect_guard_is_retained_through_bookkeeping_while_recovery_progresses(
     reply(stream, 404, None, json!({"error":"not_found"})).await;
     collect_until(&mut runtime, |runtime| {
         runtime
+            .ctx
             .store
             .read_backoff(&Store::operation_read_key(&recovery).unwrap())
             .unwrap()
@@ -84,17 +88,17 @@ async fn effect_guard_is_retained_through_bookkeeping_while_recovery_progresses(
     })
     .await;
     assert!(runtime.effect.is_some());
-    assert!(AccountAdmissionGuard::try_acquire(&runtime.config).is_err());
-    runtime.config.capabilities.mine.mode = Mode::Off;
+    assert!(AccountAdmissionGuard::try_acquire(&runtime.ctx.config).is_err());
+    runtime.ctx.config.capabilities.mine.mode = Mode::Off;
     persist(&runtime);
     runtime.reload().unwrap();
     reply(effect_stream, 200, None, json!({"ok":true,"attested":1})).await;
     collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
     assert_eq!(
-        runtime.store.operation(op.id).unwrap().unwrap().state,
+        runtime.ctx.store.operation(op.id).unwrap().unwrap().state,
         "completed"
     );
-    let _released = AccountAdmissionGuard::try_acquire(&runtime.config).unwrap();
+    let _released = AccountAdmissionGuard::try_acquire(&runtime.ctx.config).unwrap();
     assert!(
         !runtime.permit_current().unwrap(),
         "effect consumes its one-use permit"
@@ -113,8 +117,9 @@ async fn queued_submission_minimum_preserves_binding_and_only_delays_its_job() {
     let (_temp, mut runtime, _stop) = fixture_with(config);
     no_discovery(&runtime);
     identity(&mut runtime, &listener).await;
-    let control = runtime.store.control().unwrap();
+    let control = runtime.ctx.store.control().unwrap();
     let op = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Mine,
@@ -122,7 +127,7 @@ async fn queued_submission_minimum_preserves_binding_and_only_delays_its_job() {
             "prepared",
             &json!({"solver":request(LaneId::Mine)}),
             control,
-            &runtime.config.lane_revision(LaneId::Mine).unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
         )
         .unwrap();
     offer_mine(&mut runtime, op.clone());
@@ -133,18 +138,20 @@ async fn queued_submission_minimum_preserves_binding_and_only_delays_its_job() {
     reply(stream, 202, Some(2), json!({"job_id":"submitted-mine"})).await;
     collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
 
-    let queued = runtime.store.operation(op.id).unwrap().unwrap();
+    let queued = runtime.ctx.store.operation(op.id).unwrap().unwrap();
     assert_eq!(queued.state, "queued");
     assert_eq!(queued.job_id.as_deref(), Some("submitted-mine"));
     let floor = runtime
+        .ctx
         .store
-        .request_not_before(&runtime.config, Endpoint::Job, Some("submitted-mine"))
+        .request_not_before(&runtime.ctx.config, Endpoint::Job, Some("submitted-mine"))
         .unwrap();
     assert!(floor > now());
     assert!(
         runtime
+            .ctx
             .store
-            .request_not_before(&runtime.config, Endpoint::Answer, None)
+            .request_not_before(&runtime.ctx.config, Endpoint::Answer, None)
             .unwrap()
             <= now()
     );
@@ -155,6 +162,7 @@ async fn queued_submission_minimum_preserves_binding_and_only_delays_its_job() {
     reply(stream, 202, None, json!({"state":"queued"})).await;
     collect_until(&mut runtime, |runtime| {
         runtime
+            .ctx
             .store
             .operation(unrelated.id)
             .unwrap()
@@ -185,11 +193,12 @@ async fn queued_submission_minimum_preserves_binding_and_only_delays_its_job() {
     )
     .await;
     collect_until(&mut runtime, |runtime| {
-        runtime.store.operation(op.id).unwrap().unwrap().state == "completed"
+        runtime.ctx.store.operation(op.id).unwrap().unwrap().state == "completed"
     })
     .await;
     assert_eq!(
         runtime
+            .ctx
             .store
             .operation(op.id)
             .unwrap()
@@ -214,27 +223,33 @@ async fn overdue_inventory_is_assessed_before_refresh_and_skips_cooled_candidate
     let b = "b".repeat(64);
     let c = "c".repeat(64);
     let mut cooled = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Judge,
             &c,
             "generating",
             &json!({"solver":request(LaneId::Judge)}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Judge).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Judge).unwrap(),
         )
         .unwrap();
     cooled.state = "prelaunch_failed".into();
     cooled.next_at = runtime.deadline_now() + 3600;
     runtime
+        .ctx
         .store
         .seed_transition_for_test(&cooled, "fixture_model_cooldown")
         .unwrap();
     assert_eq!(
-        runtime.store.model_budget_used(LaneId::Judge, &c).unwrap(),
+        runtime
+            .ctx
+            .store
+            .model_budget_used(LaneId::Judge, &c)
+            .unwrap(),
         0
     );
-    assert!(!runtime.store.attempted(LaneId::Judge, &c).unwrap());
+    assert!(!runtime.ctx.store.attempted(LaneId::Judge, &c).unwrap());
     runtime.plan().unwrap();
     let (stream, _) = accept(&listener).await;
     reply(stream, 200, None, json!({"has_more":false,"assignments":[
@@ -244,6 +259,7 @@ async fn overdue_inventory_is_assessed_before_refresh_and_skips_cooled_candidate
     ]})).await;
     collect_until(&mut runtime, |runtime| {
         runtime
+            .ctx
             .store
             .lane_observation(LaneId::Answer)
             .unwrap()
@@ -252,7 +268,7 @@ async fn overdue_inventory_is_assessed_before_refresh_and_skips_cooled_candidate
     })
     .await;
     // A successful inventory may take longer than the ordinary poll interval.
-    runtime.store.defer_until(LaneId::Judge, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Judge, 0).unwrap();
     assert!(runtime.discovery_allowed(LaneId::Judge).unwrap());
     runtime.plan().unwrap();
     let (stream, path) = accept(&listener).await;
@@ -265,20 +281,30 @@ async fn overdue_inventory_is_assessed_before_refresh_and_skips_cooled_candidate
         stream,
         200,
         None,
-        json!({"address":runtime.config.network.address,"chain_id":runtime.config.network.chain}),
+        json!({"address":runtime.ctx.config.network.address,"chain_id":runtime.ctx.config.network.chain}),
     )
     .await;
     collect_until(&mut runtime, |runtime| runtime.permit_current().unwrap()).await;
     runtime.plan().unwrap();
-    assert_eq!(runtime.store.attempt_count(LaneId::Judge, &a).unwrap(), 0);
-    assert_eq!(runtime.store.attempt_count(LaneId::Judge, &b).unwrap(), 1);
-    assert_eq!(runtime.store.attempt_count(LaneId::Judge, &c).unwrap(), 1);
+    assert_eq!(
+        runtime.ctx.store.attempt_count(LaneId::Judge, &a).unwrap(),
+        0
+    );
+    assert_eq!(
+        runtime.ctx.store.attempt_count(LaneId::Judge, &b).unwrap(),
+        1
+    );
+    assert_eq!(
+        runtime.ctx.store.attempt_count(LaneId::Judge, &c).unwrap(),
+        1
+    );
     assert_eq!(
         runtime.assignment_blocker(&c).unwrap(),
         Some("model_retry_cooldown")
     );
     assert_eq!(
         runtime
+            .ctx
             .store
             .read_backoff(&ReadKey::Assignment { assignment_id: a })
             .unwrap()
@@ -400,6 +426,7 @@ async fn lane_observations_are_attributed_and_cannot_roll_answer_epoch_backward(
         .unwrap();
     assert_eq!(
         runtime
+            .ctx
             .store
             .lane_observation(LaneId::Answer)
             .unwrap()
@@ -408,6 +435,7 @@ async fn lane_observations_are_attributed_and_cannot_roll_answer_epoch_backward(
     );
     assert_eq!(
         runtime
+            .ctx
             .store
             .lane_observation(LaneId::Mine)
             .unwrap()
@@ -453,13 +481,13 @@ async fn external_admission_contention_defers_once_without_an_attempt_or_wait() 
     std::fs::write(receipt, b"x").unwrap();
     let (_temp, mut runtime, _stop) = fixture();
     no_discovery(&runtime);
-    let gate = AccountAdmissionGuard::acquire(&runtime.config).unwrap();
+    let gate = AccountAdmissionGuard::acquire(&runtime.ctx.config).unwrap();
     assert!(runtime.gate().unwrap().is_none());
     tokio::time::timeout(Duration::from_millis(500), runtime.run_loop(true))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(runtime.store.work_revision().unwrap(), 0);
+    assert_eq!(runtime.ctx.store.work_revision().unwrap(), 0);
     drop(gate);
 }
 
@@ -511,7 +539,8 @@ async fn captured_native_routes_and_attempt_deadlines_remain_lane_owned() {
             )
             .unwrap()
     );
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     for (kind, model, seconds) in [
         (LaneId::Answer, "exact-answer-model", 7),
         (LaneId::Judge, "exact-judge-model", 19),
@@ -523,7 +552,7 @@ async fn captured_native_routes_and_attempt_deadlines_remain_lane_owned() {
                 |row| row.get(0),
             )
             .unwrap();
-        let op = runtime.store.operation(id).unwrap().unwrap();
+        let op = runtime.ctx.store.operation(id).unwrap().unwrap();
         let policy: String = db
             .query_row(
                 "SELECT policy FROM operation_evidence WHERE operation_id=?1",
@@ -561,19 +590,21 @@ async fn once_does_not_admit_a_future_prepared_effect_while_a_bound_read_drains(
         challenge_fingerprint: Some("fixture".into()),
     };
     let mut mine = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Mine,
             "8:future",
             "prepared",
             &serde_json::to_value(input).unwrap(),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Mine).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
         )
         .unwrap();
     mine.next_at = now() + 1;
     mine.payload = Some(json!({}));
     runtime
+        .ctx
         .store
         .seed_transition_for_test(&mine, "fixture_future_effect")
         .unwrap();
@@ -600,10 +631,19 @@ async fn once_does_not_admit_a_future_prepared_effect_while_a_bound_read_drains(
         .unwrap();
     server.await.unwrap();
     assert_eq!(
-        runtime.store.operation(mine.id).unwrap().unwrap().state,
+        runtime.ctx.store.operation(mine.id).unwrap().unwrap().state,
         "prepared"
     );
-    assert!(runtime.store.operation(mine.id).unwrap().unwrap().next_at <= now());
+    assert!(
+        runtime
+            .ctx
+            .store
+            .operation(mine.id)
+            .unwrap()
+            .unwrap()
+            .next_at
+            <= now()
+    );
 }
 
 #[tokio::test]
@@ -616,8 +656,8 @@ async fn once_mining_has_one_discovery_one_freshness_and_one_effect_opportunity(
     config.capabilities.mine.mode = Mode::Active;
     config.capabilities.mine.schedule.each_epoch = true;
     let (_temp, mut runtime, _stop) = fixture_with(config);
-    let address = runtime.config.network.address.clone();
-    let chain = runtime.config.network.chain.clone();
+    let address = runtime.ctx.config.network.address.clone();
+    let chain = runtime.ctx.config.network.chain.clone();
     let server = tokio::spawn(async move {
         for step in 0..4 {
             let (stream, _) = accept(&listener).await;
@@ -641,7 +681,8 @@ async fn once_mining_has_one_discovery_one_freshness_and_one_effect_opportunity(
         .unwrap()
         .unwrap();
     server.await.unwrap();
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let counts: (i64, i64) = db
         .query_row(
             "SELECT COUNT(*),SUM(state='completed') FROM operations WHERE kind='mine'",
@@ -675,12 +716,12 @@ async fn lane_fence_is_consumed_without_reloading_or_invalidating_account_identi
     config.capabilities.judge.mode = Mode::Active;
     let (_temp, mut runtime, _stop) = fixture_with(config);
     identity(&mut runtime, &listener).await;
-    let account = runtime.store.control().unwrap();
+    let account = runtime.ctx.store.control().unwrap();
     let answer = runtime.admission_stamp(LaneId::Answer).unwrap();
     let judge = runtime.admission_stamp(LaneId::Judge).unwrap();
-    let status = crate::store::lane_control_status(&runtime.config, LaneId::Answer).unwrap();
+    let status = crate::store::lane_control_status(&runtime.ctx.config, LaneId::Answer).unwrap();
     let ack = crate::store::set_lane_paused(
-        &runtime.config,
+        &runtime.ctx.config,
         LaneId::Answer,
         true,
         status["desired"]["control_token"].as_str().unwrap(),
@@ -691,7 +732,7 @@ async fn lane_fence_is_consumed_without_reloading_or_invalidating_account_identi
     assert!(!runtime.active(LaneId::Answer).unwrap());
     assert!(runtime.active(LaneId::Judge).unwrap());
     assert!(runtime.permit_current().unwrap());
-    assert_eq!(runtime.store.control().unwrap(), account);
+    assert_eq!(runtime.ctx.store.control().unwrap(), account);
     assert_eq!(runtime.admission_stamp(LaneId::Judge).unwrap(), judge);
     assert_ne!(runtime.admission_stamp(LaneId::Answer).unwrap(), answer);
 }
@@ -704,9 +745,9 @@ async fn lane_stale_read_ingests_restrictions_before_discarding_projection() {
     let (_temp, mut runtime, _stop) = fixture_with(config);
     let mut flight = runtime.begin_challenge(LaneId::Answer).unwrap().unwrap();
     let (stream, _) = accept(&listener).await;
-    let status = crate::store::lane_control_status(&runtime.config, LaneId::Answer).unwrap();
+    let status = crate::store::lane_control_status(&runtime.ctx.config, LaneId::Answer).unwrap();
     crate::store::set_lane_paused(
-        &runtime.config,
+        &runtime.ctx.config,
         LaneId::Answer,
         true,
         status["desired"]["control_token"].as_str().unwrap(),
@@ -718,8 +759,9 @@ async fn lane_stale_read_ingests_restrictions_before_discarding_projection() {
     assert!(runtime.finish_read(&flight, result).unwrap().is_none());
     assert!(
         runtime
+            .ctx
             .store
-            .request_not_before(&runtime.config, Endpoint::Challenge, None)
+            .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
             .unwrap()
             > now()
     );
@@ -730,17 +772,18 @@ async fn lane_stale_read_ingests_restrictions_before_discarding_projection() {
 fn scoped_services_reject_persisted_lane_database_and_revision_mismatches() {
     let (_temp, mut runtime, _stop) = fixture();
     let op = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Answer,
             "scoped",
             "prepared",
             &json!({"solver":request(LaneId::Answer)}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Answer).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
         )
         .unwrap();
-    let original = runtime.store.operation_binding(&op).unwrap();
+    let original = runtime.ctx.store.operation_binding(&op).unwrap();
     for changed in ["lane", "database", "revision"] {
         let mut binding = original.clone();
         match changed {
@@ -777,7 +820,7 @@ fn scoped_services_reject_persisted_lane_database_and_revision_mismatches() {
             .is_err()
     );
     assert_eq!(
-        runtime.store.operation(op.id).unwrap().unwrap().state,
+        runtime.ctx.store.operation(op.id).unwrap().unwrap().state,
         "prepared"
     );
 }
@@ -802,13 +845,17 @@ async fn local_grade_abstention_is_active_only_and_spends_no_model_or_effect_aut
             .record_grade_abstention(&assignment, &read_only)
             .unwrap()
     );
-    runtime.config.capabilities.judge.mode = Mode::Active;
+    runtime.ctx.config.capabilities.judge.mode = Mode::Active;
     persist(&runtime);
     runtime.reload().unwrap();
-    runtime.store.runtime_state(&runtime.config, false).unwrap();
-    let status = crate::store::lane_control_status(&runtime.config, LaneId::Judge).unwrap();
+    runtime
+        .ctx
+        .store
+        .runtime_state(&runtime.ctx.config, false)
+        .unwrap();
+    let status = crate::store::lane_control_status(&runtime.ctx.config, LaneId::Judge).unwrap();
     crate::store::set_lane_paused(
-        &runtime.config,
+        &runtime.ctx.config,
         LaneId::Judge,
         true,
         status["desired"]["control_token"].as_str().unwrap(),
@@ -821,9 +868,9 @@ async fn local_grade_abstention_is_active_only_and_spends_no_model_or_effect_aut
             .record_grade_abstention(&assignment, &paused)
             .unwrap()
     );
-    let status = crate::store::lane_control_status(&runtime.config, LaneId::Judge).unwrap();
+    let status = crate::store::lane_control_status(&runtime.ctx.config, LaneId::Judge).unwrap();
     crate::store::set_lane_paused(
-        &runtime.config,
+        &runtime.ctx.config,
         LaneId::Judge,
         false,
         status["desired"]["control_token"].as_str().unwrap(),
@@ -848,7 +895,8 @@ async fn local_grade_abstention_is_active_only_and_spends_no_model_or_effect_aut
             .unwrap(),
         "one assignment has one local abstention"
     );
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let states: (i64, String) = db
         .query_row("SELECT COUNT(*),MIN(state) FROM operations", [], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -865,40 +913,43 @@ async fn local_grade_abstention_is_active_only_and_spends_no_model_or_effect_aut
             0
         );
     }
-    assert_eq!(runtime.store.database_identity().unwrap().1, 0);
+    assert_eq!(runtime.ctx.store.database_identity().unwrap().1, 0);
 }
 
 fn prepared_answer(runtime: &mut HostAccess, next_at: i64) -> Operation {
     let mut op = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Answer,
             "8:canonical",
             "prepared",
             &json!({"solver":request(LaneId::Answer),"challenge_fingerprint":"fixture"}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Answer).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
         )
         .unwrap();
     op.payload = Some(json!({"answer":"canonical burning"}));
     op.next_at = next_at;
     runtime
+        .ctx
         .store
         .seed_transition_for_test(&op, "fixture_answer_prepared")
         .unwrap();
-    runtime.store.operation(op.id).unwrap().unwrap()
+    runtime.ctx.store.operation(op.id).unwrap().unwrap()
 }
 
 fn uncertain_captured_answer(runtime: &mut HostAccess) -> Operation {
     let mut original = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Answer,
             "8:fixture",
             "prepared",
             &json!({"solver":request(LaneId::Answer),"challenge_fingerprint":"fixture"}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Answer).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
         )
         .unwrap();
     original.payload = Some(json!({"answer":"canonical burning"}));
@@ -907,15 +958,17 @@ fn uncertain_captured_answer(runtime: &mut HostAccess) -> Operation {
     original.result = Some(serde_json::to_value(captured).unwrap());
     original.state = "dispatching".into();
     runtime
+        .ctx
         .store
         .seed_transition_for_test(&original, "fixture_answer_dispatch")
         .unwrap();
     original.state = "unknown".into();
     runtime
+        .ctx
         .store
         .seed_transition_for_test(&original, "fixture_answer_unknown")
         .unwrap();
-    runtime.store.operation(original.id).unwrap().unwrap()
+    runtime.ctx.store.operation(original.id).unwrap().unwrap()
 }
 
 #[tokio::test]
@@ -978,7 +1031,7 @@ async fn captured_retry_binding_rejects_changed_key_and_retains_canonical_input_
     assert_eq!(retry.key, canonical.key);
     assert_eq!(retry.payload, canonical.payload);
     assert_eq!(retry.result, canonical.result);
-    let inspection = runtime.store.inspect(retry.id).unwrap();
+    let inspection = runtime.ctx.store.inspect(retry.id).unwrap();
     assert_eq!(inspection["retry_of"], canonical.id);
     assert_eq!(inspection["payload_reused"], true);
 }
@@ -1035,7 +1088,8 @@ async fn changed_challenge_retry_creates_a_fresh_typed_model_attempt_without_reu
             )
             .unwrap()
     );
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let (id, reused, attempt): (i64, bool, String) = db
         .query_row(
             "SELECT l.operation_id,l.payload_reused,e.model_attempt
@@ -1046,7 +1100,7 @@ async fn changed_challenge_retry_creates_a_fresh_typed_model_attempt_without_reu
         )
         .unwrap();
     assert!(!reused);
-    let retry = runtime.store.operation(id).unwrap().unwrap();
+    let retry = runtime.ctx.store.operation(id).unwrap().unwrap();
     assert_eq!(retry.key, "8:changed");
     assert_eq!(retry.request["solver"]["epoch"], 8);
     assert_eq!(retry.request["solver"]["words"], json!(challenge.words));
@@ -1145,12 +1199,14 @@ async fn detached_answer_mutations_cannot_change_transmitted_payload_or_manual_g
     identity(&mut runtime, &listener).await;
     seed_bound(&mut runtime, LaneId::Judge, "unresolved", "unresolved-job");
     runtime
+        .ctx
         .store
-        .authorize(&runtime.config, 9, LaneId::Answer)
+        .authorize(&runtime.ctx.config, 9, LaneId::Answer)
         .unwrap();
     runtime
+        .ctx
         .store
-        .authorize(&runtime.config, 8, LaneId::Answer)
+        .authorize(&runtime.ctx.config, 8, LaneId::Answer)
         .unwrap();
     let canonical = prepared_answer(&mut runtime, 0);
     offer_mutated_answer(&mut runtime, &canonical, i64::MAX);
@@ -1162,11 +1218,12 @@ async fn detached_answer_mutations_cannot_change_transmitted_payload_or_manual_g
     );
     reply(stream, 202, None, json!({"job_id":"canonical-answer"})).await;
     collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
-    let persisted = runtime.store.operation(canonical.id).unwrap().unwrap();
+    let persisted = runtime.ctx.store.operation(canonical.id).unwrap().unwrap();
     assert_eq!(persisted.request, canonical.request);
     assert_eq!(persisted.payload, canonical.payload);
     assert_eq!(persisted.key, canonical.key);
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let admitted_epoch: i64 = db
         .query_row(
             "SELECT g.epoch FROM risk_admissions r JOIN manual_grants g ON g.id=r.manual_grant_id
@@ -1196,7 +1253,8 @@ async fn detached_answer_epoch_cannot_bypass_an_accepted_original_epoch() {
     no_discovery(&runtime);
     identity(&mut runtime, &listener).await;
     let accepted = seed_bound(&mut runtime, LaneId::Answer, "8:accepted", "accepted-job");
-    let db = rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
         "UPDATE operations SET state='confirmed',txid=?2 WHERE id=?1",
         rusqlite::params![accepted.id, "a".repeat(64)],
@@ -1208,6 +1266,7 @@ async fn detached_answer_epoch_cannot_bypass_an_accepted_original_epoch() {
     assert!(runtime.effect.is_none());
     assert_eq!(
         runtime
+            .ctx
             .store
             .operation(canonical.id)
             .unwrap()
@@ -1215,7 +1274,7 @@ async fn detached_answer_epoch_cannot_bypass_an_accepted_original_epoch() {
             .state,
         "prepared"
     );
-    assert_eq!(runtime.store.database_identity().unwrap().1, 0);
+    assert_eq!(runtime.ctx.store.database_identity().unwrap().1, 0);
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
@@ -1236,14 +1295,15 @@ async fn detached_next_at_cannot_accelerate_answer_or_displace_an_eligible_mine_
     let canonical = prepared_answer(&mut runtime, now() + 3600);
     offer_mutated_answer(&mut runtime, &canonical, 0);
     let mine = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Mine,
             "8:mine",
             "prepared",
             &json!({"solver":request(LaneId::Mine)}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Mine).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
         )
         .unwrap();
     offer_mine(&mut runtime, mine.clone());
@@ -1252,10 +1312,15 @@ async fn detached_next_at_cannot_accelerate_answer_or_displace_an_eligible_mine_
         .await
         .unwrap();
     assert!(path.contains("/api/hosted/mine"));
-    assert!(crate::store::LaneAdmissionGuard::try_acquire(&runtime.config, LaneId::Mine).is_err());
-    assert!(crate::store::LaneAdmissionGuard::try_acquire(&runtime.config, LaneId::Answer).is_ok());
+    assert!(
+        crate::store::LaneAdmissionGuard::try_acquire(&runtime.ctx.config, LaneId::Mine).is_err()
+    );
+    assert!(
+        crate::store::LaneAdmissionGuard::try_acquire(&runtime.ctx.config, LaneId::Answer).is_ok()
+    );
     assert_eq!(
         runtime
+            .ctx
             .store
             .operation(canonical.id)
             .unwrap()
@@ -1265,6 +1330,7 @@ async fn detached_next_at_cannot_accelerate_answer_or_displace_an_eligible_mine_
     );
     assert_eq!(
         runtime
+            .ctx
             .store
             .operation(canonical.id)
             .unwrap()
@@ -1275,7 +1341,7 @@ async fn detached_next_at_cannot_accelerate_answer_or_displace_an_eligible_mine_
     reply(stream, 200, None, json!({"ok":true,"attested":1})).await;
     collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
     assert_eq!(
-        runtime.store.operation(mine.id).unwrap().unwrap().state,
+        runtime.ctx.store.operation(mine.id).unwrap().unwrap().state,
         "completed"
     );
 }
@@ -1303,18 +1369,20 @@ fn once_model_admission_intersects_entry_counts_uncertainty_and_retry_deadlines(
     );
 
     let mut unknown = runtime
+        .ctx
         .store
         .seed_operation_for_test(
             LaneId::Answer,
             "8:once-policy",
             "generating",
             &json!({}),
-            runtime.store.control().unwrap(),
-            &runtime.config.lane_revision(LaneId::Answer).unwrap(),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
         )
         .unwrap();
     unknown.state = "model_unknown".into();
     runtime
+        .ctx
         .store
         .seed_transition_for_test(&unknown, "model_unknown")
         .unwrap();
@@ -1326,8 +1394,9 @@ fn once_model_admission_intersects_entry_counts_uncertainty_and_retry_deadlines(
         .retry_uncertain = true;
     assert!(
         runtime
+            .ctx
             .store
-            .model_retry_assessment(LaneId::Answer, &unknown.key, &runtime.config, now(),)
+            .model_retry_assessment(LaneId::Answer, &unknown.key, &runtime.ctx.config, now(),)
             .unwrap()
             .retry_eligible
     );
@@ -1351,6 +1420,7 @@ fn once_model_admission_intersects_entry_counts_uncertainty_and_retry_deadlines(
     let entry = runtime.once.as_ref().unwrap().entry_at;
     unknown.next_at = entry + 60;
     runtime
+        .ctx
         .store
         .seed_transition_for_test(&unknown, "model_retry_deferred")
         .unwrap();

@@ -228,17 +228,24 @@ async fn answerloop_disabled_preserves_exact_native_single_shot_path() {
     let (temp, mut host, _stop) = fixture_with(config);
     let counter = temp.path().join("calls.txt");
     let exe = write_fake_solver(temp.path(), &counter, None);
-    host.config.capabilities.answer.model.executable = exe;
-    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
     host.reload().unwrap();
-    host.store.runtime_state(&host.config, false).unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
 
     let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
     let submit_count = Arc::new(AtomicUsize::new(0));
     let server = spawn_mock_minepoa(
         listener,
-        host.config.network.address.clone(),
-        host.config.network.chain.clone(),
+        host.ctx.config.network.address.clone(),
+        host.ctx.config.network.chain.clone(),
         Arc::clone(&submitted),
         Arc::clone(&submit_count),
     );
@@ -260,7 +267,7 @@ async fn answerloop_disabled_preserves_exact_native_single_shot_path() {
     );
     assert_eq!(submit_count.load(Ordering::SeqCst), 1);
 
-    let db = rusqlite::Connection::open(host.config.state_dir.join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(host.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let run_count: i64 = db
         .query_row("SELECT COUNT(*) FROM answerloop_run", [], |r| r.get(0))
         .unwrap();
@@ -308,17 +315,24 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
     let (temp, mut host, _stop) = fixture_with(config);
     let counter = temp.path().join("calls.txt");
     let exe = write_fake_solver(temp.path(), &counter, None);
-    host.config.capabilities.answer.model.executable = exe;
-    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
     host.reload().unwrap();
-    host.store.runtime_state(&host.config, false).unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
 
     let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
     let submit_count = Arc::new(AtomicUsize::new(0));
     let server = spawn_mock_minepoa(
         listener,
-        host.config.network.address.clone(),
-        host.config.network.chain.clone(),
+        host.ctx.config.network.address.clone(),
+        host.ctx.config.network.chain.clone(),
         Arc::clone(&submitted),
         Arc::clone(&submit_count),
     );
@@ -346,13 +360,13 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
         vec!["Sharpened winning draft explains burn with airtight state machine precision."]
     );
 
-    let db = rusqlite::Connection::open(host.config.state_dir.join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(host.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let op_id: i64 = db
         .query_row("SELECT id FROM operations WHERE kind='answer'", [], |r| {
             r.get(0)
         })
         .unwrap();
-    let slots = host.store.answerloop_slots(op_id).unwrap();
+    let slots = host.ctx.store.answerloop_slots(op_id).unwrap();
     assert_eq!(slots.len(), 5);
     assert_eq!(slots[0].stage, Stage::Pitch);
     assert_eq!(slots[1].stage, Stage::Pitch);
@@ -361,7 +375,7 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
     assert_eq!(slots[4].stage, Stage::Select);
 
     // Private recover inspect exposes full AnswerLoop decision & material evidence.
-    let inspected = host.store.inspect(op_id).unwrap();
+    let inspected = host.ctx.store.inspect(op_id).unwrap();
     assert_eq!(inspected["private"], true);
     assert_eq!(inspected["answerloop"]["status"], "completed_winner");
     assert_eq!(inspected["answerloop"]["stop_reason"], "plan_completed");
@@ -372,11 +386,12 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
     assert!(inspected["answerloop"]["winner_proof_digest"].is_string());
 
     // Public status & operations_list MUST NEVER leak drafts, rationales, or rubric text.
-    let public_status = serde_json::to_string(&host.store.status(&host.config).unwrap()).unwrap();
+    let public_status =
+        serde_json::to_string(&host.ctx.store.status(&host.ctx.config).unwrap()).unwrap();
     let public_ops = serde_json::to_string(
         &host
             .store
-            .operations_list(&host.config, Some(LaneId::Answer), None, None, 20)
+            .operations_list(&host.ctx.config, Some(LaneId::Answer), None, None, 20)
             .unwrap(),
     )
     .unwrap();
@@ -421,16 +436,20 @@ async fn answerloop_read_only_mode_runs_zero_inference() {
     let (temp, mut host, _stop) = fixture_with(config);
     let counter = temp.path().join("calls.txt");
     let exe = write_fake_solver(temp.path(), &counter, None);
-    host.config.capabilities.answer.model.executable = exe;
-    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
     host.reload().unwrap();
 
     let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
     let submit_count = Arc::new(AtomicUsize::new(0));
     let server = spawn_mock_minepoa(
         listener,
-        host.config.network.address.clone(),
-        host.config.network.chain.clone(),
+        host.ctx.config.network.address.clone(),
+        host.ctx.config.network.chain.clone(),
         Arc::clone(&submitted),
         Arc::clone(&submit_count),
     );
@@ -475,10 +494,17 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     let counter = temp.path().join("calls.txt");
     let release = temp.path().join("release");
     let exe = write_fake_solver(temp.path(), &counter, Some(&release));
-    host.config.capabilities.answer.model.executable = exe;
-    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
     host.reload().unwrap();
-    host.store.runtime_state(&host.config, false).unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
 
     identity_fixture(&mut host, &listener).await;
     let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
@@ -514,7 +540,7 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     assert!(slot.busy(), "Slot 0 must now be Running");
 
     // Hot-reload disable AnswerLoop while Slot 0 is in flight!
-    let mut disabled = host.config.clone();
+    let mut disabled = host.ctx.config.clone();
     disabled
         .capabilities
         .answer
@@ -523,9 +549,9 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
         .as_mut()
         .unwrap()
         .enabled = false;
-    std::fs::write(&host.config_path, toml::to_string(&disabled).unwrap()).unwrap();
+    std::fs::write(&host.ctx.config_path, toml::to_string(&disabled).unwrap()).unwrap();
     host.reload().unwrap();
-    assert!(host.config.effective_answer_loop().is_none());
+    assert!(host.ctx.config.effective_answer_loop().is_none());
 
     // Release Slot 0 and collect completion.
     std::fs::write(&release, b"go").unwrap();
@@ -539,10 +565,10 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     .unwrap();
 
     // Run MUST be retired and parent op discarded with NULL payload (never dispatchable).
-    let op = host.store.operation(op_id).unwrap().unwrap();
+    let op = host.ctx.store.operation(op_id).unwrap().unwrap();
     assert_eq!(op.state, "discarded");
     assert!(op.payload.is_none());
-    let run_rec = host.store.answerloop_run(op_id).unwrap().unwrap();
+    let run_rec = host.ctx.store.answerloop_run(op_id).unwrap().unwrap();
     assert_eq!(run_rec.status, "retired");
     assert!(run_rec.retired_at.is_some());
     assert!(run_rec.winner_slot_id.is_none());
@@ -571,8 +597,12 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
     let (temp, mut host, _stop) = fixture_with(config);
     let counter = temp.path().join("calls.txt");
     let exe = write_fake_solver(temp.path(), &counter, None);
-    host.config.capabilities.answer.model.executable = exe;
-    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
     host.reload().unwrap();
 
     identity_fixture(&mut host, &listener).await;
@@ -609,12 +639,12 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
     })
     .await
     .unwrap();
-    let op = host.store.operation(op_id).unwrap().unwrap();
+    let op = host.ctx.store.operation(op_id).unwrap().unwrap();
     assert_eq!(op.state, "generated");
     assert!(host.can_reuse_answer_payload(op_id).unwrap());
 
     // Disable AnswerLoop -> retires unsent winner and stamps retired_at.
-    let mut disabled = host.config.clone();
+    let mut disabled = host.ctx.config.clone();
     disabled
         .capabilities
         .answer
@@ -623,9 +653,9 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
         .as_mut()
         .unwrap()
         .enabled = false;
-    std::fs::write(&host.config_path, toml::to_string(&disabled).unwrap()).unwrap();
+    std::fs::write(&host.ctx.config_path, toml::to_string(&disabled).unwrap()).unwrap();
     host.reload().unwrap();
-    let after_off = host.store.operation(op_id).unwrap().unwrap();
+    let after_off = host.ctx.store.operation(op_id).unwrap().unwrap();
     assert_eq!(after_off.state, "discarded");
     assert!(after_off.payload.is_none());
 
@@ -639,9 +669,9 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
         .as_mut()
         .unwrap()
         .enabled = true;
-    std::fs::write(&host.config_path, toml::to_string(&reenabled).unwrap()).unwrap();
+    std::fs::write(&host.ctx.config_path, toml::to_string(&reenabled).unwrap()).unwrap();
     host.reload().unwrap();
-    assert!(host.config.effective_answer_loop().is_some());
+    assert!(host.ctx.config.effective_answer_loop().is_some());
     assert!(
         !host.can_reuse_answer_payload(op_id).unwrap(),
         "re-enabling AnswerLoop must never revive a retired origin for payload reuse"

@@ -31,7 +31,7 @@ impl Drop for EffectInFlight {
     }
 }
 
-impl HostAccess {
+impl HostContext {
     pub(in crate::runtime) fn refresh_idle_identity(&mut self) -> Result<()> {
         if !self.identity_nonblocking || !self.store.identity_refresh_needed()? {
             return Ok(());
@@ -112,33 +112,34 @@ impl HostAccess {
         }
         Ok(())
     }
+}
 
+impl HostAccess {
     pub(in crate::runtime) fn arbitrate(&mut self) -> Result<()> {
-        if self.effect.is_some() {
+        if self.ctx.effect.is_some() {
             return Ok(());
         }
-        if !self.permit_current()? {
+        if !self.ctx.permit_current()? {
             if let Some(kind) = LaneId::ALL
                 .into_iter()
                 .find(|id| self.lanes.ready(*id).is_some())
             {
-                self.start_identity(kind)?;
+                self.ctx.start_identity(kind)?;
             }
             return Ok(());
         }
-        let Some(account_gate) = self.gate()? else {
+        let Some(account_gate) = self.ctx.gate()? else {
             return Ok(());
         };
-        self.reload()?;
-        if !self.permit_current()? {
+        self.ctx.reload()?;
+        if !self.ctx.permit_current()? {
             return Ok(());
         }
-        // Move the collection without reallocating, so host bookkeeping cannot alias a controller.
-        let mut lanes = std::mem::take(&mut self.lanes);
-        let result = self.arbitrate_lanes(&mut lanes, account_gate);
-        self.lanes = lanes;
-        result
+        self.ctx.arbitrate_lanes(&mut self.lanes, account_gate)
     }
+}
+
+impl HostContext {
     fn arbitrate_lanes(
         &mut self,
         lanes: &mut NativeLanes,
