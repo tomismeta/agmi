@@ -20,7 +20,10 @@ mod judge;
 mod mine;
 mod registry;
 mod services;
-use host::{AnswerModelSlot, GradeModelSlot, ReadFlight, ReadyEffect};
+use host::{
+    AnswerLoopSlot, AnswerModelSlot, GradeModelSlot, PendingLoopKey, PendingLoopRef, ReadFlight,
+    ReadyEffect,
+};
 pub use host::{
     build_info, events, operations_list, pause, reads, recover_model, recovery_adopt,
     recovery_authorize, recovery_grants, recovery_inspect, recovery_resolve, recovery_revoke,

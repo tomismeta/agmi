@@ -184,7 +184,7 @@ fn inference_completion(
     }
 }
 
-pub(super) fn new_invocation_id() -> Result<String> {
+pub(crate) fn new_invocation_id() -> Result<String> {
     #[cfg(not(target_env = "musl"))]
     use libc::getentropy;
     // libc omits this declaration on musl, which exports the same POSIX ABI.

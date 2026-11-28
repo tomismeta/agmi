@@ -28,7 +28,6 @@ pub(crate) struct ModelRetryAssessment {
     pub blocker: Option<&'static str>,
 }
 
-#[allow(dead_code)] // Temporary during Deliverable #1 before runtime wiring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ExcludedReservation {
     #[default]

@@ -36,7 +36,6 @@ task!(GradeTask, Judge);
 
 #[derive(Clone, Debug)]
 pub struct SharpenTask(Arc<SharpenRequest>);
-#[allow(dead_code)] // Wired in Deliverables #3-#4.
 impl SharpenTask {
     pub fn new(request: SharpenRequest) -> Result<Self> {
         ensure!(
@@ -60,7 +59,6 @@ impl SharpenTask {
 
 #[derive(Clone, Debug)]
 pub struct SelectTask(Arc<SelectRequest>);
-#[allow(dead_code)] // Wired in Deliverables #3-#4.
 impl SelectTask {
     pub fn new(request: SelectRequest) -> Result<Self> {
         ensure!(
@@ -82,7 +80,6 @@ impl SelectTask {
     }
 }
 
-#[allow(dead_code)] // Wired in Deliverables #3-#4.
 #[derive(Clone, Debug)]
 pub enum NativeRequest {
     Answer(AnswerTask),
@@ -90,7 +87,6 @@ pub enum NativeRequest {
     Sharpen(SharpenTask),
     Select(SelectTask),
 }
-#[allow(dead_code)] // Wired in Deliverables #3-#4.
 impl NativeRequest {
     pub fn request(&self) -> &SolverRequest {
         match self {
@@ -99,20 +95,6 @@ impl NativeRequest {
             Self::Sharpen(_) | Self::Select(_) => {
                 unreachable!("Sharpen/Select requests do not wrap SolverRequest")
             }
-        }
-    }
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Answer(t) => &t.request().id,
-            Self::Grade(t) => &t.request().id,
-            Self::Sharpen(t) => &t.request().id,
-            Self::Select(t) => &t.request().id,
-        }
-    }
-    pub fn lane(&self) -> LaneId {
-        match self {
-            Self::Answer(_) | Self::Sharpen(_) | Self::Select(_) => LaneId::Answer,
-            Self::Grade(_) => LaneId::Judge,
         }
     }
     pub(crate) fn policy_prompt(&self) -> &'static str {
@@ -279,19 +261,12 @@ pub enum NativeArtifact {
     Grade(GradeArtifact),
     Select(SelectArtifact),
 }
-#[allow(dead_code)] // Wired in Deliverables #3-#4.
 impl NativeArtifact {
     pub fn into_result(self) -> SolverResult {
         match self {
             Self::Answer(a) => a.into_result(),
             Self::Grade(a) => a.into_result(),
             Self::Select(_) => unreachable!("SelectArtifact is not a SolverResult"),
-        }
-    }
-    pub fn into_select(self) -> Option<SelectArtifact> {
-        match self {
-            Self::Select(a) => Some(a),
-            Self::Answer(_) | Self::Grade(_) => None,
         }
     }
     pub(super) fn validated(request: &NativeRequest, result: SolverResult) -> Self {
@@ -726,9 +701,8 @@ mod tests {
         ] {
             assert!(!sharpen_dbg.contains(secret), "leaked {secret}");
         }
+        assert_eq!(sharpen_task.request().id, "sharpen-op-1-slot-2");
         let native_sharpen = NativeRequest::Sharpen(sharpen_task);
-        assert_eq!(native_sharpen.lane(), LaneId::Answer);
-        assert_eq!(native_sharpen.id(), "sharpen-op-1-slot-2");
         assert!(native_sharpen.digest().unwrap().len() == 64);
         assert!(
             native_sharpen
@@ -790,9 +764,8 @@ mod tests {
         ] {
             assert!(!select_dbg.contains(secret), "leaked {secret}");
         }
+        assert_eq!(select_task.request().id, "select-op-1-slot-3");
         let native_select = NativeRequest::Select(select_task);
-        assert_eq!(native_select.lane(), LaneId::Answer);
-        assert_eq!(native_select.id(), "select-op-1-slot-3");
         assert!(
             native_select
                 .prompt_envelope()

@@ -1,0 +1,1309 @@
+use super::*;
+use crate::answerloop::{
+    LoopDirective, PresentationOrder, SlotDecision, SlotExecution, SlotOutcome, Stage, StopReason,
+    derive_incumbent, next_directive,
+};
+use crate::config::EffectiveAnswerLoop;
+use crate::runtime::answer::AnswerLoopInputMatch;
+use crate::solver::contract::*;
+use crate::solver::{
+    InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart, ReceivedInference,
+    SelectRequest, SharpenRequest, new_invocation_id, start_preflight,
+};
+use crate::store::answerloop::{
+    AnswerLoopRunDraft, AnswerLoopSlotOutcome, AnswerLoopSlotReservation,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct PendingLoopKey {
+    pub operation: OperationBinding,
+    pub slot_id: i64,
+    pub request_digest: String,
+}
+
+pub(in crate::runtime) struct PendingLoopRef<'a> {
+    pub key: PendingLoopKey,
+    pub request: &'a SolverRequest,
+    pub challenge_fingerprint: &'a str,
+    pub lane_config_revision: &'a str,
+}
+
+enum SlotFlight {
+    Preflight {
+        task: tokio::task::JoinHandle<()>,
+        result: oneshot::Receiver<PreflightCompletion>,
+    },
+    Pending,
+    Admitting,
+    Running {
+        task: tokio::task::JoinHandle<()>,
+        result: oneshot::Receiver<ReceivedInference>,
+    },
+}
+
+struct ActiveSlot {
+    slot_id: i64,
+    stage: Stage,
+    presentation_order: Option<PresentationOrder>,
+    request_digest: String,
+    flight: SlotFlight,
+    pending: Option<PendingLaunch>,
+    launch_admitted: bool,
+    preflight_started_at: Option<i64>,
+    inference_spawned_at: Option<i64>,
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        match &self.flight {
+            SlotFlight::Preflight { task, .. } | SlotFlight::Running { task, .. } => task.abort(),
+            SlotFlight::Pending | SlotFlight::Admitting => {}
+        }
+    }
+}
+
+struct ActiveRun {
+    op: Operation,
+    binding: OperationBinding,
+    challenge_fingerprint: String,
+    request: SolverRequest,
+    core_guidance: String,
+    user_guidance: String,
+    sharpen_guidance: String,
+    select_guidance: String,
+    rubric: String,
+    lane_config_revision: String,
+    producer_revision: String,
+    authority_epoch: u64,
+    run_deadline_at: i64,
+    eff: EffectiveAnswerLoop,
+    slot: Option<ActiveSlot>,
+}
+
+#[derive(Default)]
+pub(in crate::runtime) struct AnswerLoopSlot {
+    run: Option<ActiveRun>,
+    setup_rejected: bool,
+}
+
+impl AnswerLoopSlot {
+    pub(in crate::runtime) fn occupied(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub(in crate::runtime) fn busy(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| {
+            run.slot
+                .as_ref()
+                .is_some_and(|slot| !matches!(slot.flight, SlotFlight::Pending))
+        })
+    }
+
+    pub(in crate::runtime) fn pending_slot(&self) -> Option<PendingLoopRef<'_>> {
+        let run = self.run.as_ref()?;
+        let slot = run.slot.as_ref()?;
+        if !matches!(slot.flight, SlotFlight::Pending) || slot.pending.is_none() {
+            return None;
+        }
+        Some(PendingLoopRef {
+            key: Self::slot_key(run, slot),
+            request: &run.request,
+            challenge_fingerprint: &run.challenge_fingerprint,
+            lane_config_revision: &run.lane_config_revision,
+        })
+    }
+
+    fn slot_key(run: &ActiveRun, slot: &ActiveSlot) -> PendingLoopKey {
+        PendingLoopKey {
+            operation: run.binding.clone(),
+            slot_id: slot.slot_id,
+            request_digest: slot.request_digest.clone(),
+        }
+    }
+
+    fn pending_expired_at(run_deadline_at: i64, slot: &ActiveSlot) -> bool {
+        if now() >= run_deadline_at {
+            return true;
+        }
+        slot.pending.as_ref().is_some_and(|pending| {
+            let deadline = pending.execution_deadline();
+            tokio::time::Instant::now() >= deadline.at || now() >= deadline.unix_seconds
+        })
+    }
+
+    fn pending_expired(run: &ActiveRun, slot: &ActiveSlot) -> bool {
+        Self::pending_expired_at(run.run_deadline_at, slot)
+    }
+
+    fn begin(
+        &mut self,
+        host: &mut HostAccess,
+        challenge: &Challenge,
+        key: &str,
+        retry: Option<&Operation>,
+        observation: &Observation,
+    ) -> Result<bool> {
+        let kind = LaneId::Answer;
+        if self.run.is_some()
+            || !host.model_allowed(kind)
+            || !host.active(kind)?
+            || host.store.preparation(kind)?.is_some()
+            || (retry.is_none() && host.store.attempted(kind, key)?)
+            || host.model_retry_blocker(kind, key)?.is_some()
+            || !host.preparation_allowed(kind, challenge.epoch)?
+        {
+            return Ok(false);
+        }
+        if !host.permit_current()? {
+            host.start_identity(kind)?;
+            return Ok(false);
+        }
+        let Some((account, lane)) = host.lane_gates(kind)? else {
+            return Ok(false);
+        };
+        host.reload()?;
+        if !host.active(kind)?
+            || !host.permit_current()?
+            || !host.scoped_observation_current(kind, observation)?
+        {
+            return Ok(false);
+        }
+        if let Some(original) = retry
+            && !host.answer_retry_allowed(original)?
+        {
+            return Ok(false);
+        }
+        let Some(eff) = host.config.effective_answer_loop() else {
+            return Ok(false);
+        };
+        let max_attempts = host.model_attempt_limit(kind)?;
+        if host.model_retry_blocker(kind, key)?.is_some()
+            || !host.preparation_allowed(kind, challenge.epoch)?
+        {
+            return Ok(false);
+        }
+        let selections_ok = ModelSelection::new(&eff.pitch_model).is_ok()
+            && ModelSelection::new(&eff.sharpen_model).is_ok()
+            && ModelSelection::new(&eff.select_model).is_ok();
+        if !selections_ok {
+            if !self.setup_rejected {
+                host.store
+                    .event(NativeReasonCode::InvalidSolverSetup.as_str(), Some(kind))?;
+                self.setup_rejected = true;
+            }
+            return Ok(false);
+        }
+        self.setup_rejected = false;
+
+        let input = host.challenge_input(kind, challenge)?;
+        let request_value = serde_json::to_value(&input)?;
+        let frozen_request_json = serde_json::to_string(&request_value)?;
+        let stamp = host.admission_stamp(kind)?;
+        let policy = host
+            .config
+            .preparation(kind)
+            .context("answer preparation missing")?;
+        let entry_policy = host
+            .once
+            .as_ref()
+            .and_then(|plan| plan.entry_config.preparation(kind));
+        let retry_uncertain =
+            policy.retry_uncertain && entry_policy.is_none_or(|entry| entry.retry_uncertain);
+        let uncertain_replacements =
+            entry_policy.map_or(policy.max_uncertain_replacements_per_work, |entry| {
+                policy
+                    .max_uncertain_replacements_per_work
+                    .min(entry.max_uncertain_replacements_per_work)
+            });
+        let producer_revision = host.config.producer_revision(kind)?;
+        let captured = json!({
+            "model": &host.config.capabilities.answer.model,
+            "lane_revision": stamp.lane_config_revision,
+            "producer_revision": producer_revision,
+            "retry_uncertain": retry_uncertain,
+            "max_uncertain_replacements_per_work": uncertain_replacements,
+            "max_attempts_per_work": max_attempts,
+            "configured_max_attempts_per_work": policy.max_attempts_per_work,
+        });
+        let core_guidance = host
+            .config
+            .capabilities
+            .answer
+            .model
+            .core_guidance
+            .to_string();
+        let user_guidance = host.config.capabilities.answer.model.guidance.to_string();
+        let sharpen_guidance = eff.sharpen_guidance.to_string();
+        let select_guidance = eff.select_guidance.to_string();
+        let rubric = eff.rubric.to_string();
+
+        let Some((op, binding)) = host.store.begin_answerloop_preparation(
+            &host.config,
+            &account,
+            &lane,
+            &stamp,
+            AnswerLoopRunDraft {
+                work_key: key,
+                epoch: challenge.epoch,
+                request: &request_value,
+                frozen_request_json: &frozen_request_json,
+                core_guidance: &core_guidance,
+                user_guidance: &user_guidance,
+                sharpen_guidance: &sharpen_guidance,
+                select_guidance: &select_guidance,
+                rubric: &rubric,
+                policy: &captured,
+                retry: retry.map(|op| (op, false)),
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        drop(lane);
+        drop(account);
+        if let Some(plan) = host.once.as_mut() {
+            plan.lane_mut(kind).model = false;
+        }
+        let run_rec = host
+            .store
+            .answerloop_run(op.id)?
+            .context("created answerloop run missing")?;
+        self.run = Some(ActiveRun {
+            op,
+            binding,
+            challenge_fingerprint: challenge.fingerprint.clone(),
+            request: input.solver,
+            core_guidance,
+            user_guidance,
+            sharpen_guidance,
+            select_guidance,
+            rubric,
+            lane_config_revision: stamp.lane_config_revision,
+            producer_revision,
+            authority_epoch: host.authority_epoch,
+            run_deadline_at: run_rec.run_deadline_at,
+            eff,
+            slot: None,
+        });
+        // Immediately kick off Slot 0 preflight in the same turn.
+        self.advance(host)?;
+        Ok(true)
+    }
+
+    fn collect(&mut self, host: &mut HostAccess) -> Result<()> {
+        let Some(run) = self.run.as_mut() else {
+            return Ok(());
+        };
+        if let Some(slot) = run.slot.as_ref()
+            && matches!(slot.flight, SlotFlight::Pending)
+        {
+            if Self::pending_expired(run, slot) {
+                let slot = run.slot.take().expect("expired pending loop slot");
+                Self::finish_not_started_slot(
+                    host,
+                    run,
+                    &slot,
+                    NativeReasonCode::PendingRetired.as_str(),
+                )?;
+                self.clear_if_closed(host)?;
+                return Ok(());
+            }
+            if Self::run_invalidated(host, run)? {
+                let slot = run.slot.take().expect("invalidated pending loop slot");
+                Self::finish_not_started_slot(
+                    host,
+                    run,
+                    &slot,
+                    NativeReasonCode::PendingRetired.as_str(),
+                )?;
+                self.close_invalidated(host)?;
+                return Ok(());
+            }
+        }
+        let run_deadline_at = run.run_deadline_at;
+        let mut expired_pending = false;
+        let completion = if let Some(slot) = run.slot.as_mut() {
+            match &mut slot.flight {
+                SlotFlight::Preflight { result, .. } => match result.try_recv() {
+                    Ok(PreflightCompletion::Pending(pending)) => {
+                        slot.pending = Some(pending);
+                        slot.flight = SlotFlight::Pending;
+                        if Self::pending_expired_at(run_deadline_at, slot) {
+                            expired_pending = true;
+                        }
+                        None
+                    }
+                    Ok(PreflightCompletion::Finished(comp)) => Some(comp),
+                    Err(oneshot::error::TryRecvError::Empty) => None,
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        Some(Self::interrupted(slot, false, None))
+                    }
+                },
+                SlotFlight::Running { result, .. } => match result.try_recv() {
+                    Ok(received) => Some(received.finish()),
+                    Err(oneshot::error::TryRecvError::Empty) => None,
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        Some(Self::interrupted(slot, true, None))
+                    }
+                },
+                SlotFlight::Pending | SlotFlight::Admitting => None,
+            }
+        } else {
+            None
+        };
+        if expired_pending {
+            let slot = run.slot.take().expect("expired pending loop slot");
+            Self::finish_not_started_slot(
+                host,
+                run,
+                &slot,
+                NativeReasonCode::PendingRetired.as_str(),
+            )?;
+            self.clear_if_closed(host)?;
+            return Ok(());
+        }
+        if let Some(comp) = completion {
+            let slot = run.slot.take().expect("completed loop slot");
+            Self::capture_slot(host, run, &slot, comp)?;
+            self.clear_if_closed(host)?;
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, host: &mut HostAccess) -> Result<()> {
+        // Bound synchronous transitions per tick (e.g. immediate prelaunch failure ->
+        // CommitWinner or CloseNoWinner) so we resolve cleanly without spinning.
+        for _ in 0..8 {
+            let Some(run) = self.run.as_mut() else {
+                return Ok(());
+            };
+            if run.slot.is_some() {
+                return Ok(());
+            }
+            if !self.check_run_alive(host)? {
+                return Ok(());
+            }
+            let Some(run) = self.run.as_ref() else {
+                return Ok(());
+            };
+            if Self::run_invalidated(host, run)? {
+                self.close_invalidated(host)?;
+                return Ok(());
+            }
+            if !host.active(LaneId::Answer)? {
+                return Ok(());
+            }
+            let run_rec = host
+                .store
+                .answerloop_run(run.op.id)?
+                .context("active answerloop run missing")?;
+            let slots = host.store.answerloop_slots(run.op.id)?;
+            anyhow::ensure!(
+                derive_incumbent(&slots) == run_rec.incumbent_slot_id,
+                "derived answerloop incumbent disagreed with durable run state"
+            );
+            let remaining_budget = host.store.answerloop_remaining_work_budget(
+                &host.config,
+                run.op.id,
+                &run.op.key,
+            )?;
+            let directive = next_directive(&run_rec.plan, &slots, remaining_budget, now());
+            match directive {
+                LoopDirective::Wait => return Ok(()),
+                LoopDirective::CommitWinner {
+                    slot_id,
+                    stop_reason,
+                } => {
+                    let sanitized = json!({
+                        "provider": "answerloop",
+                        "model": run.eff.pitch_model.model,
+                        "winner_slot_id": slot_id,
+                        "stop_reason": stop_reason.as_str(),
+                        "slots_executed": slots.len(),
+                    });
+                    host.store.commit_answerloop_winner(
+                        &host.config,
+                        &run.binding,
+                        slot_id,
+                        stop_reason,
+                        &sanitized,
+                    )?;
+                    self.run = None;
+                    return Ok(());
+                }
+                LoopDirective::CloseNoWinner { stop_reason } => {
+                    host.store.close_answerloop_without_winner(
+                        &host.config,
+                        &run.binding,
+                        stop_reason,
+                        false,
+                    )?;
+                    self.run = None;
+                    return Ok(());
+                }
+                LoopDirective::RunPitch { slot_index, .. } => {
+                    let started_async = self.start_slot(
+                        host,
+                        SlotPlan {
+                            slot_index,
+                            stage: Stage::Pitch,
+                            round: 0,
+                            parent_slot_id: None,
+                            incumbent_slot_id: None,
+                            challenger_slot_id: None,
+                            presentation_order: None,
+                        },
+                    )?;
+                    if started_async {
+                        return Ok(());
+                    }
+                }
+                LoopDirective::RunSharpen {
+                    slot_index,
+                    round,
+                    parent_slot_id,
+                } => {
+                    let started_async = self.start_slot(
+                        host,
+                        SlotPlan {
+                            slot_index,
+                            stage: Stage::Sharpen,
+                            round,
+                            parent_slot_id: Some(parent_slot_id),
+                            incumbent_slot_id: Some(parent_slot_id),
+                            challenger_slot_id: None,
+                            presentation_order: None,
+                        },
+                    )?;
+                    if started_async {
+                        return Ok(());
+                    }
+                }
+                LoopDirective::RunSelect {
+                    slot_index,
+                    round,
+                    incumbent_slot_id,
+                    challenger_slot_id,
+                    presentation_order,
+                } => {
+                    let started_async = self.start_slot(
+                        host,
+                        SlotPlan {
+                            slot_index,
+                            stage: Stage::Select,
+                            round,
+                            parent_slot_id: None,
+                            incumbent_slot_id: Some(incumbent_slot_id),
+                            challenger_slot_id: Some(challenger_slot_id),
+                            presentation_order: Some(presentation_order),
+                        },
+                    )?;
+                    if started_async {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve a slot and launch preflight. Returns `Ok(true)` if an async handle
+    /// was started (or we should stop advancing this tick), `Ok(false)` if preflight
+    /// finished synchronously and was immediately recorded so the caller can re-evaluate.
+    fn start_slot(&mut self, host: &mut HostAccess, plan: SlotPlan) -> Result<bool> {
+        let kind = LaneId::Answer;
+        if !host.permit_current()? {
+            host.start_identity(kind)?;
+            return Ok(true);
+        }
+        let Some((account, lane)) = host.lane_gates(kind)? else {
+            return Ok(true);
+        };
+        host.reload()?;
+        let Some(run) = self.run.as_ref() else {
+            return Ok(true);
+        };
+        if Self::run_invalidated(host, run)? {
+            drop(lane);
+            drop(account);
+            self.close_invalidated(host)?;
+            return Ok(true);
+        }
+        if !host.active(kind)? || !host.permit_current()? {
+            return Ok(true);
+        }
+        let remaining_run_secs = run.run_deadline_at.saturating_sub(now());
+        if remaining_run_secs <= 0 {
+            return Ok(false);
+        }
+        let slot_budget = Duration::from_secs(
+            run.eff
+                .slot_timeout_seconds
+                .min(u64::try_from(remaining_run_secs).unwrap_or(1))
+                .max(1),
+        );
+        let (native_req, model_cfg) = Self::build_slot_request(host, run, &plan)?;
+        let selection = ModelSelection::new(model_cfg)?;
+        let requested_route_json = serde_json::to_string(&selection)?;
+        let request_digest = native_req.digest()?;
+        let invocation_id = new_invocation_id()?;
+        let stamp = host.admission_stamp(kind)?;
+        let Some(slot_id) = host.store.reserve_answerloop_slot(
+            &host.config,
+            &account,
+            &lane,
+            &stamp,
+            &run.binding,
+            AnswerLoopSlotReservation {
+                slot_index: plan.slot_index,
+                stage: plan.stage,
+                round: plan.round,
+                parent_slot_id: plan.parent_slot_id,
+                incumbent_slot_id: plan.incumbent_slot_id,
+                challenger_slot_id: plan.challenger_slot_id,
+                presentation_order: plan.presentation_order,
+                requested_route_json: &requested_route_json,
+                invocation_id: &invocation_id,
+                input_material_id: None,
+            },
+        )?
+        else {
+            return Ok(true);
+        };
+        let mut active_slot = ActiveSlot {
+            slot_id,
+            stage: plan.stage,
+            presentation_order: plan.presentation_order,
+            request_digest,
+            flight: SlotFlight::Admitting,
+            pending: None,
+            launch_admitted: false,
+            preflight_started_at: None,
+            inference_spawned_at: None,
+        };
+        let started = start_preflight(native_req, selection, slot_budget);
+        match started {
+            PreflightStart::Started(flight) => {
+                active_slot.preflight_started_at = Some(flight.preflight_started_at());
+                drop(lane);
+                drop(account);
+                let (sender, result) = oneshot::channel();
+                let wake = Arc::clone(&host.wake);
+                let task = tokio::spawn(async move {
+                    let _ = sender.send(flight.collect().await);
+                    wake.notify_one();
+                });
+                active_slot.flight = SlotFlight::Preflight { task, result };
+                self.run.as_mut().expect("active loop run").slot = Some(active_slot);
+                Ok(true)
+            }
+            PreflightStart::Finished(comp) => {
+                drop(lane);
+                drop(account);
+                let run = self.run.as_ref().expect("active loop run");
+                Self::capture_slot(host, run, &active_slot, comp)?;
+                self.clear_if_closed(host)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn build_slot_request<'a>(
+        host: &HostAccess,
+        run: &'a ActiveRun,
+        plan: &SlotPlan,
+    ) -> Result<(NativeRequest, &'a crate::config::ModelConfig)> {
+        let req_id = digest(format!(
+            "{}:loop:{}:s{}",
+            run.request.id, run.op.id, plan.slot_index
+        ));
+        match plan.stage {
+            Stage::Pitch => {
+                let mut wire = run.request.clone();
+                wire.id = req_id;
+                wire.core_guidance = run.core_guidance.clone();
+                wire.guidance = run.user_guidance.clone();
+                Ok((
+                    NativeRequest::Answer(AnswerTask::new(wire)?),
+                    &run.eff.pitch_model,
+                ))
+            }
+            Stage::Sharpen => {
+                let parent_id = plan
+                    .parent_slot_id
+                    .context("sharpen slot missing parent_slot_id")?;
+                let incumbent_draft = host
+                    .store
+                    .answerloop_slot_draft(run.op.id, parent_id)?
+                    .context("sharpen parent draft missing")?;
+                let task = SharpenTask::new(SharpenRequest {
+                    id: req_id,
+                    epoch: run.request.epoch,
+                    words: run.request.words.clone(),
+                    min_chars: run.request.min_chars,
+                    max_chars: run.request.max_chars,
+                    history: run.request.history.clone(),
+                    incumbent_draft,
+                    round: plan.round,
+                    rubric: run.rubric.clone(),
+                    core_guidance: run.core_guidance.clone(),
+                    guidance: run.user_guidance.clone(),
+                    sharpen_guidance: run.sharpen_guidance.clone(),
+                })?;
+                Ok((NativeRequest::Sharpen(task), &run.eff.sharpen_model))
+            }
+            Stage::Select => {
+                let inc_id = plan
+                    .incumbent_slot_id
+                    .context("select slot missing incumbent_slot_id")?;
+                let chal_id = plan
+                    .challenger_slot_id
+                    .context("select slot missing challenger_slot_id")?;
+                let order = plan
+                    .presentation_order
+                    .context("select slot missing presentation_order")?;
+                let inc_draft = host
+                    .store
+                    .answerloop_slot_draft(run.op.id, inc_id)?
+                    .context("select incumbent draft missing")?;
+                let chal_draft = host
+                    .store
+                    .answerloop_slot_draft(run.op.id, chal_id)?
+                    .context("select challenger draft missing")?;
+                let (candidate_a, candidate_b) = match order {
+                    PresentationOrder::IncumbentFirst => (inc_draft, chal_draft),
+                    PresentationOrder::ChallengerFirst => (chal_draft, inc_draft),
+                };
+                let task = SelectTask::new(SelectRequest {
+                    id: req_id,
+                    epoch: run.request.epoch,
+                    words: run.request.words.clone(),
+                    min_chars: run.request.min_chars,
+                    max_chars: run.request.max_chars,
+                    candidate_a,
+                    candidate_b,
+                    rubric: run.rubric.clone(),
+                    core_guidance: run.core_guidance.clone(),
+                    select_guidance: run.select_guidance.clone(),
+                })?;
+                Ok((NativeRequest::Select(task), &run.eff.select_model))
+            }
+        }
+    }
+
+    fn launch_matched(
+        &mut self,
+        host: &mut HostAccess,
+        key: PendingLoopKey,
+        observation: Observation,
+        revision: String,
+    ) -> Result<()> {
+        let Some(run) = self.run.as_ref() else {
+            return Ok(());
+        };
+        let Some(slot) = run.slot.as_ref() else {
+            return Ok(());
+        };
+        if !matches!(slot.flight, SlotFlight::Pending) || Self::slot_key(run, slot) != key {
+            return Ok(());
+        }
+        if Self::pending_expired(run, slot) {
+            return self.retire_pending(
+                host,
+                &key,
+                NativeReasonCode::PendingRetired.as_str(),
+                false,
+            );
+        }
+        let kind = LaneId::Answer;
+        if revision != run.lane_config_revision
+            || !host.scoped_observation_current(kind, &observation)?
+        {
+            return Ok(());
+        }
+        if !host.active(kind)? || !host.preparation_allowed(kind, run.request.epoch)? {
+            return Ok(());
+        }
+        if !host.permit_current()? {
+            host.start_identity(kind)?;
+            return Ok(());
+        }
+        let Some((account, lane)) = host.lane_gates(kind)? else {
+            return Ok(());
+        };
+        host.reload()?;
+        let Some(run) = self.run.as_ref() else {
+            return Ok(());
+        };
+        if Self::run_invalidated(host, run)? {
+            drop(lane);
+            drop(account);
+            return self.retire_pending(host, &key, "answerloop_origin_invalidated", true);
+        }
+        if !host.active(kind)?
+            || !host.permit_current()?
+            || !host.scoped_observation_current(kind, &observation)?
+            || !host.preparation_allowed(kind, run.request.epoch)?
+        {
+            return Ok(());
+        }
+        let stamp = host.admission_stamp(kind)?;
+        let slot = run.slot.as_ref().expect("pending loop slot");
+        let deadline = slot
+            .pending
+            .as_ref()
+            .expect("pending loop launch")
+            .execution_deadline();
+        let effective_deadline_unix = deadline.unix_seconds.min(run.run_deadline_at);
+        if !host.store.admit_answerloop_slot_launch(
+            &host.config,
+            &account,
+            &lane,
+            &stamp,
+            &run.binding,
+            slot.slot_id,
+            effective_deadline_unix,
+        )? {
+            if Self::pending_expired(run, slot) {
+                drop(lane);
+                drop(account);
+                return self.retire_pending(
+                    host,
+                    &key,
+                    NativeReasonCode::PendingRetired.as_str(),
+                    false,
+                );
+            }
+            return Ok(());
+        }
+        self.start_admitted(host, observation, deadline, account, lane)
+    }
+
+    fn start_admitted(
+        &mut self,
+        host: &mut HostAccess,
+        observation: Observation,
+        deadline: crate::solver::ExecutionDeadline,
+        account: AccountAdmissionGuard,
+        lane: crate::store::LaneAdmissionGuard,
+    ) -> Result<()> {
+        let run = self.run.as_mut().expect("admitted loop run");
+        let mut slot = run.slot.take().expect("admitted loop slot");
+        slot.launch_admitted = true;
+        slot.flight = SlotFlight::Admitting;
+        let current = Self::final_start_current(host, run, &observation);
+        if !matches!(current, Ok(true)) || Self::pending_expired(run, &slot) {
+            drop(lane);
+            drop(account);
+            // Launch admission already committed `launch_at`; conservatively close as Unknown
+            // rather than refunding a committed launch.
+            let comp = Self::interrupted(&slot, true, None);
+            Self::capture_slot(host, run, &slot, comp)?;
+            self.clear_if_closed(host)?;
+            current?;
+            return Ok(());
+        }
+        let started = slot
+            .pending
+            .take()
+            .expect("pending loop launch")
+            .start(deadline);
+        match started {
+            InferenceStart::Started(flight) => {
+                slot.inference_spawned_at = Some(flight.inference_spawned_at());
+                drop(lane);
+                drop(account);
+                let (sender, result) = oneshot::channel();
+                let wake = Arc::clone(&host.wake);
+                let task = tokio::spawn(async move {
+                    let _ = sender.send(flight.receive().await);
+                    wake.notify_one();
+                });
+                slot.flight = SlotFlight::Running { task, result };
+                run.slot = Some(slot);
+            }
+            InferenceStart::Finished(comp) => {
+                drop(lane);
+                drop(account);
+                Self::capture_slot(host, run, &slot, comp)?;
+                self.clear_if_closed(host)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_pending(
+        &mut self,
+        host: &mut HostAccess,
+        key: &PendingLoopKey,
+        reason: &'static str,
+        invalidate_run: bool,
+    ) -> Result<()> {
+        let Some(run) = self.run.as_mut() else {
+            return Ok(());
+        };
+        let Some(slot) = run.slot.as_ref() else {
+            return Ok(());
+        };
+        if Self::slot_key(run, slot) != *key || !matches!(slot.flight, SlotFlight::Pending) {
+            return Ok(());
+        }
+        let slot = run.slot.take().expect("retired pending loop slot");
+        Self::finish_not_started_slot(host, run, &slot, reason)?;
+        self.clear_if_closed(host)?;
+        if invalidate_run && self.run.is_some() {
+            self.close_invalidated(host)?;
+        }
+        Ok(())
+    }
+
+    async fn cancel(
+        &mut self,
+        host: &mut HostAccess,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.collect(host)?;
+        let Some(mut run) = self.run.take() else {
+            return Ok(());
+        };
+        if let Some(mut slot) = run.slot.take() {
+            let running = matches!(
+                slot.flight,
+                SlotFlight::Running { .. } | SlotFlight::Admitting
+            );
+            let cancelled = now();
+            match &mut slot.flight {
+                SlotFlight::Preflight { task, .. } | SlotFlight::Running { task, .. } => {
+                    task.abort();
+                    let _ = tokio::time::timeout_at(deadline, task).await;
+                }
+                SlotFlight::Pending | SlotFlight::Admitting => {}
+            }
+            let comp = match &mut slot.flight {
+                SlotFlight::Preflight { result, .. } => match result.try_recv() {
+                    Ok(PreflightCompletion::Finished(comp)) => comp,
+                    Ok(PreflightCompletion::Pending(pending)) => {
+                        slot.preflight_started_at = Some(pending.preflight_started_at());
+                        Self::interrupted(&slot, false, Some(cancelled))
+                    }
+                    Err(_) => Self::interrupted(&slot, false, Some(cancelled)),
+                },
+                SlotFlight::Running { result, .. } => result
+                    .try_recv()
+                    .map(ReceivedInference::finish)
+                    .unwrap_or_else(|_| Self::interrupted(&slot, true, Some(cancelled))),
+                _ => Self::interrupted(&slot, running, None),
+            };
+            Self::capture_slot(host, &run, &slot, comp)?;
+        }
+        if host
+            .store
+            .operation(run.op.id)?
+            .is_some_and(|op| op.state == "loop_active")
+        {
+            host.store.close_answerloop_without_winner(
+                &host.config,
+                &run.binding,
+                StopReason::InterruptedRecovery,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn final_start_current(
+        host: &HostAccess,
+        run: &ActiveRun,
+        observation: &Observation,
+    ) -> Result<bool> {
+        if !host.active(LaneId::Answer)? || Self::run_invalidated(host, run)? {
+            return Ok(false);
+        }
+        host.store.continuity()?;
+        Ok(host.permit_current()?
+            && host.scoped_observation_current(LaneId::Answer, observation)?)
+    }
+
+    fn check_run_alive(&mut self, host: &HostAccess) -> Result<bool> {
+        let Some(run) = self.run.as_ref() else {
+            return Ok(false);
+        };
+        let alive = host
+            .store
+            .operation(run.op.id)?
+            .is_some_and(|op| op.state == "loop_active");
+        if !alive {
+            self.run = None;
+        }
+        Ok(alive)
+    }
+
+    fn clear_if_closed(&mut self, host: &HostAccess) -> Result<()> {
+        let _ = self.check_run_alive(host)?;
+        Ok(())
+    }
+
+    fn run_invalidated(host: &HostAccess, run: &ActiveRun) -> Result<bool> {
+        let Some(run_rec) = host.store.answerloop_run(run.op.id)? else {
+            return Ok(true);
+        };
+        Ok(run.op.generation != host.store.control()?.generation
+            || run.authority_epoch != host.authority_epoch
+            || host.config.mode(LaneId::Answer) == Mode::Off
+            || host.config.effective_answer_loop().is_none()
+            || run_rec.retired_at.is_some()
+            || run_rec.status != "active"
+            || host.config.lane_revision(LaneId::Answer)? != run.lane_config_revision
+            || host.config.producer_revision(LaneId::Answer)? != run.producer_revision)
+    }
+
+    fn close_invalidated(&mut self, host: &mut HostAccess) -> Result<()> {
+        let Some(run) = self.run.take() else {
+            return Ok(());
+        };
+        if host
+            .store
+            .operation(run.op.id)?
+            .is_none_or(|op| op.state != "loop_active")
+        {
+            return Ok(());
+        }
+        let retired = host
+            .store
+            .answerloop_run(run.op.id)?
+            .is_some_and(|r| r.retired_at.is_some());
+        host.store.close_answerloop_without_winner(
+            &host.config,
+            &run.binding,
+            if retired {
+                StopReason::Retired
+            } else {
+                StopReason::Invalidated
+            },
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn finish_not_started_slot(
+        host: &mut HostAccess,
+        run: &ActiveRun,
+        slot: &ActiveSlot,
+        reason: &'static str,
+    ) -> Result<()> {
+        let (decision, reason_code) = if slot.stage == Stage::Select {
+            (
+                Some(SlotDecision::KeepIncumbent),
+                "incumbent_kept_select_not_started",
+            )
+        } else {
+            (None, reason)
+        };
+        host.store.finish_answerloop_slot(
+            &host.config,
+            &run.binding,
+            AnswerLoopSlotOutcome {
+                slot_id: slot.slot_id,
+                observed_route_json: None,
+                execution: SlotExecution::NotStarted,
+                outcome: SlotOutcome::NotStarted,
+                decision,
+                reason_code,
+                draft_answer: None,
+                select_rationale: None,
+            },
+        )
+    }
+
+    fn capture_slot(
+        host: &mut HostAccess,
+        run: &ActiveRun,
+        slot: &ActiveSlot,
+        comp: NativeCompletion,
+    ) -> Result<()> {
+        let exec = match comp.evidence.execution {
+            NativeExecution::NotStarted if slot.launch_admitted => SlotExecution::Unknown,
+            NativeExecution::NotStarted => SlotExecution::NotStarted,
+            NativeExecution::Completed => SlotExecution::Completed,
+            NativeExecution::Unknown => SlotExecution::Unknown,
+        };
+        let mut observed_provider = comp
+            .evidence
+            .reported
+            .provider
+            .as_ref()
+            .map(|r| r.value.clone());
+        let mut observed_model = comp
+            .evidence
+            .reported
+            .model
+            .as_ref()
+            .map(|r| r.value.clone());
+        let mut observed_run_id = comp
+            .evidence
+            .reported
+            .run_id
+            .as_ref()
+            .map(|r| r.value.clone());
+
+        match slot.stage {
+            Stage::Pitch | Stage::Sharpen => {
+                let mut draft_answer: Option<String> = None;
+                let (outcome, decision, reason_code) = match comp.result {
+                    Ok(NativeArtifact::Answer(ans)) => {
+                        let res = ans.into_result();
+                        observed_provider = Some(res.provider);
+                        observed_model = Some(res.model);
+                        observed_run_id = Some(res.run_id);
+                        if let Some(answer) = res.answer {
+                            draft_answer = Some(answer);
+                            (
+                                SlotOutcome::Captured,
+                                Some(SlotDecision::CandidateValid),
+                                NativeReasonCode::Captured.as_str(),
+                            )
+                        } else {
+                            (
+                                SlotOutcome::Invalid,
+                                Some(SlotDecision::CandidateInvalid),
+                                NativeReasonCode::NativeArtifactInvalid.as_str(),
+                            )
+                        }
+                    }
+                    _ => match exec {
+                        SlotExecution::NotStarted => (
+                            SlotOutcome::NotStarted,
+                            None,
+                            comp.evidence.reason_code.as_str(),
+                        ),
+                        SlotExecution::Completed => (
+                            SlotOutcome::Invalid,
+                            Some(SlotDecision::CandidateInvalid),
+                            comp.evidence.reason_code.as_str(),
+                        ),
+                        SlotExecution::Unknown | SlotExecution::Reserved => (
+                            SlotOutcome::Unknown,
+                            None,
+                            comp.evidence.reason_code.as_str(),
+                        ),
+                    },
+                };
+                let observed_route_json = if observed_provider.is_some() || observed_model.is_some()
+                {
+                    Some(serde_json::to_string(&json!({
+                        "provider": observed_provider,
+                        "model": observed_model,
+                        "run_id": observed_run_id,
+                    }))?)
+                } else {
+                    None
+                };
+                let final_exec = if draft_answer.is_some() {
+                    SlotExecution::Completed
+                } else {
+                    exec
+                };
+                host.store.finish_answerloop_slot(
+                    &host.config,
+                    &run.binding,
+                    AnswerLoopSlotOutcome {
+                        slot_id: slot.slot_id,
+                        observed_route_json: observed_route_json.as_deref(),
+                        execution: final_exec,
+                        outcome,
+                        decision,
+                        reason_code,
+                        draft_answer: draft_answer.as_deref(),
+                        select_rationale: None,
+                    },
+                )
+            }
+            Stage::Select => {
+                let order = slot
+                    .presentation_order
+                    .context("select slot missing presentation order")?;
+                let mut select_rationale: Option<String> = None;
+                let (final_exec, outcome, decision, reason_code) = match comp.result {
+                    Ok(NativeArtifact::Select(sel)) => {
+                        observed_provider = Some(sel.provider);
+                        observed_model = Some(sel.model);
+                        observed_run_id = Some(sel.run_id);
+                        let (dec, rsn) = order.resolve_choice(sel.choice, sel.reason_code);
+                        select_rationale = Some(sel.rationale);
+                        (
+                            SlotExecution::Completed,
+                            SlotOutcome::Captured,
+                            Some(dec),
+                            rsn,
+                        )
+                    }
+                    _ => match exec {
+                        SlotExecution::NotStarted => (
+                            SlotExecution::NotStarted,
+                            SlotOutcome::NotStarted,
+                            Some(SlotDecision::KeepIncumbent),
+                            "incumbent_kept_select_not_started",
+                        ),
+                        SlotExecution::Completed => (
+                            SlotExecution::Completed,
+                            SlotOutcome::Invalid,
+                            Some(SlotDecision::KeepIncumbent),
+                            "incumbent_kept_select_invalid",
+                        ),
+                        SlotExecution::Unknown | SlotExecution::Reserved => (
+                            SlotExecution::Unknown,
+                            SlotOutcome::Unknown,
+                            Some(SlotDecision::NoDecision),
+                            "select_unknown",
+                        ),
+                    },
+                };
+                let observed_route_json = if observed_provider.is_some() || observed_model.is_some()
+                {
+                    Some(serde_json::to_string(&json!({
+                        "provider": observed_provider,
+                        "model": observed_model,
+                        "run_id": observed_run_id,
+                    }))?)
+                } else {
+                    None
+                };
+                host.store.finish_answerloop_slot(
+                    &host.config,
+                    &run.binding,
+                    AnswerLoopSlotOutcome {
+                        slot_id: slot.slot_id,
+                        observed_route_json: observed_route_json.as_deref(),
+                        execution: final_exec,
+                        outcome,
+                        decision,
+                        reason_code,
+                        draft_answer: None,
+                        select_rationale: select_rationale.as_deref(),
+                    },
+                )
+            }
+        }
+    }
+
+    fn interrupted(
+        slot: &ActiveSlot,
+        running: bool,
+        cancelled_at: Option<i64>,
+    ) -> NativeCompletion {
+        NativeCompletion {
+            result: Err(NativeReasonCode::Interrupted),
+            evidence: NativeAttemptCompletion {
+                phase: if running {
+                    NativePhase::Inference
+                } else {
+                    NativePhase::Preflight
+                },
+                execution: if running {
+                    NativeExecution::Unknown
+                } else {
+                    NativeExecution::NotStarted
+                },
+                outcome: if running {
+                    NativeOutcome::Unknown
+                } else {
+                    NativeOutcome::NotStarted
+                },
+                reason_code: NativeReasonCode::Interrupted,
+                grade_failure: None,
+                collected_at: Some(now()),
+                preflight_started_at: slot.preflight_started_at,
+                inference_spawned_at: slot.inference_spawned_at,
+                reported: Default::default(),
+                cancellation: CancellationEvidence {
+                    requested_at: cancelled_at,
+                    local_process_stop: if cancelled_at.is_some() {
+                        LocalProcessStop::Unknown
+                    } else {
+                        LocalProcessStop::NotRequested
+                    },
+                    remote_run_stop: if running {
+                        RemoteRunStop::Unknown
+                    } else {
+                        RemoteRunStop::NotRequested
+                    },
+                },
+            },
+        }
+    }
+}
+
+struct SlotPlan {
+    slot_index: u32,
+    stage: Stage,
+    round: u32,
+    parent_slot_id: Option<i64>,
+    incumbent_slot_id: Option<i64>,
+    challenger_slot_id: Option<i64>,
+    presentation_order: Option<PresentationOrder>,
+}
+
+impl HostAccess {
+    pub(in crate::runtime) fn answerloop_enabled(&self) -> bool {
+        self.config.effective_answer_loop().is_some()
+    }
+
+    pub(in crate::runtime) fn begin_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        challenge: &Challenge,
+        key: &str,
+        retry: Option<&Operation>,
+        observation: &Observation,
+    ) -> Result<bool> {
+        if let Some(op) = retry {
+            self.scoped_binding(LaneId::Answer, op)?;
+        }
+        slot.begin(self, challenge, key, retry, observation)
+    }
+
+    pub(in crate::runtime) fn collect_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+    ) -> Result<()> {
+        slot.collect(self)
+    }
+
+    pub(in crate::runtime) fn advance_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+    ) -> Result<()> {
+        slot.advance(self)
+    }
+
+    pub(in crate::runtime) fn launch_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        matched: AnswerLoopInputMatch,
+    ) -> Result<()> {
+        let (key, observation, revision) = matched.into_parts();
+        slot.launch_matched(self, key, observation, revision)
+    }
+
+    pub(in crate::runtime) fn retire_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        key: &PendingLoopKey,
+        reason: &'static str,
+        invalidate_run: bool,
+    ) -> Result<()> {
+        slot.retire_pending(self, key, reason, invalidate_run)
+    }
+
+    pub(in crate::runtime) async fn cancel_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        slot.cancel(self, deadline).await
+    }
+}
+
+#[cfg(test)]
+#[path = "answerloop_tests.rs"]
+mod tests;

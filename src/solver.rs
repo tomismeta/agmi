@@ -27,11 +27,11 @@ pub(crate) use cleanup::pause_native_cleanup_for_test;
 use contract::GradeFailure;
 mod launch;
 mod omp;
-pub(crate) use launch::ReceivedInference;
 pub(crate) use launch::{
     ExecutionDeadline, InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart,
     start_preflight,
 };
+pub(crate) use launch::{ReceivedInference, new_invocation_id};
 
 const MAX_TASK_INPUT: usize = 128 * 1024;
 // Keep the existing task budget plus worst-case JSON escaping of both guidance layers.
@@ -579,7 +579,6 @@ fn encode_select_request(request: &SelectRequest) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[allow(dead_code)] // Wired in Deliverables #3-#4.
 fn validate_sharpen_request(request: &SharpenRequest) -> Result<()> {
     ensure!(
         request.guidance.len() <= MAX_GUIDANCE_BYTES
@@ -617,7 +616,6 @@ fn validate_sharpen_request(request: &SharpenRequest) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)] // Wired in Deliverables #3-#4.
 fn validate_select_request(request: &SelectRequest) -> Result<()> {
     ensure!(
         request.core_guidance.len() <= MAX_GUIDANCE_BYTES

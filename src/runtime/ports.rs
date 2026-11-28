@@ -318,6 +318,10 @@ impl HostAccess {
         self.scoped_binding(LaneId::Answer, op)?;
         self.answer_retry_allowed(op)
     }
+    pub(in crate::runtime) fn can_reuse_answer_payload(&self, original_id: i64) -> Result<bool> {
+        self.store
+            .can_reuse_answer_payload(&self.config, original_id)
+    }
     pub(in crate::runtime) fn begin_answer_retry(
         &mut self,
         binding: &OperationBinding,

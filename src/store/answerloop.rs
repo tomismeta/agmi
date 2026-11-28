@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Temporary during Deliverable #1 before runtime/operator wiring.
-
 //! Durable journal state for AnswerLoop multi-step preparation inside `state.sqlite3`.
 //!
 //! All state transitions execute inside `BEGIN IMMEDIATE` transactions with
@@ -1597,6 +1595,127 @@ impl Store {
         Ok(out)
     }
 
+    /// Remaining work-key call budget for an active AnswerLoop run, intersecting
+    /// current config with the run's frozen `operation_evidence.policy` (for `--once` stability).
+    pub(crate) fn answerloop_remaining_work_budget(
+        &self,
+        config: &Config,
+        operation_id: i64,
+        work_key: &str,
+    ) -> Result<u64> {
+        self.continuity()?;
+        let policy_raw: String = self.db.query_row(
+            "SELECT policy FROM operation_evidence WHERE operation_id=?1",
+            [operation_id],
+            |r| r.get(0),
+        )?;
+        let policy: Value = serde_json::from_str(&policy_raw)?;
+        let assessment = Self::model_retry_admission_in(
+            &self.db,
+            LaneId::Answer,
+            work_key,
+            config,
+            now(),
+            ExcludedReservation::AnswerLoopRun(operation_id),
+            &policy,
+        )?;
+        if !assessment.retry_eligible {
+            return Ok(0);
+        }
+        Ok(match assessment.attempt_limit {
+            crate::config::CountLimit::Bounded(limit) => u64::from(limit).saturating_sub(
+                assessment
+                    .total_attempts
+                    .saturating_add(assessment.reserved_attempts),
+            ),
+            crate::config::CountLimit::Unbounded => u64::from(u32::MAX),
+        })
+    }
+
+    /// Private forensic inspection projection for `recover inspect --operation N`.
+    /// Never exposed on public status/health/doctor/logs/operations surfaces.
+    pub(crate) fn answerloop_inspection(&self, operation_id: i64) -> Result<Option<Value>> {
+        let Some(run) = self.answerloop_run(operation_id)? else {
+            return Ok(None);
+        };
+        let mut slot_stmt = self.db.prepare(
+            "SELECT id,slot_index,stage,round,parent_slot_id,incumbent_slot_id,
+                    challenger_slot_id,presentation_order,requested_route_json,
+                    observed_route_json,invocation_id,launch_at,completed_at,
+                    execution,outcome,decision,reason_code,answer_digest,
+                    input_material_id,output_material_id,created_at,updated_at
+             FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
+        )?;
+        let slots = slot_stmt
+            .query_map([operation_id], |r| {
+                let req_raw: String = r.get(8)?;
+                let obs_raw: Option<String> = r.get(9)?;
+                Ok(json!({
+                    "slot_id": r.get::<_, i64>(0)?,
+                    "slot_index": r.get::<_, i64>(1)?,
+                    "stage": r.get::<_, String>(2)?,
+                    "round": r.get::<_, i64>(3)?,
+                    "parent_slot_id": r.get::<_, Option<i64>>(4)?,
+                    "incumbent_slot_id": r.get::<_, Option<i64>>(5)?,
+                    "challenger_slot_id": r.get::<_, Option<i64>>(6)?,
+                    "presentation_order": r.get::<_, Option<String>>(7)?,
+                    "requested_route": serde_json::from_str::<Value>(&req_raw).unwrap_or(Value::String(req_raw)),
+                    "observed_route": obs_raw.map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw))),
+                    "invocation_id": r.get::<_, String>(10)?,
+                    "launch_at": r.get::<_, Option<i64>>(11)?,
+                    "completed_at": r.get::<_, Option<i64>>(12)?,
+                    "execution": r.get::<_, String>(13)?,
+                    "outcome": r.get::<_, String>(14)?,
+                    "decision": r.get::<_, Option<String>>(15)?,
+                    "reason_code": r.get::<_, Option<String>>(16)?,
+                    "answer_digest": r.get::<_, Option<String>>(17)?,
+                    "input_material_id": r.get::<_, Option<i64>>(18)?,
+                    "output_material_id": r.get::<_, Option<i64>>(19)?,
+                    "created_at": r.get::<_, i64>(20)?,
+                    "updated_at": r.get::<_, i64>(21)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut mat_stmt = self.db.prepare(
+            "SELECT id,role,content_digest,content_text,redacted_reason,byte_len,created_at,expires_at
+             FROM answerloop_material WHERE operation_id=?1 ORDER BY id ASC",
+        )?;
+        let materials = mat_stmt
+            .query_map([operation_id], |r| {
+                Ok(json!({
+                    "material_id": r.get::<_, i64>(0)?,
+                    "role": r.get::<_, String>(1)?,
+                    "content_digest": r.get::<_, String>(2)?,
+                    "content_text": r.get::<_, Option<String>>(3)?,
+                    "redacted_reason": r.get::<_, Option<String>>(4)?,
+                    "byte_len": r.get::<_, i64>(5)?,
+                    "created_at": r.get::<_, i64>(6)?,
+                    "expires_at": r.get::<_, i64>(7)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(json!({
+            "operation_id": run.operation_id,
+            "database_id": run.database_id,
+            "work_key": run.work_key,
+            "epoch": run.epoch,
+            "producer_revision": run.producer_revision,
+            "plan": run.plan,
+            "plan_digest": run.plan_digest,
+            "rubric_digest": run.rubric_digest,
+            "run_deadline_at": run.run_deadline_at,
+            "status": run.status,
+            "incumbent_slot_id": run.incumbent_slot_id,
+            "winner_slot_id": run.winner_slot_id,
+            "winner_proof_digest": run.winner_proof_digest,
+            "stop_reason": run.stop_reason,
+            "retired_at": run.retired_at,
+            "retired_reason": run.retired_reason,
+            "slots": slots,
+            "materials": materials,
+        })))
+    }
+
     /// Periodic writable-only TTL + max-runs redaction of `answerloop_material.content_text`,
     /// preserving `content_digest`, `answerloop_run`, and `answerloop_slot` accounting rows.
     pub(crate) fn prune_answerloop_material(&mut self, max_runs: u32, at: i64) -> Result<u64> {
@@ -1611,6 +1730,16 @@ impl Store {
             .optional()?;
         if next_due.is_some_and(|due| due > at) {
             return Ok(0);
+        }
+        if next_due.is_none() {
+            let has_unredacted: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM answerloop_material WHERE content_text IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_unredacted {
+                return Ok(0);
+            }
         }
         let tx = self
             .db

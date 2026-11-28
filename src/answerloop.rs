@@ -4,8 +4,6 @@
 //! non-winner close from frozen plan settings and observed slot outcomes.
 //! Never accesses SQLite, spawns processes, reads credentials, or submits work.
 
-#![allow(dead_code)] // Temporary during Deliverable #1 before solver/simulator/runtime wiring.
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -151,14 +149,6 @@ impl PresentationOrder {
         match self {
             Self::IncumbentFirst => "incumbent_first",
             Self::ChallengerFirst => "challenger_first",
-        }
-    }
-
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "incumbent_first" => Some(Self::IncumbentFirst),
-            "challenger_first" => Some(Self::ChallengerFirst),
-            _ => None,
         }
     }
 

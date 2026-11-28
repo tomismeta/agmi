@@ -100,7 +100,12 @@ impl HostAccess {
                     self.permit = None;
                 }
                 if changed {
+                    let was_loop = self.config.effective_answer_loop().is_some();
                     self.config = config;
+                    if was_loop && self.config.effective_answer_loop().is_none() {
+                        self.store
+                            .retire_answerloop_runs(&self.config, "answerloop_disabled")?;
+                    }
                     self.store.reschedule_all_reads(&self.config)?;
                     self.store.event("config_reloaded", None)?;
                 }
@@ -355,7 +360,7 @@ impl HostAccess {
         let Some(op) = self.store.preparation(kind)? else {
             return Ok(None);
         };
-        if op.state == "generating" {
+        if matches!(op.state.as_str(), "generating" | "loop_active") {
             return Ok(None);
         }
         if op.generation != self.store.control()?.generation
@@ -399,6 +404,17 @@ impl HostAccess {
     pub(in crate::runtime) fn plan(&mut self) -> Result<()> {
         self.refresh_idle_identity()?;
         self.store.retry_models(&self.config)?;
+        if self.controller {
+            let max_runs = self
+                .config
+                .capabilities
+                .answer
+                .preparation
+                .answer_loop
+                .as_ref()
+                .map_or(500, |al| al.material_max_runs);
+            self.store.prune_answerloop_material(max_runs, now())?;
+        }
         let mut lanes = std::mem::take(&mut self.lanes);
         self.reconciliation_pass = Default::default();
         let result = lanes.iter_mut().try_for_each(|mut lane| lane.advance(self));
@@ -453,6 +469,10 @@ impl HostAccess {
     pub(in crate::runtime) async fn run_loop(&mut self, once: bool) -> Result<()> {
         self.last_runtime_state = None;
         self.identity_nonblocking = self.controller && !once;
+        if self.controller && self.config.effective_answer_loop().is_none() {
+            self.store
+                .retire_answerloop_runs(&self.config, "answerloop_disabled")?;
+        }
         self.store.reschedule_all_reads(&self.config)?;
         if once {
             let plan = OncePlan::capture(self);
@@ -579,6 +599,7 @@ impl HostAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::runtime) enum FreshTarget {
     Pending,
+    PendingSlot,
     Prepared,
 }
 

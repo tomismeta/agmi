@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot, watch};
 
 use super::*;
+#[path = "answerloop.rs"]
+mod answerloop;
 #[path = "coordinator.rs"]
 mod coordinator;
 #[path = "driver.rs"]
@@ -30,6 +32,7 @@ mod io;
 mod model;
 #[path = "ports.rs"]
 mod ports;
+pub(super) use answerloop::{AnswerLoopSlot, PendingLoopKey, PendingLoopRef};
 pub(super) use coordinator::ReadyEffect;
 use coordinator::{EffectInFlight, IdentityPermit, IdentityRead};
 pub(super) use driver::FreshTarget;
@@ -466,6 +469,9 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
     {
         let _gate = AccountAdmissionGuard::acquire(&config)?;
         store.recover()?;
+        if config.effective_answer_loop().is_none() {
+            store.retire_answerloop_runs(&config, "answerloop_disabled")?;
+        }
         store.runtime_state_with_mode(&config, false, once)?;
     }
     let (stop_tx, stop) = watch::channel(false);

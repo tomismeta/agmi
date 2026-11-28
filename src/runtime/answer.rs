@@ -16,9 +16,25 @@ impl AnswerInputMatch {
     }
 }
 
+pub(super) struct AnswerLoopInputMatch {
+    pending_key: PendingLoopKey,
+    observation: Observation,
+    matched_lane_config_revision: String,
+}
+impl AnswerLoopInputMatch {
+    pub(super) fn into_parts(self) -> (PendingLoopKey, Observation, String) {
+        (
+            self.pending_key,
+            self.observation,
+            self.matched_lane_config_revision,
+        )
+    }
+}
+
 enum Target {
     Prepared(Operation),
     Pending(PendingWorkKey),
+    PendingLoop(PendingLoopKey),
 }
 struct ChallengeRead {
     flight: ReadFlight,
@@ -33,6 +49,7 @@ pub(super) struct AnswerLane {
     read: Option<ChallengeRead>,
     observed: Option<ObservedChallenge>,
     model: AnswerModelSlot,
+    answerloop: AnswerLoopSlot,
     pub(super) ready: Option<ReadyEffect>,
 }
 impl AnswerLane {
@@ -44,12 +61,13 @@ impl AnswerLane {
         }
     }
     pub(super) fn busy(&self) -> bool {
-        self.read.is_some() || self.model.busy()
+        self.read.is_some() || self.model.busy() || self.answerloop.busy()
     }
 
     pub(super) fn collect(&mut self, services: &mut AnswerServices<'_>) -> Result<()> {
         services.collect_reconciliation()?;
         services.collect_model(&mut self.model)?;
+        services.collect_answerloop(&mut self.answerloop)?;
         let Some(read) = self.read.as_mut() else {
             return Ok(());
         };
@@ -93,6 +111,20 @@ impl AnswerLane {
             Some(Target::Pending(key)) => {
                 self.revalidate_pending(services, &challenge, observation.clone(), Some(&key))?;
                 if self.model.pending_work().is_some() {
+                    self.observed = Some(ObservedChallenge {
+                        challenge,
+                        observation,
+                    });
+                }
+            }
+            Some(Target::PendingLoop(key)) => {
+                self.revalidate_pending_loop(
+                    services,
+                    &challenge,
+                    observation.clone(),
+                    Some(&key),
+                )?;
+                if self.answerloop.pending_slot().is_some() {
                     self.observed = Some(ObservedChallenge {
                         challenge,
                         observation,
@@ -143,12 +175,98 @@ impl AnswerLane {
         }
     }
 
+    fn revalidate_pending_loop(
+        &mut self,
+        services: &mut AnswerServices<'_>,
+        challenge: &Challenge,
+        observation: Observation,
+        expected: Option<&PendingLoopKey>,
+    ) -> Result<()> {
+        let Some(pending) = self.answerloop.pending_slot() else {
+            return Ok(());
+        };
+        if expected.is_some_and(|key| key != &pending.key) {
+            return Ok(());
+        }
+        let key = pending.key.clone();
+        let current = services.observation_current(&observation)?;
+        let decision = match_pending_loop(
+            challenge,
+            pending,
+            observation,
+            &services.lane_revision()?,
+            current,
+        );
+        match decision {
+            PendingInputDecision::Unchanged(matched) => {
+                services.launch_pending_loop(&mut self.answerloop, matched)
+            }
+            PendingInputDecision::Retire(reason) => {
+                services.retire_pending_loop(&mut self.answerloop, &key, reason.code(), true)
+            }
+            PendingInputDecision::Wait(_reason) => Ok(()),
+        }
+    }
+
     pub(super) fn plan(&mut self, services: &mut AnswerServices<'_>) -> Result<()> {
         services.poll_reconciliation()?;
         if let Some(ready) = self.ready.as_ref()
             && !services.ready_current(ready)?
         {
             self.ready = None;
+        }
+        if self.answerloop.occupied() {
+            if self.answerloop.pending_slot().is_some() {
+                if services.config().mode == Mode::Off || !services.answerloop_enabled() {
+                    let key = self
+                        .answerloop
+                        .pending_slot()
+                        .expect("pending answerloop slot")
+                        .key;
+                    services.retire_pending_loop(
+                        &mut self.answerloop,
+                        &key,
+                        "model_lane_off",
+                        true,
+                    )?;
+                } else if services.active()? {
+                    if let Some(observed) = self.observed.take()
+                        && services.observation_current(&observed.observation)?
+                    {
+                        self.revalidate_pending_loop(
+                            services,
+                            &observed.challenge,
+                            observed.observation.clone(),
+                            None,
+                        )?;
+                        if self.answerloop.pending_slot().is_some() {
+                            self.observed = Some(observed);
+                        }
+                    }
+                    if self.read.is_none()
+                        && self.observed.is_none()
+                        && let Some(pending) = self.answerloop.pending_slot()
+                    {
+                        let key = pending.key;
+                        if services
+                            .can_fresh(key.slot_id, crate::runtime::host::FreshTarget::PendingSlot)
+                            && let Some(flight) = services.begin_discovery()?
+                        {
+                            services.consume_fresh(
+                                key.slot_id,
+                                crate::runtime::host::FreshTarget::PendingSlot,
+                            );
+                            self.read = Some(ChallengeRead {
+                                flight,
+                                target: Some(Target::PendingLoop(key)),
+                            });
+                            services.start_identity()?;
+                        }
+                    }
+                }
+            } else {
+                services.advance_answerloop(&mut self.answerloop)?;
+            }
         }
         if self.model.pending_work().is_some() {
             if services.config().mode == Mode::Off {
@@ -220,6 +338,7 @@ impl AnswerLane {
             });
         }
         if self.model.occupied()
+            || self.answerloop.occupied()
             || services.effect_busy()
             || services.has_preparation()?
             || !services.active()?
@@ -246,9 +365,19 @@ impl AnswerLane {
         } else {
             None
         };
-        let begun = if let Some(original) = retry.as_ref().filter(|op| op.key == key) {
+        let begun = if let Some(original) = retry.as_ref().filter(|op| op.key == key)
+            && services.can_reuse_answer_payload(original.id)?
+        {
             let binding = services.binding(original)?;
             services.begin_retry(&binding, &key, &observed.observation)?
+        } else if services.answerloop_enabled() {
+            services.begin_answerloop(
+                &mut self.answerloop,
+                challenge,
+                &key,
+                retry.as_ref(),
+                &observed.observation,
+            )?
         } else {
             let task = services.task(challenge)?;
             services.begin_model(
@@ -288,6 +417,11 @@ impl AnswerLane {
         }
         record(services.cancel_reconciliation(deadline).await);
         record(services.cancel_model(&mut self.model, deadline).await);
+        record(
+            services
+                .cancel_answerloop(&mut self.answerloop, deadline)
+                .await,
+        );
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -313,6 +447,33 @@ fn match_pending(
         return PendingInputDecision::Retire(PendingRetirementReason::InputChanged);
     }
     PendingInputDecision::Unchanged(AnswerInputMatch {
+        pending_key: pending.key,
+        observation,
+        matched_lane_config_revision: revision.to_owned(),
+    })
+}
+fn match_pending_loop(
+    challenge: &Challenge,
+    pending: PendingLoopRef<'_>,
+    observation: Observation,
+    revision: &str,
+    current: bool,
+) -> PendingInputDecision<AnswerLoopInputMatch> {
+    if revision != pending.lane_config_revision {
+        return PendingInputDecision::Retire(PendingRetirementReason::ConfigChanged);
+    }
+    if !current {
+        return PendingInputDecision::Wait(PendingWaitReason::ObservationStale);
+    }
+    if !challenge_matches(
+        challenge,
+        pending.request,
+        Some(pending.challenge_fingerprint),
+        true,
+    ) {
+        return PendingInputDecision::Retire(PendingRetirementReason::InputChanged);
+    }
+    PendingInputDecision::Unchanged(AnswerLoopInputMatch {
         pending_key: pending.key,
         observation,
         matched_lane_config_revision: revision.to_owned(),

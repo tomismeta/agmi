@@ -4302,8 +4302,7 @@ impl Store {
         } else {
             None
         };
-        Ok(
-            json!({"private":true,"operation_id":id,"kind":op.kind,"state":op.state,
+        let mut out = json!({"private":true,"operation_id":id,"kind":op.kind,"state":op.state,
             "identity":{"chain":identity["chain"],"address":identity["address"],"origin":identity["base_url"]},
             "input_digest":digest(serde_json::to_vec(&op.request)?),
             "work_key":op.key,"request":op.request,"result":op.result,"payload":op.payload,
@@ -4312,8 +4311,13 @@ impl Store {
             "untrusted_identifier_candidates":candidates,
             "risk_admissions":admissions,"retry_of":linkage.map(|l| l.0),
             "payload_reused":linkage.map(|l| l.1).unwrap_or(false),
-            "details":policy,"binding_requirement":"persisted request identifier and authoritative terminal response; similarity is insufficient"}),
-        )
+            "details":policy,"binding_requirement":"persisted request identifier and authoritative terminal response; similarity is insufficient"});
+        if self.has_table("answerloop_run")?
+            && let Some(answerloop) = self.answerloop_inspection(id)?
+        {
+            out["answerloop"] = answerloop;
+        }
+        Ok(out)
     }
 
     pub(crate) fn operations_list(

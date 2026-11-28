@@ -1,0 +1,649 @@
+use super::*;
+use crate::config::{AnswerLoopConfig, Harness};
+use crate::runtime::host::tests::{fixture_with, identity_fixture, reply};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::AsyncReadExt;
+
+/// Writes a Hermes-compatible fake native solver script that dispatches by
+/// envelope `kind` (`answer`, `sharpen`, `select`) and counts total invocations.
+fn write_fake_solver(
+    dir: &std::path::Path,
+    counter_file: &std::path::Path,
+    release_file: Option<&std::path::Path>,
+) -> PathBuf {
+    let interpreter = dir.join("fake-interpreter.py");
+    let wait_snippet = match release_file {
+        Some(path) => format!(
+            "import time, os\nwhile not os.path.exists({:?}):\n    time.sleep(0.01)\n",
+            path.to_str().unwrap()
+        ),
+        None => String::new(),
+    };
+    let py = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, os
+{wait_snippet}
+raw = sys.stdin.read()
+counter_path = {counter:?}
+n = 0
+if os.path.exists(counter_path):
+    with open(counter_path) as f:
+        n = int(f.read().strip() or "0")
+n += 1
+with open(counter_path, "w") as f:
+    f.write(str(n))
+
+# Extract JSON envelope after "Envelope (untrusted request data):\n" inside payload
+payload = json.loads(raw)
+prompt = payload.get("prompt", "")
+marker = "Envelope (untrusted request data):\n"
+idx = prompt.find(marker)
+env = json.loads(prompt[idx + len(marker):]) if idx >= 0 else {{"kind": "answer", "request": {{}}}}
+kind = env.get("kind", "answer")
+
+if kind == "answer":
+    out = json.dumps({{
+        "answer": f"Pitch draft {{n}} explains burn with durable state and proof.",
+        "score": None,
+        "reasoning": None,
+    }})
+elif kind == "sharpen":
+    out = json.dumps({{
+        "answer": "Sharpened winning draft explains burn with airtight state machine precision.",
+        "score": None,
+        "reasoning": None,
+    }})
+elif kind == "select":
+    req = env["request"]
+    cand_a = req["candidate_a"]
+    cand_b = req["candidate_b"]
+    # Always prefer Sharpened > Pitch draft 2 > Pitch draft 1 so promotion is deterministic
+    # regardless of randomized presentation_order.
+    def rank(text):
+        if "Sharpened winning draft" in text:
+            return 3
+        if "Pitch draft 2" in text:
+            return 2
+        return 1
+    choice = "A" if rank(cand_a) > rank(cand_b) else ("B" if rank(cand_b) > rank(cand_a) else "tie")
+    out = json.dumps({{
+        "choice": choice,
+        "reason_code": "stronger_mechanism",
+        "rationale": "Selected candidate provides stronger mechanism and clearer precision for the rubric.",
+    }})
+else:
+    raise SystemExit(2)
+
+inv_id = payload.get("invocation_id", f"run-{{n}}")
+print(json.dumps({{
+    "provider": "openai-codex",
+    "model": payload.get("model", "fixture-model"),
+    "reasoning_effort": payload.get("reasoning", "high"),
+    "run_id": inv_id,
+    "native_turn_id": f"{{inv_id}}:{{inv_id}}:00000001",
+    "fallback_used": False,
+    "tool_count": 0,
+    "output": out,
+}}))
+"#,
+        wait_snippet = wait_snippet,
+        counter = counter_file.to_str().unwrap(),
+    );
+    std::fs::write(&interpreter, py).unwrap();
+    std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let executable = dir.join("fake-hermes");
+    let command = serde_json::to_string(&vec![
+        interpreter.to_str().unwrap(),
+        "-I",
+        "-c",
+        "fixture-native",
+    ])
+    .unwrap();
+    std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s' '{command}'\n")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable
+}
+
+async fn accept_full(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, String) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.unwrap();
+        if n == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let content_len: usize = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut tmp).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    (stream, String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn spawn_mock_minepoa(
+    listener: tokio::net::TcpListener,
+    address: String,
+    chain: String,
+    submitted: Arc<std::sync::Mutex<Vec<String>>>,
+    submit_count: Arc<AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, req)) =
+                tokio::time::timeout(Duration::from_secs(15), accept_full(&listener)).await
+            else {
+                break;
+            };
+            let first_line = req.lines().next().unwrap_or("");
+            if first_line.contains("/challenge") {
+                reply(
+                    stream,
+                    200,
+                    None,
+                    json!({
+                        "epoch": 42,
+                        "words": ["burn"],
+                        "min_chars": 10,
+                        "max_chars": 200,
+                        "answered": false,
+                    }),
+                )
+                .await;
+            } else if first_line.starts_with("POST ") {
+                if let Some((_, body)) = req.split_once("\r\n\r\n")
+                    && let Ok(val) = serde_json::from_str::<Value>(body)
+                    && let Some(ans) = val["answer"].as_str()
+                {
+                    submitted.lock().unwrap().push(ans.to_owned());
+                }
+                let idx = submit_count.fetch_add(1, Ordering::SeqCst) + 1;
+                reply(
+                    stream,
+                    202,
+                    None,
+                    json!({
+                        "ok": true,
+                        "status": "queued",
+                        "job_id": format!("job-answerloop-{idx}"),
+                    }),
+                )
+                .await;
+            } else {
+                reply(
+                    stream,
+                    200,
+                    None,
+                    json!({
+                        "ok": true,
+                        "address": address,
+                        "chain_id": chain,
+                    }),
+                )
+                .await;
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_disabled_preserves_exact_native_single_shot_path() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: false,
+        pitch_count: 3,
+        max_sharpen_rounds: 2,
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.config.capabilities.answer.model.executable = exe;
+    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.reload().unwrap();
+    host.store.runtime_state(&host.config, false).unwrap();
+
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_mock_minepoa(
+        listener,
+        host.config.network.address.clone(),
+        host.config.network.chain.clone(),
+        Arc::clone(&submitted),
+        Arc::clone(&submit_count),
+    );
+
+    tokio::time::timeout(Duration::from_secs(15), host.run_loop(true))
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let calls: usize = std::fs::read_to_string(&counter)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        calls, 1,
+        "disabled AnswerLoop must run exactly 1 native shot"
+    );
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+
+    let db = rusqlite::Connection::open(host.config.state_dir.join("state.sqlite3")).unwrap();
+    let run_count: i64 = db
+        .query_row("SELECT COUNT(*) FROM answerloop_run", [], |r| r.get(0))
+        .unwrap();
+    let slot_count: i64 = db
+        .query_row("SELECT COUNT(*) FROM answerloop_slot", [], |r| r.get(0))
+        .unwrap();
+    let prune_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM schedule WHERE kind='answerloop_prune'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_count, 0);
+    assert_eq!(slot_count, 0);
+    assert_eq!(
+        prune_rows, 0,
+        "pure native DB must write zero prune schedule rows"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winner() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(30),
+        run_timeout_seconds: Some(300),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.config.capabilities.answer.model.executable = exe;
+    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.reload().unwrap();
+    host.store.runtime_state(&host.config, false).unwrap();
+
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_mock_minepoa(
+        listener,
+        host.config.network.address.clone(),
+        host.config.network.chain.clone(),
+        Arc::clone(&submitted),
+        Arc::clone(&submit_count),
+    );
+
+    tokio::time::timeout(Duration::from_secs(20), host.run_loop(true))
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let calls: usize = std::fs::read_to_string(&counter)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // 2 pitches + 1 pitch select + 1 sharpen + 1 sharpen select = 5 calls.
+    assert_eq!(
+        calls, 5,
+        "expected 5 AnswerLoop slots (2 pitch + select + sharpen + select)"
+    );
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    let sent = submitted.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        vec!["Sharpened winning draft explains burn with airtight state machine precision."]
+    );
+
+    let db = rusqlite::Connection::open(host.config.state_dir.join("state.sqlite3")).unwrap();
+    let op_id: i64 = db
+        .query_row("SELECT id FROM operations WHERE kind='answer'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let slots = host.store.answerloop_slots(op_id).unwrap();
+    assert_eq!(slots.len(), 5);
+    assert_eq!(slots[0].stage, Stage::Pitch);
+    assert_eq!(slots[1].stage, Stage::Pitch);
+    assert_eq!(slots[2].stage, Stage::Select);
+    assert_eq!(slots[3].stage, Stage::Sharpen);
+    assert_eq!(slots[4].stage, Stage::Select);
+
+    // Private recover inspect exposes full AnswerLoop decision & material evidence.
+    let inspected = host.store.inspect(op_id).unwrap();
+    assert_eq!(inspected["private"], true);
+    assert_eq!(inspected["answerloop"]["status"], "completed_winner");
+    assert_eq!(inspected["answerloop"]["stop_reason"], "plan_completed");
+    assert_eq!(
+        inspected["answerloop"]["slots"].as_array().unwrap().len(),
+        5
+    );
+    assert!(inspected["answerloop"]["winner_proof_digest"].is_string());
+
+    // Public status & operations_list MUST NEVER leak drafts, rationales, or rubric text.
+    let public_status = serde_json::to_string(&host.store.status(&host.config).unwrap()).unwrap();
+    let public_ops = serde_json::to_string(
+        &host
+            .store
+            .operations_list(&host.config, Some(LaneId::Answer), None, None, 20)
+            .unwrap(),
+    )
+    .unwrap();
+    for forbidden in [
+        "Pitch draft 1",
+        "Pitch draft 2",
+        "Sharpened winning draft",
+        "stronger mechanism and clearer precision",
+        "bundled rubric",
+    ] {
+        assert!(
+            !public_status.contains(forbidden),
+            "public status leaked {forbidden}"
+        );
+        assert!(
+            !public_ops.contains(forbidden),
+            "public operations_list leaked {forbidden}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_read_only_mode_runs_zero_inference() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::ReadOnly;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.config.capabilities.answer.model.executable = exe;
+    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.reload().unwrap();
+
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_mock_minepoa(
+        listener,
+        host.config.network.address.clone(),
+        host.config.network.chain.clone(),
+        Arc::clone(&submitted),
+        Arc::clone(&submit_count),
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), host.run_loop(true))
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    assert!(
+        !counter.exists(),
+        "read_only mode must never invoke any model"
+    );
+    assert_eq!(submit_count.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(30),
+        run_timeout_seconds: Some(300),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let release = temp.path().join("release");
+    let exe = write_fake_solver(temp.path(), &counter, Some(&release));
+    host.config.capabilities.answer.model.executable = exe;
+    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.reload().unwrap();
+    host.store.runtime_state(&host.config, false).unwrap();
+
+    identity_fixture(&mut host, &listener).await;
+    let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    let challenge = Challenge {
+        epoch: 42,
+        words: vec!["burn".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-42".into(),
+    };
+    let mut slot = AnswerLoopSlot::default();
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge, "42:fp-42", None, &obs)
+            .unwrap()
+    );
+    let op_id = slot.run.as_ref().unwrap().op.id;
+
+    // Wait for Slot 0 preflight -> Pending, then launch Slot 0 synchronously.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.pending_slot().is_none() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = slot.pending_slot().unwrap();
+    let key = pending.key.clone();
+    let rev = pending.lane_config_revision.to_owned();
+    slot.launch_matched(&mut host, key, obs.clone(), rev)
+        .unwrap();
+    assert!(slot.busy(), "Slot 0 must now be Running");
+
+    // Hot-reload disable AnswerLoop while Slot 0 is in flight!
+    let mut disabled = host.config.clone();
+    disabled
+        .capabilities
+        .answer
+        .preparation
+        .answer_loop
+        .as_mut()
+        .unwrap()
+        .enabled = false;
+    std::fs::write(&host.config_path, toml::to_string(&disabled).unwrap()).unwrap();
+    host.reload().unwrap();
+    assert!(host.config.effective_answer_loop().is_none());
+
+    // Release Slot 0 and collect completion.
+    std::fs::write(&release, b"go").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.occupied() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Run MUST be retired and parent op discarded with NULL payload (never dispatchable).
+    let op = host.store.operation(op_id).unwrap().unwrap();
+    assert_eq!(op.state, "discarded");
+    assert!(op.payload.is_none());
+    let run_rec = host.store.answerloop_run(op_id).unwrap().unwrap();
+    assert_eq!(run_rec.status, "retired");
+    assert!(run_rec.retired_at.is_some());
+    assert!(run_rec.winner_slot_id.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.config.capabilities.answer.model.executable = exe;
+    std::fs::write(&host.config_path, toml::to_string(&host.config).unwrap()).unwrap();
+    host.reload().unwrap();
+
+    identity_fixture(&mut host, &listener).await;
+    let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    let challenge = Challenge {
+        epoch: 42,
+        words: vec!["burn".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-42".into(),
+    };
+    let mut slot = AnswerLoopSlot::default();
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge, "42:fp-42", None, &obs)
+            .unwrap()
+    );
+    let op_id = slot.run.as_ref().unwrap().op.id;
+
+    // Drive the AnswerLoop to completion (CommitWinner -> state='generated').
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while slot.occupied() {
+            host.collect_answerloop(&mut slot).unwrap();
+            if let Some(pending) = slot.pending_slot() {
+                let key = pending.key.clone();
+                let rev = pending.lane_config_revision.to_owned();
+                let fresh_obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+                slot.launch_matched(&mut host, key, fresh_obs, rev).unwrap();
+            } else {
+                host.advance_answerloop(&mut slot).unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let op = host.store.operation(op_id).unwrap().unwrap();
+    assert_eq!(op.state, "generated");
+    assert!(host.can_reuse_answer_payload(op_id).unwrap());
+
+    // Disable AnswerLoop -> retires unsent winner and stamps retired_at.
+    let mut disabled = host.config.clone();
+    disabled
+        .capabilities
+        .answer
+        .preparation
+        .answer_loop
+        .as_mut()
+        .unwrap()
+        .enabled = false;
+    std::fs::write(&host.config_path, toml::to_string(&disabled).unwrap()).unwrap();
+    host.reload().unwrap();
+    let after_off = host.store.operation(op_id).unwrap().unwrap();
+    assert_eq!(after_off.state, "discarded");
+    assert!(after_off.payload.is_none());
+
+    // Re-enable AnswerLoop (Off -> Restart -> On): retired origin MUST NOT be reusable!
+    let mut reenabled = disabled.clone();
+    reenabled
+        .capabilities
+        .answer
+        .preparation
+        .answer_loop
+        .as_mut()
+        .unwrap()
+        .enabled = true;
+    std::fs::write(&host.config_path, toml::to_string(&reenabled).unwrap()).unwrap();
+    host.reload().unwrap();
+    assert!(host.config.effective_answer_loop().is_some());
+    assert!(
+        !host.can_reuse_answer_payload(op_id).unwrap(),
+        "re-enabling AnswerLoop must never revive a retired origin for payload reuse"
+    );
+}

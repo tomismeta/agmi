@@ -156,6 +156,53 @@ impl AnswerServices<'_> {
     pub(super) fn answer_retry_allowed(&self, op: &Operation) -> Result<bool> {
         self.host.scoped_answer_retry_allowed(op)
     }
+    pub(super) fn can_reuse_answer_payload(&self, original_id: i64) -> Result<bool> {
+        self.host.can_reuse_answer_payload(original_id)
+    }
+    pub(super) fn answerloop_enabled(&self) -> bool {
+        self.host.answerloop_enabled()
+    }
+    pub(super) fn begin_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        challenge: &Challenge,
+        key: &str,
+        retry: Option<&Operation>,
+        observation: &Observation,
+    ) -> Result<bool> {
+        self.host
+            .begin_answerloop(slot, challenge, key, retry, observation)
+    }
+    pub(super) fn collect_answerloop(&mut self, slot: &mut AnswerLoopSlot) -> Result<()> {
+        self.host.collect_answerloop(slot)
+    }
+    pub(super) fn advance_answerloop(&mut self, slot: &mut AnswerLoopSlot) -> Result<()> {
+        self.host.advance_answerloop(slot)
+    }
+    pub(super) fn launch_pending_loop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        matched: super::answer::AnswerLoopInputMatch,
+    ) -> Result<()> {
+        self.host.launch_answerloop(slot, matched)
+    }
+    pub(super) fn retire_pending_loop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        key: &PendingLoopKey,
+        reason: &'static str,
+        invalidate_run: bool,
+    ) -> Result<()> {
+        self.host
+            .retire_answerloop(slot, key, reason, invalidate_run)
+    }
+    pub(super) async fn cancel_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.host.cancel_answerloop(slot, deadline).await
+    }
     pub(super) fn begin_retry(
         &mut self,
         original: &OperationBinding,
