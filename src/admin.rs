@@ -395,6 +395,18 @@ fn identity_guard(
 }
 fn guidance_target(config_path: &Path, config: &Config, target: &Path) -> Result<PathBuf> {
     let target = absolute_target(target)?;
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(unsafe_file());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file() && meta.nlink() != 1 {
+                return Err(unsafe_file());
+            }
+        }
+    }
     if crate::fs_util::is_reserved_target(
         config_path,
         &config.network.credential_file,

@@ -22,16 +22,23 @@ recovers cleanly across restarts without silently replaying uncertain effects.
 
 ### 1. Install
 
+**Linux x86-64 (prebuilt static binary — no Rust required):**
+
 ```sh
-cargo install agmi --locked
-agmi --version
+curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh | sh
 ```
 
-Requires Rust/Cargo (see [`rust-toolchain.toml`](./rust-toolchain.toml)) and a C
-linker for bundled SQLite. Make sure `~/.cargo/bin` is on your `PATH`.
+**macOS / ARM64 / from source (crates.io):**
+
+```sh
+cargo install agmi --locked
+```
+
+Verify with `agmi --version` (ensure `~/.local/bin` or `~/.cargo/bin` is on your
+`PATH`).
 
 <details>
-<summary>Alternative: Prebuilt Linux x86-64 static binary (no Rust required)</summary>
+<summary>Alternative: Manual download & checksum verification (Linux x86-64)</summary>
 
 Download `agmi-<tag>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the
 [latest GitHub release](https://github.com/tomismeta/agmi/releases/latest), then
@@ -44,13 +51,15 @@ grep -F "  $ARCHIVE" SHA256SUMS | sha256sum --strict -c - \
   && install -Dm0755 agmi "$HOME/.local/bin/agmi"
 ```
 
-Add `~/.local/bin` to your `PATH`. Checksums verify integrity under GitHub
-publisher trust.
+Checksums verify integrity under GitHub publisher trust.
 
 </details>
 
 <details>
 <summary>Alternative: Build from Git</summary>
+
+Requires Rust/Cargo (see [`rust-toolchain.toml`](./rust-toolchain.toml)) and a C
+linker for bundled SQLite.
 
 ```sh
 git clone https://github.com/tomismeta/agmi.git
@@ -165,8 +174,9 @@ retained loop material expire cleanly.
 On a managed Linux installation:
 
 ```sh
-agmi update --check   # check for a newer release
-agmi update           # verify, convert journal if needed, and restore prior intent
+agmi update --check      # check for a newer release
+agmi update              # verify and apply a compatible release
+agmi update --migrate    # explicit flag when a release converts journal format
 ```
 
 `agmi update` preserves your account, credentials, config, history, and
