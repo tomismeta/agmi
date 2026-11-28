@@ -17,9 +17,9 @@ use tokio::{
     time::timeout,
 };
 
-pub const POLICY: &str = "AGMI_OMP_POLICY_CANARY: Return the answer only; use no tools.";
-pub const REQUEST_MARKER: &str = "AGMI_OMP_USER_DATA_CANARY";
-pub const OUTPUT: &str = r#"{"answer":"agmi-loopback-output"}"#;
+pub(crate) const POLICY: &str = "AGMI_OMP_POLICY_CANARY: Return the answer only; use no tools.";
+pub(crate) const REQUEST_MARKER: &str = "AGMI_OMP_USER_DATA_CANARY";
+pub(crate) const OUTPUT: &str = r#"{"answer":"agmi-loopback-output"}"#;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Case {

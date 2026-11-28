@@ -165,10 +165,10 @@ pub(crate) struct Lease {
     pub inherited: bool,
 }
 impl Lease {
-    pub fn acquire(root: &Path) -> Result<Self> {
+    pub(crate) fn acquire(root: &Path) -> Result<Self> {
         Self::acquire_inner(root, false)
     }
-    pub fn acquire_or_reuse(root: &Path) -> Result<Self> {
+    pub(crate) fn acquire_or_reuse(root: &Path) -> Result<Self> {
         Self::acquire_inner(root, true)
     }
     fn acquire_inner(root: &Path, reuse: bool) -> Result<Self> {

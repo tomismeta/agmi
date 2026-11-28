@@ -7,24 +7,40 @@
 //! [operating guide](https://github.com/tomismeta/agmi/blob/main/docs/OPERATIONS.md)
 //! for installation, configuration, and upgrades.
 
+#[doc(hidden)]
 pub mod admin;
 pub(crate) mod answerloop;
+#[doc(hidden)]
 pub mod capability;
+#[doc(hidden)]
 pub mod config;
+#[doc(hidden)]
 pub mod doctor;
+#[doc(hidden)]
 pub mod endpoints;
+#[doc(hidden)]
 pub mod epoch;
 #[doc(hidden)]
 pub mod fs_util;
+#[doc(hidden)]
 pub mod health;
 mod installer;
+#[doc(hidden)]
 pub mod journal;
+#[doc(hidden)]
 pub mod lifecycle;
+#[doc(hidden)]
 pub mod logs;
+#[doc(hidden)]
 pub mod protocol;
+#[doc(hidden)]
 pub mod registration;
+#[doc(hidden)]
 pub mod runtime;
+#[doc(hidden)]
 pub mod simulate;
 mod solver;
+#[doc(hidden)]
 pub mod store;
+#[doc(hidden)]
 pub mod update;

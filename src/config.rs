@@ -106,11 +106,11 @@ impl CountLimit {
         }
     }
 
-    pub fn allows(self, used: u64) -> bool {
+    pub(crate) fn allows(self, used: u64) -> bool {
         self.finite().is_none_or(|limit| used < u64::from(limit))
     }
 
-    pub fn intersect(self, other: Self) -> Self {
+    pub(crate) fn intersect(self, other: Self) -> Self {
         match (self, other) {
             (Self::Bounded(a), Self::Bounded(b)) => Self::Bounded(a.min(b)),
             (Self::Unbounded, limit) | (limit, Self::Unbounded) => limit,
@@ -519,7 +519,7 @@ fn deserialize_judge_preparation<'de, D: serde::Deserializer<'de>>(
 #[serde(default, deny_unknown_fields)]
 pub struct MineConfig {
     pub mode: Mode,
-    pub timeouts: HttpTimeouts,
+    pub(crate) timeouts: HttpTimeouts,
     pub schedule: MineSchedule,
     pub participation: Participation,
 }
@@ -558,7 +558,7 @@ impl Default for IdentityPolicy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct HttpTimeouts {
+pub(crate) struct HttpTimeouts {
     pub read_http_seconds: u64,
     pub http_seconds: u64,
 }
@@ -601,7 +601,7 @@ pub struct Schedule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery_backoff_max_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub queued_job_polling: Option<QueuedJobPolling>,
+    pub(crate) queued_job_polling: Option<QueuedJobPolling>,
 }
 impl Default for Schedule {
     fn default() -> Self {
@@ -631,7 +631,7 @@ pub struct MineSchedule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery_backoff_max_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub queued_job_polling: Option<QueuedJobPolling>,
+    pub(crate) queued_job_polling: Option<QueuedJobPolling>,
     pub interval_seconds: u64,
     pub each_epoch: bool,
 }
@@ -654,7 +654,7 @@ impl Default for MineSchedule {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QueuedJobPolling {
+pub(crate) struct QueuedJobPolling {
     pub initial_seconds: u64,
     pub max_seconds: u64,
 }
@@ -697,7 +697,7 @@ fn default_material_max_runs() -> u32 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StageModelOverride {
+pub(crate) struct StageModelOverride {
     pub harness: Harness,
     pub executable: PathBuf,
     pub model: String,
@@ -739,11 +739,11 @@ pub struct AnswerLoopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pitch_model: Option<StageModelOverride>,
+    pub(crate) pitch_model: Option<StageModelOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sharpen_model: Option<StageModelOverride>,
+    pub(crate) sharpen_model: Option<StageModelOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select_model: Option<StageModelOverride>,
+    pub(crate) select_model: Option<StageModelOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rubric_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -938,7 +938,7 @@ impl Default for AnswerPreparation {
 }
 
 impl AnswerPreparation {
-    pub fn base(&self) -> Preparation {
+    pub(crate) fn base(&self) -> Preparation {
         Preparation {
             while_blocked: self.while_blocked,
             retry_uncertain: self.retry_uncertain,
@@ -1972,7 +1972,7 @@ impl Config {
             LaneId::Mine => None,
         }
     }
-    pub fn timeouts(&self, kind: LaneId) -> HttpTimeouts {
+    pub(crate) fn timeouts(&self, kind: LaneId) -> HttpTimeouts {
         let model = match kind {
             LaneId::Answer => self.capabilities.answer.timeouts,
             LaneId::Judge => self.capabilities.judge.timeouts,
@@ -2016,7 +2016,7 @@ impl Config {
             .saturating_add(jitter)
             .min((schedule.observation_max_age_seconds / 2).max(1))
     }
-    pub fn preparation(&self, kind: LaneId) -> Option<Preparation> {
+    pub(crate) fn preparation(&self, kind: LaneId) -> Option<Preparation> {
         match kind {
             LaneId::Answer => Some(self.capabilities.answer.preparation.base()),
             LaneId::Judge => Some(self.capabilities.judge.preparation),
@@ -2037,7 +2037,7 @@ impl Config {
             LaneId::Mine => self.capabilities.mine.participation,
         }
     }
-    pub fn producer_revision(&self, kind: LaneId) -> Result<String> {
+    pub(crate) fn producer_revision(&self, kind: LaneId) -> Result<String> {
         // Retiring the config marker deliberately changes producer identity. Existing
         // attempt charges and captured producers remain evidence, not replay permission.
         let mut digest = Sha256::new();

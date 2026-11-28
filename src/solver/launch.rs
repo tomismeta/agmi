@@ -1,7 +1,7 @@
 use super::contract::*;
 use super::*;
 
-pub struct PendingLaunch {
+pub(crate) struct PendingLaunch {
     model: ModelConfig,
     request: NativeRequest,
     invocation_id: String,
@@ -15,7 +15,7 @@ pub struct PendingLaunch {
     preflight_started_at: i64,
 }
 #[derive(Clone, Copy)]
-pub struct ExecutionDeadline {
+pub(crate) struct ExecutionDeadline {
     pub at: tokio::time::Instant,
     pub unix_seconds: i64,
 }
@@ -34,19 +34,19 @@ impl ExecutionDeadline {
         u64::try_from(wall.saturating_add(remaining).as_millis()).unwrap_or(u64::MAX)
     }
 }
-pub enum PreflightStart {
+pub(crate) enum PreflightStart {
     Started(PreflightFlight),
     Finished(NativeCompletion),
 }
-pub enum PreflightCompletion {
+pub(crate) enum PreflightCompletion {
     Pending(PendingLaunch),
     Finished(NativeCompletion),
 }
-pub enum InferenceStart {
+pub(crate) enum InferenceStart {
     Started(InferenceFlight),
     Finished(NativeCompletion),
 }
-pub struct PreflightFlight {
+pub(crate) struct PreflightFlight {
     child: Option<OwnedChild>,
     model: ModelConfig,
     request: NativeRequest,
@@ -58,7 +58,7 @@ pub struct PreflightFlight {
     execution_deadline: ExecutionDeadline,
     started_at: i64,
 }
-pub struct InferenceFlight {
+pub(crate) struct InferenceFlight {
     child: OwnedChild,
     pending: PendingLaunch,
     spawned_at: i64,
@@ -275,7 +275,7 @@ fn failed(error: anyhow::Error, mut facts: NativeAttemptCompletion) -> NativeCom
     }
 }
 /// Allocate private preflight state and start any immediate native discovery.
-pub fn start_preflight(
+pub(crate) fn start_preflight(
     request: NativeRequest,
     selection: ModelSelection,
     total_budget: Duration,
@@ -475,12 +475,12 @@ impl PreflightFlight {
     }
 }
 impl PendingLaunch {
-    pub fn remaining_execution_budget(&self) -> Duration {
+    pub(crate) fn remaining_execution_budget(&self) -> Duration {
         self.deadline
             .at
             .saturating_duration_since(tokio::time::Instant::now())
     }
-    pub fn execution_deadline(&self) -> ExecutionDeadline {
+    pub(crate) fn execution_deadline(&self) -> ExecutionDeadline {
         self.deadline
     }
     pub fn start(self, deadline: ExecutionDeadline) -> InferenceStart {

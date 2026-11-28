@@ -329,20 +329,20 @@ fn assignment_epoch_is_never_current_page_epoch() {
         200,
         json!({"epoch":100,"has_more":false,"assignments":[{"answer_txid":txid(),"answer":"candidate"}]}),
     );
-    assert!(parse_assignments(&result).is_err());
+    assert!(parse_selected_assignment(&result, &txid(), None).is_err());
     result.body["assignments"][0]["answer_epoch"] = json!(42);
-    let assignments = parse_assignments(&result).unwrap();
-    assert_eq!(assignments[0].epoch, 42);
-    assert!(assignments[0].words.is_empty());
+    let assignment = parse_selected_assignment(&result, &txid(), None).unwrap();
+    assert_eq!(assignment.epoch, 42);
+    assert!(assignment.words.is_empty());
     result.body["has_more"] = json!(true);
-    assert!(parse_assignments(&result).is_ok());
+    assert!(parse_selected_assignment(&result, &txid(), None).is_ok());
     result.body["has_more"] = json!(false);
     let duplicate = result.body["assignments"][0].clone();
     result.body["assignments"]
         .as_array_mut()
         .unwrap()
         .push(duplicate);
-    assert!(parse_assignments(&result).is_err());
+    assert!(parse_selected_assignment(&result, &txid(), None).is_err());
     assert!(assignment_ids(&result).is_err());
 }
 #[test]

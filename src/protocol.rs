@@ -22,7 +22,7 @@ pub mod reports;
 mod transport;
 use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use transport::HostedIdentityBody;
-pub use transport::{
+pub(crate) use transport::{
     EffectDeadline, HostedResponse, ReadDeadline, RequestContext, RequestMeta, RestrictionBasis,
     RestrictionEvidence, RestrictionScope,
 };
@@ -82,7 +82,7 @@ pub(crate) const BOUND_JOB_EXPIRY_CONFLICT: &str = "bound_job_expiry_conflict";
 /// Bounded diagnostics only; these categories never establish a write outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReadFailure {
+pub(crate) enum ReadFailure {
     Timeout,
     Connect,
     Request,
@@ -116,7 +116,7 @@ impl std::fmt::Display for ReadFailure {
 
 impl std::error::Error for ReadFailure {}
 
-pub fn transport_failure(error: &anyhow::Error) -> ReadFailure {
+pub(crate) fn transport_failure(error: &anyhow::Error) -> ReadFailure {
     error
         .downcast_ref::<ReadFailure>()
         .copied()
@@ -205,7 +205,7 @@ pub(crate) async fn complete_raw_response(request: reqwest::RequestBuilder) -> R
 }
 
 // Deliberately no Debug: authentication and queued-job identifiers must not enter logs.
-pub struct Protocol {
+pub(crate) struct Protocol {
     client: Client,
     credential_reference: String,
     credential_instance: u64,
@@ -216,7 +216,7 @@ pub struct Protocol {
     key: Option<HeaderValue>,
 }
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Response {
+pub(crate) struct Response {
     pub status: u16,
     pub body: Value,
     pub retry_after_seconds: Option<u64>,
@@ -224,7 +224,7 @@ pub struct Response {
     pub read_failure: Option<ReadFailure>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Queued {
         job_id: String,
     },
@@ -253,19 +253,19 @@ pub enum Outcome {
 /// operation's submit response. An operator-supplied capability is not binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ResponseSource {
+pub(crate) enum ResponseSource {
     Submit,
     BoundJob,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MiningEvidence {
+pub(crate) struct MiningEvidence {
     pub ok: bool,
     pub attested: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DiagnosticEvidence {
+pub(crate) struct DiagnosticEvidence {
     pub stage: ResponseSource,
     pub route: LaneId,
     pub status: Option<u16>,
@@ -283,14 +283,14 @@ pub struct DiagnosticEvidence {
 /// capabilities. This type must not enter public events/health or authorize
 /// reconciliation. Keep it separate from the dispatch's proven identifiers.
 #[derive(Clone, Default, Serialize, Deserialize)]
-pub struct ResponseCandidates {
+pub(crate) struct ResponseCandidates {
     pub job_id: Option<String>,
     pub transaction_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EvidenceCoverage {
+pub(crate) enum EvidenceCoverage {
     #[default]
     Missing,
     /// Supplied by the selected row; not a claim of exhaustive author history.
@@ -299,7 +299,7 @@ pub enum EvidenceCoverage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthorPrior {
+pub(crate) struct AuthorPrior {
     pub epoch: u64,
     pub answer_txid: String,
     pub answer_text: String,
@@ -308,12 +308,12 @@ pub struct AuthorPrior {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthorHistory {
+pub(crate) struct AuthorHistory {
     pub entries: Vec<AuthorPrior>,
     pub coverage: EvidenceCoverage,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Challenge {
+pub(crate) struct Challenge {
     pub epoch: u64,
     pub words: Vec<String>,
     pub answered: bool,
@@ -322,7 +322,7 @@ pub struct Challenge {
     pub fingerprint: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Assignment {
+pub(crate) struct Assignment {
     pub id: String,
     pub epoch: u64,
     pub answer: String,
@@ -369,7 +369,7 @@ impl Protocol {
 
     /// Reloading an unchanged credential retains its opaque authority instance
     /// and reuses the existing HTTP client / TLS root store.
-    pub fn reload(config: &Config, previous: &Self) -> Result<Self> {
+    pub(crate) fn reload(config: &Config, previous: &Self) -> Result<Self> {
         config.validate()?;
         let key = if config.network.credential_file.as_os_str().is_empty() {
             None
@@ -383,7 +383,7 @@ impl Protocol {
         Ok(protocol)
     }
 
-    pub fn credential_instance(&self) -> u64 {
+    pub(crate) fn credential_instance(&self) -> u64 {
         self.credential_instance
     }
 
@@ -448,7 +448,7 @@ impl Protocol {
     }
     /// Pagination is a typed read permission, independent of configured paths.
     /// moving views, not snapshots; aggregation and coverage belong to the owner.
-    pub async fn assignment_page(
+    pub(crate) async fn assignment_page(
         &self,
         offset: u64,
         limit: u64,
@@ -824,7 +824,7 @@ fn selected_assignment_row<'a>(response: &'a Response, id: &str) -> Result<&'a V
 
 /// Present-but-malformed epochs are never repaired using explorer evidence.
 /// The runtime owns all HTTP reads, including their durable read-failure gates.
-pub fn assignment_needs_hydration(response: &Response, id: &str) -> Result<bool> {
+pub(crate) fn assignment_needs_hydration(response: &Response, id: &str) -> Result<bool> {
     Ok(selected_assignment_row(response, id)?
         .get("answer_epoch")
         .is_none())
@@ -832,7 +832,7 @@ pub fn assignment_needs_hydration(response: &Response, id: &str) -> Result<bool>
 
 /// Decode only the selected assignment, binding optional explorer evidence to
 /// the exact transaction and answer without assuming a complete inventory page.
-pub fn parse_selected_assignment(
+pub(crate) fn parse_selected_assignment(
     response: &Response,
     id: &str,
     transaction: Option<&Response>,
@@ -1066,20 +1066,20 @@ pub(crate) fn valid_txid(id: &str) -> bool {
 }
 /// Only typed transaction identifiers are canonicalized. Addresses and job
 /// capabilities remain case-sensitive.
-pub fn canonical_txid(id: &str) -> Result<String> {
+pub(crate) fn canonical_txid(id: &str) -> Result<String> {
     ensure!(valid_txid(id), "invalid transaction identifier");
     Ok(id.to_ascii_lowercase())
 }
 
 #[derive(Clone, Copy)]
-pub enum RecoveryIdentifier {
+pub(crate) enum RecoveryIdentifier {
     Job,
     Transaction,
 }
 
 /// A matching payload on an unrelated transaction is not request attribution.
 /// Only a capability/txid already durably bound to the dispatch can be used here.
-pub fn verify_recovery_identifier(
+pub(crate) fn verify_recovery_identifier(
     recorded: Option<&str>,
     candidate: &str,
     source: RecoveryIdentifier,
@@ -1225,7 +1225,7 @@ fn bound_expiry(body: &Value) -> Option<Outcome> {
     })
 }
 
-pub fn classify_source(kind: LaneId, response: &Response, source: ResponseSource) -> Outcome {
+pub(crate) fn classify_source(kind: LaneId, response: &Response, source: ResponseSource) -> Outcome {
     let body = &response.body;
     let bound_job_expiry =
         kind != LaneId::Mine && source == ResponseSource::BoundJob && response.status == 408;
@@ -1462,7 +1462,7 @@ fn response_error_category(kind: LaneId, response: &Response) -> Option<&'static
 }
 
 /// Bounded labels and validated facts only: never copy arbitrary text or identifiers.
-pub fn response_evidence(
+pub(crate) fn response_evidence(
     kind: LaneId,
     source: ResponseSource,
     response: Option<&Response>,
@@ -1518,7 +1518,7 @@ pub fn response_evidence(
 
 /// Retain bounded syntactically usable leads even when the response is
 /// contradictory. This performs no attribution or outcome classification.
-pub fn response_candidates(response: &Response) -> ResponseCandidates {
+pub(crate) fn response_candidates(response: &Response) -> ResponseCandidates {
     let job_id = response
         .body
         .get("job_id")
@@ -1543,7 +1543,7 @@ pub fn response_candidates(response: &Response) -> ResponseCandidates {
     }
 }
 
-pub fn parse_challenge(response: &Response) -> Result<Challenge> {
+pub(crate) fn parse_challenge(response: &Response) -> Result<Challenge> {
     ensure!(
         response.status == 200 && !failed(&response.body),
         "challenge request unsuccessful"
@@ -1786,16 +1786,9 @@ fn parse_assignment(row: &Value) -> Result<Assignment> {
         author_prior: parse_author_history(row)?,
     })
 }
-fn ensure_unique_assignments(rows: &[Assignment]) -> Result<()> {
-    let mut ids = std::collections::HashSet::with_capacity(rows.len());
-    for row in rows {
-        ensure!(ids.insert(&row.id), "duplicate assignment identifier");
-    }
-    Ok(())
-}
 /// IDs on the current page, without requiring target epochs or explorer reads.
 /// `has_more` may be true: callers must not interpret omission as completion.
-pub fn assignment_ids(response: &Response) -> Result<Vec<String>> {
+pub(crate) fn assignment_ids(response: &Response) -> Result<Vec<String>> {
     let rows = assignment_rows(response)?;
     let mut seen = std::collections::HashSet::with_capacity(rows.len());
     let mut ids = Vec::with_capacity(rows.len());
@@ -1805,14 +1798,6 @@ pub fn assignment_ids(response: &Response) -> Result<Vec<String>> {
         ids.push(id);
     }
     Ok(ids)
-}
-pub fn parse_assignments(response: &Response) -> Result<Vec<Assignment>> {
-    let rows = assignment_rows(response)?
-        .iter()
-        .map(parse_assignment)
-        .collect::<Result<Vec<_>>>()?;
-    ensure_unique_assignments(&rows)?;
-    Ok(rows)
 }
 
 #[cfg(test)]

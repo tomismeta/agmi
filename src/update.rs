@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-pub mod advisory;
+pub(crate) mod advisory;
 
 const API: &str = "https://api.github.com/repos/tomismeta/agmi";
 const DOWNLOAD: &str = "https://github.com/tomismeta/agmi/releases/download";

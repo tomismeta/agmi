@@ -63,7 +63,7 @@ impl std::fmt::Display for RevisionConflict {
 
 impl std::error::Error for RevisionConflict {}
 
-pub fn error_code(error: &anyhow::Error) -> Option<&'static str> {
+pub(crate) fn error_code(error: &anyhow::Error) -> Option<&'static str> {
     error_details(error).map(|(code, _)| code)
 }
 

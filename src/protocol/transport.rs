@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
-pub struct ReadDeadline(pub(super) Duration);
+pub(crate) struct ReadDeadline(pub(super) Duration);
 #[derive(Clone, Copy)]
-pub struct EffectDeadline(pub(super) Duration);
+pub(crate) struct EffectDeadline(pub(super) Duration);
 fn duration(seconds: u64) -> Result<Duration> {
     let value = Duration::from_secs(seconds);
     ensure!(
@@ -30,7 +30,7 @@ impl EffectDeadline {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct RequestMeta {
+pub(crate) struct RequestMeta {
     pub request_id: String,
     pub database_id: String,
     pub authority_epoch: u64,
@@ -44,7 +44,7 @@ pub struct RequestMeta {
 // Private request/resource identifiers: deliberately not Debug or Deserialize.
 #[derive(Clone, Serialize)]
 #[non_exhaustive]
-pub struct RequestContext {
+pub(crate) struct RequestContext {
     pub meta: RequestMeta,
     pub origin: String,
     pub chain: String,
@@ -99,7 +99,7 @@ impl RequestContext {
 }
 
 #[derive(Clone, Serialize)]
-pub struct HostedResponse {
+pub(crate) struct HostedResponse {
     pub context: RequestContext,
     pub response: Response,
     pub observed_at: i64,
@@ -107,7 +107,7 @@ pub struct HostedResponse {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
-pub enum RestrictionScope {
+pub(crate) enum RestrictionScope {
     AccountAuthenticated,
     Resource {
         endpoint: Endpoint,
@@ -117,7 +117,7 @@ pub enum RestrictionScope {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RestrictionBasis {
+pub(crate) enum RestrictionBasis {
     ServerRetryAfter,
     LocalUnscoped429Cooldown,
 }
@@ -180,7 +180,7 @@ enum RestrictionProvenance {
 }
 
 #[derive(Clone, Serialize)]
-pub struct RestrictionEvidence {
+pub(crate) struct RestrictionEvidence {
     context: RequestContext,
     scope: RestrictionScope,
     basis: RestrictionBasis,
@@ -207,7 +207,7 @@ impl RestrictionEvidence {
     pub fn not_before(&self) -> i64 {
         self.not_before
     }
-    pub fn server_minimum_seconds(&self) -> Option<u64> {
+    pub(crate) fn server_minimum_seconds(&self) -> Option<u64> {
         self.server_minimum_seconds
     }
     pub fn policy(&self) -> Option<&str> {
@@ -268,7 +268,7 @@ impl HostedResponse {
 
     /// Only assembled bodies establish the queued-response exception. Invalid
     /// or interrupted bodies retain headers but never invent narrower scope.
-    pub fn restrictions(&self) -> Vec<RestrictionEvidence> {
+    pub(crate) fn restrictions(&self) -> Vec<RestrictionEvidence> {
         let response = &self.response;
         let Some((delay, basis)) = self.authenticated_retry_minimum() else {
             return Vec::new();

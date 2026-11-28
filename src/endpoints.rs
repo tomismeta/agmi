@@ -11,7 +11,7 @@ pub(crate) const LEGACY_API_FINGERPRINT: &str =
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Endpoint {
+pub(crate) enum Endpoint {
     Status,
     Networks,
     NetworkFacts,
@@ -52,14 +52,14 @@ impl Endpoint {
         Self::JoinPow,
         Self::Register,
     ];
-    pub fn method(self) -> Method {
+    pub(crate) fn method(self) -> Method {
         if matches!(self, Self::Answer | Self::Grade | Self::Register) {
             Method::POST
         } else {
             Method::GET
         }
     }
-    pub fn is_effect(self) -> bool {
+    pub(crate) fn is_effect(self) -> bool {
         matches!(
             self,
             Self::Answer | Self::Grade | Self::Mine | Self::Register
@@ -103,7 +103,7 @@ impl Endpoint {
 pub struct ApiEndpoints {
     pub chain_path: String,
     #[serde(flatten)]
-    pub routes: BTreeMap<Endpoint, String>,
+    pub(crate) routes: BTreeMap<Endpoint, String>,
 }
 #[derive(Deserialize)]
 struct RawApi {
@@ -230,7 +230,7 @@ impl ApiEndpoints {
         }
         Ok(())
     }
-    pub fn url(
+    pub(crate) fn url(
         &self,
         origin: &Url,
         chain: &str,

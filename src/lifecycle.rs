@@ -828,7 +828,7 @@ fn guard_managed_mutation_inner(
 }
 
 /// The runtime never owns the updater lease: its parent waits for startup evidence.
-pub fn guard_managed_run(config_path: &Path) -> Result<()> {
+pub(crate) fn guard_managed_run(config_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         crate::installer::guard_managed_run(config_path)?;

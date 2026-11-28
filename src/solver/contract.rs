@@ -3,9 +3,9 @@ use super::*;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub struct AnswerTask(Arc<SolverRequest>);
+pub(crate) struct AnswerTask(Arc<SolverRequest>);
 #[derive(Clone, Debug)]
-pub struct GradeTask(Arc<SolverRequest>);
+pub(crate) struct GradeTask(Arc<SolverRequest>);
 macro_rules! task {
     ($name:ident, $kind:ident) => {
         impl $name {
@@ -35,7 +35,7 @@ task!(AnswerTask, Answer);
 task!(GradeTask, Judge);
 
 #[derive(Clone, Debug)]
-pub struct SharpenTask(Arc<SharpenRequest>);
+pub(crate) struct SharpenTask(Arc<SharpenRequest>);
 impl SharpenTask {
     pub fn new(request: SharpenRequest) -> Result<Self> {
         ensure!(
@@ -58,7 +58,7 @@ impl SharpenTask {
 }
 
 #[derive(Clone, Debug)]
-pub struct SelectTask(Arc<SelectRequest>);
+pub(crate) struct SelectTask(Arc<SelectRequest>);
 impl SelectTask {
     pub fn new(request: SelectRequest) -> Result<Self> {
         ensure!(
@@ -81,7 +81,7 @@ impl SelectTask {
 }
 
 #[derive(Clone, Debug)]
-pub enum NativeRequest {
+pub(crate) enum NativeRequest {
     Answer(AnswerTask),
     Grade(GradeTask),
     Sharpen(SharpenTask),
@@ -129,7 +129,7 @@ impl NativeRequest {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelSelection {
+pub(crate) struct ModelSelection {
     harness: Harness,
     provider: String,
     model: String,
