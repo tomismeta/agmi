@@ -272,6 +272,10 @@ impl StopReason {
     }
 }
 
+fn default_plan_retention_days() -> u32 {
+    30
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FrozenPlan {
     pub database_id: String,
@@ -282,6 +286,8 @@ pub(crate) struct FrozenPlan {
     pub max_calls_per_run: u32,
     pub slot_timeout_seconds: u64,
     pub run_deadline_at: i64,
+    #[serde(default = "default_plan_retention_days")]
+    pub material_retention_days: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,6 +365,9 @@ pub(crate) fn deterministic_presentation_order(
 pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
     let mut incumbent: Option<i64> = None;
     for slot in slots {
+        if slot.execution != SlotExecution::Completed || slot.outcome != SlotOutcome::Captured {
+            continue;
+        }
         match (slot.stage, slot.decision) {
             (Stage::Pitch, Some(SlotDecision::CandidateValid)) if incumbent.is_none() => {
                 incumbent = Some(slot.id);
@@ -569,6 +578,7 @@ mod tests {
             max_calls_per_run: max_calls,
             slot_timeout_seconds: 300,
             run_deadline_at: 10_000,
+            material_retention_days: 30,
         }
     }
 
@@ -745,6 +755,128 @@ mod tests {
             PresentationOrder::IncumbentFirst
                 .resolve_choice(SelectChoice::A, SelectReasonCode::ClearerPrecision),
             (SlotDecision::KeepIncumbent, "clearer_precision")
+        );
+    }
+
+    #[test]
+    fn policy_rules_cover_wait_deadlines_select_sharpen_and_derive_incumbent_guards() {
+        let p = plan(2, 1, 10);
+        // Rule 1: Reserved slot forces Wait.
+        let r0 = slot(
+            1,
+            0,
+            Stage::Pitch,
+            SlotExecution::Reserved,
+            SlotOutcome::Pending,
+            None,
+        );
+        assert_eq!(
+            next_directive(&p, std::slice::from_ref(&r0), 10, 1_000),
+            LoopDirective::Wait
+        );
+
+        // Rule 3: Deadline reached without incumbent -> AbortedDeadline; with incumbent -> CommitWinner.
+        assert_eq!(
+            next_directive(&p, &[], 10, 10_000),
+            LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::AbortedDeadline
+            }
+        );
+        let p0 = slot(
+            1,
+            0,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        assert_eq!(
+            next_directive(&p, std::slice::from_ref(&p0), 10, 10_000),
+            LoopDirective::CommitWinner {
+                slot_id: 1,
+                stop_reason: StopReason::DeadlineReachedWithIncumbent
+            }
+        );
+
+        // Rule 4 + 6 + 7: Pitch 1 valid -> RunSelect -> PromoteChallenger -> RunSharpen -> RunSelect -> CommitWinner.
+        let p1 = slot(
+            2,
+            1,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        let order2 = deterministic_presentation_order(&p.database_id, p.operation_id, 2);
+        assert_eq!(
+            order2,
+            deterministic_presentation_order(&p.database_id, p.operation_id, 2)
+        );
+        assert_eq!(
+            next_directive(&p, &[p0.clone(), p1.clone()], 10, 1_000),
+            LoopDirective::RunSelect {
+                slot_index: 2,
+                round: 0,
+                incumbent_slot_id: 1,
+                challenger_slot_id: 2,
+                presentation_order: order2,
+            }
+        );
+        let mut sel1 = slot(
+            3,
+            2,
+            Stage::Select,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::PromoteChallenger),
+        );
+        sel1.incumbent_slot_id = Some(1);
+        sel1.challenger_slot_id = Some(2);
+        assert_eq!(
+            next_directive(&p, &[p0.clone(), p1.clone(), sel1.clone()], 10, 1_000),
+            LoopDirective::RunSharpen {
+                slot_index: 3,
+                round: 1,
+                parent_slot_id: 2,
+            }
+        );
+
+        // derive_incumbent ignores non-Completed/Captured slots even if decision is spoofed.
+        let mut bad_sel = sel1.clone();
+        bad_sel.execution = SlotExecution::Unknown;
+        bad_sel.outcome = SlotOutcome::Unknown;
+        assert_eq!(derive_incumbent(&[p0.clone(), p1, bad_sel]), Some(1));
+
+        // Rule 8: All pitches invalid -> NoValidCandidate.
+        let inv0 = slot(
+            10,
+            0,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Invalid,
+            Some(SlotDecision::CandidateInvalid),
+        );
+        let inv1 = slot(
+            11,
+            1,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Invalid,
+            Some(SlotDecision::CandidateInvalid),
+        );
+        assert_eq!(
+            next_directive(&p, &[inv0, inv1], 10, 1_000),
+            LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::NoValidCandidate
+            }
+        );
+
+        // Budget zero before first valid candidate -> AbortedBudget.
+        assert_eq!(
+            next_directive(&p, &[], 0, 1_000),
+            LoopDirective::CloseNoWinner {
+                stop_reason: StopReason::AbortedBudget
+            }
         );
     }
 }

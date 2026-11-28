@@ -834,7 +834,7 @@ impl AnswerLoopConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct EffectiveAnswerLoop {
     pub pitch_count: u32,
     pub max_sharpen_rounds: u32,
@@ -849,6 +849,23 @@ pub(crate) struct EffectiveAnswerLoop {
     pub select_guidance: Arc<str>,
     pub material_retention_days: u32,
     pub material_max_runs: u32,
+}
+
+impl std::fmt::Debug for EffectiveAnswerLoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectiveAnswerLoop")
+            .field("pitch_count", &self.pitch_count)
+            .field("max_sharpen_rounds", &self.max_sharpen_rounds)
+            .field("max_calls_per_run", &self.max_calls_per_run)
+            .field("slot_timeout_seconds", &self.slot_timeout_seconds)
+            .field("run_timeout_seconds", &self.run_timeout_seconds)
+            .field("pitch_model", &self.pitch_model)
+            .field("sharpen_model", &self.sharpen_model)
+            .field("select_model", &self.select_model)
+            .field("material_retention_days", &self.material_retention_days)
+            .field("material_max_runs", &self.material_max_runs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EffectiveAnswerLoop {
@@ -1433,6 +1450,14 @@ impl Config {
                     slot_timeout,
                     false,
                 )?;
+                ensure!(
+                    slot_timeout <= 3600,
+                    ConfigDiagnostic::model(
+                        LaneId::Answer,
+                        "preparation.answer_loop.slot_timeout_seconds",
+                        "AnswerLoop slot_timeout_seconds must be at most 3600."
+                    )
+                );
                 if let Some(run_timeout) = loop_cfg.run_timeout_seconds {
                     validate_duration(
                         "capabilities.answer.preparation.answer_loop.run_timeout_seconds",
@@ -3426,6 +3451,8 @@ mod tests {
 
         let serialized_json = serde_json::to_string(&valid).unwrap();
         assert!(!serialized_json.contains("Prefer accuracy"));
+        let eff = valid.effective_answer_loop().unwrap();
+        assert!(!format!("{eff:?}").contains("Prefer accuracy"));
         let reparsed: Config = toml::from_str(&toml::to_string(&valid).unwrap()).unwrap();
         assert_eq!(
             reparsed
@@ -3438,5 +3465,64 @@ mod tests {
                 .pitch_count,
             2
         );
+
+        // Timeout ceilings > 3600 and blank rubric file fail closed.
+        let blank_rubric = temp.path().join("blank-rubric.md");
+        std::fs::write(&blank_rubric, "   \n\t  ").unwrap();
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                &format!(
+                    "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nrubric_file = {}",
+                    serde_json::to_string(&blank_rubric.display().to_string()).unwrap()
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nrun_timeout_seconds = 3601"
+            )
+            .is_err()
+        );
+        assert!(
+            make_cfg(
+                "max_attempts_per_work = 6",
+                "enabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nslot_timeout_seconds = 3601"
+            )
+            .is_err()
+        );
+
+        // Config::load_metadata leaves guidance_loaded = false; admin::validate_complete loads AnswerLoop
+        // guidance and produces the exact same Config::revision() as Config::load.
+        let valid_path = temp.path().join("valid-admin.toml");
+        std::fs::write(
+            &valid_path,
+            format!(
+                "state_dir = {}\n[network]\nbase_url = \"http://127.0.0.1:8080\"\nchain = \"poa-test\"\n\
+                 [capabilities.answer]\nmode = \"read_only\"\n\
+                 [capabilities.answer.model]\nharness = \"hermes\"\nexecutable = \"hermes\"\nmodel = \"openai/test\"\nreasoning = \"high\"\ncore_guidance_file = {}\n\
+                 [capabilities.answer.preparation]\nmax_attempts_per_work = 6\n\
+                 [capabilities.answer.preparation.answer_loop]\nenabled = true\npitch_count = 2\nmax_sharpen_rounds = 1\nrubric_file = {}\n",
+                serde_json::to_string(&temp.path().join("state").display().to_string()).unwrap(),
+                serde_json::to_string(&core.display().to_string()).unwrap(),
+                serde_json::to_string(&rubric.display().to_string()).unwrap(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&rubric, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = Config::load(&valid_path).unwrap();
+        let mut meta = Config::load_metadata(&valid_path).unwrap();
+        assert!(!meta.guidance_loaded);
+        crate::admin::validate_complete(&valid_path, &mut meta).unwrap();
+        assert!(meta.guidance_loaded);
+        assert_eq!(meta.revision().unwrap(), loaded.revision().unwrap());
     }
 }

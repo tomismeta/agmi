@@ -680,17 +680,23 @@ impl Store {
         if revision == config.lane_revision(binding.lane_id)? {
             return Ok(true);
         }
-        if dispatched
-            || binding.lane_id == LaneId::Mine
-            || producer_revision.as_deref()
-                != Some(config.producer_revision(binding.lane_id)?.as_str())
-        {
+        if dispatched || binding.lane_id == LaneId::Mine {
             return Ok(false);
         }
-        if binding.lane_id == LaneId::Answer
-            && Self::is_answerloop_operation_in(db, binding.operation_id)?
+        if binding.lane_id == LaneId::Answer {
+            match Self::answerloop_origin_root_in(db, binding.operation_id) {
+                Ok(Some(_)) => {
+                    // verify_answerloop_origin_in above already verified active AnswerLoop config,
+                    // root producer_revision, unretired status, and winner_proof_digest.
+                    return Ok(true);
+                }
+                Ok(None) => {}
+                Err(_) => return Ok(false),
+            }
+        }
+        if producer_revision.as_deref() != Some(config.producer_revision(binding.lane_id)?.as_str())
         {
-            return Self::verify_answerloop_origin_in(db, config, binding.operation_id, None);
+            return Ok(false);
         }
         let Some((_, record)) = read_attempt_in(db, binding.operation_id)? else {
             // Legacy producers have no immutable input/route proof.

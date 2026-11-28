@@ -120,6 +120,7 @@ impl Store {
             ), active_runs AS (
                 SELECT COUNT(*) AS count
                 FROM answerloop_run r
+                JOIN operations o ON o.id=r.operation_id AND o.state='loop_active'
                 WHERE ?1='answer' AND r.work_key=?2 COLLATE NOCASE AND r.status='active'
                   AND NOT EXISTS(SELECT 1 FROM answerloop_slot s
                                  WHERE s.operation_id=r.operation_id AND s.execution='reserved')

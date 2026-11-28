@@ -2540,3 +2540,94 @@ fn format4_to_5_migration_preserves_lane_control_gates_and_creates_answerloop_ta
     let _ro = Store::read_only(&config).unwrap().unwrap();
     let (_lock, _rw) = AccountLock::acquire(&config).unwrap();
 }
+
+#[test]
+fn hybrid_format4_journal_with_preexisting_answerloop_tables_refuses_migration() {
+    let fixture = current_upgrade_fixture();
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    // Version downgraded to 4 while answerloop_run still exists -> hybrid state must fail closed!
+    db.execute("UPDATE control SET version=4 WHERE singleton=1", [])
+        .unwrap();
+    drop(db);
+    assert!(inspect_upgrade(&fixture.path).is_err());
+    assert!(preview(&fixture.path, &json!({})).is_err());
+}
+
+#[test]
+fn pending_target4_seal_recovers_anchored_binding_and_then_upgrades_to_format5() {
+    // Construct an authentic pending target_journal_format=4 seal (from format-3 source),
+    // recover it via format-5 `resume`, verify anchored binding & further_migration_required=true,
+    // and then cleanly migrate 4 -> 5 archiving the target-4 predecessor seal.
+    let fixture = Fixture::format3();
+    let proposal = preview(&fixture.path, &json!({})).unwrap();
+    fixture.stage(&proposal);
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    let (_, _, mut sealed) = record(&db, None).unwrap();
+    // Re-seal authentically as target_journal_format = 4 before converting to 5.
+    db.execute_batch(
+        "DROP TABLE IF EXISTS answerloop_material;
+         DROP TABLE IF EXISTS answerloop_slot;
+         DROP TABLE IF EXISTS answerloop_run;
+         UPDATE control SET version=4 WHERE singleton=1;",
+    )
+    .unwrap();
+    sealed["target_journal_format"] = json!(4);
+    sealed["post_evidence_digest"] = json!(evidence_digest(&db).unwrap());
+    let mut approval = sealed.clone();
+    for key in [
+        "source_toml",
+        "candidate_toml",
+        "risk_acknowledged",
+        "initial_adoption_pending",
+        "post_evidence_digest",
+        "sealed_generation",
+    ] {
+        approval.as_object_mut().unwrap().remove(key);
+    }
+    let token = format!(
+        "{FORMAT}:{}",
+        digest(serde_json::to_vec(&approval).unwrap())
+    );
+    db.execute(
+        "UPDATE capability_migration SET token=?1, sealed=?2 WHERE singleton=1",
+        params![token, serde_json::to_string(&sealed).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+
+    let inspected = inspect_upgrade(&fixture.path).unwrap();
+    assert_eq!(inspected.kind, UpgradeKind::Pending);
+    assert_eq!(inspected.journal_format, Some(4));
+    let pending = inspected.pending.unwrap();
+    assert_eq!(pending["target_journal_format"], 4);
+    assert_eq!(pending["recovery_supported"], true);
+
+    // Resume target-4 seal: must install anchored binding and require further 4 -> 5 migration.
+    let resumed = resume(&fixture.path, &fixture.config.state_dir, &token).unwrap();
+    assert_eq!(resumed["phase"], "complete");
+    assert_eq!(resumed["target_journal_format"], 4);
+    assert_eq!(resumed["further_migration_required"], true);
+    let binding = read_binding(&fixture.config).unwrap().unwrap();
+    assert!(binding.writer_inode.is_some());
+    assert!(binding.admission_inode.is_some());
+
+    // Now upgrade the recovered format-4 journal to format 5!
+    let next_inspect = inspect_upgrade(&fixture.path).unwrap();
+    assert_eq!(next_inspect.kind, UpgradeKind::Conversion);
+    assert_eq!(next_inspect.journal_format, Some(4));
+    let p5 = preview(&fixture.path, &json!({})).unwrap();
+    apply(
+        &fixture.path,
+        &p5["request"],
+        p5["token"].as_str().unwrap(),
+        None,
+    )
+    .unwrap();
+    let final_inspect = inspect_upgrade(&fixture.path).unwrap();
+    assert_eq!(final_inspect.kind, UpgradeKind::Compatible);
+    assert_eq!(final_inspect.journal_format, Some(CURRENT_JOURNAL_FORMAT));
+}

@@ -589,6 +589,10 @@ impl Store {
             "operation binding changed"
         );
         let predecessor = op.persisted_state.borrow();
+        ensure!(
+            predecessor.as_str() != "loop_active",
+            "loop_active transitions must use answerloop store methods"
+        );
         let sent = matches!(
             predecessor.as_str(),
             "dispatching" | "queued" | "unknown" | "included_pending" | "confirmed"

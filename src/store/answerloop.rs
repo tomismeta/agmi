@@ -151,6 +151,10 @@ fn validate_winner_answer(draft: &str, request: &Value) -> Result<()> {
     let max_chars = solver["max_chars"]
         .as_u64()
         .context("missing max_chars in operation request")? as usize;
+    ensure!(
+        min_chars > 0 && min_chars <= max_chars && max_chars <= 10_000,
+        "invalid answer length bounds in operation request"
+    );
     let length = draft.encode_utf16().count();
     ensure!(
         (min_chars..=max_chars).contains(&length),
@@ -179,6 +183,7 @@ fn validate_winner_answer(draft: &str, request: &Value) -> Result<()> {
             "winner draft duplicates prior answer history"
         );
     }
+    crate::protocol::AnswerIntent::new(&json!({"answer": draft}))?;
     Ok(())
 }
 
@@ -221,15 +226,14 @@ impl Store {
         }))
     }
 
-    /// Follow `operation_links` (`payload_reused = 1` ONLY) back to the root
-    /// origin operation and verify AnswerLoop origin eligibility & proof.
-    /// Pure native origins (no `answerloop_run` row at root) always return `Ok(true)`.
-    pub(crate) fn verify_answerloop_origin_in(
+    /// Follow `operation_links` (`payload_reused = 1` ONLY) back to the root origin.
+    /// Fails closed (`Err`) if the chain exceeds depth 64 (or cycles) while still
+    /// having another `payload_reused = 1` parent. Returns `Ok(Some(root_id))` if
+    /// the root is an `answerloop_run`, or `Ok(None)` for pure native origins.
+    pub(crate) fn answerloop_origin_root_in(
         db: &Connection,
-        config: &Config,
         operation_id: i64,
-        expected_payload: Option<&Value>,
-    ) -> Result<bool> {
+    ) -> Result<Option<i64>> {
         let root_id: i64 = db.query_row(
             "WITH RECURSIVE chain(id, depth) AS (
                 SELECT ?1, 0
@@ -243,6 +247,36 @@ impl Store {
             [operation_id],
             |row| row.get(0),
         )?;
+        let truncated: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_links WHERE operation_id=?1 AND payload_reused=1)",
+            [root_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !truncated,
+            "payload_reused retry chain exceeded depth limit"
+        );
+        let is_loop = Self::is_answerloop_operation_in(db, root_id)?;
+        Ok(is_loop.then_some(root_id))
+    }
+
+    /// Follow `operation_links` (`payload_reused = 1` ONLY) back to the root
+    /// origin operation and verify AnswerLoop origin eligibility & proof.
+    /// Pure native origins (no `answerloop_run` row at root) always return `Ok(true)`.
+    /// Truncated/cyclic chains fail closed with `Ok(false)`.
+    pub(crate) fn verify_answerloop_origin_in(
+        db: &Connection,
+        config: &Config,
+        operation_id: i64,
+        expected_payload: Option<&Value>,
+    ) -> Result<bool> {
+        let Ok(root_opt) = Self::answerloop_origin_root_in(db, operation_id) else {
+            return Ok(false);
+        };
+        let Some(root_id) = root_opt else {
+            // Pure native origin.
+            return Ok(true);
+        };
         struct RunOriginRow {
             database_id: String,
             work_key: String,
@@ -284,8 +318,7 @@ impl Store {
             retired_at,
         }) = run
         else {
-            // Pure native origin.
-            return Ok(true);
+            return Ok(false);
         };
         if config.effective_answer_loop().is_none() {
             return Ok(false);
@@ -418,6 +451,7 @@ impl Store {
             max_calls_per_run: eff.max_calls_per_run,
             slot_timeout_seconds: eff.slot_timeout_seconds,
             run_deadline_at,
+            material_retention_days: eff.material_retention_days,
         };
         let plan_json = serde_json::to_string(&plan)?;
         let plan_digest = sha256_hex(plan_json.as_bytes());
@@ -518,16 +552,17 @@ impl Store {
             return Ok(None);
         }
         let plan: FrozenPlan = serde_json::from_str(&plan_json)?;
-        let (in_flight, used_calls): (i64, i64) = tx.query_row(
+        let (in_flight, unknown_slots, used_calls): (i64, i64, i64) = tx.query_row(
             "SELECT
                 COALESCE(SUM(execution='reserved'),0),
+                COALESCE(SUM(execution='unknown'),0),
                 COALESCE(SUM(execution IN ('completed','unknown')
                     OR (execution='reserved' AND launch_at IS NOT NULL)),0)
              FROM answerloop_slot WHERE operation_id=?1",
             [binding.operation_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        if in_flight > 0 || used_calls >= i64::from(plan.max_calls_per_run) {
+        if in_flight > 0 || unknown_slots > 0 || used_calls >= i64::from(plan.max_calls_per_run) {
             return Ok(None);
         }
         let policy: Value = serde_json::from_str(&policy_raw)?;
@@ -608,16 +643,34 @@ impl Store {
         if state != "loop_active" {
             return Ok(false);
         }
-        let (status, retired_at, run_deadline_at): (String, Option<i64>, i64) = tx.query_row(
-            "SELECT status,retired_at,run_deadline_at FROM answerloop_run WHERE operation_id=?1",
+        let (status, retired_at, run_deadline_at, plan_json): (
+            String,
+            Option<i64>,
+            i64,
+            String,
+        ) = tx.query_row(
+            "SELECT status,retired_at,run_deadline_at,plan_json FROM answerloop_run WHERE operation_id=?1",
             [binding.operation_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         if status != "active"
             || retired_at.is_some()
             || at >= run_deadline_at
             || slot_deadline_at <= at
         {
+            return Ok(false);
+        }
+        let plan: FrozenPlan = serde_json::from_str(&plan_json)?;
+        let (unknown_slots, used_calls): (i64, i64) = tx.query_row(
+            "SELECT
+                COALESCE(SUM(execution='unknown'),0),
+                COALESCE(SUM(execution IN ('completed','unknown')
+                    OR (execution='reserved' AND launch_at IS NOT NULL)),0)
+             FROM answerloop_slot WHERE operation_id=?1 AND id!=?2",
+            params![binding.operation_id, slot_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if unknown_slots > 0 || used_calls >= i64::from(plan.max_calls_per_run) {
             return Ok(false);
         }
         let (execution, launch_at): (String, Option<i64>) = tx.query_row(
@@ -678,38 +731,86 @@ impl Store {
             Self::validate_operation_binding_in(&tx, binding)?,
             "answerloop operation binding changed"
         );
-        let (stage_raw, execution_raw, challenger_slot_id): (String, String, Option<i64>) = tx
-            .query_row(
-                "SELECT stage,execution,challenger_slot_id FROM answerloop_slot
-                 WHERE id=?1 AND operation_id=?2",
-                params![outcome.slot_id, binding.operation_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+        let (stage_raw, execution_raw, launch_at, challenger_slot_id): (
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+        ) = tx.query_row(
+            "SELECT stage,execution,launch_at,challenger_slot_id FROM answerloop_slot
+             WHERE id=?1 AND operation_id=?2",
+            params![outcome.slot_id, binding.operation_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
         ensure!(
             execution_raw == "reserved",
             "answerloop slot already finalized"
         );
+        ensure!(
+            outcome.execution != SlotExecution::Reserved && outcome.outcome != SlotOutcome::Pending,
+            "answerloop slot finish requires terminal execution and outcome"
+        );
+        ensure!(
+            launch_at.is_some() || outcome.execution == SlotExecution::NotStarted,
+            "unlaunched answerloop slot can only finalize as not_started"
+        );
+        ensure!(
+            launch_at.is_none() || outcome.execution != SlotExecution::NotStarted,
+            "launched answerloop slot cannot finalize as not_started"
+        );
         let stage = Stage::parse(&stage_raw).context("invalid answerloop stage")?;
-        let (retired_at, run_deadline_at, incumbent_slot_id, retention_days): (
+        match stage {
+            Stage::Select => {
+                ensure!(
+                    outcome.draft_answer.is_none(),
+                    "select slot cannot carry draft_answer"
+                );
+                if outcome.decision == Some(SlotDecision::PromoteChallenger) {
+                    ensure!(
+                        challenger_slot_id.is_some()
+                            && outcome.execution == SlotExecution::Completed
+                            && outcome.outcome == SlotOutcome::Captured,
+                        "promote_challenger requires completed captured select with challenger"
+                    );
+                }
+                if outcome.execution == SlotExecution::NotStarted
+                    || (outcome.execution == SlotExecution::Completed
+                        && outcome.outcome == SlotOutcome::Invalid)
+                {
+                    ensure!(
+                        outcome.decision == Some(SlotDecision::KeepIncumbent),
+                        "non-promoting select failure must record keep_incumbent"
+                    );
+                }
+            }
+            Stage::Pitch | Stage::Sharpen => {
+                ensure!(
+                    outcome.select_rationale.is_none(),
+                    "pitch/sharpen slot cannot carry select_rationale"
+                );
+                if outcome.decision == Some(SlotDecision::CandidateValid) {
+                    ensure!(
+                        outcome.draft_answer.is_some()
+                            && outcome.execution == SlotExecution::Completed
+                            && outcome.outcome == SlotOutcome::Captured,
+                        "candidate_valid requires completed captured draft_answer"
+                    );
+                }
+            }
+        }
+        let (retired_at, run_deadline_at, incumbent_slot_id, plan_json): (
             Option<i64>,
             i64,
             Option<i64>,
-            u32,
+            String,
         ) = tx.query_row(
-            "SELECT retired_at,run_deadline_at,incumbent_slot_id,
-                    COALESCE((SELECT (expires_at - created_at) / 86400 FROM answerloop_material
-                              WHERE operation_id=?1 LIMIT 1), 30)
+            "SELECT retired_at,run_deadline_at,incumbent_slot_id,plan_json
              FROM answerloop_run WHERE operation_id=?1",
             [binding.operation_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get::<_, i64>(3)?.max(1) as u32,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        let plan: FrozenPlan = serde_json::from_str(&plan_json)?;
+        let retention_days = plan.material_retention_days.max(1);
         let at = now();
         let expires_at = at.saturating_add(i64::from(retention_days) * 86_400);
 
@@ -819,6 +920,7 @@ impl Store {
                 "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,'answerloop_retired_closed','answer',?2)",
                 params![at, binding.operation_id],
             )?;
+            Self::capture_and_trim_transition_events(&tx)?;
         } else if outcome.execution == SlotExecution::Completed
             && outcome.outcome == SlotOutcome::Captured
         {
@@ -849,6 +951,7 @@ impl Store {
     /// (`loop_active -> generated`) with exact payload bytes and `winner_proof_digest`.
     pub(crate) fn commit_answerloop_winner(
         &mut self,
+        config: &Config,
         binding: &OperationBinding,
         winner_slot_id: i64,
         stop_reason: StopReason,
@@ -865,6 +968,10 @@ impl Store {
         ensure!(
             Self::validate_operation_binding_in(&tx, binding)?,
             "answerloop winner binding changed"
+        );
+        ensure!(
+            Self::answerloop_run_active_in(&tx, config, binding.operation_id)?,
+            "answerloop configuration is no longer active for winner commit"
         );
         let (state, work_key, request_raw, generation, payload, job_id, txid): (
             String,
@@ -988,7 +1095,7 @@ impl Store {
             &plan_digest,
         );
         let at = now();
-        tx.execute(
+        let run_updated = tx.execute(
             "UPDATE answerloop_run SET
                 status='completed_winner',winner_slot_id=?2,winner_proof_digest=?3,
                 stop_reason=?4,updated_at=?5
@@ -1001,7 +1108,11 @@ impl Store {
                 at
             ],
         )?;
-        tx.execute(
+        ensure!(
+            run_updated == 1,
+            "answerloop run update affected unexpected row count"
+        );
+        let op_updated = tx.execute(
             "UPDATE operations SET state='generated',payload=?2,result=?3,updated_at=?4
              WHERE id=?1 AND state='loop_active' AND payload IS NULL",
             params![
@@ -1011,6 +1122,10 @@ impl Store {
                 at
             ],
         )?;
+        ensure!(
+            op_updated == 1,
+            "answerloop operation update affected unexpected row count"
+        );
         tx.execute(
             "INSERT INTO operation_timing(operation_id,retry_not_before,model_captured_at)
              VALUES (?1,0,?2)
@@ -1022,6 +1137,7 @@ impl Store {
              VALUES (?1,'answerloop_winner_committed','answer',?2)",
             params![at, binding.operation_id],
         )?;
+        Self::capture_and_trim_transition_events(&tx)?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
         self.operation(binding.operation_id)?
@@ -1096,6 +1212,7 @@ impl Store {
              VALUES (?1,'answerloop_closed_no_winner','answer',?2)",
             params![at, binding.operation_id],
         )?;
+        Self::capture_and_trim_transition_events(&tx)?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
         self.operation(binding.operation_id)?
@@ -1107,12 +1224,27 @@ impl Store {
     /// linked winners. Already-sent effects retain normal reconciliation untouched.
     pub(crate) fn retire_answerloop_runs(&mut self, config: &Config, reason: &str) -> Result<u64> {
         self.continuity()?;
-        let has_unretired: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM answerloop_run WHERE retired_at IS NULL)",
+        let has_work: bool = self.db.query_row(
+            "WITH RECURSIVE retired_ops(id) AS (
+                SELECT operation_id FROM answerloop_run WHERE retired_at IS NOT NULL
+                UNION
+                SELECT l.operation_id FROM operation_links l
+                JOIN retired_ops r ON r.id = l.retry_of
+                WHERE l.payload_reused = 1
+             )
+             SELECT
+                EXISTS(SELECT 1 FROM answerloop_run WHERE retired_at IS NULL)
+                OR EXISTS(SELECT 1 FROM answerloop_run r JOIN operations o ON o.id=r.operation_id
+                          WHERE r.status='active' AND o.state='loop_active'
+                          AND NOT EXISTS(SELECT 1 FROM answerloop_slot s
+                                         WHERE s.operation_id=r.operation_id AND s.execution='reserved'))
+                OR EXISTS(SELECT 1 FROM operations o JOIN retired_ops r ON r.id=o.id
+                          WHERE o.kind='answer' AND o.state IN ('generated','prepared','retry')
+                          AND o.job_id IS NULL AND o.txid IS NULL)",
             [],
             |r| r.get(0),
         )?;
-        if !has_unretired {
+        if !has_work {
             return Ok(0);
         }
         let tx = self
@@ -1125,6 +1257,7 @@ impl Store {
              WHERE retired_at IS NULL",
             params![at, reason],
         )? as u64;
+        let mut emitted = false;
 
         // Close active runs that have NO in-flight reserved slot immediately;
         // runs with an in-flight slot close in `finish_answerloop_slot`.
@@ -1163,6 +1296,7 @@ impl Store {
                  VALUES (?1,'answerloop_origin_retired','answer',?2)",
                 params![at, op_id],
             )?;
+            emitted = true;
         }
 
         // Discard unsent `generated`/`prepared`/`retry` operations whose direct
@@ -1196,6 +1330,10 @@ impl Store {
                  VALUES (?1,'answerloop_origin_retired','answer',?2)",
                 params![at, op_id],
             )?;
+            emitted = true;
+        }
+        if emitted {
+            Self::capture_and_trim_transition_events(&tx)?;
         }
 
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
@@ -1232,6 +1370,8 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
+        let cooldown = at.saturating_add(60);
+        let mut emitted = false;
         for (op_id, has_unknown, has_completed) in interrupted {
             let (op_state, run_status) = if has_unknown {
                 ("model_unknown", "aborted_unknown")
@@ -1239,11 +1379,6 @@ impl Store {
                 ("rejected", "aborted_error")
             } else {
                 ("prelaunch_failed", "aborted_error")
-            };
-            let cooldown = if has_unknown || has_completed {
-                at.saturating_add(60)
-            } else {
-                at
             };
             db.execute(
                 "UPDATE answerloop_run SET status=?2,stop_reason='interrupted_recovery',updated_at=?3
@@ -1260,6 +1395,19 @@ impl Store {
                  VALUES (?1,'answerloop_recovered','answer',?2)",
                 params![at, op_id],
             )?;
+            emitted = true;
+        }
+        // Heal any orphaned active answerloop_run whose operation already left loop_active.
+        db.execute(
+            "UPDATE answerloop_run SET status='aborted_error',
+                stop_reason=COALESCE(stop_reason,'interrupted_recovery'),updated_at=?1
+             WHERE status='active' AND operation_id IN (
+                SELECT id FROM operations WHERE state!='loop_active'
+             )",
+            [at],
+        )?;
+        if emitted {
+            Self::capture_and_trim_transition_events(db)?;
         }
         Ok(())
     }

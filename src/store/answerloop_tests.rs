@@ -397,6 +397,7 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
     // 6. Commit incumbent winner atomically without bumping binding_revision.
     let committed = store
         .commit_answerloop_winner(
+            &config,
             &binding,
             slot0,
             StopReason::BudgetHeadroomExhausted,
@@ -645,7 +646,7 @@ fn off_restart_on_cannot_revive_direct_or_payload_reused_winners_and_late_slot_c
         )
         .unwrap();
     let committed = store
-        .commit_answerloop_winner(&bind1, s0, StopReason::PlanCompleted, &json!({}))
+        .commit_answerloop_winner(&config, &bind1, s0, StopReason::PlanCompleted, &json!({}))
         .unwrap();
     assert!(
         store
@@ -1013,13 +1014,13 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
     // Trying to commit losing slot p1 MUST fail!
     assert!(
         store
-            .commit_answerloop_winner(&bind, p1, StopReason::PlanCompleted, &json!({}))
+            .commit_answerloop_winner(&config, &bind, p1, StopReason::PlanCompleted, &json!({}))
             .is_err()
     );
 
     // Committing winning slot sh0 succeeds and matches canonical winner proof!
     let committed = store
-        .commit_answerloop_winner(&bind, sh0, StopReason::PlanCompleted, &json!({}))
+        .commit_answerloop_winner(&config, &bind, sh0, StopReason::PlanCompleted, &json!({}))
         .unwrap();
     let run = store.answerloop_run(op.id).unwrap().unwrap();
     let raw_payload: String = store
@@ -1081,4 +1082,390 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retirement_depth_and_slot_matrix()
+ {
+    let (_dir, mut config, _writer, mut store) = answerloop_fixture(10.into());
+    config.capabilities.answer.preparation.retry_uncertain = true;
+    config
+        .capabilities
+        .answer
+        .preparation
+        .max_uncertain_replacements_per_work = 4;
+    let account = AccountAdmissionGuard::try_acquire(&config).unwrap();
+    let gate = LaneAdmissionGuard::try_acquire(&config, LaneId::Answer).unwrap();
+
+    // 1. finish_bound_transition (complete_preparation) rejects loop_active operations.
+    let (mut active_op, active_bind) =
+        begin_run(&mut store, &config, &account, &gate, "400:guard", 400).unwrap();
+    active_op.state = "discarded".into();
+    assert!(
+        store
+            .complete_preparation(&active_bind, &active_op, "answer_discarded")
+            .is_err()
+    );
+
+    // 2. Status + health with active loop_active run shows preparing & zero draft/guidance leak.
+    let mut status = store.status(&config).unwrap();
+    crate::health::enrich_status(&mut status, crate::health::Options::default(), now());
+    let status_text = serde_json::to_string(&status).unwrap();
+    assert!(!status_text.contains("rubric text"));
+    assert!(!status_text.contains("sharpen guidance"));
+    assert_eq!(status["work"]["answer"]["phase"], "preparing");
+    assert_eq!(status["work"]["answer"]["reason"], "model_running");
+    assert_eq!(status["work"]["answer"]["model"]["state"], "loop_active");
+    assert!(status["work"]["answer"]["wait"]["generation_started_at"].is_number());
+    assert!(status["pending_work"][0]["model_deadline"].is_number());
+
+    // 3. finish_answerloop_slot strict launch_at & stage/outcome matrix.
+    let stamp = current_stamp(&store, &config);
+    let s_unlaunched = store
+        .reserve_answerloop_slot(
+            &config,
+            &account,
+            &gate,
+            &stamp,
+            &active_bind,
+            AnswerLoopSlotReservation {
+                slot_index: 0,
+                stage: Stage::Pitch,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: None,
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{}",
+                invocation_id: "inv-u0",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    // Unlaunched slot cannot finalize as Completed or Reserved!
+    assert!(
+        store
+            .finish_answerloop_slot(
+                &config,
+                &active_bind,
+                AnswerLoopSlotOutcome {
+                    slot_id: s_unlaunched,
+                    observed_route_json: None,
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(SlotDecision::CandidateValid),
+                    reason_code: "ok",
+                    draft_answer: Some("Valid state and journal text."),
+                    select_rationale: None,
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .finish_answerloop_slot(
+                &config,
+                &active_bind,
+                AnswerLoopSlotOutcome {
+                    slot_id: s_unlaunched,
+                    observed_route_json: None,
+                    execution: SlotExecution::Reserved,
+                    outcome: SlotOutcome::Pending,
+                    decision: None,
+                    reason_code: "bad",
+                    draft_answer: None,
+                    select_rationale: None,
+                },
+            )
+            .is_err()
+    );
+    // Finalize unlaunched slot legitimately as NotStarted (0 charge).
+    store
+        .finish_answerloop_slot(
+            &config,
+            &active_bind,
+            AnswerLoopSlotOutcome {
+                slot_id: s_unlaunched,
+                observed_route_json: None,
+                execution: SlotExecution::NotStarted,
+                outcome: SlotOutcome::NotStarted,
+                decision: None,
+                reason_code: "prelaunch_err",
+                draft_answer: None,
+                select_rationale: None,
+            },
+        )
+        .unwrap();
+
+    // 4. Launched slot cannot finalize as NotStarted; once finalized Unknown, no more slots can reserve!
+    let s_launched = store
+        .reserve_answerloop_slot(
+            &config,
+            &account,
+            &gate,
+            &stamp,
+            &active_bind,
+            AnswerLoopSlotReservation {
+                slot_index: 1,
+                stage: Stage::Pitch,
+                round: 1,
+                parent_slot_id: None,
+                incumbent_slot_id: None,
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{}",
+                invocation_id: "inv-u1",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .admit_answerloop_slot_launch(
+                &config,
+                &account,
+                &gate,
+                &stamp,
+                &active_bind,
+                s_launched,
+                now() + 60,
+            )
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_answerloop_slot(
+                &config,
+                &active_bind,
+                AnswerLoopSlotOutcome {
+                    slot_id: s_launched,
+                    observed_route_json: None,
+                    execution: SlotExecution::NotStarted,
+                    outcome: SlotOutcome::NotStarted,
+                    decision: None,
+                    reason_code: "illegal_refund",
+                    draft_answer: None,
+                    select_rationale: None,
+                },
+            )
+            .is_err()
+    );
+    store
+        .finish_answerloop_slot(
+            &config,
+            &active_bind,
+            AnswerLoopSlotOutcome {
+                slot_id: s_launched,
+                observed_route_json: None,
+                execution: SlotExecution::Unknown,
+                outcome: SlotOutcome::Unknown,
+                decision: None,
+                reason_code: "timeout",
+                draft_answer: None,
+                select_rationale: None,
+            },
+        )
+        .unwrap();
+    // Even with retry_uncertain = true, reserving another slot on a run with an unknown slot MUST return None!
+    assert!(
+        store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &gate,
+                &stamp,
+                &active_bind,
+                AnswerLoopSlotReservation {
+                    slot_index: 2,
+                    stage: Stage::Pitch,
+                    round: 2,
+                    parent_slot_id: None,
+                    incumbent_slot_id: None,
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: "inv-u2",
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .is_none()
+    );
+    // Close without winner -> model_unknown + next_at cooldown stamped.
+    let closed = store
+        .close_answerloop_without_winner(&config, &active_bind, StopReason::AbortedUnknown, false)
+        .unwrap();
+    assert_eq!(closed.state, "model_unknown");
+    assert!(closed.next_at > 0);
+
+    // 5. payload_reused = 1 retry survives admission-only edit (poll_seconds changed),
+    //    AND dispatching -> retry after retirement is discarded on subsequent retire_answerloop_runs!
+    let (_op_w, bind_w) =
+        begin_run(&mut store, &config, &account, &gate, "401:admit", 401).unwrap();
+    let stamp_w = current_stamp(&store, &config);
+    let sw = store
+        .reserve_answerloop_slot(
+            &config,
+            &account,
+            &gate,
+            &stamp_w,
+            &bind_w,
+            AnswerLoopSlotReservation {
+                slot_index: 0,
+                stage: Stage::Pitch,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: None,
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{}",
+                invocation_id: "inv-w0",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .admit_answerloop_slot_launch(
+                &config,
+                &account,
+                &gate,
+                &stamp_w,
+                &bind_w,
+                sw,
+                now() + 60,
+            )
+            .unwrap()
+    );
+    store
+        .finish_answerloop_slot(
+            &config,
+            &bind_w,
+            AnswerLoopSlotOutcome {
+                slot_id: sw,
+                observed_route_json: None,
+                execution: SlotExecution::Completed,
+                outcome: SlotOutcome::Captured,
+                decision: Some(SlotDecision::CandidateValid),
+                reason_code: "ok",
+                draft_answer: Some("Admission-only retry state and journal winner."),
+                select_rationale: None,
+            },
+        )
+        .unwrap();
+    let winner = store
+        .commit_answerloop_winner(&config, &bind_w, sw, StopReason::PlanCompleted, &json!({}))
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown',job_id='job-admit-1' WHERE id=?1",
+            [winner.id],
+        )
+        .unwrap();
+    let raw_payload: String = store
+        .db
+        .query_row(
+            "SELECT payload FROM operations WHERE id=?1",
+            [winner.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let retry_id = {
+        let control = store.control().unwrap();
+        let rev = config.lane_revision(LaneId::Answer).unwrap();
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let id = Store::begin_linked_in(
+            &tx,
+            LaneId::Answer,
+            "401:admit",
+            ("prepared", &winner.request),
+            control,
+            &rev,
+            Some((&winner, true)),
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE operations SET payload=?2 WHERE id=?1",
+            params![id, raw_payload],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        id
+    };
+    let retry_op = store.operation(retry_id).unwrap().unwrap();
+    let retry_bind = store.operation_binding(&retry_op).unwrap();
+
+    // Admission-only edit: poll_seconds changes lane_revision, NOT producer_revision!
+    let prev_lane_rev = config.lane_revision(LaneId::Answer).unwrap();
+    config.capabilities.answer.schedule.poll_seconds += 15;
+    assert_ne!(config.lane_revision(LaneId::Answer).unwrap(), prev_lane_rev);
+    assert!(
+        store
+            .operation_config_current(&config, &retry_bind)
+            .unwrap()
+    );
+
+    // Simulate winner_2 in dispatching during initial retire_answerloop_runs, then falling back to retry!
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='dispatching',job_id=NULL,txid=NULL WHERE id=?1",
+            [retry_id],
+        )
+        .unwrap();
+    store
+        .retire_answerloop_runs(&config, "answerloop_disabled")
+        .unwrap();
+    // Now dispatch fails retryably -> state='retry', job_id=NULL, payload still set.
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='retry' WHERE id=?1",
+            [retry_id],
+        )
+        .unwrap();
+    // Second retire_answerloop_runs MUST discard retry_id even though zero retired_at IS NULL rows remain!
+    store
+        .retire_answerloop_runs(&config, "answerloop_disabled")
+        .unwrap();
+    let retry_after = store.operation(retry_id).unwrap().unwrap();
+    assert_eq!(retry_after.state, "discarded");
+    assert!(retry_after.payload.is_none());
+
+    // 6. Depth > 64 payload_reused chain fails closed in verify_answerloop_origin_in!
+    {
+        let control = store.control().unwrap();
+        let rev = config.lane_revision(LaneId::Answer).unwrap();
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let mut prev_id = winner.id;
+        for step in 0..66 {
+            tx.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+                 VALUES('answer','401:admit','discarded','{}',?1,?2,?3,0,1,1)",
+                params![raw_payload, control.generation, rev],
+            )
+            .unwrap();
+            let next_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES(?1,?2,1)",
+                params![next_id, prev_id],
+            )
+            .unwrap();
+            prev_id = next_id;
+            if step == 65 {
+                assert!(!Store::verify_answerloop_origin_in(&tx, &config, prev_id, None).unwrap());
+            }
+        }
+        tx.commit().unwrap();
+    }
 }

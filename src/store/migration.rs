@@ -62,7 +62,7 @@ impl MigrationError {
                 "Sealed migration inputs or authority conflict with current state. Keep participation stopped; inspect migration status and privately export the sealed inputs before explicit recovery."
             }
             Self::UnsupportedRecovery => {
-                "This seal is not a supported exact historical target3 or explicit current-target approval. Keep the journal stopped and export its unchanged seal; recovery requires the matching verified migration implementation. Missing target metadata never authorizes retargeting."
+                "This seal is not a supported exact historical target3/target4 or explicit current-target approval. Keep the journal stopped and export its unchanged seal; recovery requires the matching verified migration implementation. Missing target metadata never authorizes retargeting."
             }
         }
     }
@@ -372,6 +372,24 @@ fn guidance(config: &Config) -> Result<Value> {
             "user_path":model.guidance_file,"core_path":model.core_guidance_file,
             "user_sha256":digest(model.guidance.as_bytes()),"core_sha256":digest(model.core_guidance.as_bytes()),
             "user_bytes":model.guidance.as_ref(),"core_bytes":model.core_guidance.as_ref()}));
+    }
+    if let Some(loop_cfg) = &config.capabilities.answer.preparation.answer_loop
+        && loop_cfg.is_effective()
+    {
+        result.insert(
+            "answer_loop".into(),
+            json!({
+                "rubric_path": loop_cfg.rubric_file,
+                "sharpen_path": loop_cfg.sharpen_guidance_file,
+                "select_path": loop_cfg.select_guidance_file,
+                "rubric_sha256": digest(loop_cfg.rubric.as_bytes()),
+                "sharpen_sha256": digest(loop_cfg.sharpen_guidance.as_bytes()),
+                "select_sha256": digest(loop_cfg.select_guidance.as_bytes()),
+                "rubric_bytes": loop_cfg.rubric.as_ref(),
+                "sharpen_bytes": loop_cfg.sharpen_guidance.as_ref(),
+                "select_bytes": loop_cfg.select_guidance.as_ref(),
+            }),
+        );
     }
     Ok(Value::Object(result))
 }
@@ -709,11 +727,7 @@ pub(crate) fn validate_upgrade_proposal(path: &Path, input: &Value) -> Result<()
 }
 
 fn inspect_source_authority(config: &Config, db: &Connection, version: i64) -> Result<()> {
-    if version >= 4 {
-        validate_required_lane_state(db)?;
-    } else {
-        conversion::validate_source(db, version)?;
-    }
+    conversion::validate_source(db, version)?;
     let stored: String =
         db.query_row("SELECT identity FROM control WHERE singleton=1", [], |r| {
             r.get(0)
@@ -814,7 +828,7 @@ fn inspect_pending(
         "sealed authority inode changed"
     );
     check_sealed_contents(db, &candidate, sealed, target)?;
-    if target == CURRENT_JOURNAL_FORMAT {
+    if target >= 4 {
         check_current_binding(&candidate, snapshot)?;
         return Ok(());
     }
@@ -970,11 +984,7 @@ fn snapshot(
             "per-lane conversion requires an explicit durable global pause before preview"
         );
     }
-    if version >= 4 {
-        validate_required_lane_state(db)?;
-    } else {
-        conversion::validate_source(db, version)?;
-    }
+    conversion::validate_source(db, version)?;
     ensure!(stored == identity(config)?, "journal identity mismatch");
     let location = fs::canonicalize(&config.state_dir)?
         .to_string_lossy()
@@ -1301,7 +1311,7 @@ fn check_sealed(
     target: i64,
 ) -> Result<()> {
     locks.check(config)?;
-    if target == CURRENT_JOURNAL_FORMAT {
+    if target >= 4 {
         ensure!(locks.lanes.is_some(), "required lane gates are not fenced");
     }
     let s = &sealed["snapshot"];
@@ -1319,7 +1329,7 @@ fn check_sealed_contents(
     sealed: &Value,
     target: i64,
 ) -> Result<()> {
-    if target == CURRENT_JOURNAL_FORMAT {
+    if target >= 4 {
         validate_required_lane_state(db)?;
     }
     let s = &sealed["snapshot"];
@@ -1361,7 +1371,7 @@ fn check_sealed_contents(
     Ok(())
 }
 fn authority_prerequisite(target: i64, sealed: &Value) -> Option<&'static str> {
-    (target == CURRENT_JOURNAL_FORMAT && sealed["snapshot"].get("admission_inode").is_none())
+    (target >= 4 && sealed["snapshot"].get("admission_inode").is_none())
         .then_some(
             "This pre-gate approval establishes only writer authority. Inspect current admission authority; if unanchored, stop all controllers and native work and explicitly recover adopt before ordinary current-format use.",
         )
@@ -1584,7 +1594,7 @@ fn finish(
     check_sealed(db, config, &sealed, locks, target).context(MigrationError::Conflict)?;
     let s = &sealed["snapshot"];
     let branch = s["branch"].as_str().context("sealed branch missing")?;
-    if target == CURRENT_JOURNAL_FORMAT {
+    if target >= 4 {
         install_current_binding(config, s, locks).context(MigrationError::Conflict)?;
     } else if branch != "established_authority" {
         let expected = Binding {
@@ -1658,7 +1668,7 @@ fn finish(
             && marker(config)? == WRITER_MARKER,
         "final binding conflict"
     );
-    if target == CURRENT_JOURNAL_FORMAT {
+    if target >= 4 {
         ensure!(
             read_private_bytes(&lock_path(config, "binding")?, 4096)?.as_deref()
                 == Some(current_destination(config, s)?.as_slice()),
@@ -1715,9 +1725,7 @@ pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Val
     let mut locks = Locks::acquire(&config)?;
     let mut db = open_existing(state_dir, true)?.context("migration journal disappeared")?;
     let (_, _, sealed) = record(&db, Some(expected_token))?;
-    if seals::target(expected_token, &sealed).context(MigrationError::UnsupportedRecovery)?
-        == CURRENT_JOURNAL_FORMAT
-    {
+    if seals::target(expected_token, &sealed).context(MigrationError::UnsupportedRecovery)? >= 4 {
         locks.lanes = Some(open_required_lane_gates(
             &config,
             &db,

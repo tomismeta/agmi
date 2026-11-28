@@ -2739,7 +2739,7 @@ mod native {
             } else {
                 ensure!(
                     !request.migration_only && !self.maintenance(),
-                    "migration-only requires an installed format2 or format3 release"
+                    "migration-only requires an installed format2, format3 or format4 release"
                 );
             }
             self.failure = "unit_invalid";
@@ -3083,16 +3083,54 @@ mod native {
 
     // Hash only local inputs; never retain configuration or guidance bodies.
     fn upgrade_inputs(config: &Path) -> Result<String> {
-        fn guidance(value: &toml::Value, base: &Path, hash: &mut Sha256) -> Result<()> {
+        fn answer_loop_effective(root: &toml::Value) -> bool {
+            let Some(al) = root
+                .get("capabilities")
+                .and_then(|v| v.get("answer"))
+                .and_then(|v| v.get("preparation"))
+                .and_then(|v| v.get("answer_loop"))
+                .and_then(toml::Value::as_table)
+            else {
+                return false;
+            };
+            if !al
+                .get("enabled")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            let pitches = al
+                .get("pitch_count")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(1);
+            let sharpen = al
+                .get("max_sharpen_rounds")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(0);
+            pitches > 1 || sharpen > 0
+        }
+        fn guidance(
+            value: &toml::Value,
+            base: &Path,
+            include_answer_loop: bool,
+            hash: &mut Sha256,
+        ) -> Result<()> {
             if let Some(table) = value.as_table() {
                 for (key, value) in table {
-                    if matches!(key.as_str(), "guidance_file" | "core_guidance_file") {
+                    let is_base = matches!(key.as_str(), "guidance_file" | "core_guidance_file");
+                    let is_al = include_answer_loop
+                        && matches!(
+                            key.as_str(),
+                            "rubric_file" | "sharpen_guidance_file" | "select_guidance_file"
+                        );
+                    if is_base || is_al {
                         let path = value.as_str().context("invalid guidance path")?;
                         let path = base.join(path);
                         hash.update(path.as_os_str().as_bytes());
                         hash.update(digest_cancellable(regular(&path)?, false)?.as_bytes());
                     } else {
-                        guidance(value, base, hash)?;
+                        guidance(value, base, include_answer_loop, hash)?;
                     }
                 }
             }
@@ -3103,9 +3141,11 @@ mod native {
         let value: toml::Value = toml::from_str(std::str::from_utf8(&bytes)?)?;
         let mut hash = Sha256::new();
         hash.update(&bytes);
+        let include_al = answer_loop_effective(&value);
         guidance(
             &value,
             config.parent().context("missing config parent")?,
+            include_al,
             &mut hash,
         )?;
         Ok(format!("{:x}", hash.finalize()))

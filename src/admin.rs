@@ -446,10 +446,55 @@ pub(crate) fn validate_complete(path: &Path, config: &mut Config) -> Result<()> 
     let judge = load(&config.capabilities.judge.model.guidance_file, false)?;
     let answer_core = load(&config.capabilities.answer.model.core_guidance_file, true)?;
     let judge_core = load(&config.capabilities.judge.model.core_guidance_file, true)?;
+    let answer_loop_texts = if let Some(loop_cfg) =
+        &config.capabilities.answer.preparation.answer_loop
+        && loop_cfg.is_effective()
+    {
+        let load_al =
+            |target: &Option<PathBuf>, required_nonblank: bool| -> Result<std::sync::Arc<str>> {
+                if let Some(target) = target {
+                    let target = guidance_target(&path, config, target)?;
+                    let bytes = read_optional(&target, true)?.ok_or_else(|| {
+                        error(
+                            "admin_guidance_missing",
+                            "A configured guidance file is missing.",
+                        )
+                    })?;
+                    if bytes.len() > crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES {
+                        return Err(invalid());
+                    }
+                    let text = validate_guidance_bytes(&bytes).map_err(|_| invalid())?;
+                    if required_nonblank && text.trim().is_empty() {
+                        return Err(invalid());
+                    }
+                    Ok(text)
+                } else {
+                    Ok(std::sync::Arc::from(""))
+                }
+            };
+        Some((
+            load_al(&loop_cfg.rubric_file, true)?,
+            load_al(&loop_cfg.sharpen_guidance_file, false)?,
+            load_al(&loop_cfg.select_guidance_file, false)?,
+        ))
+    } else {
+        None
+    };
     config.capabilities.answer.model.guidance = answer;
     config.capabilities.judge.model.guidance = judge;
     config.capabilities.answer.model.core_guidance = answer_core;
     config.capabilities.judge.model.core_guidance = judge_core;
+    if let Some(loop_cfg) = &mut config.capabilities.answer.preparation.answer_loop {
+        if let Some((rubric, sharpen, select)) = answer_loop_texts {
+            loop_cfg.rubric = rubric;
+            loop_cfg.sharpen_guidance = sharpen;
+            loop_cfg.select_guidance = select;
+        } else {
+            loop_cfg.rubric = std::sync::Arc::from("");
+            loop_cfg.sharpen_guidance = std::sync::Arc::from("");
+            loop_cfg.select_guidance = std::sync::Arc::from("");
+        }
+    }
     config.validate_core_guidance().map_err(|_| invalid())?;
     config.guidance_loaded = true;
     Ok(())
@@ -566,8 +611,13 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
     }
     if path.ends_with(".max_unresolved_operations") || path.ends_with(".max_attempts_per_work") {
         setting["type"] = json!("integer|string");
+        let max_attempts = if path.starts_with("capabilities.answer.") {
+            32
+        } else {
+            8
+        };
         setting["one_of"] = json!([
-            {"type":"integer","minimum":1,"maximum":if path.ends_with(".max_attempts_per_work"){8}else{u32::MAX}},
+            {"type":"integer","minimum":1,"maximum":if path.ends_with(".max_attempts_per_work"){max_attempts}else{u32::MAX}},
             {"const":"unbounded"}
         ]);
     }

@@ -18,6 +18,14 @@ pub(super) fn validate_source(db: &Connection, version: i64) -> Result<()> {
     } else {
         validate_required_lane_state(db)?;
     }
+    if version < CURRENT_JOURNAL_FORMAT {
+        for table in ["answerloop_run", "answerloop_slot", "answerloop_material"] {
+            ensure!(
+                !table_exists(db, table)?,
+                "legacy journal contains AnswerLoop tables; hybrid format requires explicit recovery"
+            );
+        }
+    }
     if version == 3 {
         // These were mandatory format3 tables. Sparse historical schedule rows
         // are not lane authority; only the new format provisions a required set.
@@ -157,7 +165,11 @@ pub(super) fn convert(db: &Connection, config: &Config, snapshot: &Value) -> Res
         )?;
     }
     migrate_reads(db, config)?;
-    for (from, to) in [("generating", "model_unknown"), ("dispatching", "unknown")] {
+    for (from, to) in [
+        ("loop_active", "model_unknown"),
+        ("generating", "model_unknown"),
+        ("dispatching", "unknown"),
+    ] {
         db.execute("INSERT INTO events(at,code,kind,operation_id) SELECT ?1,?2,kind,id FROM operations WHERE state=?3",params![at,to,from])?;
         db.execute(
             "UPDATE operations SET state=?1,updated_at=?2 WHERE state=?3",
