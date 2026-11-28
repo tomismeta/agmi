@@ -301,8 +301,56 @@ enum Command {
     },
     /// Show configured model routes without starting a harness.
     Agents,
+    /// Privately replay a historical answer operation locally without submitting to MinePOA.
+    Simulate {
+        #[command(subcommand)]
+        command: SimulateCommand,
+    },
     /// Discover commands and their effects.
     Commands,
+}
+
+#[derive(Subcommand)]
+enum SimulateCommand {
+    /// Simulate AnswerLoop against a recorded historical answer operation (read-only journal, zero submissions).
+    Answer {
+        /// Historical answer operation ID to reconstruct from the local journal.
+        #[arg(long)]
+        operation: i64,
+        /// Override number of independent pitches (1..=8; forbidden with --start-from submitted).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
+        pitch_count: Option<u32>,
+        /// Override maximum Sharpen+Select rounds (0..=6).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=6))]
+        max_sharpen_rounds: Option<u32>,
+        /// Override Pitch model route (e.g. model or harness:model@reasoning).
+        #[arg(long)]
+        pitch_model: Option<String>,
+        /// Override Sharpen model route.
+        #[arg(long)]
+        sharpen_model: Option<String>,
+        /// Override Select model route.
+        #[arg(long)]
+        select_model: Option<String>,
+        /// Override rubric file (bounded regular UTF-8 file <= 16 KiB).
+        #[arg(long)]
+        rubric_file: Option<PathBuf>,
+        /// Override Sharpen guidance file (bounded regular UTF-8 file <= 16 KiB).
+        #[arg(long)]
+        sharpen_guidance_file: Option<PathBuf>,
+        /// Override Select guidance file (bounded regular UTF-8 file <= 16 KiB).
+        #[arg(long)]
+        select_guidance_file: Option<PathBuf>,
+        /// Start fresh (blind to submitted answer) or refine the historically submitted answer.
+        #[arg(long, default_value = "fresh", value_parser = ["fresh", "submitted"])]
+        start_from: String,
+        /// Optional private output path for the simulation report JSON (default: <state_dir>/simulations/<run_id>.json).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Authorize local model calls for this simulation (never submits to MinePOA or mutates state.sqlite3).
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 fn lane_parser() -> clap::builder::PossibleValuesParser {
@@ -977,6 +1025,7 @@ fn discovery() -> Value {
         {"name":"logs","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized local events; --follow streams retained tail then new IDs, stopping on retention gaps or journal replacement"},
         {"name":"completions","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"print Bash, Zsh or Fish completions from command definitions; never installs shell files"},
         {"name":"agents","network_reads":false,"network_writes":false,"local_writes":false,"model_calls":false,"purpose":"independent desired answer/judge harness, model and guidance references; mine has no model route; not effective or native-reported evidence"},
+        {"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"purpose":"read-only historical AnswerLoop simulation against a recorded answer operation; never submits to MinePOA or mutates production state.sqlite3"},
         {"name":"commands","network_writes":false,"local_writes":false}
     ],"capabilities":LaneId::ALL,"lane_descriptors":agmi::capability::DESCRIPTORS,"modes":["active","read_only","off"],
         "participation_modes":["strict","participation_first","manual"],
@@ -1447,7 +1496,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         } => Some(admin::lock_config_directory(&path)?),
         _ => None,
     };
-    let config = if matches!(cli.command, Command::Resume) {
+    let config = if matches!(cli.command, Command::Resume | Command::Simulate { .. }) {
         Config::load(&path)
     } else {
         Config::load_metadata(&path)
@@ -1505,6 +1554,43 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         Command::Config {
             command: ConfigCommand::StatePath,
         } => Ok(("config_state_path", json!({"path":config.state_dir}))),
+        Command::Simulate {
+            command:
+                SimulateCommand::Answer {
+                    operation,
+                    pitch_count,
+                    max_sharpen_rounds,
+                    pitch_model,
+                    sharpen_model,
+                    select_model,
+                    rubric_file,
+                    sharpen_guidance_file,
+                    select_guidance_file,
+                    start_from,
+                    output,
+                    confirm,
+                },
+        } => Ok((
+            "simulate_answer",
+            agmi::simulate::simulate_answer(
+                &config,
+                &agmi::simulate::SimulateAnswerOptions {
+                    operation_id: *operation,
+                    pitch_count: *pitch_count,
+                    max_sharpen_rounds: *max_sharpen_rounds,
+                    pitch_model: pitch_model.clone(),
+                    sharpen_model: sharpen_model.clone(),
+                    select_model: select_model.clone(),
+                    rubric_file: rubric_file.clone(),
+                    sharpen_guidance_file: sharpen_guidance_file.clone(),
+                    select_guidance_file: select_guidance_file.clone(),
+                    start_from: agmi::simulate::StartFrom::parse(start_from)?,
+                    output: output.clone(),
+                    confirm: *confirm,
+                },
+            )
+            .await?,
+        )),
         Command::Operations {
             command:
                 OperationsCommand::List {
@@ -1798,6 +1884,9 @@ async fn main() {
             if let Command::Identity {
                 command:
                     IdentityCommand::Create { confirm, .. } | IdentityCommand::Resume { confirm },
+            }
+            | Command::Simulate {
+                command: SimulateCommand::Answer { confirm, .. },
             } = &cli.command
             {
                 data["authorization"] = json!({

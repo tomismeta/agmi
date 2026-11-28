@@ -243,6 +243,12 @@ impl ModelSelection {
 }
 #[derive(Clone, Debug)]
 pub struct AnswerArtifact(SolverResult);
+#[cfg(test)]
+impl AnswerArtifact {
+    pub(crate) fn from_test(result: SolverResult) -> Self {
+        Self(result)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct GradeArtifact(SolverResult);
 macro_rules! artifact {

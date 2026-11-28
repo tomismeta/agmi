@@ -1575,6 +1575,28 @@ impl Store {
             .flatten())
     }
 
+    /// Read-only lookup of per-role frozen material texts for an AnswerLoop run.
+    /// `Some(Some(text))` = intact text; `Some(None)` = redacted/expired; absent = never recorded.
+    pub(crate) fn answerloop_materials_by_role(
+        &self,
+        operation_id: i64,
+    ) -> Result<std::collections::HashMap<String, Option<String>>> {
+        let mut stmt = self.db.prepare(
+            "SELECT role, content_text FROM answerloop_material
+             WHERE operation_id=?1 AND role IN (
+                 'frozen_request','guidance_core','guidance_user',
+                 'guidance_sharpen','guidance_select','rubric'
+             )
+             ORDER BY id ASC",
+        )?;
+        let mut out = std::collections::HashMap::new();
+        let mut rows = stmt.query([operation_id])?;
+        while let Some(row) = rows.next()? {
+            out.insert(row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?);
+        }
+        Ok(out)
+    }
+
     /// Periodic writable-only TTL + max-runs redaction of `answerloop_material.content_text`,
     /// preserving `content_digest`, `answerloop_run`, and `answerloop_slot` accounting rows.
     pub(crate) fn prune_answerloop_material(&mut self, max_runs: u32, at: i64) -> Result<u64> {
