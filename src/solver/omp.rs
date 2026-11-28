@@ -1023,4 +1023,62 @@ mod tests {
         changed.omp.as_mut().unwrap().profile = Some("another".into());
         assert_ne!(selection(&changed).unwrap().2, selection(&model).unwrap().2);
     }
+
+    #[test]
+    fn prepares_sharpen_and_select_payloads_with_required_omp_kind() {
+        let model = model();
+        let deadline = ExecutionDeadline {
+            at: tokio::time::Instant::now() + Duration::from_secs(30),
+            unix_seconds: now_for_test() + 30,
+        };
+        let sharpen = NativeRequest::Sharpen(
+            SharpenTask::new(SharpenRequest {
+                id: "sharpen-1".into(),
+                epoch: 7,
+                words: vec!["clock".into()],
+                min_chars: 10,
+                max_chars: 500,
+                history: vec![],
+                incumbent_draft: "A clock enforces per-identity work.".into(),
+                round: 1,
+                rubric: "Score 0-3 on concrete Sybil resistance.".into(),
+                guidance: "be concise".into(),
+                core_guidance: "operator core".into(),
+                sharpen_guidance: "fix one weakness".into(),
+            })
+            .unwrap(),
+        );
+        let select = NativeRequest::Select(
+            SelectTask::new(SelectRequest {
+                id: "select-1".into(),
+                epoch: 7,
+                words: vec!["clock".into()],
+                min_chars: 10,
+                max_chars: 500,
+                candidate_a: "Candidate A uses a clock.".into(),
+                candidate_b: "Candidate B uses a stricter clock.".into(),
+                rubric: "Score 0-3 on concrete Sybil resistance.".into(),
+                core_guidance: "operator core".into(),
+                select_guidance: "pick stronger draft".into(),
+            })
+            .unwrap(),
+        );
+
+        for (native, expected_kind, expected_policy) in [
+            (&sharpen, "sharpen", SHARPEN_SECURITY_AND_OUTPUT),
+            (&select, "select", SELECT_SECURITY_AND_OUTPUT),
+        ] {
+            let scratch = Scratch::new().unwrap();
+            let prepared = prepare(&model, native, "invocation", &scratch.0, deadline).unwrap();
+            let body: Value = serde_json::from_slice(&prepared.input).unwrap();
+            let req_json = body["request_json"].as_str().unwrap();
+            let req_val: Value = serde_json::from_str(req_json).unwrap();
+            assert_eq!(req_val["kind"], expected_kind);
+            assert_eq!(
+                body["request_digest"],
+                format!("{:x}", Sha256::digest(req_json.as_bytes()))
+            );
+            assert_eq!(body["policy"], expected_policy);
+        }
+    }
 }

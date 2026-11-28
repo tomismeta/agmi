@@ -581,13 +581,37 @@ fn validate_artifact(output: &str, request: &SolverRequest) -> Result<Artifact> 
 }
 
 fn encode_sharpen_request(request: &SharpenRequest) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(request)?;
+    // Include `kind` at the top level so `adapters/omp.ts` (which validates
+    // `z.object({ kind: z.string() }).passthrough()`) accepts Sharpen payloads
+    // without modifying the frozen external adapter bridge.
+    #[derive(Serialize)]
+    struct Tagged<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        request: &'a SharpenRequest,
+    }
+    let bytes = serde_json::to_vec(&Tagged {
+        kind: "sharpen",
+        request,
+    })?;
     ensure!(bytes.len() <= MAX_INPUT, "sharpen request too large");
     Ok(bytes)
 }
 
 fn encode_select_request(request: &SelectRequest) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(request)?;
+    // Include `kind` at the top level so `adapters/omp.ts` (which validates
+    // `z.object({ kind: z.string() }).passthrough()`) accepts Select payloads
+    // without modifying the frozen external adapter bridge.
+    #[derive(Serialize)]
+    struct Tagged<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        request: &'a SelectRequest,
+    }
+    let bytes = serde_json::to_vec(&Tagged {
+        kind: "select",
+        request,
+    })?;
     ensure!(bytes.len() <= MAX_INPUT, "select request too large");
     Ok(bytes)
 }
