@@ -833,9 +833,10 @@ impl Store {
         &self,
         entries: &[(LaneId, &AdmissionStampSnapshot, AdmissionObservation<'_>)],
         runtime_instance: &str,
-    ) -> Result<()> {
+    ) -> Result<[bool; LaneId::COUNT]> {
+        let mut accepted = [false; LaneId::COUNT];
         if entries.is_empty() {
-            return Ok(());
+            return Ok(accepted);
         }
         ensure!(
             !runtime_instance.is_empty() && runtime_instance.len() <= 128,
@@ -859,6 +860,9 @@ impl Store {
             if !Self::observation_stamp_matches(&tx, lane, stamp)? {
                 continue;
             }
+            if let Some(idx) = LaneId::ALL.iter().position(|id| *id == lane) {
+                accepted[idx] = true;
+            }
             if values.get(lane.as_str()) == Some(&value) {
                 continue;
             }
@@ -866,7 +870,7 @@ impl Store {
             changed = true;
         }
         if !changed {
-            return Ok(());
+            return Ok(accepted);
         }
         let encoded = serde_json::to_string(&values)?;
         ensure!(
@@ -878,7 +882,7 @@ impl Store {
             params![encoded, runtime_instance],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(accepted)
     }
 
     fn encode_admission_observation(

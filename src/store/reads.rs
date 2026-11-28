@@ -912,7 +912,7 @@ impl ReadRestrictionCache {
             std::collections::HashMap::new();
         let mut stmt = db.prepare(
             "SELECT scope,target,not_before,basis FROM request_restrictions
-             WHERE authority=?1 AND origin=?2 AND read_class=1
+             WHERE authority=?1 AND origin=?2 AND read_class!=0
                AND scope IN ('account_authenticated','resource')",
         )?;
         let mut rows = stmt.query(params![authority, origin])?;

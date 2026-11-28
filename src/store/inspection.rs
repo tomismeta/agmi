@@ -148,11 +148,13 @@ impl Store {
              AND json_extract(request,'$.solver.epoch')>=0 AND json_extract(request,'$.solver.kind')=kind
              THEN json_extract(request,'$.solver.epoch') END,work_key,job_id IS NOT NULL,txid IS NOT NULL FROM operations WHERE id=?1",
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        Ok(matches!(state.as_str(), "queued" | "unknown")
-            && job
-            && !tx
-            && context.nonblocking(&state, epoch, &key) == Some(true)
-            && context.historical(epoch, &key))
+        Ok(
+            OperationState::parse(&state).is_some_and(OperationState::is_decay_candidate)
+                && job
+                && !tx
+                && context.nonblocking(&state, epoch, &key) == Some(true)
+                && context.historical(epoch, &key),
+        )
     }
 
     pub(super) fn reconciliation_decay_binding_at(
@@ -420,6 +422,12 @@ impl Store {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        // Ensure one consistent read snapshot even if called directly outside a transaction.
+        let _own_snapshot = if self.db.is_autocommit() {
+            Some(self.db.unchecked_transaction()?)
+        } else {
+            None
+        };
         let policy = self.diagnostic_runtime_policy()?;
         let applied = if let Some(policy) = policy.as_ref() {
             let (_, stored) = self.diagnostic_journal_identity()?;
@@ -435,8 +443,8 @@ impl Store {
         let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
         let mut contexts: [Option<RemoteWorkContext>; LaneId::COUNT] =
             std::array::from_fn(|_| None);
-        // Preload lane schedules, read restrictions, operations/evidence, and live poll reads for the whole page.
-        let restrictions = reads::ReadRestrictionCache::load(&self.db, config)?;
+        // Preload lane schedules, operations/evidence, and live poll reads for the whole page;
+        // defer read-restriction loading unless at least one row has a remote identifier.
         let mut schedules = [(0_i64, 0_i64, 0_i64); LaneId::COUNT];
         for (index, lane) in LaneId::ALL.into_iter().enumerate() {
             schedules[index] = (
@@ -523,6 +531,14 @@ impl Store {
                 );
             }
         }
+        let restrictions = if ops_by_id
+            .values()
+            .any(|(op, _, _)| op.job_id.is_some() || op.txid.is_some())
+        {
+            Some(reads::ReadRestrictionCache::load(&self.db, config)?)
+        } else {
+            None
+        };
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {
             let Some((op, raw_provenance, diagnostic)) = ops_by_id.get(id) else {
@@ -643,7 +659,7 @@ impl Store {
                 &read,
                 decay,
                 schedules[index],
-                Some(&restrictions),
+                restrictions.as_ref(),
             )?;
             let floors = poll.projection();
             let next = (key.is_some() && op.pollable()).then_some(poll.gate);

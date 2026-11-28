@@ -485,6 +485,7 @@ impl HostAccess {
                     Some(&self.ctx.authority_instance),
                 )?;
                 self.ctx.last_runtime_state = Some((key, now_instant));
+                self.ctx.last_admission_observations = std::array::from_fn(|_| None);
             }
         }
         Ok(())

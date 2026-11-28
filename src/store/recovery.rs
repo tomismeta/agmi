@@ -126,8 +126,6 @@ pub(crate) fn skipped_doctor_repair(preview: &Value, reason: &str) -> Value {
         "classification":preview["classification"],"eligible":false,"applied":false,"reason":reason})
 }
 
-// SQLite may see a new inode only after its raw creation descriptor is closed.
-
 impl Store {
     pub(crate) fn inspect(&self, id: i64) -> Result<Value> {
         let op = self.operation(id)?.context("operation not found")?;

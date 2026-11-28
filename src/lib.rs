@@ -9,7 +9,7 @@
 
 #[doc(hidden)]
 pub mod admin;
-pub(crate) mod answerloop;
+mod answerloop;
 #[doc(hidden)]
 pub mod capability;
 #[doc(hidden)]

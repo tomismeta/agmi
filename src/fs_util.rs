@@ -12,8 +12,27 @@ pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
     bytes.zeroize();
 }
 
-/// Owned sensitive byte buffer that scrubs its storage on drop.
-pub(crate) struct ScrubBytes(pub(crate) Vec<u8>);
+/// Owned sensitive byte buffer that scrubs its storage on drop via `zeroize`.
+pub struct ScrubBytes(pub Vec<u8>);
+
+impl std::ops::Deref for ScrubBytes {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ScrubBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[u8]> for ScrubBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 impl Drop for ScrubBytes {
     fn drop(&mut self) {

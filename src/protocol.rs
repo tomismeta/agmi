@@ -929,13 +929,11 @@ fn read_credential(path: &Path) -> Result<HeaderValue> {
     }
     #[cfg(not(unix))]
     anyhow::bail!("private credential permission checks require a Unix platform");
-    let mut bytes = Vec::new();
+    let mut bytes = crate::fs_util::ScrubBytes(Vec::new());
     file.take(4097)
-        .read_to_end(&mut bytes)
+        .read_to_end(&mut bytes.0)
         .map_err(|_| anyhow::anyhow!("cannot read credential file"))?;
-    let parsed = parse_credential(&bytes);
-    crate::fs_util::wipe_bytes(&mut bytes);
-    Ok(parsed?)
+    Ok(parse_credential(&bytes.0)?)
 }
 
 fn parse_credential(bytes: &[u8]) -> std::result::Result<HeaderValue, CredentialFormatError> {
@@ -946,34 +944,31 @@ fn parse_credential(bytes: &[u8]) -> std::result::Result<HeaderValue, Credential
         .map_err(|_| CredentialFormatError)?
         .trim_end_matches(['\r', '\n']);
     #[derive(Deserialize)]
+    struct SecretString(String);
+    impl Drop for SecretString {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.0);
+        }
+    }
+    #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Credential {
-        api_key: String,
+        api_key: SecretString,
     }
-    let mut parsed = if text.trim_start().starts_with('{') {
+    let parsed = if text.trim_start().starts_with('{') {
         Some(serde_json::from_str::<Credential>(text).map_err(|_| CredentialFormatError)?)
     } else {
         None
     };
-    let result = {
-        let token = parsed
-            .as_ref()
-            .map_or(text, |credential| credential.api_key.as_str());
-        if !token.starts_with("pk_") || token.len() < 4 || !safe_segment(token, 4096) {
-            Err(CredentialFormatError)
-        } else {
-            HeaderValue::from_str(token)
-                .map(|mut key| {
-                    key.set_sensitive(true);
-                    key
-                })
-                .map_err(|_| CredentialFormatError)
-        }
-    };
-    if let Some(credential) = parsed.as_mut() {
-        zeroize::Zeroize::zeroize(&mut credential.api_key);
+    let token = parsed
+        .as_ref()
+        .map_or(text, |credential| credential.api_key.0.as_str());
+    if !token.starts_with("pk_") || token.len() < 4 || !safe_segment(token, 4096) {
+        return Err(CredentialFormatError);
     }
-    result
+    let mut key = HeaderValue::from_str(token).map_err(|_| CredentialFormatError)?;
+    key.set_sensitive(true);
+    Ok(key)
 }
 
 pub(crate) const GRADE_REASONING_LENGTH: std::ops::RangeInclusive<usize> = 10..=500;

@@ -621,10 +621,15 @@ impl HostContext {
                 )
             })
             .collect();
-        self.store
+        let accepted = self
+            .store
             .record_admission_observations_batch(&batch, &self.authority_instance)?;
         for (index, key) in next_cache {
-            self.last_admission_observations[index] = Some((key, current_instant));
+            if accepted[index] {
+                self.last_admission_observations[index] = Some((key, current_instant));
+            } else {
+                self.last_admission_observations[index] = None;
+            }
         }
         Ok(())
     }

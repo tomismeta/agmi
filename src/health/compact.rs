@@ -106,16 +106,88 @@ pub fn compact_diagnostics(data: &mut Value) {
     }
     fn scoped_work(out: &mut Value, source: &Value, truncated: &mut bool) {
         observation(out, source, truncated);
-        for key in ["intent", "continuation", "automatic_step"] {
-            if let Some(value) = source.get(key) {
-                out[key] = value.clone();
-            }
+        if let Some(intent) = source.get("intent") {
+            out["intent"] = if intent.is_object() {
+                fields(
+                    intent,
+                    &[
+                        "configuration",
+                        "requested_mode",
+                        "effective_mode",
+                        "paused",
+                        "lane_paused",
+                        "global_paused",
+                        "reason",
+                    ],
+                    truncated,
+                )
+            } else {
+                Value::Null
+            };
+        }
+        if let Some(continuation) = source.get("continuation") {
+            out["continuation"] = if continuation.is_object() {
+                fields(
+                    continuation,
+                    &[
+                        "state",
+                        "condition",
+                        "reason",
+                        "target",
+                        "not_before",
+                        "operation_id",
+                    ],
+                    truncated,
+                )
+            } else {
+                Value::Null
+            };
+        }
+        if let Some(step) = source.get("automatic_step") {
+            out["automatic_step"] = if step.is_object() {
+                fields(
+                    step,
+                    &[
+                        "action",
+                        "state",
+                        "reason",
+                        "target",
+                        "not_before",
+                        "operation_id",
+                        "evidence",
+                    ],
+                    truncated,
+                )
+            } else {
+                Value::Null
+            };
         }
         if let Some(items) = source["findings"]["items"].as_array() {
             let cut = items.len() > 4;
             *truncated |= cut;
-            out["findings"] =
-                json!({"items":items.iter().take(4).collect::<Vec<_>>(),"truncated":cut});
+            let projected: Vec<Value> = items
+                .iter()
+                .take(4)
+                .map(|item| {
+                    fields(
+                        item,
+                        &[
+                            "target",
+                            "state",
+                            "reason",
+                            "dependency",
+                            "http_status",
+                            "observed_at",
+                            "not_before",
+                            "valid_until",
+                            "operation_id",
+                            "count",
+                        ],
+                        truncated,
+                    )
+                })
+                .collect();
+            out["findings"] = json!({"items":projected,"truncated":cut});
         }
         let mut assessment = fields(
             &source["assessment"],
@@ -800,12 +872,18 @@ pub fn compact_diagnostics(data: &mut Value) {
     let mut omitted = Vec::new();
     let mut fits = within_budget(&out);
     if !fits {
+        let keep_action = |item: &Value| {
+            item["kind"] != "instruction"
+                || item["authorization_required"] == true
+                || item["message"]
+                    == "Use --verbose to see the full command for this configuration."
+        };
         let mut trimmed_actions = false;
         if let Some(rows) = out["diagnostics"].as_array_mut() {
             for row in rows {
                 if let Some(list) = row["next_actions"].as_array_mut() {
                     let before = list.len();
-                    list.retain(|item| item["kind"] != "instruction");
+                    list.retain(keep_action);
                     if list.len() != before {
                         trimmed_actions = true;
                     }
@@ -815,7 +893,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         for lane in LANES {
             if let Some(list) = out["work"][lane]["next_actions"].as_array_mut() {
                 let before = list.len();
-                list.retain(|item| item["kind"] != "instruction");
+                list.retain(keep_action);
                 if list.len() != before {
                     trimmed_actions = true;
                 }
@@ -880,11 +958,6 @@ pub fn compact_diagnostics(data: &mut Value) {
                 &mut truncated,
             );
             out["work"][lane]["background_recovery"]["next_actions"] = json!([]);
-            scoped_work(
-                &mut out["work"][lane],
-                &source["work"][lane],
-                &mut truncated,
-            );
             out["components"][lane] = fields(
                 &out["components"][lane],
                 &["state", "reasons", "mode", "observed_at", "age_seconds"],
@@ -965,9 +1038,10 @@ pub fn compact_diagnostics(data: &mut Value) {
                 &mut truncated,
             );
             background["next_actions"] = json!([]);
+            let lane_actions = out["work"][lane]["next_actions"].take();
             out["work"][lane] = json!({"intervention":intervention,"background_recovery":background,
                 "phase":work["phase"],"progress":work["progress"],"reason":work["reason"],
-                "next_actions":actions(&work["next_actions"], &mut truncated)});
+                "next_actions":lane_actions});
             scoped_work(&mut out["work"][lane], work, &mut truncated);
         }
         omitted.push("extended_details");
@@ -1001,19 +1075,46 @@ pub fn compact_diagnostics(data: &mut Value) {
                 _ => {}
             }
         }
-        for lane in LANES {
-            scoped_work(
-                &mut out["work"][lane],
-                &source["work"][lane],
-                &mut truncated,
-            );
-        }
         bound(&mut out);
         omitted.push("long_strings_and_lists");
         truncated = true;
     }
-    out["presentation"] = json!({"truncated":truncated,"omitted_sections":omitted,
-        "scope":"allowlisted_summary_not_admission_evidence",
-        "resource_details_omitted":resources.is_some_and(|rows| !rows.is_empty())});
+    let attach_presentation = |target: &mut Value, truncated: bool, omitted: &[&str]| {
+        target["presentation"] = json!({"truncated":truncated,"omitted_sections":omitted,
+            "scope":"allowlisted_summary_not_admission_evidence",
+            "resource_details_omitted":resources.is_some_and(|rows| !rows.is_empty())});
+    };
+    attach_presentation(&mut out, truncated, &omitted);
+    if !within_budget(&out) {
+        // Hard-budget safety floor: preserve canonical top-level verdicts and
+        // per-lane phase/progress/reason/intervention even on dense worst-case payloads.
+        if out.get("diagnostics").is_some() {
+            out["diagnostics"] = json!([]);
+        }
+        if out["repairs"].is_object() {
+            for name in ["eligible", "ineligible", "applied", "skipped"] {
+                if out["repairs"].get(name).is_some() {
+                    out["repairs"][name] = json!([]);
+                }
+            }
+            out["repairs"]["details_truncated"] = json!(true);
+        }
+        for lane in LANES {
+            if let Some(work_lane) = out["work"][lane].as_object_mut() {
+                for drop_key in [
+                    "findings",
+                    "assessment",
+                    "next_observation",
+                    "missing_observation",
+                    "required_missing_observation",
+                ] {
+                    work_lane.remove(drop_key);
+                }
+            }
+        }
+        omitted.push("hard_budget_floor");
+        truncated = true;
+        attach_presentation(&mut out, truncated, &omitted);
+    }
     *data = out;
 }

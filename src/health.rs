@@ -410,16 +410,16 @@ struct WorkTiming {
 
 impl WorkTiming {
     fn issue(&self, work: &Value, at: i64) -> Option<&'static str> {
-        match work["state"].as_str() {
-            Some("unknown") => None,
-            Some("generating" | "loop_active") => (model_overdue(work, at, self.poll, self.model)
+        match work["state"].as_str().and_then(OperationState::parse) {
+            Some(OperationState::Unknown) => None,
+            Some(state) if state.is_preparing() => (model_overdue(work, at, self.poll, self.model)
                 == Some(true))
             .then_some(if model_awaiting_admission(work) {
                 "pending_model_execution_expired"
             } else {
                 "model_work_overdue"
             }),
-            Some("dispatching")
+            Some(OperationState::Dispatching)
                 if work["http_deadline"].as_i64().map_or(
                     age(&work["updated_at"], at).is_some_and(|seconds| {
                         seconds > self.http.saturating_add(self.shutdown).saturating_add(1)
@@ -429,7 +429,7 @@ impl WorkTiming {
             {
                 Some("dispatch_outcome_uncertain")
             }
-            Some("generated" | "prepared" | "retry")
+            Some(OperationState::Generated | OperationState::Prepared | OperationState::Retry)
                 if age(&work["created_at"], at).is_some_and(|seconds| seconds > self.pending) =>
             {
                 Some("pending_work_overdue")
@@ -628,7 +628,10 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         let timing = work["kind"]
             .as_str()
             .and_then(|lane| work_timing(status, lane, options));
-        if matches!(work["state"].as_str(), Some("generating" | "loop_active"))
+        if work["state"]
+            .as_str()
+            .and_then(OperationState::parse)
+            .is_some_and(OperationState::is_preparing)
             && let Some(timing) = timing.as_ref()
             && model_overdue(work, at, timing.poll, timing.model).is_none()
         {
@@ -1755,19 +1758,21 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                         finding = ("degraded", issue, timestamp);
                         break;
                     }
-                    let timely = match pending["state"].as_str() {
-                        Some("generating" | "loop_active") => {
+                    let timely = match pending["state"].as_str().and_then(OperationState::parse) {
+                        Some(state) if state.is_preparing() => {
                             timing.as_ref().and_then(|timing| {
                                 model_overdue(pending, at, timing.poll, timing.model)
                             }) == Some(false)
                         }
-                        Some("dispatching") => {
+                        Some(OperationState::Dispatching) => {
                             pending["http_deadline"].as_i64().is_some()
                                 || pending["updated_at"].as_i64().is_some()
                         }
-                        Some("generated" | "prepared" | "retry") => {
-                            pending["created_at"].as_i64().is_some()
-                        }
+                        Some(
+                            OperationState::Generated
+                            | OperationState::Prepared
+                            | OperationState::Retry,
+                        ) => pending["created_at"].as_i64().is_some(),
                         _ => false,
                     };
                     if !complete
@@ -1850,10 +1855,11 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                 pending["kind"] == name && pending["nonblocking_for_fresh_work"] != true
             })
         {
-            if matches!(
-                pending["state"].as_str(),
-                Some("generating" | "loop_active")
-            ) && let Some(timing) = timing.as_ref()
+            if pending["state"]
+                .as_str()
+                .and_then(OperationState::parse)
+                .is_some_and(OperationState::is_preparing)
+                && let Some(timing) = timing.as_ref()
                 && model_overdue(pending, at, timing.poll, timing.model).is_none()
             {
                 finding = (

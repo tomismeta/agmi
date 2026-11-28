@@ -1,21 +1,8 @@
-//! Closed, exhaustive operation state and ontological lifecycle phase vocabulary.
+//! Closed, exhaustive operation state vocabulary.
 //!
-//! Enforces the three-stage spine (`Preparation -> SealedCandidate -> Effect`)
-//! in Rust types so terminal, pollable, preparing, and unresolved-model checks
-//! cannot drift across store, runtime, and health projections.
+//! Enforces consistent terminal, pollable, preparing, and unresolved-model checks
+//! across store, runtime, and health projections.
 use std::fmt;
-
-/// Ontological lifecycle phase of an operation record (verified by unit tests).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum OperationPhase {
-    /// Local model preparation or pre-dispatch failure/abstention (zero remote effect).
-    Preparation,
-    /// Validated candidate artifact sealed in the journal, ready for remote submission.
-    SealedCandidate,
-    /// Dispatched remote MinePOA effect (in-flight, uncertain, or settled/terminal).
-    Effect,
-}
 
 /// Closed set of persisted `operations.state` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,34 +124,6 @@ impl OperationState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) const fn phase(self) -> OperationPhase {
-        match self {
-            Self::Generating
-            | Self::LoopActive
-            | Self::RetryModel
-            | Self::ModelUnknown
-            | Self::SupersededModelUnknown
-            | Self::AbandonedModel
-            | Self::PrelaunchFailed
-            | Self::LocallyRejected
-            | Self::Abstained => OperationPhase::Preparation,
-            Self::Generated | Self::Prepared | Self::Retry => OperationPhase::SealedCandidate,
-            Self::Dispatching
-            | Self::Queued
-            | Self::IncludedPending
-            | Self::Confirmed
-            | Self::Unknown
-            | Self::Completed
-            | Self::Final
-            | Self::Rejected
-            | Self::Refused
-            | Self::Expired
-            | Self::Stale
-            | Self::Discarded => OperationPhase::Effect,
-        }
-    }
-
     /// Terminal states that require no further local preparation, submission, or polling.
     pub(crate) const fn is_terminal(self) -> bool {
         match self {
@@ -279,9 +238,6 @@ mod tests {
                     !state.is_current_work(),
                     "{raw} cannot be terminal+current_work"
                 );
-            }
-            if state.is_preparing() {
-                assert_eq!(state.phase(), OperationPhase::Preparation);
             }
         }
         assert_eq!(OperationState::parse("failed"), None);

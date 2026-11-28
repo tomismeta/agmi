@@ -111,9 +111,10 @@ agmi resume
 agmi run
 ```
 
-**Unattended Linux (user-systemd):** run `agmi install` to register
-`agmi.service` and `agmi-health.timer`, then `agmi service start` and
-`agmi resume`. See [Supervision](docs/OPERATIONS.md#supervision).
+**Unattended Linux (user-systemd):** run
+`agmi install --binary /path/to/agmi --sha256 <SHA256>` to stage the verified
+binary and register `agmi.service` and `agmi-health.timer`, then
+`agmi service start` and `agmi resume`. See [Supervision](docs/OPERATIONS.md#supervision).
 
 ---
 

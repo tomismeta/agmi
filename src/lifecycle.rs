@@ -52,36 +52,38 @@ fn safe_lifecycle_error(
     }
 }
 
-pub fn credential_input(path: Option<&Path>, stdin: bool) -> Result<Vec<u8>> {
+pub fn credential_input(path: Option<&Path>, stdin: bool) -> Result<crate::fs_util::ScrubBytes> {
     credential_input_inner(path, stdin).map_err(|error| safe_lifecycle_error(error,
         "credential_input_unavailable", "Cannot read a bounded private credential. Use a private file, stdin or a controlling terminal; never put a key in arguments."))
 }
 
-fn credential_input_inner(path: Option<&Path>, stdin: bool) -> Result<Vec<u8>> {
+fn credential_input_inner(path: Option<&Path>, stdin: bool) -> Result<crate::fs_util::ScrubBytes> {
     if let Some(path) = path {
-        let bytes = admin::read_optional(path, true)?.context("credential file is missing")?;
-        ensure!(bytes.len() <= 4096, "credential exceeds 4096 bytes");
+        let bytes = crate::fs_util::ScrubBytes(
+            admin::read_optional(path, true)?.context("credential file is missing")?,
+        );
+        ensure!(bytes.0.len() <= 4096, "credential exceeds 4096 bytes");
         return Ok(bytes);
     }
     if !stdin {
         return prompt_credential();
     }
-    let mut bytes = Vec::new();
+    let mut bytes = crate::fs_util::ScrubBytes(Vec::new());
     std::io::stdin()
         .lock()
         .take(4097)
-        .read_to_end(&mut bytes)
+        .read_to_end(&mut bytes.0)
         .context("cannot read credential from stdin")?;
-    ensure!(bytes.len() <= 4096, "credential exceeds 4096 bytes");
+    ensure!(bytes.0.len() <= 4096, "credential exceeds 4096 bytes");
     Ok(bytes)
 }
 
-fn prompt_credential() -> Result<Vec<u8>> {
+fn prompt_credential() -> Result<crate::fs_util::ScrubBytes> {
     hidden_line("Hosted API key: paste only the pk_… token and press Enter (nothing will echo): ")
 }
 
 #[cfg(unix)]
-fn hidden_line(prompt: &str) -> Result<Vec<u8>> {
+fn hidden_line(prompt: &str) -> Result<crate::fs_util::ScrubBytes> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,7 +157,7 @@ fn hidden_line(prompt: &str) -> Result<Vec<u8>> {
     );
     terminal.file.write_all(prompt.as_bytes())?;
     terminal.file.flush()?;
-    let mut bytes = Vec::new();
+    let mut bytes = crate::fs_util::ScrubBytes(Vec::new());
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(LifecycleError {
@@ -214,14 +216,14 @@ fn hidden_line(prompt: &str) -> Result<Vec<u8>> {
         if byte[0] == b'\n' {
             break;
         }
-        bytes.push(byte[0]);
-        ensure!(bytes.len() <= 4096, "credential exceeds 4096 bytes");
+        bytes.0.push(byte[0]);
+        ensure!(bytes.0.len() <= 4096, "credential exceeds 4096 bytes");
     }
     Ok(bytes)
 }
 
 #[cfg(not(unix))]
-fn hidden_line(_prompt: &str) -> Result<Vec<u8>> {
+fn hidden_line(_prompt: &str) -> Result<crate::fs_util::ScrubBytes> {
     anyhow::bail!("hidden input requires Unix; use --key-stdin")
 }
 
@@ -532,10 +534,7 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
         config.network.address.is_empty() || !admin_identity_initialized(&config)?,
         "existing account state requires its existing configuration; onboarding never replaces identity/history"
     );
-    let bytes = crate::fs_util::ScrubBytes(credential_input(
-        options.credential_file,
-        options.key_stdin,
-    )?);
+    let bytes = credential_input(options.credential_file, options.key_stdin)?;
     let verified_address = verify(&config, &bytes.0, interactive).await?;
     config.network.address = verified_address;
     // Check the discovered account's writer marker before offering to save.
