@@ -584,7 +584,7 @@ fn validate_sharpen_request(request: &SharpenRequest) -> Result<()> {
         request.guidance.len() <= MAX_GUIDANCE_BYTES
             && request.core_guidance.len() <= MAX_GUIDANCE_BYTES
             && request.rubric.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES
-            && request.sharpen_guidance.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES,
+            && request.sharpen_guidance.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES + 4096,
         "sharpen guidance layer exceeds size bound"
     );
     ensure!(
@@ -620,7 +620,7 @@ fn validate_select_request(request: &SelectRequest) -> Result<()> {
     ensure!(
         request.core_guidance.len() <= MAX_GUIDANCE_BYTES
             && request.rubric.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES
-            && request.select_guidance.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES,
+            && request.select_guidance.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES + 4096,
         "select guidance layer exceeds size bound"
     );
     ensure!(

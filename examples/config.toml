@@ -92,9 +92,30 @@ max_seconds = 120
 [capabilities.answer.preparation]
 while_blocked = true
 retry_uncertain = true # May duplicate remote inference charges.
-max_attempts_per_work = 2 # Or "unbounded": explicitly authorize paced recurring attempts.
+max_attempts_per_work = 2 # 1..=32 (raise when enabling answer_loop), or "unbounded".
 # Replacements for possibly-running same-work inference remain separately bounded.
 # max_uncertain_replacements_per_work = 1 # Requires retry_uncertain = true; 0 disables replacements.
+
+# Optional multi-step Answer preparation (Pitch -> Sharpen -> pairwise Select).
+# Default off: omitted, enabled = false, or stock 1-pitch/0-sharpen preserves
+# exact native single-shot preparation. Test offline first with:
+#   agmi simulate answer --operation <id> --pitch-count 2 --max-sharpen-rounds 1
+# [capabilities.answer.preparation.answer_loop]
+# enabled = false
+# pitch_count = 2                    # 1..=8
+# max_sharpen_rounds = 1             # 0..=6
+# max_calls_per_run = 5              # optional explicit ceiling (1..=32); requires >= 3 when enabled
+# slot_timeout_seconds = 300         # defaults to capabilities.answer.timeouts.model_seconds
+# run_timeout_seconds = 1200         # defaults to min(1800, slot_timeout * derived_max_calls), <= 3600
+# rubric_file = "answer/rubric.md"   # optional private file (<= 16 KiB); defaults to bundled rubric
+# sharpen_guidance_file = "answer/sharpen.md"  # optional private file (<= 16 KiB)
+# select_guidance_file = "answer/select.md"    # optional private file (<= 16 KiB)
+# material_retention_days = 30       # 1..=365; private draft/rationale text redaction TTL
+# material_max_runs = 500            # 10..=10000; retained unredacted run ceiling
+# Optional per-stage model route overrides (inherit capabilities.answer.model when omitted):
+# [capabilities.answer.preparation.answer_loop.pitch_model]
+# [capabilities.answer.preparation.answer_loop.sharpen_model]
+# [capabilities.answer.preparation.answer_loop.select_model]
 
 # New configurations continue distinct fresh work behind unresolved requests.
 # Unbounded participation-first can accumulate remote exposure and nonce

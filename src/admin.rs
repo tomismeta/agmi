@@ -533,6 +533,7 @@ fn defaults() -> Value {
         value["capabilities"][lane]["preparation"]["max_uncertain_replacements_per_work"] =
             json!(1);
     }
+    value["capabilities"]["answer"]["preparation"]["answer_loop"] = Value::Null;
     value
 }
 fn patch_shape() -> Value {
@@ -543,14 +544,38 @@ fn patch_shape() -> Value {
         shape["capabilities"][lane]["schedule"]["queued_job_polling"] =
             json!({"initial_seconds":1,"max_seconds":1});
     }
+    let omp_shape = json!({"profile":null,"agent_dir":null,"provider_discovery_cwd":null,"env":[]});
     for lane in crate::capability::DESCRIPTORS
         .iter()
         .filter(|descriptor| descriptor.model_task.is_some())
         .map(|descriptor| descriptor.id.as_str())
     {
-        shape["capabilities"][lane]["model"]["omp"] =
-            json!({"profile":null,"agent_dir":null,"provider_discovery_cwd":null,"env":[]});
+        shape["capabilities"][lane]["model"]["omp"] = omp_shape.clone();
     }
+    let stage_model_shape = json!({
+        "harness":"hermes",
+        "executable":"hermes",
+        "model":"",
+        "reasoning":"",
+        "hermes_api_url":"",
+        "omp": omp_shape
+    });
+    shape["capabilities"]["answer"]["preparation"]["answer_loop"] = json!({
+        "enabled": false,
+        "pitch_count": 1,
+        "max_sharpen_rounds": 0,
+        "max_calls_per_run": null,
+        "slot_timeout_seconds": null,
+        "run_timeout_seconds": null,
+        "pitch_model": stage_model_shape,
+        "sharpen_model": stage_model_shape,
+        "select_model": stage_model_shape,
+        "rubric_file": null,
+        "sharpen_guidance_file": null,
+        "select_guidance_file": null,
+        "material_retention_days": 30,
+        "material_max_runs": 500
+    });
     shape
 }
 fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mut Vec<Value>) {
@@ -575,7 +600,9 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         Value::Number(_) => "integer",
         Value::Array(_) => "array<string>",
         Value::Null
-            if path.ends_with(".schedule.queued_job_polling") || path.ends_with(".model.omp") =>
+            if path.ends_with(".schedule.queued_job_polling")
+                || path.ends_with(".model.omp")
+                || path == "capabilities.answer.preparation.answer_loop" =>
         {
             "object|null"
         }
@@ -670,6 +697,30 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         );
         setting["description"] = json!(
             "Omp-only native profile, config-relative agent/discovery paths, and explicitly inherited environment variable names; never credential values. Omitted settings use the native default profile and HOME for provider discovery."
+        );
+    }
+    if path == "capabilities.answer.preparation.answer_loop" {
+        setting["properties"] = json!({
+            "enabled":{"type":"boolean","default":false},
+            "pitch_count":{"type":"integer","minimum":1,"maximum":8,"default":1},
+            "max_sharpen_rounds":{"type":"integer","minimum":0,"maximum":6,"default":0},
+            "max_calls_per_run":{"type":["integer","null"],"minimum":1,"maximum":32},
+            "slot_timeout_seconds":{"type":["integer","null"],"minimum":1,"maximum":3600},
+            "run_timeout_seconds":{"type":["integer","null"],"minimum":1,"maximum":3600},
+            "pitch_model":{"type":["object","null"]},
+            "sharpen_model":{"type":["object","null"]},
+            "select_model":{"type":["object","null"]},
+            "rubric_file":{"type":["string","null"]},
+            "sharpen_guidance_file":{"type":["string","null"]},
+            "select_guidance_file":{"type":["string","null"]},
+            "material_retention_days":{"type":"integer","minimum":1,"maximum":365,"default":30},
+            "material_max_runs":{"type":"integer","minimum":10,"maximum":10000,"default":500}
+        });
+        setting["constraint"] = json!(
+            "Optional multi-step Answer preparation (Pitch -> Sharpen -> pairwise Select). Default off; enabled runs require effective max_calls_per_run >= 3 (raise capabilities.answer.preparation.max_attempts_per_work up to 32) and run_timeout_seconds >= slot_timeout_seconds. Stage guidance files are bounded at 16 KiB each."
+        );
+        setting["description"] = json!(
+            "Multi-step Answer preparation policy. Intermediate drafts stay non-dispatchable until a single atomic winner commit; null or enabled=false preserves exact native single-shot preparation."
         );
     }
     settings.push(setting);
@@ -1277,5 +1328,82 @@ mod tests {
             .is_err()
         );
         assert!(guidance_show(&path, "answer", "unknown").is_err());
+    }
+
+    #[test]
+    fn answerloop_patch_and_schema_expose_optional_stage_fields_and_validate_guidance() {
+        let schema = schema();
+        let settings = schema["settings"].as_array().unwrap();
+        let al = settings
+            .iter()
+            .find(|s| s["path"] == "capabilities.answer.preparation.answer_loop")
+            .unwrap();
+        assert_eq!(al["type"], "object|null");
+        assert!(al["default"].is_null());
+        assert_eq!(al["properties"]["pitch_count"]["maximum"], 8);
+        let max_att = settings
+            .iter()
+            .find(|s| s["path"] == "capabilities.answer.preparation.max_attempts_per_work")
+            .unwrap();
+        assert_eq!(max_att["one_of"][0]["maximum"], 32);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let rubric = dir.path().join("rubric.md");
+        fs::write(&rubric, "Compare mechanism, rigor, and constraint fit.").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&rubric, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let config = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let rev = file_revision(&path).unwrap();
+
+        // Unknown field inside answer_loop fails closed.
+        assert!(
+            apply(
+                &path,
+                &rev,
+                br#"{"capabilities":{"answer":{"preparation":{"answer_loop":{"bogus":true}}}}}"#,
+                false,
+            )
+            .is_err()
+        );
+        // Valid enabled AnswerLoop patch with private rubric succeeds.
+        apply(
+            &path,
+            &rev,
+            br#"{"capabilities":{"answer":{"preparation":{"max_attempts_per_work":12,"answer_loop":{"enabled":true,"pitch_count":2,"max_sharpen_rounds":1,"rubric_file":"rubric.md"}}}}}"#,
+            false,
+        )
+        .unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.effective_answer_loop().is_some());
+
+        // Anti-exfiltration: rubric_file cannot target config.toml.
+        let rev2 = file_revision(&path).unwrap();
+        let err = apply(
+            &path,
+            &rev2,
+            br#"{"capabilities":{"answer":{"preparation":{"answer_loop":{"rubric_file":"config.toml"}}}}}"#,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(&err), Some("admin_unsafe_target"));
+
+        // Setting answer_loop = null cleanly disables and removes the table.
+        apply(
+            &path,
+            &rev2,
+            br#"{"capabilities":{"answer":{"preparation":{"answer_loop":null}}}}"#,
+            false,
+        )
+        .unwrap();
+        let disabled = Config::load(&path).unwrap();
+        assert!(disabled.effective_answer_loop().is_none());
     }
 }

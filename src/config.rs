@@ -1853,6 +1853,24 @@ impl Config {
         } else {
             Arc::from(crate::answerloop::BUNDLED_RUBRIC)
         };
+        let sharpen_guidance = if loop_cfg.sharpen_guidance.trim().is_empty() {
+            Arc::from(crate::answerloop::BUNDLED_SHARPEN_GUIDANCE)
+        } else {
+            Arc::from(format!(
+                "{}\n\n{}",
+                crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
+                loop_cfg.sharpen_guidance
+            ))
+        };
+        let select_guidance = if loop_cfg.select_guidance.trim().is_empty() {
+            Arc::from(crate::answerloop::BUNDLED_SELECT_GUIDANCE)
+        } else {
+            Arc::from(format!(
+                "{}\n\n{}",
+                crate::answerloop::BUNDLED_SELECT_GUIDANCE,
+                loop_cfg.select_guidance
+            ))
+        };
         Some(EffectiveAnswerLoop {
             pitch_count: loop_cfg.pitch_count,
             max_sharpen_rounds: loop_cfg.max_sharpen_rounds,
@@ -1863,11 +1881,36 @@ impl Config {
             sharpen_model,
             select_model,
             rubric,
-            sharpen_guidance: Arc::clone(&loop_cfg.sharpen_guidance),
-            select_guidance: Arc::clone(&loop_cfg.select_guidance),
+            sharpen_guidance,
+            select_guidance,
             material_retention_days: loop_cfg.material_retention_days,
             material_max_runs: loop_cfg.material_max_runs,
         })
+    }
+
+    /// Public sanitized route summary for `agmi agents` when AnswerLoop is effective.
+    /// Never exposes private rubric or stage guidance content.
+    pub fn answer_loop_route_summary(&self) -> Option<serde_json::Value> {
+        let eff = self.effective_answer_loop()?;
+        let stage_route = |m: &ModelConfig| {
+            serde_json::json!({
+                "harness": m.harness,
+                "executable": m.executable,
+                "model": m.model,
+                "reasoning": m.reasoning,
+            })
+        };
+        Some(serde_json::json!({
+            "enabled": true,
+            "pitch_count": eff.pitch_count,
+            "max_sharpen_rounds": eff.max_sharpen_rounds,
+            "max_calls_per_run": eff.max_calls_per_run,
+            "stage_routes": {
+                "pitch": stage_route(&eff.pitch_model),
+                "sharpen": stage_route(&eff.sharpen_model),
+                "select": stage_route(&eff.select_model),
+            },
+        }))
     }
 
     pub fn revision(&self) -> Result<String> {

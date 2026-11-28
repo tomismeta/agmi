@@ -1721,14 +1721,22 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             limit,
             follow: false,
         } => Ok(("logs", runtime::events(&config, usize::from(*limit))?)),
-        Command::Agents => Ok((
-            "agents",
-            json!({"routes":LaneId::ALL.into_iter().filter_map(|lane| config.model(lane).map(|model| (lane.as_str(), model))).collect::<std::collections::BTreeMap<_, _>>(),
-                "configuration_state":"desired_saved","runtime_application":"unverified","fence_acknowledged":false,
-                "revision":config.optional_revision()?,"verified":false,
-                "lane_descriptors":agmi::capability::DESCRIPTORS,
-                "note":"Desired routes only; inspect status for effective loaded routes and operations for sourced native reports. Mine has no model or guidance route. No harness, authentication secret or guidance content is inspected."}),
-        )),
+        Command::Agents => {
+            let mut body = json!({
+                "routes": LaneId::ALL.into_iter().filter_map(|lane| config.model(lane).map(|model| (lane.as_str(), model))).collect::<std::collections::BTreeMap<_, _>>(),
+                "configuration_state": "desired_saved",
+                "runtime_application": "unverified",
+                "fence_acknowledged": false,
+                "revision": config.optional_revision()?,
+                "verified": false,
+                "lane_descriptors": agmi::capability::DESCRIPTORS,
+                "note": "Desired routes only; inspect status for effective loaded routes and operations for sourced native reports. Mine has no model or guidance route. No harness, authentication secret or guidance content is inspected.",
+            });
+            if let Some(summary) = config.answer_loop_route_summary() {
+                body["answer_loop"] = summary;
+            }
+            Ok(("agents", body))
+        }
         Command::BuildInfo { .. }
         | Command::Init { .. }
         | Command::Identity { .. }

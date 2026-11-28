@@ -176,6 +176,7 @@ Make the harness and its login available to the service account.
 | Wait or intervene? | `agmi doctor` |
 | Which outcomes are marked unknown? | `agmi operations list --state unknown` |
 | What was recorded for an epoch? | `agmi epoch --work-epoch N` |
+| Preview multi-step AnswerLoop offline? | `agmi simulate answer --operation ID` |
 
 For an automatic wait, confirm the controller is running and check what it
 will retry next. The next eligible time is not a recovery promise. Use

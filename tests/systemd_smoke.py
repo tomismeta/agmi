@@ -590,20 +590,21 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         old_pid = property_value('agmi.service', 'MainPID')
         interrupt(binary, 'disabled')
         assert control() == before
+        target_schema = int(embedded_manifest(binary)['journal_schema'])
         result = cli(binary, 'update')
         if maintenance:
             assert result['update']['status'] == 'migration_complete_stopped'
             assert result['installation']['operation_mode'] == 'maintenance'
             assert result['restoration']['status'] == 'not_needed'
             assert result['restoration']['verified'] is False
-            assert control() == (1, before[1] + 1, before[2])
+            assert control() == (1, before[1] + 1, target_schema)
             assert_intent(binary, True, False, False, 'linked', 'linked')
             assert not record.exists()
             print('PASS plain pinned rerun preserves explicit stopped maintenance and reports its persisted mode', flush=True)
             return
         assert result['update']['status'] == 'updated'
         assert result['restoration']['verified'] is True
-        assert control() == (0, before[1] + 2, before[2])
+        assert control() == (0, before[1] + 2, target_schema)
         assert property_value('agmi.service', 'MainPID') != old_pid
         assert_intent(binary, False, True, True, 'enabled', 'enabled')
         print('PASS one-command authentic marker4 conversion restores running/unpaused intent and identity', flush=True)
@@ -903,7 +904,8 @@ def published_upgrade(binary, old, expected_hash, home):
         completed = cli(binary, *arguments)
         assert completed['migration']['phase'] == 'complete'
         assert completed['restoration']['verified'] is True
-        assert fixture.rows('SELECT version,paused FROM control') == [dict(version=4, paused=1)]
+        target_schema = int(embedded_manifest(binary)['journal_schema'])
+        assert fixture.rows('SELECT version,paused FROM control') == [dict(version=target_schema, paused=1)]
         assert fixture.rows('SELECT * FROM authority') == identity
         assert digest(fixture.config) == hashlib.sha256(preview['candidate_toml'].encode()).hexdigest()
         assert all(path.read_bytes() == value for path, value in private.items())
@@ -932,7 +934,7 @@ def retained_rollback(binary, old, expected_hash, home):
     before = embedded_manifest(old)
     now = embedded_manifest(binary)
     assert before['commit'] == '55fd89710edf4ccacc968a5f2662eac5a11a6704'
-    assert before['journal_schema'] == now['journal_schema'] == '4'
+    assert before['journal_schema'] == '4' and int(now['journal_schema']) >= 4
     # Old readers require exactly the same v1 manifest fields. The capability
     # is announced by a separate command on the same digest-bound executable.
     assert before.keys() == now.keys()

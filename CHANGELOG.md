@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Optional AnswerLoop multi-step Answer preparation (default off):** add `[capabilities.answer.preparation.answer_loop]` for Pitch, Sharpen, and blinded pairwise Select inside the existing Answer lane, backed by pure-Rust deterministic stage policy (`src/answerloop.rs`) and `answerloop_run` / `answerloop_slot` / TTL-redacted `answerloop_material` tables in `state.sqlite3` (journal format 5, additive `4 -> 5` migration preserving all lane controls and anchored gates). Omitted, `enabled = false`, and stock `1/0` configs preserve exact single-shot native parity and revision digests. Intermediate drafts stay non-dispatchable until atomic winner commit with `winner_proof_digest`; disabling durably retires direct and payload-reused origins without affecting already-sent reconciliation.
+- **Offline historical AnswerLoop simulator:** add `agmi simulate answer --operation ID` (read-only against `state.sqlite3`, dry-run preview by default, `--confirm` to run models, `--start-from fresh|submitted`, private `0600` report output, zero MinePOA submission authority) and private AnswerLoop slot/material forensic detail in `agmi recover inspect --operation ID`.
+- **Core hardening and efficiency:** eliminate duplicate status projections and hot-path WAL write churn, harden atomic config/guidance replacement and SQLite integrity, consolidate typed domain contracts, and remove dead code and inline test clutter.
+
 ## 0.3.2
 
 - **Distribution:** prepare the standalone CLI for locked Cargo installs from crates.io. Managed Linux installs and updates still use the verified GitHub Release assets.
