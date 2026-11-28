@@ -1225,7 +1225,11 @@ fn bound_expiry(body: &Value) -> Option<Outcome> {
     })
 }
 
-pub(crate) fn classify_source(kind: LaneId, response: &Response, source: ResponseSource) -> Outcome {
+pub(crate) fn classify_source(
+    kind: LaneId,
+    response: &Response,
+    source: ResponseSource,
+) -> Outcome {
     let body = &response.body;
     let bound_job_expiry =
         kind != LaneId::Mine && source == ResponseSource::BoundJob && response.status == 408;

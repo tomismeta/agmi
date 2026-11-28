@@ -38,10 +38,7 @@ impl InspectionOperation {
     }
 
     fn pollable(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "queued" | "unknown" | "included_pending" | "confirmed"
-        )
+        OperationState::parse(&self.state).is_some_and(OperationState::is_pollable)
     }
 }
 
@@ -283,7 +280,7 @@ impl Store {
             self.reconciliation_schedule(&format!("reconciliation:missing:{}", op.kind.as_str()))?
                 .0,
         );
-        self.poll_floors_with_schedule(config, op, read, decay, schedule)
+        self.poll_floors_with_schedule(config, op, read, decay, schedule, None)
     }
 
     fn poll_floors_with_schedule(
@@ -293,6 +290,7 @@ impl Store {
         read: &Value,
         decay: Option<(i64, i64)>,
         (recent, fair, missing_schedule): (i64, i64, i64),
+        cached_restrictions: Option<&reads::ReadRestrictionCache>,
     ) -> Result<PollFloors> {
         let local = read["local"].as_i64().unwrap_or(0);
         let server = read["server"].as_i64().unwrap_or(0);
@@ -304,8 +302,13 @@ impl Store {
                 } else {
                     Endpoint::Job
                 };
-                let (source, basis, _) =
-                    Self::request_floor_in(&self.db, config, endpoint, Some(remote))?;
+                let (source, basis) = if let Some(cache) = cached_restrictions {
+                    cache.floor(endpoint, Some(remote))?
+                } else {
+                    let (source, basis, _) =
+                        Self::request_floor_in(&self.db, config, endpoint, Some(remote))?;
+                    (source, basis)
+                };
                 let missing = op.txid.is_none()
                     && read["status"] == 404
                     && read["failures"].as_u64().is_some_and(|count| count >= 2);
@@ -432,7 +435,8 @@ impl Store {
         let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
         let mut contexts: [Option<RemoteWorkContext>; LaneId::COUNT] =
             std::array::from_fn(|_| None);
-        // Preload lane schedules, operations/evidence, and live poll reads for the whole page.
+        // Preload lane schedules, read restrictions, operations/evidence, and live poll reads for the whole page.
+        let restrictions = reads::ReadRestrictionCache::load(&self.db, config)?;
         let mut schedules = [(0_i64, 0_i64, 0_i64); LaneId::COUNT];
         for (index, lane) in LaneId::ALL.into_iter().enumerate() {
             schedules[index] = (
@@ -621,7 +625,8 @@ impl Store {
                 }
                 _ => Value::Null,
             };
-            let decay = if matches!(op.state.as_str(), "queued" | "unknown")
+            let parsed_state = OperationState::parse(&op.state);
+            let decay = if parsed_state.is_some_and(OperationState::is_decay_candidate)
                 && op.job_id.is_some()
                 && op.txid.is_none()
             {
@@ -632,27 +637,19 @@ impl Store {
             } else {
                 None
             };
-            let poll =
-                self.poll_floors_with_schedule(config, op, &read, decay, schedules[index])?;
+            let poll = self.poll_floors_with_schedule(
+                config,
+                op,
+                &read,
+                decay,
+                schedules[index],
+                Some(&restrictions),
+            )?;
             let floors = poll.projection();
             let next = (key.is_some() && op.pollable()).then_some(poll.gate);
-            let reason = if matches!(
-                op.state.as_str(),
-                "completed"
-                    | "final"
-                    | "rejected"
-                    | "refused"
-                    | "expired"
-                    | "stale"
-                    | "discarded"
-                    | "abstained"
-                    | "locally_rejected"
-                    | "prelaunch_failed"
-                    | "abandoned_model"
-                    | "superseded_model_unknown"
-            ) {
+            let reason = if parsed_state.is_some_and(OperationState::is_terminal) {
                 "terminal_evidence"
-            } else if op.state == "model_unknown" {
+            } else if parsed_state == Some(OperationState::ModelUnknown) {
                 "model_uncertain"
             } else if key.is_none() {
                 "no_safe_binding"

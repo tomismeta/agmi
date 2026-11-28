@@ -883,7 +883,86 @@ impl Store {
         }
         Ok(())
     }
+}
 
+fn parse_restriction_basis(raw: &str) -> Option<&'static str> {
+    match raw {
+        "server_retry_after" => Some("server_retry_after"),
+        "local_unscoped_429_cooldown" => Some("local_unscoped_429_cooldown"),
+        "retained_legacy_floor" => Some("retained_legacy_floor"),
+        _ => None,
+    }
+}
+
+/// Preloaded read-class restriction floors for one authority/origin so paged
+/// operation inspection avoids per-row SQL and URL-parsing overhead.
+pub(super) struct ReadRestrictionCache {
+    account_authenticated: Option<(i64, Option<&'static str>)>,
+    resources: std::collections::HashMap<String, (i64, Option<&'static str>)>,
+}
+
+impl ReadRestrictionCache {
+    pub(super) fn load(db: &Connection, config: &Config) -> Result<Self> {
+        let origin = reqwest::Url::parse(&config.network.base_url)?
+            .origin()
+            .ascii_serialization();
+        let authority = format!("{}\n{}", config.network.chain, config.network.address);
+        let mut account_authenticated: Option<(i64, Option<&'static str>)> = None;
+        let mut resources: std::collections::HashMap<String, (i64, Option<&'static str>)> =
+            std::collections::HashMap::new();
+        let mut stmt = db.prepare(
+            "SELECT scope,target,not_before,basis FROM request_restrictions
+             WHERE authority=?1 AND origin=?2 AND read_class=1
+               AND scope IN ('account_authenticated','resource')",
+        )?;
+        let mut rows = stmt.query(params![authority, origin])?;
+        while let Some(r) = rows.next()? {
+            let scope = r.get_ref(0)?.as_str()?;
+            let not_before: i64 = r.get(2)?;
+            let basis = parse_restriction_basis(r.get_ref(3)?.as_str()?);
+            if scope == "account_authenticated" {
+                if account_authenticated.is_none_or(|(cur, _)| not_before > cur) {
+                    account_authenticated = Some((not_before, basis));
+                }
+            } else {
+                let target: String = r.get(1)?;
+                match resources.get(&target) {
+                    Some((cur, _)) if *cur >= not_before => {}
+                    _ => {
+                        resources.insert(target, (not_before, basis));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            account_authenticated,
+            resources,
+        })
+    }
+
+    pub(super) fn floor(
+        &self,
+        endpoint: Endpoint,
+        resource: Option<&str>,
+    ) -> Result<(i64, Option<&'static str>)> {
+        debug_assert!(
+            matches!(endpoint, Endpoint::Job | Endpoint::Receipt),
+            "ReadRestrictionCache only covers authenticated job/receipt reads"
+        );
+        let mut best = self.account_authenticated;
+        if let Some(raw) = resource {
+            let target = resource_target(endpoint, raw)?;
+            if let Some(&(not_before, basis)) = self.resources.get(&target)
+                && best.is_none_or(|(cur, _)| not_before > cur)
+            {
+                best = Some((not_before, basis));
+            }
+        }
+        Ok(best.unwrap_or((0, None)))
+    }
+}
+
+impl Store {
     pub(super) fn request_floor_in(
         db: &Connection,
         config: &Config,
@@ -928,12 +1007,7 @@ impl Store {
                     matches!(endpoint, Endpoint::Answer | Endpoint::Grade)
                 ],
                 |r| {
-                    let basis = match r.get_ref(1)?.as_str()? {
-                        "server_retry_after" => Some("server_retry_after"),
-                        "local_unscoped_429_cooldown" => Some("local_unscoped_429_cooldown"),
-                        "retained_legacy_floor" => Some("retained_legacy_floor"),
-                        _ => None,
-                    };
+                    let basis = parse_restriction_basis(r.get_ref(1)?.as_str()?);
                     Ok((r.get(0)?, basis, r.get(2)?))
                 },
             )

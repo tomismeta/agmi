@@ -36,10 +36,12 @@ mod projection;
 pub(crate) use projection::{JudgeInventory, judge_inventory};
 mod reads;
 mod schema;
+pub(crate) mod state;
 pub(crate) use reads::{
     DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey, ReconciliationPass,
 };
 use schema::initialize_schema;
+pub(crate) use state::OperationState;
 #[cfg(test)]
 mod answerloop_tests;
 #[cfg(test)]
