@@ -2735,3 +2735,45 @@ fn compact_diagnostics_bounds_adversarial_lists_without_reclassifying_health() {
             .contains("must-not-appear")
     );
 }
+
+#[test]
+fn compact_diagnostics_preserves_canonical_work_fields_and_strips_private_extras() {
+    use serde_json::json;
+
+    let mut report = json!({
+        "healthy": true,
+        "work": {
+            "judge": {
+                "automatic_step": {
+                    "state": "waiting",
+                    "target": "reconciliation",
+                    "reason": "poll_outcome_unknown",
+                    "not_before": 1_700_000_000,
+                    "operation_id": 42,
+                    "condition": "poll_outcome_unknown",
+                    "private_extra": "must-strip"
+                },
+                "findings": {
+                    "items": [{
+                        "target": "reconciliation",
+                        "state": "unknown",
+                        "reason": "bound_reconciliation_pending",
+                        "dependency": "judge_claim",
+                        "operation_id": 42,
+                        "binding_revision": 7,
+                        "http_status": 404,
+                        "not_before": 1_700_000_000,
+                        "private_extra": "must-strip"
+                    }]
+                }
+            }
+        }
+    });
+    agmi::health::compact_diagnostics(&mut report);
+    let step = &report["work"]["judge"]["automatic_step"];
+    assert_eq!(step["condition"], "poll_outcome_unknown");
+    assert!(step.get("private_extra").is_none());
+    let finding = &report["work"]["judge"]["findings"]["items"][0];
+    assert_eq!(finding["binding_revision"], 7);
+    assert!(finding.get("private_extra").is_none());
+}

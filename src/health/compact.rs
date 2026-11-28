@@ -150,6 +150,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                     &[
                         "action",
                         "state",
+                        "condition",
                         "reason",
                         "target",
                         "not_before",
@@ -176,6 +177,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                             "state",
                             "reason",
                             "dependency",
+                            "binding_revision",
                             "http_status",
                             "observed_at",
                             "not_before",
@@ -1109,6 +1111,18 @@ pub fn compact_diagnostics(data: &mut Value) {
                     "required_missing_observation",
                 ] {
                     work_lane.remove(drop_key);
+                }
+                if let Some(recovery) = work_lane
+                    .get_mut("background_recovery")
+                    .and_then(Value::as_object_mut)
+                {
+                    for drop_key in [
+                        "next_observation",
+                        "missing_observation",
+                        "required_missing_observation",
+                    ] {
+                        recovery.remove(drop_key);
+                    }
                 }
             }
         }
