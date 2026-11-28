@@ -1,0 +1,1152 @@
+//! Upgrade input canonicalization, ownership validation, and update payload checks.
+use super::*;
+
+pub(super) fn repair_unavailable(error: anyhow::Error) -> anyhow::Error {
+    let mut restoration = repair_restoration("canonical_installation_unverified");
+    restoration["runtime"] = json!("unknown");
+    restoration["failure_code"] = json!("preflight_failed");
+    error.context(RepairRuntimeError {
+        code: "repair_runtime_unavailable",
+        restoration,
+        report: None,
+    })
+}
+
+pub(super) fn account_owned(path: &Path) -> Result<()> {
+    account_owned_metadata(&fs::metadata(path)?)
+}
+
+pub(super) fn account_owned_metadata(metadata: &fs::Metadata) -> Result<()> {
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.permissions().mode() & 0o022 == 0,
+        "installation path is not exclusively account-owned"
+    );
+    Ok(())
+}
+
+pub(super) fn account_owned_ancestors(path: &Path, home: &Path) -> Result<()> {
+    ensure!(
+        path.starts_with(home),
+        "installation path leaves account home"
+    );
+    for ancestor in path.ancestors() {
+        account_owned(ancestor)?;
+        if ancestor == home {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("installation path has no account home")
+}
+
+pub(super) fn validate_update_payload(payload: &Value) -> Result<()> {
+    ensure!(payload.is_object(), "invalid target update payload");
+    ensure!(
+        matches!(
+            payload["phase"].as_str(),
+            Some(
+                "prepared"
+                    | "quiescing"
+                    | "converting"
+                    | "runtime_ready"
+                    | "restoring"
+                    | "complete"
+            )
+        ),
+        "unsupported update phase"
+    );
+    for key in [
+        "runtime",
+        "timer",
+        "conversion",
+        "explicit_maintenance",
+        "decision",
+        "pause_pending",
+    ] {
+        ensure!(payload[key].is_boolean(), "missing update intent flag");
+    }
+    for key in ["paused", "original_pause"] {
+        ensure!(
+            payload
+                .get(key)
+                .is_some_and(|v| v.is_null() || v.is_boolean()),
+            "invalid update pause intent"
+        );
+    }
+    ensure!(
+        payload["generation"].is_null() || payload["generation"].as_i64().is_some_and(|v| v >= 0),
+        "invalid update control generation"
+    );
+    ensure!(
+        payload["database_id"].is_null()
+            || payload["database_id"]
+                .as_str()
+                .is_some_and(|id| hex(id, 32)),
+        "invalid update database identity"
+    );
+    ensure!(
+        payload["inputs"].as_str().is_some_and(|hash| hex(hash, 64)),
+        "missing update input identity"
+    );
+    ensure!(
+        matches!(
+            payload["authorization"].as_str(),
+            Some("preserving" | "explicit")
+        ),
+        "unknown update authorization"
+    );
+    ensure!(
+        payload["enablement"]
+            .as_array()
+            .is_some_and(|values| values.len() == 3
+                && values.iter().all(|v| matches!(
+                    v.as_str(),
+                    Some(
+                        "enabled"
+                            | "enabled-runtime"
+                            | "disabled"
+                            | "static"
+                            | "indirect"
+                            | "linked"
+                            | "linked-runtime"
+                    )
+                ))),
+        "invalid boot intent"
+    );
+    ensure!(
+        payload["definitions"].as_array().is_some_and(|values| {
+            values.len() == UNITS.len()
+                && values.iter().all(|v| {
+                    v.is_null() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 4096)
+                })
+        }),
+        "invalid captured unit definitions"
+    );
+    ensure!(
+        payload["boot"].as_str().is_some_and(
+            |v| v.len() == 36 && v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        ),
+        "invalid captured boot identity"
+    );
+    ensure!(
+        payload.get("resume").is_some_and(|v| v.is_null()
+            || (v["generation"].as_i64().is_some_and(|g| g >= 0)
+                && v["paused"].is_boolean()
+                && v["desired"].is_boolean())),
+        "invalid conditional resume transition"
+    );
+    ensure!(
+        payload["token"].is_null()
+            || payload["token"].as_str().is_some_and(|v| v
+                .strip_prefix("agmi.atomic-migration.v1:")
+                .is_some_and(|v| hex(v, 64))),
+        "invalid pinned migration token"
+    );
+    if matches!(
+        payload["phase"].as_str(),
+        Some("runtime_ready" | "restoring" | "complete")
+    ) {
+        ensure!(
+            payload["revision"].as_str().is_some_and(|v| hex(v, 64)),
+            "missing approved runtime revision"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn boot_identity() -> Result<String> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let boot = boot.trim();
+    ensure!(
+        boot.len() == 36 && boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+        "boot identity unavailable"
+    );
+    Ok(boot.to_owned())
+}
+
+// Hash only local inputs; never retain configuration or guidance bodies.
+pub(super) fn upgrade_inputs(config: &Path) -> Result<String> {
+    fn answer_loop_effective(root: &toml::Value) -> bool {
+        let Some(al) = root
+            .get("capabilities")
+            .and_then(|v| v.get("answer"))
+            .and_then(|v| v.get("preparation"))
+            .and_then(|v| v.get("answer_loop"))
+            .and_then(toml::Value::as_table)
+        else {
+            return false;
+        };
+        if !al
+            .get("enabled")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let pitches = al
+            .get("pitch_count")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(1);
+        let sharpen = al
+            .get("max_sharpen_rounds")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        let has_overrides = [
+            "pitch_model",
+            "sharpen_model",
+            "select_model",
+            "rubric_file",
+            "sharpen_guidance_file",
+            "select_guidance_file",
+        ]
+        .iter()
+        .any(|k| al.contains_key(*k));
+        pitches > 1 || sharpen > 0 || has_overrides
+    }
+    fn guidance(
+        value: &toml::Value,
+        base: &Path,
+        include_answer_loop: bool,
+        hash: &mut Sha256,
+    ) -> Result<()> {
+        if let Some(table) = value.as_table() {
+            for (key, value) in table {
+                let is_base = matches!(key.as_str(), "guidance_file" | "core_guidance_file");
+                let is_al = include_answer_loop
+                    && matches!(
+                        key.as_str(),
+                        "rubric_file" | "sharpen_guidance_file" | "select_guidance_file"
+                    );
+                if is_base || is_al {
+                    let path = value.as_str().context("invalid guidance path")?;
+                    let path = base.join(path);
+                    hash.update(path.as_os_str().as_bytes());
+                    hash.update(digest_cancellable(regular(&path)?, false)?.as_bytes());
+                } else {
+                    guidance(value, base, include_answer_loop, hash)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let bytes = fs::read(config)?;
+    ensure!(bytes.len() <= 65536, "configuration exceeds bound");
+    let value: toml::Value = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    let mut hash = Sha256::new();
+    hash.update(&bytes);
+    let include_al = answer_loop_effective(&value);
+    guidance(
+        &value,
+        config.parent().context("missing config parent")?,
+        include_al,
+        &mut hash,
+    )?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+impl Installation {
+    pub(super) fn persist_transaction(&self) -> Result<()> {
+        ensure!(
+            update_state::read(&self.root)?.is_some_and(|saved| self
+                .transaction
+                .as_ref()
+                .is_some_and(|record| saved.header.nonce == record.header.nonce)),
+            "update record disappeared or was replaced"
+        );
+        update_state::save(
+            &self.root,
+            self.transaction
+                .as_ref()
+                .context("missing update transaction")?,
+        )
+    }
+    pub(super) fn transaction_phase(&mut self, phase: &str) -> Result<()> {
+        self.transaction
+            .as_mut()
+            .context("missing update transaction")?
+            .payload["phase"] = json!(phase);
+        self.persist_transaction()
+    }
+    pub(super) fn observed_restoration(&mut self, status: &str, verified: bool) {
+        let runtime = self.repair_runtime_state(false).ok();
+        let timer = self
+            .property("agmi-health.timer", "ActiveState", false)
+            .ok();
+        let pause = migration::inspect_upgrade(&self.config).ok();
+        self.restoration = json!({"status":status,
+            "runtime":match runtime.as_deref() { Some("active") => "running", Some("inactive" | "failed") => "stopped", _ => "unknown" },
+            "timer":match timer.as_deref() { Some("active") => "active", Some("inactive" | "failed") => "stopped", _ => "unknown" },
+            "pause_state":match pause { Some(i) => match i.paused { Some(true) => "paused", Some(false) => "unpaused", None => "absent" }, None => "unknown" },
+            "verified":verified});
+    }
+    pub(super) fn verify_transaction_inputs(&self) -> Result<()> {
+        let record = self
+            .transaction
+            .as_ref()
+            .context("missing update transaction")?;
+        ensure!(
+            upgrade_inputs(&self.config)?
+                == record.payload["inputs"]
+                    .as_str()
+                    .context("missing input identity")?,
+            "configuration or guidance changed during update"
+        );
+        let observed = migration::inspect_upgrade(&self.config)?;
+        ensure!(
+            serde_json::to_value(&observed.database_id)? == record.payload["database_id"],
+            "database identity changed during update"
+        );
+        ensure!(
+            observed
+                .dispatch_sequence
+                .zip(record.payload["dispatch_sequence"].as_i64())
+                .is_none_or(|(actual, before)| actual >= before),
+            "dispatch authority regressed during update"
+        );
+        ensure!(
+            serde_json::to_value(observed.generation)? == record.payload["generation"]
+                && serde_json::to_value(observed.paused)? == record.payload["paused"],
+            "control intent changed during update"
+        );
+        Ok(())
+    }
+    pub(super) fn recover_update_definitions(
+        &self,
+        verified_selected: Option<&Path>,
+    ) -> Result<()> {
+        let Some(record) = update_state::read(&self.root)? else {
+            return Ok(());
+        };
+        if record.header.payload_format != 1 || record.payload["phase"] != "quiescing" {
+            return Ok(());
+        }
+        validate_update_payload(&record.payload)?;
+        if verified_selected != Some(Path::new(&record.header.source)) {
+            validate_release_metadata(
+                &self.root.join(&record.header.source),
+                &record.header.source,
+                true,
+            )?;
+        }
+        for (index, (unit, _, _)) in UNITS.iter().enumerate() {
+            let Some(target) = record.payload["definitions"][index].as_str() else {
+                continue;
+            };
+            let resolved = fs::canonicalize(self.units.join(target))?;
+            ensure!(
+                resolved == fs::canonicalize(self.root.join(&record.header.source).join(unit))?
+                    || resolved
+                        == fs::canonicalize(self.root.join(&record.header.target).join(unit))?,
+                "captured definition is outside the pinned releases"
+            );
+            let definition = self.units.join(unit);
+            match fs::symlink_metadata(&definition) {
+                Ok(metadata) => ensure!(
+                    metadata.file_type().is_symlink()
+                        && fs::read_link(&definition)? == Path::new(target),
+                    "unit definition changed during interrupted disable"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    symlink(target, &definition)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        sync_directory(&self.units)?;
+        self.control(&["daemon-reload"])
+    }
+    pub(super) fn capture_transaction(&mut self, id: &str, request: &Request<'_>) -> Result<()> {
+        let intent = self.repair_intent().inspect_err(|_| {
+            self.failure = "service_state_unavailable";
+        })?;
+        self.loaded(
+            fs::read_link(self.root.join("current"))?
+                .to_str()
+                .context("invalid selected release")?,
+        )?;
+        self.repair_loaded(true)?;
+        let inspection = self
+            .inspection
+            .as_ref()
+            .context("missing source inspection")?;
+        let source = fs::read_link(self.root.join("current"))?
+            .to_str()
+            .context("invalid source release")?
+            .to_owned();
+        validate_release_metadata(&self.root.join(&source), &source, true)?;
+        if intent.runtime == "active" {
+            self.repair_runtime_identity(&source, true)?;
+        }
+        let definitions = serde_json::to_value(self.definition_targets()?)?;
+        let embedded = manifest_output(&self.root.join(id).join("agmi"))?;
+        let mut random = [0u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let nonce = format!("{:x}", Sha256::digest(random));
+        let maintenance = request.migrate && self.maintenance();
+        self.transaction = Some(Record {
+            header: Header {
+                format: 1,
+                protocol: 1,
+                nonce,
+                root: fs::canonicalize(&self.root)?,
+                config: fs::canonicalize(&self.config)?,
+                source,
+                target: id.to_owned(),
+                digest: id[2..].to_owned(),
+                embedded_sha256: format!("{:x}", Sha256::digest(embedded.as_bytes())),
+                payload_format: 1,
+            },
+            cancelled: false,
+            payload: json!({"phase":"prepared","runtime":intent.runtime == "active" && !request.stopped && !maintenance,
+                "timer":intent.timer == "active" && !request.stopped && !maintenance,
+                "enablement":intent.enablement,"definitions":definitions,"boot":boot_identity()?,"original_pause":inspection.paused,
+                "paused":inspection.paused,"generation":inspection.generation,"database_id":inspection.database_id,
+                "dispatch_sequence":inspection.dispatch_sequence,"inputs":upgrade_inputs(&self.config)?,
+                "conversion":self.maintenance(),"explicit_maintenance":maintenance,
+                "authorization":if self.automatic || (inspection.kind == UpgradeKind::Pending && request.proposal.is_none()) { "preserving" } else { "explicit" },
+                "token":inspection.pending.as_ref().and_then(|p| p["token"].as_str()),
+                "decision":false,"pause_pending":false,"resume":null}),
+        });
+        update_state::save(&self.root, self.transaction.as_ref().unwrap())?;
+        self.restoration["status"] = json!("pending");
+        Ok(())
+    }
+    pub(super) fn pause_transaction(&mut self) -> Result<()> {
+        let inspection = migration::inspect_upgrade(&self.config)?;
+        let record = self
+            .transaction
+            .as_ref()
+            .context("missing update transaction")?;
+        if record.payload["pause_pending"] == true {
+            let before = record.payload["generation"]
+                .as_i64()
+                .context("missing source generation")?;
+            if inspection.paused == Some(false) && inspection.generation == Some(before) {
+                self.verify_transaction_inputs()?;
+                self.transaction.as_mut().unwrap().payload["pause_pending"] = json!(false);
+                self.persist_transaction()?;
+                return self.pause_transaction();
+            }
+            ensure!(
+                inspection.paused == Some(true)
+                    && inspection.generation == before.checked_add(1)
+                    && serde_json::to_value(&inspection.database_id)?
+                        == record.payload["database_id"],
+                "interrupted source pause has no exact owned post-state"
+            );
+        } else {
+            self.verify_transaction_inputs()?;
+            if inspection.kind == UpgradeKind::Pending
+                || inspection.journal_format.is_none_or(|v| v < 3)
+                || inspection.paused != Some(false)
+            {
+                return Ok(());
+            }
+            ensure!(
+                inspection.generation.is_some() && inspection.database_id.is_some(),
+                "source pause lacks continuity evidence"
+            );
+            self.transaction.as_mut().unwrap().payload["pause_pending"] = json!(true);
+            self.persist_transaction()?;
+            let record = self.transaction.as_ref().unwrap();
+            let release = self.root.join(&record.header.source);
+            validate_release_metadata(&release, &record.header.source, true)?;
+            let mut command = Command::new(release.join("agmi"));
+            command
+                .arg("--config")
+                .arg(&self.config)
+                .args(["--json", "pause"]);
+            self.lock
+                .as_ref()
+                .context("missing update lease")?
+                .inherit(&mut command, &record.header.nonce)?;
+            let output = capture(&mut command, true)?;
+            ensure!(
+                output.status.success(),
+                "retained runtime could not persist pause"
+            );
+            let after = migration::inspect_upgrade(&self.config)?;
+            ensure!(
+                after.paused == Some(true)
+                    && after.generation
+                        == inspection
+                            .generation
+                            .and_then(|generation| generation.checked_add(1))
+                    && after.database_id == inspection.database_id,
+                "source pause did not produce its exact expected transition"
+            );
+            return self.pause_transaction();
+        }
+        let record = self.transaction.as_mut().unwrap();
+        record.payload["pause_pending"] = json!(false);
+        record.payload["paused"] = json!(inspection.paused);
+        record.payload["generation"] = json!(inspection.generation);
+        self.persist_transaction()
+    }
+    pub(super) fn config_only_complete(
+        &self,
+        inspection: &migration::UpgradeInspection,
+    ) -> Result<bool> {
+        let record = self.transaction.as_ref().context("missing transaction")?;
+        Ok(inspection.kind == UpgradeKind::Compatible
+            && inspection.journal_format.is_none()
+            && record.payload["database_id"].is_null()
+            && record.payload["token"].is_string()
+            && inspection.source_sha256 == record.payload["candidate_sha256"]
+            && crate::config::Config::load(&self.config)?.revision()?
+                == record.payload["candidate_revision"])
+    }
+    pub(super) fn convert_transaction(&mut self, id: &str, request: &Request<'_>) -> Result<bool> {
+        self.phase = "migration";
+        self.failure = "migration_conflict";
+        let inspection = migration::inspect_upgrade(&self.config)?;
+        let record = self.transaction.as_ref().context("missing transaction")?;
+        let token = record.payload["token"].as_str().map(str::to_owned);
+        if record.payload["decision"] == true && request.proposal.is_none() {
+            self.migration = json!({"phase":"decision_required","release_id":id,"token":token,
+                "approval_required":true,"participation_resumed":false,"decision_reason":record.payload["decision_reason"],"target_journal_format":CURRENT_JOURNAL_FORMAT});
+            self.failure = "decision_required";
+            return Ok(false);
+        }
+        let sealed = migration::status(&inspection.state_dir)?;
+        let completed = if inspection.kind == UpgradeKind::Pending {
+            let sealed_token = sealed["token"].as_str().context("missing sealed token")?;
+            ensure!(
+                token.as_deref().is_none_or(|token| token == sealed_token),
+                "canonical seal differs from update authorization"
+            );
+            migration::resume(&self.config, &inspection.state_dir, sealed_token)?
+        } else if inspection.kind == UpgradeKind::Compatible {
+            if let Some(token) = token {
+                if inspection.journal_format.is_none() {
+                    ensure!(
+                        self.config_only_complete(&inspection)?,
+                        "config-only conversion completion cannot be proven"
+                    );
+                    json!({"phase":"complete","branch":"config_only","token":token})
+                } else {
+                    ensure!(
+                        sealed["token"] == token && sealed["phase"] == "complete",
+                        "conversion completion cannot be proven"
+                    );
+                    if record.cancelled {
+                        sealed.clone()
+                    } else {
+                        migration::resume(&self.config, &inspection.state_dir, &token)?
+                    }
+                }
+            } else {
+                anyhow::bail!("conversion completion lacks exact recorded approval")
+            }
+        } else {
+            self.verify_transaction_inputs()?;
+            let preserving = record.payload["authorization"] == "preserving";
+            if preserving
+                && let migration::AutomaticUpgrade::DecisionRequired(reason) =
+                    migration::automatic_upgrade(&self.config)?
+            {
+                let record = self.transaction.as_mut().unwrap();
+                record.payload["authorization"] = json!("explicit");
+                record.payload["decision"] = json!(true);
+                record.payload["decision_reason"] = json!(reason);
+                self.persist_transaction()?;
+                self.migration = json!({"phase":"decision_required","release_id":id,"approval_required":true,
+                    "participation_resumed":false,"decision_reason":reason,"target_journal_format":CURRENT_JOURNAL_FORMAT});
+                self.failure = "decision_required";
+                return Ok(false);
+            }
+            let preview = if preserving {
+                migration::automatic_preview(&self.config)?
+            } else {
+                migration::preview(&self.config, &self.proposal)?
+            };
+            let preview_token = preview["token"]
+                .as_str()
+                .context("missing canonical token")?;
+            if let Some(token) = token.as_deref() {
+                ensure!(token == preview_token, "approved migration inputs changed");
+            }
+            if !preserving
+                && (request.expected_token != Some(preview_token)
+                    || (preview["risk_change_required"] == true
+                        && request.accept_risk_change != Some(preview_token)))
+            {
+                ensure!(
+                    request
+                        .expected_token
+                        .is_none_or(|token| token == preview_token),
+                    "approval token differs from exact preview"
+                );
+                let record = self.transaction.as_mut().unwrap();
+                record.payload["token"] = json!(preview_token);
+                record.payload["decision"] = json!(true);
+                self.persist_transaction()?;
+                self.migration = json!({"phase":"decision_required","release_id":id,"token":preview_token,
+                    "approval_required":true,"risk_change_required":preview["risk_change_required"],"participation_resumed":false,
+                    "target_journal_format":CURRENT_JOURNAL_FORMAT});
+                self.preview = Some(preview);
+                self.failure = "decision_required";
+                return Ok(false);
+            }
+            self.transaction.as_mut().unwrap().payload["token"] = json!(preview_token);
+            self.transaction.as_mut().unwrap().payload["decision"] = json!(false);
+            self.transaction.as_mut().unwrap().payload["candidate_sha256"] =
+                preview["seal"]["candidate_sha256"].clone();
+            self.transaction.as_mut().unwrap().payload["candidate_revision"] =
+                preview["seal"]["effective_revision"].clone();
+            self.persist_transaction()?;
+            migration::apply(
+                &self.config,
+                &preview["request"],
+                preview_token,
+                request.accept_risk_change,
+            )?
+        };
+        ensure!(
+            completed["recovery_prerequisite"].is_null(),
+            "canonical authority prerequisite blocks activation"
+        );
+        let after = migration::inspect_upgrade(&self.config)?;
+        if after.kind != UpgradeKind::Compatible {
+            ensure!(
+                !self.transaction.as_ref().unwrap().cancelled,
+                "cancelled historical recovery requires a new conversion decision"
+            );
+            // Historical completed seals may require a distinct current conversion.
+            ensure!(
+                completed["further_migration_required"] == true,
+                "conversion remains incomplete"
+            );
+            self.transaction.as_mut().unwrap().payload["token"] = Value::Null;
+            self.transaction.as_mut().unwrap().payload["inputs"] =
+                json!(upgrade_inputs(&self.config)?);
+            self.transaction.as_mut().unwrap().payload["paused"] = json!(after.paused);
+            self.transaction.as_mut().unwrap().payload["generation"] = json!(after.generation);
+            self.persist_transaction()?;
+            return self.convert_transaction(id, request);
+        }
+        let record = self.transaction.as_mut().unwrap();
+        record.payload["inputs"] = json!(upgrade_inputs(&self.config)?);
+        record.payload["paused"] = json!(after.paused);
+        record.payload["generation"] = json!(after.generation);
+        record.payload["database_id"] = json!(after.database_id);
+        record.payload["revision"] = json!(crate::config::Config::load(&self.config)?.revision()?);
+        self.migration = json!({"phase":"complete","release_id":id,"token":completed["token"],
+            "target_journal_format":CURRENT_JOURNAL_FORMAT,"participation_resumed":false,
+            "paused":after.paused,"generation":after.generation,"pending":false});
+        self.transaction_phase("runtime_ready")?;
+        Ok(true)
+    }
+
+    pub(super) fn verify_update_runtime(&self, id: &str, revision: &str) -> Result<()> {
+        for _ in 0..100 {
+            checkpoint()?;
+            ensure!(
+                self.repair_runtime_state(true)? == "active",
+                "requested runtime did not remain active"
+            );
+            if self.repair_runtime_identity(id, true).is_err() {
+                // Type=simple may acknowledge the fork before its exec. Never
+                // accept that process until both executable and policy agree.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let pid = self
+                .property("agmi.service", "MainPID", true)?
+                .parse::<u32>()?;
+            let invocation = self.property("agmi.service", "InvocationID", true)?;
+            ensure!(
+                hex(&invocation, 32),
+                "runtime invocation identity unavailable"
+            );
+            let config = crate::config::Config::load(&self.config)?;
+            ensure!(
+                config.revision()? == revision,
+                "effective configuration changed"
+            );
+            let status = crate::runtime::status_evidence(&config)?;
+            let effective = &status["effective_runtime"];
+            if effective["policy"]["process"]["pid"].as_u64() == Some(u64::from(pid))
+                && effective["policy"]["process"]["invocation_id"] == invocation
+                && effective["revision"] == revision
+                && effective["reload_blocked"] == false
+            {
+                ensure!(
+                    self.property("agmi.service", "InvocationID", true)? == invocation
+                        && self.property("agmi.service", "MainPID", true)? == pid.to_string(),
+                    "runtime invocation changed"
+                );
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        anyhow::bail!("current invocation has not published the approved effective policy")
+    }
+    pub(super) fn restoration_enablement(
+        payload: &Value,
+        index: usize,
+        same_boot: bool,
+    ) -> Result<&str> {
+        let before = payload["enablement"][index]
+            .as_str()
+            .context("missing boot intent")?;
+        Ok(if before == "enabled-runtime" && !same_boot {
+            "disabled"
+        } else {
+            before
+        })
+    }
+    // Completed prior-boot work verifies durable state, not old transient activity.
+    pub(super) fn verify_restored_transaction(&self, id: &str) -> Result<bool> {
+        let record = self
+            .transaction
+            .as_ref()
+            .context("missing update transaction")?;
+        let revision = record.payload["revision"]
+            .as_str()
+            .context("missing ready revision")?;
+        ensure!(
+            fs::read_link(self.root.join("current"))? == Path::new(id),
+            "selected target changed"
+        );
+        self.loaded(id)?;
+        self.repair_loaded(true)?;
+        ensure!(
+            crate::config::Config::load(&self.config)?.revision()? == revision,
+            "configuration changed during restoration"
+        );
+        let same_boot = record.payload["boot"] == boot_identity()?;
+        let runtime = record.payload["runtime"] == true;
+        let timer = record.payload["timer"] == true;
+        let completed_after_boot = record.payload["phase"] == "complete"
+            && !same_boot
+            && record.payload["explicit_maintenance"] != true;
+        let actual_runtime = self.repair_runtime_state(true)? == "active";
+        ensure!(
+            completed_after_boot || actual_runtime == runtime,
+            "runtime intent was not restored"
+        );
+        if actual_runtime {
+            self.verify_update_runtime(id, revision)?;
+        }
+        let actual_timer = self.active("agmi-health.timer")?;
+        ensure!(
+            completed_after_boot || actual_timer == timer,
+            "timer intent was not restored"
+        );
+        if record.payload["explicit_maintenance"] == true {
+            self.verify_autostart_disabled()?;
+        } else {
+            for (index, unit) in [(0, "agmi.service"), (2, "agmi-health.timer")] {
+                let desired = Self::restoration_enablement(&record.payload, index, same_boot)?;
+                let actual = self.property(unit, "UnitFileState", true)?;
+                ensure!(
+                    actual == desired
+                        || (!matches!(desired, "enabled" | "enabled-runtime")
+                            && matches!(
+                                actual.as_str(),
+                                "disabled" | "linked" | "linked-runtime" | "static" | "indirect"
+                            )),
+                    "boot intent was not restored"
+                );
+            }
+        }
+        let final_control = migration::inspect_upgrade(&self.config)?;
+        ensure!(
+            final_control.kind == UpgradeKind::Compatible,
+            "canonical data is not runtime-ready"
+        );
+        if !record.payload["database_id"].is_null() {
+            ensure!(
+                serde_json::to_value(&final_control.database_id)? == record.payload["database_id"],
+                "database changed during restoration"
+            );
+            let resume = &record.payload["resume"];
+            let (paused, generation) = if resume.is_null() {
+                (
+                    record.payload["paused"].as_bool(),
+                    record.payload["generation"].as_i64(),
+                )
+            } else {
+                (
+                    resume["desired"].as_bool(),
+                    resume["generation"].as_i64().and_then(|g| {
+                        g.checked_add(i64::from(resume["desired"] != resume["paused"]))
+                    }),
+                )
+            };
+            ensure!(
+                final_control.paused == paused && final_control.generation == generation,
+                "control changed during restoration"
+            );
+        }
+        Ok(!completed_after_boot)
+    }
+    pub(super) fn finish_cancelled_transaction(&mut self, id: &str) -> Result<()> {
+        self.failure = "recovery_required";
+        ensure!(
+            fs::read_link(self.root.join("current"))? == Path::new(id),
+            "cancelled update has not selected its pinned target"
+        );
+        self.loaded(id)?;
+        self.repair_loaded(true)?;
+        let current = migration::inspect_upgrade(&self.config)?;
+        ensure!(
+            current.kind == UpgradeKind::Compatible,
+            "cancelled update still requires canonical conversion"
+        );
+        let record = self.transaction.as_ref().context("missing transaction")?;
+        ensure!(record.cancelled, "restoration was not cancelled");
+        ensure!(
+            serde_json::to_value(&current.database_id)? == record.payload["database_id"],
+            "cancelled update database identity changed"
+        );
+        let nonce = record.header.nonce.clone();
+        self.stop_on_failure = false;
+        self.observed_restoration("cancelled", false);
+        self.transaction_phase("complete")?;
+        update_state::remove(&self.root, &nonce)?;
+        self.activation = "loaded_verified";
+        self.phase = "complete";
+        self.output.push_str("Pinned conversion is complete. Later operator intent cancelled automatic restoration; no historical activity, boot or pause intent was replayed.\n");
+        Ok(())
+    }
+
+    pub(super) fn restore_transaction(&mut self, id: &str) -> Result<()> {
+        self.phase = "restoring";
+        self.failure = "restoration_incomplete";
+        let record = self
+            .transaction
+            .as_ref()
+            .context("missing transaction")?
+            .clone();
+        if record.cancelled {
+            return self.finish_cancelled_transaction(id);
+        }
+        let same_boot = record.payload["boot"] == boot_identity()?;
+        let runtime = record.payload["runtime"] == true;
+        let timer = record.payload["timer"] == true;
+        let config = crate::config::Config::load(&self.config)?;
+        let revision = record.payload["revision"]
+            .as_str()
+            .context("missing ready configuration revision")?;
+        ensure!(
+            config.revision()? == revision,
+            "ready configuration changed"
+        );
+        self.loaded(id)?;
+        self.repair_loaded(true)?;
+        ensure!(
+            fs::read_link(self.root.join("current"))? == Path::new(id),
+            "selected target changed"
+        );
+        let inspection = migration::inspect_upgrade(&self.config)?;
+        ensure!(
+            inspection.kind == UpgradeKind::Compatible,
+            "canonical data is not runtime-ready"
+        );
+        // A recorded resume transition is reconciled by the canonical helper below,
+        // not by comparing its post-state to a stale pre-state.
+        if record.payload["resume"].is_null() {
+            self.verify_transaction_inputs()?;
+        }
+        self.transaction_phase("restoring")?;
+        if runtime {
+            if self.repair_runtime_state(true)? != "active" {
+                self.control(&["start", "agmi.service"])?;
+            }
+            self.verify_update_runtime(id, revision)?;
+        } else {
+            ensure!(
+                self.repair_runtime_state(true)? != "active",
+                "runtime activity conflicts with recorded stopped intent"
+            );
+        }
+        if record.payload["conversion"] == true
+            && record.payload["explicit_maintenance"] != true
+            && let Some(desired) = record.payload["original_pause"].as_bool()
+        {
+            if record.payload["resume"].is_null() {
+                self.transaction.as_mut().unwrap().payload["resume"] = json!({
+                        "generation":record.payload["generation"],"paused":record.payload["paused"],"desired":desired});
+                self.persist_transaction()?;
+            }
+            let resume = &self.transaction.as_ref().unwrap().payload["resume"];
+            let evidence = crate::runtime::restore_update_pause(
+                &config,
+                record.payload["database_id"]
+                    .as_str()
+                    .context("missing database identity")?,
+                resume["generation"]
+                    .as_i64()
+                    .context("missing expected generation")?,
+                resume["paused"]
+                    .as_bool()
+                    .context("missing expected pause")?,
+                desired,
+            )?;
+            if !desired {
+                self.migration["participation_resumed"] = json!(true);
+            }
+            self.migration["paused"] = evidence["paused"].clone();
+            self.migration["generation"] = evidence["generation"].clone();
+        }
+        // Once participation is restored, diagnostics or a timer failure must
+        // not trigger the old blanket failure-stop cleanup.
+        self.stop_on_failure = false;
+        if record.payload["explicit_maintenance"] == true {
+            self.verify_autostart_disabled()?;
+        }
+        if record.payload["explicit_maintenance"] != true {
+            for (index, unit) in [(0, "agmi.service"), (2, "agmi-health.timer")] {
+                let desired = Self::restoration_enablement(&record.payload, index, same_boot)?;
+                let actual = self.property(unit, "UnitFileState", true)?;
+                if actual != desired {
+                    ensure!(
+                        matches!(actual.as_str(), "disabled" | "linked" | "linked-runtime"),
+                        "boot enablement changed outside the update"
+                    );
+                    match desired {
+                        "enabled" => self.control(&["enable", unit])?,
+                        "enabled-runtime" => self.control(&["enable", "--runtime", unit])?,
+                        "disabled" | "linked" | "linked-runtime" | "static" | "indirect" => {
+                            ensure!(
+                                !matches!(actual.as_str(), "enabled" | "enabled-runtime"),
+                                "unexpected boot enablement conflicts with intent"
+                            );
+                        }
+                        _ => anyhow::bail!("unsupported boot intent"),
+                    }
+                }
+            }
+        }
+        if timer {
+            if !self.active("agmi-health.timer")? {
+                self.control(&["start", "agmi-health.timer"])?;
+            }
+            ensure!(
+                self.active("agmi-health.timer")?,
+                "health timer did not restore"
+            );
+        } else {
+            ensure!(
+                !self.active("agmi-health.timer")?,
+                "timer activity conflicts with recorded intent"
+            );
+        }
+        self.verify_restored_transaction(id)?;
+        let maintenance = record.payload["explicit_maintenance"] == true;
+        self.observed_restoration(
+            if maintenance {
+                "not_needed"
+            } else {
+                "restored"
+            },
+            !maintenance,
+        );
+        self.transaction_phase("complete")?;
+        self.service = if record.payload["explicit_maintenance"] == true {
+            "stopped"
+        } else {
+            "previous_intent_restored"
+        };
+        update_state::remove(&self.root, &record.header.nonce)?;
+        self.phase = "complete";
+        self.output.push_str(if record.payload["explicit_maintenance"] == true {
+            "Explicit migration maintenance completed with services stopped and boot activation disabled.\n"
+        } else {
+            "Activated the pinned target and restored the recorded independent runtime, timer, boot and pause intent.\n"
+        });
+        Ok(())
+    }
+
+    pub(super) fn managed_update(&mut self, id: &str, request: &Request<'_>) -> Result<()> {
+        self.failure = "recovery_required";
+        ensure!(
+            digest(File::open("/proc/self/exe")?)? == id[2..],
+            "transaction must execute its pinned target"
+        );
+        if let Some(record) = update_state::read(&self.root)? {
+            ensure!(
+                pending_update_target(&self.config)?.as_deref() == Some(id),
+                "update must recover its exact pinned target"
+            );
+            ensure!(
+                record.header.payload_format == 1,
+                "unsupported update payload format"
+            );
+            validate_update_payload(&record.payload)?;
+            ensure!(
+                !request.stopped
+                    || (record.payload["runtime"] != true && record.payload["timer"] != true),
+                "pending update would restore activity; use a canonical service stop to cancel it"
+            );
+            ensure!(
+                !request.migrate || record.payload["explicit_maintenance"] == true,
+                "pending update cannot change to a different maintenance mode"
+            );
+            self.migrate = record.payload["conversion"] == true;
+            self.automatic = record.payload["authorization"] == "preserving";
+            self.state_dir = Some(migration::inspect_upgrade(&self.config)?.state_dir);
+            if record.payload["conversion"] == true {
+                let resumed = if record.payload["resume"].is_null()
+                    || record.payload["resume"]["desired"] == true
+                {
+                    Some(false)
+                } else if record.payload["phase"] == "complete" {
+                    Some(true)
+                } else {
+                    None
+                };
+                self.migration = json!({"phase":if matches!(record.payload["phase"].as_str(), Some("runtime_ready" | "restoring" | "complete")) { "complete" } else { "recovery_required" },
+                    "release_id":id,"token":record.payload["token"],"target_journal_format":CURRENT_JOURNAL_FORMAT,"participation_resumed":resumed});
+            } else {
+                self.migration = json!({"phase":"not_required","participation_resumed":false});
+            }
+            self.transaction = Some(record);
+            self.restoration["status"] = json!("pending");
+        } else {
+            validate_release(&self.root.join(id), id)?;
+            self.space_checks(&self.root.join(id).join("agmi"), 0, true)?;
+            self.verify_units(&self.root.join(id))?;
+            if fs::read_link(self.root.join("current"))? == Path::new(id)
+                && !self.maintenance()
+                && !request.stopped
+            {
+                self.phase = "complete";
+                self.activation = "loaded_verified";
+                self.loaded(id)?;
+                self.already_current = true;
+                return Ok(());
+            }
+            self.capture_transaction(id, request)?;
+            self.migrate = self.transaction.as_ref().unwrap().payload["conversion"] == true;
+        }
+        let record = self.transaction.as_ref().unwrap().clone();
+        let phase = record.payload["phase"]
+            .as_str()
+            .context("missing transaction phase")?;
+        ensure!(
+            matches!(
+                phase,
+                "prepared"
+                    | "quiescing"
+                    | "converting"
+                    | "runtime_ready"
+                    | "restoring"
+                    | "complete"
+            ),
+            "unknown update phase"
+        );
+        validate_release(&self.root.join(id), id)?;
+        if phase == "complete" {
+            if record.cancelled {
+                return self.finish_cancelled_transaction(id);
+            }
+            self.failure = "restoration_incomplete";
+            let activity_verified = self.verify_restored_transaction(id)?;
+            let maintenance = record.payload["explicit_maintenance"] == true;
+            self.observed_restoration(
+                if maintenance || !activity_verified {
+                    "not_needed"
+                } else {
+                    "restored"
+                },
+                !maintenance && activity_verified,
+            );
+            if record.payload["conversion"] == true && record.payload["resume"]["desired"] == false
+            {
+                self.migration["participation_resumed"] = json!(true);
+            }
+            update_state::remove(&self.root, &record.header.nonce)?;
+            self.service = if maintenance {
+                "stopped"
+            } else if !activity_verified {
+                "unchanged"
+            } else {
+                "previous_intent_restored"
+            };
+            self.already_current = !activity_verified;
+            self.phase = "complete";
+            return Ok(());
+        }
+        if record.cancelled && matches!(phase, "runtime_ready" | "restoring") {
+            return self.finish_cancelled_transaction(id);
+        }
+        if record.cancelled && phase != "converting" {
+            self.observed_restoration("cancelled", false);
+            anyhow::bail!("newer operator intent requires an explicit restoration decision");
+        }
+        if record.cancelled {
+            let current = migration::inspect_upgrade(&self.config)?;
+            if !self.config_only_complete(&current)? {
+                let seal = migration::status(&current.state_dir)?;
+                ensure!(
+                    record.payload["token"].is_string()
+                        && seal["token"] == record.payload["token"]
+                        && (current.kind == UpgradeKind::Pending
+                            || (current.kind == UpgradeKind::Compatible
+                                && seal["phase"] == "complete")),
+                    "cancelled pre-conversion intent requires an explicit recovery decision"
+                );
+            }
+        }
+        if matches!(phase, "prepared" | "quiescing") {
+            self.phase = "stopping";
+            self.failure = "migration_conflict";
+            if record.payload["pause_pending"] != true {
+                self.verify_transaction_inputs()?;
+            }
+            self.transaction_phase("quiescing")?;
+            self.stop_on_failure = true;
+            if self.migrate || record.payload["explicit_maintenance"] == true {
+                self.disable_autostart()?;
+            }
+            self.stop_units(true)?;
+            self.verify_upgrade_stopped()?;
+            self.service = "stopped";
+            if self.migrate {
+                self.pause_transaction()?;
+            }
+            self.transaction_phase("converting")?;
+        }
+        if self.transaction.as_ref().unwrap().payload["phase"] == "converting" {
+            self.verify_upgrade_stopped()?;
+            self.phase = "switching";
+            self.failure = "switch_failed";
+            for (name, destination) in std::iter::once(("agmi", self.bin.join("agmi"))).chain(
+                UNITS
+                    .iter()
+                    .map(|(name, _, _)| (*name, self.units.join(name))),
+            ) {
+                let target = self.root.join("current").join(name);
+                if fs::read_link(&destination).ok().as_ref() != Some(&target) {
+                    replace_link(&target, &destination)?;
+                }
+            }
+            sync_directory(&self.bin)?;
+            sync_directory(&self.units)?;
+            replace_link(Path::new(id), &self.root.join("current"))?;
+            sync_directory(&self.root)?;
+            self.activation = "selected";
+            self.phase = "reloading";
+            self.failure = "reload_failed";
+            self.control(&["daemon-reload"])?;
+            self.loaded(id)?;
+            self.activation = "loaded_verified";
+            if self.migrate {
+                self.verify_autostart_disabled()?;
+                if !self.convert_transaction(id, request)? {
+                    self.observed_restoration("pending", false);
+                    self.stop_on_failure = false;
+                    return Ok(());
+                }
+            } else {
+                self.verify_transaction_inputs()?;
+                self.transaction.as_mut().unwrap().payload["revision"] =
+                    json!(crate::config::Config::load(&self.config)?.revision()?);
+                self.transaction_phase("runtime_ready")?;
+            }
+        }
+        self.restore_transaction(id)
+    }
+}

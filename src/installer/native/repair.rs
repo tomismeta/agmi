@@ -1,0 +1,667 @@
+//! Managed lifecycle guards, advisory ownership, and runtime repair transactions.
+use super::*;
+
+#[cfg(target_os = "linux")]
+pub(in super::super) fn with_advisory_owner<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let home = crate::store::account_home()?;
+    let config = home.join(".config/agmi/config.toml");
+    let selected = super::observe_selected(&config);
+    if selected.ownership == "unmanaged" {
+        return work();
+    }
+    let _owner = (|| -> Result<InstallLock> {
+        ensure!(
+            selected.ownership == "managed",
+            "advisory_adoption_deferred"
+        );
+        ensure!(
+            std::env::var_os("AGMI_UPDATE_LEASE_FD").is_none(),
+            "advisory_adoption_deferred"
+        );
+        let root = selected
+            .root
+            .as_ref()
+            .context("missing installation root")?;
+        let lease = InstallLock::acquire(root)?;
+        ensure!(
+            !lease.inherited && update_state::read(root)?.is_none(),
+            "advisory_adoption_deferred"
+        );
+        let current = super::observe_selected(&config);
+        ensure!(
+            current.release == selected.release && current.image == selected.image,
+            "advisory_adoption_deferred"
+        );
+        let invoking = regular(&std::env::current_exe()?)?;
+        ensure!(
+            Some(image_metadata(&invoking.metadata()?)) == selected.image,
+            "advisory_adoption_deferred"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut remaining = 65_536;
+        let before = observation_properties(deadline, &mut remaining)?;
+        ensure!(
+            before["LoadState"] == "loaded" && before["DropInPaths"].is_empty(),
+            "advisory_adoption_deferred"
+        );
+        let release = selected
+            .release
+            .as_deref()
+            .context("missing selected release")?;
+        let (unit, link, selection) =
+            observed_unit(&home, root, release, Path::new(&before["FragmentPath"]))?;
+        let unit_image = image_metadata(&unit.metadata()?);
+        let pid: u32 = before["MainPID"].parse()?;
+        if pid == 0 {
+            ensure!(
+                matches!(before["ActiveState"].as_str(), "inactive" | "failed"),
+                "advisory_adoption_deferred"
+            );
+        } else {
+            ensure!(
+                before["ActiveState"] == "active",
+                "advisory_adoption_deferred"
+            );
+            let process = PathBuf::from(format!("/proc/{pid}"));
+            ensure!(
+                fs::metadata(&process)?.uid() == unsafe { libc::geteuid() },
+                "advisory_adoption_deferred"
+            );
+            ensure!(
+                Some(image_metadata(
+                    &File::open(process.join("exe"))?.metadata()?
+                )) == selected.image,
+                "advisory_adoption_deferred"
+            );
+            ensure!(
+                managed_argv(
+                    &fs::read(process.join("cmdline"))?,
+                    &root.join(release).join("agmi"),
+                    &config
+                ),
+                "advisory_adoption_deferred"
+            );
+        }
+        let after = observation_properties(deadline, &mut remaining)?;
+        let (final_unit, final_link, final_selection) =
+            observed_unit(&home, root, release, Path::new(&after["FragmentPath"]))?;
+        let final_selected = super::observe_selected(&config);
+        ensure!(
+            before == after
+                && link == final_link
+                && selection == final_selection
+                && unit_image == image_metadata(&final_unit.metadata()?)
+                && selected.image == final_selected.image
+                && selected.release == final_selected.release
+                && std::time::Instant::now() < deadline,
+            "advisory_adoption_deferred"
+        );
+        Ok(lease)
+    })()
+    .map_err(|_| anyhow::anyhow!("advisory_adoption_deferred"))?;
+    work()
+}
+
+pub(in super::super) fn managed_root(config_path: &Path) -> Result<Option<PathBuf>> {
+    let home = crate::store::account_home()?;
+    let selected = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(config_path)
+    };
+    if resolve_missing(&selected)? != resolve_missing(&home.join(".config/agmi/config.toml"))? {
+        return Ok(None);
+    }
+    let root = home.join(".local/share/agmi/releases");
+    if !exists(&root)? {
+        return Ok(None);
+    }
+    ensure!(
+        fs::symlink_metadata(&root)?.is_dir(),
+        "invalid release root"
+    );
+    account_owned_ancestors(&root, &home)?;
+    if !exists(&root.join("current"))? && update_state::read(&root)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(root))
+}
+
+pub(super) fn verified_pinned_executable(
+    root: &Path,
+    config_path: &Path,
+    record: &Record,
+    selected: &Path,
+    verified_selected: Option<File>,
+) -> Result<File> {
+    let h = &record.header;
+    ensure!(
+        h.config == fs::canonicalize(config_path)?,
+        "update configuration identity changed"
+    );
+    ensure!(
+        selected == Path::new(&h.source) || selected == Path::new(&h.target),
+        "selected release conflicts with pending update"
+    );
+    let release = root.join(&h.target);
+    ensure!(
+        fs::symlink_metadata(&release)?.is_dir(),
+        "pinned release is missing"
+    );
+    account_owned_ancestors(&release, &crate::store::account_home()?)?;
+    let executable = match verified_selected {
+        Some(executable) if selected == Path::new(&h.target) => executable,
+        _ => verified_release_executable(&release, &h.target, false)?,
+    };
+    account_owned_metadata(&executable.metadata()?)?;
+    let mut manifest = String::new();
+    regular(&release.join("MANIFEST"))?
+        .take(16385)
+        .read_to_string(&mut manifest)?;
+    ensure!(
+        manifest.len() <= 16384,
+        "pinned manifest exceeds protocol bound"
+    );
+    ensure!(
+        metadata(&manifest, "update_protocol")? == "1"
+            && metadata(&manifest, "release_id")? == h.target
+            && metadata(&manifest, "binary_sha256")? == h.digest,
+        "pinned release identity changed"
+    );
+    let suffix = format!("\nrelease_id={}\nbinary_sha256={}", h.target, h.digest);
+    let embedded = manifest
+        .trim_end_matches('\n')
+        .strip_suffix(&suffix)
+        .context("invalid pinned identity envelope")?;
+    ensure!(
+        format!("{:x}", Sha256::digest(embedded.as_bytes())) == h.embedded_sha256,
+        "pinned embedded identity changed"
+    );
+    Ok(executable)
+}
+
+pub(in super::super) fn pending_update_target(config_path: &Path) -> Result<Option<String>> {
+    let Some(root) = managed_root(config_path)? else {
+        return Ok(None);
+    };
+    let Some(record) = update_state::read(&root)? else {
+        return Ok(None);
+    };
+    let selected = fs::read_link(root.join("current"))?;
+    verified_pinned_executable(&root, config_path, &record, &selected, None)?;
+    Ok(Some(record.header.target))
+}
+
+pub(super) fn selected_runtime_executable(root: &Path, selected: &Path) -> Result<File> {
+    let id = selected.to_str().context("invalid selected release")?;
+    ensure!(valid_id(id), "invalid selected release");
+    let release = root.join(id);
+    account_owned(&release)?;
+    let executable = verified_release_executable(&release, id, false)?;
+    account_owned_metadata(&executable.metadata()?)?;
+    Ok(executable)
+}
+
+pub(super) fn require_runtime_replay_fence(executable: &File) -> Result<()> {
+    ensure!(
+        selected_replay_fence_capable(executable, false),
+        crate::lifecycle::selected_replay_fence_error()
+    );
+    Ok(())
+}
+
+pub(in super::super) fn guard_managed_recovery(
+    config_path: &Path,
+    root: &Path,
+    pending: Option<&Record>,
+) -> Result<()> {
+    let selected = fs::read_link(root.join("current"))?;
+    if let Some(record) = pending {
+        let pinned = verified_pinned_executable(root, config_path, record, &selected, None)?;
+        if selected == Path::new(&record.header.target) {
+            return require_runtime_replay_fence(&pinned);
+        }
+    }
+    require_runtime_replay_fence(&selected_runtime_executable(root, &selected)?)
+}
+
+pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
+    let Some(root) = managed_root(config_path)? else {
+        return Ok(());
+    };
+    let selected = fs::read_link(root.join("current"))?;
+    let Some(record) = update_state::read(&root)? else {
+        return require_runtime_replay_fence(&selected_runtime_executable(&root, &selected)?);
+    };
+    let pinned = verified_pinned_executable(&root, config_path, &record, &selected, None)?;
+    ensure!(
+        record.header.payload_format == 1,
+        "unsupported target update payload"
+    );
+    validate_update_payload(&record.payload)?;
+    ensure!(
+        matches!(
+            record.payload["phase"].as_str(),
+            Some("runtime_ready" | "restoring" | "complete")
+        ),
+        "pending update fences runtime startup"
+    );
+    ensure!(
+        selected == Path::new(&record.header.target),
+        "only the pinned update target may start"
+    );
+    let running = File::open("/proc/self/exe")?;
+    ensure!(
+        same_executable(&running.metadata()?, &pinned.metadata()?)
+            || digest_cancellable(running, false)? == record.header.digest,
+        "only the pinned update target may start"
+    );
+    Ok(())
+}
+
+pub(in super::super) fn installed_identity() -> Result<InstalledIdentity> {
+    let installation =
+        Installation::new(std::env::var_os("HOME").context("HOME unavailable")?.into())?;
+    installation.account_context()?;
+    let selected = fs::read_link(installation.root.join("current"))?;
+    let id = selected.to_str().context("invalid selected release")?;
+    ensure!(valid_id(id), "invalid selected release");
+    let release = installation.root.join(id);
+    account_owned_ancestors(&release, &installation.home)?;
+    ensure!(
+        fs::symlink_metadata(&release)?.is_dir(),
+        "selected release is not a real directory"
+    );
+    let binary = release.join("agmi");
+    let manifest_path = release.join("MANIFEST");
+    account_owned(&binary)?;
+    account_owned(&manifest_path)?;
+    let mut manifest = String::new();
+    regular(&manifest_path)?
+        .take(16_385)
+        .read_to_string(&mut manifest)?;
+    ensure!(manifest.len() <= 16_384, "manifest too large");
+    let hash = digest_cancellable(regular(&binary)?, false)?;
+    ensure!(
+        hash == id[2..]
+            && metadata(&manifest, "release_id")? == id
+            && metadata(&manifest, "binary_sha256")? == hash,
+        "selected release identity changed"
+    );
+    ensure!(
+        fs::read_link(installation.bin.join("agmi"))? == installation.root.join("current/agmi"),
+        "executable is not a canonical release link"
+    );
+    Ok(InstalledIdentity {
+        manifest,
+        binary,
+        release: id.to_owned(),
+        digest: hash,
+    })
+}
+
+pub(super) struct RepairIntent {
+    pub(super) runtime: String,
+    pub(super) timer: String,
+    pub(super) enablement: [String; 3],
+}
+
+impl Installation {
+    pub(super) fn repair_release(&self) -> Result<String> {
+        let id = fs::read_link(self.root.join("current"))?;
+        let id = id.to_str().context("invalid selected release")?;
+        ensure!(valid_id(id), "invalid selected release");
+        let release = self.root.join(id);
+        for path in [&self.root, &release, &self.bin, &self.units, &self.config] {
+            account_owned_ancestors(path, &self.home)?;
+        }
+        regular(&self.config)?;
+        // Validate ownership before validate_release executes the selected
+        // binary's embedded-manifest query.
+        for name in ARTIFACTS.into_iter().chain(["SHA256SUMS"]) {
+            account_owned(&release.join(name))?;
+        }
+        validate_release(&release, id)?;
+        for (name, destination) in std::iter::once(("agmi", self.bin.join("agmi"))).chain(
+            UNITS
+                .iter()
+                .map(|(name, _, _)| (*name, self.units.join(name))),
+        ) {
+            ensure!(
+                fs::read_link(&destination)? == self.root.join("current").join(name),
+                "installation entry is not a canonical release link"
+            );
+        }
+        for (unit, _, template) in UNITS {
+            ensure!(
+                !exists(&self.units.join(format!("{unit}.d")))?,
+                "unsupported unit overrides"
+            );
+            ensure!(
+                fs::read_to_string(release.join(unit))?
+                    == template.replace("@AGMI_RELEASE_ID@", id),
+                "unsupported canonical runtime template"
+            );
+        }
+        self.manager_context()?;
+        self.loaded(id)?;
+        self.repair_loaded(true)?;
+        Ok(id.to_owned())
+    }
+
+    pub(super) fn repair_loaded(&self, cancellable: bool) -> Result<()> {
+        for (unit, _, _) in UNITS {
+            ensure!(
+                self.property(unit, "LoadState", cancellable)? == "loaded"
+                    && self.property(unit, "NeedDaemonReload", cancellable)? == "no",
+                "installed units are not coherently loaded"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn repair_runtime_state(&self, cancellable: bool) -> Result<String> {
+        let state = self.property("agmi.service", "ActiveState", cancellable)?;
+        ensure!(
+            matches!(state.as_str(), "active" | "inactive" | "failed"),
+            "runtime state is transitional"
+        );
+        let job = self.property("agmi.service", "Job", cancellable)?;
+        ensure!(job.is_empty() || job == "0", "runtime has a pending job");
+        ensure!(
+            self.property("agmi.service", "ControlPID", cancellable)? == "0",
+            "runtime has an active control process"
+        );
+        if state == "active" {
+            ensure!(
+                self.property("agmi.service", "SubState", cancellable)? == "running",
+                "runtime is not stably running"
+            );
+        } else {
+            ensure!(
+                self.property("agmi.service", "MainPID", cancellable)? == "0",
+                "stopped runtime still owns a process"
+            );
+        }
+        Ok(state)
+    }
+
+    pub(super) fn repair_intent(&self) -> Result<RepairIntent> {
+        let runtime = self.repair_runtime_state(true)?;
+        let timer = self.property("agmi-health.timer", "ActiveState", true)?;
+        ensure!(
+            matches!(timer.as_str(), "active" | "inactive" | "failed"),
+            "health timer state is transitional"
+        );
+        let mut enablement = [String::new(), String::new(), String::new()];
+        for ((unit, _, _), state) in UNITS.into_iter().zip(&mut enablement) {
+            *state = self.property(unit, "UnitFileState", true)?;
+            ensure!(
+                matches!(
+                    state.as_str(),
+                    "enabled"
+                        | "enabled-runtime"
+                        | "disabled"
+                        | "static"
+                        | "indirect"
+                        | "linked"
+                        | "linked-runtime"
+                ),
+                "unit enablement is unsupported"
+            );
+        }
+        Ok(RepairIntent {
+            runtime,
+            timer,
+            enablement,
+        })
+    }
+
+    pub(super) fn repair_runtime_identity(&self, id: &str, cancellable: bool) -> Result<()> {
+        let pid = self.property("agmi.service", "MainPID", cancellable)?;
+        ensure!(
+            pid.parse::<u32>().is_ok_and(|pid| pid > 0),
+            "runtime has no process identity"
+        );
+        #[cfg(test)]
+        let proc_root = self.proc_root.as_path();
+        #[cfg(not(test))]
+        let proc_root = Path::new("/proc");
+        let process = proc_root.join(&pid);
+        ensure!(
+            fs::metadata(&process)?.uid() == unsafe { libc::geteuid() },
+            "runtime process belongs to another account"
+        );
+        let binary = self.root.join(id).join("agmi");
+        ensure!(
+            fs::canonicalize(process.join("exe"))? == fs::canonicalize(&binary)?
+                && digest_cancellable(File::open(process.join("exe"))?, cancellable)? == id[2..],
+            "runtime binary does not match the selected release"
+        );
+        let command = fs::read(process.join("cmdline"))?;
+        let mut arguments = command.split(|byte| *byte == 0);
+        ensure!(
+            arguments.next() == Some(binary.as_os_str().as_bytes())
+                && arguments.next() == Some(b"--config".as_slice())
+                && arguments.next() == Some(self.config.as_os_str().as_bytes())
+                && arguments.next() == Some(b"run".as_slice())
+                && arguments.next() == Some(b"".as_slice())
+                && arguments.next().is_none(),
+            "runtime arguments do not own the canonical configuration"
+        );
+        ensure!(
+            self.property("agmi.service", "MainPID", cancellable)? == pid,
+            "runtime identity changed during inspection"
+        );
+        Ok(())
+    }
+
+    pub(super) fn restore_repair_runtime(
+        &self,
+        id: &str,
+        intent: &RepairIntent,
+        stop_attempted: bool,
+        restoration: &mut Value,
+    ) -> Result<()> {
+        // Recovery is deliberately non-cancellable. A handled signal cannot
+        // interrupt the commands or identity checks needed to restore intent.
+        self.loaded_cancellable(id, false)?;
+        self.repair_loaded(false)?;
+        ensure!(
+            fs::read_link(self.root.join("current"))? == Path::new(id),
+            "selected release changed during repair"
+        );
+        let state = self.repair_runtime_state(false)?;
+        if stop_attempted {
+            if state != "active" {
+                ensure!(
+                    self.systemctl(&["start", "agmi.service"], false)?
+                        .status
+                        .success(),
+                    "runtime restoration start failed"
+                );
+            }
+            ensure!(
+                self.repair_runtime_state(false)? == "active",
+                "restored runtime is not active"
+            );
+            self.repair_runtime_identity(id, false)?;
+            restoration["runtime"] = json!("restored");
+        } else {
+            ensure!(
+                state == intent.runtime,
+                "runtime intent changed during repair"
+            );
+            if state == "active" {
+                self.repair_runtime_identity(id, false)?;
+            }
+            restoration["runtime"] = json!("unchanged");
+        }
+        ensure!(
+            self.property("agmi-health.timer", "ActiveState", false)? == intent.timer,
+            "health timer state changed during repair"
+        );
+        restoration["health_timer"] = json!("unchanged");
+        for ((unit, _, _), expected) in UNITS.into_iter().zip(&intent.enablement) {
+            ensure!(
+                self.property(unit, "UnitFileState", false)? == *expected,
+                "unit enablement changed during repair"
+            );
+        }
+        restoration["enablement"] = json!("unchanged");
+        restoration["verified"] = json!(true);
+        Ok(())
+    }
+
+    pub(super) fn repair_runtime(&self, repair: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let (id, intent) = (|| {
+            ensure!(self.lock.is_some(), "repair requires the installer lock");
+            let id = self.repair_release()?;
+            let intent = self.repair_intent()?;
+            if intent.runtime == "active" {
+                self.repair_runtime_identity(&id, true)?;
+            }
+            checkpoint()?;
+            Ok::<_, anyhow::Error>((id, intent))
+        })()
+        .map_err(repair_unavailable)?;
+        let mut restoration = repair_restoration("canonical_user_systemd");
+        restoration["prior_runtime"] = json!(intent.runtime);
+        restoration["runtime"] = json!("unknown");
+        restoration["health_timer"] = json!("unverified");
+        restoration["enablement"] = json!("unverified");
+        let mut stop_attempted = false;
+        let mut failure = None;
+        let result = (|| {
+            checkpoint()?;
+            if intent.runtime == "active" {
+                stop_attempted = true;
+                restoration["manager_action"] = json!("runtime_stop_attempted");
+                failure = Some("repair_runtime_stop_failed");
+                // Let systemctl finish the stop job even when a handled
+                // cancellation arrives; then skip the action and restore.
+                ensure!(
+                    self.systemctl(&["stop", "agmi.service"], false)?
+                        .status
+                        .success(),
+                    "runtime stop failed"
+                );
+                ensure!(
+                    self.repair_runtime_state(false)? == "inactive",
+                    "runtime did not stop"
+                );
+                restoration["manager_action"] = json!("runtime_stop");
+            }
+            failure = None;
+            checkpoint()?;
+            repair()
+        })();
+        let restored = self.restore_repair_runtime(&id, &intent, stop_attempted, &mut restoration);
+        if restored.is_err() {
+            restoration["failure_code"] = json!("restoration_failed");
+            restoration["verified"] = json!(false);
+            // Never publish raw systemctl/proc/config failure text.
+            return finish_repair(result, restoration, Some("repair_runtime_restore_failed"));
+        }
+        if CANCELLED.load(Ordering::Relaxed) != 0 {
+            failure = Some("repair_interrupted");
+        }
+        restoration["failure_code"] = json!(failure.unwrap_or("none"));
+        finish_repair(result, restoration, failure)
+    }
+}
+
+pub(in super::super) fn with_repair_runtime(
+    config_path: &Path,
+    repair: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    let account_home = crate::store::account_home().map_err(repair_unavailable)?;
+    let selected = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| repair_unavailable(error.into()))?
+            .join(config_path)
+    };
+    let canonical = account_home.join(".config/agmi/config.toml");
+    if resolve_missing(&selected).map_err(repair_unavailable)?
+        != resolve_missing(&canonical).map_err(repair_unavailable)?
+    {
+        return caller_managed_repair("noncanonical_config", repair);
+    }
+    let mut installation = Installation::new(
+        std::env::var_os("HOME")
+            .context("HOME unavailable")
+            .map_err(repair_unavailable)?
+            .into(),
+    )
+    .map_err(repair_unavailable)?;
+    installation.account_context().map_err(repair_unavailable)?;
+    if !prerequisite(&installation.systemctl) {
+        return caller_managed_repair("unsupported_host", repair);
+    }
+    if !exists(&installation.root).map_err(repair_unavailable)? {
+        return caller_managed_repair("installation_absent", repair);
+    }
+    let cancellation = InstallerCancellation::acquire().map_err(repair_unavailable)?;
+    (|| {
+        ensure!(
+            fs::symlink_metadata(&installation.root)?.is_dir(),
+            "release root is not a real directory"
+        );
+        account_owned_ancestors(&installation.root, &installation.home)?;
+        installation.lock = Some(InstallLock::acquire(&installation.root)?);
+        // A selected Doctor child must repair as the release that the
+        // installer lock still selects, not whichever release replaced it.
+        // A standalone operator binary retains the existing local workflow.
+        let executable = Path::new("/proc/self/exe");
+        let running = fs::read_link(executable)?;
+        if let Some(release_dir) = running.parent()
+            && release_dir.parent() == Some(installation.root.canonicalize()?.as_path())
+            && let Some(running_release) = release_dir.file_name().and_then(|name| name.to_str())
+            && valid_id(running_release)
+        {
+            let selected = fs::read_link(installation.root.join("current"))?;
+            ensure!(
+                selected == Path::new(running_release),
+                "repair release changed"
+            );
+            let target = File::open(release_dir.join("agmi"))?;
+            ensure!(
+                same_executable(&target.metadata()?, &fs::metadata(executable)?),
+                "repair executable changed"
+            );
+        }
+        if let Some(mut record) = update_state::read(&installation.root)? {
+            record.cancelled = true;
+            update_state::save(&installation.root, &record)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })()
+    .map_err(repair_unavailable)?;
+    if !exists(&installation.root.join("current")).map_err(repair_unavailable)? {
+        let absent = (|| {
+            for path in std::iter::once(installation.bin.join("agmi")).chain(
+                UNITS
+                    .iter()
+                    .map(|(unit, _, _)| installation.units.join(unit)),
+            ) {
+                ensure!(!exists(&path)?, "installation has no selected release");
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        absent.map_err(repair_unavailable)?;
+        drop(cancellation);
+        return caller_managed_repair("installation_absent", repair);
+    }
+    installation.repair_runtime(repair)
+}
+impl Drop for Installation {
+    fn drop(&mut self) {
+        // A panic also fails closed. The normal error path records whether
+        // stopping succeeded before returning sanitized machine evidence.
+        if self.stop_on_failure {
+            let _ = self.stop_units(false);
+        }
+    }
+}
