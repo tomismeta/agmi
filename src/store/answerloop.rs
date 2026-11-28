@@ -1716,8 +1716,18 @@ impl Store {
         })))
     }
 
+    pub(crate) fn has_unredacted_answerloop_material(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM answerloop_material WHERE content_text IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Periodic writable-only TTL + max-runs redaction of `answerloop_material.content_text`,
     /// preserving `content_digest`, `answerloop_run`, and `answerloop_slot` accounting rows.
+    /// Always checks for unredacted material before opening a write transaction so
+    /// disabled/native DBs never perform unnecessary daily `schedule` writes.
     pub(crate) fn prune_answerloop_material(&mut self, max_runs: u32, at: i64) -> Result<u64> {
         self.continuity()?;
         let next_due: Option<i64> = self
@@ -1731,15 +1741,8 @@ impl Store {
         if next_due.is_some_and(|due| due > at) {
             return Ok(0);
         }
-        if next_due.is_none() {
-            let has_unredacted: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM answerloop_material WHERE content_text IS NOT NULL)",
-                [],
-                |r| r.get(0),
-            )?;
-            if !has_unredacted {
-                return Ok(0);
-            }
+        if !self.has_unredacted_answerloop_material()? {
+            return Ok(0);
         }
         let tx = self
             .db

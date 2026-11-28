@@ -11,6 +11,15 @@ pub(crate) const BUNDLED_RUBRIC: &str = include_str!("../defaults/answerloop_rub
 pub(crate) const BUNDLED_SHARPEN_GUIDANCE: &str = include_str!("../defaults/answerloop_sharpen.md");
 pub(crate) const BUNDLED_SELECT_GUIDANCE: &str = include_str!("../defaults/answerloop_select.md");
 
+/// Layer optional user stage guidance beneath bundled stage instructions.
+pub(crate) fn layer_stage_guidance(bundled: &str, user: &str) -> String {
+    if user.trim().is_empty() {
+        bundled.to_owned()
+    } else {
+        format!("{bundled}\n\n{user}")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Stage {

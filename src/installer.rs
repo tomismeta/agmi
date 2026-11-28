@@ -3108,7 +3108,17 @@ mod native {
                 .get("max_sharpen_rounds")
                 .and_then(toml::Value::as_integer)
                 .unwrap_or(0);
-            pitches > 1 || sharpen > 0
+            let has_overrides = [
+                "pitch_model",
+                "sharpen_model",
+                "select_model",
+                "rubric_file",
+                "sharpen_guidance_file",
+                "select_guidance_file",
+            ]
+            .iter()
+            .any(|k| al.contains_key(*k));
+            pitches > 1 || sharpen > 0 || has_overrides
         }
         fn guidance(
             value: &toml::Value,

@@ -23,6 +23,8 @@ impl HostAccess {
             std::process::id()
         ));
         store.set_authority_epoch(authority_epoch)?;
+        let answerloop_prune_needed = config.effective_answer_loop().is_some()
+            || store.has_unredacted_answerloop_material()?;
         Ok(Self {
             config_path,
             config,
@@ -47,6 +49,7 @@ impl HostAccess {
             effect: None,
             once: None,
             identity_nonblocking: false,
+            answerloop_prune_needed,
             last_runtime_state: None,
             last_admission_observations: std::array::from_fn(|_| None),
         })
@@ -102,7 +105,9 @@ impl HostAccess {
                 if changed {
                     let was_loop = self.config.effective_answer_loop().is_some();
                     self.config = config;
-                    if was_loop && self.config.effective_answer_loop().is_none() {
+                    if self.config.effective_answer_loop().is_some() {
+                        self.answerloop_prune_needed = true;
+                    } else if was_loop {
                         self.store
                             .retire_answerloop_runs(&self.config, "answerloop_disabled")?;
                     }
@@ -404,7 +409,7 @@ impl HostAccess {
     pub(in crate::runtime) fn plan(&mut self) -> Result<()> {
         self.refresh_idle_identity()?;
         self.store.retry_models(&self.config)?;
-        if self.controller {
+        if self.controller && self.answerloop_prune_needed {
             let max_runs = self
                 .config
                 .capabilities
@@ -414,6 +419,11 @@ impl HostAccess {
                 .as_ref()
                 .map_or(500, |al| al.material_max_runs);
             self.store.prune_answerloop_material(max_runs, now())?;
+            if self.config.effective_answer_loop().is_none()
+                && !self.store.has_unredacted_answerloop_material()?
+            {
+                self.answerloop_prune_needed = false;
+            }
         }
         let mut lanes = std::mem::take(&mut self.lanes);
         self.reconciliation_pass = Default::default();

@@ -7,7 +7,7 @@
 use crate::answerloop::{
     BUNDLED_RUBRIC, BUNDLED_SELECT_GUIDANCE, BUNDLED_SHARPEN_GUIDANCE, FrozenPlan, LoopDirective,
     ObservedSlot, PresentationOrder, SlotDecision, SlotExecution, SlotOutcome, Stage,
-    deterministic_presentation_order, next_directive,
+    deterministic_presentation_order, layer_stage_guidance, next_directive,
 };
 use crate::capability::LaneId;
 use crate::config::{Config, Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, ModelConfig};
@@ -98,7 +98,103 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn read_cli_guidance_file(path: &Path, required_nonblank: bool) -> Result<String> {
+fn reserved_target(config_path: &Path, config: &Config, target: &Path) -> bool {
+    let resolved_target = crate::fs_util::canonicalize_existing_prefix(target);
+    let resolved_config = crate::fs_util::canonicalize_existing_prefix(config_path);
+    let resolved_state = crate::fs_util::canonicalize_existing_prefix(&config.state_dir);
+    let resolved_cred = (!config.network.credential_file.as_os_str().is_empty()).then(|| {
+        std::fs::canonicalize(&config.network.credential_file).unwrap_or_else(|_| {
+            crate::fs_util::canonicalize_existing_prefix(&config.network.credential_file)
+        })
+    });
+    resolved_target == resolved_config
+        || resolved_cred.as_ref() == Some(&resolved_target)
+        || resolved_target.starts_with(&resolved_state)
+}
+
+fn validate_private_dir(dir: &Path, create: bool) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "simulation directory must be a real non-symlink directory"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(
+                    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+                    "simulation directory must be owned by this user and private (0700)"
+                );
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(());
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
+                .context("cannot create private simulation directory")?;
+            validate_private_dir(dir, false)
+        }
+        Err(err) => Err(err).context("cannot inspect simulation directory"),
+    }
+}
+
+/// Validate simulation report destination BEFORE dry-run returns or any model calls run.
+/// Explicit `--output` may never target `config.toml`, `credential_file`, symlinks,
+/// directories, or any path inside `state_dir`.
+fn validate_report_destination(
+    config_path: &Path,
+    config: &Config,
+    output: Option<&Path>,
+    create_dir: bool,
+) -> Result<()> {
+    if let Some(target) = output {
+        ensure!(
+            !reserved_target(config_path, config, target),
+            "simulation --output cannot target configuration, credentials, or production state_dir"
+        );
+        if let Ok(meta) = std::fs::symlink_metadata(target) {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "simulation --output cannot be a symlink or directory"
+            );
+        }
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure!(
+            !reserved_target(config_path, config, parent),
+            "simulation --output parent cannot reside inside production state_dir"
+        );
+        validate_private_dir(parent, create_dir)?;
+    } else {
+        let dir = config.state_dir.join("simulations");
+        validate_private_dir(&dir, create_dir)?;
+    }
+    Ok(())
+}
+
+fn read_cli_guidance_file(
+    config_path: &Path,
+    config: &Config,
+    path: &Path,
+    required_nonblank: bool,
+) -> Result<String> {
+    ensure!(
+        !reserved_target(config_path, config, path),
+        "simulation guidance file cannot target configuration, credentials, or state_dir"
+    );
     let bytes = crate::fs_util::read_bounded_regular(path, MAX_ANSWERLOOP_GUIDANCE_BYTES, false)
         .map_err(|_| anyhow::anyhow!("cannot read bounded regular guidance file"))?;
     let text = String::from_utf8(bytes).context("guidance file is not valid UTF-8")?;
@@ -128,7 +224,17 @@ fn resolve_override_model(base: &ModelConfig, override_spec: Option<&str>) -> Re
         (None, spec)
     };
     if let Some(harness) = harness_opt {
+        if harness != resolved.harness {
+            resolved.executable = PathBuf::from(match harness {
+                Harness::Omp => "omp",
+                Harness::Hermes => "hermes",
+                Harness::Openclaw => "openclaw",
+            });
+        }
         resolved.harness = harness;
+        if harness != Harness::Omp {
+            resolved.omp = None;
+        }
     }
     if let Some((model, reasoning)) = rest.rsplit_once('@') {
         resolved.model = model.to_owned();
@@ -149,6 +255,7 @@ fn route_summary(model: &ModelConfig) -> Value {
 }
 
 fn reconstruct_inputs(
+    config_path: &Path,
     config: &Config,
     opts: &SimulateAnswerOptions,
 ) -> Result<ReconstructedInputs> {
@@ -245,17 +352,28 @@ fn reconstruct_inputs(
             );
             let user = require_mat("guidance_user")?;
             let (rubric, rubric_src) = if let Some(path) = &opts.rubric_file {
-                (read_cli_guidance_file(path, true)?, "cli_override")
+                (
+                    read_cli_guidance_file(config_path, config, path, true)?,
+                    "cli_override",
+                )
             } else {
                 (require_mat("rubric")?, "historical_captured")
             };
             let (sharpen, sharpen_src) = if let Some(path) = &opts.sharpen_guidance_file {
-                (read_cli_guidance_file(path, false)?, "cli_override")
+                let user = read_cli_guidance_file(config_path, config, path, false)?;
+                (
+                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
+                    "cli_override",
+                )
             } else {
                 (require_mat("guidance_sharpen")?, "historical_captured")
             };
             let (select, select_src) = if let Some(path) = &opts.select_guidance_file {
-                (read_cli_guidance_file(path, false)?, "cli_override")
+                let user = read_cli_guidance_file(config_path, config, path, false)?;
+                (
+                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
+                    "cli_override",
+                )
             } else {
                 (require_mat("guidance_select")?, "historical_captured")
             };
@@ -287,21 +405,43 @@ fn reconstruct_inputs(
                 .unwrap_or("")
                 .to_owned();
             let (rubric, rubric_src) = if let Some(path) = &opts.rubric_file {
-                (read_cli_guidance_file(path, true)?, "cli_override")
+                (
+                    read_cli_guidance_file(config_path, config, path, true)?,
+                    "cli_override",
+                )
             } else if let Some(al) = configured_al
                 && !al.rubric.trim().is_empty()
             {
                 (al.rubric.to_string(), "simulation_supplied_config")
+            } else if let Some(al) = configured_al
+                && let Some(path) = &al.rubric_file
+            {
+                (
+                    read_cli_guidance_file(config_path, config, path, true)?,
+                    "simulation_supplied_config",
+                )
             } else {
                 (BUNDLED_RUBRIC.to_owned(), "simulation_supplied_bundled")
             };
             let (sharpen, sharpen_src) = if let Some(path) = &opts.sharpen_guidance_file {
-                (read_cli_guidance_file(path, false)?, "cli_override")
+                let user = read_cli_guidance_file(config_path, config, path, false)?;
+                (
+                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
+                    "cli_override",
+                )
             } else if let Some(al) = configured_al
                 && !al.sharpen_guidance.trim().is_empty()
             {
                 (
-                    al.sharpen_guidance.to_string(),
+                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &al.sharpen_guidance),
+                    "simulation_supplied_config",
+                )
+            } else if let Some(al) = configured_al
+                && let Some(path) = &al.sharpen_guidance_file
+            {
+                let user = read_cli_guidance_file(config_path, config, path, false)?;
+                (
+                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
                     "simulation_supplied_config",
                 )
             } else {
@@ -311,11 +451,26 @@ fn reconstruct_inputs(
                 )
             };
             let (select, select_src) = if let Some(path) = &opts.select_guidance_file {
-                (read_cli_guidance_file(path, false)?, "cli_override")
+                let user = read_cli_guidance_file(config_path, config, path, false)?;
+                (
+                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
+                    "cli_override",
+                )
             } else if let Some(al) = configured_al
                 && !al.select_guidance.trim().is_empty()
             {
-                (al.select_guidance.to_string(), "simulation_supplied_config")
+                (
+                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &al.select_guidance),
+                    "simulation_supplied_config",
+                )
+            } else if let Some(al) = configured_al
+                && let Some(path) = &al.select_guidance_file
+            {
+                let user = read_cli_guidance_file(config_path, config, path, false)?;
+                (
+                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
+                    "simulation_supplied_config",
+                )
             } else {
                 (
                     BUNDLED_SELECT_GUIDANCE.to_owned(),
@@ -479,11 +634,16 @@ fn map_outcome(out: NativeOutcome) -> SlotOutcome {
     }
 }
 
-pub async fn simulate_answer(config: &Config, opts: &SimulateAnswerOptions) -> Result<Value> {
-    simulate_answer_with_runner(config, opts, execute_native_slot).await
+pub async fn simulate_answer(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerOptions,
+) -> Result<Value> {
+    simulate_answer_with_runner(config_path, config, opts, execute_native_slot).await
 }
 
 async fn simulate_answer_with_runner<F, Fut>(
+    config_path: &Path,
     config: &Config,
     opts: &SimulateAnswerOptions,
     mut runner: F,
@@ -492,7 +652,8 @@ where
     F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
     Fut: Future<Output = Result<NativeCompletion>>,
 {
-    let inputs = reconstruct_inputs(config, opts)?;
+    validate_report_destination(config_path, config, opts.output.as_deref(), false)?;
+    let inputs = reconstruct_inputs(config_path, config, opts)?;
     let comparison_planned =
         opts.start_from == StartFrom::Fresh && inputs.submitted_answer.is_some();
     let planned_total_calls = inputs
@@ -876,6 +1037,12 @@ where
                 "decision": "keep_incumbent",
                 "reason_code": "tie_equivalent",
             });
+        } else if now() >= run_deadline_at {
+            simulated_local_comparison = json!({
+                "official_grade": false,
+                "basis": "skipped_run_deadline_reached",
+                "preferred": "undecided",
+            });
         } else {
             let cmp_slot_index = observed_slots.len() as u32;
             let order = deterministic_presentation_order(
@@ -899,7 +1066,9 @@ where
                 core_guidance: inputs.core_guidance.clone(),
                 select_guidance: inputs.select_guidance.clone(),
             })?);
-            let timeout = Duration::from_secs(inputs.slot_timeout_seconds);
+            let remaining_secs = u64::try_from(run_deadline_at.saturating_sub(now())).unwrap_or(1);
+            let timeout =
+                Duration::from_secs(inputs.slot_timeout_seconds.min(remaining_secs).max(1));
             let comp = runner(req, inputs.select_model.clone(), timeout).await?;
             let exec = map_execution(comp.evidence.execution);
             if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
@@ -933,37 +1102,15 @@ where
         }
     }
 
+    validate_report_destination(config_path, config, opts.output.as_deref(), true)?;
     let report_path = if let Some(path) = &opts.output {
         path.clone()
     } else {
-        let dir = config.state_dir.join("simulations");
-        if !dir.exists() {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(&dir)
-                .context("cannot create private simulations directory")?;
-        }
-        dir.join(format!("{run_id}.json"))
+        config
+            .state_dir
+            .join("simulations")
+            .join(format!("{run_id}.json"))
     };
-    if let Some(parent) = report_path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(parent)?;
-    }
 
     let report = json!({
         "private": true,
@@ -1255,13 +1402,16 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_and_confirmed_simulations_preserve_journal_and_enforce_start_from_rules() {
-        let (_dir, config, native_id, loop_id) = sim_fixture();
+        let (dir, config, native_id, loop_id) = sim_fixture();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
         let db_path = config.state_dir.join("state.sqlite3");
         let db_hash_before = sha256_hex(&std::fs::read(&db_path).unwrap());
 
         // 1. Dry-run on pre-AnswerLoop native op: ZERO model calls, explicit provenance labels.
         let mut called = 0u32;
         let dry = simulate_answer_with_runner(
+            &config_path,
             &config,
             &SimulateAnswerOptions {
                 operation_id: native_id,
@@ -1300,6 +1450,7 @@ mod tests {
         // 2. --start-from submitted rejects --pitch-count / --pitch-model fail-closed.
         assert!(
             simulate_answer_with_runner(
+                &config_path,
                 &config,
                 &SimulateAnswerOptions {
                     operation_id: native_id,
@@ -1326,6 +1477,7 @@ mod tests {
         let mut sharpen_calls = 0u32;
         let mut select_calls = 0u32;
         let res = simulate_answer_with_runner(
+            &config_path,
             &config,
             &SimulateAnswerOptions {
                 operation_id: loop_id,
@@ -1387,6 +1539,7 @@ mod tests {
         let mut sub_sharpen = 0u32;
         let mut sub_select = 0u32;
         let res_sub = simulate_answer_with_runner(
+            &config_path,
             &config,
             &SimulateAnswerOptions {
                 operation_id: native_id,
@@ -1443,6 +1596,7 @@ mod tests {
         }
         assert!(
             simulate_answer_with_runner(
+                &config_path,
                 &config,
                 &SimulateAnswerOptions {
                     operation_id: loop_id,
@@ -1463,5 +1617,146 @@ mod tests {
             .await
             .is_err()
         );
+
+        // 7. Anti-clobber & anti-exfiltration: --output cannot target state.sqlite3,
+        //    config.toml, or credential_file; --rubric-file cannot read credential_file.
+        for forbidden_out in [&db_path, &config_path, &config.network.credential_file] {
+            assert!(
+                simulate_answer_with_runner(
+                    &config_path,
+                    &config,
+                    &SimulateAnswerOptions {
+                        operation_id: native_id,
+                        pitch_count: Some(2),
+                        max_sharpen_rounds: Some(0),
+                        pitch_model: None,
+                        sharpen_model: None,
+                        select_model: None,
+                        rubric_file: None,
+                        sharpen_guidance_file: None,
+                        select_guidance_file: None,
+                        start_from: StartFrom::Fresh,
+                        output: Some(forbidden_out.clone()),
+                        confirm: false,
+                    },
+                    |_, _, _| async { unreachable!() },
+                )
+                .await
+                .is_err(),
+                "must refuse --output targeting {}",
+                forbidden_out.display()
+            );
+        }
+        assert!(
+            simulate_answer_with_runner(
+                &config_path,
+                &config,
+                &SimulateAnswerOptions {
+                    operation_id: native_id,
+                    pitch_count: Some(2),
+                    max_sharpen_rounds: Some(0),
+                    pitch_model: None,
+                    sharpen_model: None,
+                    select_model: None,
+                    rubric_file: Some(config.network.credential_file.clone()),
+                    sharpen_guidance_file: None,
+                    select_guidance_file: None,
+                    start_from: StartFrom::Fresh,
+                    output: None,
+                    confirm: false,
+                },
+                |_, _, _| async { unreachable!() },
+            )
+            .await
+            .is_err(),
+            "must refuse --rubric-file targeting credential_file"
+        );
+
+        // 8. Disabled-config guidance files load & layer bundled Sharpen/Select instructions,
+        //    and cross-harness overrides reset executable & clear omp cleanly.
+        let custom_rubric = dir.path().join("custom-rubric.md");
+        let custom_select = dir.path().join("custom-select.md");
+        std::fs::write(&custom_rubric, "Custom disabled-config rubric.").unwrap();
+        std::fs::write(&custom_select, "Prefer concrete causal mechanisms.").unwrap();
+        let mut disabled_cfg = config.clone();
+        disabled_cfg.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+            enabled: false,
+            pitch_count: 2,
+            max_sharpen_rounds: 1,
+            rubric_file: Some(custom_rubric),
+            select_guidance_file: Some(custom_select),
+            ..AnswerLoopConfig::default()
+        });
+        let reconstructed = reconstruct_inputs(
+            &config_path,
+            &disabled_cfg,
+            &SimulateAnswerOptions {
+                operation_id: native_id,
+                pitch_count: Some(2),
+                max_sharpen_rounds: Some(1),
+                pitch_model: Some("omp:openrouter/model-a@high".into()),
+                sharpen_model: None,
+                select_model: Some("hermes:gpt-5@medium".into()),
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(reconstructed.rubric, "Custom disabled-config rubric.");
+        assert!(
+            reconstructed
+                .select_guidance
+                .contains(BUNDLED_SELECT_GUIDANCE)
+        );
+        assert!(
+            reconstructed
+                .select_guidance
+                .contains("Prefer concrete causal mechanisms.")
+        );
+        assert_eq!(reconstructed.pitch_model.harness, Harness::Omp);
+        assert_eq!(reconstructed.pitch_model.executable, PathBuf::from("omp"));
+        assert_eq!(reconstructed.select_model.harness, Harness::Hermes);
+        assert_eq!(
+            reconstructed.select_model.executable,
+            PathBuf::from("hermes")
+        );
+        assert!(reconstructed.select_model.omp.is_none());
+
+        // 9. Pre-existing non-private (0755) state_dir/simulations directory fails closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sim_dir = config.state_dir.join("simulations");
+            std::fs::set_permissions(&sim_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                simulate_answer_with_runner(
+                    &config_path,
+                    &config,
+                    &SimulateAnswerOptions {
+                        operation_id: native_id,
+                        pitch_count: Some(2),
+                        max_sharpen_rounds: Some(0),
+                        pitch_model: None,
+                        sharpen_model: None,
+                        select_model: None,
+                        rubric_file: None,
+                        sharpen_guidance_file: None,
+                        select_guidance_file: None,
+                        start_from: StartFrom::Fresh,
+                        output: None,
+                        confirm: false,
+                    },
+                    |_, _, _| async { unreachable!() },
+                )
+                .await
+                .is_err(),
+                "0755 simulations directory must fail closed"
+            );
+            std::fs::set_permissions(&sim_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 }

@@ -569,7 +569,7 @@ enum MigrationCommand {
 
 These are operator-selected examples, not recommended risk limits.
 Legacy initial authority adoption additionally requires "adopt_legacy":true.
-An unchanged current-shape configuration with a format-3 journal accepts {}.
+An unchanged current-shape configuration with a format-3 or format-4 journal accepts {}.
 A per-lane configuration carrying the retired schema_version = 2 marker with a
 format-4 journal also accepts {} for explicit marker removal; policy, lane
 controls, generation and journal history remain unchanged. Ordinary config
@@ -1000,7 +1000,7 @@ fn discovery() -> Value {
         {"name":"config state-path","network_writes":false,"local_writes":false,"purpose":"plain absolute state path without opening journal"},
         {"name":"config schema","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"setting types, defaults and immutable boundaries; no config required"},
         {"name":"config apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"nested JSON merge patch on stdin; --expected-revision from config check.file_revision or config show.file_revision"},
-        {"name":"config migrate preview","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"JSON proposal on stdin; explicit per-lane caps/candidate for legacy sources, or {} for unchanged current-shape config with format-3 journal; requires stopped durable global pause; snapshot token binds target_journal_format","target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT},
+        {"name":"config migrate preview","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"JSON proposal on stdin; explicit per-lane caps/candidate for legacy sources, or {} for unchanged current-shape config with format-3 or format-4 journal; requires stopped durable global pause; snapshot token binds target_journal_format","target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT},
         {"name":"config migrate apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"private_output":true,"purpose":"preview request JSON on stdin; --expected-token and, when required, matching --accept-risk-change token; converts only the token-bound target while stopped and remains paused"},
         {"name":"config migrate resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"--state-dir and --expected-token; finishes only the exact sealed target; recognized historical target3 returns further_migration_required=true and requires separate 3-to-current preview/apply; never resumes participation or retargets evidence"},
         {"name":"config migrate status","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"--state-dir; recovery_supported, recovery_prerequisite and preserved history without loading conflicting configuration"},
@@ -1573,6 +1573,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         } => Ok((
             "simulate_answer",
             agmi::simulate::simulate_answer(
+                &path,
                 &config,
                 &agmi::simulate::SimulateAnswerOptions {
                     operation_id: *operation,

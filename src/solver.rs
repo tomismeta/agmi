@@ -146,7 +146,7 @@ impl std::fmt::Debug for SolverRequest {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolverResult {
     pub answer: Option<String>,
@@ -155,6 +155,19 @@ pub struct SolverResult {
     pub provider: String,
     pub model: String,
     pub run_id: String,
+}
+
+impl std::fmt::Debug for SolverResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SolverResult")
+            .field("has_answer", &self.answer.is_some())
+            .field("score", &self.score)
+            .field("has_reasoning", &self.reasoning.is_some())
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("run_id", &self.run_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize)]

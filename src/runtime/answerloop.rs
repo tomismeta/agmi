@@ -391,6 +391,15 @@ impl AnswerLoopSlot {
                 return Ok(());
             }
             if !host.active(LaneId::Answer)? {
+                if now() >= run.run_deadline_at {
+                    host.store.close_answerloop_without_winner(
+                        &host.config,
+                        &run.binding,
+                        StopReason::AbortedDeadline,
+                        false,
+                    )?;
+                    self.run = None;
+                }
                 return Ok(());
             }
             let run_rec = host
@@ -414,9 +423,14 @@ impl AnswerLoopSlot {
                     slot_id,
                     stop_reason,
                 } => {
+                    let winner_model = match slots.iter().find(|s| s.id == slot_id).map(|s| s.stage)
+                    {
+                        Some(Stage::Sharpen) => &run.eff.sharpen_model.model,
+                        _ => &run.eff.pitch_model.model,
+                    };
                     let sanitized = json!({
                         "provider": "answerloop",
-                        "model": run.eff.pitch_model.model,
+                        "model": winner_model,
                         "winner_slot_id": slot_id,
                         "stop_reason": stop_reason.as_str(),
                         "slots_executed": slots.len(),
@@ -507,6 +521,56 @@ impl AnswerLoopSlot {
         Ok(())
     }
 
+    /// Finalize an active run cleanly when a slot request fails prelaunch setup or
+    /// `--once` cannot start another handle: commit any valid incumbent rather than
+    /// crashing `run_loop` or discarding verified work via `InterruptedRecovery`.
+    fn finalize_stage_blocked(&mut self, host: &mut HostAccess, stage: Stage) -> Result<()> {
+        let Some(run) = self.run.take() else {
+            return Ok(());
+        };
+        if host
+            .store
+            .operation(run.op.id)?
+            .is_none_or(|op| op.state != "loop_active")
+        {
+            return Ok(());
+        }
+        let slots = host.store.answerloop_slots(run.op.id)?;
+        if let Some(inc_id) = derive_incumbent(&slots) {
+            let stop_reason = match stage {
+                Stage::Pitch => StopReason::PrelaunchStoppedAdditionalPitches,
+                Stage::Sharpen => StopReason::PrelaunchStoppedSharpen,
+                Stage::Select => StopReason::PrelaunchStoppedSelect,
+            };
+            let winner_model = match slots.iter().find(|s| s.id == inc_id).map(|s| s.stage) {
+                Some(Stage::Sharpen) => &run.eff.sharpen_model.model,
+                _ => &run.eff.pitch_model.model,
+            };
+            let sanitized = json!({
+                "provider": "answerloop",
+                "model": winner_model,
+                "winner_slot_id": inc_id,
+                "stop_reason": stop_reason.as_str(),
+                "slots_executed": slots.len(),
+            });
+            host.store.commit_answerloop_winner(
+                &host.config,
+                &run.binding,
+                inc_id,
+                stop_reason,
+                &sanitized,
+            )?;
+        } else {
+            host.store.close_answerloop_without_winner(
+                &host.config,
+                &run.binding,
+                StopReason::AbortedPrelaunch,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Reserve a slot and launch preflight. Returns `Ok(true)` if an async handle
     /// was started (or we should stop advancing this tick), `Ok(false)` if preflight
     /// finished synchronously and was immediately recorded so the caller can re-evaluate.
@@ -514,9 +578,15 @@ impl AnswerLoopSlot {
         let kind = LaneId::Answer;
         if !host.permit_current()? {
             host.start_identity(kind)?;
+            if host.once.is_some() && !host.any_handles() {
+                self.finalize_stage_blocked(host, plan.stage)?;
+            }
             return Ok(true);
         }
         let Some((account, lane)) = host.lane_gates(kind)? else {
+            if host.once.is_some() && !host.any_handles() {
+                self.finalize_stage_blocked(host, plan.stage)?;
+            }
             return Ok(true);
         };
         host.reload()?;
@@ -530,6 +600,11 @@ impl AnswerLoopSlot {
             return Ok(true);
         }
         if !host.active(kind)? || !host.permit_current()? {
+            drop(lane);
+            drop(account);
+            if host.once.is_some() && !host.any_handles() {
+                self.finalize_stage_blocked(host, plan.stage)?;
+            }
             return Ok(true);
         }
         let remaining_run_secs = run.run_deadline_at.saturating_sub(now());
@@ -542,10 +617,21 @@ impl AnswerLoopSlot {
                 .min(u64::try_from(remaining_run_secs).unwrap_or(1))
                 .max(1),
         );
-        let (native_req, model_cfg) = Self::build_slot_request(host, run, &plan)?;
-        let selection = ModelSelection::new(model_cfg)?;
-        let requested_route_json = serde_json::to_string(&selection)?;
-        let request_digest = native_req.digest()?;
+        let prepared = Self::build_slot_request(host, run, &plan).and_then(|(req, model_cfg)| {
+            let selection = ModelSelection::new(model_cfg)?;
+            let requested_route_json = serde_json::to_string(&selection)?;
+            let request_digest = req.digest()?;
+            Ok((req, selection, requested_route_json, request_digest))
+        });
+        let (native_req, selection, requested_route_json, request_digest) = match prepared {
+            Ok(parts) => parts,
+            Err(_) => {
+                drop(lane);
+                drop(account);
+                self.finalize_stage_blocked(host, plan.stage)?;
+                return Ok(true);
+            }
+        };
         let invocation_id = new_invocation_id()?;
         let stamp = host.admission_stamp(kind)?;
         let Some(slot_id) = host.store.reserve_answerloop_slot(
@@ -568,6 +654,22 @@ impl AnswerLoopSlot {
             },
         )?
         else {
+            let op_id = run.op.id;
+            let work_key = run.op.key.clone();
+            let deadline_at = run.run_deadline_at;
+            drop(lane);
+            drop(account);
+            if now() >= deadline_at
+                || host
+                    .store
+                    .answerloop_remaining_work_budget(&host.config, op_id, &work_key)?
+                    == 0
+            {
+                return Ok(false);
+            }
+            if host.once.is_some() && !host.any_handles() {
+                self.finalize_stage_blocked(host, plan.stage)?;
+            }
             return Ok(true);
         };
         let mut active_slot = ActiveSlot {
@@ -726,9 +828,17 @@ impl AnswerLoopSlot {
         }
         if !host.permit_current()? {
             host.start_identity(kind)?;
+            if host.once.is_some() && !host.any_handles() {
+                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
+                self.advance(host)?;
+            }
             return Ok(());
         }
         let Some((account, lane)) = host.lane_gates(kind)? else {
+            if host.once.is_some() && !host.any_handles() {
+                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
+                self.advance(host)?;
+            }
             return Ok(());
         };
         host.reload()?;
@@ -745,6 +855,12 @@ impl AnswerLoopSlot {
             || !host.scoped_observation_current(kind, &observation)?
             || !host.preparation_allowed(kind, run.request.epoch)?
         {
+            drop(lane);
+            drop(account);
+            if host.once.is_some() && !host.any_handles() {
+                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
+                self.advance(host)?;
+            }
             return Ok(());
         }
         let stamp = host.admission_stamp(kind)?;
@@ -764,15 +880,14 @@ impl AnswerLoopSlot {
             slot.slot_id,
             effective_deadline_unix,
         )? {
-            if Self::pending_expired(run, slot) {
-                drop(lane);
-                drop(account);
-                return self.retire_pending(
-                    host,
-                    &key,
-                    NativeReasonCode::PendingRetired.as_str(),
-                    false,
-                );
+            let expired = Self::pending_expired(run, slot);
+            drop(lane);
+            drop(account);
+            if expired || (host.once.is_some() && !host.any_handles()) {
+                self.retire_pending(host, &key, NativeReasonCode::PendingRetired.as_str(), false)?;
+                if host.once.is_some() {
+                    self.advance(host)?;
+                }
             }
             return Ok(());
         }

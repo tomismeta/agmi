@@ -1810,6 +1810,24 @@ impl Config {
                 )
             );
         }
+        if let Some(eff) = self.effective_answer_loop() {
+            let escaped_len = serde_json::to_vec(&(
+                &*self.capabilities.answer.model.core_guidance,
+                &*self.capabilities.answer.model.guidance,
+                &*eff.rubric,
+                &*eff.sharpen_guidance,
+                &*eff.select_guidance,
+            ))
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+            if escaped_len > 512 * 1024 {
+                return Err(ConfigDiagnostic::new(
+                    "invalid_config",
+                    "Combined JSON-escaped AnswerLoop guidance layers exceed prompt budget.",
+                )
+                .into());
+            }
+        }
         Ok(())
     }
     pub(crate) fn effective_answer_loop(&self) -> Option<EffectiveAnswerLoop> {
@@ -1853,24 +1871,16 @@ impl Config {
         } else {
             Arc::from(crate::answerloop::BUNDLED_RUBRIC)
         };
-        let sharpen_guidance = if loop_cfg.sharpen_guidance.trim().is_empty() {
-            Arc::from(crate::answerloop::BUNDLED_SHARPEN_GUIDANCE)
-        } else {
-            Arc::from(format!(
-                "{}\n\n{}",
-                crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
-                loop_cfg.sharpen_guidance
-            ))
-        };
-        let select_guidance = if loop_cfg.select_guidance.trim().is_empty() {
-            Arc::from(crate::answerloop::BUNDLED_SELECT_GUIDANCE)
-        } else {
-            Arc::from(format!(
-                "{}\n\n{}",
-                crate::answerloop::BUNDLED_SELECT_GUIDANCE,
-                loop_cfg.select_guidance
-            ))
-        };
+        let sharpen_guidance: Arc<str> = crate::answerloop::layer_stage_guidance(
+            crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
+            &loop_cfg.sharpen_guidance,
+        )
+        .into();
+        let select_guidance: Arc<str> = crate::answerloop::layer_stage_guidance(
+            crate::answerloop::BUNDLED_SELECT_GUIDANCE,
+            &loop_cfg.select_guidance,
+        )
+        .into();
         Some(EffectiveAnswerLoop {
             pitch_count: loop_cfg.pitch_count,
             max_sharpen_rounds: loop_cfg.max_sharpen_rounds,

@@ -447,10 +447,10 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
     for lane in fixture.lanes.values():
         lane['mode'] = 'off'
     fixture.configure()
-    if not config_only:
-        fixture.invoke('pause')
     fixture.config.write_text('schema_version = 2\n' + fixture.config.read_text())
     fixture.config.chmod(0o600)
+    if not config_only:
+        run([str(old), '--json', 'pause'])
     original = tomllib.loads(fixture.config.read_text())
     expected = dict(original)
     expected.pop('schema_version')

@@ -250,17 +250,30 @@ impl AnswerLane {
                         let key = pending.key;
                         if services
                             .can_fresh(key.slot_id, crate::runtime::host::FreshTarget::PendingSlot)
-                            && let Some(flight) = services.begin_discovery()?
                         {
-                            services.consume_fresh(
-                                key.slot_id,
-                                crate::runtime::host::FreshTarget::PendingSlot,
-                            );
-                            self.read = Some(ChallengeRead {
-                                flight,
-                                target: Some(Target::PendingLoop(key)),
-                            });
-                            services.start_identity()?;
+                            if let Some(flight) = services.begin_discovery()? {
+                                services.consume_fresh(
+                                    key.slot_id,
+                                    crate::runtime::host::FreshTarget::PendingSlot,
+                                );
+                                self.read = Some(ChallengeRead {
+                                    flight,
+                                    target: Some(Target::PendingLoop(key)),
+                                });
+                                services.start_identity()?;
+                            }
+                        } else {
+                            // Freshness budget for this pending slot is exhausted (e.g. a
+                            // failed revalidation read in --once mode). Retire this slot as
+                            // NotStarted and immediately advance so any valid incumbent is
+                            // committed cleanly rather than aborting the whole run.
+                            services.retire_pending_loop(
+                                &mut self.answerloop,
+                                &key,
+                                "model_preflight_no_longer_current",
+                                false,
+                            )?;
+                            services.advance_answerloop(&mut self.answerloop)?;
                         }
                     }
                 }

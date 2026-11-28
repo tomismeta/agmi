@@ -244,7 +244,7 @@ macro_rules! artifact {
 }
 artifact!(AnswerArtifact);
 artifact!(GradeArtifact);
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectArtifact {
     pub choice: crate::answerloop::SelectChoice,
@@ -253,6 +253,18 @@ pub struct SelectArtifact {
     pub provider: String,
     pub model: String,
     pub run_id: String,
+}
+
+impl std::fmt::Debug for SelectArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectArtifact")
+            .field("choice", &self.choice)
+            .field("reason_code", &self.reason_code)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("run_id", &self.run_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug)]
