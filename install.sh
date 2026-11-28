@@ -90,14 +90,20 @@ printf '%s\n' "$MATCH" | (cd "$TMP" && eval "$SHA_CHECK")
 
 tar -xzf "${TMP}/${ARCHIVE}" -C "$TMP" agmi
 mkdir -p "$INSTALL_DIR"
-# Stage beside the destination and atomically rename into place.
+DEST="${INSTALL_DIR}/agmi"
+if [ -d "$DEST" ]; then
+  printf 'Refusing to install: destination %s is a directory\n' "$DEST" >&2
+  exit 1
+fi
+# Stage beside the destination, verify execution before publishing, then atomically rename.
 STAGE="$(mktemp "${INSTALL_DIR}/.agmi.install.XXXXXX")"
 cp "${TMP}/agmi" "$STAGE"
 chmod 0755 "$STAGE"
-mv -f "$STAGE" "${INSTALL_DIR}/agmi"
+INSTALLED_VERSION="$("$STAGE" --version)"
+mv -f "$STAGE" "$DEST"
 STAGE=""
 
-printf 'Installed %s (%s)\n' "${INSTALL_DIR}/agmi" "$("${INSTALL_DIR}/agmi" --version)"
+printf 'Installed %s (%s)\n' "$DEST" "$INSTALLED_VERSION"
 case ":${PATH:-}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)

@@ -2859,8 +2859,16 @@ fn compact_diagnostics_keeps_prerequisite_with_authorized_command_and_updates_li
     let scope_warning = json!({
         "kind": "instruction",
         "authorization_required": false,
-        "message": "This removes only the selected lane override."
+        "message": "Removes only this lane override; reread token on conflict. Global pause, config, and admission stay independent; no retry authority is created."
     });
+    let recover_warning = json!({
+        "kind": "instruction",
+        "authorization_required": false,
+        "message": "Inspect model evidence and stop controller before model-only abandonment; no refund, regeneration may incur extra model charge, sent requests stay."
+    });
+    // Medium #3: Operative clauses of real operator warnings fit inside the 160-byte compaction limit.
+    assert!(scope_warning["message"].as_str().unwrap().len() <= 160);
+    assert!(recover_warning["message"].as_str().unwrap().len() <= 160);
     let mut paired = json!({
         "healthy": false,
         "work": {

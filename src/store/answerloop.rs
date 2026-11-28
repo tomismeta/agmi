@@ -871,29 +871,36 @@ impl Store {
         let mut reason_code = outcome.reason_code;
         let mut answer_digest = outcome.draft_answer.map(|s| sha256_hex(s.as_bytes()));
 
-        // Skip wasted Select when a subsequent Pitch or Sharpen duplicates the current incumbent verbatim.
+        // Skip wasted Select when a subsequent Pitch or Sharpen duplicates the current
+        // incumbent verbatim OR reproduces any answer digest previously vetoed for
+        // rule violations in this run.
         if matches!(stage, Stage::Pitch | Stage::Sharpen)
             && outcome.execution == SlotExecution::Completed
             && outcome.outcome == SlotOutcome::Captured
             && decision == Some(SlotDecision::CandidateValid)
-            && let (Some(inc_id), Some(draft_digest)) =
-                (incumbent_slot_id, answer_digest.as_deref())
+            && let Some(draft_digest) = answer_digest.as_deref()
         {
-            let inc_digest: Option<String> = tx
-                .query_row(
-                    "SELECT answer_digest FROM answerloop_slot WHERE id=?1 AND operation_id=?2",
-                    params![inc_id, binding.operation_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            if inc_digest.as_deref() == Some(draft_digest) {
+            let prior_slots = Self::answerloop_slots_in(&tx, binding.operation_id)?;
+            if crate::answerloop::disqualified_answer_digests(&prior_slots).contains(draft_digest) {
                 decision = Some(SlotDecision::CandidateInvalid);
-                reason_code = if stage == Stage::Pitch {
-                    "pitch_identical_to_incumbent"
-                } else {
-                    "sharpen_identical_to_incumbent"
-                };
+                reason_code = "draft_matches_disqualified_answer";
+            } else if let Some(inc_id) = incumbent_slot_id {
+                let inc_digest: Option<String> = tx
+                    .query_row(
+                        "SELECT answer_digest FROM answerloop_slot WHERE id=?1 AND operation_id=?2",
+                        params![inc_id, binding.operation_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if inc_digest.as_deref() == Some(draft_digest) {
+                    decision = Some(SlotDecision::CandidateInvalid);
+                    reason_code = if stage == Stage::Pitch {
+                        "pitch_identical_to_incumbent"
+                    } else {
+                        "sharpen_identical_to_incumbent"
+                    };
+                }
             }
         }
 
@@ -1127,6 +1134,12 @@ impl Store {
         ensure!(
             answer_digest.as_deref() == Some(sha256_hex(draft_answer.as_bytes()).as_str()),
             "winner draft digest mismatch"
+        );
+        ensure!(
+            answer_digest
+                .as_deref()
+                .is_none_or(|d| !crate::answerloop::disqualified_answer_digests(&slots).contains(d)),
+            "winner draft matches a rule-disqualified answer digest"
         );
         let request_val: Value = serde_json::from_str(&request_raw)?;
         validate_winner_answer(&draft_answer, &request_val)?;
@@ -1467,7 +1480,7 @@ impl Store {
     ) -> Result<Vec<ObservedSlot>> {
         let mut stmt = db.prepare(
             "SELECT id,slot_index,stage,round,parent_slot_id,incumbent_slot_id,
-                    challenger_slot_id,launch_at,execution,outcome,decision,reason_code
+                    challenger_slot_id,launch_at,execution,outcome,decision,reason_code,answer_digest
              FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
         )?;
         let mut out = Vec::new();
@@ -1484,6 +1497,7 @@ impl Store {
                 .map(|raw| SlotDecision::parse(&raw).context("invalid answerloop decision"))
                 .transpose()?;
             let reason_code: Option<String> = r.get(11)?;
+            let answer_digest: Option<String> = r.get(12)?;
             let incumbent_disqualified =
                 reason_code.as_deref() == Some(crate::answerloop::INCUMBENT_DISQUALIFIED_REASON);
             out.push(ObservedSlot {
@@ -1498,6 +1512,7 @@ impl Store {
                 execution,
                 outcome,
                 decision,
+                answer_digest,
                 incumbent_disqualified,
             });
         }

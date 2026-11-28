@@ -162,7 +162,7 @@ pub(crate) fn read_bounded_regular_checked(
         let dir_meta = dir_file.metadata().map_err(|_| RegularReadError::Io)?;
         let dir_id = (dir_meta.dev(), dir_meta.ino());
         if let Some(state_id) = reserved_state_identity(reserved.state_dir)
-            && (dir_id == state_id || path_ancestors_match_id(parent, state_id))
+            && dir_fd_is_inside_state(dir_fd, dir_id, state_id).unwrap_or(true)
         {
             return Err(RegularReadError::ReservedTarget);
         }
@@ -353,6 +353,75 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], prefix: &str) -> io::Resul
     Ok(())
 }
 
+/// Atomically write a private 0600 file inside an already-pinned parent directory
+/// descriptor (`openat` + `renameat` + `fsync` on Unix) so publication cannot race
+/// intermediate directory renames.
+#[cfg(unix)]
+pub(crate) fn atomic_write_in_dir(
+    dir_file: &File,
+    file_name: &std::ffi::OsStr,
+    bytes: &[u8],
+    prefix: &str,
+) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir_fd = dir_file.as_raw_fd();
+    let target_c = CString::new(file_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid filename"))?;
+    let (tmp_c, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{prefix}-{}-{serial}.tmp", std::process::id());
+        let tmp_c = CString::new(tmp_name.as_bytes()).expect("ascii temp filename");
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            break (tmp_c, unsafe { File::from_raw_fd(fd) });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(err);
+    };
+    struct UnlinkAt<'a> {
+        dir_fd: libc::c_int,
+        name: &'a CString,
+        armed: bool,
+    }
+    impl Drop for UnlinkAt<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                unsafe {
+                    libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+                }
+            }
+        }
+    }
+    let mut guard = UnlinkAt {
+        dir_fd,
+        name: &tmp_c,
+        armed: true,
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let rc = unsafe { libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, target_c.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    guard.armed = false;
+    dir_file.sync_all()?;
+    Ok(())
+}
+
 /// Atomically publish a new private 0600 file WITHOUT replacing any existing file.
 /// Fails with `ErrorKind::AlreadyExists` if `path` already exists (including symlinks).
 pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8], prefix: &str) -> io::Result<()> {
@@ -416,6 +485,108 @@ fn path_ancestors_match_id(path: &Path, state_id: (u64, u64)) -> bool {
     false
 }
 
+/// Walk parent directory descriptors via `openat(cur_fd, "..")` up to filesystem root
+/// without re-resolving pathnames. Returns `Ok(true)` if `dir_fd` equals `state_id`
+/// or has `state_id` as any ancestor directory.
+#[cfg(unix)]
+fn dir_fd_is_inside_state(
+    dir_fd: libc::c_int,
+    dir_id: (u64, u64),
+    state_id: (u64, u64),
+) -> io::Result<bool> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+    if dir_id == state_id {
+        return Ok(true);
+    }
+    let dotdot = c"..";
+    let mut cur_id = dir_id;
+    let mut cur_fd = dir_fd;
+    let mut owned: Option<File> = None;
+    for _ in 0..256 {
+        let next_fd = unsafe {
+            libc::openat(
+                cur_fd,
+                dotdot.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let next_file = unsafe { File::from_raw_fd(next_fd) };
+        let meta = next_file.metadata()?;
+        let next_id = (meta.dev(), meta.ino());
+        if next_id == state_id {
+            return Ok(true);
+        }
+        if next_id == cur_id {
+            return Ok(false);
+        }
+        cur_id = next_id;
+        cur_fd = next_file.as_raw_fd();
+        owned = Some(next_file);
+    }
+    drop(owned);
+    // Depth cap exceeded: fail closed.
+    Ok(true)
+}
+
+fn is_registration_artifact_name(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    lower == "registration.json"
+        || (lower.starts_with("registration-")
+            && (lower.ends_with(".capture.json") || lower.ends_with(".intent.json")))
+}
+
+#[cfg(unix)]
+fn config_dir_registration_ids(config_path: &Path) -> Vec<(u64, u64)> {
+    let resolved = canonicalize_existing_prefix(config_path);
+    let Some(parent) = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| config_path.parent().filter(|p| !p.as_os_str().is_empty()))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entry in entries.flatten() {
+        if is_registration_artifact_name(&entry.file_name())
+            && let Some(id) = file_identity(&entry.path())
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+#[cfg(unix)]
+fn target_is_registration_artifact(config_path: &Path, target: &Path) -> bool {
+    let Some(name) = target.file_name() else {
+        return false;
+    };
+    if !is_registration_artifact_name(name) {
+        return false;
+    }
+    let resolved_config = canonicalize_existing_prefix(config_path);
+    let resolved_target = canonicalize_existing_prefix(target);
+    let cfg_parent = resolved_config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tgt_parent = resolved_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match (file_identity(cfg_parent), file_identity(tgt_parent)) {
+        (Some(a), Some(b)) => a == b,
+        _ => cfg_parent == tgt_parent,
+    }
+}
+
 #[cfg(unix)]
 fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -435,6 +606,9 @@ fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>
         }
     }
     if reserved_state_identity(reserved.state_dir) == Some(opened_id) {
+        return true;
+    }
+    if config_dir_registration_ids(reserved.config_path).contains(&opened_id) {
         return true;
     }
     false
@@ -506,17 +680,23 @@ pub(crate) fn is_reserved_target(
                 (meta.dev(), meta.ino())
             }),
         ];
+        let reg_ids = config_dir_registration_ids(config_path);
         for tid in target_ids.into_iter().flatten() {
-            if config_id == Some(tid) || cred_id == Some(tid) || state_id == Some(tid) {
+            if config_id == Some(tid)
+                || cred_id == Some(tid)
+                || state_id == Some(tid)
+                || reg_ids.contains(&tid)
+            {
                 return true;
             }
         }
-        // Reserve absent config/credential names relative to their actual parent directory
-        // so case-insensitive aliases cannot occupy a missing credential path.
+        // Reserve absent config/credential/registration names relative to their actual parent
+        // directory so case-insensitive aliases cannot occupy a missing protected path.
         if same_parent_case_insensitive_name(&resolved_target, &resolved_config)
             || resolved_cred
                 .as_deref()
                 .is_some_and(|cred| same_parent_case_insensitive_name(&resolved_target, cred))
+            || target_is_registration_artifact(config_path, &resolved_target)
         {
             return true;
         }
@@ -752,6 +932,14 @@ mod tests {
             );
             assert_eq!(
                 read_bounded_regular_checked(&hard, 4096, false, &ctx),
+                Err(RegularReadError::ReservedTarget)
+            );
+            // High #4: Registration recovery capture beside config.toml is reserved before read.
+            let capture = dir.path().join("registration-000001.capture.json");
+            fs::write(&capture, r#"{"api_key":"pk_recovery_secret"}"#).unwrap();
+            assert!(is_reserved_target(&config, &cred, &state, &capture));
+            assert_eq!(
+                read_bounded_regular_checked(&capture, 4096, false, &ctx),
                 Err(RegularReadError::ReservedTarget)
             );
         }

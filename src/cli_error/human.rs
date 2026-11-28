@@ -534,6 +534,8 @@ fn print_lane_row(data: &Value, lane: &str) {
         if intervention["release_truncated"] == true {
             print!(" (list incomplete)");
         }
+    } else if intervention["release_truncated"] == true {
+        print!("; blocking operation IDs omitted; use --verbose");
     }
     let model = &work["model"];
     if model["current_route"] == true {

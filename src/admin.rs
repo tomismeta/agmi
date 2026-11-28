@@ -993,11 +993,32 @@ pub fn guidance_set(
         Some(next)
     };
     if !dry_run {
-        // Content is durable before activating its reference. A crash can leave
-        // an inactive conventional file, never an active partial/missing file.
-        persist(&target, content_bytes)?;
-        if let Some(next) = &next_config {
-            persist(&path, next)?;
+        // Content is durable before activating its reference. Publish through the
+        // held parent directory descriptor so intermediate directory renames cannot race.
+        let target_dir = _guidance_lock.as_ref().unwrap_or(&lock);
+        #[cfg(unix)]
+        {
+            let target_name = target.file_name().ok_or_else(unsafe_file)?;
+            crate::fs_util::atomic_write_in_dir(
+                &target_dir._file,
+                target_name,
+                content_bytes,
+                "agmi-admin",
+            )
+            .map_err(|_| io_error())?;
+            if let Some(next) = &next_config {
+                let config_name = path.file_name().ok_or_else(unsafe_file)?;
+                crate::fs_util::atomic_write_in_dir(&lock._file, config_name, next, "agmi-admin")
+                    .map_err(|_| io_error())?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target_dir;
+            persist(&target, content_bytes)?;
+            if let Some(next) = &next_config {
+                persist(&path, next)?;
+            }
         }
     }
     let next_config_revision = next_config.as_deref().map(digest);

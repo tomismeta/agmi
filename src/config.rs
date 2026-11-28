@@ -1841,29 +1841,48 @@ impl Config {
         }
         Ok(())
     }
-    pub(crate) fn effective_answer_loop(&self) -> Option<EffectiveAnswerLoop> {
-        let loop_cfg = self.capabilities.answer.preparation.answer_loop.as_ref()?;
-        if !loop_cfg.is_effective() {
-            return None;
-        }
+    /// Shared effective AnswerLoop limits `(max_calls_per_run, slot_timeout_seconds, run_timeout_seconds)`
+    /// used identically by live `effective_answer_loop()` and offline `simulate`.
+    pub(crate) fn answerloop_effective_limits(
+        &self,
+        derived_calls: u32,
+        configured_max_calls: Option<u32>,
+        slot_timeout_override: Option<u64>,
+        run_timeout_override: Option<u64>,
+    ) -> (u32, u64, u64) {
+        let loop_cap = configured_max_calls.unwrap_or(derived_calls);
         let max_calls_per_run = self
             .capabilities
             .answer
             .preparation
             .max_attempts_per_work
             .finite()
-            .map_or(loop_cfg.derived_max_calls(), |work_cap| {
-                loop_cfg.derived_max_calls().min(work_cap)
-            });
-        let slot_timeout_seconds = loop_cfg
-            .slot_timeout_seconds
-            .unwrap_or(self.capabilities.answer.timeouts.model_seconds);
-        let run_timeout_seconds = loop_cfg.run_timeout_seconds.unwrap_or_else(|| {
+            .map_or(loop_cap, |work_cap| loop_cap.min(work_cap))
+            .max(1);
+        let slot_timeout_seconds = slot_timeout_override
+            .unwrap_or(self.capabilities.answer.timeouts.model_seconds)
+            .min(3600);
+        let run_timeout_seconds = run_timeout_override.unwrap_or_else(|| {
             slot_timeout_seconds
                 .saturating_mul(u64::from(max_calls_per_run))
                 .min(1800)
                 .max(slot_timeout_seconds)
         });
+        (max_calls_per_run, slot_timeout_seconds, run_timeout_seconds)
+    }
+
+    pub(crate) fn effective_answer_loop(&self) -> Option<EffectiveAnswerLoop> {
+        let loop_cfg = self.capabilities.answer.preparation.answer_loop.as_ref()?;
+        if !loop_cfg.is_effective() {
+            return None;
+        }
+        let (max_calls_per_run, slot_timeout_seconds, run_timeout_seconds) = self
+            .answerloop_effective_limits(
+                loop_cfg.derived_max_calls(),
+                loop_cfg.max_calls_per_run,
+                loop_cfg.slot_timeout_seconds,
+                loop_cfg.run_timeout_seconds,
+            );
         let base_model = &self.capabilities.answer.model;
         let pitch_model = loop_cfg
             .pitch_model

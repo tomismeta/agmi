@@ -169,10 +169,13 @@ pub(crate) struct SelectVerdict {
     pub(crate) preserves_rules_b: bool,
 }
 
+const SELECT_VERDICT_SCHEMA: &str = "agmi.select_verdict.v1";
+
 /// Encode structured private `Select` evidence (grades, rule preservation, choice,
 /// reason code, and rationale) for persistence in `answerloop_material` (`select_rationale`).
 pub(crate) fn encode_select_evidence(verdict: SelectVerdict, rationale: &str) -> String {
     serde_json::json!({
+        "schema": SELECT_VERDICT_SCHEMA,
         "choice": verdict.choice,
         "reason_code": verdict.reason_code,
         "grade_a": verdict.grade_a,
@@ -185,25 +188,29 @@ pub(crate) fn encode_select_evidence(verdict: SelectVerdict, rationale: &str) ->
 }
 
 /// Extract typed `rubric_verdict` metadata from a persisted `select_rationale` material.
+/// Requires the explicit schema tag and validated field types/ranges so legacy prose
+/// that happens to be JSON is never misclassified as a typed verdict.
 pub(crate) fn decode_select_verdict(raw: &str) -> Option<serde_json::Value> {
     let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = parsed.as_object()?;
-    if obj.contains_key("grade_a")
-        && obj.contains_key("grade_b")
-        && obj.contains_key("preserves_rules_a")
-        && obj.contains_key("preserves_rules_b")
-    {
-        Some(serde_json::json!({
-            "choice": obj.get("choice"),
-            "reason_code": obj.get("reason_code"),
-            "grade_a": obj.get("grade_a"),
-            "grade_b": obj.get("grade_b"),
-            "preserves_rules_a": obj.get("preserves_rules_a"),
-            "preserves_rules_b": obj.get("preserves_rules_b"),
-        }))
-    } else {
-        None
+    if obj.get("schema").and_then(serde_json::Value::as_str) != Some(SELECT_VERDICT_SCHEMA) {
+        return None;
     }
+    let choice: SelectChoice = serde_json::from_value(obj.get("choice")?.clone()).ok()?;
+    let reason_code: SelectReasonCode =
+        serde_json::from_value(obj.get("reason_code")?.clone()).ok()?;
+    let grade_a = obj.get("grade_a")?.as_u64().filter(|g| *g <= 3)?;
+    let grade_b = obj.get("grade_b")?.as_u64().filter(|g| *g <= 3)?;
+    let preserves_rules_a = obj.get("preserves_rules_a")?.as_bool()?;
+    let preserves_rules_b = obj.get("preserves_rules_b")?.as_bool()?;
+    Some(serde_json::json!({
+        "choice": choice,
+        "reason_code": reason_code,
+        "grade_a": grade_a,
+        "grade_b": grade_b,
+        "preserves_rules_a": preserves_rules_a,
+        "preserves_rules_b": preserves_rules_b,
+    }))
 }
 
 impl PresentationOrder {
@@ -254,13 +261,11 @@ impl PresentationOrder {
             (Self::IncumbentFirst, SelectChoice::B) | (Self::ChallengerFirst, SelectChoice::A)
         );
 
-        // If the incumbent itself violates hard rules, it must NEVER be kept.
+        // Rule eligibility precedes numeric grade: if the incumbent itself violates hard
+        // rules, any rule-preserving challenger chosen by Select replaces it regardless of
+        // numeric grade; otherwise the incumbent is durably disqualified.
         if !incumbent_preserves {
-            if picks_challenger
-                && !reason_is_tie
-                && challenger_preserves
-                && challenger_grade >= incumbent_grade
-            {
+            if picks_challenger && !reason_is_tie && challenger_preserves {
                 return (
                     SlotDecision::PromoteChallenger,
                     verdict.reason_code.as_str(),
@@ -426,6 +431,7 @@ pub(crate) struct ObservedSlot {
     pub execution: SlotExecution,
     pub outcome: SlotOutcome,
     pub decision: Option<SlotDecision>,
+    pub answer_digest: Option<String>,
     pub incumbent_disqualified: bool,
 }
 
@@ -485,25 +491,67 @@ pub(crate) fn deterministic_presentation_order(
     }
 }
 
+/// Collect answer digests permanently vetoed by a rule-violation `Select` verdict.
+pub(crate) fn disqualified_answer_digests(
+    slots: &[ObservedSlot],
+) -> std::collections::HashSet<&str> {
+    let mut digests_by_slot = std::collections::HashMap::<i64, &str>::new();
+    let mut vetoed = std::collections::HashSet::new();
+    for slot in slots {
+        if let Some(d) = slot.answer_digest.as_deref() {
+            digests_by_slot.insert(slot.id, d);
+        }
+        if slot.execution == SlotExecution::Completed
+            && slot.outcome == SlotOutcome::Captured
+            && slot.stage == Stage::Select
+            && slot.decision == Some(SlotDecision::NoDecision)
+            && slot.incumbent_disqualified
+        {
+            for id in [slot.incumbent_slot_id, slot.challenger_slot_id]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(d) = digests_by_slot.get(&id) {
+                    vetoed.insert(*d);
+                }
+            }
+        }
+    }
+    vetoed
+}
+
 /// Derive the current verified incumbent slot purely from ordered observed slots.
-/// Any candidate explicitly disqualified by a rule-violation `Select` verdict is
-/// permanently excluded and can never remain incumbent or become dispatchable.
+/// Any candidate explicitly disqualified by a rule-violation `Select` verdict — AND
+/// any later slot reproducing a vetoed answer's digest verbatim — is permanently
+/// excluded and can never remain incumbent or become dispatchable.
 pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
     let mut incumbent: Option<i64> = None;
     let mut disqualified = std::collections::HashSet::new();
+    let mut digests_by_slot = std::collections::HashMap::<i64, &str>::new();
+    let mut vetoed_digests = std::collections::HashSet::<&str>::new();
     for slot in slots {
+        if let Some(d) = slot.answer_digest.as_deref() {
+            digests_by_slot.insert(slot.id, d);
+        }
         if slot.execution != SlotExecution::Completed || slot.outcome != SlotOutcome::Captured {
             continue;
         }
+        let digest_vetoed = slot
+            .answer_digest
+            .as_deref()
+            .is_some_and(|d| vetoed_digests.contains(d));
         match (slot.stage, slot.decision) {
             (Stage::Pitch, Some(SlotDecision::CandidateValid))
-                if incumbent.is_none() && !disqualified.contains(&slot.id) =>
+                if incumbent.is_none() && !disqualified.contains(&slot.id) && !digest_vetoed =>
             {
                 incumbent = Some(slot.id);
             }
             (Stage::Select, Some(SlotDecision::PromoteChallenger)) => {
                 if let Some(challenger) = slot.challenger_slot_id
                     && !disqualified.contains(&challenger)
+                    && !digests_by_slot
+                        .get(&challenger)
+                        .is_some_and(|d| vetoed_digests.contains(d))
                 {
                     incumbent = Some(challenger);
                 }
@@ -511,12 +559,18 @@ pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
             (Stage::Select, Some(SlotDecision::NoDecision)) if slot.incumbent_disqualified => {
                 if let Some(inc) = slot.incumbent_slot_id {
                     disqualified.insert(inc);
+                    if let Some(d) = digests_by_slot.get(&inc) {
+                        vetoed_digests.insert(*d);
+                    }
                     if incumbent == Some(inc) {
                         incumbent = None;
                     }
                 }
                 if let Some(chal) = slot.challenger_slot_id {
                     disqualified.insert(chal);
+                    if let Some(d) = digests_by_slot.get(&chal) {
+                        vetoed_digests.insert(*d);
+                    }
                 }
             }
             _ => {}
@@ -745,6 +799,7 @@ mod tests {
             execution,
             outcome,
             decision,
+            answer_digest: None,
             incumbent_disqualified: false,
         }
     }
@@ -1046,6 +1101,7 @@ mod tests {
                 execution: SlotExecution::Completed,
                 outcome: SlotOutcome::Captured,
                 decision: Some(dec),
+                answer_digest: None,
                 incumbent_disqualified: rsn == INCUMBENT_DISQUALIFIED_REASON,
             };
             let history = [p0, p1, sel];
@@ -1057,6 +1113,62 @@ mod tests {
                 }
             );
         }
+
+        // High #2: Rule eligibility precedes numeric grade — grade-2 compliant challenger
+        // replaces grade-3 rule-violating incumbent in BOTH presentation orders!
+        for (order, choice, ga, gb, pa, pb) in [
+            (
+                PresentationOrder::IncumbentFirst,
+                SelectChoice::B,
+                3,
+                2,
+                false,
+                true,
+            ),
+            (
+                PresentationOrder::ChallengerFirst,
+                SelectChoice::A,
+                2,
+                3,
+                true,
+                false,
+            ),
+        ] {
+            let verdict = SelectVerdict {
+                choice,
+                reason_code: SelectReasonCode::BetterConstraintFit,
+                grade_a: ga,
+                grade_b: gb,
+                preserves_rules_a: pa,
+                preserves_rules_b: pb,
+            };
+            assert_eq!(
+                order.resolve_verdict(verdict, true),
+                (SlotDecision::PromoteChallenger, "better_constraint_fit")
+            );
+        }
+
+        // Low #2: Legacy plain-text JSON without explicit schema tag is ignored by decode_select_verdict.
+        assert!(
+            decode_select_verdict(
+                r#"{"grade_a":99,"grade_b":0,"preserves_rules_a":true,"preserves_rules_b":false}"#
+            )
+            .is_none()
+        );
+        let encoded = encode_select_evidence(
+            SelectVerdict {
+                choice: SelectChoice::B,
+                reason_code: SelectReasonCode::StrongerMechanism,
+                grade_a: 2,
+                grade_b: 3,
+                preserves_rules_a: true,
+                preserves_rules_b: true,
+            },
+            "Candidate B has stronger causal proof.",
+        );
+        let decoded = decode_select_verdict(&encoded).unwrap();
+        assert_eq!(decoded["grade_a"], 2);
+        assert_eq!(decoded["grade_b"], 3);
     }
 
     #[test]

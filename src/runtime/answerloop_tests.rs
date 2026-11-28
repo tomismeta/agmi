@@ -918,7 +918,7 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
         config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
         config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
             enabled: true,
-            pitch_count: 2,
+            pitch_count: 3,
             max_sharpen_rounds: 0,
             slot_timeout_seconds: Some(30),
             run_timeout_seconds: Some(300),
@@ -1120,6 +1120,25 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
                 )
                 .is_err(),
             "disqualified incumbent must never commit to a dispatchable payload"
+        );
+
+        // High #1: A 3rd Pitch reproducing the vetoed draft verbatim MUST be marked
+        // CandidateInvalid and NEVER become incumbent or commit!
+        let s2 = reserve_and_finish_pitch(&mut host, 3, "Pitch 0 burn draft violating rule.");
+        let run_after_p3 = host.ctx.store.answerloop_run(op.id).unwrap().unwrap();
+        assert_eq!(run_after_p3.incumbent_slot_id, None);
+        assert!(
+            host.ctx
+                .store
+                .commit_answerloop_winner(
+                    &host.ctx.config,
+                    &binding,
+                    s2,
+                    StopReason::PlanCompleted,
+                    &json!({}),
+                )
+                .is_err(),
+            "3rd pitch reproducing vetoed text verbatim must never commit"
         );
 
         let slots = host.ctx.store.answerloop_slots(op.id).unwrap();

@@ -25,9 +25,7 @@ recovers cleanly across restarts without silently replaying uncertain effects.
 **Linux x86-64 (prebuilt static binary — no Rust required):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o agmi-install.sh \
-  && sh agmi-install.sh \
-  && rm -f agmi-install.sh
+sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o "$S" && sh "$S"'
 ```
 
 **Any platform with Rust (Linux, macOS, ARM64):**
@@ -44,17 +42,21 @@ Verify with `agmi --version` (ensure `~/.local/bin` or `~/.cargo/bin` is on your
 
 Download `agmi-<tag>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the
 [latest GitHub release](https://github.com/tomismeta/agmi/releases/latest), then
-verify the exact archive entry and install atomically:
+verify the exact archive entry and install atomically from a private temporary directory:
 
 ```sh
 ARCHIVE="agmi-<tag>-x86_64-unknown-linux-musl.tar.gz"
 MATCH="$(awk -v f="$ARCHIVE" 'NF == 2 && $2 == f { print; c++ } END { exit (c == 1 ? 0 : 1) }' SHA256SUMS)" \
   && [ -n "$MATCH" ] \
   && printf '%s\n' "$MATCH" | sha256sum -c - \
-  && tar -xzf "$ARCHIVE" agmi \
+  && WORK="$(mktemp -d)" \
+  && tar -xzf "$ARCHIVE" -C "$WORK" agmi \
   && mkdir -p "$HOME/.local/bin" \
+  && [ ! -d "$HOME/.local/bin/agmi" ] \
   && STAGE="$(mktemp "$HOME/.local/bin/.agmi.XXXXXX")" \
-  && cp agmi "$STAGE" && chmod 0755 "$STAGE" && mv -f "$STAGE" "$HOME/.local/bin/agmi"
+  && cp "$WORK/agmi" "$STAGE" && chmod 0755 "$STAGE" && "$STAGE" --version \
+  && mv -f "$STAGE" "$HOME/.local/bin/agmi" \
+  && rm -rf "$WORK"
 ```
 
 Checksums verify integrity under GitHub publisher trust.

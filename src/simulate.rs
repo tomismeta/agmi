@@ -622,42 +622,37 @@ fn reconstruct_inputs(
         .preparation
         .max_attempts_per_work
         .finite();
-    // Mirror Config::effective_answer_loop() live intersection of derived_calls,
-    // max_calls_per_run, and preparation.max_attempts_per_work unless CLI flags
-    // explicitly override stage counts.
-    let live_effective_cap = match (configured_cap, work_attempt_cap) {
-        (Some(c), Some(w)) => Some(c.min(w)),
-        (Some(c), None) => Some(c),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
-    };
-    let (max_calls, budget_override) = match live_effective_cap {
-        Some(live_cap) if !cli_count_override => (derived_calls.min(live_cap).max(1), None),
-        Some(live_cap) if derived_calls > live_cap => (
+    let (live_max_calls, slot_timeout_seconds, live_run_timeout_seconds) = config
+        .answerloop_effective_limits(
             derived_calls,
-            Some(json!({
-                "live_effective_max_calls": live_cap,
-                "configured_max_calls_per_run": configured_cap,
-                "work_attempt_cap": work_attempt_cap,
-                "effective_loop_max_calls": derived_calls,
-                "reason": "cli_stage_count_override",
-            })),
-        ),
-        _ => (derived_calls, None),
-    };
-    let slot_timeout_seconds = configured_al
-        .and_then(|al| al.slot_timeout_seconds)
-        .unwrap_or(config.capabilities.answer.timeouts.model_seconds)
-        .min(3600);
-    // Match Config::effective_answer_loop() default run_timeout_seconds formula exactly.
-    let run_timeout_seconds = configured_al
-        .and_then(|al| al.run_timeout_seconds)
-        .unwrap_or_else(|| {
-            slot_timeout_seconds
-                .saturating_mul(u64::from(max_calls))
-                .min(1800)
-                .max(slot_timeout_seconds)
-        });
+            configured_cap,
+            configured_al.and_then(|al| al.slot_timeout_seconds),
+            configured_al.and_then(|al| al.run_timeout_seconds),
+        );
+    let (max_calls, run_timeout_seconds, budget_override) =
+        if cli_count_override && derived_calls > live_max_calls {
+            let run_timeout = configured_al
+                .and_then(|al| al.run_timeout_seconds)
+                .unwrap_or_else(|| {
+                    slot_timeout_seconds
+                        .saturating_mul(u64::from(derived_calls))
+                        .min(1800)
+                        .max(slot_timeout_seconds)
+                });
+            (
+                derived_calls,
+                run_timeout,
+                Some(json!({
+                    "live_effective_max_calls": live_max_calls,
+                    "configured_max_calls_per_run": configured_cap,
+                    "work_attempt_cap": work_attempt_cap,
+                    "effective_loop_max_calls": derived_calls,
+                    "reason": "cli_stage_count_override",
+                })),
+            )
+        } else {
+            (live_max_calls, live_run_timeout_seconds, None)
+        };
 
     let base_pitch = configured_al
         .and_then(|al| al.pitch_model.as_ref())
@@ -892,6 +887,7 @@ where
             execution: SlotExecution::Completed,
             outcome: SlotOutcome::Captured,
             decision: Some(SlotDecision::CandidateValid),
+            answer_digest: Some(sha256_hex(submitted.as_bytes())),
             incumbent_disqualified: false,
         });
         slot_reports.push(json!({
@@ -952,9 +948,15 @@ where
                 if let Ok(NativeArtifact::Answer(ans)) = comp.result
                     && let Some(text) = ans.into_result().answer
                 {
+                    let digest = sha256_hex(text.as_bytes());
                     let inc_text = crate::answerloop::derive_incumbent(&observed_slots)
                         .and_then(|id| drafts.get(&id));
-                    if inc_text.is_some_and(|inc| inc == &text) {
+                    if crate::answerloop::disqualified_answer_digests(&observed_slots)
+                        .contains(digest.as_str())
+                    {
+                        decision = Some(SlotDecision::CandidateInvalid);
+                        reason = "draft_matches_disqualified_answer".into();
+                    } else if inc_text.is_some_and(|inc| inc == &text) {
                         decision = Some(SlotDecision::CandidateInvalid);
                         reason = "pitch_identical_to_incumbent".into();
                     } else {
@@ -977,6 +979,7 @@ where
                     execution: exec,
                     outcome,
                     decision,
+                    answer_digest: draft_text.as_deref().map(|s| sha256_hex(s.as_bytes())),
                     incumbent_disqualified: false,
                 });
                 slot_reports.push(json!({
@@ -1031,7 +1034,13 @@ where
                 if let Ok(NativeArtifact::Answer(ans)) = comp.result
                     && let Some(text) = ans.into_result().answer
                 {
-                    if text == incumbent_draft {
+                    let digest = sha256_hex(text.as_bytes());
+                    if crate::answerloop::disqualified_answer_digests(&observed_slots)
+                        .contains(digest.as_str())
+                    {
+                        decision = Some(SlotDecision::CandidateInvalid);
+                        reason = "draft_matches_disqualified_answer".into();
+                    } else if text == incumbent_draft {
                         decision = Some(SlotDecision::CandidateInvalid);
                         reason = "sharpen_identical_to_incumbent".into();
                     } else {
@@ -1054,6 +1063,7 @@ where
                     execution: exec,
                     outcome,
                     decision,
+                    answer_digest: draft_text.as_deref().map(|s| sha256_hex(s.as_bytes())),
                     incumbent_disqualified: false,
                 });
                 slot_reports.push(json!({
@@ -1170,6 +1180,7 @@ where
                     execution: exec,
                     outcome,
                     decision,
+                    answer_digest: None,
                     incumbent_disqualified: reason
                         == crate::answerloop::INCUMBENT_DISQUALIFIED_REASON,
                 });
@@ -2195,6 +2206,57 @@ mod tests {
             work_capped_preview["effective_limits"]["run_timeout_seconds"],
             180
         );
+
+        // Medium #1: Explicit max_calls_per_run = 9 with work_cap = 10 and slot = 60s
+        // matches live Config::effective_answer_loop() (9 calls / 540s, NOT clamped to 5/300s).
+        let mut explicit_cap_cfg = config.clone();
+        explicit_cap_cfg.capabilities.answer.timeouts.model_seconds = 60;
+        explicit_cap_cfg
+            .capabilities
+            .answer
+            .preparation
+            .max_attempts_per_work = 10.into();
+        let al_exp = explicit_cap_cfg
+            .capabilities
+            .answer
+            .preparation
+            .answer_loop
+            .as_mut()
+            .unwrap();
+        al_exp.run_timeout_seconds = None;
+        al_exp.max_calls_per_run = Some(9);
+        let live_eff = explicit_cap_cfg.effective_answer_loop().unwrap();
+        let exp_preview = simulate_answer_with_runner(
+            &config_path,
+            &explicit_cap_cfg,
+            &SimulateAnswerOptions {
+                operation_id: loop_id,
+                pitch_count: None,
+                max_sharpen_rounds: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            exp_preview["effective_limits"]["loop_max_calls"],
+            live_eff.max_calls_per_run
+        );
+        assert_eq!(
+            exp_preview["effective_limits"]["run_timeout_seconds"],
+            live_eff.run_timeout_seconds
+        );
+        assert_eq!(exp_preview["effective_limits"]["loop_max_calls"], 9);
+        assert_eq!(exp_preview["effective_limits"]["run_timeout_seconds"], 540);
 
         // 13. M2: Configured max_calls_per_run is honored when CLI counts are not overridden,
         //     and explicit CLI override is disclosed in preview.

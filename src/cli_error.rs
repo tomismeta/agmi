@@ -578,7 +578,7 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                     true,
                 ));
                 actions.push(json!({"kind":"instruction","authorization_required":false,
-                    "message":"This removes only the selected lane override. Reread its token after any conflict. Global pause, effective configuration and admission prerequisites remain independent; no retry authority is created."}));
+                    "message":"Removes only this lane override; reread token on conflict. Global pause, config, and admission stay independent; no retry authority is created."}));
             }
             if let Some(existing) = data["work"][lane]["next_actions"].as_array_mut() {
                 existing.retain(|step| {
@@ -831,7 +831,7 @@ fn intervention_actions(
             };
             if command == ["recover-model"] {
                 actions.push(json!({"kind":"instruction","authorization_required":false,
-                    "message":"Inspect retained model evidence and stop its controller before explicitly authorizing model-only abandonment. Abandonment does not refund execution exposure or grant another attempt; eligible regeneration may incur another model charge. Sent network requests are never reset."}));
+                    "message":"Inspect model evidence and stop controller before model-only abandonment; no refund, regeneration may incur extra model charge, sent requests stay."}));
             }
 
             actions.push(action(

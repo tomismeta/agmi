@@ -812,6 +812,16 @@ mod tests {
         assert_eq!((sel.grade_a, sel.grade_b), (2, 3));
         assert!(sel.preserves_rules_a && sel.preserves_rules_b);
 
+        // High #2: Eligibility-first verdicts — grade-2 compliant draft beats grade-3 rule violation,
+        // and two rule-violating drafts legally tie even with differing numeric grades.
+        for legal in [
+            r#"{"choice":"B","reason_code":"better_constraint_fit","grade_a":3,"grade_b":2,"preserves_rules_a":false,"preserves_rules_b":true,"rationale":"Candidate A violates hard rules; B complies."}"#,
+            r#"{"choice":"A","reason_code":"better_constraint_fit","grade_a":2,"grade_b":3,"preserves_rules_a":true,"preserves_rules_b":false,"rationale":"Candidate B violates hard rules; A complies."}"#,
+            r#"{"choice":"tie","reason_code":"insufficient_evidence","grade_a":3,"grade_b":1,"preserves_rules_a":false,"preserves_rules_b":false,"rationale":"Neither draft preserves mandatory rules."}"#,
+        ] {
+            assert!(validate_select_artifact(legal).is_ok(), "{legal}");
+        }
+
         // Unknown field, bad choice, contradictory reason/grade/rule verdicts, or short rationale -> Completed/Invalid.
         for bad in [
             r#"{"choice":"A","reason_code":"stronger_mechanism","grade_a":3,"grade_b":2,"preserves_rules_a":true,"preserves_rules_b":true,"rationale":"Valid length rationale text.","extra":1}"#,
