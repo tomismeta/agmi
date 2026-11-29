@@ -695,9 +695,7 @@ export default async function (pi: ExtensionAPI) {
     const openrouter = lookup("providers.openrouterVariant");
     const antigravity = lookup("providers.antigravityEndpoint");
     const routed = isOpenRouter(model);
-    const isAntigravity = model.provider.includes("antigravity") || model.api.includes("antigravity");
     requireThat(openrouter !== undefined || !routed, "native_settings");
-    requireThat(antigravity !== undefined || !isAntigravity, "native_settings");
     const variant = openrouter
       ? z.enum(["default", "nitro", "floor", "online", "exacto"]).parse(openrouter.get(settings))
       : "default";

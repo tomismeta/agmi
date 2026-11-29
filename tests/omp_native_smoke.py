@@ -228,6 +228,7 @@ export default function(pi) {
             case "phase-out-of-order": message.content=[phaseText("final_answer",data.output),
               phaseText("partial_answer","incomplete follow-on")]; break;
             case "stop-conflict": message.stopReason="length"; break;
+            case "stop-length": message.stopReason="length"; break;
           }
           if(data.overflow) {
             // Avoid the SDK repetition guard so the bridge's byte limit is reached.
@@ -412,11 +413,24 @@ const streamSimple: typeof nativeStreamSimple = (model, context, options) => {
 '''
 
 
+_OMP_VERSION_CACHE = {}
+
+
+def omp_version_tuple(binary):
+    key = str(binary)
+    if key not in _OMP_VERSION_CACHE:
+        out = subprocess.check_output([key, "--version"], text=True, timeout=15).strip()
+        raw = out.split("/", 1)[-1].split("-", 1)[0]
+        _OMP_VERSION_CACHE[key] = tuple(int(part) for part in raw.split(".")[:3])
+    return _OMP_VERSION_CACHE[key]
+
+
 def run_case(binary, bridge, root, server, name, provider="openrouter", effort="low",
              behavior="normal", mutate=None, expected=None, duplicate=False, model_id="fixture/model",
              argument_override=None, profile="fixture", native_defaults=False, agent_api=None, expected_calls=1,
              startup_refusal=False, openrouter_variant="floor", shell_model_id=None, extra_body=None,
              wire_mode=None, wire_id=None, go_fault=None):
+    has_antigravity_setting = omp_version_tuple(binary) < (19, 3, 0)
     case = root / name
     home = case / "home"
     # Explicit native profile and isolated HOME; no inherited auth/config/env.
@@ -601,7 +615,10 @@ const resolveWireModelId = () => "fixture/wrong-model";''')
                 assert options["disableServerSideFallback"] is True and not options.get("fallbacks")
                 expected_variant = None if native_defaults or openrouter_variant == "online" else openrouter_variant
                 assert options.get("openrouterVariant") == expected_variant
-                assert options["antigravityEndpointMode"] == ("auto" if native_defaults else "sandbox")
+                if has_antigravity_setting:
+                    assert options["antigravityEndpointMode"] == ("auto" if native_defaults else "sandbox")
+                else:
+                    assert "antigravityEndpointMode" not in options
                 assert options["sessionId"] == binding["invocation_id"]
             else:
                 assert not captured.get("tools"), captured
@@ -677,8 +694,9 @@ def main():
                      model_id="glm-5.3", effort="max", behavior="effort-rejected", expected="native_api_unsupported")
             run_case(binary, bridge, root, server, "ordinary-exact-off", provider="ordinary-fixture",
                      effort="off", model_id="fixture/plain")
-            run_case(binary, bridge, root, server, "native-paused-provider", provider="google-antigravity",
-                     expected="native_failure", expected_calls=0)
+            if omp_version_tuple(binary) < (19, 3, 0):
+                run_case(binary, bridge, root, server, "native-paused-provider", provider="google-antigravity",
+                         expected="native_failure", expected_calls=0)
             run_case(binary, bridge, root, server, "unsupported-effort", effort="max",
                      expected="native_api_unsupported", startup_refusal=True)
             run_case(binary, bridge, root, server, "exact-off-refusal", effort="off",
@@ -744,7 +762,8 @@ def main():
                 run_case(binary, bridge, root, server, "factory-messages-" + stop, behavior="anthropic-" + stop,
                          provider="factory-droid", model_id="claude-sonnet-5", expected_calls=calls,
                          expected=None if stop == "end_turn" else "native_api_unsupported")
-            for behavior in ("commentary", "partial", "phase-ambiguous", "phase-out-of-order", "stop-conflict"):
+            for behavior in ("commentary", "partial", "phase-ambiguous", "phase-out-of-order",
+                             "stop-conflict" if omp_version_tuple(binary) < (19, 3, 0) else "stop-length"):
                 run_case(binary, bridge, root, server, behavior, behavior=behavior, expected="native_api_unsupported")
             run_case(binary, bridge, root, server, "malformed-command", argument_override="%%%",
                      expected="native_run_binding_mismatch", duplicate=True)
