@@ -108,6 +108,9 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
             ), phase
             response = {"id": "resp_fixture", "object": "response", "model": body["model"]}
             events = [{"type": "response.created", "response": {**response, "status": "in_progress"}}]
+            if phase == "wire-phase-final":
+                events.append({"type": "response.metadata", "sequence_number": 2,
+                               "metadata": {"openai_chatgpt_moderation_metadata": {}}})
             if phase == "go-responses-web-search-event":
                 events.append({"type": "response.web_search_call.in_progress", "item_id": "ws_1"})
             items = []

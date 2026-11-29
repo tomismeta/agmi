@@ -49,6 +49,7 @@ const ALLOWED_RESPONSES_EVENTS = new Set([
   "response.created",
   "response.in_progress",
   "response.queued",
+  "response.metadata",
   "response.output_item.added",
   "response.output_item.done",
   "response.content_part.added",
