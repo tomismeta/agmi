@@ -171,7 +171,7 @@ artifact = {'answer': 'A clock delays each bridge crossing until a bonded claim 
     'score': 2 if kind == 'judge' else None,
     'reasoning': 'The mechanism binds the bridge to a measurable clock delay.' if kind == 'judge' else None}
 native = {'provider': 'openai-codex', 'model': payload['model'],
-          'reasoning_effort': payload['reasoning']}
+          'reasoning_effort': payload['reasoning'], 'fallback_used': False, 'tool_count': 0}
 /*binding*/
 native['output'] = json.dumps(artifact)
 print(json.dumps(native))

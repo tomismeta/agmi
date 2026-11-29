@@ -63,6 +63,7 @@ artifact = {'answer': ANSWER + f" Epoch {e['request']['epoch']}." if e['kind'] =
 print(json.dumps({'provider': 'openai-codex', 'model': payload['model'],
     'reasoning_effort': payload['reasoning'], 'run_id': payload['invocation_id'],
     'native_turn_id': f"{payload['invocation_id']}:{payload['invocation_id']}:0123abcd",
+    'fallback_used': False, 'tool_count': 0,
     'output': json.dumps(artifact)}))
 '''.replace('ANSWER', repr(ANSWER)))
 

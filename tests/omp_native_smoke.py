@@ -492,8 +492,12 @@ const resolveWireModelId = () => "fixture/wrong-model";''')
     if stock_go:
         bootstrap["go_mode"] = "fixture"
     (scratch / "omp-bootstrap.json").write_bytes(encoded(bootstrap))
-    (scratch / "omp-overlay.json").write_bytes(encoded({"autoResume": False, "retry": {"enabled": False, "modelFallback": False},
-                                                       "providers": {"cacheWarming": "off"}}))
+    (scratch / "omp-overlay.json").write_bytes(encoded({
+        "autoResume": False, "retry": {"enabled": False, "modelFallback": False},
+        "providers": {"cacheWarming": "off"}, "startup": {"checkUpdate": False},
+        "update": {"auto": False}, "mcp": {"enableProjectConfig": False, "shared": False},
+        "memory": {"backend": "off"}, "memories": {"enabled": False}, "autolearn": {"enabled": False},
+    }))
     flags = ["--mode", "rpc", "--no-ui", "--no-session", "--no-extensions", "--tools", "", "--no-lsp", "--no-pty", "--no-skills",
              "--no-rules", "--no-context-files", "--no-prewalk", "--no-title",
              "--model", f"{provider}/{shell_model_id or model_id}", "--thinking", effort,

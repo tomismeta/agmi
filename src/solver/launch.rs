@@ -655,8 +655,8 @@ impl InferenceFlight {
                         result.provider == expected_provider
                             && result.model == expected_model
                             && result.reasoning_effort == expected_effort
-                            && result.fallback_used != Some(true)
-                            && result.tool_count.is_none_or(|count| count == 0),
+                            && result.fallback_used == Some(false)
+                            && result.tool_count == Some(0),
                         NativeFailure("native_provenance_mismatch")
                     );
                     ensure!(

@@ -47,7 +47,9 @@ jobs:
           fetch_omp 18.22.2 80a692c5adb9c71124bb11e77bd7edb3cf8fbbab6980db3206dcb6a4cb2905b5
           fetch_omp 19.0.1 6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415
           fetch_omp 19.1.0 be2b45c437b623e15c29b1f8c98aacb842f92118196454b5e9eed884359e9a01
+          fetch_omp 19.3.0 426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96
           python3 tests/omp_native_smoke.py --omp "$omp_dir/omp-19.0.1"
+          python3 tests/omp_native_smoke.py --omp "$omp_dir/omp-19.3.0"
       - name: Behavior tests
         run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
       - name: Isolated rootless OMP sandbox regression
@@ -207,12 +209,14 @@ jobs:
           docker run --rm --privileged --cgroupns=private --network=none "${security[@]}" \
             --tmpfs /tmp:exec,mode=1777 -v "$PWD/tests:/tests:ro" \
             -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-            -v "$RUNNER_TEMP/agmi-omp/omp-19.1.0:/input/omp:ro" \
+            -v "$RUNNER_TEMP/agmi-omp:/input/omp:ro" \
             --entrypoint /bin/sh agmi-systemd-fixture -ec '
-              for model in glm-5.3 kimi-k3; do
-                runuser -u agmi-systemd-fixture -- setpriv --no-new-privs \
-                  python3 -u /tests/omp_go_qualification_smoke.py /input/agmi \
-                    --omp /input/omp --stock-gate --model "$model"
+              for version in 19.1.0 19.3.0; do
+                for model in glm-5.3 kimi-k3; do
+                  runuser -u agmi-systemd-fixture -- setpriv --no-new-privs \
+                    python3 -u /tests/omp_go_qualification_smoke.py /input/agmi \
+                      --omp "/input/omp/omp-$version" --stock-gate --model "$model"
+                done
               done
             '
       - name: CLI discovery
@@ -305,6 +309,8 @@ jobs:
                 python3 -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /input/omp/omp-19.0.1
               runuser -u agmi-systemd-fixture -- \
                 python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /input/omp/omp-19.0.1
+              runuser -u agmi-systemd-fixture -- \
+                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /input/omp/omp-19.3.0
               # Exact distributed binaries must reject a valid custom overlay even with the old switch set.
               for binary in /input/agmi-source /input/agmi; do
                 runuser -u agmi-systemd-fixture -- \
@@ -321,6 +327,9 @@ jobs:
                   python3 -u /tests/omp_go_qualification_smoke.py /input/agmi-go-fixture \
                     --omp /input/omp/omp-19.1.0 --judge-only --model "$model"
               done
+              runuser -u agmi-systemd-fixture -- \
+                python3 -u /tests/omp_go_qualification_smoke.py /input/agmi-go-fixture \
+                  --omp /input/omp/omp-19.3.0 --judge-only --model glm-5.3
               runuser -u agmi-systemd-fixture -- \
                 python3 -u /tests/lifecycle_smoke.py /input/agmi --scenario init
               runuser -u agmi-systemd-fixture -- \

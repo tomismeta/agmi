@@ -585,7 +585,7 @@ pub(in crate::solver) struct Qualified {
     stamp: FileStamp,
     selection: String,
     scope: Scope,
-    route_url: String,
+    route_url: Option<String>,
     model_digest: String,
 }
 
@@ -604,7 +604,10 @@ impl Qualified {
         self.executable()?;
         let (route_url, digest) = verify_descriptor(entry, &self.scope.endpoint)?;
         ensure!(
-            route_url == self.route_url && digest == self.model_digest,
+            self.route_url
+                .as_deref()
+                .is_none_or(|expected| route_url == expected)
+                && digest == self.model_digest,
             FAILED
         );
         Ok((route_url, digest))
@@ -670,7 +673,7 @@ pub(in crate::solver) async fn qualify(
     } else {
         None
     };
-    let mut qualified: Option<(String, String)> = None;
+    let mut qualified: Option<(Option<String>, String)> = None;
     for case in [
         #[cfg(feature = "omp-go-fixture")]
         probe::Case::RejectAuth,
@@ -924,7 +927,7 @@ async fn run_probe(
     effort: &str,
     case: probe::Case,
     deadline: ExecutionDeadline,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(Option<String>, String)>> {
     #[cfg(feature = "omp-go-fixture")]
     if matches!(case, probe::Case::RejectAuth) && GoMode::inference() != GoMode::Fixture {
         return Ok(None);
@@ -1070,7 +1073,11 @@ async fn run_probe(
             FAILED
         ),
     }
-    Ok(Some(descriptor.context(FAILED)?))
+    let (route_url, digest) = descriptor.context(FAILED)?;
+    // Pin the exact stock route URL (e.g. /v1 vs Anthropic base) in StockProbe mode;
+    // loopback test probes bind ephemeral ports so live dispatch checks scope.endpoint instead.
+    let pinned_url = (mode == GoMode::StockProbe).then_some(route_url);
+    Ok(Some((pinned_url, digest)))
 }
 
 pub(super) fn verify_descriptor(entry: &Value, endpoint: &str) -> Result<(String, String)> {

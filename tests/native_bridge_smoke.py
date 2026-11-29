@@ -371,6 +371,18 @@ class HermesContract(unittest.TestCase):
             bad_deadline, bad_events = self.invoke()
             self.assert_prelaunch_refusal(bad_deadline, 81)
             self.assertEqual([e['event'] for e in bad_events], ['bootstrap', 'resolve'])
+            # Malformed or unsafe resolved base_url values fail closed before agent construction.
+            self.payload.pop('deadline_unix_ms', None)
+            for bad_url in (
+                'http://api.openai.com/v1',
+                'https://user:pass@api.openai.com/v1',
+                'https://api.openai.com/v1?x=1',
+                'https://api.openai.com/v1#frag',
+                'https://api.openai.com/v1\\evil',
+            ):
+                bad_res, url_events = self.invoke(runtime={'base_url': bad_url})
+                self.assert_prelaunch_refusal(bad_res, 80)
+                self.assertEqual([e['event'] for e in url_events], ['bootstrap', 'resolve'])
         finally:
             self.payload = orig
             (self.native / 'run_agent.py').write_text(orig_agent)

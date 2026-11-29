@@ -1,4 +1,4 @@
-// Invocation-only bridge qualified against omp v19.0.1 (f40f335845f0b136453d12fec8d6057011082766).
+// Invocation-only bridge qualified against omp v19.0.1 through v19.3.0.
 // Provider factories are trusted native profile code, not a sandbox. Only their
 // pending provider registrations enter the live runner; their handlers never do.
 import { createHash } from "node:crypto";
@@ -257,7 +257,8 @@ function requireGoResponsesPayload(
         const text = record(field);
         requireThat(
           text && Object.keys(text).every(name => name === "verbosity")
-            && (text.verbosity === undefined || ["low", "medium", "high"].includes(String(text.verbosity))),
+            && (text.verbosity === undefined
+              || (typeof text.verbosity === "string" && ["low", "medium", "high"].includes(text.verbosity))),
           "native_identity",
         );
         break;

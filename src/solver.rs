@@ -1436,6 +1436,7 @@ invocation=${invocation%%\"*}
             "reasoning_effort":model.reasoning,
             "run_id":"__INVOCATION__",
             "native_turn_id":"__INVOCATION__:__INVOCATION__:0123abcd",
+            "fallback_used":false, "tool_count":0,
             "output":artifact().to_string(),
         });
         // The first real child captures its complete native envelope. The
@@ -1724,10 +1725,22 @@ invocation=${invocation%%\"*}
             "provider":"openai-codex", "model":model.model,
             "reasoning_effort":model.reasoning, "run_id":"__INVOCATION__",
             "native_turn_id":"__INVOCATION__:__INVOCATION__:0123abcd",
+            "fallback_used":false, "tool_count":0,
             "output":"secret-canary."
         });
         let mut wrong_provider = envelope.clone();
         wrong_provider["provider"] = json!("secret-canary");
+        let mut fallback_true = envelope.clone();
+        fallback_true["fallback_used"] = json!(true);
+        let mut nonzero_tools = envelope.clone();
+        nonzero_tools["tool_count"] = json!(1);
+        let mut absent_fallback = envelope.clone();
+        absent_fallback
+            .as_object_mut()
+            .unwrap()
+            .remove("fallback_used");
+        let mut absent_tools = envelope.clone();
+        absent_tools.as_object_mut().unwrap().remove("tool_count");
         let mut wrong_run = envelope.clone();
         wrong_run["run_id"] = json!("");
         let mut wrong_turn = envelope.clone();
@@ -1760,6 +1773,10 @@ invocation=${invocation%%\"*}
             (envelope, "protocol_output_invalid"),
             (truncated_json, "artifact_json_invalid"),
             (wrong_provider, "native_provenance_mismatch"),
+            (fallback_true, "native_provenance_mismatch"),
+            (nonzero_tools, "native_provenance_mismatch"),
+            (absent_fallback, "native_provenance_mismatch"),
+            (absent_tools, "native_provenance_mismatch"),
             (wrong_run, "native_run_binding_mismatch"),
             (wrong_turn, "native_run_binding_mismatch"),
             (absent_turn, "native_envelope_invalid"),
@@ -1784,6 +1801,7 @@ invocation=${invocation%%\"*}
                 "provider":"openai-codex", "model":model.model,
                 "reasoning_effort":model.reasoning, "run_id":"__INVOCATION__",
                 "native_turn_id":"__INVOCATION__:__INVOCATION__:0123abcd",
+                "fallback_used":false, "tool_count":0,
                 "output":output.to_string()
             });
             scripts.push((envelope_script(&envelope), code, true));
@@ -2556,7 +2574,7 @@ invocation=${invocation%%\"*}
         let executable = scratch.0.join("discovery");
         let interpreter = scratch.0.join("inference");
         let response = json!({"provider":"unexpected-provider","model":"reported-model",
-            "reasoning_effort":"high","run_id":"native-run","fallback_used":false,
+            "reasoning_effort":"high","run_id":"native-run","fallback_used":false,"tool_count":0,
             "native_turn_id":"native-run:native-run:0123abcd","output":"secret-canary"})
         .to_string();
         std::fs::write(
