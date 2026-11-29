@@ -1,0 +1,106 @@
+name: omp-canary
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: omp-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download latest upstream omp (unexecuted on host)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/omp-canary"
+          mkdir -p "$work"
+          chmod 0755 "$work"
+          meta="$work/latest.json"
+          curl --fail --silent --show-error \
+            --proto '=https' --tlsv1.2 --max-filesize 10485760 --max-time 30 \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/can1357/oh-my-pi/releases/latest \
+            --output "$meta"
+          tag=$(jq --exit-status --raw-output '.tag_name' "$meta")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]
+          expected_url="https://github.com/can1357/oh-my-pi/releases/download/$tag/omp-linux-x64"
+          actual_url=$(jq --exit-status --raw-output \
+            '.assets[] | select(.name == "omp-linux-x64") | .browser_download_url' "$meta")
+          [[ "$actual_url" == "$expected_url" ]]
+          asset_digest=$(jq --raw-output \
+            '.assets[] | select(.name == "omp-linux-x64") | .digest // empty' "$meta")
+          bin="$work/omp-latest"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-filesize 536870912 --max-time 180 \
+            "$actual_url" --output "$bin"
+          magic=$(head -c 4 "$bin" | od -An -tx1 | tr -d ' \n')
+          [[ "$magic" == "7f454c46" ]]
+          chmod 0555 "$bin"
+          digest=$(sha256sum "$bin" | cut -d ' ' -f 1)
+          if [[ -n "$asset_digest" ]]; then
+            [[ "$asset_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "sha256:$digest" == "$asset_digest" ]]
+          fi
+          echo "omp_canary_tag=$tag"
+          echo "omp_canary_sha256=$digest"
+          printf 'OMP_CANARY_BIN=%s\n' "$bin" >> "$GITHUB_ENV"
+      - name: Run 4-API omp acceptance strictly inside locked-down container
+        run: |
+          set -euo pipefail
+          ctx="$RUNNER_TEMP/omp-canary-image"
+          mkdir -p "$ctx"
+          cat >"$ctx/Dockerfile" <<'EOF'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
+              && rm -rf /var/lib/apt/lists/* \
+              && useradd --uid 17321 --create-home --shell /bin/sh agmi-canary \
+              && chmod 0700 /home/agmi-canary
+          EOF
+          docker build -t agmi-omp-canary "$ctx"
+          cname="agmi-omp-canary-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          stop_token=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+          cleanup() {
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            echo "::$stop_token::"
+          }
+          echo "::stop-commands::$stop_token"
+          trap cleanup EXIT
+          timeout --signal=KILL 10m docker run --rm --init --name "$cname" \
+            --network=none \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --user 17321:17321 \
+            --read-only \
+            --pids-limit=256 \
+            --memory=4g \
+            --memory-swap=4g \
+            --cpus=2 \
+            --ulimit nofile=1024:1024 \
+            --env HOME=/home/agmi-canary \
+            --tmpfs /tmp:exec,nosuid,nodev,mode=1777,size=1g \
+            --tmpfs /home/agmi-canary:rw,exec,nosuid,nodev,uid=17321,gid=17321,mode=0700,size=1g \
+            -v "$OMP_CANARY_BIN:/input/omp:ro" \
+            -v "$PWD/adapters/omp.ts:/workspace/adapters/omp.ts:ro" \
+            -v "$PWD/tests/omp_native_smoke.py:/workspace/tests/omp_native_smoke.py:ro" \
+            --entrypoint python3 \
+            agmi-omp-canary -B -u /workspace/tests/omp_native_smoke.py --omp /input/omp

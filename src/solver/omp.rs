@@ -4,7 +4,6 @@ use super::*;
 use crate::config::OmpConfig;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::io::Write;
-pub(super) mod qualification;
 mod rpc;
 
 const BRIDGE: &str = include_str!("../../adapters/omp.ts");
@@ -14,27 +13,6 @@ const DISPATCH: &str = "agmi_omp_dispatch_v1";
 const TERMINAL: &str = "agmi_omp_result_v1";
 const BODY_LIMIT: usize = 2 * MAX_INPUT + 16 * 1024;
 const STDERR_LIMIT: usize = 256 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum GoMode {
-    Stock,
-    #[cfg(feature = "omp-go-fixture")]
-    Probe,
-    StockProbe,
-    #[cfg(feature = "omp-go-fixture")]
-    Fixture,
-}
-
-impl GoMode {
-    fn inference() -> Self {
-        #[cfg(feature = "omp-go-fixture")]
-        if std::env::var("AGMI_OMP_TEST_LOOPBACK").is_ok_and(|value| value == "1") {
-            return Self::Fixture;
-        }
-        Self::Stock
-    }
-}
 
 pub(super) struct Prepared {
     pub args: Vec<String>,
@@ -93,26 +71,7 @@ pub(super) fn prepare(
 ) -> Result<Prepared> {
     let request_json = String::from_utf8(request.encode_payload()?)
         .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    prepare_json(
-        model,
-        request_json,
-        request.policy_prompt(),
-        invocation_id,
-        scratch,
-        deadline,
-        GoMode::inference(),
-    )
-}
-
-fn prepare_json(
-    model: &ModelConfig,
-    request_json: String,
-    policy: &str,
-    invocation_id: &str,
-    scratch: &Path,
-    deadline: ExecutionDeadline,
-    go_mode: GoMode,
-) -> Result<Prepared> {
+    let policy = request.policy_prompt();
     ensure!(
         scratch.is_absolute() && safe_identifier(invocation_id),
         SolverNotStarted("invalid_solver_setup")
@@ -136,15 +95,12 @@ fn prepare_json(
         SolverNotStarted("invalid_solver_setup")
     );
     let timeout_ms = remaining_ms(deadline)?;
-    let mut bootstrap = json!({
+    let bootstrap = json!({
         "protocol":1, "invocation_id":invocation_id, "request_digest":request_digest,
         "selection_digest":selection_digest, "provider":provider, "model":name,
         "reasoning_effort":model.reasoning, "provider_discovery_cwd":discovery,
         "deadline_unix_ms":deadline.unix_millis()
     });
-    if provider == "opencode-go" {
-        bootstrap["go_mode"] = json!(go_mode);
-    }
     let mut body = json!({
         "protocol":1, "invocation_id":invocation_id, "request_digest":request_digest,
         "selection_digest":selection_digest, "provider":provider, "model":name,
@@ -228,17 +184,6 @@ pub(super) fn spawn(
     route: &OmpConfig,
 ) -> Result<OwnedChild> {
     let home = dirs::home_dir().context(SolverNotStarted("invalid_solver_setup"))?;
-    spawn_environment(executable, args, cwd, route, &home, None)
-}
-
-fn spawn_environment(
-    executable: &Path,
-    args: &[String],
-    cwd: &Path,
-    route: &OmpConfig,
-    home: &Path,
-    loopback_proxy: Option<&str>,
-) -> Result<OwnedChild> {
     route
         .validate()
         .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
@@ -257,13 +202,6 @@ fn spawn_environment(
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
-    }
-    if let Some(origin) = loopback_proxy {
-        command
-            .env("HTTP_PROXY", origin)
-            .env("HTTPS_PROXY", origin)
-            .env("ALL_PROXY", origin)
-            .env("NO_PROXY", "127.0.0.1,localhost");
     }
     command.env("OMP_PROFILE", route.profile.as_deref().unwrap_or("default"));
     if let Some(directory) = &route.agent_dir {
@@ -403,7 +341,7 @@ fn terminal_entry<'a>(
         binding(&entries[0]["data"], expected)?;
     }
     // Post-command failures remain ambiguous even without a DISPATCH entry:
-    // an unqualified SDK transport could skip the extension's fetch callback.
+    // a native SDK transport could skip the extension's fetch callback.
     let last = &entries[entries.len() - 1];
     ensure!(
         last["type"] == "custom" && last["customType"] == TERMINAL,
@@ -539,31 +477,12 @@ impl ReceivedTerminal {
     }
 }
 
-enum Descriptor<'a> {
-    Probe(&'a str),
-    Qualified(&'a qualification::Qualified),
-    NotRequired,
-}
-
 pub(super) async fn collect(
     owner: &mut OwnedChild,
     input: Vec<u8>,
     deadline: ExecutionDeadline,
     facts: &mut NativeAttemptCompletion,
-    qualification: Option<&qualification::Qualified>,
 ) -> Result<ReceivedTerminal> {
-    let descriptor = qualification.map_or(Descriptor::NotRequired, Descriptor::Qualified);
-    let (terminal, _) = exchange_inference(owner, input, deadline, descriptor, Some(facts)).await?;
-    Ok(terminal)
-}
-
-async fn exchange_inference(
-    owner: &mut OwnedChild,
-    input: Vec<u8>,
-    deadline: ExecutionDeadline,
-    descriptor: Descriptor<'_>,
-    facts: Option<&mut NativeAttemptCompletion>,
-) -> Result<(ReceivedTerminal, Option<(String, String)>)> {
     use base64::Engine as _;
     let operation = async {
         ensure!(
@@ -629,27 +548,9 @@ async fn exchange_inference(
             {
                 // Do not dispatch after a potential startup refusal. Only the
                 // controller validates the bound terminal and classifies it.
-                return Ok((ReceivedTerminal::new(initial, body, true), None));
+                return Ok(ReceivedTerminal::new(initial, body, true));
             }
             let cursor = ready_entry(&initial, &body)?;
-            let model_digest = match descriptor {
-                Descriptor::NotRequired => None,
-                descriptor => {
-                    let entry = initial["entries"]
-                        .as_array()
-                        .and_then(|entries| entries.iter().find(|entry| entry["id"] == cursor))
-                        .context(SolverNotStarted("native_qualification_failed"))?;
-                    Some(match descriptor {
-                        Descriptor::Probe(endpoint) => {
-                            qualification::verify_descriptor(&entry["data"], endpoint)?
-                        }
-                        Descriptor::Qualified(proof) => {
-                            proof.verify_before_dispatch(&entry["data"])?
-                        }
-                        Descriptor::NotRequired => unreachable!(),
-                    })
-                }
-            };
             body["timeout_ms"] = json!(remaining_ms(deadline)?);
             let bytes =
                 serde_json::to_vec(&body).map_err(|_| NativeFailure("native_envelope_invalid"))?;
@@ -677,10 +578,7 @@ async fn exchange_inference(
                 &json!({"id":"terminal-entries","type":"get_entries","since":cursor}),
             )
             .await?;
-            Ok((
-                ReceivedTerminal::new(final_entries, body, false),
-                model_digest,
-            ))
+            Ok(ReceivedTerminal::new(final_entries, body, false))
         };
         tokio::pin!(conversation);
         let drain = drain_stderr(stderr);
@@ -702,17 +600,15 @@ async fn exchange_inference(
         .unwrap_or(i64::MAX);
     // Stop the owned group without delaying terminal delivery for process reaping.
     let stopped = owner.stop_and_observe().await;
-    if let Some(facts) = facts {
-        facts.cancellation = CancellationEvidence {
-            requested_at: Some(requested_at),
-            local_process_stop: if stopped {
-                LocalProcessStop::Observed
-            } else {
-                LocalProcessStop::Unknown
-            },
-            remote_run_stop: RemoteRunStop::Unknown,
-        };
-    }
+    facts.cancellation = CancellationEvidence {
+        requested_at: Some(requested_at),
+        local_process_stop: if stopped {
+            LocalProcessStop::Observed
+        } else {
+            LocalProcessStop::Unknown
+        },
+        remote_run_stop: RemoteRunStop::Unknown,
+    };
     outcome
 }
 
@@ -895,7 +791,7 @@ mod tests {
     fn model() -> ModelConfig {
         ModelConfig {
             harness: Harness::Omp,
-            executable: PathBuf::from("/qualified/omp"),
+            executable: PathBuf::from("/installed/omp"),
             provider: None,
             model: "provider/model/name".into(),
             reasoning: "high".into(),

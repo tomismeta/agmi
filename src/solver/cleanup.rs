@@ -84,7 +84,6 @@ fn worker() -> Result<&'static mpsc::Sender<Cleanup>> {
 }
 
 pub(crate) async fn drain_native_cleanup_until(deadline: tokio::time::Instant) -> Result<bool> {
-    omp::qualification::release_cache().await;
     let Some(worker) = WORKER.get() else {
         return Ok(true);
     };
@@ -92,7 +91,6 @@ pub(crate) async fn drain_native_cleanup_until(deadline: tokio::time::Instant) -
         .as_ref()
         .map_err(|error| anyhow::anyhow!("native cleanup worker unavailable: {error}"))?;
     loop {
-        omp::qualification::release_cache().await;
         if tokio::time::Instant::now() >= deadline {
             return Ok(false);
         }
@@ -149,10 +147,6 @@ pub(super) struct Scratch(pub(super) PathBuf, &'static mpsc::Sender<Cleanup>);
 impl Scratch {
     pub(super) fn new() -> Result<Self> {
         Self::in_root(&std::env::temp_dir())
-    }
-
-    pub(super) fn in_dir(root: &Path) -> Result<Self> {
-        Self::in_root(root)
     }
 
     fn in_root(root: &Path) -> Result<Self> {

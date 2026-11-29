@@ -38,48 +38,19 @@ jobs:
           fetch_omp() {
             local version="$1" digest="$2" output="$omp_dir/omp-$1"
             curl --fail --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
               "https://github.com/can1357/oh-my-pi/releases/download/v$version/omp-linux-x64" \
               --output "$output"
-            printf '%s  %s\n' "$digest" "$output" | sha256sum --check
+            printf '%s  %s\n' "$digest" "$output" | sha256sum --strict --check
             chmod 0755 "$output"
           }
           # Reproducible test inputs, not runtime version requirements.
-          fetch_omp 18.22.2 80a692c5adb9c71124bb11e77bd7edb3cf8fbbab6980db3206dcb6a4cb2905b5
           fetch_omp 19.0.1 6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415
-          fetch_omp 19.1.0 be2b45c437b623e15c29b1f8c98aacb842f92118196454b5e9eed884359e9a01
           fetch_omp 19.3.0 426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96
           python3 tests/omp_native_smoke.py --omp "$omp_dir/omp-19.0.1"
           python3 tests/omp_native_smoke.py --omp "$omp_dir/omp-19.3.0"
       - name: Behavior tests
         run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
-      - name: Isolated rootless OMP sandbox regression
-        run: |
-          docker build -f tests/systemd_fixture.Dockerfile -t agmi-systemd-fixture tests
-          sandbox_test=$(
-            cargo +1.96.0 test --locked --lib --no-run --message-format=json \
-              | jq -er 'select(.reason=="compiler-artifact" and .target.name=="agmi" and (.target.kind|index("lib")) and .profile.test and .executable!=null)|.executable'
-          )
-          security=()
-          if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
-            # Allow nested user namespaces only in the isolated test container.
-            # Keep the Ubuntu runner's AppArmor sysctl and host policy unchanged.
-            profile="$RUNNER_TEMP/agmi-ci-omp-userns"
-            cat >"$profile" <<'APPARMOR'
-          abi <abi/4.0>,
-          profile agmi-ci-omp-userns flags=(unconfined) {
-              userns,
-          }
-          APPARMOR
-            sudo apparmor_parser -r "$profile"
-            security=(--security-opt apparmor=agmi-ci-omp-userns)
-            echo 'AGMI_CI_OMP_APPARMOR=apparmor=agmi-ci-omp-userns' >> "$GITHUB_ENV"
-          fi
-          docker run --rm --privileged --cgroupns=private --network=none "${security[@]}" \
-            --tmpfs /tmp:exec,mode=1777 -v "$sandbox_test:/input/agmi-sandbox-test:ro" \
-            --entrypoint runuser agmi-systemd-fixture -u agmi-systemd-fixture -- setpriv --no-new-privs \
-            /input/agmi-sandbox-test --exact \
-            solver::omp::qualification::tests::isolated_probe_closes_host_descriptors_and_stops_with_parent \
-            --ignored --test-threads=1
       - name: Lints
         run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
       - name: Build authentic format-4 rollback fixture
@@ -200,25 +171,6 @@ jobs:
             cargo +1.96.0 test --locked --lib \
             update::tests::staged_release_passes_protocol_one_updater_verification -- --exact --ignored
           printf 'AGMI_PACKAGED_MUSL=%s\n' "$root/extracted/agmi" >> "$GITHUB_ENV"
-      - name: Isolated stock OMP qualification of exact package
-        run: |
-          security=()
-          if [[ -n "${AGMI_CI_OMP_APPARMOR:-}" ]]; then
-            security=(--security-opt "$AGMI_CI_OMP_APPARMOR")
-          fi
-          docker run --rm --privileged --cgroupns=private --network=none "${security[@]}" \
-            --tmpfs /tmp:exec,mode=1777 -v "$PWD/tests:/tests:ro" \
-            -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-            -v "$RUNNER_TEMP/agmi-omp:/input/omp:ro" \
-            --entrypoint /bin/sh agmi-systemd-fixture -ec '
-              for version in 19.1.0 19.3.0; do
-                for model in glm-5.3 kimi-k3; do
-                  runuser -u agmi-systemd-fixture -- setpriv --no-new-privs \
-                    python3 -u /tests/omp_go_qualification_smoke.py /input/agmi \
-                      --omp "/input/omp/omp-$version" --stock-gate --model "$model"
-                done
-              done
-            '
       - name: CLI discovery
         run: ./target/debug/agmi commands --json
       - name: Lost-grade cold-restart safety
@@ -292,18 +244,15 @@ jobs:
           grep -Fx 'source_dirty=clean' "$manifest"
           python3 tests/lifecycle_smoke.py "$package_root/install/bin/agmi" --scenario init
           python3 tests/lifecycle_smoke.py "$package_root/install/bin/agmi" --scenario prompt
-      - name: Build fixture-only OpenCode Go controller
-        run: |
-          cargo +1.96.0 build --locked --bin agmi --features omp-go-fixture \
-            --target-dir "$RUNNER_TEMP/agmi-omp-go-fixture"
-      - name: Test exact packaged adapters and separately built OpenCode Go fixture
+      - name: Build isolated acceptance fixture image
+        run: docker build -f tests/systemd_fixture.Dockerfile -t agmi-systemd-fixture tests
+      - name: Test exact packaged adapters
         run: |
           docker run --rm --init --network=none --tmpfs /tmp:exec,mode=1777 \
             -v "$PWD/tests:/tests:ro" \
             -v "$RUNNER_TEMP/agmi-package/install/bin/agmi:/input/agmi-source:ro" \
             -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
             -v "$RUNNER_TEMP/agmi-omp:/input/omp:ro" \
-            -v "$RUNNER_TEMP/agmi-omp-go-fixture/debug/agmi:/input/agmi-go-fixture:ro" \
             --entrypoint /bin/sh agmi-systemd-fixture -ec '
               runuser -u agmi-systemd-fixture -- \
                 python3 -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /input/omp/omp-19.0.1
@@ -311,25 +260,6 @@ jobs:
                 python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /input/omp/omp-19.0.1
               runuser -u agmi-systemd-fixture -- \
                 python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /input/omp/omp-19.3.0
-              # Exact distributed binaries must reject a valid custom overlay even with the old switch set.
-              for binary in /input/agmi-source /input/agmi; do
-                runuser -u agmi-systemd-fixture -- \
-                  python3 -u /tests/omp_go_qualification_smoke.py "$binary" \
-                    --omp /input/omp/omp-19.0.1 --expect-production-refusal
-              done
-              # Only this separate, non-distributed controller may dispatch synthetic hosted work.
-              for version in 18.22.2 19.0.1; do
-                runuser -u agmi-systemd-fixture -- \
-                  python3 -u /tests/omp_go_qualification_smoke.py /input/agmi-go-fixture --omp "/input/omp/omp-$version"
-              done
-              for model in glm-5.3 kimi-k3; do
-                runuser -u agmi-systemd-fixture -- \
-                  python3 -u /tests/omp_go_qualification_smoke.py /input/agmi-go-fixture \
-                    --omp /input/omp/omp-19.1.0 --judge-only --model "$model"
-              done
-              runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/omp_go_qualification_smoke.py /input/agmi-go-fixture \
-                  --omp /input/omp/omp-19.3.0 --judge-only --model glm-5.3
               runuser -u agmi-systemd-fixture -- \
                 python3 -u /tests/lifecycle_smoke.py /input/agmi --scenario init
               runuser -u agmi-systemd-fixture -- \

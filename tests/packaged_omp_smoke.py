@@ -86,6 +86,8 @@ class Inference(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(size))
         self.server.calls.append(body)
         if self.path == "/v1/chat/completions":
+            if self.server.expected_auth is not None:
+                assert self.headers.get("Authorization") == self.server.expected_auth, dict(self.headers)
             common = {"id": "fixture", "object": "chat.completion.chunk",
                       "model": self.server.wire_model or body["model"]}
             chunks = [{**common, "choices": [{"index": 0, "finish_reason": None,
@@ -141,7 +143,7 @@ def large_guidance(label, char):
 
 def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
              effort="low", upstream_model=None, wire=False, wire_model=None,
-             large=False, stall=False, cancel=False):
+             large=False, stall=False, cancel=False, go_loopback_key=None):
     root.mkdir()
     fixture = Fixture(agmi, root)
     provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Inference)
@@ -150,17 +152,31 @@ def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
     provider.release = threading.Event()
     provider.response = {"parts": output, "upstreamModel": upstream_model}
     provider.wire_model = wire_model
+    provider.expected_auth = f"Bearer {go_loopback_key}" if go_loopback_key is not None else None
     thread = threading.Thread(target=provider.serve_forever, daemon=True)
     thread.start()
     try:
         home = root / "home"
-        agent = home / ".omp/profiles/fixture/agent"
-        factories = agent / ("extensions" if wire else "hooks/pre")
-        factories.mkdir(parents=True)
-        route = WIRE_PROVIDER if wire else PROVIDER
-        source = FACTORY.replace("__URL__", json.dumps(f"http://127.0.0.1:{provider.server_port}"))
-        source = source.replace("__PROVIDER__", json.dumps(route)).replace("__WIRE__", str(wire).lower())
-        (factories / "provider.ts").write_text(source)
+        if go_loopback_key is not None:
+            agent = home / ".omp/agent"
+            agent.mkdir(parents=True)
+            route = "opencode-go"
+            model_id = "glm-5.3"
+            (agent / "models.yml").write_text(json.dumps({"providers": {route: {
+                "baseUrl": f"http://127.0.0.1:{provider.server_port}/v1",
+                "apiKey": go_loopback_key,
+            }}}))
+            omp_cfg = dict(provider_discovery_cwd=str(home))
+        else:
+            agent = home / ".omp/profiles/fixture/agent"
+            factories = agent / ("extensions" if wire else "hooks/pre")
+            factories.mkdir(parents=True)
+            route = WIRE_PROVIDER if wire else PROVIDER
+            model_id = MODEL
+            source = FACTORY.replace("__URL__", json.dumps(f"http://127.0.0.1:{provider.server_port}"))
+            source = source.replace("__PROVIDER__", json.dumps(route)).replace("__WIRE__", str(wire).lower())
+            (factories / "provider.ts").write_text(source)
+            omp_cfg = dict(profile="fixture", provider_discovery_cwd=str(home))
         (agent / "config.yml").write_text("retry:\n  modelFallback: false\n")
         scratch = root / "tmp"
         scratch.mkdir(mode=0o700)
@@ -176,10 +192,9 @@ def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
         guide.chmod(0o600)
         fixture.core.write_text(core)
         lane = fixture.lanes["answer"]
-        lane["model"] = dict(harness="omp", executable=str(omp), model=f"{route}/{MODEL}",
+        lane["model"] = dict(harness="omp", executable=str(omp), model=f"{route}/{model_id}",
                              reasoning=effort, core_guidance_file=str(fixture.core),
-                             guidance_file=str(guide),
-                             omp=dict(profile="fixture", provider_discovery_cwd=str(home)))
+                             guidance_file=str(guide), omp=omp_cfg)
         # One accounted attempt makes acceptance/absence of replay deterministic.
         lane["preparation"]["max_attempts_per_work"] = 1
         lane["timeouts"]["model_seconds"] = 12 if stall and not cancel else 30
@@ -228,17 +243,20 @@ def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
             cancellation = completion["cancellation"]
             assert cancellation["requested_at"] is not None, cancellation
             assert cancellation["remote_run_stop"] == "unknown", cancellation
-        if effort == "max":
+        if outcome == "not_started":
             assert state == "prelaunch_failed" and not provider.calls, (state, completion)
             assert completion["inference_spawned_at"] is not None, completion
-        elif wire:
+            if go_loopback_key is not None:
+                assert go_loopback_key not in json.dumps(attempts)
+                assert go_loopback_key not in (root / "runtime.stderr").read_text(errors="replace")
+        elif wire or go_loopback_key is not None:
             assert len(provider.calls) == 1, f"{case}: fixture inference count {len(provider.calls)}"
             call = provider.calls[0]
-            assert call["model"] == MODEL and call["reasoning_effort"] == "low"
+            assert call["model"] == model_id and call["reasoning_effort"] == effort
             assert not call.get("tools") and call.get("tool_choice") in (None, "none")
             assert "No tools or external actions" in json.dumps(call["messages"])
             reported = completion["reported"]
-            assert reported["model"]["value"] == (wire_model or MODEL), reported
+            assert reported["model"]["value"] == (wire_model or model_id), reported
         else:
             assert len(provider.calls) == 1, f"{case}: fixture inference count {len(provider.calls)}"
             call = provider.calls[0]
@@ -295,6 +313,10 @@ def main():
         commentary = text_part(COMMENTARY, "commentary")
         check("unphased-success", unphased, "captured", "completed", "captured")
         check("wire-success", unphased, "captured", "completed", "captured", wire=True)
+        check("opencode-go-loopback-success", unphased, "captured", "completed", "captured",
+              effort="max", go_loopback_key="agmi-loopback-fixture")
+        check("opencode-go-loopback-real-key-refusal", unphased, "native_auth_unavailable",
+              "not_started", "not_started", effort="max", go_loopback_key="sk-real-secret-key")
         check("wire-model-contradiction", unphased, "native_provenance_mismatch",
               "unknown", "unknown", wire=True, wire_model="fixture/served-other")
         check("bind-refusal", unphased, "native_api_unsupported", "not_started", "not_started", effort="max")

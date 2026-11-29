@@ -877,12 +877,19 @@ fn path_string(path: &Path) -> Result<String> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o002 != 0 {
+            return false;
+        }
         std::ffi::CString::new(path.as_os_str().as_bytes())
             .is_ok_and(|cstr| unsafe { libc::access(cstr.as_ptr(), libc::X_OK) == 0 })
     }
@@ -892,21 +899,42 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_executable(path: &Path) -> Result<PathBuf> {
+fn resolve_executable_in_path(
+    path: &Path,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
     if path.components().count() > 1 || path.is_absolute() {
         let resolved =
             std::fs::canonicalize(path).context("native harness executable unavailable")?;
-        ensure!(resolved.is_file(), "native harness executable unavailable");
+        ensure!(
+            is_executable_file(&resolved),
+            "native harness executable unavailable"
+        );
         return Ok(resolved);
     }
-    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+    let Some(search_path) = search_path else {
+        bail!("native harness executable unavailable");
+    };
+    for directory in std::env::split_paths(search_path) {
+        if directory.as_os_str().is_empty() || !directory.is_absolute() {
+            continue;
+        }
         let candidate = directory.join(path);
         if is_executable_file(&candidate) {
-            return std::fs::canonicalize(candidate)
-                .context("native harness executable unavailable");
+            let resolved = std::fs::canonicalize(candidate)
+                .context("native harness executable unavailable")?;
+            ensure!(
+                is_executable_file(&resolved),
+                "native harness executable unavailable"
+            );
+            return Ok(resolved);
         }
     }
     bail!("native harness executable unavailable")
+}
+
+fn resolve_executable(path: &Path) -> Result<PathBuf> {
+    resolve_executable_in_path(path, std::env::var_os("PATH").as_deref())
 }
 
 /// Own all descendants, including when solve's future is dropped by shutdown or
@@ -2621,6 +2649,48 @@ invocation=${invocation%%\"*}
             !serde_json::to_string(&completion.evidence)
                 .unwrap()
                 .contains("secret-canary")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_executable_enforces_mode_and_ignores_empty_or_relative_path_entries() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, mode: u32| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let non_exec = make("non-exec", 0o600);
+        let world_writable = make("world-writable", 0o777);
+        let world_writable_group_rx = make("world-writable-rx", 0o757);
+        let valid_owner = make("valid-owner", 0o700);
+        let valid_rx = make("valid-rx", 0o755);
+        let symlink_bad = dir.path().join("link-bad");
+        symlink(&world_writable, &symlink_bad).unwrap();
+
+        assert!(resolve_executable_in_path(&non_exec, None).is_err());
+        assert!(resolve_executable_in_path(&world_writable, None).is_err());
+        assert!(resolve_executable_in_path(&world_writable_group_rx, None).is_err());
+        assert!(resolve_executable_in_path(&symlink_bad, None).is_err());
+        assert_eq!(
+            resolve_executable_in_path(&valid_owner, None).unwrap(),
+            std::fs::canonicalize(&valid_owner).unwrap()
+        );
+        assert_eq!(
+            resolve_executable_in_path(&valid_rx, None).unwrap(),
+            std::fs::canonicalize(&valid_rx).unwrap()
+        );
+
+        // Empty or relative PATH entries must not resolve executables from CWD.
+        let bad_path = std::ffi::OsStr::new(":.:relative/bin");
+        assert!(resolve_executable_in_path(Path::new("valid-rx"), Some(bad_path)).is_err());
+        let good_path = std::env::join_paths([Path::new(""), Path::new("."), dir.path()]).unwrap();
+        assert_eq!(
+            resolve_executable_in_path(Path::new("valid-rx"), Some(&good_path)).unwrap(),
+            std::fs::canonicalize(&valid_rx).unwrap()
         );
     }
 }

@@ -50,10 +50,6 @@ include = [
 default-target = "x86_64-unknown-linux-gnu"
 targets = []
 
-[features]
-# Never enabled for source-package installs or distributed binaries.
-omp-go-fixture = []
-
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

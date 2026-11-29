@@ -533,6 +533,7 @@ impl NativeReasonCode {
             Self::InvalidSolverSetup => "invalid_solver_setup",
             Self::ExecutableUnavailable => "executable_unavailable",
             Self::UnsupportedHarnessVersion => "unsupported_harness_version",
+            // Historical v0.3.x reason codes retained for SQLite journal backward compatibility.
             Self::NativeQualificationUnavailable => "native_qualification_unavailable",
             Self::NativeQualificationFailed => "native_qualification_failed",
             Self::ModelDeadlineExceeded => "model_deadline_exceeded",

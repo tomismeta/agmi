@@ -1,4 +1,4 @@
-// Invocation-only bridge qualified against omp v19.0.1 through v19.3.0.
+// Invocation-only bridge qualified against omp v19.0.1 through v19.3.0+.
 // Provider factories are trusted native profile code, not a sandbox. Only their
 // pending provider registrations enter the live runner; their handlers never do.
 import { createHash } from "node:crypto";
@@ -20,8 +20,70 @@ const COMMAND = "agmi-omp-once-v1";
 const GO_STOCK_URL = "https://opencode.ai/inference/go/v1";
 const GO_STOCK_ANTHROPIC_URL = "https://opencode.ai/inference/go";
 const GO_SYNTHETIC_KEY = "agmi-loopback-fixture";
-const GO_PROBE_POLICY = "AGMI_OMP_POLICY_CANARY: Return the answer only; use no tools.";
-const GO_PROBE_MARKER = "AGMI_OMP_USER_DATA_CANARY";
+const SUPPORTED_GO_APIS = [
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+  "google-generative-ai",
+] as const;
+// Minimum per-effort thinking token floor to block budget_tokens/thinkingBudget=1
+// downgrades (budget-mode models need maxTokens above the configured floor).
+const MIN_EFFORT_BUDGET: Readonly<Record<string, number>> = Object.freeze(Object.assign(Object.create(null), {
+  minimal: 128,
+  low: 1024,
+  medium: 2048,
+  high: 4096,
+  xhigh: 8192,
+  max: 8192,
+}));
+const ALLOWED_ANTHROPIC_BETAS = new Set([
+  "effort-2025-11-24",
+  "interleaved-thinking-2025-05-14",
+  "context-management-2025-06-27",
+  "prompt-caching-2024-07-31",
+  "extended-cache-ttl-2025-04-11",
+  "output-128k-2025-02-19",
+]);
+const ALLOWED_GOOGLE_LEVELS = new Set(["MINIMAL", "LOW", "MEDIUM", "HIGH"]);
+const ALLOWED_RESPONSES_EVENTS = new Set([
+  "response.created",
+  "response.in_progress",
+  "response.queued",
+  "response.output_item.added",
+  "response.output_item.done",
+  "response.content_part.added",
+  "response.content_part.done",
+  "response.output_text.delta",
+  "response.output_text.done",
+  "response.reasoning_summary_part.added",
+  "response.reasoning_summary_part.done",
+  "response.reasoning_summary_text.delta",
+  "response.reasoning_summary_text.done",
+  "response.reasoning_text.delta",
+  "response.reasoning_text.done",
+  "response.reasoning.delta",
+  "response.reasoning.done",
+  "response.completed",
+  "response.done",
+]);
+const FAILURE_REASONS: Readonly<Record<string, string>> = Object.freeze(Object.assign(Object.create(null), {
+  native_model: "native_api_unsupported",
+  native_effort: "native_api_unsupported",
+  native_settings: "native_api_unsupported",
+  native_deadline: "model_deadline_exceeded",
+  native_auth: "native_auth_unavailable",
+  native_provider_load: "native_api_unsupported",
+  native_bootstrap: "native_api_unsupported",
+  native_startup: "native_api_unsupported",
+  native_binding: "native_run_binding_mismatch",
+  native_request: "native_run_binding_mismatch",
+  native_not_ready: "native_run_binding_mismatch",
+  native_identity: "native_provenance_mismatch",
+  native_tool_call: "native_api_unsupported",
+  native_completion: "native_api_unsupported",
+  native_output_limit: "native_output_limit",
+  native_stream: "native_stream_failed",
+}));
 const bytes = (s: string) => Buffer.byteLength(s, "utf8");
 const bindingShape = {
   protocol: z.literal(1), invocation_id: z.string().regex(/^[A-Za-z0-9_.:/-]{1,256}$/),
@@ -32,7 +94,6 @@ const bindingShape = {
 const bootstrapSchema = z.object({
   ...bindingShape, provider_discovery_cwd: z.string().regex(/^\//),
   deadline_unix_ms: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  go_mode: z.enum(["stock", "probe", "stock_probe", "fixture"]).optional(),
 }).strict();
 const bodySchema = z.object({
   ...bindingShape, request_json: z.string(), policy: z.string(),
@@ -48,7 +109,7 @@ function finalText(content: AssistantMessage["content"]): { output: string; outp
   let sawPhase = false;
   for (const part of content) {
     if (part.type !== "text") continue;
-    // v19.0.1 Responses attaches TextSignatureV1 to each output message;
+    // Responses attaches TextSignatureV1 to each output message;
     // other transports may omit it or supply only a legacy message id.
     let signature: Partial<TextSignatureV1> | undefined;
     if (part.textSignature?.startsWith("{")) {
@@ -91,18 +152,20 @@ function toolEnabledModel(id: string, openrouter: boolean): boolean {
   // :online is a router modifier. Known intrinsic search models also search
   // on direct APIs, where their ID may omit the provider namespace.
   return (openrouter && modifiers.includes("online"))
-    || /^sonar(?:-(?:pro|reasoning(?:-pro)?|deep-research))?(?:-\d{4}-\d{2}-\d{2})?$/.test(model)
+    || /^sonar(?:-(?:pro(?:-search)?|reasoning(?:-pro)?|deep-research))?(?:-\d{4}-\d{2}-\d{2})?$/.test(model)
+    || /^llama-3\.1-sonar-/.test(model)
     || /^(?:gpt-4o(?:-mini)?-search-preview|gpt-5-search-api)(?:-|$)/.test(model);
 }
 
 function sameModel(served: string, requested: string, openrouter: boolean, upstream: boolean): boolean {
   if (served === requested) return true;
   if (!openrouter) return false;
-  // OpenRouter's traffic/pricing modifiers aren't part of the underlying model.
+  // OpenRouter's traffic/pricing modifiers aren't part of the underlying model,
+  // so the gateway may report the bare underlying ID, never a different modifier.
   const strip = (id: string) => id.replace(/(?::(?:nitro|floor|exacto|free))+$/, "");
   const base = strip(requested);
-  return strip(served) === base
-    // The pinned SDK can decode a native Anthropic model id from the signature
+  return served === base
+    // The SDK can decode a native Anthropic model id from the signature
     // of an OpenRouter response. That id doesn't contain the gateway namespace.
     || (upstream && base.startsWith("anthropic/") && served === base.slice("anthropic/".length));
 }
@@ -113,17 +176,26 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-// The pinned built-in transports merge extraBody *after* encoding the
-// protected model, prompt, effort and tool policy. Only scalar sampling
-// tuning is safe to pass through that replacement mechanism.
-const SAFE_TUNING_FIELDS: Record<string, true> = {
+function hasMeaningfulValue(value: unknown, depth = 0): boolean {
+  if (value === null || value === undefined) return false;
+  if (depth >= 8) return true;
+  if (Array.isArray(value)) return value.some(item => hasMeaningfulValue(item, depth + 1));
+  const obj = record(value);
+  if (obj !== undefined) return Object.values(obj).some(item => hasMeaningfulValue(item, depth + 1));
+  return true;
+}
+
+// Built-in transports merge extraBody *after* encoding the protected model,
+// prompt, effort and tool policy. Only scalar sampling tuning is safe to pass
+// through that replacement mechanism.
+const SAFE_TUNING_FIELDS: Readonly<Record<string, true>> = Object.freeze(Object.assign(Object.create(null), {
   temperature: true, top_p: true, top_k: true, min_p: true,
   frequency_penalty: true, presence_penalty: true, repetition_penalty: true,
-};
+}));
 
 function requireSafeExtraBody(model: Model) {
-  for (const compat of [model.compat, model.compatConfig]) {
-    const extra = record(compat)?.extraBody;
+  const topLevel = (model as unknown as { extraBody?: unknown }).extraBody;
+  for (const extra of [record(model.compat)?.extraBody, record(model.compatConfig)?.extraBody, topLevel]) {
     if (extra === undefined) continue;
     const body = record(extra);
     requireThat(body && !Array.isArray(body) && Object.entries(body).every(([key, value]) =>
@@ -199,7 +271,6 @@ function requireGoResponsesPayload(
   effort: string | undefined,
   policy: string,
   user: string,
-  wire: boolean,
 ) {
   const payload = record(value);
   requireThat(payload?.model === model && payload.stream === true, "native_identity");
@@ -225,8 +296,7 @@ function requireGoResponsesPayload(
     switch (key) {
       case "model": case "input": case "instructions": case "stream": break;
       case "store": requireThat(field === false, "native_identity"); break;
-      case "prompt_cache_key": case "prompt_cache_retention": case "session_id":
-        requireThat(!wire || key !== "session_id", "native_identity");
+      case "prompt_cache_key": case "prompt_cache_retention":
         requireThat(field === undefined || field === null || typeof field === "string", "native_identity");
         break;
       case "stream_options": {
@@ -269,15 +339,33 @@ function requireGoResponsesPayload(
   }
 }
 
+function validAnthropicCacheControl(value: unknown): boolean {
+  if (value === undefined) return true;
+  const cache = record(value);
+  if (!cache || cache.type !== "ephemeral") return false;
+  return Object.entries(cache).every(([key, val]) =>
+    key === "type" || (key === "ttl" && (val === "5m" || val === "1h")));
+}
+
 function goAnthropicBlocksText(value: unknown): string | undefined {
   if (typeof value === "string") return value;
   if (!Array.isArray(value) || value.length !== 1) return;
   const part = record(value[0]);
   if (!part || part.type !== "text" || typeof part.text !== "string") return;
-  const cache = record(part.cache_control);
   if (Object.keys(part).every(key => key === "type" || key === "text" || key === "cache_control")
-      && (part.cache_control === undefined || (cache?.type === "ephemeral" && Object.keys(cache).length === 1))) {
+      && validAnthropicCacheControl(part.cache_control)) {
     return part.text;
+  }
+}
+
+function requireValidAnthropicBetaHeader(raw: string | null) {
+  if (raw === null) return;
+  const tokens = raw.split(",");
+  const seen = new Set<string>();
+  for (const part of tokens) {
+    const token = part.trim();
+    requireThat(token.length > 0 && !seen.has(token) && ALLOWED_ANTHROPIC_BETAS.has(token), "native_tool_call");
+    seen.add(token);
   }
 }
 
@@ -295,15 +383,21 @@ function requireGoAnthropicPayload(
   requireThat(Array.isArray(messages) && messages.length === 1, "native_identity");
   const input = record(messages[0]);
   requireThat(input?.role === "user" && goMessageText(input) === user, "native_identity");
-  requireThat(effort !== undefined, "native_effort");
+  requireThat(effort !== undefined && Object.hasOwn(MIN_EFFORT_BUDGET, effort), "native_effort");
+  const minBudget = MIN_EFFORT_BUDGET[effort];
 
   const outputConfig = record(payload.output_config);
   const thinking = record(payload.thinking);
-  const hasEffort = outputConfig?.effort === effort
-    || (thinking?.type === "enabled" && typeof thinking.budget_tokens === "number"
-      && Number.isSafeInteger(thinking.budget_tokens) && thinking.budget_tokens > 0
-      && outputConfig === undefined);
-  requireThat(hasEffort, "native_effort");
+  const validAdaptive = thinking?.type === "adaptive"
+    && thinking.budget_tokens === undefined
+    && outputConfig?.effort === effort;
+  const validEnabled = thinking?.type === "enabled"
+    && typeof thinking.budget_tokens === "number"
+    && Number.isSafeInteger(thinking.budget_tokens)
+    && thinking.budget_tokens >= minBudget
+    && thinking.budget_tokens <= MAX_OUTPUT
+    && (outputConfig === undefined || outputConfig.effort === effort);
+  requireThat(validAdaptive || validEnabled, "native_effort");
 
   for (const [key, field] of Object.entries(payload)) {
     switch (key) {
@@ -324,7 +418,8 @@ function requireGoAnthropicPayload(
         requireThat(t && (t.type === "adaptive" || t.type === "enabled") && Object.entries(t).every(([name, val]) =>
           name === "type"
             || (name === "display" && (val === "summarized" || val === "omitted"))
-            || (name === "budget_tokens" && typeof val === "number" && Number.isSafeInteger(val) && val > 0)), "native_effort");
+            || (t.type === "enabled" && name === "budget_tokens" && typeof val === "number"
+              && Number.isSafeInteger(val) && val >= minBudget && val <= MAX_OUTPUT)), "native_effort");
         break;
       }
       case "output_config": {
@@ -334,12 +429,25 @@ function requireGoAnthropicPayload(
       }
       case "context_management": {
         const cm = record(field);
-        requireThat(cm && Array.isArray(cm.edits) && cm.edits.length === 0 && Object.keys(cm).length === 1, "native_identity");
+        requireThat(cm && Object.keys(cm).length === 1 && Array.isArray(cm.edits) && cm.edits.length <= 1, "native_identity");
+        if (cm.edits.length === 1) {
+          const edit = record(cm.edits[0]);
+          requireThat(
+            edit !== undefined
+              && edit.type === "clear_thinking_20251015"
+              && Object.entries(edit).every(([ek, ev]) => ek === "type" || (ek === "keep" && ev === "all")),
+            "native_tool_call",
+          );
+        }
         break;
       }
       case "metadata": {
         const meta = record(field);
-        requireThat(meta && Object.values(meta).every(v => typeof v === "string"), "native_identity");
+        requireThat(
+          meta !== undefined && Object.entries(meta).every(([mk, mv]) =>
+            mk === "user_id" && typeof mv === "string" && bytes(mv) <= 256),
+          "native_identity",
+        );
         break;
       }
       default:
@@ -360,88 +468,63 @@ function goGoogleText(container: Record<string, unknown> | undefined, allowRole 
 }
 
 function requireGoGoogleThinking(tc: Record<string, unknown> | undefined, effort: string) {
-  requireThat(tc !== undefined, "native_effort");
+  requireThat(tc !== undefined && Object.hasOwn(MIN_EFFORT_BUDGET, effort), "native_effort");
+  const minBudget = MIN_EFFORT_BUDGET[effort];
   requireThat(
     Object.entries(tc).every(([k, v]) =>
       (k === "includeThoughts" && typeof v === "boolean")
         || (k === "thinkingLevel" && typeof v === "string")
-        || (k === "thinkingBudget" && typeof v === "number" && Number.isSafeInteger(v) && v > 0)),
+        || (k === "thinkingBudget" && typeof v === "number" && Number.isSafeInteger(v) && v >= minBudget && v <= MAX_OUTPUT)),
     "native_effort",
   );
-  if (tc.thinkingLevel !== undefined) {
-    requireThat(tc.thinkingLevel === effort.toUpperCase(), "native_effort");
-  } else {
-    requireThat(typeof tc.thinkingBudget === "number" && tc.thinkingBudget > 0, "native_effort");
+  const hasLevel = tc.thinkingLevel !== undefined;
+  const hasBudget = tc.thinkingBudget !== undefined;
+  // Require strictly one of thinkingLevel or thinkingBudget so a low budget
+  // cannot silently throttle a declared thinkingLevel.
+  requireThat(hasLevel !== hasBudget, "native_effort");
+  if (hasLevel) {
+    requireThat(
+      typeof tc.thinkingLevel === "string"
+        && ALLOWED_GOOGLE_LEVELS.has(tc.thinkingLevel)
+        && tc.thinkingLevel === effort.toUpperCase(),
+      "native_effort",
+    );
   }
 }
 
 function requireGoGooglePayload(
   value: unknown,
-  model: string,
+  _model: string,
   effort: string | undefined,
   policy: string,
   user: string,
-  wire: boolean,
 ) {
   const payload = record(value);
   requireThat(payload !== undefined, "native_identity");
   requireThat(effort !== undefined, "native_effort");
-  if (!wire) {
-    // @google/genai SDK onPayload passes { model, contents, config }.
-    requireThat(Object.keys(payload).every(k => k === "model" || k === "contents" || k === "config"), "native_tool_call");
-    requireThat(payload.model === model, "native_identity");
-    const contents = payload.contents;
-    requireThat(Array.isArray(contents) && contents.length === 1, "native_identity");
-    const msg = record(contents[0]);
-    requireThat(msg?.role === "user" && goGoogleText(msg, true) === user, "native_identity");
-    const cfg = record(payload.config);
-    requireThat(cfg !== undefined, "native_identity");
-    for (const [ck, cv] of Object.entries(cfg)) {
-      switch (ck) {
-        case "systemInstruction": {
-          const sys = typeof cv === "string" ? cv : goGoogleText(record(cv));
-          requireThat(sys === policy, "native_identity");
-          break;
-        }
-        case "maxOutputTokens":
-          requireThat(typeof cv === "number" && Number.isSafeInteger(cv) && cv > 0 && cv <= MAX_OUTPUT, "native_identity");
-          break;
-        case "thinkingConfig":
-          requireGoGoogleThinking(record(cv), effort);
-          break;
-        case "tools":
-          requireThat(cv === undefined || (Array.isArray(cv) && cv.length === 0), "native_tool_call");
-          break;
-        case "temperature": case "topP": case "topK":
-          requireThat(cv === undefined || (typeof cv === "number" && Number.isFinite(cv)), "native_tool_call");
-          break;
-        case "abortSignal": case "httpOptions":
-          break;
-        default:
-          throw new Failure("native_tool_call");
-      }
-    }
-    const sys = typeof cfg.systemInstruction === "string"
-      ? cfg.systemInstruction
-      : goGoogleText(record(cfg.systemInstruction));
-    requireThat(sys === policy, "native_identity");
-    requireGoGoogleThinking(record(cfg.thinkingConfig), effort);
-    return;
-  }
   const contents = payload.contents;
   requireThat(Array.isArray(contents) && contents.length === 1, "native_identity");
   const msg = record(contents[0]);
   requireThat(msg?.role === "user" && goGoogleText(msg, true) === user, "native_identity");
   requireThat(goGoogleText(record(payload.systemInstruction)) === policy, "native_identity");
   const gen = record(payload.generationConfig);
-  requireThat(gen !== undefined, "native_identity");
-  requireGoGoogleThinking(record(gen.thinkingConfig), effort);
+  requireThat(gen !== undefined && gen.thinkingConfig !== undefined, "native_identity");
   for (const [key, field] of Object.entries(payload)) {
     switch (key) {
       case "contents": case "systemInstruction": break;
       case "tools":
         requireThat(Array.isArray(field) && field.length === 0, "native_tool_call");
         break;
+      case "toolConfig": {
+        const cfg = record(field);
+        const fcc = record(cfg?.functionCallingConfig);
+        requireThat(
+          cfg !== undefined && Object.keys(cfg).length === 1
+            && fcc !== undefined && Object.keys(fcc).length === 1 && fcc.mode === "NONE",
+          "native_tool_call",
+        );
+        break;
+      }
       case "generationConfig": {
         const g = record(field);
         requireThat(g !== undefined, "native_identity");
@@ -455,6 +538,12 @@ function requireGoGooglePayload(
               break;
             case "temperature": case "topP": case "topK":
               requireThat(typeof gv === "number" && Number.isFinite(gv), "native_tool_call");
+              break;
+            case "candidateCount":
+              requireThat(gv === 1, "native_identity");
+              break;
+            case "responseModalities":
+              requireThat(Array.isArray(gv) && gv.length === 1 && gv[0] === "TEXT", "native_tool_call");
               break;
             default:
               throw new Failure("native_tool_call");
@@ -475,13 +564,12 @@ function requireGoApiPayload(
   effort: string | undefined,
   policy: string,
   user: string,
-  wire: boolean,
 ) {
   switch (api) {
     case "openai-completions": return requireGoPayload(value, model, effort, policy, user);
-    case "openai-responses": return requireGoResponsesPayload(value, model, effort, policy, user, wire);
+    case "openai-responses": return requireGoResponsesPayload(value, model, effort, policy, user);
     case "anthropic-messages": return requireGoAnthropicPayload(value, model, effort, policy, user);
-    case "google-generative-ai": return requireGoGooglePayload(value, model, effort, policy, user, wire);
+    case "google-generative-ai": return requireGoGooglePayload(value, model, effort, policy, user);
     default: throw new Failure("native_model");
   }
 }
@@ -490,63 +578,190 @@ function isChatCompletions(api: Model["api"]): boolean {
   return api === "openai-completions" || api === "openrouter";
 }
 
+function isResponsesApi(api: Model["api"]): boolean {
+  return api === "openai-responses" || api === "openai-codex-responses";
+}
+
+function isSafeGooglePart(part: unknown): boolean {
+  const pr = record(part);
+  if (!pr) return false;
+  return Object.entries(pr).every(([k, v]) =>
+    (k === "text" && typeof v === "string")
+      || (k === "thought" && typeof v === "boolean")
+      || (k === "thoughtSignature" && typeof v === "string"));
+}
+
+function isSafeResponsesItem(item: unknown): boolean {
+  const obj = record(item);
+  if (!obj) return false;
+  if (obj.type !== "message" && obj.type !== "reasoning") return false;
+  if (obj.content !== undefined) {
+    if (!Array.isArray(obj.content)) return false;
+    for (const part of obj.content) {
+      const pr = record(part);
+      if (pr && hasMeaningfulValue(pr.annotations)) return false;
+    }
+  }
+  return true;
+}
+
 function wireEvidence(event: RawSseEvent, api: Model["api"]) {
-  // The v19.0.1 SDK's AssistantMessage.model is initialized from the catalog.
+  // The SDK's AssistantMessage.model is initialized from the catalog.
   // Chat and Responses wire model IDs are not copied into upstreamModel.
   const data = record(JSON.parse(event.data));
   if (!data) return {};
-  if ((data.object === "chat.completion.chunk" || isChatCompletions(api)) && Array.isArray(data.choices)) {
-    const reason = record(data.choices[0])?.finish_reason;
-    return { model: data.model, badStop: reason != null
-      && !(typeof reason === "string" && ["stop", "end"].includes(reason.toLowerCase())) };
+  if (isChatCompletions(api)) {
+    const hasBadCitations = hasMeaningfulValue(data.citations);
+    if (data.choices === undefined) {
+      return { model: data.model, badStop: hasBadCitations };
+    }
+    if (!Array.isArray(data.choices)) {
+      return { model: data.model, badStop: true };
+    }
+    if (data.choices.length === 0) {
+      return { model: data.model, badStop: hasBadCitations };
+    }
+    const first = record(data.choices[0]);
+    const delta = record(first?.delta);
+    const reason = first?.finish_reason;
+    const validStop = typeof reason === "string" && ["stop", "end"].includes(reason.toLowerCase());
+    return {
+      model: data.model,
+      chatStop: validStop,
+      badStop: hasBadCitations
+        || data.choices.length > 1
+        || first === undefined
+        || hasMeaningfulValue(delta?.tool_calls)
+        || hasMeaningfulValue(delta?.function_call)
+        || hasMeaningfulValue(delta?.annotations)
+        || (reason != null && !validStop),
+    };
   }
-  if (typeof data.type === "string" && data.type.startsWith("response.")) {
+  if (isResponsesApi(api)) {
+    const eventType = data.type;
+    if (typeof eventType !== "string") return {};
     const response = record(data.response);
-    const itemType = record(data.item)?.type;
-    const isToolItem = (t: unknown) => typeof t === "string" && t !== "message" && t !== "reasoning";
-    const outputHasTool = Array.isArray(response?.output)
-      && response.output.some(item => isToolItem(record(item)?.type));
-    return { model: response?.model, badStop: data.type === "response.incomplete"
-      || data.type === "response.failed" || data.type === "response.cancelled"
-      || isToolItem(itemType) || outputHasTool
-      || ((data.type === "response.completed" || data.type === "response.done")
-        && response?.status != null && response.status !== "completed") };
+    const allowedEvent = ALLOWED_RESPONSES_EVENTS.has(eventType);
+    const badItem = data.item !== undefined && !isSafeResponsesItem(data.item);
+    const badPart = data.part !== undefined && hasMeaningfulValue(record(data.part)?.annotations);
+    const badOutput = response?.output !== undefined
+      && (!Array.isArray(response.output) || response.output.some(item => !isSafeResponsesItem(item)));
+    const terminalEvent = eventType === "response.completed" || eventType === "response.done";
+    const completedOk = terminalEvent && response?.status === "completed";
+    return {
+      model: response?.model,
+      responsesComplete: completedOk,
+      badStop: !allowedEvent || badItem || badPart || badOutput || (terminalEvent && !completedOk),
+    };
   }
-  if (data.type === "content_block_start") {
-    const blockType = record(data.content_block)?.type;
-    return { badStop: typeof blockType === "string" && blockType !== "text" && blockType !== "thinking" && blockType !== "redacted_thinking" };
+  switch (api) {
+    case "anthropic-messages": {
+      if (data.type === "error") return { badStop: true };
+      if (data.type === "content_block_start") {
+        const block = record(data.content_block);
+        const blockType = block?.type;
+        const allowedBlock = blockType === "text" || blockType === "thinking" || blockType === "redacted_thinking";
+        return { badStop: !allowedBlock || hasMeaningfulValue(block?.citations) };
+      }
+      if (data.type === "content_block_delta") {
+        const deltaType = record(data.delta)?.type;
+        const allowedDelta = deltaType === "text_delta" || deltaType === "thinking_delta" || deltaType === "signature_delta";
+        return { badStop: !allowedDelta };
+      }
+      if (data.type === "message_start") {
+        const message = record(data.message);
+        return { model: message?.model, anthropicStart: event.event === "message_start" ? message?.id ?? null : null };
+      }
+      if (data.type === "message_stop") return { anthropicEnd: true };
+      if (data.type === "message_delta") {
+        // The SDK's default "stop" (also used for unfamiliar reasons) is not
+        // evidence of completion. Require a supported reason on a message_delta.
+        const reason = record(data.delta)?.stop_reason;
+        const supported = reason === "end_turn" || reason === "stop_sequence";
+        return { anthropicStop: event.event === "message_delta" && supported,
+          badStop: reason != null && !supported };
+      }
+      return {};
+    }
+    case "google-generative-ai": {
+      const toolUseTokens = record(data.usageMetadata)?.toolUsePromptTokenCount;
+      const promptBlocked = record(data.promptFeedback)?.blockReason != null
+        || data.error != null
+        || (typeof toolUseTokens === "number" && toolUseTokens > 0);
+      if (data.candidates === undefined || (Array.isArray(data.candidates) && data.candidates.length === 0)) {
+        return { model: data.modelVersion, badStop: promptBlocked };
+      }
+      if (!Array.isArray(data.candidates)) {
+        return { model: data.modelVersion, badStop: true };
+      }
+      const first = record(data.candidates[0]);
+      if (!first) {
+        return { model: data.modelVersion, badStop: true };
+      }
+      const reason = first.finishReason;
+      const hasRawContent = first.content !== undefined && first.content !== null;
+      const content = record(first.content);
+      const badContent = hasRawContent && (content === undefined
+        || (content.role !== undefined && content.role !== "model"));
+      const parts = content?.parts;
+      const hasUnsafePart = parts !== undefined
+        && (!Array.isArray(parts) || parts.some(part => !isSafeGooglePart(part)));
+      return {
+        model: data.modelVersion,
+        googleStop: reason === "STOP",
+        badStop: promptBlocked
+          || data.candidates.length > 1
+          || badContent
+          || hasMeaningfulValue(first.groundingMetadata)
+          || hasMeaningfulValue(first.urlContextMetadata)
+          || hasMeaningfulValue(first.groundingAttributions)
+          || hasMeaningfulValue(first.retrievalMetadata)
+          || hasUnsafePart
+          || (reason != null && reason !== "STOP"),
+      };
+    }
+    default:
+      return {};
   }
-  if (data.type === "message_start") {
-    const message = record(data.message);
-    return { model: message?.model, anthropicStart: event.event === "message_start" ? message?.id ?? null : null };
-  }
-  if (data.type === "message_stop") return { anthropicEnd: true };
-  if (data.type === "message_delta") {
-    // The SDK's default "stop" (also used for unfamiliar reasons) is not
-    // evidence of completion. Require a supported reason on a message_delta.
-    const reason = record(data.delta)?.stop_reason;
-    const supported = reason === "end_turn" || reason === "stop_sequence";
-    return { anthropicStop: event.event === "message_delta" && supported,
-      badStop: reason != null && !supported };
-  }
-  if (api === "google-generative-ai" && Array.isArray(data.candidates)) {
-    const first = record(data.candidates[0]);
-    const reason = first?.finishReason;
-    const parts = record(first?.content)?.parts;
-    const hasToolPart = Array.isArray(parts) && parts.some(p => {
-      const pr = record(p);
-      return pr !== undefined && ("functionCall" in pr || "executableCode" in pr || "codeExecutionResult" in pr);
-    });
-    return { model: data.modelVersion, badStop: data.candidates.length > 1
-      || first?.groundingMetadata != null || hasToolPart
-      || (reason != null && reason !== "STOP") };
-  }
-  return {};
 }
 
 function reportedIdentifier(value: unknown): string | null {
   const parsed = bindingShape.model.safeParse(value);
   return parsed.success ? parsed.data : null;
+}
+
+function goEndpointKind(api: Model["api"], baseUrl: unknown): "stock" | "loopback" | null {
+  if (typeof baseUrl !== "string") return null;
+  const trimmed = baseUrl.replace(/\/$/, "");
+  if (api === "anthropic-messages") {
+    if (trimmed === GO_STOCK_ANTHROPIC_URL) return "stock";
+    const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(trimmed);
+    if (!match) return null;
+    const port = Number(match[1]);
+    return port >= 1 && port <= 65535 && port !== 80 ? "loopback" : null;
+  }
+  if (trimmed === GO_STOCK_URL) return "stock";
+  const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/v1$/.exec(trimmed);
+  if (!match) return null;
+  const port = Number(match[1]);
+  return port >= 1 && port <= 65535 && port !== 80 ? "loopback" : null;
+}
+
+function resolveGoPostUrl(model: Model, modelId: string): string | undefined {
+  const base = model.baseUrl.replace(/\/$/, "");
+  const safeGoogleId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(modelId) && !modelId.includes("..");
+  const url = model.api === "openai-completions" ? `${base}/chat/completions`
+    : model.api === "openai-responses" ? `${base}/responses`
+    : model.api === "anthropic-messages" ? `${base}/v1/messages`
+    : model.api === "google-generative-ai" && safeGoogleId
+      ? `${base}/models/${modelId}:streamGenerateContent?alt=sse`
+    : undefined;
+  if (url === undefined) return undefined;
+  try {
+    return new URL(url).href === url ? url : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export default async function (pi: ExtensionAPI) {
@@ -562,77 +777,35 @@ export default async function (pi: ExtensionAPI) {
     if (terminal) return;
     terminal = true;
     if (typeof data.reason_code === "string") {
-      const reasons: Record<string, string> = {
-        native_model: "native_api_unsupported", native_effort: "native_api_unsupported",
-        native_settings: "native_api_unsupported", native_deadline: "model_deadline_exceeded",
-        native_auth: "native_auth_unavailable", native_provider_load: "native_api_unsupported",
-        native_bootstrap: "native_api_unsupported", native_startup: "native_api_unsupported",
-        native_binding: "native_run_binding_mismatch", native_request: "native_run_binding_mismatch",
-        native_not_ready: "native_run_binding_mismatch", native_identity: "native_provenance_mismatch",
-        native_tool_call: "native_api_unsupported", native_completion: "native_api_unsupported",
-        native_output_limit: "native_output_limit", native_stream: "native_stream_failed",
-      };
-      data.reason_code = reasons[data.reason_code] ?? "native_failure";
+      data.reason_code = Object.hasOwn(FAILURE_REASONS, data.reason_code)
+        ? FAILURE_REASONS[data.reason_code]
+        : "native_failure";
     }
     pi.appendEntry("agmi_omp_result_v1", { ...binding, ...data });
   }
   const stockGo = boot.provider === "opencode-go";
-  let stockProbe = false;
+  const nativeFetch = globalThis.fetch;
+  let activeRequestFailure: ((failure: Failure) => void) | undefined;
+  if (stockGo) {
+    // Install fail-closed JS network traps before session_start (including
+    // offline catalog refresh) and keep them permanently latched for this
+    // single-use process so no SDK path or detached retry can bypass fetch().
+    const trapTransport = () => {
+      const failure = new Failure("native_identity");
+      activeRequestFailure?.(failure);
+      throw failure;
+    };
+    globalThis.fetch = trapTransport as typeof globalThis.fetch;
+    globalThis.WebSocket = function () { trapTransport(); } as unknown as typeof globalThis.WebSocket;
+    if ("EventSource" in globalThis) {
+      (globalThis as Record<string, unknown>).EventSource = function () { trapTransport(); };
+    }
+  }
   let loopbackGo = false;
-  let syntheticGo = false;
-  type ProbeReply = { status: 200 | 400; mime: "text/event-stream" | "application/json"; body: string };
-  let probeResponse: (ProbeReply & { by_api?: Record<string, ProbeReply | undefined> }) | undefined;
-  let probeCatalogModel: Model | undefined;
+  let syntheticKey: string | undefined;
   let settings!: Awaited<ReturnType<typeof Settings.loadReadOnly>>;
   let startupError: string | undefined;
   try {
-    requireThat(stockGo === (boot.go_mode !== undefined), "native_bootstrap");
-    stockProbe = boot.go_mode === "stock_probe";
-    loopbackGo = boot.go_mode === "probe" || boot.go_mode === "fixture";
-    syntheticGo = stockProbe || loopbackGo;
-    const probeReplyShape = {
-      status: z.union([z.literal(200), z.literal(400)]),
-      mime: z.enum(["text/event-stream", "application/json"]),
-      body: z.string().max(16 * 1024),
-    };
-    const probeReplySchema = z.object(probeReplyShape).strict();
-    probeResponse = stockProbe ? z.object({
-      ...probeReplyShape,
-      by_api: z.object({
-        "openai-completions": probeReplySchema.optional(),
-        "openai-responses": probeReplySchema.optional(),
-        "anthropic-messages": probeReplySchema.optional(),
-        "google-generative-ai": probeReplySchema.optional(),
-      }).strict().optional(),
-    }).strict().parse(JSON.parse(await readFile(new URL("./omp-probe-response.json", import.meta.url), "utf8"))) : undefined;
-    if (stockProbe) {
-      let rawCatalogModel: string | undefined;
-      try {
-        rawCatalogModel = await readFile(new URL("./omp-probe-catalog-model.json", import.meta.url), "utf8");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-      }
-      if (rawCatalogModel !== undefined) {
-        requireThat(bytes(rawCatalogModel) <= 64 * 1024, "native_bootstrap");
-        const parsed = record(JSON.parse(rawCatalogModel));
-        requireThat(
-          parsed && parsed.provider === boot.provider && parsed.id === boot.model
-            && typeof parsed.api === "string" && typeof parsed.baseUrl === "string"
-            && !("apiKey" in parsed) && !("headers" in parsed),
-          "native_model",
-        );
-        probeCatalogModel = parsed as unknown as Model;
-        // Register a clone of the single cached descriptor before CLI model
-        // startup so models absent from OMP's static bundle enter session_start
-        // without mutating `probeCatalogModel`.
-        pi.registerProvider(boot.provider, {
-          baseUrl: probeCatalogModel.baseUrl,
-          api: probeCatalogModel.api,
-          apiKey: GO_SYNTHETIC_KEY,
-          models: [JSON.parse(rawCatalogModel) as never],
-        });
-      }
-    }
     settings = await Settings.loadReadOnly({ cwd: boot.provider_discovery_cwd, agentDir: getAgentDir() });
     if (!stockGo) {
       const paths = await discoverSessionExtensionPaths({ includeAmbientHooks: true }, boot.provider_discovery_cwd, settings);
@@ -650,19 +823,23 @@ export default async function (pi: ExtensionAPI) {
   let ready = false;
   let controller: AbortController | undefined;
   function resolve(ctx: ExtensionContext) {
-    const model = (stockProbe ? probeCatalogModel : undefined)
-      ?? ctx.modelRegistry.find(boot.provider, boot.model);
+    const model = ctx.modelRegistry.find(boot.provider, boot.model);
     requireThat(model && model.provider === boot.provider && model.id === boot.model, "native_model");
     // These APIs start agent/workflow protocols even with an empty MCP tool list.
     requireThat(!["cursor-agent", "gitlab-duo-agent"].includes(model.api), "native_model");
     if (stockGo) {
+      requireThat((SUPPORTED_GO_APIS as readonly string[]).includes(model.api), "native_model");
+      const kind = goEndpointKind(model.api, model.baseUrl);
+      requireThat(kind !== null, "native_model");
+      requireThat(resolveGoPostUrl(model, boot.model) !== undefined, "native_model");
       const modelHeaders = (model as unknown as { headers?: unknown }).headers;
       requireThat(
-        modelHeaders === undefined || (record(modelHeaders) && Object.keys(modelHeaders).length === 0),
+        modelHeaders == null || (record(modelHeaders) && Object.keys(modelHeaders).length === 0),
         "native_settings",
       );
+      const inlineKey = (model as unknown as { apiKey?: unknown }).apiKey;
       requireThat(
-        (model as unknown as { apiKey?: unknown }).apiKey === undefined || loopbackGo,
+        inlineKey == null || (kind === "loopback" && inlineKey === GO_SYNTHETIC_KEY),
         "native_settings",
       );
     }
@@ -670,40 +847,16 @@ export default async function (pi: ExtensionAPI) {
     if (boot.reasoning_effort === "off") {
       // A generic disableReasoning flag can silently clamp to the lowest tier.
       // Only non-reasoning metadata or a catalog-declared explicit off-path proves exact off.
+      requireThat(!stockGo, "native_effort");
       requireThat(!model.reasoning || model.thinking?.suppressWhenOff === true, "native_effort");
     } else {
       try { requireSupportedEffort(model, boot.reasoning_effort); }
       catch { throw new Failure("native_effort"); }
-    }
-    return model;
-  }
-  function routeDigest(model: Model) {
-    // Compare only routing- and capability-defining fields so future cosmetic
-    // catalog metadata (e.g. leaderboard scores, tokenizers) cannot cause false
-    // mismatches while every routing/thinking/compat/header change fails closed.
-    const routeKeys = new Set([
-      "id", "api", "provider", "reasoning", "input", "maxTokens", "thinking",
-      "compat", "compatConfig", "headers", "extraBody", "parameters", "defaultParams",
-      "providerOptions", "wireModelId", "supportsReasoningEffort", "reasoningEffortMap",
-      "thinkingFormat", "supportsDeveloperRole", "supportsStore", "maxTokensField",
-      "capabilities", "modalities", "options", "supportsComputerUse", "supportsTools",
-      "webSearch", "webSearchModel", "hostedImage", "imageModel", "kind",
-    ]);
-    const fields: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(model as unknown as Record<string, unknown>)) {
-      if (routeKeys.has(key) && value !== undefined && value !== null) {
-        fields[key] = value;
+      if (stockGo && model.api === "google-generative-ai" && model.thinking?.mode === "google-level") {
+        requireThat(ALLOWED_GOOGLE_LEVELS.has(boot.reasoning_effort.toUpperCase()), "native_effort");
       }
     }
-    const canonicalize = (value: unknown): unknown => Array.isArray(value)
-      ? value.map(canonicalize)
-      : value && typeof value === "object"
-        ? Object.fromEntries(Object.entries(value)
-          .filter(([, v]) => v !== undefined && v !== null)
-          .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-          .map(([key, value]) => [key, canonicalize(value)]))
-        : value;
-    return createHash("sha256").update(JSON.stringify(canonicalize(fields))).digest("hex");
+    return model;
   }
   function routing(model: Model, wireModel: string) {
     const openrouter = lookup("providers.openrouterVariant");
@@ -721,17 +874,16 @@ export default async function (pi: ExtensionAPI) {
     return { openrouterVariant: variant === "default" || variant === "online" ? undefined : variant,
       ...(endpoint !== undefined ? { antigravityEndpointMode: endpoint } : {}) };
   }
-  let readyRoute: { digest: string; url: string } | null = null;
-  let syntheticKey: string | undefined;
+  let readyGoRoute: { api: Model["api"]; postUrl: string } | undefined;
   pi.on("session_start", async (_event, ctx) => {
     if (startupError !== undefined) {
       emitResult({ ok: false, stage: "startup", reason_code: startupError });
       return;
     }
     try {
-      if (stockGo && !syntheticGo) {
+      if (stockGo) {
         // Hydrate cached opencode-go models from local models.db offline (no network)
-        // so catalog additions beyond OMP's static bundle resolve identically to stock_probe.
+        // so live catalog additions beyond OMP's static bundle resolve natively.
         await (ctx.modelRegistry as { refresh?: (mode?: string) => Promise<void> }).refresh?.("offline");
       }
       const model = resolve(ctx);
@@ -739,33 +891,23 @@ export default async function (pi: ExtensionAPI) {
       routing(model, stockGo ? boot.model : resolveWireModelId(model, effort));
       requireThat(Date.now() < boot.deadline_unix_ms, "native_deadline");
       if (stockGo) {
-        const supportedGoApis = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
-        requireThat(loopbackGo ? model.api === "openai-completions" : supportedGoApis.includes(model.api), "native_model");
-        const baseUrl = model.baseUrl.replace(/\/$/, "");
-        const validStockUrl = model.api === "anthropic-messages"
-          ? baseUrl === GO_STOCK_ANTHROPIC_URL
-          : baseUrl === GO_STOCK_URL;
-        requireThat(loopbackGo ? /^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/v1$/.test(baseUrl) : validStockUrl, "native_model");
-        if (stockProbe) {
-          // The sandbox has no real auth store. This proves encoding, not login.
-          syntheticKey = GO_SYNTHETIC_KEY;
-        } else if (loopbackGo) {
-          // Check the effective initial bearer, not the model overlay's apiKey.
-          // Pass that checked value to the SDK without account rotation/re-resolution.
+        const kind = goEndpointKind(model.api, model.baseUrl);
+        const postUrl = resolveGoPostUrl(model, boot.model);
+        requireThat(kind !== null && postUrl !== undefined, "native_model");
+        loopbackGo = kind === "loopback";
+        if (loopbackGo) {
+          // Loopback endpoints may only carry the non-secret fixture bearer so
+          // real credentials can never be routed to a local listener.
           const resolved = await ctx.modelRegistry.resolver(model, boot.invocation_id)({ lastChance: false, error: undefined });
           const key = typeof resolved === "string" ? resolved : resolved?.apiKey;
-          // Distinguish a missing key from the deliberate nonempty wrong-bearer proof.
-          requireThat(typeof key === "string" && key.length > 0, "native_auth_missing");
           requireThat(key === GO_SYNTHETIC_KEY, "native_auth");
           syntheticKey = key;
         }
-        readyRoute = { digest: routeDigest(model), url: model.baseUrl };
+        readyGoRoute = { api: model.api, postUrl };
       }
       requireThat(Date.now() < boot.deadline_unix_ms, "native_deadline");
       ready = true;
-      pi.appendEntry("agmi_omp_ready_v1", readyRoute
-        ? { ...binding, route_digest: readyRoute.digest, route_url: readyRoute.url }
-        : binding);
+      pi.appendEntry("agmi_omp_ready_v1", binding);
     } catch (e) { emitResult({ ok: false, stage: "startup", reason_code: e instanceof Failure ? e.code : "native_startup" }); }
   });
   pi.on("session_shutdown", async () => { controller?.abort(); });
@@ -788,7 +930,13 @@ export default async function (pi: ExtensionAPI) {
       let wireMismatch = false;
       let wireBadStop = false;
       let anthropicResponse: { id?: string | null; stopped: boolean; ended: boolean } | undefined;
+      let sawGoogle = false;
+      let googleStopped = false;
+      let sawResponses = false;
+      let responsesCompleted = false;
+      let chatStopped = false;
       let wireOverflow = false;
+      activeRequestFailure = (failure: Failure) => { requestFailure ??= failure; };
       try {
         requireThat(ready && !terminal, "native_not_ready");
         requireThat(args.length <= Math.ceil(MAX_BODY / 3) * 4 && /^[A-Za-z0-9_-]+$/.test(args), "native_request");
@@ -802,26 +950,11 @@ export default async function (pi: ExtensionAPI) {
           && createHash("sha256").update(body.request_json, "utf8").digest("hex") === boot.request_digest && typeof body.policy === "string"
           && bytes(body.policy) <= 16 * 1024 && Number.isSafeInteger(body.timeout_ms) && body.timeout_ms > 0, "native_binding");
         const request = z.object({ kind: z.string() }).passthrough().parse(JSON.parse(body.request_json));
-        requireThat((boot.go_mode !== "probe" && !stockProbe) || (body.policy === GO_PROBE_POLICY
-          && request.kind === "answer" && request.probe === GO_PROBE_MARKER && Object.keys(request).length === 2),
-          "native_binding");
         const model = resolve(ctx);
-        requireThat(!stockGo || (readyRoute?.url === model.baseUrl && readyRoute?.digest === routeDigest(model)), "native_identity");
-        requireThat(!syntheticGo || syntheticKey === GO_SYNTHETIC_KEY, "native_auth");
-        const goBase = stockGo && readyRoute ? readyRoute.url.replace(/\/$/, "") : undefined;
-        const safeGoogleId = !/[/?#\\]/.test(boot.model) && boot.model !== "." && boot.model !== "..";
-        const goPostUrl = goBase ? (
-          model.api === "openai-completions" ? `${goBase}/chat/completions`
-          : model.api === "openai-responses" ? `${goBase}/responses`
-          : model.api === "anthropic-messages" ? `${goBase}/v1/messages`
-          : model.api === "google-generative-ai" && safeGoogleId
-            ? `${goBase}/models/${boot.model}:streamGenerateContent?alt=sse`
-          : undefined
-        ) : undefined;
-        requireThat(!stockGo || (goPostUrl !== undefined && new URL(goPostUrl).href === goPostUrl), "native_model");
+        const goPostUrl = stockGo ? resolveGoPostUrl(model, boot.model) : undefined;
+        requireThat(!stockGo || (readyGoRoute !== undefined && readyGoRoute.api === model.api && readyGoRoute.postUrl === goPostUrl), "native_identity");
+        requireThat(!loopbackGo || syntheticKey === GO_SYNTHETIC_KEY, "native_auth");
         const effort = boot.reasoning_effort === "off" ? undefined : boot.reasoning_effort;
-        // Go's private wire probe qualifies the exact configured catalog ID.
-        // An SDK-derived alias is not authority to send work to a different ID.
         const baseWireModel = stockGo ? boot.model : resolveWireModelId(model, effort);
         const options = routing(model, baseWireModel);
         const openrouter = isOpenRouter(model);
@@ -840,21 +973,28 @@ export default async function (pi: ExtensionAPI) {
         const user = JSON.stringify({ kind: request.kind, request });
         const context = { systemPrompt: [body.policy], messages: [{ role: "user" as const,
           content: user, timestamp: now }], tools: [] };
-        if (!stockGo) pi.appendEntry("agmi_omp_dispatch_v1", binding);
+        const flooredMaxTokens = typeof model.maxTokens === "number" && Number.isFinite(model.maxTokens)
+          ? Math.floor(model.maxTokens) : 0;
+        const modelMaxTokens = flooredMaxTokens >= 1 ? flooredMaxTokens : MAX_OUTPUT / 4;
+        if (!stockGo) {
+          pi.appendEntry("agmi_omp_dispatch_v1", binding);
+        }
         const stream = streamSimple(model, context, {
-          ...options, apiKey: syntheticGo ? syntheticKey : ctx.modelRegistry.resolver(model, boot.invocation_id),
+          ...options,
+          ...(stockGo ? { transport: "sse" as const } : {}),
+          apiKey: loopbackGo ? syntheticKey : ctx.modelRegistry.resolver(model, boot.invocation_id),
           fetch: goPostUrl ? (url, init) => {
             if (requestFailure) throw requestFailure;
             let outgoing: RequestInit;
             try {
               requireThat(!forwardedGoPost, "native_effort");
-              requireThat(!terminal && requestModel !== undefined
+              requireThat(!terminal && (typeof url === "string" || url instanceof URL)
                 && String(url) === goPostUrl && init?.method === "POST", "native_identity");
               const serialized = init.body;
               requireThat(typeof serialized === "string" && serialized.length <= MAX_GO_POST
                 && bytes(serialized) <= MAX_GO_POST, "native_identity");
               const payload: unknown = JSON.parse(serialized);
-              requireGoApiPayload(model.api, payload, boot.model, effort, body.policy, user, true);
+              requireGoApiPayload(model.api, payload, boot.model, effort, body.policy, user);
               // The native encoder uses JSON.stringify. Reject ambiguous duplicate/escaped
               // members rather than accepting only the values visible to JSON.parse.
               requireThat(JSON.stringify(payload) === serialized, "native_identity");
@@ -879,19 +1019,22 @@ export default async function (pi: ExtensionAPI) {
                 requireThat(allowedHeaders(name.toLowerCase()), "native_identity");
               }
               if (model.api === "anthropic-messages") {
+                requireValidAnthropicBetaHeader(headers.get("anthropic-beta"));
                 const key = headers.get("x-api-key");
-                requireThat(syntheticGo ? key === GO_SYNTHETIC_KEY
-                  : key !== null && /^[A-Za-z0-9._~+/-]+=*$/.test(key), "native_auth");
+                requireThat(loopbackGo ? key === GO_SYNTHETIC_KEY
+                  : key !== null && key !== GO_SYNTHETIC_KEY && /^[A-Za-z0-9._~+/-]+=*$/.test(key), "native_auth");
               } else if (model.api === "google-generative-ai") {
                 const key = headers.get("x-goog-api-key");
-                requireThat(syntheticGo ? key === GO_SYNTHETIC_KEY
-                  : key !== null && /^[A-Za-z0-9._~+/-]+=*$/.test(key), "native_auth");
+                requireThat(loopbackGo ? key === GO_SYNTHETIC_KEY
+                  : key !== null && key !== GO_SYNTHETIC_KEY && /^[A-Za-z0-9._~+/-]+=*$/.test(key), "native_auth");
               } else {
                 const authorization = headers.get("authorization");
-                requireThat(syntheticGo ? authorization === `Bearer ${GO_SYNTHETIC_KEY}`
-                  : authorization !== null && /^Bearer [A-Za-z0-9._~+/-]+=*$/.test(authorization), "native_auth");
+                requireThat(loopbackGo ? authorization === `Bearer ${GO_SYNTHETIC_KEY}`
+                  : authorization !== null && authorization !== `Bearer ${GO_SYNTHETIC_KEY}`
+                    && /^Bearer [A-Za-z0-9._~+/-]+=*$/.test(authorization), "native_auth");
               }
-              requireThat(headers.get("content-type")?.toLowerCase() === "application/json", "native_identity");
+              const contentType = headers.get("content-type")?.trim().toLowerCase() ?? "";
+              requireThat(/^application\/json(?:\s*;\s*charset=utf-8)?$/.test(contentType), "native_identity");
               const effectiveSignal = init.signal ? AbortSignal.any([signal, init.signal]) : signal;
               requireThat(!effectiveSignal.aborted && Date.now() < deadline, "native_deadline");
               // Forward only the checked URL, immutable body and headers snapshot.
@@ -901,31 +1044,24 @@ export default async function (pi: ExtensionAPI) {
               throw requestFailure;
             }
             forwardedGoPost = true;
+            requestModel = boot.model;
             pi.appendEntry("agmi_omp_dispatch_v1", binding);
-            if (probeResponse) {
-              const reply = probeResponse.by_api?.[model.api] ?? probeResponse;
-              return Promise.resolve(new Response(reply.body, {
-                status: reply.status, headers: { "Content-Type": reply.mime },
-              }));
-            }
-            return fetch(goPostUrl, outgoing);
+            return nativeFetch(goPostUrl, outgoing);
           } : undefined,
           sessionId: boot.invocation_id, signal,
           reasoning: effort,
           disableReasoning: boot.reasoning_effort === "off", toolChoice: "none",
-          disableServerSideFallback: true, maxHttpAttempts: 1, maxTokens: Math.min(MAX_OUTPUT / 4, model.maxTokens),
+          disableServerSideFallback: true, maxHttpAttempts: 1, maxTokens: Math.min(MAX_OUTPUT / 4, modelMaxTokens),
           onPayload: (payload, servingModel) => {
             if (requestFailure) throw requestFailure;
             if (stockGo) {
-              try {
-                // A caught rejection or a rebuilt payload must never authorize a POST.
-                requireThat(requestModel === undefined, "native_effort");
-                requireGoApiPayload(model.api, payload, boot.model, effort, body.policy, user, false);
-                requestModel = boot.model;
-              } catch (e) {
-                requestFailure = e instanceof Failure ? e : new Failure("native_identity");
+              // Wire-boundary validation happens strictly on the serialized HTTP
+              // POST in options.fetch; keep onPayload single-attempt latched.
+              if (sawPayload) {
+                requestFailure = new Failure("native_effort");
                 throw requestFailure;
               }
+              sawPayload = true;
               return;
             }
             const transport = servingModel ?? model;
@@ -955,10 +1091,19 @@ export default async function (pi: ExtensionAPI) {
             requestModel = id;
           },
           onResponse: (_response, servingModel) => {
-            // The pinned Anthropic transport notifies before reading each
-            // HTTP response, including replays that reuse the same payload.
-            if ((servingModel ?? model).api === "anthropic-messages") {
+            // Reset per-response completion witnesses on each HTTP response,
+            // including replays that reuse the same payload.
+            const api = (servingModel ?? model).api;
+            if (api === "anthropic-messages") {
               anthropicResponse = { stopped: false, ended: false };
+            } else if (api === "google-generative-ai") {
+              sawGoogle = true;
+              googleStopped = false;
+            } else if (isResponsesApi(api)) {
+              sawResponses = true;
+              responsesCompleted = false;
+            } else if (isChatCompletions(api)) {
+              chatStopped = false;
             }
           },
           onSseEvent: (event, servingModel) => {
@@ -968,6 +1113,15 @@ export default async function (pi: ExtensionAPI) {
               const api = (servingModel ?? model).api;
               const observed = wireEvidence(event, api);
               wireBadStop ||= observed.badStop === true;
+              if (api === "google-generative-ai") {
+                sawGoogle = true;
+                if (observed.googleStop === true) googleStopped = true;
+              } else if (isResponsesApi(api)) {
+                sawResponses = true;
+                if (observed.responsesComplete === true) responsesCompleted = true;
+              } else if (isChatCompletions(api) && observed.chatStop === true) {
+                chatStopped = true;
+              }
               if (api === "anthropic-messages" && anthropicResponse) {
                 if (observed.anthropicStart !== undefined) {
                   // The SDK can splice a duplicate message_start into the
@@ -1017,7 +1171,22 @@ export default async function (pi: ExtensionAPI) {
           && final.stopDetails?.type !== "pause_turn" && final.stopDetails?.type !== "compaction"
           && !wireBadStop, "native_completion");
         if (anthropicResponse || model.api === "anthropic-messages" || final.api === "anthropic-messages") {
-          requireThat(anthropicResponse?.stopped && anthropicResponse.id === final.responseId, "native_completion");
+          requireThat(
+            typeof anthropicResponse?.id === "string"
+              && anthropicResponse.stopped
+              && anthropicResponse.ended
+              && anthropicResponse.id === final.responseId,
+            "native_completion",
+          );
+        }
+        if (sawGoogle || model.api === "google-generative-ai" || final.api === "google-generative-ai") {
+          requireThat(googleStopped, "native_completion");
+        }
+        if (sawResponses || isResponsesApi(model.api) || isResponsesApi(final.api)) {
+          requireThat(responsesCompleted, "native_completion");
+        }
+        if (stockGo && model.api === "openai-completions") {
+          requireThat(chatStopped, "native_completion");
         }
         requireThat(Array.isArray(final.content) && final.content.every(part => part.type === "text" || part.type === "thinking"), "native_tool_call");
         requireThat(final.content.length <= 4096 && final.content.reduce((size, part) =>
@@ -1039,7 +1208,11 @@ export default async function (pi: ExtensionAPI) {
           upstream_provider: reportedIdentifier(final?.upstreamProvider),
           ok: false, reason_code: (requestFailure ?? (e instanceof Failure ? e : undefined))?.code
             ?? (aborted ? "native_deadline" : "native_failure") });
-      } finally { clearTimeout(timer); controller = undefined; }
+      } finally {
+        activeRequestFailure = undefined;
+        clearTimeout(timer);
+        controller = undefined;
+      }
     },
   });
 }

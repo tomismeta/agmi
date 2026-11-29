@@ -9,7 +9,6 @@ pub(crate) struct PendingLaunch {
     executable: PathBuf,
     args: Vec<String>,
     protocol: NativeProtocol,
-    omp_qualification: Option<std::sync::Arc<omp::qualification::Qualified>>,
     scratch: Scratch,
     deadline: ExecutionDeadline,
     preflight_started_at: i64,
@@ -392,7 +391,6 @@ impl PreflightFlight {
             } else {
                 Vec::new()
             };
-            let mut omp_qualification = None;
             let (executable, mut args, protocol) = match self.model.harness {
                 Harness::Hermes => {
                     let runtime: Vec<String> = serde_json::from_slice(&bytes)
@@ -429,15 +427,7 @@ impl PreflightFlight {
                         NativeProtocol::Openclaw,
                     )
                 }
-                Harness::Omp => {
-                    omp_qualification = omp::qualification::qualify(
-                        &self.model,
-                        &self.executable,
-                        self.execution_deadline,
-                    )
-                    .await?;
-                    (self.executable.clone(), Vec::new(), NativeProtocol::Omp)
-                }
+                Harness::Omp => (self.executable.clone(), Vec::new(), NativeProtocol::Omp),
             };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let seconds = remaining
@@ -495,14 +485,14 @@ impl PreflightFlight {
                 !remaining.is_zero(),
                 SolverNotStarted("model_deadline_exceeded")
             );
-            Ok((executable, args, protocol, input, omp_qualification))
+            Ok((executable, args, protocol, input))
         };
         let result = tokio::time::timeout_at(deadline, operation).await;
         // The child/process group is stopped before its workspace is handed off,
         // including when collection fails. Cancellation drops self in field order.
         drop(self.child);
         match result {
-            Ok(Ok((executable, args, protocol, input, omp_qualification))) => {
+            Ok(Ok((executable, args, protocol, input))) => {
                 PreflightCompletion::Pending(PendingLaunch {
                     model: self.model,
                     request: self.request,
@@ -511,7 +501,6 @@ impl PreflightFlight {
                     executable,
                     args,
                     protocol,
-                    omp_qualification,
                     scratch: self.scratch,
                     deadline: self.execution_deadline,
                     preflight_started_at: self.started_at,
@@ -550,21 +539,19 @@ impl PendingLaunch {
                 facts,
             )));
         }
+        if !is_executable_file(&self.executable) {
+            return InferenceStart::Finished(Box::new(failed(
+                SolverNotStarted("executable_unavailable").into(),
+                facts,
+            )));
+        }
         let spawned = if self.model.harness == Harness::Omp {
-            self.omp_qualification
-                .as_deref()
-                .map_or(
-                    Ok(self.executable.as_path()),
-                    omp::qualification::Qualified::executable,
-                )
-                .and_then(|executable| {
-                    omp::spawn(
-                        executable,
-                        &self.args,
-                        &self.scratch.0,
-                        self.model.omp.as_ref().unwrap_or(&Default::default()),
-                    )
-                })
+            omp::spawn(
+                &self.executable,
+                &self.args,
+                &self.scratch.0,
+                self.model.omp.as_ref().unwrap_or(&Default::default()),
+            )
         } else {
             spawn_native(&self.executable, &self.args, &self.scratch.0)
         };
@@ -614,14 +601,7 @@ impl InferenceFlight {
         let p = &mut self.pending;
         let input = std::mem::take(&mut p.input);
         if matches!(p.protocol, NativeProtocol::Omp) {
-            let terminal = omp::collect(
-                &mut self.child,
-                input,
-                deadline,
-                &mut facts,
-                p.omp_qualification.as_deref(),
-            )
-            .await;
+            let terminal = omp::collect(&mut self.child, input, deadline, &mut facts).await;
             let PendingLaunch { model, request, .. } = self.pending;
             return ReceivedInference(Received::Omp {
                 terminal,

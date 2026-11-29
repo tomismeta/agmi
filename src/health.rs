@@ -1155,6 +1155,7 @@ pub(crate) fn model_route_fault(model: &Value) -> Option<&'static str> {
         | "core_guidance_missing"
         | "invalid_solver_setup"
         | "unsupported_harness_version"
+        // Historical v0.3.x reason codes retained for SQLite journal backward compatibility.
         | "native_qualification_failed"
         | "native_qualification_unavailable"
         | "invalid_model_deadline" => Some("model_configuration_failed"),

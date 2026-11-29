@@ -398,7 +398,7 @@ Offline rehearsal ends with local migration/evidence inspection. Do not run part
 
 1. Record each host's observed executable/build, journal format, selected configuration, service/timer intent and current uncertainty. Do not infer deployed versions from an earlier review or a release label alone.
 2. Review each candidate lane's explicit mode, quota, schedule and deadlines; answer/judge model, harness, reasoning and guidance; and uncertain-model/network retry policies. Old global capacity/reservation is not equivalent to three lane quotas. Existing participation-first or accepted-linked policies must not silently become strict—or vice versa.
-3. Require the complete CI pipeline, extracted-package library-test compilation and binary writer/account-authority continuity coverage. The packaged CLI exercises private key onboarding over a pseudo-terminal and qualifies OpenCode Go against digest-verified standalone omp fixtures on loopback. Neither check replaces a real-journal rehearsal, a first-run check over SSH or authenticated-provider proof.
+3. Require the complete CI pipeline, extracted-package library-test compilation and binary writer/account-authority continuity coverage. The packaged CLI exercises private key onboarding over a pseudo-terminal and validates all four OpenCode Go wire APIs against digest-verified standalone omp fixtures on loopback. Neither check replaces a real-journal rehearsal, a first-run check over SSH or authenticated-provider proof.
 4. Separately authorize bounded native-provider validation with a designated test identity, exact harness/model route and inference budget. A pass requires successful inference, a valid bound artifact and sufficiently complete native-reported provenance matching the authorized route. Failed calls, mismatches or missing required facts are failed/unavailable proof and block that route's activation. Exercise cancellation separately without treating client exit as remote nonexecution. Do not patch installed harnesses or copy authentication material; ordinary native session/cache/auth-refresh writes may still occur when invoked.
 5. Authorize one account's maintenance window and operating intent, never a fleet-wide conversion. Verify effective lane modes and preserved controls. Plain update may restore only previously authorized active intent; choose stopped maintenance when activation needs separate approval. A format-incompatible old binary is not rollback: stop and roll forward without restoring older journal state.
 6. Before expansion, observe at least two complete epoch transitions and one controlled restart. Require observed eligible answer/judge/mine progress, independent lane pause/resume, retained work/retry floors/uncertainty, and diagnostics that agree with observed state. Correctly explained blockers prove diagnostic behavior, not lane readiness. Any lane without demonstrated eligible progress remains failed or untested and blocks expansion, including when no judging opportunity arose. Record CPU, memory and journal growth against agreed limits; remote acceptance/finality require remote evidence.
@@ -496,27 +496,11 @@ guidance_file = "answer/user-guidance.md"
 env = [] # Native environment variable NAMES to inherit, never credential values.
 ```
 
-Native paths are config-relative; native profile/auth/cache ownership stays with omp. Choose either `profile` or `agent_dir`, never both. Profiles use canonical native names: at most 64 lowercase ASCII letters/digits/dots/underscores/hyphens, beginning with a letter/digit; trailing dots and reserved device names are rejected before launch. Service-only environment inheritance is explicit: shell startup files are not read. HOME/PATH/LANG, private temporary/config controls and all native profile/root selectors (`OMP_PROFILE`, `PI_PROFILE`, `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR`) cannot be replaced through `env`. Native broker, proxy or provider environment variables must be named deliberately. Omp does not use `hermes_api_url`.
+Native paths are config-relative; native profile/auth/cache ownership stays with omp. Choose either `profile` or `agent_dir`, never both. Profiles use canonical native names: at most 64 lowercase ASCII letters/digits/dots/underscores/hyphens, beginning with a letter/digit; trailing dots and reserved device names are rejected before launch. Service-only environment inheritance is explicit: shell startup files are not read. HOME/PATH/LANG, proxy variables (`*_PROXY`), private temporary/config controls and all native profile/root selectors (`OMP_PROFILE`, `PI_PROFILE`, `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR`) cannot be replaced through `env`. Non-proxy provider environment variables must be named deliberately. Omp does not use `hermes_api_url`.
 
-The omp adapter waits for final admission, then owns one fresh native process and temporary extension per attempt. A fixed local command calls the SDK directly with agmi's privileged policy and both captured guidance layers; native conversation, project instructions and tool hooks are not inherited into inference. Factory-time native providers are projected without attaching their tools/handlers. Providers registered only during live session lifecycle are not projected.
+The omp adapter waits for final admission, then owns one fresh native process and temporary extension per attempt using the configured standalone `omp` executable directly. A fixed local command calls the SDK directly with agmi's privileged policy and both captured guidance layers; native conversation, project instructions and tool hooks are not inherited into inference. Factory-time native providers are projected without attaching their tools/handlers. Providers registered only during live session lifecycle are not projected.
 
-For `opencode-go`, agmi qualifies a private byte snapshot of the configured
-standalone executable and requested effort against the unchanged stock catalog
-route. An isolated child uses a synthetic bearer and gets a synthetic response
-only after its exact request passes the same fetch-boundary checks as live work.
-The proof makes no provider call and cannot establish native login. Actual tasks
-go only to the stock HTTPS endpoint using the default native profile and
-catalog. Custom endpoint and project settings are refused. The bound route is
-checked again before sending task data; changed executables or relevant
-settings invalidate cached proof.
-The final serialized request must still match the qualified model, effort,
-captured prompt, and tool policy, carry a native Bearer, and go to the bound
-endpoint without redirects.
-An incompatible update fails locally with `native_qualification_failed` or
-`native_qualification_unavailable`; install a compatible executable or restore
-the stock profile. agmi does not downgrade, reinstall, or switch routes. This
-proof covers the selected executable image, not programs it may load or launch.
-Other native omp routes retain their in-process contract checks.
+All subscriptions and providers configured in the installed `omp` binary work uniformly (including OpenAI Codex, xAI OAuth, OpenRouter, Anthropic, Factory Droid, and OpenCode Go). For `opencode-go`, `omp` hydrates its local offline model catalog (`models.db`) natively so newly added models work without schema coupling in `agmi`. As an in-process JS wire guardrail against SDK drift (not an OS network sandbox; immutable `Bun.fetch` and native sockets remain outside JS trapping), the adapter traps `globalThis.fetch`/`WebSocket`/`EventSource` before session startup, pins `transport: "sse"`, and enforces exact model, reasoning effort, zero tools, single-POST non-retry, allowlisted headers (including `anthropic-beta`), and SSE completion/provenance directly at the HTTP `fetch()` and SSE boundary across all four OpenCode Go wire APIs (`openai-completions`, `openai-responses`, `anthropic-messages`, and `google-generative-ai`). Live credentials are restricted to stock HTTPS OpenCode Go endpoints; local loopback endpoints accept only the non-secret fixture bearer used by automated tests, and omitted provider `wire_model` fields remain unknown rather than proven.
 
 Native profile/provider factories remain trusted executable code, and the outer shell can initialize native facilities: this is tool-free direct inference, not a sandbox against startup side effects or opaque remote agent/tool behavior. Native endpoint-routing settings are passed explicitly; tools and configured fallback chains are not requested, returned tool calls fail, and unsupported exact reasoning-off fails closed. Host invocation/effort evidence is labeled adapter-owned, not provider-issued attestation. Native auth refresh/retries/cache writes remain native behavior; one logical attempt is not a hard HTTP-call or monetary cap. Killing the owned process does not prove remote cancellation, and possible execution remains charged.
 
@@ -527,7 +511,7 @@ identity. It rejects reported contradictions and does not infer an identity
 when the provider omits one. It consumes unambiguous final text, or ordinary
 unphased text for providers that do not label output. OpenRouter's `online`
 web-search variant and known intrinsic search models on either direct or
-routed APIs are not qualified.
+routed APIs are refused before inference.
 The native `compat.extraBody` setting may provide finite numeric sampling
 tuning only. It cannot replace agmi's model, prompt, reasoning, or tool
 policy. The effective outbound model must still match the catalog's wire route.
@@ -950,13 +934,6 @@ Staging checks artifact/retention space plus a 256 MiB journal/WAL reserve witho
 
 The example uses control-group cleanup, restrictive umask, private temporary files and restart-on-failure. The service manager owns private model scratch at `%t/agmi` (normally `/run/user/<uid>/agmi`); each native child uses its own private invocation workspace as `TMPDIR`. Foreground execution retains the OS-selected temporary root. Runtime storage can be memory-backed and capacity-limited; do not put update archives or durable state there. Explicit start-rate limits also count manual service starts. `TimeoutStopSec=infinity` prevents systemd truncating captured deadlines; agmi bounds shutdown, but a shutdown bug still needs operator intervention.
 
-Stock OpenCode Go requires Linux with `/usr/bin/bwrap` (Bubblewrap), working
-unprivileged user and network namespaces, and `close_range` with
-`CLOSE_RANGE_CLOEXEC` support (Linux 5.11 or later). Qualification refuses if
-the service account cannot use these isolation controls; other routes are unchanged.
-Provide scratch space for a private executable copy on a mount that permits
-execution. Do not use a launcher script or relax mount protections globally.
-
 `PrivateTmp` namespace enforcement depends on systemd/kernel support. Private managed model workspaces do not depend on it: their service-owned runtime root and per-invocation permissions remain the storage boundary.
 
 Workspace allocation failures distinguish a missing/unusable root, capacity/quota, permission/read-only filesystem and other local faults. Inspect the running controller's temporary root, not just the diagnostic CLI's environment. Doctor reports guidance but `doctor --repair` does not repair model workspaces. A restart can renew a deleted private temporary namespace, but it stops active model calls; assess in-flight work before explicitly restarting. No local fault authorizes replay or resetting attempts, identities, pause state or retry floors.
@@ -1165,11 +1142,9 @@ verifies that the final ELF links its allocator from Rust's musl archive and
 emits a link map and digest-bound provenance. CI verifies the shipped archive
 with the production updater verifier, then runs `tests/packaged_omp_smoke.py`
 with the extracted source-package binary and the exact binary extracted from
-the updater archive. The digest-verified standalone omp fixtures run without external networking.
-The exact distributed build must refuse an enabled OpenCode Go loopback override
-and cross the genuine stock-route gate in a credential-free environment. Positive
-loopback tests use the separate `omp-go-fixture` build and only synthetic
-credentials and tasks; that build is never a release asset.
+the updater archive. The digest-verified standalone omp fixtures run without external networking,
+including loopback OpenCode Go wire tests with a synthetic non-secret fixture bearer
+and verification that non-fixture credentials are refused on loopback endpoints.
 Keep the checked archive, `BUILD-INFO.txt`, `SHA256SUMS` and allocator evidence
 together; a fresh rebuild is a different candidate.
 Publish only from a successful `ci` push-to-`main` run for the exact commit
