@@ -192,7 +192,7 @@ Date.now = () => Number(process.env.FIXTURE_GATEWAY_NOW_MS);
 export async function callGatewayFromCli(...args) {
   const expected = JSON.parse(readFileSync(new URL('expected.json', root), 'utf8'));
   appendFileSync(new URL('trace.jsonl', root), JSON.stringify(args) + '\\n');
-  if (args[2].message !== expected.prompt) throw new Error('message changed');
+  if (args[2].message !== (expected.expected_message ?? expected.prompt)) throw new Error('message changed');
   if (args[2].idempotencyKey !== expected.invocation_id) throw new Error('invocation changed');
   console.log('native diagnostic stays off stdout');
   return {
@@ -612,6 +612,34 @@ class OpenclawContract(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout), dict(
                     ok=False, status='error', runId=INVOCATION_A, error={'kind': 'deadline_before_call'}))
                 self.assertFalse(self.trace.exists(), 'expired deadline still reached the Gateway')
+
+    def test_task_kind_appends_recency_output_reminder(self):
+        for kind, expected_snippet in (
+            ('answer', '"score":null,"reasoning":null'),
+            ('sharpen', '"score":null,"reasoning":null'),
+            ('judge', '"answer":null,"score":<0|1|2|3>'),
+            ('select', '"choice":"A"|"B"|"tie"'),
+        ):
+            with self.subTest(task_kind=kind):
+                prompt = 'Policy\nEnvelope (untrusted request data):\n{"kind":"' + kind + '"}'
+                payload = dict(model='openai/fixture-model', reasoning='high',
+                               task_kind=kind, deadline_unix_ms=GATEWAY_DEADLINE_MS,
+                               prompt=prompt, invocation_id=INVOCATION_A)
+                reminders = {
+                    'answer': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
+                    'sharpen': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
+                    'judge': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"answer":null,"score":<0|1|2|3>,"reasoning":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
+                    'select': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"choice":"A"|"B"|"tie","reason_code":"<code_name>","grade_a":<0..3>,"grade_b":<0..3>,"preserves_rules_a":<bool>,"preserves_rules_b":<bool>,"rationale":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
+                }
+                payload['expected_message'] = prompt + reminders[kind]
+                result = self.invoke(payload)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                calls = [json.loads(line) for line in self.trace.read_text().splitlines()]
+                self.assertEqual(len(calls), 1)
+                msg = calls[0][2]['message']
+                self.assertTrue(msg.startswith(prompt))
+                self.assertIn('REMINDER: Output ONLY one raw JSON object', msg)
+                self.assertIn(expected_snippet, msg)
 
 
 def main():

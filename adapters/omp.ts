@@ -730,7 +730,8 @@ export default async function (pi: ExtensionAPI) {
             if (requestFailure) throw requestFailure;
             let outgoing: RequestInit;
             try {
-              requireThat(!forwardedGoPost && !terminal && requestModel !== undefined
+              requireThat(!forwardedGoPost, "native_effort");
+              requireThat(!terminal && requestModel !== undefined
                 && String(url) === goPostUrl && init?.method === "POST", "native_identity");
               const serialized = init.body;
               requireThat(typeof serialized === "string" && serialized.length <= MAX_GO_POST

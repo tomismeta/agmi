@@ -883,6 +883,7 @@ mod tests {
         assert!(encoded.len() <= MAX_INPUT);
         let openclaw = encode_openclaw_input(
             &ModelConfig::default(),
+            nat.task_kind_name(),
             12345,
             nat.policy_prompt(),
             &nat.prompt_envelope().unwrap(),

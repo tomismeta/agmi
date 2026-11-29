@@ -330,6 +330,7 @@ pub fn completed_artifact_invalid(error: &anyhow::Error) -> bool {
 
 fn encode_openclaw_input(
     model: &ModelConfig,
+    task_kind: &str,
     deadline_unix_ms: u64,
     policy: &str,
     prompt: &str,
@@ -338,6 +339,7 @@ fn encode_openclaw_input(
     let input = serde_json::to_vec(&json!({
         "model": model.model, "reasoning": model.reasoning,
         "invocation_id": invocation_id,
+        "task_kind": task_kind,
         // The inspected Gateway interface has only a message channel.
         // Formatting is not a privileged policy boundary.
         "deadline_unix_ms": deadline_unix_ms, "prompt": format!("{policy}\n{prompt}"),
@@ -1861,6 +1863,7 @@ invocation=${invocation%%\"*}
         let deadline_unix_ms = 1_800_000_000_123;
         let input = encode_openclaw_input(
             &model,
+            "answer",
             deadline_unix_ms,
             ANSWER_SECURITY_AND_OUTPUT,
             &prompt,
@@ -1871,6 +1874,7 @@ invocation=${invocation%%\"*}
         assert!(input.len() <= MAX_OPENCLAW_INPUT);
         let decoded: Value = serde_json::from_slice(&input).unwrap();
         assert_eq!(decoded["invocation_id"], "bound-run");
+        assert_eq!(decoded["task_kind"], "answer");
         assert_eq!(decoded["deadline_unix_ms"], deadline_unix_ms);
         assert!(decoded.get("timeout_seconds").is_none());
         assert_eq!(
@@ -1884,6 +1888,7 @@ invocation=${invocation%%\"*}
         let model = crate::config::Config::default().capabilities.answer.model;
         let error = encode_openclaw_input(
             &model,
+            "answer",
             10,
             ANSWER_SECURITY_AND_OUTPUT,
             &"x".repeat(MAX_OPENCLAW_INPUT),

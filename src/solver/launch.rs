@@ -442,6 +442,7 @@ impl PreflightFlight {
                 }
                 NativeProtocol::Openclaw => encode_openclaw_input(
                     &self.model,
+                    self.request.task_kind_name(),
                     self.execution_deadline.unix_millis(),
                     policy,
                     &self.prompt,
