@@ -116,92 +116,76 @@ fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", hasher.finalize())))
 }
 
-/// Copy ONLY `opencode-go` catalog metadata rows from `~/.omp/agent/models.db`
-/// into the isolated qualification sandbox. Zero credentials or third-party
-/// provider rows enter the sandbox.
-fn snapshot_omp_models_db(src: &Path, dst: &Path) -> Result<()> {
-    let meta = match std::fs::symlink_metadata(src) {
+const MAX_PROBE_MODEL_JSON: usize = 64 * 1024;
+
+/// Extract ONLY the single requested `opencode-go` model descriptor from
+/// `~/.omp/agent/models.db` for the isolated qualification sandbox. Zero
+/// credentials or third-party provider metadata enter the sandbox.
+fn extract_opencode_go_cached_model(home: &Path, model_id: &str) -> Result<Option<Vec<u8>>> {
+    let db_path = home.join(".omp/agent/models.db");
+    let meta = match std::fs::symlink_metadata(&db_path) {
         Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_MODELS_DB => m,
         Ok(_) => return Err(UNAVAILABLE.into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNAVAILABLE.into()),
     };
     let _ = meta;
-    let src_flags =
+    let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(src_conn) = rusqlite::Connection::open_with_flags(src, src_flags) else {
-        return Ok(());
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+        return Ok(None);
     };
-    let _ = src_conn.busy_timeout(std::time::Duration::from_secs(2));
-    let mut ddl_stmt = src_conn.prepare(
-        "SELECT type, name, sql FROM sqlite_master \
-         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
-         ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name",
-    )?;
-    let ddl_rows: Vec<(String, String, String)> = ddl_stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if !ddl_rows
-        .iter()
-        .any(|(kind, name, _)| kind == "table" && name == "model_cache")
-    {
-        return Ok(());
-    }
-    let dst_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-        | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let dst_conn = rusqlite::Connection::open_with_flags(dst, dst_flags)?;
-    let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
-    dst_conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;")?;
-    let mut copied_tables = Vec::new();
-    for (kind, name, sql) in &ddl_rows {
-        if kind == "table" {
-            dst_conn.execute_batch(sql)?;
-            copied_tables.push(name.as_str());
-        }
-    }
-    for table in copied_tables {
-        let quoted = table.replace('"', "\"\"");
-        let mut col_stmt = src_conn.prepare(&format!("PRAGMA table_info(\"{quoted}\")"))?;
-        let cols: Vec<String> = col_stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if !cols.iter().any(|c| c == "provider_id") {
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let mut stmt = match conn.prepare(
+        "SELECT mc.models \
+         FROM model_cache mc \
+         LEFT JOIN model_cache_freshness mf \
+           ON mc.provider_id = mf.provider_id \
+           AND mc.materialization_policy = mf.materialization_policy \
+         WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
+         ORDER BY COALESCE(mf.updated_at, 0) DESC, mc.provider_id DESC",
+    ) {
+        Ok(s) => s,
+        Err(_) => match conn.prepare(
+            "SELECT models \
+             FROM model_cache \
+             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
+             ORDER BY provider_id DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut rows = match stmt.query([]) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(raw) = row.get::<_, String>(0) else {
             continue;
-        }
-        let col_list = cols
-            .iter()
-            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let placeholders = (1..=cols.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let select_sql = format!(
-            "SELECT {col_list} FROM \"{quoted}\" \
-             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%'"
-        );
-        let insert_sql = format!("INSERT INTO \"{quoted}\" ({col_list}) VALUES ({placeholders})");
-        let mut sel = src_conn.prepare(&select_sql)?;
-        let mut ins = dst_conn.prepare(&insert_sql)?;
-        let mut rows = sel.query([])?;
-        while let Some(row) = rows.next()? {
-            let values: Vec<rusqlite::types::Value> = (0..cols.len())
-                .map(|i| row.get(i))
-                .collect::<std::result::Result<Vec<_>, _>>(
-            )?;
-            ins.execute(rusqlite::params_from_iter(values.iter()))?;
+        };
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        for item in items {
+            let Value::Object(mut obj) = item else {
+                continue;
+            };
+            let matches_id = obj.get("id").and_then(Value::as_str) == Some(model_id);
+            let matches_provider =
+                obj.get("provider").and_then(Value::as_str) == Some("opencode-go");
+            if !matches_id || !matches_provider {
+                continue;
+            }
+            // Match live ModelRegistry materialization, which omits null
+            // optional top-level keys (e.g., `supportsComputerUseConfig: null`).
+            obj.retain(|_, v| !v.is_null());
+            let bytes = serde_json::to_vec(&Value::Object(obj))?;
+            ensure!(bytes.len() <= MAX_PROBE_MODEL_JSON, UNAVAILABLE);
+            return Ok(Some(bytes));
         }
     }
-    for (kind, _, sql) in &ddl_rows {
-        if kind != "table" {
-            let _ = dst_conn.execute_batch(sql);
-        }
-    }
-    drop(dst_conn);
-    let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
-    Ok(())
+    Ok(None)
 }
 
 impl Scope {
@@ -885,10 +869,12 @@ async fn run_probe(
     #[cfg(not(feature = "omp-go-fixture"))]
     let mode = GoMode::StockProbe;
     if mode == GoMode::StockProbe {
-        snapshot_omp_models_db(
-            &scope_home.join(".omp/agent/models.db"),
-            &agent.join("models.db"),
-        )?;
+        if let Some(cached_model) = extract_opencode_go_cached_model(scope_home, name)? {
+            private_file(
+                &scratch.0.join("omp-probe-catalog-model.json"),
+                &cached_model,
+            )?;
+        }
         private_file(
             &scratch.0.join("omp-probe-response.json"),
             &serde_json::to_vec(&probe::response(case, name, effort)?)?,
@@ -1112,13 +1098,12 @@ mod catalog_tests {
     use super::*;
 
     #[test]
-    fn snapshot_omp_models_db_filters_to_opencode_go_only() -> Result<()> {
+    fn extract_opencode_go_cached_model_prefers_freshest_and_strips_nulls() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let home = dir.path();
         let agent = home.join(".omp/agent");
         std::fs::create_dir_all(&agent)?;
         let src = agent.join("models.db");
-        let dst = dir.path().join("sandbox-models.db");
         {
             let conn = rusqlite::Connection::open(&src)?;
             conn.execute_batch(
@@ -1135,28 +1120,26 @@ mod catalog_tests {
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (provider_id, materialization_policy)
                 );
-                INSERT INTO model_cache VALUES ('opencode-go:v3', 'app-19.1.1', 'h1', '[{\"id\":\"hy4-flash-free\"}]');
-                INSERT INTO model_cache VALUES ('opencode-go', 'app-19.1.1', 'h2', '[{\"id\":\"beam-free\"}]');
-                INSERT INTO model_cache VALUES ('openrouter:v3', 'app-19.1.1', 'h3', '[{\"id\":\"secret-custom\"}]');
-                INSERT INTO model_cache_freshness VALUES ('opencode-go:v3', 'app-19.1.1', 100);
-                INSERT INTO model_cache_freshness VALUES ('openai', 'app-19.1.1', 200);",
+                INSERT INTO model_cache VALUES ('opencode-go:v3', 'app-19.0.1', 'h0', '[{\"id\":\"hy4-flash-free\",\"provider\":\"opencode-go\",\"maxTokens\":32000}]');
+                INSERT INTO model_cache VALUES ('opencode-go:v3', 'app-19.1.1', 'h1', '[{\"id\":\"hy4-flash-free\",\"provider\":\"opencode-go\",\"maxTokens\":65536,\"supportsComputerUseConfig\":null}]');
+                INSERT INTO model_cache VALUES ('openrouter:v3', 'app-19.1.1', 'h3', '[{\"id\":\"secret-custom\",\"provider\":\"openrouter\"}]');
+                INSERT INTO model_cache_freshness VALUES ('opencode-go:v3', 'app-19.0.1', 100);
+                INSERT INTO model_cache_freshness VALUES ('opencode-go:v3', 'app-19.1.1', 200);
+                INSERT INTO model_cache_freshness VALUES ('openrouter:v3', 'app-19.1.1', 300);",
             )?;
         }
         let d1 = opencode_go_catalog_digest(home)?;
         assert!(d1.is_some());
 
-        snapshot_omp_models_db(&src, &dst)?;
-        let dst_conn = rusqlite::Connection::open(&dst)?;
-        let providers: Vec<String> = dst_conn
-            .prepare("SELECT provider_id FROM model_cache ORDER BY provider_id")?
-            .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        assert_eq!(providers, vec!["opencode-go", "opencode-go:v3"]);
-        let fresh: Vec<String> = dst_conn
-            .prepare("SELECT provider_id FROM model_cache_freshness ORDER BY provider_id")?
-            .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        assert_eq!(fresh, vec!["opencode-go:v3"]);
+        let extracted = extract_opencode_go_cached_model(home, "hy4-flash-free")?
+            .expect("expected cached opencode-go model");
+        let parsed: Value = serde_json::from_slice(&extracted)?;
+        assert_eq!(parsed["id"], "hy4-flash-free");
+        assert_eq!(parsed["maxTokens"], 65536);
+        assert!(parsed.get("supportsComputerUseConfig").is_none());
+
+        // Non-opencode-go models are never extracted.
+        assert!(extract_opencode_go_cached_model(home, "secret-custom")?.is_none());
 
         // Updating a non-opencode-go provider does not perturb the catalog digest.
         {
@@ -1172,7 +1155,7 @@ mod catalog_tests {
         {
             let conn = rusqlite::Connection::open(&src)?;
             conn.execute(
-                "UPDATE model_cache SET models = '[{\"id\":\"hungerg-free\"}]' WHERE provider_id = 'opencode-go:v3'",
+                "UPDATE model_cache SET models = '[{\"id\":\"hungerg-free\",\"provider\":\"opencode-go\"}]' WHERE materialization_policy = 'app-19.1.1' AND provider_id = 'opencode-go:v3'",
                 [],
             )?;
         }

@@ -532,6 +532,7 @@ export default async function (pi: ExtensionAPI) {
   let syntheticGo = false;
   type ProbeReply = { status: 200 | 400; mime: "text/event-stream" | "application/json"; body: string };
   let probeResponse: (ProbeReply & { by_api?: Record<string, ProbeReply | undefined> }) | undefined;
+  let probeCatalogModel: Model | undefined;
   let settings!: Awaited<ReturnType<typeof Settings.loadReadOnly>>;
   let startupError: string | undefined;
   try {
@@ -554,6 +555,33 @@ export default async function (pi: ExtensionAPI) {
         "google-generative-ai": probeReplySchema.optional(),
       }).strict().optional(),
     }).strict().parse(JSON.parse(await readFile(new URL("./omp-probe-response.json", import.meta.url), "utf8"))) : undefined;
+    if (stockProbe) {
+      let rawCatalogModel: string | undefined;
+      try {
+        rawCatalogModel = await readFile(new URL("./omp-probe-catalog-model.json", import.meta.url), "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      }
+      if (rawCatalogModel !== undefined) {
+        requireThat(bytes(rawCatalogModel) <= 64 * 1024, "native_bootstrap");
+        const parsed = record(JSON.parse(rawCatalogModel));
+        requireThat(
+          parsed && parsed.provider === boot.provider && parsed.id === boot.model
+            && typeof parsed.api === "string" && typeof parsed.baseUrl === "string",
+          "native_model",
+        );
+        probeCatalogModel = parsed as unknown as Model;
+        // Register a clone of the single cached descriptor before CLI model
+        // startup so models absent from OMP's static bundle enter session_start
+        // without mutating `probeCatalogModel`.
+        pi.registerProvider(boot.provider, {
+          baseUrl: probeCatalogModel.baseUrl,
+          api: probeCatalogModel.api,
+          apiKey: GO_SYNTHETIC_KEY,
+          models: [JSON.parse(rawCatalogModel) as never],
+        });
+      }
+    }
     settings = await Settings.loadReadOnly({ cwd: boot.provider_discovery_cwd, agentDir: getAgentDir() });
     if (!stockGo) {
       const paths = await discoverSessionExtensionPaths({ includeAmbientHooks: true }, boot.provider_discovery_cwd, settings);
@@ -571,7 +599,8 @@ export default async function (pi: ExtensionAPI) {
   let ready = false;
   let controller: AbortController | undefined;
   function resolve(ctx: ExtensionContext) {
-    const model = ctx.modelRegistry.find(boot.provider, boot.model);
+    const model = (stockProbe ? probeCatalogModel : undefined)
+      ?? ctx.modelRegistry.find(boot.provider, boot.model);
     requireThat(model && model.provider === boot.provider && model.id === boot.model, "native_model");
     // These APIs start agent/workflow protocols even with an empty MCP tool list.
     requireThat(!["cursor-agent", "gitlab-duo-agent"].includes(model.api), "native_model");
@@ -588,9 +617,10 @@ export default async function (pi: ExtensionAPI) {
   }
   function routeDigest(model: Model) {
     // Compare the effective registry route, not the interactive session model.
-    // The private qualification profile changes only the base URL and key.
+    // The private qualification profile changes only the base URL and key;
+    // cosmetic leaderboard telemetry (`int`, `tps`) is non-routing metadata.
     const fields = { ...model } as Record<string, unknown>;
-    for (const key of ["baseUrl", "name", "cost", "contextWindow", "apiKey"]) delete fields[key];
+    for (const key of ["baseUrl", "name", "cost", "contextWindow", "apiKey", "int", "tps"]) delete fields[key];
     const canonicalize = (value: unknown): unknown => Array.isArray(value)
       ? value.map(canonicalize)
       : value && typeof value === "object"
@@ -619,6 +649,11 @@ export default async function (pi: ExtensionAPI) {
       return;
     }
     try {
+      if (stockGo && !loopbackGo && !stockProbe) {
+        // Hydrate cached opencode-go models from local models.db offline (no network)
+        // so catalog additions beyond OMP's static bundle resolve identically to stock_probe.
+        await (ctx.modelRegistry as { refresh?: (mode?: string) => Promise<void> }).refresh?.("offline");
+      }
       const model = resolve(ctx);
       const effort = boot.reasoning_effort === "off" ? undefined : boot.reasoning_effort;
       routing(model, stockGo ? boot.model : resolveWireModelId(model, effort));

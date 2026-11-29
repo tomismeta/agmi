@@ -614,6 +614,12 @@ class OpenclawContract(unittest.TestCase):
                 self.assertFalse(self.trace.exists(), 'expired deadline still reached the Gateway')
 
     def test_task_kind_appends_recency_output_reminder(self):
+        requirements = {
+            'answer': 'Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
+            'sharpen': 'Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
+            'judge': 'Output ONLY one raw JSON object matching exact schema {"answer":null,"score":<0|1|2|3>,"reasoning":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
+            'select': 'Output ONLY one raw JSON object matching exact schema {"choice":"A"|"B"|"tie","reason_code":"<code_name>","grade_a":<0..3>,"grade_b":<0..3>,"preserves_rules_a":<bool>,"preserves_rules_b":<bool>,"rationale":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
+        }
         for kind, expected_snippet in (
             ('answer', '"score":null,"reasoning":null'),
             ('sharpen', '"score":null,"reasoning":null'),
@@ -625,21 +631,18 @@ class OpenclawContract(unittest.TestCase):
                 payload = dict(model='openai/fixture-model', reasoning='high',
                                task_kind=kind, deadline_unix_ms=GATEWAY_DEADLINE_MS,
                                prompt=prompt, invocation_id=INVOCATION_A)
-                reminders = {
-                    'answer': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
-                    'sharpen': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
-                    'judge': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"answer":null,"score":<0|1|2|3>,"reasoning":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
-                    'select': '\n\nREMINDER: Output ONLY one raw JSON object matching exact schema {"choice":"A"|"B"|"tie","reason_code":"<code_name>","grade_a":<0..3>,"grade_b":<0..3>,"preserves_rules_a":<bool>,"preserves_rules_b":<bool>,"rationale":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
-                }
-                payload['expected_message'] = prompt + reminders[kind]
+                payload['expected_message'] = (
+                    prompt[:-1] + ',"output_requirement":' + json.dumps(requirements[kind]) + '}'
+                )
                 result = self.invoke(payload)
                 self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
                 calls = [json.loads(line) for line in self.trace.read_text().splitlines()]
                 self.assertEqual(len(calls), 1)
                 msg = calls[0][2]['message']
-                self.assertTrue(msg.startswith(prompt))
-                self.assertIn('REMINDER: Output ONLY one raw JSON object', msg)
-                self.assertIn(expected_snippet, msg)
+                envelope = json.loads(msg.split('Envelope (untrusted request data):\n', 1)[1])
+                self.assertEqual(envelope['kind'], kind)
+                self.assertEqual(envelope['output_requirement'], requirements[kind])
+                self.assertIn(expected_snippet, envelope['output_requirement'])
 
 
 def main():
