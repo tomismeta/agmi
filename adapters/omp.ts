@@ -678,15 +678,29 @@ export default async function (pi: ExtensionAPI) {
     return model;
   }
   function routeDigest(model: Model) {
-    // Compare the effective registry route, not the interactive session model.
-    // The private qualification profile changes only the base URL and key;
-    // cosmetic leaderboard telemetry (`int`, `tps`) is non-routing metadata.
-    const fields = { ...model } as Record<string, unknown>;
-    for (const key of ["baseUrl", "name", "cost", "contextWindow", "apiKey", "int", "tps"]) delete fields[key];
+    // Compare only routing- and capability-defining fields so future cosmetic
+    // catalog metadata (e.g. leaderboard scores, tokenizers) cannot cause false
+    // mismatches while every routing/thinking/compat/header change fails closed.
+    const routeKeys = new Set([
+      "id", "api", "provider", "reasoning", "input", "maxTokens", "thinking",
+      "compat", "compatConfig", "headers", "extraBody", "parameters", "defaultParams",
+      "providerOptions", "wireModelId", "supportsReasoningEffort", "reasoningEffortMap",
+      "thinkingFormat", "supportsDeveloperRole", "supportsStore", "maxTokensField",
+      "capabilities", "modalities", "options", "supportsComputerUse", "supportsTools",
+      "webSearch", "webSearchModel", "hostedImage", "imageModel", "kind",
+    ]);
+    const fields: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(model as unknown as Record<string, unknown>)) {
+      if (routeKeys.has(key) && value !== undefined && value !== null) {
+        fields[key] = value;
+      }
+    }
     const canonicalize = (value: unknown): unknown => Array.isArray(value)
       ? value.map(canonicalize)
       : value && typeof value === "object"
-        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        ? Object.fromEntries(Object.entries(value)
+          .filter(([, v]) => v !== undefined && v !== null)
+          .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
           .map(([key, value]) => [key, canonicalize(value)]))
         : value;
     return createHash("sha256").update(JSON.stringify(canonicalize(fields))).digest("hex");

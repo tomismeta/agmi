@@ -78,10 +78,13 @@ const MAX_PROBE_MODEL_JSON: usize = 64 * 1024;
 const SAFE_CACHED_MODEL_KEYS: &[&str] = &[
     "api",
     "baseUrl",
+    "capabilities",
     "compat",
     "compatConfig",
     "contextWindow",
     "cost",
+    "defaultParams",
+    "extraBody",
     "hostedImage",
     "id",
     "identity",
@@ -90,17 +93,28 @@ const SAFE_CACHED_MODEL_KEYS: &[&str] = &[
     "int",
     "kind",
     "maxTokens",
+    "maxTokensField",
+    "modalities",
     "name",
+    "options",
+    "parameters",
     "provider",
+    "providerOptions",
     "reasoning",
+    "reasoningEffortMap",
     "requiresGlyphTokenization",
     "supportsComputerUse",
+    "supportsDeveloperRole",
+    "supportsReasoningEffort",
+    "supportsStore",
     "supportsTools",
     "thinking",
+    "thinkingFormat",
     "tokenizer",
     "tps",
     "webSearch",
     "webSearchModel",
+    "wireModelId",
 ];
 
 fn check_models_db_safe(home: &Path) -> Result<Option<PathBuf>> {
@@ -155,6 +169,17 @@ fn has_table(conn: &rusqlite::Connection, table: &str) -> Result<bool> {
     Ok(exists != 0)
 }
 
+fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> Result<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |row| row.get(0),
+        )
+        .context(UNAVAILABLE)?;
+    Ok(exists != 0)
+}
+
 fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
     let Some(conn) = open_models_db_readonly(home)? else {
         return Ok(None);
@@ -163,20 +188,41 @@ fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     let with_freshness = has_table(&conn, "model_cache_freshness")?;
-    let sql = if with_freshness {
-        "SELECT mc.provider_id, mc.materialization_policy, mc.models_hash, mc.models, \
-                COALESCE(mf.updated_at, 0) \
-         FROM model_cache mc \
-         LEFT JOIN model_cache_freshness mf \
-           ON mc.provider_id = mf.provider_id \
-           AND mc.materialization_policy = mf.materialization_policy \
-         WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
-         ORDER BY mc.provider_id, mc.materialization_policy"
-    } else {
-        "SELECT provider_id, materialization_policy, models_hash, models, 0 \
-         FROM model_cache \
-         WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
-         ORDER BY provider_id, materialization_policy"
+    let with_cache_updated = has_column(&conn, "model_cache", "updated_at")?;
+    let sql = match (with_freshness, with_cache_updated) {
+        (true, true) => {
+            "SELECT mc.provider_id, mc.materialization_policy, mc.models_hash, mc.models, \
+                    MAX(COALESCE(mf.updated_at, 0), COALESCE(mc.updated_at, 0)) \
+             FROM model_cache mc \
+             LEFT JOIN model_cache_freshness mf \
+               ON mc.provider_id = mf.provider_id \
+               AND mc.materialization_policy = mf.materialization_policy \
+             WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
+             ORDER BY mc.provider_id, mc.materialization_policy"
+        }
+        (true, false) => {
+            "SELECT mc.provider_id, mc.materialization_policy, mc.models_hash, mc.models, \
+                    COALESCE(mf.updated_at, 0) \
+             FROM model_cache mc \
+             LEFT JOIN model_cache_freshness mf \
+               ON mc.provider_id = mf.provider_id \
+               AND mc.materialization_policy = mf.materialization_policy \
+             WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
+             ORDER BY mc.provider_id, mc.materialization_policy"
+        }
+        (false, true) => {
+            "SELECT provider_id, materialization_policy, models_hash, models, \
+                    COALESCE(updated_at, 0) \
+             FROM model_cache \
+             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
+             ORDER BY provider_id, materialization_policy"
+        }
+        (false, false) => {
+            "SELECT provider_id, materialization_policy, models_hash, models, 0 \
+             FROM model_cache \
+             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
+             ORDER BY provider_id, materialization_policy"
+        }
     };
     let mut stmt = conn.prepare(sql).context(UNAVAILABLE)?;
     let mut rows = stmt.query([]).context(UNAVAILABLE)?;
@@ -211,19 +257,39 @@ fn extract_opencode_go_cached_model(home: &Path, model_id: &str) -> Result<Optio
         return Ok(None);
     }
     let with_freshness = has_table(&conn, "model_cache_freshness")?;
-    let sql = if with_freshness {
-        "SELECT mc.models \
-         FROM model_cache mc \
-         LEFT JOIN model_cache_freshness mf \
-           ON mc.provider_id = mf.provider_id \
-           AND mc.materialization_policy = mf.materialization_policy \
-         WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
-         ORDER BY COALESCE(mf.updated_at, 0) DESC, mc.materialization_policy DESC, mc.provider_id DESC"
-    } else {
-        "SELECT models \
-         FROM model_cache \
-         WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
-         ORDER BY materialization_policy DESC, provider_id DESC"
+    let with_cache_updated = has_column(&conn, "model_cache", "updated_at")?;
+    let sql = match (with_freshness, with_cache_updated) {
+        (true, true) => {
+            "SELECT mc.models \
+             FROM model_cache mc \
+             LEFT JOIN model_cache_freshness mf \
+               ON mc.provider_id = mf.provider_id \
+               AND mc.materialization_policy = mf.materialization_policy \
+             WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
+             ORDER BY MAX(COALESCE(mf.updated_at, 0), COALESCE(mc.updated_at, 0)) DESC, \
+                      mc.materialization_policy DESC, mc.provider_id DESC"
+        }
+        (true, false) => {
+            "SELECT mc.models \
+             FROM model_cache mc \
+             LEFT JOIN model_cache_freshness mf \
+               ON mc.provider_id = mf.provider_id \
+               AND mc.materialization_policy = mf.materialization_policy \
+             WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
+             ORDER BY COALESCE(mf.updated_at, 0) DESC, mc.materialization_policy DESC, mc.provider_id DESC"
+        }
+        (false, true) => {
+            "SELECT models \
+             FROM model_cache \
+             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
+             ORDER BY COALESCE(updated_at, 0) DESC, materialization_policy DESC, provider_id DESC"
+        }
+        (false, false) => {
+            "SELECT models \
+             FROM model_cache \
+             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
+             ORDER BY materialization_policy DESC, provider_id DESC"
+        }
     };
     let mut stmt = conn.prepare(sql).context(UNAVAILABLE)?;
     let mut rows = stmt.query([]).context(UNAVAILABLE)?;
@@ -233,7 +299,7 @@ fn extract_opencode_go_cached_model(home: &Path, model_id: &str) -> Result<Optio
         let Value::Array(items) = serde_json::from_str::<Value>(&raw).context(UNAVAILABLE)? else {
             return Err(UNAVAILABLE.into());
         };
-        for item in items {
+        for item in &items {
             let Value::Object(obj) = item else {
                 continue;
             };
@@ -254,8 +320,22 @@ fn extract_opencode_go_cached_model(home: &Path, model_id: &str) -> Result<Optio
             );
             let mut filtered = serde_json::Map::new();
             for (k, v) in obj {
-                if !v.is_null() && SAFE_CACHED_MODEL_KEYS.contains(&k.as_str()) {
-                    filtered.insert(k, v);
+                if v.is_null() || !SAFE_CACHED_MODEL_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if k == "compat" && !v.is_object() {
+                    // omp >= 19.3 `compat-ref-1` deduplicates `compat` objects by
+                    // storing the integer index of an earlier model in `items`.
+                    let target = v
+                        .as_u64()
+                        .and_then(|idx| usize::try_from(idx).ok())
+                        .and_then(|idx| items.get(idx))
+                        .and_then(|entry| entry.get("compat"))
+                        .filter(|compat| compat.is_object())
+                        .context(UNAVAILABLE)?;
+                    filtered.insert(k.clone(), target.clone());
+                } else {
+                    filtered.insert(k.clone(), v.clone());
                 }
             }
             let bytes = serde_json::to_vec(&Value::Object(filtered))?;
@@ -1261,6 +1341,21 @@ mod catalog_tests {
         }
         let d2 = opencode_go_catalog_digest(home)?;
         assert_ne!(d2, d1);
+
+        // omp >= 19.3 `compat-ref-1` integer compat references dereference cleanly,
+        // and out-of-bounds references fail closed.
+        {
+            let conn = rusqlite::Connection::open(&src)?;
+            conn.execute(
+                "UPDATE model_cache SET models = '[{\"id\":\"beam-free\",\"provider\":\"opencode-go\",\"compat\":{\"supportsStore\":false}},{\"id\":\"hy4-flash-free\",\"provider\":\"opencode-go\",\"compat\":0},{\"id\":\"broken-ref\",\"provider\":\"opencode-go\",\"compat\":99}]' WHERE materialization_policy = 'app-19.0.1' AND provider_id = 'opencode-go:v3'",
+                [],
+            )?;
+        }
+        let deref_bytes = extract_opencode_go_cached_model(home, "hy4-flash-free")?
+            .expect("expected dereferenced compat-ref-1 model");
+        let deref: Value = serde_json::from_slice(&deref_bytes)?;
+        assert_eq!(deref["compat"], json!({"supportsStore": false}));
+        assert!(extract_opencode_go_cached_model(home, "broken-ref").is_err());
 
         // Embedded apiKey or custom headers in models.db are rejected before entering bwrap.
         {
