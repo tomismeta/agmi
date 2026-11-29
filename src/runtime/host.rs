@@ -393,6 +393,7 @@ pub(super) struct HostContext {
     once: Option<OncePlan>,
     identity_nonblocking: bool,
     answerloop_prune_needed: bool,
+    last_table_prune_at: Option<Instant>,
     last_runtime_state: Option<(RuntimeStateKey, Instant)>,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
 }

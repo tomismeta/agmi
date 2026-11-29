@@ -295,6 +295,11 @@ impl OmpConfig {
 pub struct ModelConfig {
     pub harness: Harness,
     pub executable: PathBuf,
+    /// Optional explicit provider for Hermes (e.g. `xai-oauth`, `opencode-go`,
+    /// `openai`, `openrouter`). Omitted / `None` defaults to `openai-codex`.
+    /// Must be `None` for OpenClaw and OMP (which carry `provider/model` in `model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub model: String,
     pub reasoning: String,
     #[serde(default = "default_hermes_api_url")]
@@ -316,58 +321,82 @@ pub(crate) enum OmpSelectionError {
     ToolEnabled,
 }
 
-const HERMES_EXPLICIT_PROVIDERS: &[&str] = &[
-    "openai-codex",
-    "xai-oauth",
-    "opencode-go",
-    "opencode-zen",
-    "openrouter",
-    "nous",
-    "xai",
-    "anthropic",
-    "google",
-    "copilot",
-];
+/// Returns true if a model identifier enables built-in web search or external
+/// retrieval tools (OpenRouter `:online` modifier or known search-intrinsic IDs).
+pub(crate) fn is_tool_enabled_model(provider: &str, model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let mut parts = lower.split(':');
+    let base = parts.next().unwrap_or("");
+    let is_openrouter = provider.is_empty() || provider.eq_ignore_ascii_case("openrouter");
+    if is_openrouter && parts.any(|m| m == "online") {
+        return true;
+    }
+    let leaf = base.rsplit('/').next().unwrap_or(base);
+    matches!(
+        leaf,
+        "sonar" | "sonar-pro" | "sonar-reasoning" | "sonar-reasoning-pro" | "sonar-deep-research"
+    ) || leaf.starts_with("sonar-")
+        && (leaf.starts_with("sonar-pro-")
+            || leaf.starts_with("sonar-reasoning-")
+            || leaf.starts_with("sonar-deep-research-")
+            || leaf.strip_prefix("sonar-").is_some_and(|rest| {
+                rest.len() == 10 && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            }))
+        || leaf == "gpt-4o-search-preview"
+        || leaf.starts_with("gpt-4o-search-preview-")
+        || leaf == "gpt-4o-mini-search-preview"
+        || leaf.starts_with("gpt-4o-mini-search-preview-")
+        || leaf == "gpt-5-search-api"
+        || leaf.starts_with("gpt-5-search-api-")
+}
+
+pub(crate) fn valid_model_segments(model: &str, allow_colon: bool) -> bool {
+    let id_char = |byte: u8| {
+        byte.is_ascii_alphanumeric() || b"-_.".contains(&byte) || (allow_colon && byte == b':')
+    };
+    !model.is_empty()
+        && model.len() <= 256
+        && model.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && !segment.starts_with('-')
+                && segment.bytes().all(id_char)
+        })
+}
+
+pub(crate) fn valid_provider_id(provider: &str) -> bool {
+    let id_char = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    !provider.is_empty()
+        && provider.len() <= 256
+        && provider != "."
+        && provider != ".."
+        && !provider.starts_with('-')
+        && provider.bytes().all(id_char)
+}
 
 impl ModelConfig {
     /// Resolve `(provider, model)` for the Hermes harness.
-    /// Bare model IDs (and legacy fixture IDs like `openai/test`) default to `openai-codex`;
-    /// explicit `provider/model` routes (e.g. `xai-oauth/grok-4.7`, `opencode-go/beam-free`)
-    /// select the named Hermes runtime provider.
+    /// Explicit `provider = "..."` selects that Hermes runtime provider;
+    /// omitting `provider` defaults to `openai-codex`.
     pub(crate) fn hermes_selection(&self) -> (&str, &str) {
-        if let Some((provider, model)) = self.model.split_once('/')
-            && !model.is_empty()
-            && HERMES_EXPLICIT_PROVIDERS.contains(&provider)
-        {
-            (provider, model)
-        } else {
-            ("openai-codex", self.model.as_str())
-        }
+        (
+            self.provider.as_deref().unwrap_or("openai-codex"),
+            self.model.as_str(),
+        )
     }
 
     /// Validate local syntax only. The installed omp runtime owns catalog lookup, model-specific
     /// effort support and authentication. Split only the provider prefix; IDs may be namespaced.
     pub(crate) fn omp_selection(&self) -> std::result::Result<(&str, &str), OmpSelectionError> {
-        let id_char = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
         let (provider, model) = self.model.split_once('/').ok_or(OmpSelectionError::Route)?;
         if self.model.len() > 256
-            || provider.is_empty()
-            || provider.starts_with('-')
-            || !provider.bytes().all(id_char)
-            || !model.split('/').all(|segment| {
-                !segment.is_empty()
-                    && !segment.starts_with('-')
-                    && segment.bytes().all(|byte| id_char(byte) || byte == b':')
-            })
+            || !valid_provider_id(provider)
+            || !valid_model_segments(model, true)
         {
             return Err(OmpSelectionError::Route);
         }
-        if provider == "openrouter"
-            && model
-                .split(':')
-                .skip(1)
-                .any(|modifier| modifier.eq_ignore_ascii_case("online"))
-        {
+        if is_tool_enabled_model(provider, model) {
             return Err(OmpSelectionError::ToolEnabled);
         }
         // Local wire vocabulary of the bridge; the runtime validates per-model support.
@@ -386,6 +415,7 @@ impl std::fmt::Debug for ModelConfig {
         f.debug_struct("ModelConfig")
             .field("harness", &self.harness)
             .field("executable", &self.executable)
+            .field("provider", &self.provider)
             .field("model", &self.model)
             .field("reasoning", &self.reasoning)
             .field("omp", &self.omp)
@@ -460,6 +490,7 @@ impl Default for ModelConfig {
         Self {
             harness: Harness::Hermes,
             executable: PathBuf::from("hermes"),
+            provider: None,
             model: "gpt-6.1-sol".into(),
             reasoning: "high".into(),
             hermes_api_url: default_hermes_api_url(),
@@ -728,6 +759,8 @@ fn default_material_max_runs() -> u32 {
 pub(crate) struct StageModelOverride {
     pub harness: Harness,
     pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub model: String,
     pub reasoning: String,
     #[serde(default = "default_hermes_api_url")]
@@ -741,6 +774,7 @@ impl StageModelOverride {
         ModelConfig {
             harness: self.harness,
             executable: self.executable.clone(),
+            provider: self.provider.clone(),
             model: self.model.clone(),
             reasoning: self.reasoning.clone(),
             hermes_api_url: self.hermes_api_url.clone(),
@@ -918,6 +952,11 @@ impl EffectiveAnswerLoop {
             ))?;
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(&bytes);
+            if let Some(provider) = &model.provider {
+                digest.update(b"agmi.model.provider");
+                digest.update((provider.len() as u64).to_le_bytes());
+                digest.update(provider.as_bytes());
+            }
         }
         Ok(())
     }
@@ -1154,7 +1193,7 @@ impl Config {
         Self::parse_bytes(path, &Self::read_file_bytes(path)?, false)
     }
 
-    fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
+    pub(crate) fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
         crate::fs_util::read_bounded_regular(path, 65536, false).map_err(|error| {
             match error {
                 crate::fs_util::RegularReadError::NotFound => ConfigDiagnostic::new(
@@ -2118,6 +2157,11 @@ impl Config {
                     &model.reasoning,
                     &model.hermes_api_url,
                 ))?);
+                if let Some(provider) = &model.provider {
+                    digest.update(b"agmi.model.provider");
+                    digest.update((provider.len() as u64).to_le_bytes());
+                    digest.update(provider.as_bytes());
+                }
             }
             for guidance in [&model.guidance, &model.core_guidance] {
                 digest.update((guidance.len() as u64).to_le_bytes());
@@ -2179,6 +2223,14 @@ fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
         ConfigDiagnostic::model(kind, "executable", "Model executable is invalid.")
     );
     if model.harness == Harness::Omp {
+        ensure!(
+            model.provider.is_none(),
+            ConfigDiagnostic::model(
+                kind,
+                "provider",
+                "Explicit provider setting is only supported for the hermes harness."
+            )
+        );
         model.omp_selection().map_err(|error| match error {
             OmpSelectionError::Route => ConfigDiagnostic::model(
                 kind,
@@ -2193,7 +2245,7 @@ fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
             OmpSelectionError::ToolEnabled => ConfigDiagnostic::model(
                 kind,
                 "model",
-                "Omp's OpenRouter online modifier enables web search and is not supported.",
+                "Tool-enabled and web-search models are not supported.",
             ),
         })?;
         if let Some(omp) = &model.omp {
@@ -2205,6 +2257,24 @@ fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
             model.omp.is_none(),
             ConfigDiagnostic::model(kind, "omp", "Omp settings require the omp harness.")
         );
+        ensure!(
+            model.harness == Harness::Hermes || model.provider.is_none(),
+            ConfigDiagnostic::model(
+                kind,
+                "provider",
+                "Explicit provider setting is only supported for the hermes harness."
+            )
+        );
+        if let Some(provider) = &model.provider {
+            ensure!(
+                valid_provider_id(provider),
+                ConfigDiagnostic::model(
+                    kind,
+                    "provider",
+                    "Hermes provider must be a nonempty identifier without slashes."
+                )
+            );
+        }
         for (field, value) in [("model", &model.model), ("reasoning", &model.reasoning)] {
             ensure!(
                 !value.trim().is_empty()
@@ -2214,6 +2284,58 @@ fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
                     kind,
                     field,
                     "Model and reasoning settings must be nonempty, at most 256 bytes and contain no control characters."
+                )
+            );
+        }
+        if model.harness == Harness::Openclaw {
+            let (provider, name) = match model.model.split_once('/') {
+                Some((p, n)) => {
+                    ensure!(
+                        valid_provider_id(p) && valid_model_segments(n, true),
+                        ConfigDiagnostic::model(
+                            kind,
+                            "model",
+                            "OpenClaw model must contain valid nonempty identifier segments."
+                        )
+                    );
+                    (p, n)
+                }
+                None => {
+                    ensure!(
+                        valid_model_segments(&model.model, true),
+                        ConfigDiagnostic::model(
+                            kind,
+                            "model",
+                            "OpenClaw model must contain valid nonempty identifier segments."
+                        )
+                    );
+                    ("", model.model.as_str())
+                }
+            };
+            ensure!(
+                !is_tool_enabled_model(provider, name),
+                ConfigDiagnostic::model(
+                    kind,
+                    "model",
+                    "Tool-enabled and web-search models are not supported."
+                )
+            );
+        } else {
+            let (provider, name) = model.hermes_selection();
+            ensure!(
+                valid_model_segments(name, true),
+                ConfigDiagnostic::model(
+                    kind,
+                    "model",
+                    "Hermes model must contain valid nonempty identifier segments."
+                )
+            );
+            ensure!(
+                !is_tool_enabled_model(provider, name),
+                ConfigDiagnostic::model(
+                    kind,
+                    "model",
+                    "Tool-enabled and web-search models are not supported."
                 )
             );
         }
@@ -3716,5 +3838,70 @@ mod tests {
             err.downcast_ref::<ConfigDiagnostic>().unwrap().reason,
             "guidance_reserved_target"
         );
+    }
+
+    #[test]
+    fn model_provider_field_and_uniform_search_and_dot_segment_guards_apply_across_harnesses() {
+        let mut cfg = Config::default();
+        let baseline_rev = cfg.revision().unwrap();
+        // `provider = None` preserves exact 0.3.x revision parity and defaults Hermes to openai-codex.
+        assert_eq!(
+            cfg.capabilities.answer.model.hermes_selection(),
+            ("openai-codex", cfg.capabilities.answer.model.model.as_str())
+        );
+
+        // Explicit Hermes provider validates cleanly and changes revision.
+        cfg.capabilities.answer.model.harness = Harness::Hermes;
+        cfg.capabilities.answer.model.provider = Some("opencode-go".into());
+        cfg.capabilities.answer.model.model = "glm-5.3".into();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.capabilities.answer.model.hermes_selection(),
+            ("opencode-go", "glm-5.3")
+        );
+        assert_ne!(cfg.revision().unwrap(), baseline_rev);
+
+        // Non-Hermes harnesses refuse explicit `provider`, and Hermes refuses slash/dot providers.
+        for bad_provider in ["openai/sub", ".", "..", "-bad", ""] {
+            let mut bad = cfg.clone();
+            bad.capabilities.answer.model.provider = Some(bad_provider.into());
+            assert!(bad.validate().is_err(), "hermes provider {bad_provider:?}");
+        }
+        let mut openclaw_with_provider = cfg.clone();
+        openclaw_with_provider.capabilities.answer.model.harness = Harness::Openclaw;
+        openclaw_with_provider.capabilities.answer.model.model = "openai/gpt-6.1-terra".into();
+        assert!(openclaw_with_provider.validate().is_err());
+
+        // Uniform tool-enabled/search and `.`/`..` segment rejection across Hermes, OpenClaw, and OMP.
+        for harness in [Harness::Hermes, Harness::Openclaw, Harness::Omp] {
+            for (provider, model) in [
+                (Some("openrouter"), "openai/gpt-5:online"),
+                (Some("perplexity"), "sonar-pro"),
+                (Some("openai"), "gpt-4o-search-preview"),
+                (Some("openai"), "gpt-5-search-api"),
+                (Some("openai"), "../escape"),
+                (Some("openai"), "a/./b"),
+                (Some("openai"), "-flag"),
+            ] {
+                let mut bad = Config::default();
+                bad.capabilities.answer.model.harness = harness;
+                bad.capabilities.answer.model.reasoning = "high".into();
+                match harness {
+                    Harness::Hermes => {
+                        bad.capabilities.answer.model.provider = provider.map(str::to_owned);
+                        bad.capabilities.answer.model.model = model.into();
+                    }
+                    Harness::Openclaw | Harness::Omp => {
+                        bad.capabilities.answer.model.provider = None;
+                        bad.capabilities.answer.model.model =
+                            format!("{}/{model}", provider.unwrap_or("openai"));
+                    }
+                }
+                assert!(
+                    bad.validate().is_err(),
+                    "expected rejection for {harness:?} {provider:?} {model}"
+                );
+            }
+        }
     }
 }

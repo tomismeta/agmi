@@ -284,6 +284,15 @@ pub(crate) fn start_preflight(
     selection: ModelSelection,
     total_budget: Duration,
 ) -> PreflightStart {
+    start_preflight_with_invocation(request, selection, total_budget, None)
+}
+
+pub(crate) fn start_preflight_with_invocation(
+    request: NativeRequest,
+    selection: ModelSelection,
+    total_budget: Duration,
+    invocation_id: Option<String>,
+) -> PreflightStart {
     let started = tokio::time::Instant::now();
     let setup = || -> Result<PreflightFlight> {
         let deadline = started
@@ -305,11 +314,27 @@ pub(crate) fn start_preflight(
             ModelSelection::new(&model)? == selection,
             SolverNotStarted("invalid_solver_setup")
         );
-        let invocation_id = new_invocation_id()?;
-        let prompt = if model.harness == Harness::Omp {
-            String::new()
-        } else {
-            request.prompt_envelope()?
+        let invocation_id = match invocation_id {
+            Some(id) => {
+                ensure!(
+                    safe_identifier(&id),
+                    SolverNotStarted("invalid_solver_setup")
+                );
+                id
+            }
+            None => new_invocation_id()?,
+        };
+        let prompt = match model.harness {
+            Harness::Omp => String::new(),
+            Harness::Openclaw => request.prompt_envelope_for(true)?,
+            Harness::Hermes => {
+                // Non-OpenAI Hermes providers (e.g. opencode-go, openrouter)
+                // may use chat_completions without strict json_schema overrides;
+                // include the trailing output_requirement inside the envelope.
+                let (provider, _) = model.hermes_selection();
+                let needs_recency = provider != "openai-codex" && provider != "openai";
+                request.prompt_envelope_for(needs_recency)?
+            }
         };
         let scratch = Scratch::new()?;
         let executable = resolve_executable(&model.executable)
@@ -422,13 +447,18 @@ impl PreflightFlight {
             let input = match protocol {
                 NativeProtocol::Hermes => {
                     let (hermes_provider, hermes_model) = self.model.hermes_selection();
+                    let (schema_name, schema_body) = self.request.output_schema();
                     let mut body = json!({
                         "invocation_id": self.invocation_id,
-                        "task_kind": self.request.task_kind_name(),
+                        "output_schema": {
+                            "name": schema_name,
+                            "schema": schema_body,
+                        },
                         "model": hermes_model,
                         "reasoning": self.model.reasoning,
                         "hermes_api_url": self.model.hermes_api_url,
                         "timeout_seconds": seconds,
+                        "deadline_unix_ms": self.execution_deadline.unix_millis(),
                         "policy": policy,
                         "prompt": self.prompt,
                     });
@@ -442,7 +472,6 @@ impl PreflightFlight {
                 }
                 NativeProtocol::Openclaw => encode_openclaw_input(
                     &self.model,
-                    self.request.task_kind_name(),
                     self.execution_deadline.unix_millis(),
                     policy,
                     &self.prompt,
@@ -625,7 +654,9 @@ impl InferenceFlight {
                     ensure!(
                         result.provider == expected_provider
                             && result.model == expected_model
-                            && result.reasoning_effort == expected_effort,
+                            && result.reasoning_effort == expected_effort
+                            && result.fallback_used != Some(true)
+                            && result.tool_count.is_none_or(|count| count == 0),
                         NativeFailure("native_provenance_mismatch")
                     );
                     ensure!(

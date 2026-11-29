@@ -50,6 +50,7 @@ impl HostAccess {
                 once: None,
                 identity_nonblocking: false,
                 answerloop_prune_needed,
+                last_table_prune_at: None,
                 last_runtime_state: None,
                 last_admission_observations: std::array::from_fn(|_| None),
             },
@@ -436,6 +437,16 @@ impl HostAccess {
             {
                 self.ctx.answerloop_prune_needed = false;
             }
+        }
+        const TABLE_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+        if self.ctx.controller
+            && self
+                .ctx
+                .last_table_prune_at
+                .is_none_or(|last| last.elapsed() >= TABLE_PRUNE_INTERVAL)
+        {
+            self.ctx.store.prune_retained_observation_tables(now())?;
+            self.ctx.last_table_prune_at = Some(Instant::now());
         }
         self.ctx.reconciliation_pass = Default::default();
         let result = self

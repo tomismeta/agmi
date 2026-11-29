@@ -10,9 +10,12 @@ import contextlib
 import inspect
 import json
 import logging
+import math
 import os
-import sys
 import re
+import sys
+import time
+import urllib.parse
 from pathlib import Path
 
 STARTED = False
@@ -25,9 +28,26 @@ def identifier(value):
     return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,256}", value) else None
 
 
+def valid_https_base_url(value):
+    if (not isinstance(value, str) or not value or len(value) > 2048
+            or "\\" in value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
+        return False
+    parsed = urllib.parse.urlsplit(value)
+    return (parsed.scheme == "https" and bool(parsed.hostname)
+            and parsed.username is None and parsed.password is None
+            and not parsed.query and not parsed.fragment)
+
+
 def capture(agent):
-    rc = getattr(agent, "reasoning_config", None) or {}
-    effort = "off" if rc.get("enabled") is False else identifier(rc.get("effort"))
+    rc = getattr(agent, "reasoning_config", None)
+    if not isinstance(rc, dict):
+        effort = None
+    elif rc.get("enabled") is False:
+        effort = "off"
+    elif rc.get("enabled") is True:
+        effort = identifier(rc.get("effort"))
+    else:
+        effort = None
     return {"provider": identifier(agent.provider), "model": identifier(agent.model),
             "run_id": identifier(agent.session_id),
             "reasoning_effort": effort,
@@ -39,80 +59,13 @@ class NativeFailure(Exception):
         self.kind = kind
 
 
-def structured_output_schema(task_kind):
-    if task_kind in ("answer", "sharpen"):
-        return (
-            "agmi_answer",
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["answer", "score", "reasoning"],
-                "properties": {
-                    "answer": {"type": "string"},
-                    "score": {"type": "null"},
-                    "reasoning": {"type": "null"},
-                },
-            },
-        )
-    if task_kind == "judge":
-        return (
-            "agmi_grade",
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["answer", "score", "reasoning"],
-                "properties": {
-                    "answer": {"type": "null"},
-                    "score": {"type": "integer", "enum": [0, 1, 2, 3]},
-                    "reasoning": {"type": "string"},
-                },
-            },
-        )
-    if task_kind == "select":
-        return (
-            "agmi_select",
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "required": [
-                    "choice",
-                    "reason_code",
-                    "grade_a",
-                    "grade_b",
-                    "preserves_rules_a",
-                    "preserves_rules_b",
-                    "rationale",
-                ],
-                "properties": {
-                    "choice": {"type": "string", "enum": ["A", "B", "tie"]},
-                    "reason_code": {
-                        "type": "string",
-                        "enum": [
-                            "stronger_mechanism",
-                            "better_constraint_fit",
-                            "higher_originality",
-                            "clearer_precision",
-                            "tie_equivalent",
-                            "challenger_regression",
-                            "insufficient_evidence",
-                        ],
-                    },
-                    "grade_a": {"type": "integer", "enum": [0, 1, 2, 3]},
-                    "grade_b": {"type": "integer", "enum": [0, 1, 2, 3]},
-                    "preserves_rules_a": {"type": "boolean"},
-                    "preserves_rules_b": {"type": "boolean"},
-                    "rationale": {"type": "string"},
-                },
-            },
-        )
-    return None
-
-
-def structured_request_overrides(task_kind, api_mode, provider):
-    spec = structured_output_schema(task_kind)
-    if spec is None:
+def structured_request_overrides(spec, api_mode, provider):
+    if not isinstance(spec, dict):
         return None
-    name, schema = spec
+    name = identifier(spec.get("name"))
+    schema = spec.get("schema")
+    if name is None or not isinstance(schema, dict):
+        return None
     if api_mode == "codex_responses":
         return {"text": {"format": {"type": "json_schema", "name": name, "strict": True, "schema": schema}}}
     if api_mode == "chat_completions" and provider == "openai":
@@ -180,7 +133,13 @@ def main():
             raise RuntimeError("unsupported Hermes embedding isolation API")
         if not {"system_message", "task_id"} <= set(inspect.signature(AIAgent.run_conversation).parameters):
             raise RuntimeError("unsupported Hermes policy or turn identity API")
-        requested_provider = identifier(payload.get("provider")) or "openai-codex"
+        raw_provider = payload.get("provider")
+        if raw_provider is None:
+            requested_provider = "openai-codex"
+        else:
+            requested_provider = identifier(raw_provider)
+            if requested_provider is None:
+                raise RuntimeError("invalid requested provider")
         PRELAUNCH_CODE = 79
         runtime = resolve_runtime_provider(requested=requested_provider, target_model=payload["model"])
         if requested_provider == "openai-codex":
@@ -191,19 +150,32 @@ def main():
             if tuple(runtime.get(k) for k in ("provider", "api_mode", "base_url")) != expected:
                 raise RuntimeError("native OAuth route mismatch")
         else:
-            if not runtime.get("api_key") or not runtime.get("source"):
+            api_key = runtime.get("api_key")
+            source = runtime.get("source")
+            if (not isinstance(api_key, str) or not api_key.strip()
+                    or not isinstance(source, str) or not source.strip()):
                 raise RuntimeError("native provider credentials unavailable")
             PRELAUNCH_CODE = 80
             api_mode = runtime.get("api_mode")
             base_url = runtime.get("base_url")
             if (runtime.get("provider") != requested_provider
                     or api_mode not in ("codex_responses", "chat_completions", "anthropic_messages")
-                    or not isinstance(base_url, str) or not base_url.startswith("https://")):
+                    or not valid_https_base_url(base_url)):
                 raise RuntimeError("native provider route mismatch")
             if payload.get("hermes_api_url_explicit") and base_url != payload["hermes_api_url"]:
                 raise RuntimeError("native provider base_url mismatch")
             expected = (requested_provider, api_mode, base_url)
         PRELAUNCH_CODE = 78
+        run_budget = payload["timeout_seconds"]
+        deadline_ms = payload.get("deadline_unix_ms")
+        if deadline_ms is not None:
+            if not isinstance(deadline_ms, int) or isinstance(deadline_ms, bool):
+                raise RuntimeError("invalid model deadline")
+            remaining_seconds = math.floor((deadline_ms - time.time() * 1000) / 1000)
+            if remaining_seconds < 1:
+                PRELAUNCH_CODE = 81
+                raise RuntimeError("model deadline exceeded before call")
+            run_budget = min(run_budget, remaining_seconds)
         reasoning_effort = payload["reasoning"]
         reasoning_cfg = (
             {"enabled": False}
@@ -216,7 +188,7 @@ def main():
         )
         extra_agent_kwargs = {}
         overrides = (
-            structured_request_overrides(payload.get("task_kind"), expected[1], expected[0])
+            structured_request_overrides(payload.get("output_schema"), expected[1], expected[0])
             if "request_overrides" in agent_params
             else None
         )
@@ -229,7 +201,7 @@ def main():
                 model=payload["model"], provider=expected[0], requested_provider=expected[0],
                 api_mode=expected[1], base_url=expected[2], api_key=runtime["api_key"],
                 credential_pool=runtime.get("credential_pool"), enabled_toolsets=["bot_room"],
-                fallback_model=[], max_iterations=1, run_budget_seconds=payload["timeout_seconds"],
+                fallback_model=[], max_iterations=1, run_budget_seconds=run_budget,
                 reasoning_config=reasoning_cfg,
                 quiet_mode=True, save_trajectories=False, verbose_logging=False,
                 skip_context_files=True, skip_memory=True, skip_background_review=True,
@@ -244,11 +216,15 @@ def main():
             if agent.tools or agent.valid_tool_names or agent._fallback_chain:
                 raise RuntimeError("tools or fallback enabled")
             if (agent.provider, agent.api_mode, agent.base_url) != expected or agent.model != payload["model"]:
+                PRELAUNCH_CODE = 80
                 raise RuntimeError("model route mismatch")
             if agent.reasoning_config != reasoning_cfg:
                 raise RuntimeError("reasoning setting changed")
             if agent.session_id != invocation_id:
                 raise RuntimeError("native session identity changed")
+            if deadline_ms is not None and math.floor((deadline_ms - time.time() * 1000) / 1000) < 1:
+                PRELAUNCH_CODE = 81
+                raise RuntimeError("model deadline exceeded before call")
             REPORTED = capture(agent)
             STARTED = True
             # Policy uses the inspected native privileged channel. The user
@@ -261,7 +237,10 @@ def main():
             if (result.get("completed") is not True or result.get("partial")
                     or result.get("interrupted") or result.get("failed")):
                 raise NativeFailure("incomplete")
-            if agent.model != payload["model"] or agent.provider != expected[0]:
+            if ((agent.provider, agent.api_mode, agent.base_url) != expected
+                    or agent.model != payload["model"]
+                    or agent.reasoning_config != reasoning_cfg
+                    or agent.tools or agent.valid_tool_names or agent._fallback_chain):
                 raise NativeFailure("provenance")
             output = result.get("final_response")
             if not isinstance(output, str) or len(output.encode("utf-8")) > 65536:

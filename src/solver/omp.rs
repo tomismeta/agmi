@@ -164,7 +164,10 @@ fn prepare_json(
         &scratch.join("omp-bootstrap.json"),
         &serde_json::to_vec(&bootstrap)?,
     )?;
-    private_file(&overlay, br#"{"autoResume":false,"retry":{"enabled":false,"modelFallback":false},"providers":{"cacheWarming":"off"},"startup":{"checkUpdate":false},"update":{"auto":false}}"#)?;
+    private_file(
+        &overlay,
+        br#"{"autoResume":false,"retry":{"enabled":false,"modelFallback":false},"providers":{"cacheWarming":"off"},"startup":{"checkUpdate":false},"update":{"auto":false},"mcp":{"enableProjectConfig":false,"shared":false},"memory":{"backend":"off"},"memories":{"enabled":false},"autolearn":{"enabled":false}}"#,
+    )?;
     let tmp = scratch.join("tmp");
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -175,12 +178,17 @@ fn prepare_json(
     directory
         .create(&tmp)
         .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
+    // omp >= 19.3 forbids combining `--no-tools` with `--trusted-extension`;
+    // `--no-extensions --tools ""` disables ambient extensions and built-in
+    // tools across omp 19.0.1 through 19.3+.
     let mut args = [
         "--mode",
         "rpc",
         "--no-ui",
         "--no-session",
-        "--no-tools",
+        "--no-extensions",
+        "--tools",
+        "",
         "--no-lsp",
         "--no-pty",
         "--no-skills",
@@ -555,7 +563,7 @@ async fn exchange_inference(
     deadline: ExecutionDeadline,
     descriptor: Descriptor<'_>,
     facts: Option<&mut NativeAttemptCompletion>,
-) -> Result<(ReceivedTerminal, Option<String>)> {
+) -> Result<(ReceivedTerminal, Option<(String, String)>)> {
     use base64::Engine as _;
     let operation = async {
         ensure!(
@@ -888,6 +896,7 @@ mod tests {
         ModelConfig {
             harness: Harness::Omp,
             executable: PathBuf::from("/qualified/omp"),
+            provider: None,
             model: "provider/model/name".into(),
             reasoning: "high".into(),
             hermes_api_url: crate::config::default_hermes_api_url(),

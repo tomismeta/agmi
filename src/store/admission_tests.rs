@@ -715,6 +715,47 @@ fn a_new_round_resets_only_with_a_committed_dispatch_intent() {
 }
 
 #[test]
+fn round_reset_preserves_served_state_of_ineligible_lanes() {
+    let mut fixture = Fixture::new();
+    // Answer and Mine are served in the current round; Judge is still unserved.
+    for (index, lane) in [LaneId::Answer, LaneId::Mine].into_iter().enumerate() {
+        let ready = fixture.prepare(lane, index as u64 + 1);
+        fixture.dispatch(&ready);
+        fixture.outcome(ready.operation.id, "completed");
+    }
+    fixture.assert_round(&[LaneId::Answer, LaneId::Mine]);
+
+    // While Answer and Judge are absent, Mine runs alone and triggers a round reset
+    // among the eligible subset (only Mine). Answer's served_in_round must NOT be cleared.
+    let solo_mine = fixture.prepare(LaneId::Mine, 10);
+    assert_eq!(fixture.select(std::slice::from_ref(&solo_mine)), Some(0));
+    assert!(
+        fixture
+            .admit(std::slice::from_ref(&solo_mine), 0)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        fixture.policy(solo_mine.operation.id)["arbitration"]["round_reset"],
+        true
+    );
+    fixture.assert_round(&[LaneId::Answer, LaneId::Mine]);
+    fixture.outcome(solo_mine.operation.id, "completed");
+
+    // When all three lanes are eligible next, Judge must win even with the latest deadline.
+    let mut ready = vec![
+        fixture.prepare(LaneId::Answer, 20),
+        fixture.prepare(LaneId::Judge, 21),
+        fixture.prepare(LaneId::Mine, 22),
+    ];
+    let base = Instant::now() + Duration::from_secs(3600);
+    ready[0].deadline = base;
+    ready[1].deadline = base + Duration::from_secs(600);
+    ready[2].deadline = base + Duration::from_secs(60);
+    assert_eq!(fixture.select(&ready), Some(1));
+}
+
+#[test]
 fn rejected_stamps_freshness_and_stale_operation_cas_do_not_spend_a_turn() {
     let mut fixture = Fixture::new();
     let mut ready = vec![

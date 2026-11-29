@@ -666,10 +666,6 @@ impl Store {
     }
 
     pub(crate) fn reschedule_all_reads(&self, config: &Config) -> Result<()> {
-        const RETAIN_LANE_OBSERVATION_EVIDENCE_PER_LANE: i64 = 1_000;
-        const EXPIRED_RESTRICTION_GRACE_SECONDS: i64 = 86_400;
-        const IDLE_ASSIGNMENT_READ_RETENTION_SECONDS: i64 = 86_400;
-        const RETIRED_READ_RETENTION_SECONDS: i64 = 7 * 86_400;
         self.continuity()?;
         let at = now();
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -733,6 +729,26 @@ impl Store {
                 params![owner, purpose, resource, deadline],
             )?;
         }
+        Self::prune_retained_tables_in(&tx, at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn prune_retained_observation_tables(&mut self, at: i64) -> Result<()> {
+        self.continuity()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::prune_retained_tables_in(&tx, at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn prune_retained_tables_in(tx: &rusqlite::Transaction<'_>, at: i64) -> Result<()> {
+        const RETAIN_LANE_OBSERVATION_EVIDENCE_PER_LANE: i64 = 1_000;
+        const EXPIRED_RESTRICTION_GRACE_SECONDS: i64 = 86_400;
+        const IDLE_ASSIGNMENT_READ_RETENTION_SECONDS: i64 = 86_400;
+        const RETIRED_READ_RETENTION_SECONDS: i64 = 7 * 86_400;
         // Bound live control/scheduling tables without ever pruning active floors,
         // live reconciliation bindings, or recent audit evidence.
         tx.execute(
@@ -768,7 +784,6 @@ impl Store {
                 params![lane.as_str(), RETAIN_LANE_OBSERVATION_EVIDENCE_PER_LANE],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 

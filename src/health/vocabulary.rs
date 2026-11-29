@@ -125,6 +125,7 @@ pub(crate) const DIAGNOSTIC_REASONS: &[&str] = &[
     "config_invalid",
     "config_location_unavailable",
     "current_epoch_unanswered",
+    "work_in_progress",
     "evidence_unavailable",
 ];
 

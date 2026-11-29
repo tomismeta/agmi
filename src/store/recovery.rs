@@ -7,7 +7,7 @@ pub fn recovery_refusal(config_path: &Path, operation: i64, apply: Option<&str>)
     let store = Store::read_only(&config)?.context("journal not initialized")?;
     store.routing_change_allowed(&config)?;
     // Bind approval to file bytes, including metadata-only configuration changes.
-    let revision = digest(fs::read(config_path)?);
+    let revision = digest(Config::read_file_bytes(config_path)?);
     if let Some(token) = apply {
         drop(store);
         let (_account, mut store) = AccountLock::acquire(&config)?;
@@ -26,7 +26,7 @@ pub fn recovery_refusal(config_path: &Path, operation: i64, apply: Option<&str>)
 pub(crate) fn doctor_repairs(config_path: &Path, apply: Option<&Value>) -> Result<Value> {
     let _configuration = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load_metadata(config_path)?;
-    let revision = digest(fs::read(config_path)?);
+    let revision = digest(Config::read_file_bytes(config_path)?);
     if apply.is_some_and(|expected| expected["config_revision"].as_str() != Some(revision.as_str()))
     {
         return Err(RefusalRecoveryError("refusal_recovery_conflict").into());

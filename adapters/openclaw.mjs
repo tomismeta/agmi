@@ -11,32 +11,6 @@ let requestedRunId;
 const DEADLINE_BEFORE_CALL = Symbol('local deadline before Gateway call');
 const UNSUPPORTED_SDK = Symbol('installed OpenClaw Gateway SDK unavailable');
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,256}$/.test(value) ? value : null;
-const outputRequirement = taskKind => {
-  if (taskKind === 'answer' || taskKind === 'sharpen') {
-    return 'Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.';
-  }
-  if (taskKind === 'judge') {
-    return 'Output ONLY one raw JSON object matching exact schema {"answer":null,"score":<0|1|2|3>,"reasoning":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.';
-  }
-  if (taskKind === 'select') {
-    return 'Output ONLY one raw JSON object matching exact schema {"choice":"A"|"B"|"tie","reason_code":"<code_name>","grade_a":<0..3>,"grade_b":<0..3>,"preserves_rules_a":<bool>,"preserves_rules_b":<bool>,"rationale":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.';
-  }
-  return '';
-};
-const applyOutputReminder = (prompt, taskKind) => {
-  const requirement = outputRequirement(taskKind);
-  if (!requirement) return prompt;
-  // Splice inside the trailing JSON envelope object so the model sees the
-  // output contract after all guidance while downstream JSON envelope parsers
-  // still receive a single valid JSON object.
-  const trimmed = prompt.trimEnd();
-  if (trimmed.endsWith('}')) {
-    const prefix = trimmed.slice(0, -1);
-    const sep = prefix.trimEnd().endsWith('{') ? '' : ',';
-    return `${prefix}${sep}"output_requirement":${JSON.stringify(requirement)}}`;
-  }
-  return `${prompt}\n\nREMINDER: ${requirement}`;
-};
 // Match solver.rs: one more JSON escaping pass over the complete request
 // allowance, plus envelope/policy/model metadata. Do not reduce guidance/task limits.
 const MAX_INPUT_BYTES = 2 * (128 * 1024 + 12 * 64 * 1024) + 16 * 1024;
@@ -80,7 +54,7 @@ try {
     timeout: String(remainingMs),
     expectFinal: true,
   }, {
-    message: applyOutputReminder(request.prompt, request.task_kind),
+    message: request.prompt,
     model: request.model,
     thinking: request.reasoning,
     deliver: false,

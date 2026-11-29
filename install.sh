@@ -15,7 +15,7 @@ if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
   exit 1
 fi
 
-for tool in curl tar awk mktemp mkdir cp chmod mv; do
+for tool in curl tar awk sed head mktemp mkdir cp chmod mv; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf 'Missing required tool: %s\n' "$tool" >&2
     exit 1
@@ -23,9 +23,9 @@ for tool in curl tar awk mktemp mkdir cp chmod mv; do
 done
 
 if command -v sha256sum >/dev/null 2>&1; then
-  SHA_CHECK="sha256sum -c -"
+  verify_sha256() { sha256sum -c -; }
 elif command -v shasum >/dev/null 2>&1; then
-  SHA_CHECK="shasum -a 256 -c -"
+  verify_sha256() { shasum -a 256 -c -; }
 else
   printf 'Missing required checksum tool: sha256sum or shasum\n' >&2
   exit 1
@@ -35,7 +35,7 @@ if [ -n "${AGMI_VERSION:-}" ]; then
   TAG="$AGMI_VERSION"
 else
   TAG="$(
-    curl --proto '=https' --tlsv1.2 -fsSL \
+    curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fsSL \
       -H 'Accept: application/vnd.github+json' \
       "https://api.github.com/repos/${REPO}/releases/latest" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -72,21 +72,20 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 printf 'Downloading %s...\n' "$ARCHIVE"
-curl --proto '=https' --tlsv1.2 -fsSL -o "${TMP}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
-curl --proto '=https' --tlsv1.2 -fsSL -o "${TMP}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fsSL -o "${TMP}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fsSL -o "${TMP}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 
 # Require exactly one SHA256SUMS line whose filename field equals ARCHIVE verbatim.
-MATCH="$(
+if ! MATCH="$(
   awk -v f="$ARCHIVE" '
     NF == 2 && $2 == f { print; c++ }
     END { exit (c == 1 ? 0 : 1) }
   ' "${TMP}/SHA256SUMS"
-)"
-if [ -z "$MATCH" ]; then
+)" || [ -z "$MATCH" ]; then
   printf 'SHA256SUMS must contain exactly one entry for %s\n' "$ARCHIVE" >&2
   exit 1
 fi
-printf '%s\n' "$MATCH" | (cd "$TMP" && eval "$SHA_CHECK")
+printf '%s\n' "$MATCH" | (cd "$TMP" && verify_sha256)
 
 tar -xzf "${TMP}/${ARCHIVE}" -C "$TMP" agmi
 mkdir -p "$INSTALL_DIR"

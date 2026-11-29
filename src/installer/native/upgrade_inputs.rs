@@ -13,7 +13,12 @@ pub(super) fn repair_unavailable(error: anyhow::Error) -> anyhow::Error {
 }
 
 pub(super) fn account_owned(path: &Path) -> Result<()> {
-    account_owned_metadata(&fs::metadata(path)?)
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        !metadata.file_type().is_symlink(),
+        "installation path must not be a symlink"
+    );
+    account_owned_metadata(&metadata)
 }
 
 pub(super) fn account_owned_metadata(metadata: &fs::Metadata) -> Result<()> {
@@ -228,8 +233,7 @@ pub(super) fn upgrade_inputs(config: &Path) -> Result<String> {
         }
         Ok(())
     }
-    let bytes = fs::read(config)?;
-    ensure!(bytes.len() <= 65536, "configuration exceeds bound");
+    let bytes = crate::config::Config::read_file_bytes(config)?;
     let value: toml::Value = toml::from_str(std::str::from_utf8(&bytes)?)?;
     let mut hash = Sha256::new();
     hash.update(&bytes);

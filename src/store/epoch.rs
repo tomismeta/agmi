@@ -64,11 +64,12 @@ impl Store {
         ])?;
         let mut output = Vec::new();
         let mut bytes = 0usize;
-        let mut truncated = false;
+        let mut has_more = false;
+        let mut byte_truncated = false;
         let mut next = None;
         while let Some(row) = rows.next()? {
             if output.len() == limit {
-                truncated = true;
+                has_more = true;
                 break;
             }
             let id: i64 = row.get(0)?;
@@ -120,7 +121,7 @@ impl Store {
                 if bytes.saturating_add(size) > 750 * 1024 {
                     value["private"] =
                         json!({"status":"unavailable","reason":"page_byte_limit","truncated":true});
-                    truncated = true;
+                    byte_truncated = true;
                 } else {
                     bytes += size;
                 }
@@ -128,7 +129,11 @@ impl Store {
             next = Some(id);
             output.push(value);
         }
-        Ok(json!({"rows":output,"next_before":if truncated{next}else{None},"truncated":truncated}))
+        Ok(json!({
+            "rows": output,
+            "next_before": if has_more { next } else { None },
+            "truncated": has_more || byte_truncated,
+        }))
     }
 }
 
@@ -252,6 +257,7 @@ mod tests {
         let page = store.epoch_page(4, true, &[], None, 50, true).unwrap();
         assert_eq!(page["rows"].as_array().unwrap().len(), 1);
         assert_eq!(page["truncated"], true);
+        assert_eq!(page["next_before"], Value::Null);
         assert_eq!(page["rows"][0]["private"]["reason"], "page_byte_limit");
         assert!(serde_json::to_vec(&page).unwrap().len() < 1024 * 1024);
     }

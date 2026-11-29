@@ -108,7 +108,9 @@ function sameModel(served: string, requested: string, openrouter: boolean, upstr
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" ? value as Record<string, unknown> : undefined;
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
 }
 
 // The pinned built-in transports merge extraBody *after* encoding the
@@ -131,16 +133,7 @@ function requireSafeExtraBody(model: Model) {
 
 function goMessageText(message: Record<string, unknown>): string | undefined {
   if (!Object.keys(message).every(key => key === "role" || key === "content")) return;
-  const { content } = message;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content) || content.length !== 1) return;
-  const part = record(content[0]);
-  if (!part || part.type !== "text" || typeof part.text !== "string") return;
-  const cache = record(part.cache_control);
-  if (Object.keys(part).every(key => key === "type" || key === "text" || key === "cache_control")
-      && (part.cache_control === undefined || (cache?.type === "ephemeral" && Object.keys(cache).length === 1))) {
-    return part.text;
-  }
+  return goAnthropicBlocksText(message.content);
 }
 
 function requireGoPayload(value: unknown, model: string, effort: string | undefined, policy: string, user: string) {
@@ -214,7 +207,11 @@ function requireGoResponsesPayload(
   const input = payload.input;
   requireThat(Array.isArray(input) && input.length === 1, "native_identity");
   const msg = record(input[0]);
-  requireThat(msg?.role === "user" && Array.isArray(msg.content) && msg.content.length === 1, "native_identity");
+  requireThat(
+    msg && Object.keys(msg).every(key => key === "role" || key === "content")
+      && msg.role === "user" && Array.isArray(msg.content) && msg.content.length === 1,
+    "native_identity",
+  );
   const part = record(msg.content[0]);
   requireThat(
     part && part.type === "input_text" && part.text === user
@@ -258,7 +255,11 @@ function requireGoResponsesPayload(
       }
       case "text": {
         const text = record(field);
-        requireThat(text && Object.keys(text).every(name => name === "verbosity"), "native_identity");
+        requireThat(
+          text && Object.keys(text).every(name => name === "verbosity")
+            && (text.verbosity === undefined || ["low", "medium", "high"].includes(String(text.verbosity))),
+          "native_identity",
+        );
         break;
       }
       default:
@@ -299,8 +300,8 @@ function requireGoAnthropicPayload(
   const thinking = record(payload.thinking);
   const hasEffort = outputConfig?.effort === effort
     || (thinking?.type === "enabled" && typeof thinking.budget_tokens === "number"
-      && Number.isSafeInteger(thinking.budget_tokens) && thinking.budget_tokens > 0)
-    || thinking?.type === "adaptive";
+      && Number.isSafeInteger(thinking.budget_tokens) && thinking.budget_tokens > 0
+      && outputConfig === undefined);
   requireThat(hasEffort, "native_effort");
 
   for (const [key, field] of Object.entries(payload)) {
@@ -332,7 +333,7 @@ function requireGoAnthropicPayload(
       }
       case "context_management": {
         const cm = record(field);
-        requireThat(cm && Array.isArray(cm.edits) && Object.keys(cm).length === 1, "native_identity");
+        requireThat(cm && Array.isArray(cm.edits) && cm.edits.length === 0 && Object.keys(cm).length === 1, "native_identity");
         break;
       }
       case "metadata": {
@@ -346,12 +347,30 @@ function requireGoAnthropicPayload(
   }
 }
 
-function goGoogleText(container: Record<string, unknown> | undefined): string | undefined {
-  const parts = container?.parts;
+function goGoogleText(container: Record<string, unknown> | undefined, allowRole = false): string | undefined {
+  if (!container) return;
+  if (!Object.keys(container).every(k => k === "parts" || (allowRole && k === "role"))) return;
+  const parts = container.parts;
   if (!Array.isArray(parts) || parts.length !== 1) return;
   const part = record(parts[0]);
   if (part && typeof part.text === "string" && Object.keys(part).every(k => k === "text")) {
     return part.text;
+  }
+}
+
+function requireGoGoogleThinking(tc: Record<string, unknown> | undefined, effort: string) {
+  requireThat(tc !== undefined, "native_effort");
+  requireThat(
+    Object.entries(tc).every(([k, v]) =>
+      (k === "includeThoughts" && typeof v === "boolean")
+        || (k === "thinkingLevel" && typeof v === "string")
+        || (k === "thinkingBudget" && typeof v === "number" && Number.isSafeInteger(v) && v > 0)),
+    "native_effort",
+  );
+  if (tc.thinkingLevel !== undefined) {
+    requireThat(tc.thinkingLevel === effort.toUpperCase(), "native_effort");
+  } else {
+    requireThat(typeof tc.thinkingBudget === "number" && tc.thinkingBudget > 0, "native_effort");
   }
 }
 
@@ -364,42 +383,58 @@ function requireGoGooglePayload(
   wire: boolean,
 ) {
   const payload = record(value);
-  requireThat(payload !== undefined && effort !== undefined, "native_identity");
+  requireThat(payload !== undefined, "native_identity");
+  requireThat(effort !== undefined, "native_effort");
   if (!wire) {
     // @google/genai SDK onPayload passes { model, contents, config }.
+    requireThat(Object.keys(payload).every(k => k === "model" || k === "contents" || k === "config"), "native_tool_call");
     requireThat(payload.model === model, "native_identity");
     const contents = payload.contents;
     requireThat(Array.isArray(contents) && contents.length === 1, "native_identity");
     const msg = record(contents[0]);
-    requireThat(msg?.role === "user" && goGoogleText(msg) === user, "native_identity");
+    requireThat(msg?.role === "user" && goGoogleText(msg, true) === user, "native_identity");
     const cfg = record(payload.config);
     requireThat(cfg !== undefined, "native_identity");
+    for (const [ck, cv] of Object.entries(cfg)) {
+      switch (ck) {
+        case "systemInstruction": {
+          const sys = typeof cv === "string" ? cv : goGoogleText(record(cv));
+          requireThat(sys === policy, "native_identity");
+          break;
+        }
+        case "maxOutputTokens":
+          requireThat(typeof cv === "number" && Number.isSafeInteger(cv) && cv > 0 && cv <= MAX_OUTPUT, "native_identity");
+          break;
+        case "thinkingConfig":
+          requireGoGoogleThinking(record(cv), effort);
+          break;
+        case "tools":
+          requireThat(cv === undefined || (Array.isArray(cv) && cv.length === 0), "native_tool_call");
+          break;
+        case "temperature": case "topP": case "topK":
+          requireThat(cv === undefined || (typeof cv === "number" && Number.isFinite(cv)), "native_tool_call");
+          break;
+        case "abortSignal": case "httpOptions":
+          break;
+        default:
+          throw new Failure("native_tool_call");
+      }
+    }
     const sys = typeof cfg.systemInstruction === "string"
       ? cfg.systemInstruction
       : goGoogleText(record(cfg.systemInstruction));
     requireThat(sys === policy, "native_identity");
-    requireThat(cfg.tools === undefined || (Array.isArray(cfg.tools) && cfg.tools.length === 0), "native_tool_call");
-    const tc = record(cfg.thinkingConfig);
-    requireThat(
-      tc !== undefined && (tc.thinkingLevel === effort.toUpperCase()
-        || (typeof tc.thinkingBudget === "number" && Number.isSafeInteger(tc.thinkingBudget) && tc.thinkingBudget > 0)),
-      "native_effort",
-    );
+    requireGoGoogleThinking(record(cfg.thinkingConfig), effort);
     return;
   }
   const contents = payload.contents;
   requireThat(Array.isArray(contents) && contents.length === 1, "native_identity");
   const msg = record(contents[0]);
-  requireThat(msg?.role === "user" && goGoogleText(msg) === user, "native_identity");
+  requireThat(msg?.role === "user" && goGoogleText(msg, true) === user, "native_identity");
   requireThat(goGoogleText(record(payload.systemInstruction)) === policy, "native_identity");
   const gen = record(payload.generationConfig);
   requireThat(gen !== undefined, "native_identity");
-  const tc = record(gen.thinkingConfig);
-  requireThat(
-    tc !== undefined && (tc.thinkingLevel === effort.toUpperCase()
-      || (typeof tc.thinkingBudget === "number" && Number.isSafeInteger(tc.thinkingBudget) && tc.thinkingBudget > 0)),
-    "native_effort",
-  );
+  requireGoGoogleThinking(record(gen.thinkingConfig), effort);
   for (const [key, field] of Object.entries(payload)) {
     switch (key) {
       case "contents": case "systemInstruction": break;
@@ -414,11 +449,9 @@ function requireGoGooglePayload(
             case "maxOutputTokens":
               requireThat(typeof gv === "number" && Number.isSafeInteger(gv) && gv > 0 && gv <= MAX_OUTPUT, "native_identity");
               break;
-            case "thinkingConfig": {
-              const t = record(gv);
-              requireThat(t && Object.keys(t).every(k => k === "includeThoughts" || k === "thinkingLevel" || k === "thinkingBudget"), "native_effort");
+            case "thinkingConfig":
+              requireGoGoogleThinking(record(gv), effort);
               break;
-            }
             case "temperature": case "topP": case "topK":
               requireThat(typeof gv === "number" && Number.isFinite(gv), "native_tool_call");
               break;
@@ -468,11 +501,19 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
   }
   if (typeof data.type === "string" && data.type.startsWith("response.")) {
     const response = record(data.response);
+    const itemType = record(data.item)?.type;
+    const isToolItem = (t: unknown) => typeof t === "string" && t !== "message" && t !== "reasoning";
+    const outputHasTool = Array.isArray(response?.output)
+      && response.output.some(item => isToolItem(record(item)?.type));
     return { model: response?.model, badStop: data.type === "response.incomplete"
       || data.type === "response.failed" || data.type === "response.cancelled"
-      || record(data.item)?.type === "web_search_call"
+      || isToolItem(itemType) || outputHasTool
       || ((data.type === "response.completed" || data.type === "response.done")
         && response?.status != null && response.status !== "completed") };
+  }
+  if (data.type === "content_block_start") {
+    const blockType = record(data.content_block)?.type;
+    return { badStop: typeof blockType === "string" && blockType !== "text" && blockType !== "thinking" && blockType !== "redacted_thinking" };
   }
   if (data.type === "message_start") {
     const message = record(data.message);
@@ -488,8 +529,16 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
       badStop: reason != null && !supported };
   }
   if (api === "google-generative-ai" && Array.isArray(data.candidates)) {
-    const reason = record(data.candidates[0])?.finishReason;
-    return { model: data.modelVersion, badStop: reason != null && reason !== "STOP" };
+    const first = record(data.candidates[0]);
+    const reason = first?.finishReason;
+    const parts = record(first?.content)?.parts;
+    const hasToolPart = Array.isArray(parts) && parts.some(p => {
+      const pr = record(p);
+      return pr !== undefined && ("functionCall" in pr || "executableCode" in pr || "codeExecutionResult" in pr);
+    });
+    return { model: data.modelVersion, badStop: data.candidates.length > 1
+      || first?.groundingMetadata != null || hasToolPart
+      || (reason != null && reason !== "STOP") };
   }
   return {};
 }
@@ -567,7 +616,8 @@ export default async function (pi: ExtensionAPI) {
         const parsed = record(JSON.parse(rawCatalogModel));
         requireThat(
           parsed && parsed.provider === boot.provider && parsed.id === boot.model
-            && typeof parsed.api === "string" && typeof parsed.baseUrl === "string",
+            && typeof parsed.api === "string" && typeof parsed.baseUrl === "string"
+            && !("apiKey" in parsed) && !("headers" in parsed),
           "native_model",
         );
         probeCatalogModel = parsed as unknown as Model;
@@ -604,6 +654,17 @@ export default async function (pi: ExtensionAPI) {
     requireThat(model && model.provider === boot.provider && model.id === boot.model, "native_model");
     // These APIs start agent/workflow protocols even with an empty MCP tool list.
     requireThat(!["cursor-agent", "gitlab-duo-agent"].includes(model.api), "native_model");
+    if (stockGo) {
+      const modelHeaders = (model as unknown as { headers?: unknown }).headers;
+      requireThat(
+        modelHeaders === undefined || (record(modelHeaders) && Object.keys(modelHeaders).length === 0),
+        "native_settings",
+      );
+      requireThat(
+        (model as unknown as { apiKey?: unknown }).apiKey === undefined || loopbackGo,
+        "native_settings",
+      );
+    }
     requireSafeExtraBody(model);
     if (boot.reasoning_effort === "off") {
       // A generic disableReasoning flag can silently clamp to the lowest tier.
@@ -632,14 +693,20 @@ export default async function (pi: ExtensionAPI) {
   function routing(model: Model, wireModel: string) {
     const openrouter = lookup("providers.openrouterVariant");
     const antigravity = lookup("providers.antigravityEndpoint");
-    requireThat(openrouter && antigravity, "native_settings");
-    const variant = z.enum(["default", "nitro", "floor", "online", "exacto"]).parse(openrouter.get(settings));
     const routed = isOpenRouter(model);
+    const isAntigravity = model.provider.includes("antigravity") || model.api.includes("antigravity");
+    requireThat(openrouter !== undefined || !routed, "native_settings");
+    requireThat(antigravity !== undefined || !isAntigravity, "native_settings");
+    const variant = openrouter
+      ? z.enum(["default", "nitro", "floor", "online", "exacto"]).parse(openrouter.get(settings))
+      : "default";
     requireThat(!(routed && variant === "online") && !toolEnabledModel(model.id, routed)
       && !toolEnabledModel(wireModel, routed), "native_tool_call");
-    const endpoint = antigravity.get(settings);
+    const endpoint = antigravity
+      ? z.enum(["auto", "production", "sandbox"]).parse(antigravity.get(settings))
+      : undefined;
     return { openrouterVariant: variant === "default" || variant === "online" ? undefined : variant,
-      antigravityEndpointMode: z.enum(["auto", "production", "sandbox"]).parse(endpoint) };
+      ...(endpoint !== undefined ? { antigravityEndpointMode: endpoint } : {}) };
   }
   let readyRoute: { digest: string; url: string } | null = null;
   let syntheticKey: string | undefined;
@@ -649,7 +716,7 @@ export default async function (pi: ExtensionAPI) {
       return;
     }
     try {
-      if (stockGo && !loopbackGo && !stockProbe) {
+      if (stockGo && !syntheticGo) {
         // Hydrate cached opencode-go models from local models.db offline (no network)
         // so catalog additions beyond OMP's static bundle resolve identically to stock_probe.
         await (ctx.modelRegistry as { refresh?: (mode?: string) => Promise<void> }).refresh?.("offline");
@@ -729,14 +796,16 @@ export default async function (pi: ExtensionAPI) {
         requireThat(!stockGo || (readyRoute?.url === model.baseUrl && readyRoute?.digest === routeDigest(model)), "native_identity");
         requireThat(!syntheticGo || syntheticKey === GO_SYNTHETIC_KEY, "native_auth");
         const goBase = stockGo && readyRoute ? readyRoute.url.replace(/\/$/, "") : undefined;
+        const safeGoogleId = !/[/?#\\]/.test(boot.model) && boot.model !== "." && boot.model !== "..";
         const goPostUrl = goBase ? (
           model.api === "openai-completions" ? `${goBase}/chat/completions`
           : model.api === "openai-responses" ? `${goBase}/responses`
           : model.api === "anthropic-messages" ? `${goBase}/v1/messages`
-          : model.api === "google-generative-ai" ? `${goBase}/models/${boot.model}:streamGenerateContent?alt=sse`
+          : model.api === "google-generative-ai" && safeGoogleId
+            ? `${goBase}/models/${boot.model}:streamGenerateContent?alt=sse`
           : undefined
         ) : undefined;
-        requireThat(!stockGo || goPostUrl !== undefined, "native_model");
+        requireThat(!stockGo || (goPostUrl !== undefined && new URL(goPostUrl).href === goPostUrl), "native_model");
         const effort = boot.reasoning_effort === "off" ? undefined : boot.reasoning_effort;
         // Go's private wire probe qualifies the exact configured catalog ID.
         // An SDK-derived alias is not authority to send work to a different ID.
@@ -777,6 +846,25 @@ export default async function (pi: ExtensionAPI) {
               // members rather than accepting only the values visible to JSON.parse.
               requireThat(JSON.stringify(payload) === serialized, "native_identity");
               const headers = new Headers(init.headers);
+              const allowedHeaders = (name: string): boolean => {
+                if (name === "accept" || name === "content-type" || name === "user-agent"
+                  || name === "x-opencode-session" || name.startsWith("x-stainless-")) {
+                  return true;
+                }
+                if (model.api === "anthropic-messages") {
+                  return name === "x-api-key" || name === "accept-encoding" || name === "connection"
+                    || name === "anthropic-version" || name === "anthropic-beta"
+                    || name === "anthropic-dangerous-direct-browser-access"
+                    || name === "x-app" || name === "x-claude-code-session-id";
+                }
+                if (model.api === "google-generative-ai") {
+                  return name === "x-goog-api-key" || name === "x-goog-api-client";
+                }
+                return name === "authorization";
+              };
+              for (const name of headers.keys()) {
+                requireThat(allowedHeaders(name.toLowerCase()), "native_identity");
+              }
               if (model.api === "anthropic-messages") {
                 const key = headers.get("x-api-key");
                 requireThat(syntheticGo ? key === GO_SYNTHETIC_KEY
@@ -790,8 +878,7 @@ export default async function (pi: ExtensionAPI) {
                 requireThat(syntheticGo ? authorization === `Bearer ${GO_SYNTHETIC_KEY}`
                   : authorization !== null && /^Bearer [A-Za-z0-9._~+/-]+=*$/.test(authorization), "native_auth");
               }
-              requireThat(headers.get("content-type")?.toLowerCase() === "application/json"
-                && !["host", "content-length", "transfer-encoding", "content-encoding"].some(key => headers.has(key)), "native_identity");
+              requireThat(headers.get("content-type")?.toLowerCase() === "application/json", "native_identity");
               const effectiveSignal = init.signal ? AbortSignal.any([signal, init.signal]) : signal;
               requireThat(!effectiveSignal.aborted && Date.now() < deadline, "native_deadline");
               // Forward only the checked URL, immutable body and headers snapshot.

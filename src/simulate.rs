@@ -13,7 +13,7 @@ use crate::capability::LaneId;
 use crate::config::{Config, Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, ModelConfig};
 use crate::solver::contract::{
     AnswerTask, ModelSelection, NativeArtifact, NativeCompletion, NativeExecution, NativeOutcome,
-    NativeRequest, SelectTask, SharpenTask,
+    NativeReasonCode, NativeRequest, SelectTask, SharpenTask,
 };
 use crate::solver::{
     InferenceStart, PreflightCompletion, PreflightStart, SelectRequest, SharpenRequest,
@@ -276,6 +276,8 @@ fn resolve_override_model(base: &ModelConfig, override_spec: Option<&str>) -> Re
         return Ok(base.clone());
     };
     let mut resolved = base.clone();
+    let orig_harness = resolved.harness;
+    let orig_provider = resolved.provider.clone();
     let (harness_opt, rest) = if let Some(rest) = spec.strip_prefix("omp:") {
         (Some(Harness::Omp), rest)
     } else if let Some(rest) = spec.strip_prefix("hermes:") {
@@ -297,23 +299,49 @@ fn resolve_override_model(base: &ModelConfig, override_spec: Option<&str>) -> Re
         if harness != Harness::Omp {
             resolved.omp = None;
         }
+        if harness != Harness::Hermes {
+            resolved.provider = None;
+        }
     }
-    if let Some((model, reasoning)) = rest.rsplit_once('@') {
-        resolved.model = model.to_owned();
+    let model_spec = if let Some((model, reasoning)) = rest.rsplit_once('@') {
         resolved.reasoning = reasoning.to_owned();
+        model
     } else {
-        resolved.model = rest.to_owned();
+        rest
+    };
+    if resolved.harness == Harness::Hermes {
+        if let Some((provider, model)) = model_spec.split_once('/') {
+            resolved.provider = if provider == "openai-codex" {
+                None
+            } else {
+                Some(provider.to_owned())
+            };
+            resolved.model = model.to_owned();
+        } else {
+            resolved.provider = None;
+            resolved.model = model_spec.to_owned();
+        }
+    } else {
+        resolved.provider = None;
+        resolved.model = model_spec.to_owned();
+    }
+    if resolved.harness != orig_harness || resolved.provider != orig_provider {
+        resolved.hermes_api_url = crate::config::default_hermes_api_url();
     }
     ModelSelection::new(&resolved).context("invalid simulation stage model override")?;
     Ok(resolved)
 }
 
 fn route_summary(model: &ModelConfig) -> Value {
-    json!({
+    let mut summary = json!({
         "harness": model.harness,
         "model": model.model,
         "reasoning": model.reasoning,
-    })
+    });
+    if let Some(provider) = &model.provider {
+        summary["provider"] = json!(provider);
+    }
+    summary
 }
 
 fn reconstruct_inputs(
@@ -1178,24 +1206,19 @@ where
                             })),
                         )
                     }
-                    _ if exec == SlotExecution::NotStarted => (
-                        Some(SlotDecision::KeepIncumbent),
-                        "incumbent_kept_select_not_started".to_owned(),
-                        None,
-                        None,
-                    ),
-                    _ if exec == SlotExecution::Completed => (
-                        Some(SlotDecision::KeepIncumbent),
-                        "incumbent_kept_select_invalid".to_owned(),
-                        None,
-                        None,
-                    ),
-                    _ => (
-                        Some(SlotDecision::NoDecision),
-                        "select_unknown".to_owned(),
-                        None,
-                        None,
-                    ),
+                    _ => {
+                        let err_code = if comp.result.is_ok() {
+                            NativeReasonCode::NativeArtifactInvalid.as_str()
+                        } else {
+                            comp.evidence.reason_code.as_str()
+                        }
+                        .to_owned();
+                        if exec == SlotExecution::NotStarted || exec == SlotExecution::Completed {
+                            (Some(SlotDecision::KeepIncumbent), err_code, None, None)
+                        } else {
+                            (Some(SlotDecision::NoDecision), err_code, None, None)
+                        }
+                    }
                 };
                 observed_slots.push(ObservedSlot {
                     id: slot_id,
@@ -2405,13 +2428,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
+            shorthand_preview["stage_routes"]["pitch"]["provider"],
+            "xai-oauth"
+        );
+        assert_eq!(
             shorthand_preview["stage_routes"]["pitch"]["model"],
-            "xai-oauth/grok-4.7"
+            "grok-4.7"
+        );
+        assert_eq!(
+            shorthand_preview["stage_routes"]["sharpen"]["provider"],
+            "xai-oauth"
         );
         assert_eq!(
             shorthand_preview["stage_routes"]["sharpen"]["model"],
-            "xai-oauth/grok-4.7"
+            "grok-4.7"
         );
+        assert!(shorthand_preview["stage_routes"]["select"]["provider"].is_null());
         assert_eq!(
             shorthand_preview["stage_routes"]["select"]["model"],
             "gpt-6.1-terra"
@@ -2445,12 +2477,20 @@ mod tests {
         .unwrap();
         assert!(submitted_shorthand["stage_routes"]["pitch"].is_null());
         assert_eq!(
+            submitted_shorthand["stage_routes"]["sharpen"]["provider"],
+            "xai-oauth"
+        );
+        assert_eq!(
             submitted_shorthand["stage_routes"]["sharpen"]["model"],
-            "xai-oauth/grok-4.7"
+            "grok-4.7"
+        );
+        assert_eq!(
+            submitted_shorthand["stage_routes"]["select"]["provider"],
+            "xai-oauth"
         );
         assert_eq!(
             submitted_shorthand["stage_routes"]["select"]["model"],
-            "xai-oauth/grok-4.7"
+            "grok-4.7"
         );
     }
 }

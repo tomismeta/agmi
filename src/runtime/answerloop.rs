@@ -8,7 +8,7 @@ use crate::runtime::answer::AnswerLoopInputMatch;
 use crate::solver::contract::*;
 use crate::solver::{
     InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart, ReceivedInference,
-    SelectRequest, SharpenRequest, new_invocation_id, start_preflight,
+    SelectRequest, SharpenRequest, new_invocation_id, start_preflight_with_invocation,
 };
 use crate::store::answerloop::{
     AnswerLoopRunDraft, AnswerLoopSlotOutcome, AnswerLoopSlotReservation,
@@ -784,7 +784,12 @@ impl AnswerLoopSlot {
             preflight_started_at: None,
             inference_spawned_at: None,
         };
-        let started = start_preflight(native_req, selection, slot_budget);
+        let started = start_preflight_with_invocation(
+            native_req,
+            selection,
+            slot_budget,
+            Some(invocation_id),
+        );
         match started {
             PreflightStart::Started(flight) => {
                 active_slot.preflight_started_at = Some(flight.preflight_started_at());
@@ -1194,14 +1199,8 @@ impl AnswerLoopSlot {
         slot: &ActiveSlot,
         reason: &'static str,
     ) -> Result<()> {
-        let (decision, reason_code) = if slot.stage == Stage::Select {
-            (
-                Some(SlotDecision::KeepIncumbent),
-                "incumbent_kept_select_not_started",
-            )
-        } else {
-            (None, reason)
-        };
+        let decision = (slot.stage == Stage::Select).then_some(SlotDecision::KeepIncumbent);
+        let reason_code = reason;
         host.store.finish_answerloop_slot(
             &host.config,
             &run.binding,
@@ -1352,26 +1351,33 @@ impl AnswerLoopSlot {
                             rsn,
                         )
                     }
-                    _ => match exec {
-                        SlotExecution::NotStarted => (
-                            SlotExecution::NotStarted,
-                            SlotOutcome::NotStarted,
-                            Some(SlotDecision::KeepIncumbent),
-                            "incumbent_kept_select_not_started",
-                        ),
-                        SlotExecution::Completed => (
-                            SlotExecution::Completed,
-                            SlotOutcome::Invalid,
-                            Some(SlotDecision::KeepIncumbent),
-                            "incumbent_kept_select_invalid",
-                        ),
-                        SlotExecution::Unknown | SlotExecution::Reserved => (
-                            SlotExecution::Unknown,
-                            SlotOutcome::Unknown,
-                            Some(SlotDecision::NoDecision),
-                            "select_unknown",
-                        ),
-                    },
+                    _ => {
+                        let err_code = if comp.result.is_ok() {
+                            NativeReasonCode::NativeArtifactInvalid.as_str()
+                        } else {
+                            comp.evidence.reason_code.as_str()
+                        };
+                        match exec {
+                            SlotExecution::NotStarted => (
+                                SlotExecution::NotStarted,
+                                SlotOutcome::NotStarted,
+                                Some(SlotDecision::KeepIncumbent),
+                                err_code,
+                            ),
+                            SlotExecution::Completed => (
+                                SlotExecution::Completed,
+                                SlotOutcome::Invalid,
+                                Some(SlotDecision::KeepIncumbent),
+                                err_code,
+                            ),
+                            SlotExecution::Unknown | SlotExecution::Reserved => (
+                                SlotExecution::Unknown,
+                                SlotOutcome::Unknown,
+                                Some(SlotDecision::NoDecision),
+                                err_code,
+                            ),
+                        }
+                    }
                 };
                 let observed_route_json = if observed_provider.is_some() || observed_model.is_some()
                 {

@@ -1139,3 +1139,66 @@ fn archive_rejects_links_and_binary_digest_mismatch() {
         );
     }
 }
+
+#[test]
+fn doctor_readiness_allowlist_covers_all_work_phases_and_static_action_argvs() {
+    for phase in [
+        "awaiting_admission",
+        "included_pending",
+        "read_only",
+        "paused",
+        "off",
+    ] {
+        let mut work = json!({});
+        for lane in ["answer", "judge", "mine"] {
+            work[lane] = json!({
+                "phase": phase,
+                "progress": "waiting",
+                "intervention": {"status": "none_required", "reason": "work_in_progress", "next_action": "none"},
+                "intent": {"requested_mode": "active", "effective_mode": "active", "paused": false, "configuration": "loaded"},
+                "admission": {"state": "not_fenced", "allowed": true, "reason": "work_in_progress"},
+                "next_actions": [
+                    {"kind": "command", "disposition": "inspect", "authorization_required": false, "argv": ["agmi", "config", "check"]},
+                    {"kind": "command", "disposition": "inspect", "authorization_required": false, "argv": ["agmi", "init", "--help"]},
+                    {"kind": "command", "disposition": "inspect", "authorization_required": false, "argv": ["agmi", "lane", "--help"]},
+                    {"kind": "command", "disposition": "inspect", "authorization_required": false, "argv": ["agmi", "lane", "show", lane]},
+                    {"kind": "command", "disposition": "inspect", "authorization_required": false, "argv": ["agmi", "lane", "show", "evil"]},
+                ],
+            });
+        }
+        let data = json!({
+            "healthy": true,
+            "operational": {"status": "ok"},
+            "intervention": {
+                "status": "none_required",
+                "reason": "work_in_progress",
+                "next_action": "none",
+                "lanes": {"answer": "none_required", "judge": "none_required", "mine": "none_required"},
+                "controller": {"status": "none_required", "reason": "controller_recent", "next_action": "none"},
+            },
+            "work": work,
+        });
+        let mut report = json!({"success": true});
+        doctor_outcome(&mut report, &data, false, true);
+        let projected = &report["readiness"];
+        assert_eq!(projected["work"]["answer"]["phase"], phase);
+        assert_eq!(
+            projected["work"]["answer"]["intervention"]["reason"],
+            "work_in_progress"
+        );
+        let actions = projected["work"]["answer"]["next_actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions[0]["argv"], json!(["agmi", "config", "check"]));
+        assert_eq!(actions[1]["argv"], json!(["agmi", "init", "--help"]));
+        assert_eq!(actions[2]["argv"], json!(["agmi", "lane", "--help"]));
+        assert_eq!(
+            actions[3]["argv"],
+            json!(["agmi", "lane", "show", "answer"])
+        );
+        assert_eq!(
+            actions[4]["unavailable_reason"],
+            "child_argv_not_allowlisted"
+        );
+    }
+}

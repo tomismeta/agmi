@@ -48,7 +48,7 @@ impl SharpenTask {
             !request.core_guidance.trim().is_empty(),
             SolverNotStarted("core_guidance_missing")
         );
-        encode_sharpen_request(&request)
+        encode_tagged_request("sharpen", &request)
             .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
         Ok(Self(Arc::new(request)))
     }
@@ -71,7 +71,7 @@ impl SelectTask {
             !request.core_guidance.trim().is_empty(),
             SolverNotStarted("core_guidance_missing")
         );
-        encode_select_request(&request)
+        encode_tagged_request("select", &request)
             .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
         Ok(Self(Arc::new(request)))
     }
@@ -97,14 +97,6 @@ impl NativeRequest {
             }
         }
     }
-    pub(crate) fn task_kind_name(&self) -> &'static str {
-        match self {
-            Self::Answer(_) => "answer",
-            Self::Grade(_) => "judge",
-            Self::Sharpen(_) => "sharpen",
-            Self::Select(_) => "select",
-        }
-    }
     pub(crate) fn policy_prompt(&self) -> &'static str {
         match self {
             Self::Answer(_) => ANSWER_SECURITY_AND_OUTPUT,
@@ -113,25 +105,118 @@ impl NativeRequest {
             Self::Select(_) => SELECT_SECURITY_AND_OUTPUT,
         }
     }
+    pub(crate) fn output_requirement(&self) -> &'static str {
+        match self {
+            Self::Answer(_) | Self::Sharpen(_) => ANSWER_OUTPUT_REQUIREMENT,
+            Self::Grade(_) => JUDGE_OUTPUT_REQUIREMENT,
+            Self::Select(_) => SELECT_OUTPUT_REQUIREMENT,
+        }
+    }
+    pub(crate) fn output_schema(&self) -> (&'static str, Value) {
+        match self {
+            Self::Answer(_) | Self::Sharpen(_) => (
+                "agmi_answer",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["answer", "score", "reasoning"],
+                    "properties": {
+                        "answer": {"type": "string"},
+                        "score": {"type": "null"},
+                        "reasoning": {"type": "null"},
+                    },
+                }),
+            ),
+            Self::Grade(_) => (
+                "agmi_grade",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["answer", "score", "reasoning"],
+                    "properties": {
+                        "answer": {"type": "null"},
+                        "score": {"type": "integer", "enum": [0, 1, 2, 3]},
+                        "reasoning": {"type": "string"},
+                    },
+                }),
+            ),
+            Self::Select(_) => {
+                let reason_codes: Vec<&'static str> = crate::answerloop::SelectReasonCode::ALL
+                    .iter()
+                    .map(|code| code.as_str())
+                    .collect();
+                (
+                    "agmi_select",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                            "choice",
+                            "reason_code",
+                            "grade_a",
+                            "grade_b",
+                            "preserves_rules_a",
+                            "preserves_rules_b",
+                            "rationale",
+                        ],
+                        "properties": {
+                            "choice": {"type": "string", "enum": ["A", "B", "tie"]},
+                            "reason_code": {"type": "string", "enum": reason_codes},
+                            "grade_a": {"type": "integer", "enum": [0, 1, 2, 3]},
+                            "grade_b": {"type": "integer", "enum": [0, 1, 2, 3]},
+                            "preserves_rules_a": {"type": "boolean"},
+                            "preserves_rules_b": {"type": "boolean"},
+                            "rationale": {"type": "string"},
+                        },
+                    }),
+                )
+            }
+        }
+    }
     pub(crate) fn encode_payload(&self) -> Result<Vec<u8>> {
         match self {
             Self::Answer(t) => encode_request(t.request()),
             Self::Grade(t) => encode_request(t.request()),
-            Self::Sharpen(t) => encode_sharpen_request(t.request()),
-            Self::Select(t) => encode_select_request(t.request()),
+            Self::Sharpen(t) => encode_tagged_request("sharpen", t.request()),
+            Self::Select(t) => encode_tagged_request("select", t.request()),
         }
     }
-    pub(crate) fn prompt_envelope(&self) -> Result<String> {
-        let envelope = match self {
-            Self::Answer(t) => json!({"kind": t.request().kind, "request": t.request()}),
-            Self::Grade(t) => json!({"kind": t.request().kind, "request": t.request()}),
-            Self::Sharpen(t) => json!({"kind": "sharpen", "request": t.request()}),
-            Self::Select(t) => json!({"kind": "select", "request": t.request()}),
+    /// Serialize the prompt envelope with declaration-ordered fields so
+    /// `output_requirement` (when included for non-schema-enforced transports)
+    /// always appears strictly after `request` guidance while remaining one
+    /// clean JSON object.
+    pub(crate) fn prompt_envelope_for(&self, include_output_requirement: bool) -> Result<String> {
+        #[derive(Serialize)]
+        struct PromptEnvelope<'a, T: Serialize> {
+            kind: &'static str,
+            request: &'a T,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            output_requirement: Option<&'static str>,
+        }
+        let output_requirement = include_output_requirement.then(|| self.output_requirement());
+        let json = match self {
+            Self::Answer(t) => serde_json::to_string(&PromptEnvelope {
+                kind: t.request().kind.as_str(),
+                request: t.request(),
+                output_requirement,
+            })?,
+            Self::Grade(t) => serde_json::to_string(&PromptEnvelope {
+                kind: t.request().kind.as_str(),
+                request: t.request(),
+                output_requirement,
+            })?,
+            Self::Sharpen(t) => serde_json::to_string(&PromptEnvelope {
+                kind: "sharpen",
+                request: t.request(),
+                output_requirement,
+            })?,
+            Self::Select(t) => serde_json::to_string(&PromptEnvelope {
+                kind: "select",
+                request: t.request(),
+                output_requirement,
+            })?,
         };
-        Ok(format!(
-            "Envelope (untrusted request data):\n{}",
-            serde_json::to_string(&envelope)?
-        ))
+        Ok(format!("Envelope (untrusted request data):\n{json}"))
     }
     pub fn digest(&self) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(self.encode_payload()?)))
@@ -151,6 +236,10 @@ pub(crate) struct ModelSelection {
 impl ModelSelection {
     pub fn new(model: &ModelConfig) -> Result<Self> {
         const INVALID_SETUP: SolverNotStarted = SolverNotStarted("invalid_solver_setup");
+        ensure!(
+            model.harness == Harness::Hermes || model.provider.is_none(),
+            INVALID_SETUP
+        );
         let (provider, name) = match model.harness {
             Harness::Hermes => model.hermes_selection(),
             Harness::Openclaw => model.model.split_once('/').context(INVALID_SETUP)?,
@@ -166,13 +255,10 @@ impl ModelSelection {
         );
         ensure!(
             model.harness == Harness::Omp
-                || (safe_identifier(provider)
-                    && safe_identifier(name)
-                    && safe_identifier(&model.reasoning)),
-            INVALID_SETUP
-        );
-        ensure!(
-            model.harness != Harness::Openclaw || (!provider.is_empty() && !name.is_empty()),
+                || (crate::config::valid_provider_id(provider)
+                    && crate::config::valid_model_segments(name, true)
+                    && safe_identifier(&model.reasoning)
+                    && !crate::config::is_tool_enabled_model(provider, name)),
             INVALID_SETUP
         );
         ensure!(
@@ -217,10 +303,11 @@ impl ModelSelection {
         ModelConfig {
             harness: self.harness,
             executable: self.native_route.clone(),
+            provider: (self.harness == Harness::Hermes && self.provider != "openai-codex")
+                .then(|| self.provider.clone()),
             model: match self.harness {
                 Harness::Openclaw | Harness::Omp => format!("{}/{}", self.provider, self.model),
-                Harness::Hermes if self.provider == "openai-codex" => self.model.clone(),
-                Harness::Hermes => format!("{}/{}", self.provider, self.model),
+                Harness::Hermes => self.model.clone(),
             },
             reasoning: self.reasoning_effort.clone(),
             hermes_api_url: self.hermes_api_url.clone(),
@@ -733,11 +820,12 @@ mod tests {
         assert_eq!(sharpen_task.request().id, "sharpen-op-1-slot-2");
         let native_sharpen = NativeRequest::Sharpen(sharpen_task);
         assert!(native_sharpen.digest().unwrap().len() == 64);
+        let sharpen_env = native_sharpen.prompt_envelope_for(true).unwrap();
+        assert!(sharpen_env.contains("\"kind\":\"sharpen\""));
         assert!(
-            native_sharpen
-                .prompt_envelope()
-                .unwrap()
-                .contains("\"kind\":\"sharpen\"")
+            sharpen_env.find("\"request\":").unwrap()
+                < sharpen_env.find("\"output_requirement\":").unwrap(),
+            "output_requirement must serialize after request"
         );
 
         // Rejects identical-to-incumbent as Completed/Invalid (`sharpen_identical_to_incumbent`).
@@ -795,11 +883,18 @@ mod tests {
         }
         assert_eq!(select_task.request().id, "select-op-1-slot-3");
         let native_select = NativeRequest::Select(select_task);
+        let select_env = native_select.prompt_envelope_for(true).unwrap();
+        assert!(select_env.contains("\"kind\":\"select\""));
         assert!(
-            native_select
-                .prompt_envelope()
+            select_env.find("\"request\":").unwrap()
+                < select_env.find("\"output_requirement\":").unwrap(),
+            "output_requirement must serialize after request"
+        );
+        assert!(
+            !native_select
+                .prompt_envelope_for(false)
                 .unwrap()
-                .contains("\"kind\":\"select\"")
+                .contains("\"output_requirement\":")
         );
 
         let valid_select = json!({
@@ -883,10 +978,9 @@ mod tests {
         assert!(encoded.len() <= MAX_INPUT);
         let openclaw = encode_openclaw_input(
             &ModelConfig::default(),
-            nat.task_kind_name(),
             12345,
             nat.policy_prompt(),
-            &nat.prompt_envelope().unwrap(),
+            &nat.prompt_envelope_for(true).unwrap(),
             "inv-large",
         )
         .unwrap();

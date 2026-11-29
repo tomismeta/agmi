@@ -494,7 +494,7 @@ const resolveWireModelId = () => "fixture/wrong-model";''')
     (scratch / "omp-bootstrap.json").write_bytes(encoded(bootstrap))
     (scratch / "omp-overlay.json").write_bytes(encoded({"autoResume": False, "retry": {"enabled": False, "modelFallback": False},
                                                        "providers": {"cacheWarming": "off"}}))
-    flags = ["--mode", "rpc", "--no-ui", "--no-session", "--no-tools", "--no-lsp", "--no-pty", "--no-skills",
+    flags = ["--mode", "rpc", "--no-ui", "--no-session", "--no-extensions", "--tools", "", "--no-lsp", "--no-pty", "--no-skills",
              "--no-rules", "--no-context-files", "--no-prewalk", "--no-title",
              "--model", f"{provider}/{shell_model_id or model_id}", "--thinking", effort,
              "--trusted-extension", str(scratch / "omp.ts"), "--config", str(scratch / "omp-overlay.json")]

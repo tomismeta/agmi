@@ -70,43 +70,126 @@ struct Scope {
     catalog_digest: Option<String>,
 }
 
-fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
+const MAX_MODELS_DB_ROW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROBE_MODEL_JSON: usize = 64 * 1024;
+
+/// Non-credential `opencode-go` model descriptor keys permitted to cross from
+/// `~/.omp/agent/models.db` into the isolated `bwrap` qualification sandbox.
+const SAFE_CACHED_MODEL_KEYS: &[&str] = &[
+    "api",
+    "baseUrl",
+    "compat",
+    "compatConfig",
+    "contextWindow",
+    "cost",
+    "hostedImage",
+    "id",
+    "identity",
+    "imageModel",
+    "input",
+    "int",
+    "kind",
+    "maxTokens",
+    "name",
+    "provider",
+    "reasoning",
+    "requiresGlyphTokenization",
+    "supportsComputerUse",
+    "supportsTools",
+    "thinking",
+    "tokenizer",
+    "tps",
+    "webSearch",
+    "webSearchModel",
+];
+
+fn check_models_db_safe(home: &Path) -> Result<Option<PathBuf>> {
+    for dir in [home.join(".omp"), home.join(".omp/agent")] {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(UNAVAILABLE.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(UNAVAILABLE.into()),
+        }
+    }
     let db_path = home.join(".omp/agent/models.db");
-    let meta = match std::fs::symlink_metadata(&db_path) {
-        Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_MODELS_DB => m,
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_MODELS_DB => {}
         Ok(_) => return Err(UNAVAILABLE.into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNAVAILABLE.into()),
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        match std::fs::symlink_metadata(&sidecar_path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_MODELS_DB => {}
+            Ok(_) => return Err(UNAVAILABLE.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(UNAVAILABLE.into()),
+        }
+    }
+    Ok(Some(db_path))
+}
+
+fn open_models_db_readonly(home: &Path) -> Result<Option<rusqlite::Connection>> {
+    let Some(db_path) = check_models_db_safe(home)? else {
+        return Ok(None);
     };
-    let _ = meta;
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = match rusqlite::Connection::open_with_flags(&db_path, flags) {
-        Ok(c) => c,
-        Err(_) => return Ok(None),
-    };
+    let conn = rusqlite::Connection::open_with_flags(&db_path, flags).context(UNAVAILABLE)?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-    let mut stmt = match conn.prepare(
-        "SELECT provider_id, materialization_policy, models_hash, models \
+    Ok(Some(conn))
+}
+
+fn has_table(conn: &rusqlite::Connection, table: &str) -> Result<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .context(UNAVAILABLE)?;
+    Ok(exists != 0)
+}
+
+fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
+    let Some(conn) = open_models_db_readonly(home)? else {
+        return Ok(None);
+    };
+    if !has_table(&conn, "model_cache")? {
+        return Ok(None);
+    }
+    let with_freshness = has_table(&conn, "model_cache_freshness")?;
+    let sql = if with_freshness {
+        "SELECT mc.provider_id, mc.materialization_policy, mc.models_hash, mc.models, \
+                COALESCE(mf.updated_at, 0) \
+         FROM model_cache mc \
+         LEFT JOIN model_cache_freshness mf \
+           ON mc.provider_id = mf.provider_id \
+           AND mc.materialization_policy = mf.materialization_policy \
+         WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
+         ORDER BY mc.provider_id, mc.materialization_policy"
+    } else {
+        "SELECT provider_id, materialization_policy, models_hash, models, 0 \
          FROM model_cache \
          WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
-         ORDER BY provider_id, materialization_policy",
-    ) {
-        Ok(s) => s,
-        Err(_) => return Ok(None),
+         ORDER BY provider_id, materialization_policy"
     };
+    let mut stmt = conn.prepare(sql).context(UNAVAILABLE)?;
+    let mut rows = stmt.query([]).context(UNAVAILABLE)?;
     let mut hasher = Sha256::new();
-    let mut rows = match stmt.query([]) {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
     let mut count = 0u64;
-    while let Ok(Some(row)) = rows.next() {
+    while let Some(row) = rows.next().context(UNAVAILABLE)? {
         for idx in 0..4 {
-            let val: String = row.get(idx).unwrap_or_default();
+            let val: String = row.get(idx).context(UNAVAILABLE)?;
             hasher.update((val.len() as u64).to_le_bytes());
             hasher.update(val.as_bytes());
         }
+        let updated_at: i64 = row.get(4).context(UNAVAILABLE)?;
+        hasher.update(updated_at.to_le_bytes());
         count += 1;
     }
     if count == 0 {
@@ -116,59 +199,42 @@ fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", hasher.finalize())))
 }
 
-const MAX_PROBE_MODEL_JSON: usize = 64 * 1024;
-
-/// Extract ONLY the single requested `opencode-go` model descriptor from
-/// `~/.omp/agent/models.db` for the isolated qualification sandbox. Zero
-/// credentials or third-party provider metadata enter the sandbox.
+/// Extract ONLY the single requested `opencode-go` model descriptor (projected
+/// to non-credential metadata keys) from `~/.omp/agent/models.db` for the
+/// isolated qualification sandbox. Zero credentials, custom headers, or
+/// third-party provider metadata enter the sandbox.
 fn extract_opencode_go_cached_model(home: &Path, model_id: &str) -> Result<Option<Vec<u8>>> {
-    let db_path = home.join(".omp/agent/models.db");
-    let meta = match std::fs::symlink_metadata(&db_path) {
-        Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_MODELS_DB => m,
-        Ok(_) => return Err(UNAVAILABLE.into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(UNAVAILABLE.into()),
-    };
-    let _ = meta;
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+    let Some(conn) = open_models_db_readonly(home)? else {
         return Ok(None);
     };
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-    let mut stmt = match conn.prepare(
+    if !has_table(&conn, "model_cache")? {
+        return Ok(None);
+    }
+    let with_freshness = has_table(&conn, "model_cache_freshness")?;
+    let sql = if with_freshness {
         "SELECT mc.models \
          FROM model_cache mc \
          LEFT JOIN model_cache_freshness mf \
            ON mc.provider_id = mf.provider_id \
            AND mc.materialization_policy = mf.materialization_policy \
          WHERE mc.provider_id = 'opencode-go' OR mc.provider_id LIKE 'opencode-go:%' \
-         ORDER BY COALESCE(mf.updated_at, 0) DESC, mc.provider_id DESC",
-    ) {
-        Ok(s) => s,
-        Err(_) => match conn.prepare(
-            "SELECT models \
-             FROM model_cache \
-             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
-             ORDER BY provider_id DESC",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Ok(None),
-        },
+         ORDER BY COALESCE(mf.updated_at, 0) DESC, mc.materialization_policy DESC, mc.provider_id DESC"
+    } else {
+        "SELECT models \
+         FROM model_cache \
+         WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
+         ORDER BY materialization_policy DESC, provider_id DESC"
     };
-    let mut rows = match stmt.query([]) {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(raw) = row.get::<_, String>(0) else {
-            continue;
-        };
-        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
-            continue;
+    let mut stmt = conn.prepare(sql).context(UNAVAILABLE)?;
+    let mut rows = stmt.query([]).context(UNAVAILABLE)?;
+    while let Some(row) = rows.next().context(UNAVAILABLE)? {
+        let raw: String = row.get(0).context(UNAVAILABLE)?;
+        ensure!(raw.len() <= MAX_MODELS_DB_ROW_BYTES, UNAVAILABLE);
+        let Value::Array(items) = serde_json::from_str::<Value>(&raw).context(UNAVAILABLE)? else {
+            return Err(UNAVAILABLE.into());
         };
         for item in items {
-            let Value::Object(mut obj) = item else {
+            let Value::Object(obj) = item else {
                 continue;
             };
             let matches_id = obj.get("id").and_then(Value::as_str) == Some(model_id);
@@ -177,10 +243,22 @@ fn extract_opencode_go_cached_model(home: &Path, model_id: &str) -> Result<Optio
             if !matches_id || !matches_provider {
                 continue;
             }
-            // Match live ModelRegistry materialization, which omits null
-            // optional top-level keys (e.g., `supportsComputerUseConfig: null`).
-            obj.retain(|_, v| !v.is_null());
-            let bytes = serde_json::to_vec(&Value::Object(obj))?;
+            // Refuse cached descriptors that carry embedded credentials or
+            // custom headers, and project only allowlisted non-credential keys.
+            ensure!(
+                obj.get("apiKey").is_none_or(Value::is_null)
+                    && obj.get("headers").is_none_or(|v| {
+                        v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty)
+                    }),
+                UNAVAILABLE
+            );
+            let mut filtered = serde_json::Map::new();
+            for (k, v) in obj {
+                if !v.is_null() && SAFE_CACHED_MODEL_KEYS.contains(&k.as_str()) {
+                    filtered.insert(k, v);
+                }
+            }
+            let bytes = serde_json::to_vec(&Value::Object(filtered))?;
             ensure!(bytes.len() <= MAX_PROBE_MODEL_JSON, UNAVAILABLE);
             return Ok(Some(bytes));
         }
@@ -265,10 +343,10 @@ impl Scope {
     fn verify(&self) -> Result<()> {
         let (files, endpoint) = Self::inventory(&self.home)?;
         // Live `omp` opens/creates/refreshes its own `~/.omp/agent/models.db`
-        // SQLite cache during startup. Route integrity for the dispatched model
-        // is still pinned by `route_digest == self.model_digest` in
-        // `verify_before_dispatch`, while `catalog_digest` invalidates CACHE
-        // entries between invocations.
+        // SQLite cache during startup. Still verify `models.db` remains a safe
+        // bounded regular file (never a symlink) while `verify_before_dispatch`
+        // pins exact `(route_url, route_digest)`.
+        let _ = check_models_db_safe(&self.home)?;
         ensure!(
             files == self.files && endpoint == self.endpoint,
             UNAVAILABLE
@@ -507,6 +585,7 @@ pub(in crate::solver) struct Qualified {
     stamp: FileStamp,
     selection: String,
     scope: Scope,
+    route_url: String,
     model_digest: String,
 }
 
@@ -521,11 +600,14 @@ impl Qualified {
         Ok(&self.image.executable)
     }
 
-    pub(super) fn verify_before_dispatch(&self, entry: &Value) -> Result<String> {
+    pub(super) fn verify_before_dispatch(&self, entry: &Value) -> Result<(String, String)> {
         self.executable()?;
-        let digest = verify_descriptor(entry, &self.scope.endpoint)?;
-        ensure!(digest == self.model_digest, FAILED);
-        Ok(digest)
+        let (route_url, digest) = verify_descriptor(entry, &self.scope.endpoint)?;
+        ensure!(
+            route_url == self.route_url && digest == self.model_digest,
+            FAILED
+        );
+        Ok((route_url, digest))
     }
 }
 
@@ -579,7 +661,16 @@ pub(in crate::solver) async fn qualify(
         }
     };
     validate_settings(&image.executable, &scope, deadline).await?;
-    let mut qualified = None;
+    #[cfg(feature = "omp-go-fixture")]
+    let stock_probe_mode = GoMode::inference() != GoMode::Fixture;
+    #[cfg(not(feature = "omp-go-fixture"))]
+    let stock_probe_mode = true;
+    let cached_model = if stock_probe_mode {
+        extract_opencode_go_cached_model(&scope.home, name)?
+    } else {
+        None
+    };
+    let mut qualified: Option<(String, String)> = None;
     for case in [
         #[cfg(feature = "omp-go-fixture")]
         probe::Case::RejectAuth,
@@ -587,9 +678,9 @@ pub(in crate::solver) async fn qualify(
         probe::Case::RejectEffort,
         probe::Case::RejectServedModel,
     ] {
-        let Some(digest) = run_probe(
+        let Some(observed) = run_probe(
             &image.executable,
-            &scope.home,
+            cached_model.as_deref(),
             provider,
             name,
             &model.reasoning,
@@ -615,15 +706,16 @@ pub(in crate::solver) async fn qualify(
         ensure!(
             qualified
                 .as_ref()
-                .is_none_or(|previous| previous == &digest),
+                .is_none_or(|previous| previous == &observed),
             FAILED
         );
-        qualified = Some(digest);
+        qualified = Some(observed);
     }
     ensure!(
         executable_stamp(source)? == current && Scope::current(model)? == scope,
         UNAVAILABLE
     );
+    let (route_url, model_digest) = qualified.context(FAILED)?;
     let result = Arc::new(Qualified {
         image,
         configured: model.executable.clone(),
@@ -631,7 +723,8 @@ pub(in crate::solver) async fn qualify(
         stamp: current,
         selection,
         scope,
-        model_digest: qualified.context(FAILED)?,
+        route_url,
+        model_digest,
     });
     let mut cache = CACHE.lock().await;
     if let Some(existing) = cache.iter().find(|entry| {
@@ -825,13 +918,13 @@ async fn validate_settings(
 
 async fn run_probe(
     executable: &Path,
-    scope_home: &Path,
+    cached_model: Option<&[u8]>,
     provider: &str,
     name: &str,
     effort: &str,
     case: probe::Case,
     deadline: ExecutionDeadline,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     #[cfg(feature = "omp-go-fixture")]
     if matches!(case, probe::Case::RejectAuth) && GoMode::inference() != GoMode::Fixture {
         return Ok(None);
@@ -869,10 +962,10 @@ async fn run_probe(
     #[cfg(not(feature = "omp-go-fixture"))]
     let mode = GoMode::StockProbe;
     if mode == GoMode::StockProbe {
-        if let Some(cached_model) = extract_opencode_go_cached_model(scope_home, name)? {
+        if let Some(cached_model) = cached_model {
             private_file(
                 &scratch.0.join("omp-probe-catalog-model.json"),
-                &cached_model,
+                cached_model,
             )?;
         }
         private_file(
@@ -980,21 +1073,21 @@ async fn run_probe(
     Ok(Some(descriptor.context(FAILED)?))
 }
 
-pub(super) fn verify_descriptor(entry: &Value, endpoint: &str) -> Result<String> {
-    ensure!(
-        entry["route_url"].as_str().is_some_and(|url| {
-            let trimmed = url.trim_end_matches('/');
-            trimmed == endpoint
-                || (endpoint == STOCK_ENDPOINT && trimmed == STOCK_ANTHROPIC_ENDPOINT)
-        }),
-        FAILED
-    );
+pub(super) fn verify_descriptor(entry: &Value, endpoint: &str) -> Result<(String, String)> {
+    let route_url = entry["route_url"]
+        .as_str()
+        .map(|url| url.trim_end_matches('/'))
+        .filter(|trimmed| {
+            *trimmed == endpoint
+                || (endpoint == STOCK_ENDPOINT && *trimmed == STOCK_ANTHROPIC_ENDPOINT)
+        })
+        .context(FAILED)?;
     let digest = entry["route_digest"].as_str().context(FAILED)?;
     ensure!(
         digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
         FAILED
     );
-    Ok(digest.to_owned())
+    Ok((route_url.to_owned(), digest.to_owned()))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1151,6 +1244,27 @@ mod catalog_tests {
         }
         assert_eq!(opencode_go_catalog_digest(home)?, d1);
 
+        // Updating freshness ordering invalidates the catalog digest.
+        {
+            let conn = rusqlite::Connection::open(&src)?;
+            conn.execute(
+                "UPDATE model_cache_freshness SET updated_at = 250 WHERE materialization_policy = 'app-19.0.1' AND provider_id = 'opencode-go:v3'",
+                [],
+            )?;
+        }
+        let d2 = opencode_go_catalog_digest(home)?;
+        assert_ne!(d2, d1);
+
+        // Embedded apiKey or custom headers in models.db are rejected before entering bwrap.
+        {
+            let conn = rusqlite::Connection::open(&src)?;
+            conn.execute(
+                "UPDATE model_cache SET models = '[{\"id\":\"hy4-flash-free\",\"provider\":\"opencode-go\",\"apiKey\":\"leaked-secret\"}]' WHERE materialization_policy = 'app-19.0.1' AND provider_id = 'opencode-go:v3'",
+                [],
+            )?;
+        }
+        assert!(extract_opencode_go_cached_model(home, "hy4-flash-free").is_err());
+
         // Updating opencode-go rows invalidates the catalog digest.
         {
             let conn = rusqlite::Connection::open(&src)?;
@@ -1159,7 +1273,7 @@ mod catalog_tests {
                 [],
             )?;
         }
-        assert_ne!(opencode_go_catalog_digest(home)?, d1);
+        assert_ne!(opencode_go_catalog_digest(home)?, d2);
         Ok(())
     }
 

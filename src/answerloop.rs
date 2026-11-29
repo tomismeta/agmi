@@ -231,7 +231,9 @@ impl PresentationOrder {
     ///   is durably disqualified and cannot become dispatchable.
     /// - When `require_strict_upgrade` is `true` (Sharpen promotion) and the incumbent
     ///   preserves rules, the challenger is promoted ONLY when it preserves rules AND
-    ///   achieves a strictly higher local rubric grade (`challenger_grade > incumbent_grade`).
+    ///   achieves a strictly higher local rubric grade (`challenger_grade > incumbent_grade`),
+    ///   except at the grade-3 ceiling (`incumbent_grade == 3 && challenger_grade == 3`)
+    ///   where an explicit non-tie blind Select victory promotes the challenger.
     pub(crate) fn resolve_verdict(
         self,
         verdict: SelectVerdict,
@@ -335,6 +337,16 @@ pub(crate) enum SelectReasonCode {
 }
 
 impl SelectReasonCode {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::StrongerMechanism,
+        Self::BetterConstraintFit,
+        Self::HigherOriginality,
+        Self::ClearerPrecision,
+        Self::TieEquivalent,
+        Self::ChallengerRegression,
+        Self::InsufficientEvidence,
+    ];
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::StrongerMechanism => "stronger_mechanism",

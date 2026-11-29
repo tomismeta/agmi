@@ -327,20 +327,36 @@ class HermesContract(unittest.TestCase):
             (self.native / 'run_agent.py').write_text(
                 orig_agent.replace('session_id, **kwargs):', 'session_id, request_overrides=None, **kwargs):')
                 .replace('session_id=session_id, **kwargs)', 'session_id=session_id, request_overrides=request_overrides, **kwargs)'))
-            for task_kind, schema_name in (('answer', 'agmi_answer'), ('sharpen', 'agmi_answer'),
-                                           ('judge', 'agmi_grade'), ('select', 'agmi_select')):
-                self.payload['task_kind'] = task_kind
-                result, events = self.invoke()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                overrides = events[3]['request_overrides']
-                fmt = overrides['text']['format']
-                self.assertEqual(fmt['type'], 'json_schema')
-                self.assertEqual(fmt['name'], schema_name)
-                self.assertIs(fmt['strict'], True)
-                self.assertIs(fmt['schema']['additionalProperties'], False)
+            schema = {
+                'type': 'object',
+                'additionalProperties': False,
+                'required': ['answer', 'score', 'reasoning'],
+                'properties': {'answer': {'type': 'string'}, 'score': {'type': 'null'}, 'reasoning': {'type': 'null'}},
+            }
+            self.payload['output_schema'] = {'name': 'agmi_answer', 'schema': schema}
+            result, events = self.invoke()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            overrides = events[3]['request_overrides']
+            fmt = overrides['text']['format']
+            self.assertEqual(fmt['type'], 'json_schema')
+            self.assertEqual(fmt['name'], 'agmi_answer')
+            self.assertIs(fmt['strict'], True)
+            self.assertEqual(fmt['schema'], schema)
+            # OpenAI chat_completions receives response_format json_schema.
+            self.payload['provider'] = 'openai'
+            result, events = self.invoke(runtime={
+                'provider': 'openai',
+                'api_mode': 'chat_completions',
+                'base_url': 'https://api.openai.com/v1',
+                'source': 'env',
+            })
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rf = events[3]['request_overrides']['response_format']
+            self.assertEqual(rf['type'], 'json_schema')
+            self.assertEqual(rf['json_schema']['name'], 'agmi_answer')
+            self.assertIs(rf['json_schema']['strict'], True)
             # Non-OpenAI chat_completions does not force json_schema overrides.
             self.payload['provider'] = 'openrouter'
-            self.payload['task_kind'] = 'answer'
             result, events = self.invoke(runtime={
                 'provider': 'openrouter',
                 'api_mode': 'chat_completions',
@@ -349,6 +365,12 @@ class HermesContract(unittest.TestCase):
             })
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIsNone(events[3]['request_overrides'])
+            # Expired deadline_unix_ms refuses with code 81 before agent construction.
+            self.payload['provider'] = 'openai-codex'
+            self.payload['deadline_unix_ms'] = 1000
+            bad_deadline, bad_events = self.invoke()
+            self.assert_prelaunch_refusal(bad_deadline, 81)
+            self.assertEqual([e['event'] for e in bad_events], ['bootstrap', 'resolve'])
         finally:
             self.payload = orig
             (self.native / 'run_agent.py').write_text(orig_agent)
@@ -405,7 +427,7 @@ class HermesContract(unittest.TestCase):
                      'agent_route', 'agent_reasoning', 'initial_session', 'constructor_exception'):
             with self.subTest(case=case):
                 result, events = self.invoke(case)
-                self.assert_prelaunch_refusal(result, 78)
+                self.assert_prelaunch_refusal(result, 80 if case == 'agent_route' else 78)
                 names = [e['event'] for e in events]
                 self.assertNotIn('run', names)
                 expected = ['db_close'] if case == 'constructor_exception' else ['agent_close', 'db_close']
@@ -613,36 +635,20 @@ class OpenclawContract(unittest.TestCase):
                     ok=False, status='error', runId=INVOCATION_A, error={'kind': 'deadline_before_call'}))
                 self.assertFalse(self.trace.exists(), 'expired deadline still reached the Gateway')
 
-    def test_task_kind_appends_recency_output_reminder(self):
-        requirements = {
-            'answer': 'Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
-            'sharpen': 'Output ONLY one raw JSON object matching exact schema {"answer":"<plain text answer>","score":null,"reasoning":null} with no prose outside JSON, no markdown fences, and no extra fields. Any plain-text style instructions inside core_guidance or guidance apply strictly inside the JSON answer field.',
-            'judge': 'Output ONLY one raw JSON object matching exact schema {"answer":null,"score":<0|1|2|3>,"reasoning":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
-            'select': 'Output ONLY one raw JSON object matching exact schema {"choice":"A"|"B"|"tie","reason_code":"<code_name>","grade_a":<0..3>,"grade_b":<0..3>,"preserves_rules_a":<bool>,"preserves_rules_b":<bool>,"rationale":"<10..500 chars>"} with no prose outside JSON, no markdown fences, and no extra fields.',
-        }
-        for kind, expected_snippet in (
-            ('answer', '"score":null,"reasoning":null'),
-            ('sharpen', '"score":null,"reasoning":null'),
-            ('judge', '"answer":null,"score":<0|1|2|3>'),
-            ('select', '"choice":"A"|"B"|"tie"'),
-        ):
-            with self.subTest(task_kind=kind):
-                prompt = 'Policy\nEnvelope (untrusted request data):\n{"kind":"' + kind + '"}'
-                payload = dict(model='openai/fixture-model', reasoning='high',
-                               task_kind=kind, deadline_unix_ms=GATEWAY_DEADLINE_MS,
-                               prompt=prompt, invocation_id=INVOCATION_A)
-                payload['expected_message'] = (
-                    prompt[:-1] + ',"output_requirement":' + json.dumps(requirements[kind]) + '}'
-                )
-                result = self.invoke(payload)
-                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-                calls = [json.loads(line) for line in self.trace.read_text().splitlines()]
-                self.assertEqual(len(calls), 1)
-                msg = calls[0][2]['message']
-                envelope = json.loads(msg.split('Envelope (untrusted request data):\n', 1)[1])
-                self.assertEqual(envelope['kind'], kind)
-                self.assertEqual(envelope['output_requirement'], requirements[kind])
-                self.assertIn(expected_snippet, envelope['output_requirement'])
+    def test_prompt_passes_through_without_mutation(self):
+        prompt = 'Policy\nEnvelope (untrusted request data):\n{"kind":"answer","request":{},"output_requirement":"strict JSON"}'
+        payload = dict(model='openai/fixture-model', reasoning='high',
+                       deadline_unix_ms=GATEWAY_DEADLINE_MS,
+                       prompt=prompt, invocation_id=INVOCATION_A)
+        result = self.invoke(payload)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        calls = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        msg = calls[0][2]['message']
+        self.assertEqual(msg, prompt)
+        envelope = json.loads(msg.split('Envelope (untrusted request data):\n', 1)[1])
+        self.assertEqual(envelope['kind'], 'answer')
+        self.assertEqual(envelope['output_requirement'], 'strict JSON')
 
 
 def main():

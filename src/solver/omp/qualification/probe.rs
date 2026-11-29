@@ -87,10 +87,7 @@ impl Probe {
                 .await
                 .context("OMP probe socket timed out")??;
             }
-            #[cfg(feature = "omp-go-fixture")]
             let expected_post = !matches!(mode, Case::RejectAuth);
-            #[cfg(not(feature = "omp-go-fixture"))]
-            let expected_post = true;
             ensure!(posted == expected_post, "unexpected OMP probe POST count");
             Ok(())
         };
@@ -249,10 +246,36 @@ fn reply_for_api(api: &str, mode: Case, model: &str, effort: &str) -> Result<Rep
                 _ => "medium",
             };
             let requested = if effort == "off" { "none" } else { effort };
-            let message = format!(
-                "Unsupported reasoning_effort '{requested}'. Supported values are: '{offered}'."
-            );
-            let data = json!({"error":{"type":"invalid_request_error","param":"reasoning_effort","message":message}});
+            let data = match api {
+                "openai-responses" => json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "param": "reasoning.effort",
+                        "message": format!("Unsupported reasoning.effort '{requested}'. Supported values are: '{offered}'.")
+                    }
+                }),
+                "anthropic-messages" => json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": format!("Unsupported output_config.effort '{requested}'. Supported values are: '{offered}'.")
+                    }
+                }),
+                "google-generative-ai" => json!({
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": format!("Unsupported thinkingConfig.thinkingLevel '{}'. Supported values are: '{}'.", requested.to_ascii_uppercase(), offered.to_ascii_uppercase())
+                    }
+                }),
+                _ => json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "param": "reasoning_effort",
+                        "message": format!("Unsupported reasoning_effort '{requested}'. Supported values are: '{offered}'.")
+                    }
+                }),
+            };
             Ok(("400 Bad Request", "application/json", data.to_string()))
         }
         Case::Capture => Ok((

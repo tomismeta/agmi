@@ -554,6 +554,7 @@ fn defaults() -> Value {
         .map(|descriptor| descriptor.id.as_str())
     {
         let model = &mut value["capabilities"][lane]["model"];
+        model["provider"] = Value::Null;
         model["guidance_file"] = Value::Null;
         model["core_guidance_file"] = Value::Null;
         model["omp"] = Value::Null;
@@ -582,6 +583,7 @@ fn patch_shape() -> Value {
     let stage_model_shape = json!({
         "harness":"hermes",
         "executable":"hermes",
+        "provider": null,
         "model":"",
         "reasoning":"",
         "hermes_api_url":"",

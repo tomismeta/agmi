@@ -835,13 +835,18 @@ fn allowed_action_argv(argv: &Value, authorized: Option<bool>, inspection_only: 
             },
             [cmd, arg] => match (cmd.as_str(), arg.as_str()) {
                 (Some("operations"), Some("list"))
-                | (Some("config"), Some("show"))
+                | (Some("config"), Some("show" | "check"))
                 | (Some("service"), Some("status")) => true,
                 (Some("doctor"), Some("--repair")) => !inspection_only && authorized == Some(true),
-                (Some("run"), Some("--help")) => authorized == Some(false),
+                (Some("run" | "init" | "lane"), Some("--help")) => authorized == Some(false),
                 _ => false,
             },
-            [cmd, sub, flag] => cmd == "recover" && sub == "authorize" && flag == "--help",
+            [cmd, sub, arg] => {
+                (cmd == "recover" && sub == "authorize" && arg == "--help")
+                    || (cmd == "lane"
+                        && sub == "show"
+                        && matches!(arg.as_str(), Some("answer" | "judge" | "mine")))
+            }
             _ => false,
         }
 }
@@ -1095,7 +1100,8 @@ fn doctor_outcome(report: &mut Value, data: &Value, repair: bool, exited: bool) 
             let modes = &["active", "read_only", "off"];
             readiness["work"][lane] = json!({
                 "phase":safe_enum(&work["phase"], &["stopped", "blocked", "preparing", "prepared", "generating", "dispatching",
-                    "queued", "observing", "answered", "completed", "included", "waiting"], "unknown"),
+                    "awaiting_admission", "queued", "included_pending", "observing", "answered", "completed", "included",
+                    "waiting", "read_only", "paused", "off"], "unknown"),
                 "progress":safe_enum(&work["progress"], &["waiting", "blocked", "working", "idle", "complete"], "undetermined"),
                 "intervention":intervention(&work["intervention"]),
                 "intent":{
