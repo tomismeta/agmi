@@ -218,11 +218,27 @@ async fn receive(
 }
 
 pub(super) fn response(mode: Case, model: &str, effort: &str) -> Result<Value> {
-    let (status, mime, body) = reply(mode, model, effort)?;
-    Ok(json!({"status":if status == "200 OK" {200} else {400}, "mime":mime, "body":body}))
+    let encode = |(status, mime, body): Reply| json!({"status": if status == "200 OK" { 200 } else { 400 }, "mime": mime, "body": body});
+    let completions = encode(reply_for_api("openai-completions", mode, model, effort)?);
+    let responses = encode(reply_for_api("openai-responses", mode, model, effort)?);
+    let anthropic = encode(reply_for_api("anthropic-messages", mode, model, effort)?);
+    let google = encode(reply_for_api("google-generative-ai", mode, model, effort)?);
+    let mut out = completions.clone();
+    out["by_api"] = json!({
+        "openai-completions": completions,
+        "openai-responses": responses,
+        "anthropic-messages": anthropic,
+        "google-generative-ai": google,
+    });
+    Ok(out)
 }
 
+#[cfg(feature = "omp-go-fixture")]
 fn reply(mode: Case, model: &str, effort: &str) -> Result<Reply> {
+    reply_for_api("openai-completions", mode, model, effort)
+}
+
+fn reply_for_api(api: &str, mode: Case, model: &str, effort: &str) -> Result<Reply> {
     match mode {
         #[cfg(feature = "omp-go-fixture")]
         Case::RejectAuth => bail!("OMP sent a POST after synthetic auth refusal"),
@@ -239,7 +255,11 @@ fn reply(mode: Case, model: &str, effort: &str) -> Result<Reply> {
             let data = json!({"error":{"type":"invalid_request_error","param":"reasoning_effort","message":message}});
             Ok(("400 Bad Request", "application/json", data.to_string()))
         }
-        Case::Capture => Ok(("200 OK", "text/event-stream", completion(model, model))),
+        Case::Capture => Ok((
+            "200 OK",
+            "text/event-stream",
+            completion_for_api(api, model, model),
+        )),
         Case::RejectServedModel => {
             let other = if model == "fixture/other" {
                 "fixture/different"
@@ -247,9 +267,133 @@ fn reply(mode: Case, model: &str, effort: &str) -> Result<Reply> {
                 "fixture/other"
             };
             // A later echo of the requested model must not erase the first contradiction.
-            Ok(("200 OK", "text/event-stream", completion(other, model)))
+            Ok((
+                "200 OK",
+                "text/event-stream",
+                completion_for_api(api, other, model),
+            ))
         }
     }
+}
+
+fn completion_for_api(api: &str, first_model: &str, model: &str) -> String {
+    match api {
+        "openai-responses" => responses_completion(first_model, model),
+        "anthropic-messages" => anthropic_completion(first_model),
+        "google-generative-ai" => google_completion(first_model, model),
+        _ => completion(first_model, model),
+    }
+}
+
+fn responses_completion(first_model: &str, model: &str) -> String {
+    let created = json!({
+        "type": "response.created",
+        "response": {"id": "resp-agmi-probe", "model": first_model, "status": "in_progress"}
+    });
+    let item_added = json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {"type": "message", "id": "msg-agmi-probe", "role": "assistant", "status": "in_progress", "content": []}
+    });
+    let part_added = json!({
+        "type": "response.content_part.added",
+        "item_id": "msg-agmi-probe",
+        "output_index": 0,
+        "content_index": 0,
+        "part": {"type": "output_text", "text": "", "annotations": []}
+    });
+    let delta = json!({
+        "type": "response.output_text.delta",
+        "item_id": "msg-agmi-probe",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": OUTPUT
+    });
+    let text_done = json!({
+        "type": "response.output_text.done",
+        "item_id": "msg-agmi-probe",
+        "output_index": 0,
+        "content_index": 0,
+        "text": OUTPUT
+    });
+    let item_done = json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {"type": "message", "id": "msg-agmi-probe", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": OUTPUT, "annotations": []}]}
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp-agmi-probe",
+            "model": model,
+            "status": "completed",
+            "output": [{"type": "message", "id": "msg-agmi-probe", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": OUTPUT, "annotations": []}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        }
+    });
+    format!(
+        "event: response.created\ndata: {created}\n\n\
+         event: response.output_item.added\ndata: {item_added}\n\n\
+         event: response.content_part.added\ndata: {part_added}\n\n\
+         event: response.output_text.delta\ndata: {delta}\n\n\
+         event: response.output_text.done\ndata: {text_done}\n\n\
+         event: response.output_item.done\ndata: {item_done}\n\n\
+         event: response.completed\ndata: {completed}\n\n"
+    )
+}
+
+fn anthropic_completion(first_model: &str) -> String {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg-agmi-probe",
+            "type": "message",
+            "role": "assistant",
+            "model": first_model,
+            "content": [],
+            "stop_reason": null,
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 0}
+        }
+    });
+    let block_start = json!({
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "text", "text": ""}
+    });
+    let block_delta = json!({
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": OUTPUT}
+    });
+    let block_stop = json!({"type": "content_block_stop", "index": 0});
+    let msg_delta = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+        "usage": {"output_tokens": 1}
+    });
+    let msg_stop = json!({"type": "message_stop"});
+    format!(
+        "event: message_start\ndata: {start}\n\n\
+         event: content_block_start\ndata: {block_start}\n\n\
+         event: content_block_delta\ndata: {block_delta}\n\n\
+         event: content_block_stop\ndata: {block_stop}\n\n\
+         event: message_delta\ndata: {msg_delta}\n\n\
+         event: message_stop\ndata: {msg_stop}\n\n"
+    )
+}
+
+fn google_completion(first_model: &str, model: &str) -> String {
+    let first = json!({
+        "candidates": [{"content": {"parts": [{"text": OUTPUT}], "role": "model"}}],
+        "modelVersion": first_model
+    });
+    let done = json!({
+        "candidates": [{"content": {"parts": [], "role": "model"}, "finishReason": "STOP"}],
+        "modelVersion": model,
+        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}
+    });
+    format!("data: {first}\n\ndata: {done}\n\n")
 }
 
 #[cfg(feature = "omp-go-fixture")]

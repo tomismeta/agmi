@@ -279,12 +279,79 @@ class HermesContract(unittest.TestCase):
             skip_context_files=True, skip_memory=True, skip_background_review=True,
             session_db=str(self.cwd / 'session.db'), side_agent=True, platform='subagent',
             cwd=str(self.cwd), session_id=INVOCATION_A,
-            ephemeral_system_prompt='No tools or external actions. Return only the requested JSON artifact.'))
+            ephemeral_system_prompt=(
+                'No tools or external actions. Return only the requested JSON artifact.\n\n'
+                + self.payload['policy'])))
         self.assertEqual(events[4], dict(
             event='run', message=self.payload['prompt'], system_message=self.payload['policy'],
             task_id=INVOCATION_A,
             compression_enabled=False, codex_responses_native_compaction=False, skip_mcp_refresh=True))
         self.assertIn(b'native diagnostic', result.stderr)
+
+    def test_multi_provider_routing_and_reasoning_off(self):
+        orig = dict(self.payload)
+        try:
+            self.payload['provider'] = 'xai-oauth'
+            self.payload['model'] = 'grok-4.7'
+            self.payload['reasoning'] = 'off'
+            result, events = self.invoke(runtime={
+                'provider': 'xai-oauth',
+                'api_mode': 'codex_responses',
+                'base_url': 'https://api.x.ai/v1',
+                'source': 'device_code',
+            })
+            self.assertEqual(result.returncode, 0, result.stderr)
+            envelope = json.loads(result.stdout)
+            self.assertEqual(envelope['provider'], 'xai-oauth')
+            self.assertEqual(envelope['model'], 'grok-4.7')
+            self.assertEqual(envelope['reasoning_effort'], 'off')
+            self.assertEqual(events[1], dict(event='resolve', requested='xai-oauth', target_model='grok-4.7'))
+            self.assertEqual(events[3]['reasoning_config'], {'enabled': False})
+            # Non-HTTPS base_url on non-codex provider must be refused before agent creation.
+            bad, bad_events = self.invoke(runtime={
+                'provider': 'xai-oauth',
+                'api_mode': 'codex_responses',
+                'base_url': 'http://api.x.ai/v1',
+                'source': 'device_code',
+            })
+            self.assert_prelaunch_refusal(bad, 80)
+            self.assertEqual([e['event'] for e in bad_events], ['bootstrap', 'resolve'])
+        finally:
+            self.payload = orig
+
+    def test_structured_output_request_overrides_when_supported(self):
+        orig = dict(self.payload)
+        orig_agent = (self.native / 'run_agent.py').read_text()
+        try:
+            # Add explicit request_overrides parameter to mock AIAgent like real Hermes.
+            (self.native / 'run_agent.py').write_text(
+                orig_agent.replace('session_id, **kwargs):', 'session_id, request_overrides=None, **kwargs):')
+                .replace('session_id=session_id, **kwargs)', 'session_id=session_id, request_overrides=request_overrides, **kwargs)'))
+            for task_kind, schema_name in (('answer', 'agmi_answer'), ('sharpen', 'agmi_answer'),
+                                           ('judge', 'agmi_grade'), ('select', 'agmi_select')):
+                self.payload['task_kind'] = task_kind
+                result, events = self.invoke()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                overrides = events[3]['request_overrides']
+                fmt = overrides['text']['format']
+                self.assertEqual(fmt['type'], 'json_schema')
+                self.assertEqual(fmt['name'], schema_name)
+                self.assertIs(fmt['strict'], True)
+                self.assertIs(fmt['schema']['additionalProperties'], False)
+            # Non-OpenAI chat_completions does not force json_schema overrides.
+            self.payload['provider'] = 'openrouter'
+            self.payload['task_kind'] = 'answer'
+            result, events = self.invoke(runtime={
+                'provider': 'openrouter',
+                'api_mode': 'chat_completions',
+                'base_url': 'https://openrouter.ai/api/v1',
+                'source': 'env',
+            })
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIsNone(events[3]['request_overrides'])
+        finally:
+            self.payload = orig
+            (self.native / 'run_agent.py').write_text(orig_agent)
 
     def assert_prelaunch_refusal(self, result, code):
         self.assertEqual(result.returncode, code)

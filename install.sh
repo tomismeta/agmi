@@ -91,6 +91,10 @@ printf '%s\n' "$MATCH" | (cd "$TMP" && eval "$SHA_CHECK")
 tar -xzf "${TMP}/${ARCHIVE}" -C "$TMP" agmi
 mkdir -p "$INSTALL_DIR"
 DEST="${INSTALL_DIR}/agmi"
+if [ -L "$DEST" ]; then
+  printf 'Refusing to install: %s is a symlink (likely a managed agmi install); run "agmi update" instead.\n' "$DEST" >&2
+  exit 1
+fi
 if [ -d "$DEST" ]; then
   printf 'Refusing to install: destination %s is a directory\n' "$DEST" >&2
   exit 1

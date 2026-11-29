@@ -292,7 +292,10 @@ impl PresentationOrder {
                 "incumbent_kept_rules_not_preserved",
             );
         }
-        if require_strict_upgrade && challenger_grade <= incumbent_grade {
+        if require_strict_upgrade
+            && challenger_grade <= incumbent_grade
+            && !(incumbent_grade == 3 && challenger_grade == 3)
+        {
             return (
                 SlotDecision::KeepIncumbent,
                 "incumbent_kept_no_grade_improvement",
@@ -998,6 +1001,37 @@ mod tests {
                 SlotDecision::KeepIncumbent,
                 "incumbent_kept_no_grade_improvement"
             )
+        );
+
+        // At the rubric ceiling (3 vs 3), an explicit non-tie blind Select win promotes a
+        // Sharpen challenger, while ties and regressions still keep the incumbent.
+        let ceiling_win = SelectVerdict {
+            choice: SelectChoice::B,
+            reason_code: SelectReasonCode::ClearerPrecision,
+            grade_a: 3,
+            grade_b: 3,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        };
+        assert_eq!(
+            PresentationOrder::IncumbentFirst.resolve_verdict(ceiling_win, true),
+            (SlotDecision::PromoteChallenger, "clearer_precision")
+        );
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.resolve_verdict(ceiling_win, true),
+            (SlotDecision::KeepIncumbent, "clearer_precision")
+        );
+        let ceiling_tie = SelectVerdict {
+            choice: SelectChoice::Tie,
+            reason_code: SelectReasonCode::TieEquivalent,
+            grade_a: 3,
+            grade_b: 3,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        };
+        assert_eq!(
+            PresentationOrder::IncumbentFirst.resolve_verdict(ceiling_tie, true),
+            (SlotDecision::KeepIncumbent, "incumbent_kept_tie")
         );
 
         // Rule-losing challenger never promotes even with a higher grade.

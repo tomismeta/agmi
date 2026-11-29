@@ -420,9 +420,26 @@ impl PreflightFlight {
                 .saturating_add(u64::from(remaining.subsec_nanos() != 0));
             let policy = self.request.policy_prompt();
             let input = match protocol {
-                NativeProtocol::Hermes => serde_json::to_vec(
-                    &json!({"invocation_id":self.invocation_id,"model":self.model.model,"reasoning":self.model.reasoning,"hermes_api_url":self.model.hermes_api_url,"timeout_seconds":seconds,"policy":policy,"prompt":self.prompt}),
-                )?,
+                NativeProtocol::Hermes => {
+                    let (hermes_provider, hermes_model) = self.model.hermes_selection();
+                    let mut body = json!({
+                        "invocation_id": self.invocation_id,
+                        "task_kind": self.request.task_kind_name(),
+                        "model": hermes_model,
+                        "reasoning": self.model.reasoning,
+                        "hermes_api_url": self.model.hermes_api_url,
+                        "timeout_seconds": seconds,
+                        "policy": policy,
+                        "prompt": self.prompt,
+                    });
+                    if hermes_provider != "openai-codex" {
+                        body["provider"] = json!(hermes_provider);
+                        if self.model.hermes_api_url != crate::config::default_hermes_api_url() {
+                            body["hermes_api_url_explicit"] = json!(true);
+                        }
+                    }
+                    serde_json::to_vec(&body)?
+                }
                 NativeProtocol::Openclaw => encode_openclaw_input(
                     &self.model,
                     self.execution_deadline.unix_millis(),
@@ -598,10 +615,16 @@ impl InferenceFlight {
                 Harness::Hermes => {
                     let result: HermesOutput = serde_json::from_value(value)
                         .map_err(|_| NativeFailure("native_envelope_invalid"))?;
+                    let (expected_provider, expected_model) = p.model.hermes_selection();
+                    let expected_effort = if p.model.reasoning == "none" {
+                        "off"
+                    } else {
+                        p.model.reasoning.as_str()
+                    };
                     ensure!(
-                        result.provider == "openai-codex"
-                            && result.model == p.model.model
-                            && result.reasoning_effort == p.model.reasoning,
+                        result.provider == expected_provider
+                            && result.model == expected_model
+                            && result.reasoning_effort == expected_effort,
                         NativeFailure("native_provenance_mismatch")
                     );
                     ensure!(

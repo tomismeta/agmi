@@ -56,6 +56,7 @@ pub struct SimulateAnswerOptions {
     pub operation_id: i64,
     pub pitch_count: Option<u32>,
     pub max_sharpen_rounds: Option<u32>,
+    pub model: Option<String>,
     pub pitch_model: Option<String>,
     pub sharpen_model: Option<String>,
     pub select_model: Option<String>,
@@ -135,6 +136,7 @@ struct ReconstructedInputs {
     provenance: Value,
     pitch_count: u32,
     max_sharpen_rounds: u32,
+    derived_calls: u32,
     max_calls: u32,
     work_attempt_cap: Option<u32>,
     configured_max_calls_per_run: Option<u32>,
@@ -673,9 +675,17 @@ fn reconstruct_inputs(
             |m| m.to_model_config(base_answer_model),
         );
 
-    let pitch_model = resolve_override_model(&base_pitch, opts.pitch_model.as_deref())?;
-    let sharpen_model = resolve_override_model(&base_sharpen, opts.sharpen_model.as_deref())?;
-    let select_model = resolve_override_model(&base_select, opts.select_model.as_deref())?;
+    let pitch_override = if opts.start_from == StartFrom::Submitted {
+        None
+    } else {
+        opts.pitch_model.as_deref().or(opts.model.as_deref())
+    };
+    let sharpen_override = opts.sharpen_model.as_deref().or(opts.model.as_deref());
+    let select_override = opts.select_model.as_deref().or(opts.model.as_deref());
+
+    let pitch_model = resolve_override_model(&base_pitch, pitch_override)?;
+    let sharpen_model = resolve_override_model(&base_sharpen, sharpen_override)?;
+    let select_model = resolve_override_model(&base_select, select_override)?;
 
     Ok(ReconstructedInputs {
         operation_id: op.id,
@@ -696,6 +706,7 @@ fn reconstruct_inputs(
         provenance,
         pitch_count,
         max_sharpen_rounds,
+        derived_calls,
         max_calls,
         work_attempt_cap,
         configured_max_calls_per_run: configured_cap,
@@ -774,7 +785,24 @@ where
         .max_calls
         .saturating_add(u32::from(comparison_planned));
 
+    let budget_clamped = (inputs.max_calls < inputs.derived_calls).then(|| {
+        json!({
+            "clamped": true,
+            "derived_calls": inputs.derived_calls,
+            "effective_loop_max_calls": inputs.max_calls,
+            "work_attempt_cap": inputs.work_attempt_cap,
+            "configured_max_calls_per_run": inputs.configured_max_calls_per_run,
+            "warning": format!(
+                "Planned AnswerLoop needs {} calls, but current config clamps loop_max_calls to {} (work_attempt_cap={:?}, configured_max_calls_per_run={:?}); later stages will be skipped unless you pass --pitch-count / --max-sharpen-rounds in simulation or raise capabilities.answer.preparation.max_attempts_per_work.",
+                inputs.derived_calls,
+                inputs.max_calls,
+                inputs.work_attempt_cap,
+                inputs.configured_max_calls_per_run
+            ),
+        })
+    });
     let effective_limits = json!({
+        "derived_calls": inputs.derived_calls,
         "loop_max_calls": inputs.max_calls,
         "comparison_select_planned": comparison_planned,
         "planned_total_calls": planned_total_calls,
@@ -803,6 +831,7 @@ where
         "planned_max_calls": planned_total_calls,
         "comparison_select_planned": comparison_planned,
         "effective_limits": effective_limits,
+        "budget_clamped": budget_clamped,
         "budget_override": inputs.budget_override,
         "source_provenance": inputs.provenance,
         "stage_routes": {
@@ -1324,6 +1353,7 @@ where
         "mutates_production_journal": false,
         "historical_payload_status": inputs.payload_status.as_str(),
         "effective_limits": effective_limits,
+        "budget_clamped": budget_clamped,
         "source_provenance": inputs.provenance,
         "stop_reason": stop_reason.as_str(),
         "calls_used": calls_used,
@@ -1357,6 +1387,7 @@ where
         "operation_id": inputs.operation_id,
         "start_from": opts.start_from.as_str(),
         "historical_payload_status": inputs.payload_status.as_str(),
+        "budget_clamped": budget_clamped,
         "source_provenance": inputs.provenance,
         "stop_reason": stop_reason.as_str(),
         "calls_used": calls_used,
@@ -1637,6 +1668,7 @@ mod tests {
                 operation_id: native_id,
                 pitch_count: Some(2),
                 max_sharpen_rounds: Some(1),
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -1676,6 +1708,7 @@ mod tests {
                     operation_id: native_id,
                     pitch_count: Some(2),
                     max_sharpen_rounds: Some(1),
+                    model: None,
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
@@ -1703,6 +1736,7 @@ mod tests {
                 operation_id: loop_id,
                 pitch_count: Some(2),
                 max_sharpen_rounds: Some(1),
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -1765,6 +1799,7 @@ mod tests {
                 operation_id: native_id,
                 pitch_count: None,
                 max_sharpen_rounds: Some(1),
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -1822,6 +1857,7 @@ mod tests {
                     operation_id: loop_id,
                     pitch_count: Some(2),
                     max_sharpen_rounds: Some(1),
+                    model: None,
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
@@ -1849,6 +1885,7 @@ mod tests {
                         operation_id: native_id,
                         pitch_count: Some(2),
                         max_sharpen_rounds: Some(0),
+                        model: None,
                         pitch_model: None,
                         sharpen_model: None,
                         select_model: None,
@@ -1875,6 +1912,7 @@ mod tests {
                     operation_id: native_id,
                     pitch_count: Some(2),
                     max_sharpen_rounds: Some(0),
+                    model: None,
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
@@ -1914,6 +1952,7 @@ mod tests {
                 operation_id: native_id,
                 pitch_count: Some(2),
                 max_sharpen_rounds: Some(1),
+                model: None,
                 pitch_model: Some("omp:openrouter/model-a@high".into()),
                 sharpen_model: None,
                 select_model: Some("hermes:gpt-5@medium".into()),
@@ -1960,6 +1999,7 @@ mod tests {
                         operation_id: native_id,
                         pitch_count: Some(2),
                         max_sharpen_rounds: Some(0),
+                        model: None,
                         pitch_model: None,
                         sharpen_model: None,
                         select_model: None,
@@ -2006,6 +2046,7 @@ mod tests {
                     operation_id: loop_id,
                     pitch_count: Some(2),
                     max_sharpen_rounds: Some(0),
+                    model: None,
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
@@ -2043,6 +2084,7 @@ mod tests {
                         operation_id: op_id,
                         pitch_count: Some(2),
                         max_sharpen_rounds: Some(0),
+                        model: None,
                         pitch_model: None,
                         sharpen_model: None,
                         select_model: None,
@@ -2117,6 +2159,7 @@ mod tests {
                 operation_id: reuse_id,
                 pitch_count: None,
                 max_sharpen_rounds: None,
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -2146,6 +2189,7 @@ mod tests {
                     operation_id: reuse_id,
                     pitch_count: None,
                     max_sharpen_rounds: Some(1),
+                    model: None,
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
@@ -2187,6 +2231,7 @@ mod tests {
                 operation_id: loop_id,
                 pitch_count: None,
                 max_sharpen_rounds: None,
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -2202,6 +2247,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(work_capped_preview["effective_limits"]["loop_max_calls"], 3);
+        assert_eq!(work_capped_preview["budget_clamped"]["clamped"], true);
+        assert_eq!(work_capped_preview["budget_clamped"]["derived_calls"], 5);
+        assert_eq!(
+            work_capped_preview["budget_clamped"]["effective_loop_max_calls"],
+            3
+        );
+        assert!(
+            work_capped_preview["budget_clamped"]["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("max_attempts_per_work"))
+        );
         assert_eq!(
             work_capped_preview["effective_limits"]["run_timeout_seconds"],
             180
@@ -2233,6 +2289,7 @@ mod tests {
                 operation_id: loop_id,
                 pitch_count: None,
                 max_sharpen_rounds: None,
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -2276,6 +2333,7 @@ mod tests {
                 operation_id: loop_id,
                 pitch_count: None,
                 max_sharpen_rounds: None,
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -2300,6 +2358,7 @@ mod tests {
                 operation_id: loop_id,
                 pitch_count: Some(2),
                 max_sharpen_rounds: Some(1),
+                model: None,
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
@@ -2315,9 +2374,83 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(override_preview["loop_max_calls"], 5);
+        assert!(override_preview["budget_clamped"].is_null());
         assert_eq!(
             override_preview["budget_override"]["configured_max_calls_per_run"],
             3
+        );
+
+        // --model shorthand overrides all 3 stages, lets stage-specific overrides win,
+        // and remains legal with --start-from submitted (applying to sharpen + select only).
+        let shorthand_preview = simulate_answer_with_runner(
+            &config_path,
+            &config,
+            &SimulateAnswerOptions {
+                operation_id: loop_id,
+                pitch_count: None,
+                max_sharpen_rounds: None,
+                model: Some("hermes:xai-oauth/grok-4.7@high".into()),
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: Some("hermes:gpt-6.1-terra@medium".into()),
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            shorthand_preview["stage_routes"]["pitch"]["model"],
+            "xai-oauth/grok-4.7"
+        );
+        assert_eq!(
+            shorthand_preview["stage_routes"]["sharpen"]["model"],
+            "xai-oauth/grok-4.7"
+        );
+        assert_eq!(
+            shorthand_preview["stage_routes"]["select"]["model"],
+            "gpt-6.1-terra"
+        );
+        assert_eq!(
+            shorthand_preview["stage_routes"]["select"]["reasoning"],
+            "medium"
+        );
+
+        let submitted_shorthand = simulate_answer_with_runner(
+            &config_path,
+            &config,
+            &SimulateAnswerOptions {
+                operation_id: loop_id,
+                pitch_count: None,
+                max_sharpen_rounds: Some(1),
+                model: Some("hermes:xai-oauth/grok-4.7@high".into()),
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Submitted,
+                output: None,
+                confirm: false,
+            },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert!(submitted_shorthand["stage_routes"]["pitch"].is_null());
+        assert_eq!(
+            submitted_shorthand["stage_routes"]["sharpen"]["model"],
+            "xai-oauth/grok-4.7"
+        );
+        assert_eq!(
+            submitted_shorthand["stage_routes"]["select"]["model"],
+            "xai-oauth/grok-4.7"
         );
     }
 }

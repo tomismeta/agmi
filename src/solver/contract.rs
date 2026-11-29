@@ -97,9 +97,18 @@ impl NativeRequest {
             }
         }
     }
+    pub(crate) fn task_kind_name(&self) -> &'static str {
+        match self {
+            Self::Answer(_) => "answer",
+            Self::Grade(_) => "judge",
+            Self::Sharpen(_) => "sharpen",
+            Self::Select(_) => "select",
+        }
+    }
     pub(crate) fn policy_prompt(&self) -> &'static str {
         match self {
-            Self::Answer(_) | Self::Grade(_) => SECURITY_AND_OUTPUT,
+            Self::Answer(_) => ANSWER_SECURITY_AND_OUTPUT,
+            Self::Grade(_) => JUDGE_SECURITY_AND_OUTPUT,
             Self::Sharpen(_) => SHARPEN_SECURITY_AND_OUTPUT,
             Self::Select(_) => SELECT_SECURITY_AND_OUTPUT,
         }
@@ -143,7 +152,7 @@ impl ModelSelection {
     pub fn new(model: &ModelConfig) -> Result<Self> {
         const INVALID_SETUP: SolverNotStarted = SolverNotStarted("invalid_solver_setup");
         let (provider, name) = match model.harness {
-            Harness::Hermes => ("openai-codex", model.model.as_str()),
+            Harness::Hermes => model.hermes_selection(),
             Harness::Openclaw => model.model.split_once('/').context(INVALID_SETUP)?,
             Harness::Omp => model.omp_selection().map_err(|_| INVALID_SETUP)?,
         };
@@ -163,7 +172,7 @@ impl ModelSelection {
             INVALID_SETUP
         );
         ensure!(
-            model.harness != Harness::Openclaw || (provider == "openai" && !name.contains('/')),
+            model.harness != Harness::Openclaw || (!provider.is_empty() && !name.is_empty()),
             INVALID_SETUP
         );
         ensure!(
@@ -208,10 +217,10 @@ impl ModelSelection {
         ModelConfig {
             harness: self.harness,
             executable: self.native_route.clone(),
-            model: if matches!(self.harness, Harness::Openclaw | Harness::Omp) {
-                format!("{}/{}", self.provider, self.model)
-            } else {
-                self.model.clone()
+            model: match self.harness {
+                Harness::Openclaw | Harness::Omp => format!("{}/{}", self.provider, self.model),
+                Harness::Hermes if self.provider == "openai-codex" => self.model.clone(),
+                Harness::Hermes => format!("{}/{}", self.provider, self.model),
             },
             reasoning: self.reasoning_effort.clone(),
             hermes_api_url: self.hermes_api_url.clone(),

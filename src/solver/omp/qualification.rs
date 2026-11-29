@@ -12,7 +12,9 @@ mod probe;
 const UNAVAILABLE: SolverNotStarted = SolverNotStarted("native_qualification_unavailable");
 const FAILED: SolverNotStarted = SolverNotStarted("native_qualification_failed");
 const MAX_IMAGE: u64 = 512 * 1024 * 1024;
+const MAX_MODELS_DB: u64 = 64 * 1024 * 1024;
 const STOCK_ENDPOINT: &str = "https://opencode.ai/inference/go/v1";
+const STOCK_ANTHROPIC_ENDPOINT: &str = "https://opencode.ai/inference/go";
 #[cfg(feature = "omp-go-fixture")]
 const FIXTURE_KEY: &str = "agmi-loopback-fixture";
 
@@ -65,6 +67,138 @@ struct Scope {
     home: PathBuf,
     files: Inventory,
     endpoint: Cow<'static, str>,
+    catalog_digest: Option<String>,
+}
+
+fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
+    let db_path = home.join(".omp/agent/models.db");
+    let meta = match std::fs::symlink_metadata(&db_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_MODELS_DB => m,
+        Ok(_) => return Err(UNAVAILABLE.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNAVAILABLE.into()),
+    };
+    let _ = meta;
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match rusqlite::Connection::open_with_flags(&db_path, flags) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let mut stmt = match conn.prepare(
+        "SELECT provider_id, materialization_policy, models_hash, models \
+         FROM model_cache \
+         WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%' \
+         ORDER BY provider_id, materialization_policy",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let mut hasher = Sha256::new();
+    let mut rows = match stmt.query([]) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let mut count = 0u64;
+    while let Ok(Some(row)) = rows.next() {
+        for idx in 0..4 {
+            let val: String = row.get(idx).unwrap_or_default();
+            hasher.update((val.len() as u64).to_le_bytes());
+            hasher.update(val.as_bytes());
+        }
+        count += 1;
+    }
+    hasher.update(count.to_le_bytes());
+    Ok(Some(format!("{:x}", hasher.finalize())))
+}
+
+/// Copy ONLY `opencode-go` catalog metadata rows from `~/.omp/agent/models.db`
+/// into the isolated qualification sandbox. Zero credentials or third-party
+/// provider rows enter the sandbox.
+fn snapshot_omp_models_db(src: &Path, dst: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(src) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_MODELS_DB => m,
+        Ok(_) => return Err(UNAVAILABLE.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(UNAVAILABLE.into()),
+    };
+    let _ = meta;
+    let src_flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(src_conn) = rusqlite::Connection::open_with_flags(src, src_flags) else {
+        return Ok(());
+    };
+    let _ = src_conn.busy_timeout(std::time::Duration::from_secs(2));
+    let mut ddl_stmt = src_conn.prepare(
+        "SELECT type, name, sql FROM sqlite_master \
+         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+         ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name",
+    )?;
+    let ddl_rows: Vec<(String, String, String)> = ddl_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !ddl_rows
+        .iter()
+        .any(|(kind, name, _)| kind == "table" && name == "model_cache")
+    {
+        return Ok(());
+    }
+    let dst_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let dst_conn = rusqlite::Connection::open_with_flags(dst, dst_flags)?;
+    let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+    dst_conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;")?;
+    let mut copied_tables = Vec::new();
+    for (kind, name, sql) in &ddl_rows {
+        if kind == "table" {
+            dst_conn.execute_batch(sql)?;
+            copied_tables.push(name.as_str());
+        }
+    }
+    for table in copied_tables {
+        let quoted = table.replace('"', "\"\"");
+        let mut col_stmt = src_conn.prepare(&format!("PRAGMA table_info(\"{quoted}\")"))?;
+        let cols: Vec<String> = col_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "provider_id") {
+            continue;
+        }
+        let col_list = cols
+            .iter()
+            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = (1..=cols.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let select_sql = format!(
+            "SELECT {col_list} FROM \"{quoted}\" \
+             WHERE provider_id = 'opencode-go' OR provider_id LIKE 'opencode-go:%'"
+        );
+        let insert_sql = format!("INSERT INTO \"{quoted}\" ({col_list}) VALUES ({placeholders})");
+        let mut sel = src_conn.prepare(&select_sql)?;
+        let mut ins = dst_conn.prepare(&insert_sql)?;
+        let mut rows = sel.query([])?;
+        while let Some(row) = rows.next()? {
+            let values: Vec<rusqlite::types::Value> = (0..cols.len())
+                .map(|i| row.get(i))
+                .collect::<std::result::Result<Vec<_>, _>>(
+            )?;
+            ins.execute(rusqlite::params_from_iter(values.iter()))?;
+        }
+    }
+    for (kind, _, sql) in &ddl_rows {
+        if kind != "table" {
+            let _ = dst_conn.execute_batch(sql);
+        }
+    }
+    drop(dst_conn);
+    let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 impl Scope {
@@ -87,10 +221,12 @@ impl Scope {
             UNAVAILABLE
         );
         let (files, endpoint) = Self::inventory(&home)?;
+        let catalog_digest = opencode_go_catalog_digest(&home)?;
         Ok(Self {
             home,
             files,
             endpoint,
+            catalog_digest,
         })
     }
 
@@ -141,8 +277,11 @@ impl Scope {
 
     fn verify(&self) -> Result<()> {
         let (files, endpoint) = Self::inventory(&self.home)?;
+        let catalog_digest = opencode_go_catalog_digest(&self.home)?;
         ensure!(
-            files == self.files && endpoint == self.endpoint,
+            files == self.files
+                && endpoint == self.endpoint
+                && catalog_digest == self.catalog_digest,
             UNAVAILABLE
         );
         Ok(())
@@ -461,6 +600,7 @@ pub(in crate::solver) async fn qualify(
     ] {
         let Some(digest) = run_probe(
             &image.executable,
+            &scope.home,
             provider,
             name,
             &model.reasoning,
@@ -696,6 +836,7 @@ async fn validate_settings(
 
 async fn run_probe(
     executable: &Path,
+    scope_home: &Path,
     provider: &str,
     name: &str,
     effort: &str,
@@ -739,6 +880,10 @@ async fn run_probe(
     #[cfg(not(feature = "omp-go-fixture"))]
     let mode = GoMode::StockProbe;
     if mode == GoMode::StockProbe {
+        snapshot_omp_models_db(
+            &scope_home.join(".omp/agent/models.db"),
+            &agent.join("models.db"),
+        )?;
         private_file(
             &scratch.0.join("omp-probe-response.json"),
             &serde_json::to_vec(&probe::response(case, name, effort)?)?,
@@ -830,7 +975,10 @@ async fn run_probe(
             );
         }
         probe::Case::RejectEffort => ensure!(
-            returned.is_err_and(|e| failure_code(&e) == "native_api_unsupported"),
+            returned.is_err_and(|e| matches!(
+                failure_code(&e),
+                "native_api_unsupported" | "native_stream_failed"
+            )),
             FAILED
         ),
         probe::Case::RejectServedModel => ensure!(
@@ -843,9 +991,11 @@ async fn run_probe(
 
 pub(super) fn verify_descriptor(entry: &Value, endpoint: &str) -> Result<String> {
     ensure!(
-        entry["route_url"]
-            .as_str()
-            .is_some_and(|url| url.trim_end_matches('/') == endpoint),
+        entry["route_url"].as_str().is_some_and(|url| {
+            let trimmed = url.trim_end_matches('/');
+            trimmed == endpoint
+                || (endpoint == STOCK_ENDPOINT && trimmed == STOCK_ANTHROPIC_ENDPOINT)
+        }),
         FAILED
     );
     let digest = entry["route_digest"].as_str().context(FAILED)?;
@@ -949,5 +1099,113 @@ mod tests {
 
         sweep_orphaned_snapshots(root.path());
         assert!(!active.exists(), "released snapshot should be swept");
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_omp_models_db_filters_to_opencode_go_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let agent = home.join(".omp/agent");
+        std::fs::create_dir_all(&agent)?;
+        let src = agent.join("models.db");
+        let dst = dir.path().join("sandbox-models.db");
+        {
+            let conn = rusqlite::Connection::open(&src)?;
+            conn.execute_batch(
+                "CREATE TABLE model_cache (
+                    provider_id TEXT NOT NULL,
+                    materialization_policy TEXT NOT NULL DEFAULT '',
+                    models_hash TEXT NOT NULL DEFAULT '',
+                    models TEXT NOT NULL,
+                    PRIMARY KEY (provider_id, materialization_policy)
+                );
+                CREATE TABLE model_cache_freshness (
+                    provider_id TEXT NOT NULL,
+                    materialization_policy TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (provider_id, materialization_policy)
+                );
+                INSERT INTO model_cache VALUES ('opencode-go:v3', 'app-19.1.1', 'h1', '[{\"id\":\"hy4-flash-free\"}]');
+                INSERT INTO model_cache VALUES ('opencode-go', 'app-19.1.1', 'h2', '[{\"id\":\"beam-free\"}]');
+                INSERT INTO model_cache VALUES ('openrouter:v3', 'app-19.1.1', 'h3', '[{\"id\":\"secret-custom\"}]');
+                INSERT INTO model_cache_freshness VALUES ('opencode-go:v3', 'app-19.1.1', 100);
+                INSERT INTO model_cache_freshness VALUES ('openai', 'app-19.1.1', 200);",
+            )?;
+        }
+        let d1 = opencode_go_catalog_digest(home)?;
+        assert!(d1.is_some());
+
+        snapshot_omp_models_db(&src, &dst)?;
+        let dst_conn = rusqlite::Connection::open(&dst)?;
+        let providers: Vec<String> = dst_conn
+            .prepare("SELECT provider_id FROM model_cache ORDER BY provider_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(providers, vec!["opencode-go", "opencode-go:v3"]);
+        let fresh: Vec<String> = dst_conn
+            .prepare("SELECT provider_id FROM model_cache_freshness ORDER BY provider_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(fresh, vec!["opencode-go:v3"]);
+
+        // Updating a non-opencode-go provider does not perturb the catalog digest.
+        {
+            let conn = rusqlite::Connection::open(&src)?;
+            conn.execute(
+                "UPDATE model_cache SET models = '[{\"id\":\"other\"}]' WHERE provider_id = 'openrouter:v3'",
+                [],
+            )?;
+        }
+        assert_eq!(opencode_go_catalog_digest(home)?, d1);
+
+        // Updating opencode-go rows invalidates the catalog digest.
+        {
+            let conn = rusqlite::Connection::open(&src)?;
+            conn.execute(
+                "UPDATE model_cache SET models = '[{\"id\":\"hungerg-free\"}]' WHERE provider_id = 'opencode-go:v3'",
+                [],
+            )?;
+        }
+        assert_ne!(opencode_go_catalog_digest(home)?, d1);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_descriptor_accepts_stock_and_anthropic_go_endpoints() {
+        let digest = "a".repeat(64);
+        assert!(
+            verify_descriptor(
+                &json!({"route_url": STOCK_ENDPOINT, "route_digest": digest}),
+                STOCK_ENDPOINT
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_descriptor(
+                &json!({"route_url": STOCK_ANTHROPIC_ENDPOINT, "route_digest": digest}),
+                STOCK_ENDPOINT
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_descriptor(
+                &json!({"route_url": "https://evil.invalid/go", "route_digest": digest}),
+                STOCK_ENDPOINT
+            )
+            .is_err()
+        );
+        // Loopback fixture endpoint does not accept the stock anthropic URL.
+        assert!(
+            verify_descriptor(
+                &json!({"route_url": STOCK_ANTHROPIC_ENDPOINT, "route_digest": digest}),
+                "http://127.0.0.1:4321/v1"
+            )
+            .is_err()
+        );
     }
 }

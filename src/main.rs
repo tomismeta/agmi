@@ -323,6 +323,9 @@ enum SimulateCommand {
         /// Override maximum Sharpen+Select rounds (0..=6).
         #[arg(long, value_parser = clap::value_parser!(u32).range(0..=6))]
         max_sharpen_rounds: Option<u32>,
+        /// Shorthand override for all stage model routes (e.g. model or harness:model@reasoning).
+        #[arg(long)]
+        model: Option<String>,
         /// Override Pitch model route (e.g. model or harness:model@reasoning).
         #[arg(long)]
         pitch_model: Option<String>,
@@ -1560,6 +1563,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     operation,
                     pitch_count,
                     max_sharpen_rounds,
+                    model,
                     pitch_model,
                     sharpen_model,
                     select_model,
@@ -1579,6 +1583,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     operation_id: *operation,
                     pitch_count: *pitch_count,
                     max_sharpen_rounds: *max_sharpen_rounds,
+                    model: model.clone(),
                     pitch_model: pitch_model.clone(),
                     sharpen_model: sharpen_model.clone(),
                     select_model: select_model.clone(),

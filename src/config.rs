@@ -316,7 +316,35 @@ pub(crate) enum OmpSelectionError {
     ToolEnabled,
 }
 
+const HERMES_EXPLICIT_PROVIDERS: &[&str] = &[
+    "openai-codex",
+    "xai-oauth",
+    "opencode-go",
+    "opencode-zen",
+    "openrouter",
+    "nous",
+    "xai",
+    "anthropic",
+    "google",
+    "copilot",
+];
+
 impl ModelConfig {
+    /// Resolve `(provider, model)` for the Hermes harness.
+    /// Bare model IDs (and legacy fixture IDs like `openai/test`) default to `openai-codex`;
+    /// explicit `provider/model` routes (e.g. `xai-oauth/grok-4.7`, `opencode-go/beam-free`)
+    /// select the named Hermes runtime provider.
+    pub(crate) fn hermes_selection(&self) -> (&str, &str) {
+        if let Some((provider, model)) = self.model.split_once('/')
+            && !model.is_empty()
+            && HERMES_EXPLICIT_PROVIDERS.contains(&provider)
+        {
+            (provider, model)
+        } else {
+            ("openai-codex", self.model.as_str())
+        }
+    }
+
     /// Validate local syntax only. The installed omp runtime owns catalog lookup, model-specific
     /// effort support and authentication. Split only the provider prefix; IDs may be namespaced.
     pub(crate) fn omp_selection(&self) -> std::result::Result<(&str, &str), OmpSelectionError> {
