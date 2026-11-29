@@ -531,7 +531,7 @@ export default async function (pi: ExtensionAPI) {
   let loopbackGo = false;
   let syntheticGo = false;
   type ProbeReply = { status: 200 | 400; mime: "text/event-stream" | "application/json"; body: string };
-  let probeResponse: (ProbeReply & { by_api?: Record<string, ProbeReply> }) | undefined;
+  let probeResponse: (ProbeReply & { by_api?: Record<string, ProbeReply | undefined> }) | undefined;
   let settings!: Awaited<ReturnType<typeof Settings.loadReadOnly>>;
   let startupError: string | undefined;
   try {
@@ -539,13 +539,20 @@ export default async function (pi: ExtensionAPI) {
     stockProbe = boot.go_mode === "stock_probe";
     loopbackGo = boot.go_mode === "probe" || boot.go_mode === "fixture";
     syntheticGo = stockProbe || loopbackGo;
-    const probeReplySchema = z.object({
+    const probeReplyShape = {
       status: z.union([z.literal(200), z.literal(400)]),
       mime: z.enum(["text/event-stream", "application/json"]),
       body: z.string().max(16 * 1024),
-    }).strict();
-    probeResponse = stockProbe ? probeReplySchema.extend({
-      by_api: z.record(z.string(), probeReplySchema).optional(),
+    };
+    const probeReplySchema = z.object(probeReplyShape).strict();
+    probeResponse = stockProbe ? z.object({
+      ...probeReplyShape,
+      by_api: z.object({
+        "openai-completions": probeReplySchema.optional(),
+        "openai-responses": probeReplySchema.optional(),
+        "anthropic-messages": probeReplySchema.optional(),
+        "google-generative-ai": probeReplySchema.optional(),
+      }).strict().optional(),
     }).strict().parse(JSON.parse(await readFile(new URL("./omp-probe-response.json", import.meta.url), "utf8"))) : undefined;
     settings = await Settings.loadReadOnly({ cwd: boot.provider_discovery_cwd, agentDir: getAgentDir() });
     if (!stockGo) {
