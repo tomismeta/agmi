@@ -109,6 +109,9 @@ fn opencode_go_catalog_digest(home: &Path) -> Result<Option<String>> {
         }
         count += 1;
     }
+    if count == 0 {
+        return Ok(None);
+    }
     hasher.update(count.to_le_bytes());
     Ok(Some(format!("{:x}", hasher.finalize())))
 }
@@ -277,11 +280,13 @@ impl Scope {
 
     fn verify(&self) -> Result<()> {
         let (files, endpoint) = Self::inventory(&self.home)?;
-        let catalog_digest = opencode_go_catalog_digest(&self.home)?;
+        // Live `omp` opens/creates/refreshes its own `~/.omp/agent/models.db`
+        // SQLite cache during startup. Route integrity for the dispatched model
+        // is still pinned by `route_digest == self.model_digest` in
+        // `verify_before_dispatch`, while `catalog_digest` invalidates CACHE
+        // entries between invocations.
         ensure!(
-            files == self.files
-                && endpoint == self.endpoint
-                && catalog_digest == self.catalog_digest,
+            files == self.files && endpoint == self.endpoint,
             UNAVAILABLE
         );
         Ok(())
