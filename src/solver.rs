@@ -886,10 +886,6 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o002 != 0 {
-            return false;
-        }
         std::ffi::CString::new(path.as_os_str().as_bytes())
             .is_ok_and(|cstr| unsafe { libc::access(cstr.as_ptr(), libc::X_OK) == 0 })
     }
@@ -2654,7 +2650,7 @@ invocation=${invocation%%\"*}
 
     #[cfg(unix)]
     #[test]
-    fn resolve_executable_enforces_mode_and_ignores_empty_or_relative_path_entries() {
+    fn resolve_executable_enforces_exec_bit_and_ignores_empty_or_relative_path_entries() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = tempfile::tempdir().unwrap();
         let make = |name: &str, mode: u32| {
@@ -2664,17 +2660,14 @@ invocation=${invocation%%\"*}
             p
         };
         let non_exec = make("non-exec", 0o600);
-        let world_writable = make("world-writable", 0o777);
-        let world_writable_group_rx = make("world-writable-rx", 0o757);
         let valid_owner = make("valid-owner", 0o700);
         let valid_rx = make("valid-rx", 0o755);
-        let symlink_bad = dir.path().join("link-bad");
-        symlink(&world_writable, &symlink_bad).unwrap();
+        let symlink_non_exec = dir.path().join("link-non-exec");
+        symlink(&non_exec, &symlink_non_exec).unwrap();
 
         assert!(resolve_executable_in_path(&non_exec, None).is_err());
-        assert!(resolve_executable_in_path(&world_writable, None).is_err());
-        assert!(resolve_executable_in_path(&world_writable_group_rx, None).is_err());
-        assert!(resolve_executable_in_path(&symlink_bad, None).is_err());
+        assert!(resolve_executable_in_path(&symlink_non_exec, None).is_err());
+        assert!(resolve_executable_in_path(dir.path(), None).is_err());
         assert_eq!(
             resolve_executable_in_path(&valid_owner, None).unwrap(),
             std::fs::canonicalize(&valid_owner).unwrap()

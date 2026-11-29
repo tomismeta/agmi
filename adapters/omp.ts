@@ -981,7 +981,7 @@ export default async function (pi: ExtensionAPI) {
         }
         const stream = streamSimple(model, context, {
           ...options,
-          ...(stockGo ? { transport: "sse" as const } : {}),
+          ...(stockGo || isResponsesApi(model.api) ? { transport: "sse" as const } : {}),
           apiKey: loopbackGo ? syntheticKey : ctx.modelRegistry.resolver(model, boot.invocation_id),
           fetch: goPostUrl ? (url, init) => {
             if (requestFailure) throw requestFailure;
