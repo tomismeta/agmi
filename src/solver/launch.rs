@@ -43,8 +43,8 @@ pub(crate) enum PreflightCompletion {
     Finished(NativeCompletion),
 }
 pub(crate) enum InferenceStart {
-    Started(InferenceFlight),
-    Finished(NativeCompletion),
+    Started(Box<InferenceFlight>),
+    Finished(Box<NativeCompletion>),
 }
 pub(crate) struct PreflightFlight {
     child: Option<OwnedChild>,
@@ -545,10 +545,10 @@ impl PendingLaunch {
             || deadline.at != self.deadline.at
             || deadline.unix_seconds != self.deadline.unix_seconds
         {
-            return InferenceStart::Finished(failed(
+            return InferenceStart::Finished(Box::new(failed(
                 SolverNotStarted("model_deadline_exceeded").into(),
                 facts,
-            ));
+            )));
         }
         let spawned = if self.model.harness == Harness::Omp {
             self.omp_qualification
@@ -569,12 +569,12 @@ impl PendingLaunch {
             spawn_native(&self.executable, &self.args, &self.scratch.0)
         };
         match spawned {
-            Ok(child) => InferenceStart::Started(InferenceFlight {
+            Ok(child) => InferenceStart::Started(Box::new(InferenceFlight {
                 child,
                 pending: self,
                 spawned_at: now(),
-            }),
-            Err(error) => InferenceStart::Finished(failed(error, facts)),
+            })),
+            Err(error) => InferenceStart::Finished(Box::new(failed(error, facts))),
         }
     }
     pub fn preflight_started_at(&self) -> i64 {

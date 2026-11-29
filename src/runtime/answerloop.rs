@@ -1033,7 +1033,7 @@ impl AnswerLoopSlot {
             InferenceStart::Finished(comp) => {
                 drop(lane);
                 drop(account);
-                Self::capture_slot(host, run, &slot, comp)?;
+                Self::capture_slot(host, run, &slot, *comp)?;
                 self.clear_if_closed(host)?;
             }
         }

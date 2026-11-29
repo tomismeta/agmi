@@ -1268,7 +1268,7 @@ pub(crate) mod tests {
         let deadline = pending.execution_deadline();
         let completion = match pending.start(deadline) {
             InferenceStart::Started(flight) => flight.collect().await,
-            InferenceStart::Finished(completion) => completion,
+            InferenceStart::Finished(completion) => *completion,
         };
         completion_result(completion)
     }

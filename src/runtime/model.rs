@@ -434,7 +434,7 @@ impl ModelSlot {
             InferenceStart::Finished(completion) => {
                 drop(lane);
                 drop(account);
-                Self::capture(host, &work, completion)?;
+                Self::capture(host, &work, *completion)?;
             }
         }
         Ok(())

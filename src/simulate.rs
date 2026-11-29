@@ -765,7 +765,7 @@ async fn execute_native_slot(
     let deadline = pending.execution_deadline();
     let flight = match pending.start(deadline) {
         InferenceStart::Started(flight) => flight,
-        InferenceStart::Finished(done) => return Ok(done),
+        InferenceStart::Finished(done) => return Ok(*done),
     };
     Ok(flight.receive().await.finish())
 }
