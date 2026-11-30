@@ -231,7 +231,8 @@ pub(super) fn spawn(executable: &Path, scratch: &Path, route: &OmpConfig) -> Res
     write_readonly_scratch_file(&overlay, OVERLAY_YAML).map_err(|_| invalid_setup())?;
 
     let mut cmd = Command::new(executable);
-    let safe_path = sanitized_child_path(std::env::var_os("PATH").as_deref());
+    let safe_path =
+        sanitized_child_path(std::env::var_os("PATH").as_deref()).map_err(|_| invalid_setup())?;
     cmd.args(["auth-gateway", "stdio"])
         .current_dir(cwd)
         .env_clear()
@@ -986,48 +987,71 @@ mod tests {
     fn broker_account_pool_file_stages_exact_0400_copy_and_rejects_unsafe_inputs() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fresh_scratch = || {
+            let scratch = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            scratch
+        };
 
         let good = dir.path().join("pool.json");
         let payload = br#"{"openai-codex":["acct-1"]}"#;
         std::fs::write(&good, payload).unwrap();
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let staged = stage_broker_pool_file(good.as_os_str(), scratch.path()).unwrap();
-        assert_eq!(staged, scratch.path().join("omp-account-pool.json"));
+        let good_scratch = fresh_scratch();
+        let staged = stage_broker_pool_file(good.as_os_str(), good_scratch.path()).unwrap();
+        assert_eq!(staged, good_scratch.path().join("omp-account-pool.json"));
         assert_eq!(std::fs::read(&staged).unwrap(), payload);
         assert_eq!(
             std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
             0o400
         );
 
+        let assert_rejected = |path: &Path| {
+            let scratch = fresh_scratch();
+            assert!(
+                stage_broker_pool_file(path.as_os_str(), scratch.path()).is_err(),
+                "expected broker pool rejection for {}",
+                path.display()
+            );
+            assert!(
+                !scratch.path().join("omp-account-pool.json").exists(),
+                "rejected broker pool must not create scratch copy"
+            );
+        };
+
         // World/group-readable 0o644 must fail closed (strictly private 0o077 == 0).
         let world_readable = dir.path().join("pool-644.json");
         std::fs::write(&world_readable, payload).unwrap();
         std::fs::set_permissions(&world_readable, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(stage_broker_pool_file(world_readable.as_os_str(), scratch.path()).is_err());
+        assert_rejected(&world_readable);
 
         // Trailing-space pathname (which omp trims!) must be rejected before open.
         let spaced = dir.path().join("pool.json ");
         std::fs::write(&spaced, br#"{"openai-codex":["acct-2"]}"#).unwrap();
         std::fs::set_permissions(&spaced, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(stage_broker_pool_file(spaced.as_os_str(), scratch.path()).is_err());
+        assert_rejected(&spaced);
 
-        // Non-object JSON, oversized (>256 KiB), and symlink must all fail closed.
+        // Non-object JSON, oversized (>256 KiB), symlink, and writerless FIFO must all fail closed.
         let array_json = dir.path().join("array.json");
         std::fs::write(&array_json, r#"["acct-1"]"#).unwrap();
         std::fs::set_permissions(&array_json, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(stage_broker_pool_file(array_json.as_os_str(), scratch.path()).is_err());
+        assert_rejected(&array_json);
 
         let huge = dir.path().join("huge.json");
         std::fs::write(&huge, format!("{{\"k\":\"{}\"}}", "x".repeat(256 * 1024))).unwrap();
         std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(stage_broker_pool_file(huge.as_os_str(), scratch.path()).is_err());
+        assert_rejected(&huge);
 
         let symlink = dir.path().join("pool-link.json");
         std::os::unix::fs::symlink(&good, &symlink).unwrap();
-        assert!(stage_broker_pool_file(symlink.as_os_str(), scratch.path()).is_err());
+        assert_rejected(&symlink);
+
+        let fifo = dir.path().join("pool.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_rejected(&fifo);
     }
 
     #[tokio::test]

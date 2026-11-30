@@ -1251,12 +1251,15 @@ fn resolve_executable(path: &Path) -> Result<PathBuf> {
     resolve_executable_in_path(path, std::env::var_os("PATH").as_deref())
 }
 
-/// Filter a raw `PATH` value down to clean-absolute directories whose entire
-/// traversal chain is verified AND whose final directory is non-writable (never
-/// sticky `/tmp` or traversal-only ancestors). Never falls back to unchecked
-/// defaults; prevents `#!/usr/bin/env ...` child launchers from resolving an
-/// interpreter from an unsafe search directory.
-pub(super) fn sanitized_child_path(raw: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+/// Filter a raw `PATH` value down to clean-absolute, `join_paths`-encodable
+/// directories whose entire traversal chain is verified AND whose final directory
+/// is non-writable (never sticky `/tmp` or traversal-only ancestors). Never emits
+/// an empty `PATH` or falls back to unchecked defaults: if no verified, encodable
+/// directory survives, returns an error so the caller refuses solver setup.
+fn sanitized_child_path_with_fallback(
+    raw: Option<&std::ffi::OsStr>,
+    fallbacks: &[PathBuf],
+) -> Result<std::ffi::OsString> {
     #[cfg(unix)]
     let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
     let collect_trusted = |candidates: Vec<PathBuf>| -> Vec<PathBuf> {
@@ -1278,12 +1281,15 @@ pub(super) fn sanitized_child_path(raw: Option<&std::ffi::OsStr>) -> std::ffi::O
                         euid,
                         unmapped_root,
                     )
+                    && std::env::join_paths([&resolved]).is_ok()
                 {
                     trusted.push(resolved);
                 }
             }
             #[cfg(not(unix))]
-            if std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            if std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir())
+                && std::env::join_paths([&dir]).is_ok()
+            {
                 trusted.push(dir);
             }
         }
@@ -1294,15 +1300,26 @@ pub(super) fn sanitized_child_path(raw: Option<&std::ffi::OsStr>) -> std::ffi::O
         .map(|source| collect_trusted(std::env::split_paths(source).collect()))
         .unwrap_or_default();
     if trusted.is_empty() {
-        trusted = collect_trusted(vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        trusted = collect_trusted(fallbacks.to_vec());
     }
-    std::env::join_paths(trusted).unwrap_or_default()
+    ensure!(
+        !trusted.is_empty(),
+        "no trusted, encodable child PATH directories"
+    );
+    let joined = std::env::join_paths(&trusted).context("child PATH is not encodable")?;
+    ensure!(!joined.is_empty(), "child PATH is empty");
+    Ok(joined)
+}
+
+pub(super) fn sanitized_child_path(raw: Option<&std::ffi::OsStr>) -> Result<std::ffi::OsString> {
+    sanitized_child_path_with_fallback(raw, &[PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
 }
 
 /// Open a sensitive private file (e.g. `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE`) once
-/// with `O_NOFOLLOW`, verify strict private permissions (`0o077 == 0`) and owner
-/// trust on that exact descriptor via `fstat`, and bounded-read at most
-/// `max_bytes` without allocating unbounded memory.
+/// with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (so a writerless FIFO cannot stall
+/// admission), verify regular file type, owner trust, strict private permissions
+/// (`0o077 == 0`), and `metadata.len() <= max_bytes` on that exact descriptor
+/// BEFORE allocating, then bounded-read at most `max_bytes` in case the file grows.
 pub(super) fn read_trusted_private_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     use std::io::Read;
     let path_str = path.to_str().context("untrusted file path")?;
@@ -1325,14 +1342,15 @@ pub(super) fn read_trusted_private_file_bounded(path: &Path, max_bytes: usize) -
         let leaf = resolved_parent.join(file_name);
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(&leaf)
             .context("untrusted file path")?;
         let meta = file.metadata().context("untrusted file path")?;
         ensure!(
             meta.file_type().is_file()
                 && is_trusted_owner_for_path(&leaf, meta.uid(), euid, unmapped_root)
-                && (meta.mode() & 0o077) == 0,
+                && (meta.mode() & 0o077) == 0
+                && meta.len() <= max_bytes as u64,
             "untrusted file path"
         );
         file
@@ -1340,8 +1358,17 @@ pub(super) fn read_trusted_private_file_bounded(path: &Path, max_bytes: usize) -
     #[cfg(not(unix))]
     let file = {
         let meta = std::fs::symlink_metadata(path).context("untrusted file path")?;
-        ensure!(meta.file_type().is_file(), "untrusted file path");
-        std::fs::File::open(path).context("untrusted file path")?
+        ensure!(
+            meta.file_type().is_file() && meta.len() <= max_bytes as u64,
+            "untrusted file path"
+        );
+        let file = std::fs::File::open(path).context("untrusted file path")?;
+        let opened_meta = file.metadata().context("untrusted file path")?;
+        ensure!(
+            opened_meta.file_type().is_file() && opened_meta.len() <= max_bytes as u64,
+            "untrusted file path"
+        );
+        file
     };
     let mut bytes = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
@@ -1536,6 +1563,8 @@ fn spawn_native(
     }
     #[cfg(not(unix))]
     let _ = arg0;
+    let safe_path = sanitized_child_path(std::env::var_os("PATH").as_deref())
+        .map_err(|error| error.context(SolverNotStarted("invalid_solver_setup")))?;
     command
         .args(args)
         .current_dir(cwd)
@@ -1545,10 +1574,7 @@ fn spawn_native(
             "HOME",
             dirs::home_dir().context("native harness home unavailable")?,
         )
-        .env(
-            "PATH",
-            sanitized_child_path(std::env::var_os("PATH").as_deref()),
-        )
+        .env("PATH", safe_path)
         .env("LANG", "C.UTF-8")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("HERMES_SAFE_MODE", "1")
@@ -3510,33 +3536,48 @@ invocation=${invocation%%\"*}
         let bogus_euid = euid.wrapping_add(1).max(1);
         assert!(validate_symlink_chain(&dir_link.join("sh"), bogus_euid, None).is_err());
 
-        // Child PATH sanitization strips relative, sticky (/tmp), and group/world-writable
-        // directories while keeping private owner-trusted directories and /usr/bin.
+        // Child PATH sanitization strips relative, sticky (/tmp), group/world-writable,
+        // and colon-containing symlink targets while keeping private owner-trusted
+        // directories and /usr/bin — and fails closed instead of returning PATH="".
         let unsafe_dir = root.path().join("world-writable");
         std::fs::create_dir(&unsafe_dir).unwrap();
         std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let colon_target = root.path().join("bad:colon");
+        std::fs::create_dir(&colon_target).unwrap();
+        std::fs::set_permissions(&colon_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let colon_link = root.path().join("colon-link");
+        std::os::unix::fs::symlink(&colon_target, &colon_link).unwrap();
         let raw_path = std::env::join_paths([
             Path::new("."),
             Path::new("relative/bin"),
             Path::new("/tmp"),
             &unsafe_dir,
+            &colon_link,
             &bin_dir,
             Path::new("/usr/bin"),
         ])
         .unwrap();
-        let sanitized = sanitized_child_path(Some(raw_path.as_os_str()));
+        let sanitized = sanitized_child_path(Some(raw_path.as_os_str())).unwrap();
         let entries: Vec<PathBuf> = std::env::split_paths(&sanitized).collect();
         assert!(entries.contains(&std::fs::canonicalize(&bin_dir).unwrap()));
         assert!(!entries.iter().any(|p| !p.is_absolute()));
         assert!(!entries.iter().any(|p| p.ends_with("world-writable")));
+        assert!(!entries.iter().any(|p| p.ends_with("bad:colon")));
         assert!(
             !entries
                 .iter()
                 .any(|p| p == Path::new("/tmp") || p == Path::new("/private/tmp"))
         );
+        // When neither raw PATH nor fallbacks yield a verified encodable directory,
+        // fail closed rather than returning an empty PATH (which searches CWD on Unix).
+        let only_colon = std::env::join_paths([&colon_link]).unwrap();
+        assert!(sanitized_child_path_with_fallback(Some(only_colon.as_os_str()), &[]).is_err());
+        assert!(
+            sanitized_child_path_with_fallback(None, std::slice::from_ref(&colon_link)).is_err()
+        );
 
         // Private bounded file reader accepts 0o600 regular files and rejects 0o644,
-        // symlinks, trailing-whitespace names, and oversized payloads.
+        // symlinks, oversized payloads, and writerless FIFOs (nonblocking!).
         let pool = bin_dir.join("pool.json");
         std::fs::write(&pool, b"{}").unwrap();
         std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -3548,5 +3589,9 @@ invocation=${invocation%%\"*}
         let pool_link = bin_dir.join("pool-link.json");
         std::os::unix::fs::symlink(&pool, &pool_link).unwrap();
         assert!(read_trusted_private_file_bounded(&pool_link, 64).is_err());
+        let fifo_path = bin_dir.join("pool.fifo");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_trusted_private_file_bounded(&fifo_path, 64).is_err());
     }
 }

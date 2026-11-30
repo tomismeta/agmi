@@ -325,9 +325,9 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
             AnswerLoopSlotReservation {
                 slot_index: 1,
                 stage: Stage::Pitch,
-                round: 1,
+                round: 0,
                 parent_slot_id: None,
-                incumbent_slot_id: Some(slot0),
+                incumbent_slot_id: None,
                 challenger_slot_id: None,
                 presentation_order: None,
                 requested_route_json: "{\"model\":\"openai/test\"}",
@@ -381,7 +381,7 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
                 AnswerLoopSlotReservation {
                     slot_index: 2,
                     stage: Stage::Sharpen,
-                    round: 0,
+                    round: 1,
                     parent_slot_id: Some(slot0),
                     incumbent_slot_id: Some(slot0),
                     challenger_slot_id: None,
@@ -863,6 +863,30 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         None
     );
 
+    // Pitch 1 with forged round=1 must fail reservation; canonical round=0 succeeds.
+    assert!(
+        store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &gate,
+                &stamp,
+                &bind,
+                AnswerLoopSlotReservation {
+                    slot_index: 1,
+                    stage: Stage::Pitch,
+                    round: 1,
+                    parent_slot_id: None,
+                    incumbent_slot_id: None,
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: "inv-p1-bad-round",
+                    input_material_id: None,
+                },
+            )
+            .is_err()
+    );
     let p1 = store
         .reserve_answerloop_slot(
             &config,
@@ -873,7 +897,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             AnswerLoopSlotReservation {
                 slot_index: 1,
                 stage: Stage::Pitch,
-                round: 1,
+                round: 0,
                 parent_slot_id: None,
                 incumbent_slot_id: None,
                 challenger_slot_id: None,
@@ -915,7 +939,33 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         Some(p1)
     );
 
-    // Sharpen 0 produces improved challenger; Select promotes challenger!
+    // Sharpen round 1 rejects forged round=0 or invalid parent p0 before accepting canonical parent p1.
+    for (bad_round, bad_parent, inv) in [(0, p1, "inv-sh-bad-round"), (1, p0, "inv-sh-bad-parent")]
+    {
+        assert!(
+            store
+                .reserve_answerloop_slot(
+                    &config,
+                    &account,
+                    &gate,
+                    &stamp,
+                    &bind,
+                    AnswerLoopSlotReservation {
+                        slot_index: 2,
+                        stage: Stage::Sharpen,
+                        round: bad_round,
+                        parent_slot_id: Some(bad_parent),
+                        incumbent_slot_id: Some(bad_parent),
+                        challenger_slot_id: None,
+                        presentation_order: None,
+                        requested_route_json: "{}",
+                        invocation_id: inv,
+                        input_material_id: None,
+                    },
+                )
+                .is_err()
+        );
+    }
     let sh0 = store
         .reserve_answerloop_slot(
             &config,
@@ -926,7 +976,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             AnswerLoopSlotReservation {
                 slot_index: 2,
                 stage: Stage::Sharpen,
-                round: 0,
+                round: 1,
                 parent_slot_id: Some(p1),
                 incumbent_slot_id: Some(p1),
                 challenger_slot_id: None,
@@ -992,7 +1042,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             AnswerLoopSlotReservation {
                 slot_index: 3,
                 stage: Stage::Select,
-                round: 0,
+                round: 1,
                 parent_slot_id: None,
                 incumbent_slot_id: Some(p1),
                 challenger_slot_id: Some(sh0),
@@ -1009,8 +1059,8 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             .admit_answerloop_slot_launch(&config, &account, &gate, &stamp, &bind, sel0, now() + 60)
             .unwrap()
     );
-    // Missing, plain-text, or contradictory select_rationale on a completed/captured
-    // Select slot must fail closed!
+    // Missing, plain-text, wrong invocation_id, or contradictory select_rationale on a
+    // completed/captured Select slot must fail closed!
     for (bad_reason, bad_rationale) in [
         ("stronger_mechanism", None),
         (
@@ -1018,8 +1068,20 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             Some("plain prose without canonical JSON verdict".to_owned()),
         ),
         (
+            "stronger_mechanism",
+            Some(crate::answerloop::encode_select_evidence(
+                "inv-wrong-select",
+                challenger_win_verdict(
+                    crate::answerloop::SelectReasonCode::StrongerMechanism,
+                    true,
+                ),
+                "Verdict bound to a different invocation_id.",
+            )),
+        ),
+        (
             "better_constraint_fit",
             Some(crate::answerloop::encode_select_evidence(
+                "inv-sel0",
                 challenger_win_verdict(
                     crate::answerloop::SelectReasonCode::StrongerMechanism,
                     true,
@@ -1049,6 +1111,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         );
     }
     let valid_select_evidence = crate::answerloop::encode_select_evidence(
+        "inv-sel0",
         challenger_win_verdict(crate::answerloop::SelectReasonCode::StrongerMechanism, true),
         "Challenger gave concrete mechanisms.",
     );
@@ -1096,7 +1159,8 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
     // Restore canonical evidence, then verify well-formed active replay mismatches fail closed:
     // (a) stored decision disagrees with canonical select_rationale verdict,
     // (b) modifying only the losing candidate's rule flag breaks content_digest,
-    // (c) well-formed verdict + matching digest whose recomputed reason disagrees with stored reason_code.
+    // (c) well-formed verdict + matching digest whose recomputed reason disagrees with stored reason_code,
+    // (d) tampering Sharpen's parent_slot_id or round fails active replay before winner commit.
     store
         .db
         .execute(
@@ -1125,6 +1189,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         )
         .unwrap();
     let flipped_loser_evidence = crate::answerloop::encode_select_evidence(
+        "inv-sel0",
         challenger_win_verdict(
             crate::answerloop::SelectReasonCode::StrongerMechanism,
             false,
@@ -1140,6 +1205,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         .unwrap();
     assert!(store.answerloop_slots(op.id).is_err());
     let wrong_reason_evidence = crate::answerloop::encode_select_evidence(
+        "inv-sel0",
         challenger_win_verdict(
             crate::answerloop::SelectReasonCode::BetterConstraintFit,
             true,
@@ -1156,7 +1222,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         )
         .unwrap();
     assert!(store.answerloop_slots(op.id).is_err());
-    // Restore canonical evidence + digest so active-run winner commit proceeds cleanly.
+    // Restore canonical evidence + digest, then verify tampered Sharpen lineage fails active replay.
     let valid_digest = crate::store::answerloop::sha256_hex(valid_select_evidence.as_bytes());
     store
         .db
@@ -1164,6 +1230,31 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             "UPDATE answerloop_material SET content_text=?2, content_digest=?3 WHERE id=?1",
             params![saved_mat_id, valid_select_evidence, valid_digest],
         )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET parent_slot_id=?2 WHERE id=?1",
+            params![sh0, p0],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    assert!(
+        store
+            .commit_answerloop_winner(&config, &bind, sh0, StopReason::PlanCompleted, &json!({}))
+            .is_err()
+    );
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET parent_slot_id=?2, round=0 WHERE id=?1",
+            params![sh0, p1],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    store
+        .db
+        .execute("UPDATE answerloop_slot SET round=1 WHERE id=?1", [sh0])
         .unwrap();
     assert_eq!(
         store
@@ -1343,7 +1434,7 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
             )
             .is_err()
     );
-    // Finalize unlaunched slot legitimately as NotStarted (0 charge).
+    // Finalize unlaunched slot legitimately as NotStarted (0 charge); policy halts further pitches in this run.
     store
         .finish_answerloop_slot(
             &config,
@@ -1360,19 +1451,48 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
             },
         )
         .unwrap();
+    assert!(
+        store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &gate,
+                &stamp,
+                &active_bind,
+                AnswerLoopSlotReservation {
+                    slot_index: 1,
+                    stage: Stage::Pitch,
+                    round: 0,
+                    parent_slot_id: None,
+                    incumbent_slot_id: None,
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: "inv-after-not-started",
+                    input_material_id: None,
+                },
+            )
+            .is_err()
+    );
+    store
+        .close_answerloop_without_winner(&config, &active_bind, StopReason::AbortedPrelaunch, false)
+        .unwrap();
 
     // 4. Launched slot cannot finalize as NotStarted; once finalized Unknown, no more slots can reserve!
+    let (_active_op2, active_bind2) =
+        begin_run(&mut store, &config, &account, &gate, "400:unknown", 400).unwrap();
+    let stamp2 = current_stamp(&store, &config);
     let s_launched = store
         .reserve_answerloop_slot(
             &config,
             &account,
             &gate,
-            &stamp,
-            &active_bind,
+            &stamp2,
+            &active_bind2,
             AnswerLoopSlotReservation {
-                slot_index: 1,
+                slot_index: 0,
                 stage: Stage::Pitch,
-                round: 1,
+                round: 0,
                 parent_slot_id: None,
                 incumbent_slot_id: None,
                 challenger_slot_id: None,
@@ -1390,8 +1510,8 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
                 &config,
                 &account,
                 &gate,
-                &stamp,
-                &active_bind,
+                &stamp2,
+                &active_bind2,
                 s_launched,
                 now() + 60,
             )
@@ -1401,7 +1521,7 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
         store
             .finish_answerloop_slot(
                 &config,
-                &active_bind,
+                &active_bind2,
                 AnswerLoopSlotOutcome {
                     slot_id: s_launched,
                     observed_route_json: None,
@@ -1418,7 +1538,7 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
     store
         .finish_answerloop_slot(
             &config,
-            &active_bind,
+            &active_bind2,
             AnswerLoopSlotOutcome {
                 slot_id: s_launched,
                 observed_route_json: None,
@@ -1438,12 +1558,12 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
                 &config,
                 &account,
                 &gate,
-                &stamp,
-                &active_bind,
+                &stamp2,
+                &active_bind2,
                 AnswerLoopSlotReservation {
-                    slot_index: 2,
+                    slot_index: 1,
                     stage: Stage::Pitch,
-                    round: 2,
+                    round: 0,
                     parent_slot_id: None,
                     incumbent_slot_id: None,
                     challenger_slot_id: None,
@@ -1458,7 +1578,7 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
     );
     // Close without winner -> model_unknown + next_at cooldown stamped.
     let closed = store
-        .close_answerloop_without_winner(&config, &active_bind, StopReason::AbortedUnknown, false)
+        .close_answerloop_without_winner(&config, &active_bind2, StopReason::AbortedUnknown, false)
         .unwrap();
     assert_eq!(closed.state, "model_unknown");
     assert!(closed.next_at > 0);
@@ -1759,7 +1879,7 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
                     stage: Stage::Pitch,
                     round: 0,
                     parent_slot_id: None,
-                    incumbent_slot_id: Some(s0),
+                    incumbent_slot_id: None,
                     challenger_slot_id: None,
                     presentation_order: None,
                     requested_route_json: "{}",
@@ -1820,7 +1940,8 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
         };
         let (dec, rsn) = order.resolve_verdict(verdict, false);
         assert_eq!(dec, SlotDecision::PromoteChallenger);
-        let rationale = encode_select_evidence(verdict, "Incumbent violated hard rule.");
+        let rationale =
+            encode_select_evidence("inv-sel1", verdict, "Incumbent violated hard rule.");
         let s2 = store
             .reserve_answerloop_slot(
                 &config,
@@ -1886,7 +2007,7 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
                     stage: Stage::Pitch,
                     round: 0,
                     parent_slot_id: None,
-                    incumbent_slot_id: Some(s1),
+                    incumbent_slot_id: None,
                     challenger_slot_id: None,
                     presentation_order: None,
                     requested_route_json: "{}",
@@ -2023,7 +2144,7 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
         .unwrap();
     let db_id = store.database_identity().unwrap().0;
 
-    let run_pitch = |store: &mut Store, slot_index: u32, inc: Option<i64>, draft: &str| -> i64 {
+    let run_pitch = |store: &mut Store, slot_index: u32, draft: &str| -> i64 {
         let sid = store
             .reserve_answerloop_slot(
                 &config,
@@ -2036,7 +2157,7 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
                     stage: Stage::Pitch,
                     round: 0,
                     parent_slot_id: None,
-                    incumbent_slot_id: inc,
+                    incumbent_slot_id: None,
                     challenger_slot_id: None,
                     presentation_order: None,
                     requested_route_json: "{}",
@@ -2082,13 +2203,11 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
     let slot_a = run_pitch(
         &mut store,
         0,
-        None,
         "State and journal draft A with clean mechanism.",
     );
     let slot_b = run_pitch(
         &mut store,
         1,
-        Some(slot_a),
         "State and journal draft B with weaker detail.",
     );
     let ord2 = deterministic_presentation_order(&db_id, op.id, 2);
@@ -2147,7 +2266,7 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
     );
     let v2 = keep_verdict(ord2, true);
     let (dec2, rsn2) = ord2.resolve_verdict(v2, false);
-    let ev2 = encode_select_evidence(v2, "Draft A beats B.");
+    let ev2 = encode_select_evidence("inv-sel-2", v2, "Draft A beats B.");
     store
         .finish_answerloop_slot(
             &config,
@@ -2169,7 +2288,6 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
     let slot_c = run_pitch(
         &mut store,
         3,
-        Some(slot_a),
         "State and journal draft C violating a hard rule.",
     );
     let ord4 = deterministic_presentation_order(&db_id, op.id, 4);
@@ -2210,7 +2328,7 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
     );
     let v4 = keep_verdict(ord4, false);
     let (dec4, rsn4) = ord4.resolve_verdict(v4, false);
-    let ev4 = encode_select_evidence(v4, "Draft C violated rule; keep A.");
+    let ev4 = encode_select_evidence("inv-sel-4", v4, "Draft C violated rule; keep A.");
     store
         .finish_answerloop_slot(
             &config,
@@ -2277,12 +2395,112 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
         )
         .unwrap();
     assert!(store.answerloop_slots(op.id).is_err());
-
-    // Restoring exact policy-bound fields allows clean winner commit of A.
     store
         .db
         .execute("UPDATE answerloop_slot SET round=0 WHERE id=?1", [sel4])
         .unwrap();
+
+    // 3. Reusing an intact verdict from another Select (same order/winner/reason, valid
+    //    content_digest, but bound to inv-sel-2 and missing C's rule veto) must fail closed!
+    let orig_sel4_mat: i64 = store
+        .db
+        .query_row(
+            "SELECT output_material_id FROM answerloop_slot WHERE id=?1",
+            [sel4],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let other_sel_same_order = encode_select_evidence(
+        "inv-sel-2",
+        keep_verdict(ord4, true),
+        "Same order, wrong slot.",
+    );
+    let other_digest = crate::store::answerloop::sha256_hex(other_sel_same_order.as_bytes());
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_material(
+                operation_id,role,content_digest,content_text,byte_len,created_at,expires_at
+             ) VALUES (?1,'select_rationale',?2,?3,?4,?5,?6)",
+            params![
+                op.id,
+                other_digest,
+                other_sel_same_order,
+                other_sel_same_order.len() as i64,
+                now(),
+                now() + 86_400
+            ],
+        )
+        .unwrap();
+    let wrong_sel_mat = store.db.last_insert_rowid();
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET output_material_id=?2 WHERE id=?1",
+            params![sel4, wrong_sel_mat],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    assert!(
+        store
+            .commit_answerloop_winner(
+                &config,
+                &binding,
+                slot_a,
+                StopReason::PlanCompleted,
+                &json!({})
+            )
+            .is_err()
+    );
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET output_material_id=?2 WHERE id=?1",
+            params![sel4, orig_sel4_mat],
+        )
+        .unwrap();
+
+    // 4. Tampering frozen plan_json (e.g. changing max_calls_per_run) without matching
+    //    plan_digest must fail closed in answerloop_run, answerloop_slots, and winner commit!
+    let orig_plan_json: String = store
+        .db
+        .query_row(
+            "SELECT plan_json FROM answerloop_run WHERE operation_id=?1",
+            [op.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut tampered_plan: serde_json::Value = serde_json::from_str(&orig_plan_json).unwrap();
+    tampered_plan["max_calls_per_run"] = json!(99);
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_run SET plan_json=?2 WHERE operation_id=?1",
+            params![op.id, serde_json::to_string(&tampered_plan).unwrap()],
+        )
+        .unwrap();
+    assert!(store.answerloop_run(op.id).is_err());
+    assert!(store.answerloop_slots(op.id).is_err());
+    assert!(
+        store
+            .commit_answerloop_winner(
+                &config,
+                &binding,
+                slot_a,
+                StopReason::PlanCompleted,
+                &json!({})
+            )
+            .is_err()
+    );
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_run SET plan_json=?2 WHERE operation_id=?1",
+            params![op.id, orig_plan_json],
+        )
+        .unwrap();
+
+    // Restoring exact policy-bound fields, verdict binding, and plan allows clean winner commit of A.
     store
         .commit_answerloop_winner(
             &config,

@@ -169,13 +169,27 @@ pub(crate) struct SelectVerdict {
     pub(crate) preserves_rules_b: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedSelectEvidence {
+    pub(crate) invocation_id: Option<String>,
+    pub(crate) verdict: SelectVerdict,
+}
+
 const SELECT_VERDICT_SCHEMA: &str = "agmi.select_verdict.v1";
 
-/// Encode structured private `Select` evidence (grades, rule preservation, choice,
-/// reason code, and rationale) for persistence in `answerloop_material` (`select_rationale`).
-pub(crate) fn encode_select_evidence(verdict: SelectVerdict, rationale: &str) -> String {
+/// Encode structured private `Select` evidence (slot `invocation_id`, grades, rule
+/// preservation, choice, reason code, and rationale) for persistence in
+/// `answerloop_material` (`select_rationale`). Binding `invocation_id` inside the
+/// hashed JSON payload prevents a valid verdict from one Select from being replayed
+/// against another Select in the same run.
+pub(crate) fn encode_select_evidence(
+    invocation_id: &str,
+    verdict: SelectVerdict,
+    rationale: &str,
+) -> String {
     serde_json::json!({
         "schema": SELECT_VERDICT_SCHEMA,
+        "invocation_id": invocation_id,
         "choice": verdict.choice,
         "reason_code": verdict.reason_code,
         "grade_a": verdict.grade_a,
@@ -187,13 +201,18 @@ pub(crate) fn encode_select_evidence(verdict: SelectVerdict, rationale: &str) ->
     .to_string()
 }
 
-/// Decode a persisted `select_rationale` payload into its typed `SelectVerdict`.
-pub(crate) fn decode_select_verdict_typed(raw: &str) -> Option<SelectVerdict> {
+/// Decode a persisted `select_rationale` payload into its typed `SelectVerdict`
+/// and optional bound `invocation_id`.
+pub(crate) fn decode_select_evidence_typed(raw: &str) -> Option<DecodedSelectEvidence> {
     let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = parsed.as_object()?;
     if obj.get("schema").and_then(serde_json::Value::as_str) != Some(SELECT_VERDICT_SCHEMA) {
         return None;
     }
+    let invocation_id = match obj.get("invocation_id") {
+        None => None,
+        Some(value) => Some(value.as_str().filter(|s| !s.is_empty())?.to_owned()),
+    };
     let choice: SelectChoice = serde_json::from_value(obj.get("choice")?.clone()).ok()?;
     let reason_code: SelectReasonCode =
         serde_json::from_value(obj.get("reason_code")?.clone()).ok()?;
@@ -202,14 +221,22 @@ pub(crate) fn decode_select_verdict_typed(raw: &str) -> Option<SelectVerdict> {
     let preserves_rules_a = obj.get("preserves_rules_a")?.as_bool()?;
     let preserves_rules_b = obj.get("preserves_rules_b")?.as_bool()?;
     let _rationale = obj.get("rationale")?.as_str()?;
-    Some(SelectVerdict {
-        choice,
-        reason_code,
-        grade_a,
-        grade_b,
-        preserves_rules_a,
-        preserves_rules_b,
+    Some(DecodedSelectEvidence {
+        invocation_id,
+        verdict: SelectVerdict {
+            choice,
+            reason_code,
+            grade_a,
+            grade_b,
+            preserves_rules_a,
+            preserves_rules_b,
+        },
     })
+}
+
+/// Decode a persisted `select_rationale` payload into its typed `SelectVerdict`.
+pub(crate) fn decode_select_verdict_typed(raw: &str) -> Option<SelectVerdict> {
+    decode_select_evidence_typed(raw).map(|e| e.verdict)
 }
 
 /// Extract typed `rubric_verdict` metadata from a persisted `select_rationale` material.
@@ -1268,6 +1295,7 @@ mod tests {
             .is_none()
         );
         let encoded = encode_select_evidence(
+            "inv-unit-select-1",
             SelectVerdict {
                 choice: SelectChoice::B,
                 reason_code: SelectReasonCode::StrongerMechanism,
@@ -1277,6 +1305,11 @@ mod tests {
                 preserves_rules_b: true,
             },
             "Candidate B has stronger causal proof.",
+        );
+        let decoded_ev = decode_select_evidence_typed(&encoded).unwrap();
+        assert_eq!(
+            decoded_ev.invocation_id.as_deref(),
+            Some("inv-unit-select-1")
         );
         let decoded = decode_select_verdict(&encoded).unwrap();
         assert_eq!(decoded["grade_a"], 2);
@@ -1459,7 +1492,11 @@ mod tests {
             };
             let (dec, _) = order.resolve_verdict(verdict, false);
             assert_eq!(dec, SlotDecision::PromoteChallenger);
-            let encoded = encode_select_evidence(verdict, "One side broke rules.");
+            let encoded = encode_select_evidence(
+                &format!("inv-veto-{order:?}"),
+                verdict,
+                "One side broke rules.",
+            );
             assert_eq!(
                 decode_select_rule_disqualifications(&encoded, order),
                 Some((expected_inc_disq, expected_chal_disq))

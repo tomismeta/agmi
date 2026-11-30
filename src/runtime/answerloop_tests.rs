@@ -994,7 +994,7 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
                         AnswerLoopSlotReservation {
                             slot_index,
                             stage: Stage::Pitch,
-                            round: slot_index,
+                            round: 0,
                             parent_slot_id: None,
                             incumbent_slot_id: None,
                             challenger_slot_id: None,
@@ -1042,6 +1042,7 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
         let s0 = reserve_and_finish_pitch(&mut host, 0, "Pitch 0 burn draft violating rule.");
         let s1 = reserve_and_finish_pitch(&mut host, 1, "Pitch 1 burn draft violating rule.");
 
+        let sel_inv = format!("inv-disq-{order:?}-select");
         let sel_id = host
             .ctx
             .store
@@ -1054,13 +1055,13 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
                 AnswerLoopSlotReservation {
                     slot_index: 2,
                     stage: Stage::Select,
-                    round: 1,
+                    round: 0,
                     parent_slot_id: None,
                     incumbent_slot_id: Some(s0),
                     challenger_slot_id: Some(s1),
                     presentation_order: Some(order),
                     requested_route_json: "{}",
-                    invocation_id: &format!("inv-disq-{order:?}-select"),
+                    invocation_id: &sel_inv,
                     input_material_id: None,
                 },
             )
@@ -1090,6 +1091,7 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
         };
         let (dec, rsn) = order.resolve_verdict(verdict, false);
         let encoded = crate::answerloop::encode_select_evidence(
+            &sel_inv,
             verdict,
             "Both drafts fail required enforcement rules despite similar structure.",
         );

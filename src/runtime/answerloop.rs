@@ -43,6 +43,7 @@ enum SlotFlight {
 
 struct ActiveSlot {
     slot_id: i64,
+    invocation_id: String,
     stage: Stage,
     presentation_order: Option<PresentationOrder>,
     require_strict_upgrade: bool,
@@ -798,6 +799,7 @@ impl AnswerLoopSlot {
         }
         let mut active_slot = ActiveSlot {
             slot_id,
+            invocation_id: invocation_id.clone(),
             stage: plan.stage,
             presentation_order: plan.presentation_order,
             require_strict_upgrade: plan.require_strict_upgrade,
@@ -1356,6 +1358,7 @@ impl AnswerLoopSlot {
                         let (dec, rsn) =
                             order.resolve_verdict(verdict, slot.require_strict_upgrade);
                         select_rationale = Some(crate::answerloop::encode_select_evidence(
+                            &slot.invocation_id,
                             verdict,
                             &sel.rationale,
                         ));
