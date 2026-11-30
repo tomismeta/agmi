@@ -364,13 +364,30 @@ credential_file = {json.dumps(str(self.key))}
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if self.child is not None and self.child.poll() is not None:
-                raise AssertionError('runtime exited: ' + (self.root / 'runtime.stderr').read_text())
+                stderr_path = self.root / 'runtime.stderr'
+                stderr = stderr_path.read_text() if stderr_path.exists() else ''
+                raise AssertionError('runtime exited: ' + stderr)
             if predicate():
                 return
             time.sleep(0.05)
-        raise AssertionError(json.dumps(dict(failure=description, writes=self.writes,
+        stderr_path = self.root / 'runtime.stderr'
+        stderr = stderr_path.read_text() if stderr_path.exists() else ''
+        if not stderr and sys.platform == 'linux':
+            with contextlib.suppress(Exception):
+                journal = subprocess.run(
+                    ['journalctl', '--user', '-u', 'agmi.service', '-n', '40', '--no-pager'],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                if journal.stdout or journal.stderr:
+                    stderr = journal.stdout + journal.stderr
+        with self.lock:
+            writes = list(self.writes)
+            reads_count = len(self.reads)
+            recent_reads = list(self.reads[-5:])
+        raise AssertionError(json.dumps(dict(failure=description, writes=writes,
+                                             reads_count=reads_count, recent_reads=recent_reads,
                                              operations=self.operations(), status=self.status(),
-                                             stderr=(self.root / 'runtime.stderr').read_text())))
+                                             stderr=stderr)))
 
     def loaded(self):
         expected_revision = self.invoke('config', 'check')['revision']
