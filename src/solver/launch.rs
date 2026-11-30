@@ -742,23 +742,22 @@ impl InferenceFlight {
             FlightProcess::Omp(mut session) => {
                 if deadline.at <= tokio::time::Instant::now() {
                     let requested_at = now();
-                    let stopped = session.stop_and_observe().await;
+                    session.request_kill();
                     facts.cancellation = CancellationEvidence {
                         requested_at: Some(requested_at),
-                        local_process_stop: if stopped {
-                            LocalProcessStop::Observed
-                        } else {
-                            LocalProcessStop::Unknown
-                        },
+                        local_process_stop: LocalProcessStop::Unknown,
                         remote_run_stop: RemoteRunStop::Unknown,
                     };
-                    drop(session);
-                    drop(scratch);
+                    // Publish BEFORE awaiting process reap so shutdown cannot replace
+                    // `model_deadline_exceeded` with `interrupted`.
                     let _ = sender.send(ReceivedInference(Received::Finished(failed(
                         NativeFailure("model_deadline_exceeded").into(),
                         facts,
                     ))));
                     wake.notify_one();
+                    let _ = session.stop_and_observe().await;
+                    drop(session);
+                    drop(scratch);
                     return;
                 }
                 match omp::dispatch(&mut session, &model, &invocation_id, deadline).await {
@@ -790,18 +789,14 @@ impl InferenceFlight {
                     }
                     Err(error) => {
                         let requested_at = now();
-                        let stopped = session.stop_and_observe().await;
+                        session.request_kill();
                         facts.cancellation = CancellationEvidence {
                             requested_at: Some(requested_at),
-                            local_process_stop: if stopped {
-                                LocalProcessStop::Observed
-                            } else {
-                                LocalProcessStop::Unknown
-                            },
+                            local_process_stop: LocalProcessStop::Unknown,
                             remote_run_stop: RemoteRunStop::Unknown,
                         };
-                        drop(session);
-                        drop(scratch);
+                        // Publish locally classified failures (deadline, stderr overflow, pipe)
+                        // BEFORE awaiting process reap so shutdown never overwrites them with `interrupted`.
                         let _ = sender.send(ReceivedInference(Received::Omp {
                             terminal: Err(error),
                             model: model.model,
@@ -809,6 +804,9 @@ impl InferenceFlight {
                             evidence: facts,
                         }));
                         wake.notify_one();
+                        let _ = session.stop_and_observe().await;
+                        drop(session);
+                        drop(scratch);
                     }
                 }
             }

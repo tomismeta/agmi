@@ -231,6 +231,37 @@ struct ActiveSelectCheck<'a> {
     recorded_reason: Option<&'a str>,
 }
 
+fn verify_expected_select_comparison(
+    plan: &FrozenPlan,
+    preceding: &[ObservedSlot],
+    slot_index: u32,
+    round: u32,
+    incumbent_slot_id: Option<i64>,
+    challenger_slot_id: Option<i64>,
+    presentation_order: Option<PresentationOrder>,
+) -> Result<()> {
+    match crate::answerloop::next_directive(plan, preceding, u64::MAX, i64::MIN) {
+        crate::answerloop::LoopDirective::RunSelect {
+            slot_index: expected_slot_index,
+            round: expected_round,
+            incumbent_slot_id: expected_incumbent,
+            challenger_slot_id: expected_challenger,
+            presentation_order: expected_order,
+        } => {
+            ensure!(
+                slot_index == expected_slot_index
+                    && round == expected_round
+                    && incumbent_slot_id == Some(expected_incumbent)
+                    && challenger_slot_id == Some(expected_challenger)
+                    && presentation_order == Some(expected_order),
+                "select slot disagrees with deterministic comparison policy"
+            );
+            Ok(())
+        }
+        _ => bail!("select slot is not authorized by preceding slots"),
+    }
+}
+
 fn validate_active_select_slot(check: ActiveSelectCheck<'_>) -> Result<(bool, bool)> {
     ensure!(
         check.incumbent_slot_id.is_some()
@@ -260,8 +291,13 @@ fn validate_active_select_slot(check: ActiveSelectCheck<'_>) -> Result<(bool, bo
             && check.recorded_reason == Some(expected_reason),
         "completed captured select decision/reason disagrees with select_rationale verdict"
     );
-    crate::answerloop::decode_select_rule_disqualifications(raw, order)
-        .context("completed captured select has malformed select_rationale evidence")
+    let (incumbent_ok, challenger_ok) = match order {
+        PresentationOrder::IncumbentFirst => (verdict.preserves_rules_a, verdict.preserves_rules_b),
+        PresentationOrder::ChallengerFirst => {
+            (verdict.preserves_rules_b, verdict.preserves_rules_a)
+        }
+    };
+    Ok((!incumbent_ok, !challenger_ok))
 }
 
 struct CandidateSlotRow {
@@ -734,6 +770,18 @@ impl Store {
         {
             return Ok(None);
         }
+        if reservation.stage == Stage::Select {
+            let prior_slots = Self::answerloop_slots_in(&tx, binding.operation_id)?;
+            verify_expected_select_comparison(
+                &plan,
+                &prior_slots,
+                reservation.slot_index,
+                reservation.round,
+                reservation.incumbent_slot_id,
+                reservation.challenger_slot_id,
+                reservation.presentation_order,
+            )?;
+        }
         tx.execute(
             "INSERT INTO answerloop_slot(
                 operation_id,slot_index,stage,round,parent_slot_id,incumbent_slot_id,
@@ -969,6 +1017,9 @@ impl Store {
                         .context("completed captured select missing incumbent_slot_id")?;
                     let chal_id = challenger_slot_id
                         .context("completed captured select missing challenger_slot_id")?;
+                    // Re-verify the entire active slot chain including this reserved Select's
+                    // deterministic comparison participants, round, and presentation order.
+                    let _ = Self::answerloop_slots_in(&tx, binding.operation_id)?;
                     verify_active_candidate_slot_in(&tx, binding.operation_id, inc_id)?;
                     let chal_stage =
                         verify_active_candidate_slot_in(&tx, binding.operation_id, chal_id)?;
@@ -1644,14 +1695,20 @@ impl Store {
         db: &Connection,
         operation_id: i64,
     ) -> Result<Vec<ObservedSlot>> {
-        let run_active: bool = db
+        let active_plan: Option<FrozenPlan> = db
             .query_row(
-                "SELECT status='active' FROM answerloop_run WHERE operation_id=?1",
+                "SELECT status='active', plan_json FROM answerloop_run WHERE operation_id=?1",
                 [operation_id],
-                |r| r.get(0),
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
-            .unwrap_or(false);
+            .and_then(|(active, plan_json)| active.then_some(plan_json))
+            .map(|plan_json| {
+                serde_json::from_str::<FrozenPlan>(&plan_json)
+                    .context("active answerloop run has invalid plan_json")
+            })
+            .transpose()?;
+        let run_active = active_plan.is_some();
         let mut stmt = db.prepare(
             "SELECT s.id,s.slot_index,s.stage,s.round,s.parent_slot_id,s.incumbent_slot_id,
                     s.challenger_slot_id,s.launch_at,s.execution,s.outcome,s.decision,s.reason_code,
@@ -1716,6 +1773,22 @@ impl Store {
                     digest == mat_digest && sha256_hex(text.as_bytes()) == digest,
                     "active candidate draft digest mismatch"
                 );
+            }
+            if let Some(plan) = active_plan.as_ref()
+                && stage == Stage::Select
+            {
+                let parsed_order = presentation_order
+                    .as_deref()
+                    .and_then(PresentationOrder::parse);
+                verify_expected_select_comparison(
+                    plan,
+                    &out,
+                    slot_index,
+                    round,
+                    incumbent_slot_id,
+                    challenger_slot_id,
+                    parsed_order,
+                )?;
             }
             let (mut incumbent_disqualified, mut challenger_disqualified) =
                 if stage == Stage::Select

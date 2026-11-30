@@ -924,7 +924,13 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
             run_timeout_seconds: Some(300),
             ..AnswerLoopConfig::default()
         });
-        let (_temp, mut host, _stop) = fixture_with(config);
+        let (_temp, mut host, _stop) = loop {
+            let f = fixture_with(config.clone());
+            let db_id = f.1.ctx.store.database_identity().unwrap().0;
+            if crate::answerloop::deterministic_presentation_order(&db_id, 1, 2) == order {
+                break f;
+            }
+        };
         let words = vec!["burn".to_owned()];
         let fingerprint =
             crate::store::digest(serde_json::to_vec(&(42u64, &words, 10usize, 200usize)).unwrap());

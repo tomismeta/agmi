@@ -207,91 +207,106 @@ pub struct OmpConfig {
     pub env: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OmpConfigError {
+    IgnoredBrokerAccount,
+    Invalid,
+}
+
 impl OmpConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.profile.is_none() || self.agent_dir.is_none(),
-            "omp profile and agent_dir are mutually exclusive"
-        );
-        ensure!(
-            self.profile.as_ref().is_none_or(|profile| {
-                let base = profile.split('.').next().unwrap_or("");
-                let reserved = matches!(base, "con" | "prn" | "aux" | "nul")
-                    || (base.len() == 4
-                        && (base.starts_with("com") || base.starts_with("lpt"))
-                        && base.as_bytes()[3].is_ascii_digit());
-                !profile.is_empty()
-                    && profile.len() <= 64
-                    && !profile.ends_with('.')
-                    && (profile.as_bytes()[0].is_ascii_lowercase()
-                        || profile.as_bytes()[0].is_ascii_digit())
-                    && profile.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)
-                    })
-                    && !reserved
-            }),
-            "invalid omp profile"
-        );
+    pub(crate) fn validate_typed(&self) -> std::result::Result<(), OmpConfigError> {
+        if self.profile.is_some() && self.agent_dir.is_some() {
+            return Err(OmpConfigError::Invalid);
+        }
+        if !self.profile.as_ref().is_none_or(|profile| {
+            let base = profile.split('.').next().unwrap_or("");
+            let reserved = matches!(base, "con" | "prn" | "aux" | "nul")
+                || (base.len() == 4
+                    && (base.starts_with("com") || base.starts_with("lpt"))
+                    && base.as_bytes()[3].is_ascii_digit());
+            !profile.is_empty()
+                && profile.len() <= 64
+                && !profile.ends_with('.')
+                && (profile.as_bytes()[0].is_ascii_lowercase()
+                    || profile.as_bytes()[0].is_ascii_digit())
+                && profile
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+                && !reserved
+        }) {
+            return Err(OmpConfigError::Invalid);
+        }
         for path in [&self.agent_dir, &self.provider_discovery_cwd]
             .into_iter()
             .flatten()
         {
-            ensure!(
-                !path.as_os_str().is_empty()
-                    && !path.starts_with("~")
-                    && path.as_os_str().len() <= 4096
-                    && path
-                        .to_str()
-                        .is_some_and(|path| !path.chars().any(char::is_control)),
-                "invalid omp native path"
-            );
+            if path.as_os_str().is_empty()
+                || path.starts_with("~")
+                || path.as_os_str().len() > 4096
+                || path
+                    .to_str()
+                    .is_none_or(|path| path.chars().any(char::is_control))
+            {
+                return Err(OmpConfigError::Invalid);
+            }
         }
-        ensure!(self.env.len() <= 64, "invalid omp environment inheritance");
+        if self.env.len() > 64 {
+            return Err(OmpConfigError::Invalid);
+        }
         for name in &self.env {
             let upper = name.to_ascii_uppercase();
-            ensure!(
-                upper != "OMP_AUTH_BROKER_ACCOUNT",
-                "OMP_AUTH_BROKER_ACCOUNT is ignored by omp; use OMP_AUTH_BROKER_ACCOUNT_POOL_FILE or broker-side scoping"
-            );
+            if upper == "OMP_AUTH_BROKER_ACCOUNT" {
+                return Err(OmpConfigError::IgnoredBrokerAccount);
+            }
             let allowed_broker = matches!(
                 name.as_str(),
                 "OMP_AUTH_BROKER_URL"
                     | "OMP_AUTH_BROKER_TOKEN"
                     | "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE"
             );
-            ensure!(
-                !name.is_empty()
-                    && name.len() <= 128
-                    && name.bytes().enumerate().all(|(index, b)| {
-                        b.is_ascii_alphabetic() || b == b'_' || (index > 0 && b.is_ascii_digit())
-                    })
-                    && !matches!(
-                        upper.as_str(),
-                        "HOME"
-                            | "PATH"
-                            | "LANG"
-                            | "TMPDIR"
-                            | "TMP"
-                            | "TEMP"
-                            | "SSL_CERT_FILE"
-                            | "SSL_CERT_DIR"
-                            | "CURL_CA_BUNDLE"
-                            | "SSLKEYLOGFILE"
-                            | "REQUESTS_CA_BUNDLE"
-                    )
-                    && !(upper.starts_with("LD_")
-                        || upper.starts_with("DYLD_")
-                        || upper.starts_with("NODE_")
-                        || upper.starts_with("BUN_")
-                        || upper.starts_with("XDG_")
-                        || upper.starts_with("AGMI_")
-                        || upper.ends_with("_PROXY")
-                        || (!allowed_broker
-                            && (upper.starts_with("PI_") || upper.starts_with("OMP_")))),
-                "invalid omp environment inheritance"
-            );
+            let ok = !name.is_empty()
+                && name.len() <= 128
+                && name.bytes().enumerate().all(|(index, b)| {
+                    b.is_ascii_alphabetic() || b == b'_' || (index > 0 && b.is_ascii_digit())
+                })
+                && !matches!(
+                    upper.as_str(),
+                    "HOME"
+                        | "PATH"
+                        | "LANG"
+                        | "TMPDIR"
+                        | "TMP"
+                        | "TEMP"
+                        | "SSL_CERT_FILE"
+                        | "SSL_CERT_DIR"
+                        | "CURL_CA_BUNDLE"
+                        | "SSLKEYLOGFILE"
+                        | "REQUESTS_CA_BUNDLE"
+                )
+                && !(upper.starts_with("LD_")
+                    || upper.starts_with("DYLD_")
+                    || upper.starts_with("NODE_")
+                    || upper.starts_with("BUN_")
+                    || upper.starts_with("XDG_")
+                    || upper.starts_with("AGMI_")
+                    || upper.ends_with("_PROXY")
+                    || (!allowed_broker
+                        && (upper.starts_with("PI_") || upper.starts_with("OMP_"))));
+            if !ok {
+                return Err(OmpConfigError::Invalid);
+            }
         }
         Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self.validate_typed() {
+            Ok(()) => Ok(()),
+            Err(OmpConfigError::IgnoredBrokerAccount) => anyhow::bail!(
+                "OMP_AUTH_BROKER_ACCOUNT is ignored by omp; use OMP_AUTH_BROKER_ACCOUNT_POOL_FILE or broker-side scoping"
+            ),
+            Err(OmpConfigError::Invalid) => anyhow::bail!("invalid omp native route"),
+        }
     }
 }
 
@@ -2264,8 +2279,16 @@ fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
             ),
         })?;
         if let Some(omp) = &model.omp {
-            omp.validate()
-                .map_err(|_| ConfigDiagnostic::model(kind, "omp", "Invalid omp native route."))?;
+            omp.validate_typed().map_err(|err| match err {
+                OmpConfigError::IgnoredBrokerAccount => ConfigDiagnostic::model(
+                    kind,
+                    "omp.env",
+                    "OMP_AUTH_BROKER_ACCOUNT is ignored by omp; use OMP_AUTH_BROKER_ACCOUNT_POOL_FILE or broker-side scoping.",
+                ),
+                OmpConfigError::Invalid => {
+                    ConfigDiagnostic::model(kind, "omp", "Invalid omp native route.")
+                }
+            })?;
         }
     } else {
         ensure!(

@@ -960,6 +960,28 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         )
         .unwrap();
 
+    let run_meta = store.answerloop_run(op.id).unwrap().unwrap();
+    let sel0_order =
+        crate::answerloop::deterministic_presentation_order(&run_meta.database_id, op.id, 3);
+    let challenger_win_verdict =
+        |reason_code: crate::answerloop::SelectReasonCode, loser_ok: bool| match sel0_order {
+            PresentationOrder::ChallengerFirst => crate::answerloop::SelectVerdict {
+                choice: crate::answerloop::SelectChoice::A,
+                reason_code,
+                grade_a: 3,
+                grade_b: 2,
+                preserves_rules_a: true,
+                preserves_rules_b: loser_ok,
+            },
+            PresentationOrder::IncumbentFirst => crate::answerloop::SelectVerdict {
+                choice: crate::answerloop::SelectChoice::B,
+                reason_code,
+                grade_a: 2,
+                grade_b: 3,
+                preserves_rules_a: loser_ok,
+                preserves_rules_b: true,
+            },
+        };
     let sel0 = store
         .reserve_answerloop_slot(
             &config,
@@ -974,7 +996,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                 parent_slot_id: None,
                 incumbent_slot_id: Some(p1),
                 challenger_slot_id: Some(sh0),
-                presentation_order: Some(PresentationOrder::ChallengerFirst),
+                presentation_order: Some(sel0_order),
                 requested_route_json: "{}",
                 invocation_id: "inv-sel0",
                 input_material_id: None,
@@ -998,14 +1020,10 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         (
             "better_constraint_fit",
             Some(crate::answerloop::encode_select_evidence(
-                crate::answerloop::SelectVerdict {
-                    choice: crate::answerloop::SelectChoice::A,
-                    reason_code: crate::answerloop::SelectReasonCode::StrongerMechanism,
-                    grade_a: 3,
-                    grade_b: 2,
-                    preserves_rules_a: true,
-                    preserves_rules_b: true,
-                },
+                challenger_win_verdict(
+                    crate::answerloop::SelectReasonCode::StrongerMechanism,
+                    true,
+                ),
                 "Reason code disagrees with stored verdict.",
             )),
         ),
@@ -1031,14 +1049,7 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         );
     }
     let valid_select_evidence = crate::answerloop::encode_select_evidence(
-        crate::answerloop::SelectVerdict {
-            choice: crate::answerloop::SelectChoice::A,
-            reason_code: crate::answerloop::SelectReasonCode::StrongerMechanism,
-            grade_a: 3,
-            grade_b: 2,
-            preserves_rules_a: true,
-            preserves_rules_b: true,
-        },
+        challenger_win_verdict(crate::answerloop::SelectReasonCode::StrongerMechanism, true),
         "Challenger gave concrete mechanisms.",
     );
     store
@@ -1114,14 +1125,10 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         )
         .unwrap();
     let flipped_loser_evidence = crate::answerloop::encode_select_evidence(
-        crate::answerloop::SelectVerdict {
-            choice: crate::answerloop::SelectChoice::A,
-            reason_code: crate::answerloop::SelectReasonCode::StrongerMechanism,
-            grade_a: 3,
-            grade_b: 2,
-            preserves_rules_a: true,
-            preserves_rules_b: false,
-        },
+        challenger_win_verdict(
+            crate::answerloop::SelectReasonCode::StrongerMechanism,
+            false,
+        ),
         "Tampered loser rule flag without updating digest.",
     );
     store
@@ -1133,14 +1140,10 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         .unwrap();
     assert!(store.answerloop_slots(op.id).is_err());
     let wrong_reason_evidence = crate::answerloop::encode_select_evidence(
-        crate::answerloop::SelectVerdict {
-            choice: crate::answerloop::SelectChoice::A,
-            reason_code: crate::answerloop::SelectReasonCode::BetterConstraintFit,
-            grade_a: 3,
-            grade_b: 2,
-            preserves_rules_a: true,
-            preserves_rules_b: true,
-        },
+        challenger_win_verdict(
+            crate::answerloop::SelectReasonCode::BetterConstraintFit,
+            true,
+        ),
         "Recomputed reason disagrees with stored reason_code.",
     );
     let wrong_reason_digest =
@@ -1643,7 +1646,13 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
     .into_iter()
     .enumerate()
     {
-        let (_dir, mut config, _writer, mut store) = answerloop_fixture(CountLimit::Bounded(12));
+        let (_dir, mut config, _writer, mut store) = loop {
+            let f = answerloop_fixture(CountLimit::Bounded(12));
+            let db_id = f.3.database_identity().unwrap().0;
+            if crate::answerloop::deterministic_presentation_order(&db_id, 1, 2) == order {
+                break f;
+            }
+        };
         if let Some(loop_cfg) = config.capabilities.answer.preparation.answer_loop.as_mut() {
             loop_cfg.pitch_count = 3;
             loop_cfg.max_sharpen_rounds = 0;
@@ -1970,4 +1979,317 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
         let payload_val: Value = serde_json::from_str(&payload_text).unwrap();
         assert_eq!(payload_val["answer"].as_str(), Some(good_b));
     }
+}
+
+#[test]
+fn active_select_replay_rejects_swapped_participant_order_and_round() {
+    use crate::answerloop::{
+        SelectChoice, SelectReasonCode, SelectVerdict, deterministic_presentation_order,
+        encode_select_evidence,
+    };
+
+    let (_dir, mut config, _writer, mut store) = answerloop_fixture(CountLimit::Bounded(12));
+    if let Some(loop_cfg) = config.capabilities.answer.preparation.answer_loop.as_mut() {
+        loop_cfg.pitch_count = 3;
+        loop_cfg.max_sharpen_rounds = 0;
+    }
+    let account = AccountAdmissionGuard::try_acquire(&config).unwrap();
+    let lane = LaneAdmissionGuard::try_acquire(&config, LaneId::Answer).unwrap();
+    let stamp = current_stamp(&store, &config);
+    let policy = answer_policy(&config, &stamp);
+    let req = sample_request(601);
+    let frozen = serde_json::to_string(&req).unwrap();
+    let (op, binding) = store
+        .begin_answerloop_preparation(
+            &config,
+            &account,
+            &lane,
+            &stamp,
+            AnswerLoopRunDraft {
+                work_key: "601:swap-check",
+                epoch: 601,
+                request: &req,
+                frozen_request_json: &frozen,
+                core_guidance: "core",
+                user_guidance: "user",
+                sharpen_guidance: "sharpen",
+                select_guidance: "select",
+                rubric: "rubric",
+                policy: &policy,
+                retry: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let db_id = store.database_identity().unwrap().0;
+
+    let run_pitch = |store: &mut Store, slot_index: u32, inc: Option<i64>, draft: &str| -> i64 {
+        let sid = store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                AnswerLoopSlotReservation {
+                    slot_index,
+                    stage: Stage::Pitch,
+                    round: 0,
+                    parent_slot_id: None,
+                    incumbent_slot_id: inc,
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: &format!("inv-p-{slot_index}"),
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .admit_answerloop_slot_launch(
+                    &config,
+                    &account,
+                    &lane,
+                    &stamp,
+                    &binding,
+                    sid,
+                    now() + 60,
+                )
+                .unwrap()
+        );
+        store
+            .finish_answerloop_slot(
+                &config,
+                &binding,
+                AnswerLoopSlotOutcome {
+                    slot_id: sid,
+                    observed_route_json: None,
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(SlotDecision::CandidateValid),
+                    reason_code: "ok",
+                    draft_answer: Some(draft),
+                    select_rationale: None,
+                },
+            )
+            .unwrap();
+        sid
+    };
+
+    // Pitch 0 (A), Pitch 1 (B), Select 2 (A beats B -> KeepIncumbent A).
+    let slot_a = run_pitch(
+        &mut store,
+        0,
+        None,
+        "State and journal draft A with clean mechanism.",
+    );
+    let slot_b = run_pitch(
+        &mut store,
+        1,
+        Some(slot_a),
+        "State and journal draft B with weaker detail.",
+    );
+    let ord2 = deterministic_presentation_order(&db_id, op.id, 2);
+    let keep_verdict = |ord: PresentationOrder, chal_ok: bool| match ord {
+        PresentationOrder::IncumbentFirst => SelectVerdict {
+            choice: SelectChoice::A,
+            reason_code: SelectReasonCode::StrongerMechanism,
+            grade_a: 3,
+            grade_b: 2,
+            preserves_rules_a: true,
+            preserves_rules_b: chal_ok,
+        },
+        PresentationOrder::ChallengerFirst => SelectVerdict {
+            choice: SelectChoice::B,
+            reason_code: SelectReasonCode::StrongerMechanism,
+            grade_a: 2,
+            grade_b: 3,
+            preserves_rules_a: chal_ok,
+            preserves_rules_b: true,
+        },
+    };
+    let sel2 = store
+        .reserve_answerloop_slot(
+            &config,
+            &account,
+            &lane,
+            &stamp,
+            &binding,
+            AnswerLoopSlotReservation {
+                slot_index: 2,
+                stage: Stage::Select,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: Some(slot_a),
+                challenger_slot_id: Some(slot_b),
+                presentation_order: Some(ord2),
+                requested_route_json: "{}",
+                invocation_id: "inv-sel-2",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .admit_answerloop_slot_launch(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                sel2,
+                now() + 60,
+            )
+            .unwrap()
+    );
+    let v2 = keep_verdict(ord2, true);
+    let (dec2, rsn2) = ord2.resolve_verdict(v2, false);
+    let ev2 = encode_select_evidence(v2, "Draft A beats B.");
+    store
+        .finish_answerloop_slot(
+            &config,
+            &binding,
+            AnswerLoopSlotOutcome {
+                slot_id: sel2,
+                observed_route_json: None,
+                execution: SlotExecution::Completed,
+                outcome: SlotOutcome::Captured,
+                decision: Some(dec2),
+                reason_code: rsn2,
+                draft_answer: None,
+                select_rationale: Some(&ev2),
+            },
+        )
+        .unwrap();
+
+    // Pitch 3 (C), Select 4 (A beats C and vetoes C -> KeepIncumbent A).
+    let slot_c = run_pitch(
+        &mut store,
+        3,
+        Some(slot_a),
+        "State and journal draft C violating a hard rule.",
+    );
+    let ord4 = deterministic_presentation_order(&db_id, op.id, 4);
+    let sel4 = store
+        .reserve_answerloop_slot(
+            &config,
+            &account,
+            &lane,
+            &stamp,
+            &binding,
+            AnswerLoopSlotReservation {
+                slot_index: 4,
+                stage: Stage::Select,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: Some(slot_a),
+                challenger_slot_id: Some(slot_c),
+                presentation_order: Some(ord4),
+                requested_route_json: "{}",
+                invocation_id: "inv-sel-4",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .admit_answerloop_slot_launch(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                sel4,
+                now() + 60,
+            )
+            .unwrap()
+    );
+    let v4 = keep_verdict(ord4, false);
+    let (dec4, rsn4) = ord4.resolve_verdict(v4, false);
+    let ev4 = encode_select_evidence(v4, "Draft C violated rule; keep A.");
+    store
+        .finish_answerloop_slot(
+            &config,
+            &binding,
+            AnswerLoopSlotOutcome {
+                slot_id: sel4,
+                observed_route_json: None,
+                execution: SlotExecution::Completed,
+                outcome: SlotOutcome::Captured,
+                decision: Some(dec4),
+                reason_code: rsn4,
+                draft_answer: None,
+                select_rationale: Some(&ev4),
+            },
+        )
+        .unwrap();
+
+    // 1. Swapping Select 4's challenger_slot_id from C to valid prior pitch B must fail closed!
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET challenger_slot_id=?2 WHERE id=?1",
+            params![sel4, slot_b],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    assert!(
+        store
+            .commit_answerloop_winner(
+                &config,
+                &binding,
+                slot_a,
+                StopReason::PlanCompleted,
+                &json!({})
+            )
+            .is_err()
+    );
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET challenger_slot_id=?2 WHERE id=?1",
+            params![sel4, slot_c],
+        )
+        .unwrap();
+
+    // 2. Flipping presentation_order or round on Select 4 must fail closed!
+    let wrong_order = match ord4 {
+        PresentationOrder::IncumbentFirst => PresentationOrder::ChallengerFirst,
+        PresentationOrder::ChallengerFirst => PresentationOrder::IncumbentFirst,
+    };
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET presentation_order=?2 WHERE id=?1",
+            params![sel4, wrong_order.as_str()],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET presentation_order=?2, round=2 WHERE id=?1",
+            params![sel4, ord4.as_str()],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+
+    // Restoring exact policy-bound fields allows clean winner commit of A.
+    store
+        .db
+        .execute("UPDATE answerloop_slot SET round=0 WHERE id=?1", [sel4])
+        .unwrap();
+    store
+        .commit_answerloop_winner(
+            &config,
+            &binding,
+            slot_a,
+            StopReason::PlanCompleted,
+            &json!({}),
+        )
+        .unwrap();
 }

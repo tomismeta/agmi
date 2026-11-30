@@ -879,18 +879,23 @@ fn path_string(path: &Path) -> Result<String> {
         .context("adapter path is not UTF-8")
 }
 
-/// Standard OS-managed system prefixes where host-root-owned binaries and
+/// OS-package-managed system prefixes where host-root-owned binaries and
 /// ancestor directories legitimately reside when Linux's `systemd --user`
 /// `PrivateTmp=true` runs the daemon inside a single-UID user namespace (where
 /// host UID 0 is unmapped and reported by `stat(2)` as `overflowuid`, typically
-/// 65534). Multi-tenant / third-party trees (`/home`, `/tmp`, `/var/tmp`,
-/// `/opt`, `/snap`, `/dev/shm`, `/run/user`) are excluded so separately
-/// administered non-root subtrees cannot masquerade as host-root-owned; on
-/// shared multi-user Linux hosts prefer a service-user-owned install (e.g.
-/// `$HOME/.local/bin`) whose `euid` ownership is verified directly.
+/// 65534). Multi-tenant and delegated third-party trees (`/home`, `/tmp`,
+/// `/var/tmp`, `/usr/local`, `/opt`, `/snap`, `/dev/shm`, `/run/user`) are
+/// excluded so separately administered non-root subtrees cannot masquerade as
+/// host-root-owned; on shared multi-user Linux hosts install harnesses under
+/// the service user's own `$HOME/.local/bin` whose `euid` ownership is verified
+/// directly.
 #[cfg(unix)]
 const UNMAPPED_ROOT_SYSTEM_PREFIXES: &[&str] = &[
-    "/usr",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/libexec",
     "/bin",
     "/sbin",
     "/lib",
@@ -988,6 +993,8 @@ fn is_trusted_dir_for_path(
             return true;
         }
         let allowed_system_ancestor = path == Path::new("/")
+            || path == Path::new("/usr")
+            || path == Path::new("/nix")
             || path == Path::new("/run")
             || path == Path::new("/var")
             || is_unmapped_root_system_path(path)
@@ -997,6 +1004,28 @@ fn is_trusted_dir_for_path(
         return allowed_system_ancestor && (mode & 0o022) == 0;
     }
     false
+}
+
+/// Stricter predicate for a *final* PATH search directory: unlike traversal
+/// ancestors, a PATH search directory is never allowed to be sticky/writable
+/// (e.g. `/tmp`, `/var/tmp`) or a traversal-only prefix (`/`, `/usr`, `/nix`,
+/// `/home`, `/run`, `/var`).
+#[cfg(unix)]
+fn is_trusted_search_dir_for_path(
+    path: &Path,
+    is_dir: bool,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+    unmapped_root: Option<u32>,
+) -> bool {
+    if !is_dir || (mode & 0o022) != 0 {
+        return false;
+    }
+    if uid == 0 || uid == euid {
+        return true;
+    }
+    unmapped_root == Some(uid) && is_unmapped_root_system_path(path)
 }
 
 #[cfg(unix)]
@@ -1223,74 +1252,106 @@ fn resolve_executable(path: &Path) -> Result<PathBuf> {
 }
 
 /// Filter a raw `PATH` value down to clean-absolute directories whose entire
-/// component chain passes the same symlink and ownership checks enforced by
-/// `resolve_executable`. Prevents `#!/usr/bin/env ...` child launchers from
-/// resolving an interpreter from an unsafe search directory.
+/// traversal chain is verified AND whose final directory is non-writable (never
+/// sticky `/tmp` or traversal-only ancestors). Never falls back to unchecked
+/// defaults; prevents `#!/usr/bin/env ...` child launchers from resolving an
+/// interpreter from an unsafe search directory.
 pub(super) fn sanitized_child_path(raw: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
-    let default_path = std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin");
-    let source = raw.filter(|v| !v.is_empty()).unwrap_or(default_path);
     #[cfg(unix)]
     let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
-    let mut trusted = Vec::new();
-    for dir in std::env::split_paths(source) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            if let Ok(resolved) = validate_symlink_chain(&dir, euid, unmapped_root)
-                && std::fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir())
+    let collect_trusted = |candidates: Vec<PathBuf>| -> Vec<PathBuf> {
+        let mut trusted = Vec::new();
+        for dir in candidates {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            #[cfg(unix)]
             {
-                trusted.push(resolved);
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(resolved) = validate_symlink_chain(&dir, euid, unmapped_root)
+                    && let Ok(meta) = std::fs::symlink_metadata(&resolved)
+                    && is_trusted_search_dir_for_path(
+                        &resolved,
+                        meta.is_dir(),
+                        meta.uid(),
+                        meta.mode(),
+                        euid,
+                        unmapped_root,
+                    )
+                {
+                    trusted.push(resolved);
+                }
+            }
+            #[cfg(not(unix))]
+            if std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+                trusted.push(dir);
             }
         }
-        #[cfg(not(unix))]
-        if std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-            trusted.push(dir);
-        }
-    }
+        trusted
+    };
+    let mut trusted = raw
+        .filter(|v| !v.is_empty())
+        .map(|source| collect_trusted(std::env::split_paths(source).collect()))
+        .unwrap_or_default();
     if trusted.is_empty() {
-        return std::ffi::OsString::from("/usr/bin:/bin");
+        trusted = collect_trusted(vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
     }
-    std::env::join_paths(trusted).unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"))
+    std::env::join_paths(trusted).unwrap_or_default()
 }
 
-/// Verify that a sensitive config/pool file path (e.g. `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE`)
-/// is a clean-absolute regular non-symlink file owned by the service user or root,
-/// not group/world-writable, beneath a verified parent chain.
-pub(super) fn validate_trusted_regular_file(path: &Path) -> Result<()> {
+/// Open a sensitive private file (e.g. `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE`) once
+/// with `O_NOFOLLOW`, verify strict private permissions (`0o077 == 0`) and owner
+/// trust on that exact descriptor via `fstat`, and bounded-read at most
+/// `max_bytes` without allocating unbounded memory.
+pub(super) fn read_trusted_private_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let path_str = path.to_str().context("untrusted file path")?;
     ensure!(
         path.is_absolute()
             && path.as_os_str().len() <= 4096
-            && path
-                .to_str()
-                .is_some_and(|s| !s.chars().any(char::is_control)),
+            && !path_str.is_empty()
+            && path_str.trim() == path_str
+            && !path_str.chars().any(char::is_control),
         "untrusted file path"
     );
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         ensure!(is_clean_absolute(path), "untrusted file path");
         let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
         let parent = path.parent().context("untrusted file path")?;
         let file_name = path.file_name().context("untrusted file path")?;
         let resolved_parent = validate_symlink_chain(parent, euid, unmapped_root)?;
         let leaf = resolved_parent.join(file_name);
-        let meta = std::fs::symlink_metadata(&leaf).context("untrusted file path")?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&leaf)
+            .context("untrusted file path")?;
+        let meta = file.metadata().context("untrusted file path")?;
         ensure!(
             meta.file_type().is_file()
-                && !meta.file_type().is_symlink()
                 && is_trusted_owner_for_path(&leaf, meta.uid(), euid, unmapped_root)
-                && (meta.mode() & 0o022) == 0,
+                && (meta.mode() & 0o077) == 0,
             "untrusted file path"
         );
-    }
+        file
+    };
     #[cfg(not(unix))]
-    {
+    let file = {
         let meta = std::fs::symlink_metadata(path).context("untrusted file path")?;
         ensure!(meta.file_type().is_file(), "untrusted file path");
-    }
-    Ok(())
+        std::fs::File::open(path).context("untrusted file path")?
+    };
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("untrusted file path")?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= max_bytes,
+        "untrusted file path"
+    );
+    Ok(bytes)
 }
 
 /// Own all descendants, including when solve's future is dropped by shutdown or
@@ -3284,6 +3345,12 @@ invocation=${invocation%%\"*}
             Some(overflow),
         ));
         assert!(!is_trusted_owner_for_path(
+            Path::new("/usr/local/bin/omp"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_owner_for_path(
             Path::new("/opt/thirdparty/omp"),
             overflow,
             euid,
@@ -3294,6 +3361,47 @@ invocation=${invocation%%\"*}
             overflow,
             euid,
             Some(overflow),
+        ));
+        // `/nix` is reachable for traversal toward `/nix/store`, but NEVER as a
+        // PATH search directory or executable root itself.
+        assert!(is_trusted_dir_for_path(
+            Path::new("/nix"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(is_trusted_owner_for_path(
+            Path::new("/nix/store/abc-omp/bin/omp"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_search_dir_for_path(
+            Path::new("/nix"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_search_dir_for_path(
+            Path::new("/usr/local/bin"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_search_dir_for_path(
+            Path::new("/tmp"),
+            true,
+            0,
+            0o41777,
+            euid,
+            None,
         ));
         assert!(!is_trusted_owner_for_path(
             Path::new("/usr/../home/attacker/omp"),
@@ -3402,14 +3510,15 @@ invocation=${invocation%%\"*}
         let bogus_euid = euid.wrapping_add(1).max(1);
         assert!(validate_symlink_chain(&dir_link.join("sh"), bogus_euid, None).is_err());
 
-        // Child PATH sanitization strips relative and group/world-writable directories
-        // while keeping private owner-trusted directories and /usr/bin.
+        // Child PATH sanitization strips relative, sticky (/tmp), and group/world-writable
+        // directories while keeping private owner-trusted directories and /usr/bin.
         let unsafe_dir = root.path().join("world-writable");
         std::fs::create_dir(&unsafe_dir).unwrap();
         std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         let raw_path = std::env::join_paths([
             Path::new("."),
             Path::new("relative/bin"),
+            Path::new("/tmp"),
             &unsafe_dir,
             &bin_dir,
             Path::new("/usr/bin"),
@@ -3420,16 +3529,24 @@ invocation=${invocation%%\"*}
         assert!(entries.contains(&std::fs::canonicalize(&bin_dir).unwrap()));
         assert!(!entries.iter().any(|p| !p.is_absolute()));
         assert!(!entries.iter().any(|p| p.ends_with("world-writable")));
+        assert!(
+            !entries
+                .iter()
+                .any(|p| p == Path::new("/tmp") || p == Path::new("/private/tmp"))
+        );
 
-        // Trusted regular file check accepts private regular files and rejects symlinks & 0o644/0o664 writable files.
+        // Private bounded file reader accepts 0o600 regular files and rejects 0o644,
+        // symlinks, trailing-whitespace names, and oversized payloads.
         let pool = bin_dir.join("pool.json");
         std::fs::write(&pool, b"{}").unwrap();
         std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(validate_trusted_regular_file(&pool).is_ok());
-        std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o660)).unwrap();
-        assert!(validate_trusted_regular_file(&pool).is_err());
+        assert_eq!(read_trusted_private_file_bounded(&pool, 64).unwrap(), b"{}");
+        std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_trusted_private_file_bounded(&pool, 64).is_err());
+        std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_trusted_private_file_bounded(&pool, 1).is_err());
         let pool_link = bin_dir.join("pool-link.json");
         std::os::unix::fs::symlink(&pool, &pool_link).unwrap();
-        assert!(validate_trusted_regular_file(&pool_link).is_err());
+        assert!(read_trusted_private_file_bounded(&pool_link, 64).is_err());
     }
 }

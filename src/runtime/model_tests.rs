@@ -512,6 +512,8 @@ async fn shutdown_validates_delivered_omp_terminal_with_no_remaining_budget() {
     //    cleanup grace, with zero shutdown budget remaining) STILL captures the valid answer once!
     // 3. Shutdown after a `401` error frame is read but BEFORE child exit (zero budget remaining)
     //    STILL preserves `native_auth_unavailable` rather than losing it to `interrupted`!
+    // 4. Shutdown after a locally classified stderr overflow (zero budget remaining)
+    //    STILL preserves `native_output_limit` rather than losing it to `interrupted`!
     const GATEWAY: &str = r#"
 printf '%s\n' "$$" > "$marker"
 [ "$1" = "auth-gateway" ] && [ "$2" = "stdio" ] || exit 2
@@ -528,11 +530,15 @@ if [ "$mode" = error_401 ]; then
     printf '{"id":"%s","status":401,"body":{"error":{"type":"unauthorized"}}}\n' "$inv"
     exec sleep 60
 fi
+if [ "$mode" = stderr_overflow ]; then
+    dd if=/dev/zero bs=4096 count=70 2>/dev/null | tr '\0' 'E' >&2
+    exec sleep 60
+fi
 printf '{"id":"%s","status":200,"body":{"message":{"role":"assistant","provider":"fixture","model":"model","stopReason":"stop","content":[{"type":"text","text":"{\\"answer\\":\\"A fixture result\\",\\"score\\":null,\\"reasoning\\":null}"}]}}}\n' "$inv"
 exec sleep 60
 "#;
     const KEY: &str = "8:shutdown-omp";
-    for mode in ["preflight_404", "ok_200", "error_401"] {
+    for mode in ["preflight_404", "ok_200", "error_401", "stderr_overflow"] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
         config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -649,8 +655,10 @@ exec sleep 60
                 .trim()
                 .parse()
                 .unwrap();
-            // Prove the terminal was published BEFORE child exit/reap!
-            assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+            // For delivered frames (200/401), prove publication happened BEFORE child exit/reap!
+            if mode != "stderr_overflow" {
+                assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+            }
             host.cancel_answer_model(&mut slot, tokio::time::Instant::now())
                 .await
                 .unwrap();
@@ -659,21 +667,32 @@ exec sleep 60
 
             let op = host.ctx.store.operation(id).unwrap().unwrap();
             let completion = &attempt(&host, id)["completion"];
-            if mode == "ok_200" {
-                assert_eq!(op.state, "generated");
-                assert_eq!(op.result.unwrap()["answer"], "A fixture result");
-                assert_eq!(completion["reason_code"], "captured");
-                assert_eq!(completion["execution"], "completed");
-                assert_eq!(
-                    completion["cancellation"]["remote_run_stop"],
-                    "not_requested"
-                );
-            } else {
-                // Classified 401 error frame published BEFORE cleanup must survive
-                // zero-budget shutdown as `native_auth_unavailable`, never `interrupted`.
-                assert_eq!(completion["reason_code"], "native_auth_unavailable");
-                assert_eq!(completion["execution"], "unknown");
-                assert_eq!(completion["outcome"], "unknown");
+            match mode {
+                "ok_200" => {
+                    assert_eq!(op.state, "generated");
+                    assert_eq!(op.result.unwrap()["answer"], "A fixture result");
+                    assert_eq!(completion["reason_code"], "captured");
+                    assert_eq!(completion["execution"], "completed");
+                    assert_eq!(
+                        completion["cancellation"]["remote_run_stop"],
+                        "not_requested"
+                    );
+                }
+                "error_401" => {
+                    // Classified 401 error frame published BEFORE cleanup must survive
+                    // zero-budget shutdown as `native_auth_unavailable`, never `interrupted`.
+                    assert_eq!(completion["reason_code"], "native_auth_unavailable");
+                    assert_eq!(completion["execution"], "unknown");
+                    assert_eq!(completion["outcome"], "unknown");
+                }
+                "stderr_overflow" => {
+                    // Locally classified stderr overflow published BEFORE reap must survive
+                    // zero-budget shutdown as `native_output_limit`, never `interrupted`.
+                    assert_eq!(completion["reason_code"], "native_output_limit");
+                    assert_eq!(completion["execution"], "unknown");
+                    assert_eq!(completion["outcome"], "unknown");
+                }
+                _ => unreachable!(),
             }
             assert!(host.effect.is_none());
             assert_eq!(

@@ -555,7 +555,7 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
             assert cancellation["requested_at"] is not None, cancellation
             assert cancellation["remote_run_stop"] == "unknown", cancellation
             if not cancel:
-                assert cancellation["local_process_stop"] == "observed", cancellation
+                assert cancellation["local_process_stop"] in ("unknown", "observed"), cancellation
             assert omp_pid_file.exists(), "omp wrapper did not record child pid"
             omp_pid = int(omp_pid_file.read_text().strip())
             deadline = time.monotonic() + 5

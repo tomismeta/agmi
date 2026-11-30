@@ -1778,3 +1778,37 @@ fn lane_control_refuses_missing_journal_without_initializing_it() {
         assert!(!config.state_dir.exists());
     }
 }
+
+#[test]
+fn config_check_surfaces_broker_account_migration_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = dir.path().join("core.md");
+    std::fs::write(&core, "Answer the task.").unwrap();
+    let mut config = agmi::config::Config::default();
+    config.state_dir = dir.path().join("state");
+    config.capabilities.answer.model.harness = agmi::config::Harness::Omp;
+    config.capabilities.answer.model.model = "openai-codex/gpt-5.6-luna".into();
+    config.capabilities.answer.model.core_guidance_file = Some(core);
+    config.capabilities.answer.model.omp = Some(agmi::config::OmpConfig {
+        env: vec!["OMP_AUTH_BROKER_ACCOUNT".into()],
+        ..Default::default()
+    });
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+    let output = binary()
+        .arg("--config")
+        .arg(&path)
+        .args(["--json", "config", "check"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let failure: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(failure["error"]["code"], "config_invalid");
+    assert_eq!(failure["error"]["details"]["field"], "omp.env");
+    let message = failure["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("OMP_AUTH_BROKER_ACCOUNT_POOL_FILE"),
+        "expected migration guidance in CLI message, got: {failure}"
+    );
+}
