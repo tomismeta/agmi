@@ -75,7 +75,7 @@ pub(crate) struct PreflightFlight {
 }
 enum FlightProcess {
     Native {
-        child: OwnedChild,
+        child: Box<OwnedChild>,
         protocol: NativeProtocol,
         input: Vec<u8>,
     },
@@ -673,7 +673,7 @@ impl PendingLaunch {
                 match spawn_native(&executable, arg0.as_deref(), &args, &scratch.0) {
                     Ok(child) => InferenceStart::Started(Box::new(InferenceFlight {
                         process: FlightProcess::Native {
-                            child,
+                            child: Box::new(child),
                             protocol,
                             input,
                         },
