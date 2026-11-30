@@ -54,9 +54,11 @@ pub fn recovery_inspect(config: &Config, operation: i64) -> Result<Value> {
 }
 
 pub fn recovery_adopt(config: &Config) -> Result<()> {
-    let (_account, mut store) = AccountLock::adopt(config)?;
-    let _gate = AccountAdmissionGuard::acquire(config)?;
-    store.recover()
+    if let Some((_account, mut store)) = AccountLock::adopt_authority(config)? {
+        let _gate = AccountAdmissionGuard::acquire(config)?;
+        store.recover()?;
+    }
+    Ok(())
 }
 
 pub fn recovery_authorize(config: &Config, epoch: u64, kind: LaneId) -> Result<Value> {

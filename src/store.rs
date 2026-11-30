@@ -639,6 +639,17 @@ impl Store {
         Ok(())
     }
     pub(crate) fn read_only(config: &Config) -> Result<Option<Self>> {
+        Ok(Self::read_only_with_version_policy(config, false)?.map(|(store, _)| store))
+    }
+
+    pub(super) fn read_only_for_adoption(config: &Config) -> Result<Option<(Self, i64)>> {
+        Self::read_only_with_version_policy(config, true)
+    }
+
+    fn read_only_with_version_policy(
+        config: &Config,
+        allow_format4_authority: bool,
+    ) -> Result<Option<(Self, i64)>> {
         let path = config.state_dir.join("state.sqlite3");
         if !path.exists() {
             if read_binding(config)?.is_some()
@@ -698,7 +709,9 @@ impl Store {
                 }
             }
         };
-        if version != CURRENT_JOURNAL_FORMAT {
+        let format_supported =
+            version == CURRENT_JOURNAL_FORMAT || (allow_format4_authority && version == 4);
+        if !format_supported {
             bail!("unsupported state schema; stop the runtime and use explicit migration");
         }
         // Pin the file object actually opened: a path swap between the
@@ -720,7 +733,10 @@ impl Store {
         };
         store.check_binding(config)?;
         validate_required_lane_state(&store.db)?;
-        Ok(Some(store))
+        if version == 4 {
+            migration::validate_format4_source(&store.db)?;
+        }
+        Ok(Some((store, version)))
     }
 
     /// Unbound construction is only a unit-fixture convenience, not lifetime authority.

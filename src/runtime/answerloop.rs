@@ -146,9 +146,15 @@ impl AnswerLoopSlot {
     ) -> Result<bool> {
         let kind = LaneId::Answer;
         // Never start a fresh multi-call AnswerLoop under `--once`: the single-shot
-        // command spend allowance is at most one model call per lane. Already-authorized
-        // reconciliation and dispatch continue unaffected.
-        if host.once.is_some()
+        // command spend allowance is at most one model call per lane. A genuine 1-call
+        // AnswerLoop plan stays within that allowance; already-authorized reconciliation
+        // and dispatch continue unaffected.
+        let once_multicall_blocked = host.once.is_some()
+            && host
+                .config
+                .effective_answer_loop()
+                .is_none_or(|eff| eff.max_calls_per_run > 1);
+        if once_multicall_blocked
             || self.run.is_some()
             || !host.model_allowed(kind)
             || !host.active(kind)?
@@ -181,6 +187,9 @@ impl AnswerLoopSlot {
         let Some(eff) = host.config.effective_answer_loop() else {
             return Ok(false);
         };
+        if host.once.is_some() && eff.max_calls_per_run > 1 {
+            return Ok(false);
+        }
         let max_attempts = host.model_attempt_limit(kind)?;
         if host.model_retry_blocker(kind, key)?.is_some()
             || !host.preparation_allowed(kind, challenge.epoch)?
@@ -686,8 +695,15 @@ impl AnswerLoopSlot {
     /// finished synchronously and was immediately recorded so the caller can re-evaluate.
     fn start_slot(&mut self, host: &mut HostContext, plan: SlotPlan) -> Result<bool> {
         let kind = LaneId::Answer;
-        // Defense in depth: never launch AnswerLoop model slots under `--once`.
-        if host.once.is_some() {
+        // Defense in depth: under `--once`, enforce the one-call lane allowance and
+        // never launch multi-call AnswerLoop slots.
+        if let Some(once) = host.once.as_ref()
+            && (!once.lane(kind).model
+                || self
+                    .run
+                    .as_ref()
+                    .is_none_or(|r| r.eff.max_calls_per_run > 1))
+        {
             return Ok(true);
         }
         if !host.permit_current()? {
@@ -772,6 +788,9 @@ impl AnswerLoopSlot {
             }
             return Ok(true);
         };
+        if let Some(once) = host.once.as_mut() {
+            once.lane_mut(kind).model = false;
+        }
         let mut active_slot = ActiveSlot {
             slot_id,
             stage: plan.stage,
@@ -1229,13 +1248,16 @@ impl AnswerLoopSlot {
             NativeExecution::Completed => SlotExecution::Completed,
             NativeExecution::Unknown => SlotExecution::Unknown,
         };
-        let mut observed_provider = comp
+        let observed_provider = comp
             .evidence
             .reported
             .provider
             .as_ref()
             .map(|r| r.value.clone());
-        let mut observed_model = comp
+        // Keep requested and wire-observed model identity strictly separate: never
+        // echo a configured/requested model name into observed_route when wire evidence
+        // did not report a model.
+        let observed_model = comp
             .evidence
             .reported
             .model
@@ -1254,9 +1276,9 @@ impl AnswerLoopSlot {
                 let (outcome, decision, reason_code) = match comp.result {
                     Ok(NativeArtifact::Answer(ans)) => {
                         let res = ans.into_result();
-                        observed_provider = Some(res.provider);
-                        observed_model = Some(res.model);
-                        observed_run_id = Some(res.run_id);
+                        if observed_run_id.is_none() {
+                            observed_run_id = Some(res.run_id);
+                        }
                         if let Some(answer) = res.answer {
                             draft_answer = Some(answer);
                             (
@@ -1290,7 +1312,9 @@ impl AnswerLoopSlot {
                         ),
                     },
                 };
-                let observed_route_json = if observed_provider.is_some() || observed_model.is_some()
+                let observed_route_json = if observed_provider.is_some()
+                    || observed_model.is_some()
+                    || observed_run_id.is_some()
                 {
                     Some(serde_json::to_string(&json!({
                         "provider": observed_provider,
@@ -1327,9 +1351,9 @@ impl AnswerLoopSlot {
                 let mut select_rationale: Option<String> = None;
                 let (final_exec, outcome, decision, reason_code) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
-                        observed_provider = Some(sel.provider);
-                        observed_model = Some(sel.model);
-                        observed_run_id = Some(sel.run_id);
+                        if observed_run_id.is_none() {
+                            observed_run_id = Some(sel.run_id);
+                        }
                         let verdict = SelectVerdict {
                             choice: sel.choice,
                             reason_code: sel.reason_code,
@@ -1379,7 +1403,9 @@ impl AnswerLoopSlot {
                         }
                     }
                 };
-                let observed_route_json = if observed_provider.is_some() || observed_model.is_some()
+                let observed_route_json = if observed_provider.is_some()
+                    || observed_model.is_some()
+                    || observed_run_id.is_some()
                 {
                     Some(serde_json::to_string(&json!({
                         "provider": observed_provider,

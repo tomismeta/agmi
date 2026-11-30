@@ -1167,3 +1167,93 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
         drop(account);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_once_allows_genuine_one_call_pitch_override() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-default-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 6.into();
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.ctx.config.capabilities.answer.model.executable = exe.clone();
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    // Apply an in-memory 1-call AnswerLoop plan (1 Pitch, 0 Sharpen, max_calls_per_run=1)
+    // to verify `--once` enforces the 1-call allowance rather than rejecting AnswerLoop
+    // unconditionally. (Config::load separately rejects 1/0 + stage overrides at load time.)
+    host.ctx.config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 1,
+        max_sharpen_rounds: 0,
+        max_calls_per_run: Some(1),
+        pitch_model: Some(crate::config::StageModelOverride {
+            harness: Harness::Hermes,
+            executable: exe,
+            provider: None,
+            model: "fixture-pitch-override".into(),
+            reasoning: host.ctx.config.capabilities.answer.model.reasoning.clone(),
+            hermes_api_url: host
+                .ctx
+                .config
+                .capabilities
+                .answer
+                .model
+                .hermes_api_url
+                .clone(),
+            omp: None,
+        }),
+        slot_timeout_seconds: Some(30),
+        run_timeout_seconds: Some(120),
+        ..AnswerLoopConfig::default()
+    });
+    assert_eq!(
+        host.ctx
+            .config
+            .effective_answer_loop()
+            .unwrap()
+            .max_calls_per_run,
+        1
+    );
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
+
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_mock_minepoa(
+        listener,
+        host.ctx.config.network.address.clone(),
+        host.ctx.config.network.chain.clone(),
+        Arc::clone(&submitted),
+        Arc::clone(&submit_count),
+    );
+
+    tokio::time::timeout(Duration::from_secs(15), host.run_loop(true))
+        .await
+        .unwrap()
+        .unwrap();
+    let calls = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "1-pitch/0-sharpen plan with pitch_model override must execute exactly 1 call under --once"
+    );
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    server.abort();
+}

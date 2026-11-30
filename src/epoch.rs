@@ -601,17 +601,33 @@ async fn refresh_with_source(
         let cache_path = path(config, close_epoch);
         let persisted = tokio::task::spawn_blocking(move || -> Result<()> {
             private_metadata(&state_dir, true)?;
-            let current = private_metadata(&dir_clone, true)?;
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                let dir_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&dir_clone)?;
+                let current = dir_file.metadata()?;
                 ensure!(
-                    initial_directory.dev() == current.dev()
+                    current.is_dir()
+                        && current.uid() == unsafe { libc::geteuid() }
+                        && current.mode() & 0o077 == 0
+                        && initial_directory.dev() == current.dev()
                         && initial_directory.ino() == current.ino(),
                     "report_directory_changed"
                 );
+                let cache_name = cache_path
+                    .file_name()
+                    .context("report cache path missing filename")?;
+                crate::fs_util::atomic_write_in_dir(&dir_file, cache_name, &bytes, "agmi-epoch")
+                    .map_err(anyhow::Error::from)
             }
-            crate::admin::persist(&cache_path, &bytes)
+            #[cfg(not(unix))]
+            {
+                private_metadata(&dir_clone, true)?;
+                crate::admin::persist(&cache_path, &bytes)
+            }
         })
         .await
         .map_err(|_| anyhow::anyhow!("cache persist task panicked"))

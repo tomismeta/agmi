@@ -227,6 +227,22 @@ impl DirectoryLock {
             Self::acquire_shared(target, false).map(Some)
         }
     }
+    fn persist_file(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+        let target = absolute_target(target)?;
+        if target.parent() != Some(self.path.as_path()) {
+            return Err(unsafe_file());
+        }
+        #[cfg(unix)]
+        {
+            let file_name = target.file_name().ok_or_else(unsafe_file)?;
+            crate::fs_util::atomic_write_in_dir(&self._file, file_name, bytes, "agmi-admin")
+                .map_err(|_| io_error())
+        }
+        #[cfg(not(unix))]
+        {
+            persist(&target, bytes)
+        }
+    }
 }
 
 /// Hold across the initial configuration read and durable account binding.
@@ -240,6 +256,12 @@ impl ConfigDirectoryGuard {
         self._lock
             .additional(&target)
             .map(|lock| lock.map(|lock| Self { _lock: lock }))
+    }
+    pub(crate) fn matches_parent(&self, target: &Path) -> bool {
+        absolute_target(target).is_ok_and(|abs| abs.parent() == Some(self._lock.path.as_path()))
+    }
+    pub(crate) fn persist_file(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+        self._lock.persist_file(target, bytes)
     }
 }
 pub fn lock_config_directory(path: &Path) -> Result<ConfigDirectoryGuard> {
@@ -533,6 +555,7 @@ fn mutation_fence(config: &Config) -> Result<()> {
         "Cannot mutate configuration or guidance while migration is incomplete or its state cannot be verified.",
     ))
 }
+#[cfg(any(test, not(unix)))]
 pub(crate) fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
     if path.parent().is_none() {
         return Err(unsafe_file());
@@ -841,7 +864,7 @@ pub fn apply(
     validate_patch(&patch, &patch_shape(), 0)?;
     let source_path = path;
     let path = absolute_target(path)?;
-    let _lock = DirectoryLock::acquire(&path, true)?;
+    let lock = DirectoryLock::acquire(&path, true)?;
     let old_bytes = config_bytes(&path)?;
     let old_revision = check_revision(
         expected_revision,
@@ -861,7 +884,7 @@ pub fn apply(
     mutation_fence(&old)?;
     mutation_fence(&candidate)?;
     if !dry_run {
-        persist(&path, &bytes)?;
+        lock.persist_file(&path, &bytes)?;
     }
     let candidate_file_revision = digest(&bytes);
     Ok(

@@ -541,6 +541,19 @@ impl Installation {
             } else {
                 anyhow::bail!("conversion completion lacks exact recorded approval")
             }
+        } else if token.is_some()
+            && sealed["phase"] == "complete"
+            && sealed["token"].as_str() == token.as_deref()
+            && sealed["further_migration_required"] == true
+        {
+            // Re-entry after a crash between finishing a historical seal and
+            // checkpointing the transition to a distinct current-format approval.
+            let expected = token.as_deref().expect("checked token present");
+            if record.cancelled {
+                sealed.clone()
+            } else {
+                migration::resume(&self.config, &inspection.state_dir, expected)?
+            }
         } else {
             self.verify_transaction_inputs()?;
             let preserving = record.payload["authorization"] == "preserving";

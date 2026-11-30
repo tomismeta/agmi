@@ -410,8 +410,23 @@ impl AccountLock {
         Self::acquire_with_migration(config, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn adopt(config: &Config) -> Result<(Self, Store)> {
         Self::acquire_with_migration(config, true)
+    }
+
+    /// Stopped authority adoption that supports both current format-5 journals (returning
+    /// the opened `Store` for interrupted-model recovery) and intact format-4 journals
+    /// (anchoring authority files without opening or mutating the format-4 SQLite journal).
+    pub(crate) fn adopt_authority(config: &Config) -> Result<Option<(Self, Store)>> {
+        migration::ensure_no_pending(config)?;
+        let gate = AccountAdmissionGuard::for_initialization(config, true)?;
+        let mut file = Self::open_writer(config, true)?;
+        file.try_lock()
+            .map_err(std::io::Error::from)
+            .context("another runtime already owns this account")?;
+        let store = Self::open_bound_store_inner(&mut file, config, &gate, true, true, true)?;
+        Ok(store.map(|store| (Self(file), store)))
     }
 
     pub(super) fn open_writer(config: &Config, adopt: bool) -> Result<File> {
@@ -448,6 +463,18 @@ impl AccountLock {
         adopt: bool,
         stopped: bool,
     ) -> Result<Store> {
+        Self::open_bound_store_inner(file, config, gate, adopt, stopped, false)?
+            .context("bound store missing")
+    }
+
+    fn open_bound_store_inner(
+        file: &mut File,
+        config: &Config,
+        gate: &AccountAdmissionGuard,
+        adopt: bool,
+        stopped: bool,
+        allow_format4_authority: bool,
+    ) -> Result<Option<Store>> {
         if config.network.address.is_empty()
             || config.network.credential_file.as_os_str().is_empty()
         {
@@ -496,9 +523,18 @@ impl AccountLock {
         {
             bail!("unbound journal requires intact evidence and explicit stopped adoption");
         }
+        let mut existing_version: Option<i64> = None;
         if !fresh {
             // All authority checks precede writable SQLite setup, routing and recovery.
-            let existing = Store::read_only(config)?.context("bound journal is missing")?;
+            let (existing, version) = if allow_format4_authority && adopt && stopped {
+                Store::read_only_for_adoption(config)?.context("bound journal is missing")?
+            } else {
+                (
+                    Store::read_only(config)?.context("bound journal is missing")?,
+                    CURRENT_JOURNAL_FORMAT,
+                )
+            };
+            existing_version = Some(version);
             migration::ensure_complete(&existing.db)?;
             existing.check_config_identity(config)?;
             let (database_id, sequence) = existing.database_identity()?;
@@ -545,6 +581,9 @@ impl AccountLock {
         } else {
             gate.validate(config)?;
         }
+        if allow_format4_authority && existing_version == Some(4) {
+            return Ok(None);
+        }
         let authority = binding.map(|binding| {
             (
                 (binding_path.clone(), binding),
@@ -584,7 +623,7 @@ impl AccountLock {
         }
         store.continuity()?;
         gate.validate(config)?;
-        Ok(store)
+        Ok(Some(store))
     }
 
     pub(super) fn mark_writer(file: &mut File, path: &Path) -> Result<()> {

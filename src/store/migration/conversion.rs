@@ -1,10 +1,18 @@
 use super::*;
 
 pub(super) fn add_current_state(db: &Connection, source: i64, gates: &LaneGateSet) -> Result<()> {
-    initialize_schema(db)?;
-    super::super::schema::add_current_columns(db)?;
-    if source < 4 {
-        initialize_lane_state(db, gates)?;
+    if source == 4 {
+        // Never run full CREATE TABLE IF NOT EXISTS over predecessor tables when
+        // converting format 4 -> 5; missing predecessor tables must have been rejected
+        // by validate_source rather than silently fabricated as empty.
+        super::super::schema::add_format5_state(db)?;
+        super::super::schema::add_current_columns(db)?;
+    } else {
+        initialize_schema(db)?;
+        super::super::schema::add_current_columns(db)?;
+        if source < 4 {
+            initialize_lane_state(db, gates)?;
+        }
     }
     Ok(())
 }
@@ -26,9 +34,10 @@ pub(super) fn validate_source(db: &Connection, version: i64) -> Result<()> {
             );
         }
     }
-    if version == 3 {
-        // These were mandatory format3 tables. Sparse historical schedule rows
-        // are not lane authority; only the new format provisions a required set.
+    if version == 3 || version == 4 {
+        // Mandatory predecessor tables shared by format 3 and format 4. Missing safety
+        // tables (such as request_restrictions) indicate an incomplete restore and must
+        // fail closed rather than being fabricated empty during conversion.
         for table in [
             "control",
             "operations",
@@ -38,7 +47,6 @@ pub(super) fn validate_source(db: &Connection, version: i64) -> Result<()> {
             "request_restrictions",
             "lane_observations",
             "lane_observation_evidence",
-            "assignment_selection",
             "runtime_state",
             "runtime_authority",
             "health_evidence",
@@ -60,7 +68,13 @@ pub(super) fn validate_source(db: &Connection, version: i64) -> Result<()> {
         ] {
             ensure!(
                 table_exists(db, table)?,
-                "source format3 required table missing: {table}"
+                "source format{version} required table missing: {table}"
+            );
+        }
+        if version == 3 {
+            ensure!(
+                table_exists(db, "assignment_selection")?,
+                "source format3 required table missing: assignment_selection"
             );
         }
     }

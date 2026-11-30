@@ -2631,3 +2631,120 @@ fn pending_target4_seal_recovers_anchored_binding_and_then_upgrades_to_format5()
     assert_eq!(final_inspect.kind, UpgradeKind::Compatible);
     assert_eq!(final_inspect.journal_format, Some(CURRENT_JOURNAL_FORMAT));
 }
+
+#[test]
+fn incomplete_format4_missing_request_restrictions_refuses_preview_and_apply_without_mutation() {
+    let fixture = current_upgrade_fixture();
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS answerloop_material;
+         DROP TABLE IF EXISTS answerloop_slot;
+         DROP TABLE IF EXISTS answerloop_run;
+         UPDATE control SET version=4 WHERE singleton=1;",
+    )
+    .unwrap();
+    // Intact format-4 journal previews cleanly first.
+    let intact_preview = preview(&fixture.path, &json!({})).unwrap();
+    let intact_token = intact_preview["token"].as_str().unwrap().to_owned();
+
+    // Now simulate an incomplete restore missing `request_restrictions`.
+    db.execute_batch("DROP TABLE request_restrictions;")
+        .unwrap();
+    let before = evidence_digest(&db).unwrap();
+    drop(db);
+
+    let prev_err = preview(&fixture.path, &json!({})).unwrap_err();
+    assert!(
+        prev_err
+            .to_string()
+            .contains("source format4 required table missing: request_restrictions"),
+        "unexpected preview error: {prev_err:#}"
+    );
+    let apply_err = apply(
+        &fixture.path,
+        &intact_preview["request"],
+        &intact_token,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        apply_err
+            .to_string()
+            .contains("source format4 required table missing: request_restrictions"),
+        "unexpected apply error: {apply_err:#}"
+    );
+
+    // Journal must remain untouched at format 4 without a fabricated request_restrictions table.
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence_digest(&db).unwrap(), before);
+    assert!(!table_exists(&db, "request_restrictions").unwrap());
+    let version: i64 = db
+        .query_row("SELECT version FROM control WHERE singleton=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 4);
+}
+
+#[test]
+fn unanchored_format4_binding_refuses_standalone_migrate_until_stopped_adopt_authority() {
+    let fixture = current_upgrade_fixture();
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS answerloop_material;
+         DROP TABLE IF EXISTS answerloop_slot;
+         DROP TABLE IF EXISTS answerloop_run;
+         UPDATE control SET version=4 WHERE singleton=1;",
+    )
+    .unwrap();
+    let before = evidence_digest(&db).unwrap();
+    drop(db);
+
+    // Remove admission_inode to model an authentic pre-gate writer-only format-4 binding.
+    let binding_path = lock_path(&fixture.config, "binding").unwrap();
+    let mut binding = read_binding(&fixture.config).unwrap().unwrap();
+    assert!(binding.writer_inode.is_some());
+    binding.admission_inode = None;
+    write_binding(&binding_path, &binding).unwrap();
+
+    // Both managed inspection and standalone preview MUST refuse the unanchored format-4 binding.
+    assert!(inspect_upgrade(&fixture.path).is_err());
+    assert!(preview(&fixture.path, &json!({})).is_err());
+
+    // Stopped authority-only adoption anchors admission_inode without touching format-4 SQLite.
+    let adopted = AccountLock::adopt_authority(&fixture.config).unwrap();
+    assert!(
+        adopted.is_none(),
+        "format-4 adoption must stay authority-only without opening format-5 store"
+    );
+    let anchored = read_binding(&fixture.config).unwrap().unwrap();
+    assert!(anchored.writer_inode.is_some());
+    assert!(anchored.admission_inode.is_some());
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence_digest(&db).unwrap(), before);
+    drop(db);
+
+    // After adoption, both managed inspection and 4 -> 5 migration succeed cleanly.
+    let insp = inspect_upgrade(&fixture.path).unwrap();
+    assert_eq!(insp.kind, UpgradeKind::Conversion);
+    assert_eq!(insp.journal_format, Some(4));
+    let p5 = preview(&fixture.path, &json!({})).unwrap();
+    apply(
+        &fixture.path,
+        &p5["request"],
+        p5["token"].as_str().unwrap(),
+        None,
+    )
+    .unwrap();
+    let done = inspect_upgrade(&fixture.path).unwrap();
+    assert_eq!(done.kind, UpgradeKind::Compatible);
+    assert_eq!(done.journal_format, Some(CURRENT_JOURNAL_FORMAT));
+}

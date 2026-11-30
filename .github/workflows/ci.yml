@@ -27,14 +27,21 @@ jobs:
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
       - name: Formatting
         run: cargo +1.96.0 fmt --all -- --check
+      - name: Stage private node fixture for strict executable trust
+        run: |
+          priv_bin="$HOME/.agmi-ci-bin"
+          install -d -m 0700 "$priv_bin"
+          install -m 0700 "$(command -v node)" "$priv_bin/node"
+          "$priv_bin/node" --version
+          printf '%s\n' "$priv_bin" >> "$GITHUB_PATH"
       - name: Native bridge syntax
         run: node --check adapters/openclaw.mjs
       - name: Native bridge contracts
         run: python3 tests/native_bridge_smoke.py
       - name: Standalone omp compatibility fixtures
         run: |
-          omp_dir="$RUNNER_TEMP/agmi-omp"
-          mkdir -p "$omp_dir"
+          omp_dir="$HOME/.agmi-ci-omp"
+          install -d -m 0700 "$omp_dir"
           fetch_omp() {
             local version="$1" digest="$2" output="$omp_dir/omp-$1"
             curl --fail --silent --show-error --location \
@@ -252,14 +259,17 @@ jobs:
             -v "$PWD/tests:/tests:ro" \
             -v "$RUNNER_TEMP/agmi-package/install/bin/agmi:/input/agmi-source:ro" \
             -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-            -v "$RUNNER_TEMP/agmi-omp:/input/omp:ro" \
+            -v "$HOME/.agmi-ci-omp:/input/omp:ro" \
             --entrypoint /bin/sh agmi-systemd-fixture -ec '
+              install -d -m 0755 /usr/local/libexec/agmi-omp
+              install -m 0755 /input/omp/omp-19.0.1 /usr/local/libexec/agmi-omp/omp-19.0.1
+              install -m 0755 /input/omp/omp-19.3.0 /usr/local/libexec/agmi-omp/omp-19.3.0
               runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /input/omp/omp-19.0.1
+                python3 -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /usr/local/libexec/agmi-omp/omp-19.0.1
               runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /input/omp/omp-19.0.1
+                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.0.1
               runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /input/omp/omp-19.3.0
+                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.3.0
               runuser -u agmi-systemd-fixture -- \
                 python3 -u /tests/lifecycle_smoke.py /input/agmi --scenario init
               runuser -u agmi-systemd-fixture -- \

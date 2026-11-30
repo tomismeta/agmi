@@ -342,6 +342,7 @@ pub(crate) fn is_tool_enabled_model(provider: &str, model: &str) -> bool {
             || leaf.strip_prefix("sonar-").is_some_and(|rest| {
                 rest.len() == 10 && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
             }))
+        || leaf.starts_with("llama-3.1-sonar-")
         || leaf == "gpt-4o-search-preview"
         || leaf.starts_with("gpt-4o-search-preview-")
         || leaf == "gpt-4o-mini-search-preview"
@@ -2000,12 +2001,16 @@ impl Config {
     pub fn answer_loop_route_summary(&self) -> Option<serde_json::Value> {
         let eff = self.effective_answer_loop()?;
         let stage_route = |m: &ModelConfig| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "harness": m.harness,
                 "executable": m.executable,
                 "model": m.model,
                 "reasoning": m.reasoning,
-            })
+            });
+            if let Some(provider) = &m.provider {
+                obj["provider"] = serde_json::json!(provider);
+            }
+            obj
         };
         Some(serde_json::json!({
             "enabled": true,

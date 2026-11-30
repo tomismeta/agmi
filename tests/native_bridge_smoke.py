@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -371,6 +372,17 @@ class HermesContract(unittest.TestCase):
             bad_deadline, bad_events = self.invoke()
             self.assert_prelaunch_refusal(bad_deadline, 81)
             self.assertEqual([e['event'] for e in bad_events], ['bootstrap', 'resolve'])
+            # Sub-second positive remainder under a valid 1-second timeout is preserved
+            # as a positive fractional budget rather than floored to 0 and refused.
+            self.payload['timeout_seconds'] = 1
+            self.payload['deadline_unix_ms'] = int(time.time() * 1000) + 750
+            subsec_ok, subsec_events = self.invoke()
+            self.assertEqual(subsec_ok.returncode, 0, subsec_ok.stderr)
+            budget = subsec_events[3]['run_budget_seconds']
+            self.assertIsInstance(budget, float)
+            self.assertGreater(budget, 0.0)
+            self.assertLessEqual(budget, 1.0)
+            self.payload['timeout_seconds'] = 13
             # Malformed or unsafe resolved base_url values fail closed before agent construction.
             self.payload.pop('deadline_unix_ms', None)
             for bad_url in (

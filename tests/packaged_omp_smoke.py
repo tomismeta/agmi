@@ -80,14 +80,18 @@ class Inference(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        assert self.path in ("/inference", "/v1/chat/completions"), self.path
+        path = self.path.split("?", 1)[0]
+        assert (
+            path in ("/inference", "/v1/chat/completions", "/v1/responses", "/v1/messages")
+            or (path.startswith("/v1/models/") and path.endswith(":streamGenerateContent"))
+        ), self.path
         size = int(self.headers["Content-Length"])
         assert 0 < size <= 2 * 1024 * 1024, size
         body = json.loads(self.rfile.read(size))
-        self.server.calls.append(body)
-        if self.path == "/v1/chat/completions":
+        self.server.calls.append((path, dict(self.headers), body))
+        if path == "/v1/chat/completions":
             if self.server.expected_auth is not None:
-                assert self.headers.get("Authorization") == self.server.expected_auth, dict(self.headers)
+                assert self.headers.get("Authorization") == f"Bearer {self.server.expected_auth}", dict(self.headers)
             common = {"id": "fixture", "object": "chat.completion.chunk",
                       "model": self.server.wire_model or body["model"]}
             chunks = [{**common, "choices": [{"index": 0, "finish_reason": None,
@@ -95,6 +99,67 @@ class Inference(http.server.BaseHTTPRequestHandler):
                       {**common, "choices": [{"index": 0, "finish_reason": "stop", "delta": {}}]}]
             data = b"".join(b"data: " + json.dumps(chunk).encode() + b"\n\n" for chunk in chunks)
             data += b"data: [DONE]\n\n"
+            content_type = "text/event-stream"
+        elif path == "/v1/responses":
+            if self.server.expected_auth is not None:
+                assert self.headers.get("Authorization") == f"Bearer {self.server.expected_auth}", dict(self.headers)
+            model_name = self.server.wire_model or body["model"]
+            response = {"id": "resp_fixture", "object": "response", "model": model_name}
+            item = {"id": "msg_fixture_0", "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": ARTIFACT, "annotations": []}]}
+            events = [
+                {"type": "response.created", "response": {**response, "status": "in_progress"}},
+                {"type": "response.output_item.added", "output_index": 0,
+                 "item": {"id": "msg_fixture_0", "type": "message", "role": "assistant",
+                          "status": "in_progress", "content": []}},
+                {"type": "response.output_item.done", "output_index": 0, "item": item},
+                {"type": "response.completed", "response": {
+                    **response, "status": "completed", "output": [item],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                }},
+            ]
+            data = b"".join(b"data: " + json.dumps(ev).encode() + b"\n\n" for ev in events)
+            content_type = "text/event-stream"
+        elif path == "/v1/messages":
+            if self.server.expected_auth is not None:
+                assert (
+                    self.headers.get("x-api-key") == self.server.expected_auth
+                    or self.headers.get("Authorization") == f"Bearer {self.server.expected_auth}"
+                ), dict(self.headers)
+            model_name = self.server.wire_model or body["model"]
+            events = [
+                {"type": "message_start", "message": {
+                    "id": "msg_fixture", "type": "message", "role": "assistant", "model": model_name,
+                    "content": [], "stop_reason": None, "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                }},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ARTIFACT}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                 "usage": {"output_tokens": 1}},
+                {"type": "message_stop"},
+            ]
+            data = b"".join(
+                b"event: " + ev["type"].encode() + b"\ndata: " + json.dumps(ev).encode() + b"\n\n"
+                for ev in events
+            )
+            content_type = "text/event-stream"
+        elif path.startswith("/v1/models/") and path.endswith(":streamGenerateContent"):
+            if self.server.expected_auth is not None:
+                assert (
+                    self.headers.get("x-goog-api-key") == self.server.expected_auth
+                    or self.headers.get("Authorization") == f"Bearer {self.server.expected_auth}"
+                ), dict(self.headers)
+            gmodel = self.server.wire_model or path.removeprefix("/v1/models/").removesuffix(":streamGenerateContent")
+            events = [
+                {"candidates": [{"content": {"parts": [{"text": ARTIFACT}], "role": "model"}}],
+                 "modelVersion": gmodel},
+                {"candidates": [{"content": {"parts": [], "role": "model"}, "finishReason": "STOP"}],
+                 "modelVersion": gmodel,
+                 "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}},
+            ]
+            data = b"".join(b"data: " + json.dumps(ev).encode() + b"\n\n" for ev in events)
             content_type = "text/event-stream"
         elif self.server.stall:
             # Never send a result in this scenario. Only teardown releases us.
@@ -143,7 +208,8 @@ def large_guidance(label, char):
 
 def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
              effort="low", upstream_model=None, wire=False, wire_model=None,
-             large=False, stall=False, cancel=False, go_loopback_key=None):
+             large=False, stall=False, cancel=False, go_loopback_key=None,
+             go_api=None, go_model_id=None, go_thinking=None, go_compat=None):
     root.mkdir()
     fixture = Fixture(agmi, root)
     provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Inference)
@@ -152,7 +218,7 @@ def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
     provider.release = threading.Event()
     provider.response = {"parts": output, "upstreamModel": upstream_model}
     provider.wire_model = wire_model
-    provider.expected_auth = f"Bearer {go_loopback_key}" if go_loopback_key is not None else None
+    provider.expected_auth = go_loopback_key
     thread = threading.Thread(target=provider.serve_forever, daemon=True)
     thread.start()
     try:
@@ -161,11 +227,31 @@ def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
             agent = home / ".omp/agent"
             agent.mkdir(parents=True)
             route = "opencode-go"
-            model_id = "glm-5.3"
-            (agent / "models.yml").write_text(json.dumps({"providers": {route: {
-                "baseUrl": f"http://127.0.0.1:{provider.server_port}/v1",
-                "apiKey": go_loopback_key,
-            }}}))
+            model_id = go_model_id or "glm-5.3"
+            base_url = (
+                f"http://127.0.0.1:{provider.server_port}"
+                if go_api == "anthropic-messages"
+                else f"http://127.0.0.1:{provider.server_port}/v1"
+            )
+            go_cfg = {"baseUrl": base_url, "apiKey": go_loopback_key}
+            if go_api is not None:
+                model_cfg = {
+                    "id": model_id,
+                    "name": f"Go fixture {go_api}",
+                    "api": go_api,
+                    "reasoning": True,
+                    "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 131072,
+                    "maxTokens": 32768,
+                }
+                if go_thinking is not None:
+                    model_cfg["thinking"] = go_thinking
+                if go_compat is not None:
+                    model_cfg["compat"] = go_compat
+                go_cfg["api"] = go_api
+                go_cfg["models"] = [model_cfg]
+            (agent / "models.yml").write_text(json.dumps({"providers": {route: go_cfg}}))
             omp_cfg = dict(provider_discovery_cwd=str(home))
         else:
             agent = home / ".omp/profiles/fixture/agent"
@@ -206,7 +292,7 @@ def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
 
         if stall:
             wait_for(fixture, lambda: len(provider.calls) == 1, "held inference was never dispatched")
-            held = provider.calls[0]
+            held = provider.calls[0][2]
             assert pid_alive(held["pid"]) and Path(held["cwd"]).is_dir(), held["pid"]
             assert not fixture.writes and not fixture.dispatched()
             assert not any(record.get("completion") for _, record in model_attempts(fixture))
@@ -251,15 +337,30 @@ def run_case(agmi, omp, root, case, output, code, execution, outcome, *,
                 assert go_loopback_key not in (root / "runtime.stderr").read_text(errors="replace")
         elif wire or go_loopback_key is not None:
             assert len(provider.calls) == 1, f"{case}: fixture inference count {len(provider.calls)}"
-            call = provider.calls[0]
-            assert call["model"] == model_id and call["reasoning_effort"] == effort
-            assert not call.get("tools") and call.get("tool_choice") in (None, "none")
-            assert "No tools or external actions" in json.dumps(call["messages"])
+            req_path, _req_headers, call = provider.calls[0]
+            if go_api == "openai-responses":
+                assert req_path == "/v1/responses", req_path
+                assert call["model"] == model_id and call.get("reasoning", {}).get("effort") == effort
+                assert not call.get("tools") and call.get("tool_choice") in (None, "none")
+                assert "No tools or external actions" in json.dumps(call)
+            elif go_api == "anthropic-messages":
+                assert req_path == "/v1/messages", req_path
+                assert call["model"] == model_id and not call.get("tools")
+                assert "No tools or external actions" in json.dumps(call.get("system"))
+            elif go_api == "google-generative-ai":
+                assert req_path == f"/v1/models/{model_id}:streamGenerateContent", req_path
+                assert not call.get("tools") and not call.get("toolConfig")
+                assert "No tools or external actions" in json.dumps(call.get("systemInstruction"))
+            else:
+                assert req_path == "/v1/chat/completions", req_path
+                assert call["model"] == model_id and call["reasoning_effort"] == effort
+                assert not call.get("tools") and call.get("tool_choice") in (None, "none")
+                assert "No tools or external actions" in json.dumps(call["messages"])
             reported = completion["reported"]
             assert reported["model"]["value"] == (wire_model or model_id), reported
         else:
             assert len(provider.calls) == 1, f"{case}: fixture inference count {len(provider.calls)}"
-            call = provider.calls[0]
+            _req_path, _req_headers, call = provider.calls[0]
             assert (call["model"], call["reasoning"], call["toolChoice"]) == (MODEL, "low", "none")
             context = call["context"]
             policy = context["systemPrompt"]
@@ -313,8 +414,23 @@ def main():
         commentary = text_part(COMMENTARY, "commentary")
         check("unphased-success", unphased, "captured", "completed", "captured")
         check("wire-success", unphased, "captured", "completed", "captured", wire=True)
-        check("opencode-go-loopback-success", unphased, "captured", "completed", "captured",
+        check("opencode-go-loopback-completions", unphased, "captured", "completed", "captured",
               effort="max", go_loopback_key="agmi-loopback-fixture")
+        check("opencode-go-loopback-responses", unphased, "captured", "completed", "captured",
+              effort="high", go_loopback_key="agmi-loopback-fixture",
+              go_api="openai-responses", go_model_id="grok-4.7-fixture",
+              go_thinking={"efforts": ["low", "medium", "high"], "mode": "effort"})
+        check("opencode-go-loopback-anthropic", unphased, "captured", "completed", "captured",
+              effort="high", go_loopback_key="agmi-loopback-fixture",
+              go_api="anthropic-messages", go_model_id="qwen4-max-fixture",
+              go_thinking={"efforts": ["minimal", "low", "medium", "high"], "mode": "budget"},
+              go_compat={"supportsContextManagement": True, "supportsOutputEffort": True,
+                         "supportsServerCompaction": False})
+        check("opencode-go-loopback-google", unphased, "captured", "completed", "captured",
+              effort="high", go_loopback_key="agmi-loopback-fixture",
+              go_api="google-generative-ai", go_model_id="gemini-4-argon-fixture",
+              go_thinking={"efforts": ["low", "medium", "high"], "mode": "google-level",
+                           "requiresEffort": True})
         check("opencode-go-loopback-real-key-refusal", unphased, "native_auth_unavailable",
               "not_started", "not_started", effort="max", go_loopback_key="sk-real-secret-key")
         check("wire-model-contradiction", unphased, "native_provenance_mismatch",

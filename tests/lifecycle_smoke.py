@@ -5,7 +5,6 @@ Run: python3 tests/lifecycle_smoke.py target/debug/agmi [--scenario NAME]
 Fixtures only; temporary state and fixture account locks are removed on exit.
 """
 import argparse
-import contextlib
 import fcntl
 import hashlib
 import json

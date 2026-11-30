@@ -16,8 +16,7 @@ pub mod capability;
 pub mod config;
 #[doc(hidden)]
 pub mod doctor;
-#[doc(hidden)]
-pub mod endpoints;
+mod endpoints;
 #[doc(hidden)]
 pub mod epoch;
 #[doc(hidden)]

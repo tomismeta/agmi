@@ -726,6 +726,37 @@ pub(crate) fn validate_upgrade_proposal(path: &Path, input: &Value) -> Result<()
     Ok(())
 }
 
+pub(super) fn validate_format4_source(db: &Connection) -> Result<()> {
+    conversion::validate_source(db, 4)
+}
+
+fn check_source_binding_anchors(
+    config: &Config,
+    binding: &Binding,
+    version: i64,
+    writer_metadata: Option<&fs::Metadata>,
+    admission_metadata: Option<&fs::Metadata>,
+) -> Result<()> {
+    let writer = lock_path(config, "writer")?;
+    if version >= 4 || binding.writer_inode.is_some() {
+        match writer_metadata {
+            Some(meta) => binding.check_writer(&writer, meta)?,
+            None => binding.check_writer(&writer, &fs::symlink_metadata(&writer)?)?,
+        }
+    }
+    let admission = lock_path(config, "admission")?;
+    if version >= 4 || binding.admission_inode.is_some() {
+        match admission_metadata {
+            Some(meta) => binding.check_admission(&admission, meta)?,
+            None => binding.check_admission(&admission, &fs::symlink_metadata(&admission)?)?,
+        }
+    } else if version == 3 && admission_metadata.is_none() {
+        // Format3 preview requires this existing gate, but may anchor it later.
+        lane_control::opened_file(&admission, false, false)?;
+    }
+    Ok(())
+}
+
 fn inspect_source_authority(config: &Config, db: &Connection, version: i64) -> Result<()> {
     conversion::validate_source(db, version)?;
     let stored: String =
@@ -753,17 +784,7 @@ fn inspect_source_authority(config: &Config, db: &Connection, version: i64) -> R
                     && binding.dispatch_sequence <= sequence,
                 "journal binding continuity mismatch"
             );
-            let writer = lock_path(config, "writer")?;
-            if version >= 4 || binding.writer_inode.is_some() {
-                binding.check_writer(&writer, &fs::symlink_metadata(&writer)?)?;
-            }
-            let admission = lock_path(config, "admission")?;
-            if version >= 4 || binding.admission_inode.is_some() {
-                binding.check_admission(&admission, &fs::symlink_metadata(&admission)?)?;
-            } else if version == 3 {
-                // Format3 preview requires this existing gate, but may anchor it later.
-                lane_control::opened_file(&admission, false, false)?;
-            }
+            check_source_binding_anchors(config, &binding, version, None, None)?;
         } else {
             ensure!(
                 version == 2 && witness == legacy_marker.as_bytes(),
@@ -1020,6 +1041,15 @@ fn snapshot(
                         && b.location == location,
                     "journal binding continuity mismatch"
                 );
+                let writer_meta = locks.writer.0.metadata()?;
+                let admission_meta = locks.admission.0.metadata()?;
+                check_source_binding_anchors(
+                    config,
+                    b,
+                    version,
+                    Some(&writer_meta),
+                    Some(&admission_meta),
+                )?;
                 (id, sequence, "established_authority")
             }
             None => {
@@ -1184,7 +1214,7 @@ pub fn apply(
     accept_risk_change: Option<&str>,
 ) -> Result<Value> {
     let path = absolute(path)?;
-    let _directory = crate::admin::lock_config_directory(&path)?;
+    let directory = crate::admin::lock_config_directory(&path)?;
     let p = prepare(&path, input)?;
     let mut locks = Locks::acquire(&p.config)?;
     let mut db = open_existing(&p.config.state_dir, true)?;
@@ -1225,7 +1255,7 @@ pub fn apply(
         locks.check(&p.config)?;
         locks.check_approved_admission(&preview["snapshot"])?;
         tx.commit()?;
-        finish(&path, &p.config, db, &mut locks, expected_token)
+        finish(&path, &directory, &p.config, db, &mut locks, expected_token)
     } else {
         let preview = preview_value(&path, &p, input, None, &locks)?;
         approved(&preview, expected_token, accept_risk_change)?;
@@ -1235,7 +1265,7 @@ pub fn apply(
             "authority appeared; obtain a new preview"
         );
         ensure!(bytes(&path)? == p.source, "source configuration changed");
-        crate::admin::persist(&path, p.candidate.as_bytes())?;
+        directory.persist_file(&path, p.candidate.as_bytes())?;
         Ok(
             json!({"phase":"complete","branch":"config_only","token":expected_token,"participation_resumed":false}),
         )
@@ -1554,6 +1584,7 @@ fn install_current_binding(config: &Config, snapshot: &Value, locks: &mut Locks)
 
 fn finish(
     path: &Path,
+    directory: &crate::admin::ConfigDirectoryGuard,
     config: &Config,
     db: &mut Connection,
     locks: &mut Locks,
@@ -1647,7 +1678,7 @@ fn finish(
         MigrationError::Conflict
     );
     // Also redo persistence when already new: a prior rename may precede directory fsync.
-    crate::admin::persist(path, new.as_bytes())?;
+    directory.persist_file(path, new.as_bytes())?;
     let installed_config = sealed_config(path, new).context(MigrationError::Conflict)?;
     ensure!(
         bytes(path)? == new.as_bytes(),
@@ -1707,7 +1738,7 @@ fn finish(
 /// Explicit state location keeps recovery available when the installed config conflicts.
 pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Value> {
     let path = absolute(path)?;
-    let _directory = crate::admin::lock_config_directory(&path)?;
+    let directory = crate::admin::lock_config_directory(&path)?;
     let initial = open_existing(state_dir, false)?.context("migration journal missing")?;
     let (_, _, sealed) = record(&initial, Some(expected_token))?;
     seals::target(expected_token, &sealed).context(MigrationError::UnsupportedRecovery)?;
@@ -1733,7 +1764,14 @@ pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Val
             &locks.writer,
         )?);
     }
-    finish(&path, &config, &mut db, &mut locks, expected_token)
+    finish(
+        &path,
+        &directory,
+        &config,
+        &mut db,
+        &mut locks,
+        expected_token,
+    )
 }
 pub fn status(state_dir: &Path) -> Result<Value> {
     let Some(db) = open_existing(state_dir, false)? else {

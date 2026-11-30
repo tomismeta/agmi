@@ -213,11 +213,43 @@ pub(crate) fn decode_select_verdict(raw: &str) -> Option<serde_json::Value> {
     }))
 }
 
+/// Extract `(incumbent_disqualified, challenger_disqualified)` from a persisted
+/// `select_rationale` verdict payload relative to `order`.
+pub(crate) fn decode_select_rule_disqualifications(
+    raw: &str,
+    order: PresentationOrder,
+) -> Option<(bool, bool)> {
+    let verdict = decode_select_verdict(raw)?;
+    let preserves_a = verdict.get("preserves_rules_a")?.as_bool()?;
+    let preserves_b = verdict.get("preserves_rules_b")?.as_bool()?;
+    Some(order.rule_disqualifications(preserves_a, preserves_b))
+}
+
 impl PresentationOrder {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::IncumbentFirst => "incumbent_first",
             Self::ChallengerFirst => "challenger_first",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "incumbent_first" => Some(Self::IncumbentFirst),
+            "challenger_first" => Some(Self::ChallengerFirst),
+            _ => None,
+        }
+    }
+
+    /// Map `(preserves_rules_a, preserves_rules_b)` into `(incumbent_disqualified, challenger_disqualified)`.
+    pub(crate) const fn rule_disqualifications(
+        self,
+        preserves_rules_a: bool,
+        preserves_rules_b: bool,
+    ) -> (bool, bool) {
+        match self {
+            Self::IncumbentFirst => (!preserves_rules_a, !preserves_rules_b),
+            Self::ChallengerFirst => (!preserves_rules_b, !preserves_rules_a),
         }
     }
 
@@ -448,6 +480,7 @@ pub(crate) struct ObservedSlot {
     pub decision: Option<SlotDecision>,
     pub answer_digest: Option<String>,
     pub incumbent_disqualified: bool,
+    pub challenger_disqualified: bool,
 }
 
 impl ObservedSlot {
@@ -506,7 +539,8 @@ pub(crate) fn deterministic_presentation_order(
     }
 }
 
-/// Collect answer digests permanently vetoed by a rule-violation `Select` verdict.
+/// Collect answer digests permanently vetoed by ANY rule-violation `Select` verdict
+/// (both-sided or one-sided, regardless of winner or presentation order).
 pub(crate) fn disqualified_answer_digests(
     slots: &[ObservedSlot],
 ) -> std::collections::HashSet<&str> {
@@ -519,16 +553,18 @@ pub(crate) fn disqualified_answer_digests(
         if slot.execution == SlotExecution::Completed
             && slot.outcome == SlotOutcome::Captured
             && slot.stage == Stage::Select
-            && slot.decision == Some(SlotDecision::NoDecision)
-            && slot.incumbent_disqualified
         {
-            for id in [slot.incumbent_slot_id, slot.challenger_slot_id]
-                .into_iter()
-                .flatten()
+            if slot.incumbent_disqualified
+                && let Some(inc) = slot.incumbent_slot_id
+                && let Some(d) = digests_by_slot.get(&inc)
             {
-                if let Some(d) = digests_by_slot.get(&id) {
-                    vetoed.insert(*d);
-                }
+                vetoed.insert(*d);
+            }
+            if slot.challenger_disqualified
+                && let Some(chal) = slot.challenger_slot_id
+                && let Some(d) = digests_by_slot.get(&chal)
+            {
+                vetoed.insert(*d);
             }
         }
     }
@@ -536,9 +572,10 @@ pub(crate) fn disqualified_answer_digests(
 }
 
 /// Derive the current verified incumbent slot purely from ordered observed slots.
-/// Any candidate explicitly disqualified by a rule-violation `Select` verdict — AND
-/// any later slot reproducing a vetoed answer's digest verbatim — is permanently
-/// excluded and can never remain incumbent or become dispatchable.
+/// Any candidate explicitly disqualified by a rule-violation `Select` verdict — whether
+/// one-sided or both-sided, and regardless of winner or presentation order — AND any
+/// later slot reproducing a vetoed answer's digest verbatim is permanently excluded and
+/// can never remain incumbent or become dispatchable.
 pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
     let mut incumbent: Option<i64> = None;
     let mut disqualified = std::collections::HashSet::new();
@@ -550,6 +587,30 @@ pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
         }
         if slot.execution != SlotExecution::Completed || slot.outcome != SlotOutcome::Captured {
             continue;
+        }
+        if slot.stage == Stage::Select {
+            if slot.incumbent_disqualified
+                && let Some(inc) = slot.incumbent_slot_id
+            {
+                disqualified.insert(inc);
+                if let Some(d) = digests_by_slot.get(&inc) {
+                    vetoed_digests.insert(*d);
+                }
+                if incumbent == Some(inc) {
+                    incumbent = None;
+                }
+            }
+            if slot.challenger_disqualified
+                && let Some(chal) = slot.challenger_slot_id
+            {
+                disqualified.insert(chal);
+                if let Some(d) = digests_by_slot.get(&chal) {
+                    vetoed_digests.insert(*d);
+                }
+                if incumbent == Some(chal) {
+                    incumbent = None;
+                }
+            }
         }
         let digest_vetoed = slot
             .answer_digest
@@ -563,29 +624,13 @@ pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
             }
             (Stage::Select, Some(SlotDecision::PromoteChallenger)) => {
                 if let Some(challenger) = slot.challenger_slot_id
+                    && !slot.challenger_disqualified
                     && !disqualified.contains(&challenger)
                     && !digests_by_slot
                         .get(&challenger)
                         .is_some_and(|d| vetoed_digests.contains(d))
                 {
                     incumbent = Some(challenger);
-                }
-            }
-            (Stage::Select, Some(SlotDecision::NoDecision)) if slot.incumbent_disqualified => {
-                if let Some(inc) = slot.incumbent_slot_id {
-                    disqualified.insert(inc);
-                    if let Some(d) = digests_by_slot.get(&inc) {
-                        vetoed_digests.insert(*d);
-                    }
-                    if incumbent == Some(inc) {
-                        incumbent = None;
-                    }
-                }
-                if let Some(chal) = slot.challenger_slot_id {
-                    disqualified.insert(chal);
-                    if let Some(d) = digests_by_slot.get(&chal) {
-                        vetoed_digests.insert(*d);
-                    }
                 }
             }
             _ => {}
@@ -816,6 +861,7 @@ mod tests {
             decision,
             answer_digest: None,
             incumbent_disqualified: false,
+            challenger_disqualified: false,
         }
     }
 
@@ -1117,6 +1163,11 @@ mod tests {
             let (dec, rsn) = order.resolve_verdict(both_violate, false);
             assert_eq!(dec, SlotDecision::NoDecision);
             assert_eq!(rsn, INCUMBENT_DISQUALIFIED_REASON);
+            let (inc_disq, chal_disq) = order.rule_disqualifications(
+                both_violate.preserves_rules_a,
+                both_violate.preserves_rules_b,
+            );
+            assert!(inc_disq && chal_disq);
 
             let p0 = slot(
                 1,
@@ -1148,7 +1199,8 @@ mod tests {
                 outcome: SlotOutcome::Captured,
                 decision: Some(dec),
                 answer_digest: None,
-                incumbent_disqualified: rsn == INCUMBENT_DISQUALIFIED_REASON,
+                incumbent_disqualified: inc_disq,
+                challenger_disqualified: chal_disq,
             };
             let history = [p0, p1, sel];
             assert_eq!(derive_incumbent(&history), None);
@@ -1337,5 +1389,108 @@ mod tests {
                 stop_reason: StopReason::AbortedBudget
             }
         );
+    }
+
+    #[test]
+    fn one_sided_rule_violations_permanently_veto_offending_digest_in_both_orders() {
+        for order in [
+            PresentationOrder::IncumbentFirst,
+            PresentationOrder::ChallengerFirst,
+        ] {
+            let mut p0 = slot(
+                1,
+                0,
+                Stage::Pitch,
+                SlotExecution::Completed,
+                SlotOutcome::Captured,
+                Some(SlotDecision::CandidateValid),
+            );
+            p0.answer_digest = Some("digest-bad-a".into());
+            let mut p1 = slot(
+                2,
+                1,
+                Stage::Pitch,
+                SlotExecution::Completed,
+                SlotOutcome::Captured,
+                Some(SlotDecision::CandidateValid),
+            );
+            p1.answer_digest = Some("digest-good-b".into());
+
+            // Incumbent (A) violates hard rules, Challenger (B) passes -> Select promotes B.
+            let (verdict, expected_inc_disq, expected_chal_disq) = match order {
+                PresentationOrder::IncumbentFirst => (
+                    SelectVerdict {
+                        choice: SelectChoice::B,
+                        reason_code: SelectReasonCode::BetterConstraintFit,
+                        grade_a: 1,
+                        grade_b: 3,
+                        preserves_rules_a: false,
+                        preserves_rules_b: true,
+                    },
+                    true,
+                    false,
+                ),
+                PresentationOrder::ChallengerFirst => (
+                    SelectVerdict {
+                        choice: SelectChoice::A,
+                        reason_code: SelectReasonCode::BetterConstraintFit,
+                        grade_a: 3,
+                        grade_b: 1,
+                        preserves_rules_a: true,
+                        preserves_rules_b: false,
+                    },
+                    true,
+                    false,
+                ),
+            };
+            let (dec, _) = order.resolve_verdict(verdict, false);
+            assert_eq!(dec, SlotDecision::PromoteChallenger);
+            let encoded = encode_select_evidence(verdict, "One side broke rules.");
+            assert_eq!(
+                decode_select_rule_disqualifications(&encoded, order),
+                Some((expected_inc_disq, expected_chal_disq))
+            );
+
+            let mut sel1 = slot(
+                3,
+                2,
+                Stage::Select,
+                SlotExecution::Completed,
+                SlotOutcome::Captured,
+                Some(dec),
+            );
+            sel1.incumbent_slot_id = Some(1);
+            sel1.challenger_slot_id = Some(2);
+            sel1.incumbent_disqualified = expected_inc_disq;
+            sel1.challenger_disqualified = expected_chal_disq;
+
+            // Later pitch reproduces bad A verbatim; even if a spoofed Select promoted it,
+            // both disqualified_answer_digests() and derive_incumbent() reject it permanently.
+            let mut p2_clone = slot(
+                4,
+                3,
+                Stage::Pitch,
+                SlotExecution::Completed,
+                SlotOutcome::Captured,
+                Some(SlotDecision::CandidateValid),
+            );
+            p2_clone.answer_digest = Some("digest-bad-a".into());
+            let mut sel2 = slot(
+                5,
+                4,
+                Stage::Select,
+                SlotExecution::Completed,
+                SlotOutcome::Captured,
+                Some(SlotDecision::PromoteChallenger),
+            );
+            sel2.incumbent_slot_id = Some(2);
+            sel2.challenger_slot_id = Some(4);
+
+            let history = [p0, p1, sel1, p2_clone, sel2];
+            let vetoed = disqualified_answer_digests(&history);
+            assert!(vetoed.contains("digest-bad-a"));
+            assert!(!vetoed.contains("digest-good-b"));
+            assert_eq!(derive_incumbent(&history), Some(2));
+        }
     }
 }

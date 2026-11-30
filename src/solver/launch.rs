@@ -402,8 +402,10 @@ impl PreflightFlight {
                             && Path::new(&runtime[0]).is_absolute(),
                         NativeFailure("native_envelope_invalid")
                     );
+                    let python = resolve_executable(Path::new(&runtime[0]))
+                        .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
                     (
-                        PathBuf::from(&runtime[0]),
+                        python,
                         vec![
                             "-I".into(),
                             "-c".into(),

@@ -3,6 +3,14 @@ use super::*;
 /// Additive DDL only. Migration owns legacy conversion and authority establishment.
 pub(super) fn initialize_schema(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
+    db.execute_batch(FORMAT5_ADDITIONS_SCHEMA)?;
+    initialize_query_indexes(db)
+}
+
+/// Narrow format 4 -> 5 DDL: creates only format-5 AnswerLoop tables and rebuildable
+/// indexes, never silently fabricating missing predecessor tables.
+pub(super) fn add_format5_state(db: &Connection) -> Result<()> {
+    db.execute_batch(FORMAT5_ADDITIONS_SCHEMA)?;
     initialize_query_indexes(db)
 }
 
@@ -221,6 +229,9 @@ CREATE TABLE IF NOT EXISTS risk_accounting_snapshots (
  dispatch_sequence INTEGER PRIMARY KEY REFERENCES risk_admissions(dispatch_sequence),
  witness_revision INTEGER NOT NULL, unresolved_count INTEGER NOT NULL,
  eligible_count INTEGER NOT NULL, exempt_count INTEGER NOT NULL);
+";
+
+pub(super) const FORMAT5_ADDITIONS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS answerloop_run (
  operation_id INTEGER PRIMARY KEY REFERENCES operations(id),
  database_id TEXT NOT NULL, work_key TEXT NOT NULL, epoch INTEGER NOT NULL,

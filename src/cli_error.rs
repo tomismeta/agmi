@@ -295,7 +295,6 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
         | "identity_verification_backoff"
         | "identity_verification_unavailable" => &["init", "--help"],
         "invalid_release_digest" => &["install", "--help"],
-        "invalid_release_identity" => &["update", "--help"],
         _ => &["health"],
     };
     let mut value = json!({"code":code,"message":message,"details":{},"next_actions":[action(config, command, false)]});
@@ -344,7 +343,7 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
     }
     if matches!(
         code,
-        "invalid_release_digest" | "invalid_release_identity" | "service_config_unsupported"
+        "invalid_release_digest" | "service_config_unsupported"
     ) {
         value["details"] = json!({"stage":"preflight","staging":"not_started","activation":"not_started","service":"unknown"});
     }
@@ -824,9 +823,7 @@ fn intervention_actions(
                 Some("review_credentials") => &["reads"],
                 Some("recover_model") => &["recover-model"],
                 Some("authorize") => &["recover", "authorize", "--help"],
-                Some("inspect_operations" | "inspect_model_attempts" | "inspect_answer_retry") => {
-                    &["operations", "list"]
-                }
+                Some("inspect_operations" | "inspect_model_attempts") => &["operations", "list"],
                 _ => &["status"],
             };
             if command == ["recover-model"] {

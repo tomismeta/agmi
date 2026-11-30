@@ -440,12 +440,12 @@ fn target_evidence_preserves_future_schema_and_real_restoration() {
 #[test]
 fn schema_crossing_requires_exact_explicit_stopped_forward_pair() {
     let current = CURRENT_JOURNAL_FORMAT.to_string();
-    for installed in ["1", "2", "3", &current, "99"] {
-        for candidate in ["1", "2", "3", &current, "99"] {
+    for installed in ["1", "2", "3", "4", &current, "99"] {
+        for candidate in ["1", "2", "3", "4", &current, "99"] {
             for migration_only in [false, true] {
                 for stopped in [false, true] {
                     let allowed = if migration_only {
-                        matches!(installed, "2" | "3") && candidate == current && stopped
+                        matches!(installed, "2" | "3" | "4") && candidate == current && stopped
                     } else {
                         installed == current && candidate == current
                     };
@@ -1687,5 +1687,203 @@ fn repair_refuses_unvalidated_installations_before_manager_actions() -> Result<(
             ["verified"],
         true
     );
+    Ok(())
+}
+
+#[test]
+fn crash_reentry_after_completed_historical_seal_advances_to_format5() -> Result<()> {
+    // Model a crash right after historical target-4 recovery completes, before the
+    // installer checkpoints `token = null` and obtains a distinct format-5 approval.
+    for authorization in ["preserving", "explicit"] {
+        let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-hist-reentry-test")?;
+        let home = &temp.path;
+        let cfg_dir = home.join(".config/agmi");
+        let state_dir = home.join(".local/share/agmi");
+        let root_dir = state_dir.join("releases");
+        fs::create_dir_all(&cfg_dir)?;
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(&root_dir)?;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700))?;
+
+        let cred_path = cfg_dir.join("api.key");
+        fs::write(&cred_path, "test-key-0123456789abcdef\n")?;
+        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600))?;
+        let core_path = cfg_dir.join("core.md");
+        fs::write(&core_path, "Core test instructions.\n")?;
+        fs::set_permissions(&core_path, fs::Permissions::from_mode(0o600))?;
+
+        let mut config = crate::config::Config {
+            state_dir: state_dir.clone(),
+            ..Default::default()
+        };
+        config.network.address = format!("poa1{}", "1".repeat(32));
+        config.network.chain = format!(
+            "hist-reentry-{}",
+            &format!("{:x}", Sha256::digest(home.as_os_str().as_encoded_bytes()))[..32]
+        );
+        config.network.credential_file = cred_path.clone();
+        config.capabilities.answer.model.core_guidance_file = Some(core_path.clone());
+        config.capabilities.judge.model.core_guidance_file = Some(core_path.clone());
+        let config_path = cfg_dir.join("config.toml");
+        fs::write(&config_path, toml::to_string_pretty(&config)?)?;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))?;
+
+        // Initialize an authoritative paused journal, then stage and complete a genuine
+        // historical target_journal_format=4 seal (further_migration_required=true).
+        let loaded = crate::config::Config::load(&config_path)?;
+        let (_writer, mut store) = crate::store::AccountLock::acquire(&loaded)?;
+        let account = crate::store::AccountAdmissionGuard::acquire(&loaded)?;
+        store.set_paused(true, &account)?;
+        drop(account);
+        drop(store);
+        drop(_writer);
+
+        let db = rusqlite::Connection::open(state_dir.join("state.sqlite3"))?;
+        db.execute_batch(
+            "DROP TABLE IF EXISTS answerloop_material;
+             DROP TABLE IF EXISTS answerloop_slot;
+             DROP TABLE IF EXISTS answerloop_run;
+             UPDATE control SET version=4 WHERE singleton=1;",
+        )?;
+        drop(db);
+
+        // Apply a format-5 preview, then downgrade that completed seal authentically to
+        // a completed historical target-4 seal (matching post-resume historical state).
+        let p5_seed = migration::preview(&config_path, &json!({}))?;
+        let seed_token = p5_seed["token"].as_str().unwrap().to_owned();
+        migration::apply(&config_path, &p5_seed["request"], &seed_token, None)?;
+
+        let db = rusqlite::Connection::open(state_dir.join("state.sqlite3"))?;
+        db.execute_batch(
+            "DROP TABLE IF EXISTS answerloop_material;
+             DROP TABLE IF EXISTS answerloop_slot;
+             DROP TABLE IF EXISTS answerloop_run;
+             UPDATE control SET version=4 WHERE singleton=1;",
+        )?;
+        let (_, raw): (String, String) = db.query_row(
+            "SELECT token, sealed FROM capability_migration WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut sealed: Value = serde_json::from_str(&raw)?;
+        sealed["target_journal_format"] = json!(4);
+        let mut approval = sealed.clone();
+        for key in [
+            "source_toml",
+            "candidate_toml",
+            "risk_acknowledged",
+            "initial_adoption_pending",
+            "post_evidence_digest",
+            "sealed_generation",
+        ] {
+            approval.as_object_mut().unwrap().remove(key);
+        }
+        let hist_token = format!(
+            "agmi.atomic-migration.v1:{:x}",
+            Sha256::digest(serde_json::to_vec(&approval)?)
+        );
+        db.execute(
+            "UPDATE capability_migration SET phase='complete', token=?1, sealed=?2 WHERE singleton=1",
+            rusqlite::params![hist_token, serde_json::to_string(&sealed)?],
+        )?;
+        drop(db);
+
+        // Verify post-crash journal state: classified as Conversion with completed historical seal.
+        let insp = migration::inspect_upgrade(&config_path)?;
+        assert_eq!(insp.kind, UpgradeKind::Conversion);
+        assert_eq!(insp.journal_format, Some(4));
+        let st = migration::status(&state_dir)?;
+        assert_eq!(st["phase"], "complete");
+        assert_eq!(st["token"], hist_token);
+        assert_eq!(st["further_migration_required"], true);
+
+        // Build Installation holding the pre-checkpoint transaction still pointing at hist_token.
+        let target_id = format!("r-{}", "a".repeat(64));
+        let source_id = format!("r-{}", "b".repeat(64));
+        let mut installation = Installation::new(home.clone())?;
+        installation.config = config_path.clone();
+        installation.root = root_dir.clone();
+        let lease = update_state::Lease::acquire(&root_dir)?;
+        let record = Record {
+            header: Header {
+                format: 1,
+                protocol: 1,
+                nonce: "1".repeat(64),
+                root: fs::canonicalize(&root_dir)?,
+                config: fs::canonicalize(&config_path)?,
+                source: source_id,
+                target: target_id.clone(),
+                digest: "a".repeat(64),
+                embedded_sha256: "d".repeat(64),
+                payload_format: 1,
+            },
+            cancelled: false,
+            payload: json!({
+                "phase": "converting",
+                "runtime": false,
+                "timer": false,
+                "conversion": true,
+                "explicit_maintenance": false,
+                "decision": false,
+                "pause_pending": false,
+                "paused": true,
+                "original_pause": true,
+                "generation": insp.generation,
+                "database_id": insp.database_id,
+                "inputs": upgrade_inputs(&config_path)?,
+                "authorization": authorization,
+                "enablement": ["disabled", "disabled", "disabled"],
+                "token": hist_token,
+                "candidate_sha256": sealed["candidate_sha256"],
+                "candidate_revision": sealed["effective_revision"],
+                "revision": crate::config::Config::load(&config_path)?.revision()?,
+            }),
+        };
+        update_state::save(&root_dir, &record)?;
+        installation.lock = Some(lease);
+        installation.transaction = Some(record);
+
+        let req = Request {
+            action: "activate",
+            target: &target_id,
+            digest: None,
+            expected_release: None,
+            stopped: false,
+            migration_only: false,
+            migrate: false,
+            proposal: None,
+            expected_token: None,
+            accept_risk_change: None,
+        };
+        let done = installation.convert_transaction(&target_id, &req)?;
+        if authorization == "preserving" {
+            assert!(done, "preserving re-entry must advance cleanly to format 5");
+            assert_eq!(installation.migration["phase"], "complete");
+            assert_eq!(
+                installation.migration["target_journal_format"],
+                CURRENT_JOURNAL_FORMAT
+            );
+            assert_ne!(
+                installation.migration["token"].as_str(),
+                Some(hist_token.as_str())
+            );
+            let after = migration::inspect_upgrade(&config_path)?;
+            assert_eq!(after.kind, UpgradeKind::Compatible);
+            assert_eq!(after.journal_format, Some(CURRENT_JOURNAL_FORMAT));
+        } else {
+            assert!(
+                !done,
+                "explicit re-entry must pause for a distinct format-5 approval"
+            );
+            assert_eq!(installation.failure, "decision_required");
+            assert_eq!(installation.migration["phase"], "decision_required");
+            let next_token = installation.migration["token"].as_str().unwrap();
+            assert_ne!(next_token, hist_token);
+            let persisted = update_state::read(&root_dir)?.unwrap();
+            assert_eq!(persisted.payload["token"], next_token);
+            assert_eq!(persisted.payload["decision"], true);
+        }
+    }
     Ok(())
 }

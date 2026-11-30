@@ -185,13 +185,39 @@ fn validate_winner_answer(draft: &str, request: &Value) -> Result<()> {
     Ok(())
 }
 
-fn retry_cooldown_deadline(config: &Config, at: i64) -> i64 {
-    let seconds = config
-        .schedule(LaneId::Answer)
+fn retry_cooldown_deadline(
+    db: &Connection,
+    config: &Config,
+    work_key: &str,
+    at: i64,
+) -> Result<i64> {
+    let schedule = config.schedule(LaneId::Answer);
+    let attempts: u32 = db.query_row(
+        "SELECT COUNT(*) FROM operations WHERE kind='answer' AND work_key=?1 COLLATE NOCASE",
+        [work_key],
+        |r| r.get(0),
+    )?;
+    let multiplier = 1_u64
+        .checked_shl(attempts.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    let base = schedule
         .retry_seconds
-        .max(1)
-        .min(i64::MAX as u64) as i64;
-    at.saturating_add(seconds)
+        .saturating_mul(multiplier)
+        .min(schedule.backoff_max_seconds.max(schedule.retry_seconds));
+    let jitter = if schedule.jitter_seconds == 0 {
+        0
+    } else {
+        let mut hash = Sha256::new();
+        hash.update(config.network.address.as_bytes());
+        hash.update(b":answer:answerloop-retry:");
+        hash.update(work_key.as_bytes());
+        hash.update(attempts.to_le_bytes());
+        let bytes = hash.finalize();
+        u64::from_le_bytes(bytes[..8].try_into().expect("sha256 prefix"))
+            % (schedule.jitter_seconds + 1)
+    };
+    let delay = base.saturating_add(jitter).max(1).min(i64::MAX as u64) as i64;
+    Ok(at.saturating_add(delay))
 }
 
 impl Store {
@@ -965,7 +991,7 @@ impl Store {
             } else {
                 "discarded"
             };
-            let next_at = retry_cooldown_deadline(config, at);
+            let next_at = retry_cooldown_deadline(&tx, config, &plan.work_key, at)?;
             tx.execute(
                 "UPDATE answerloop_run SET status='retired',stop_reason=COALESCE(stop_reason,'retired'),updated_at=?2
                  WHERE operation_id=?1",
@@ -1222,10 +1248,10 @@ impl Store {
             Self::validate_operation_binding_in(&tx, binding)?,
             "answerloop close binding changed"
         );
-        let state: String = tx.query_row(
-            "SELECT state FROM operations WHERE id=?1",
+        let (state, work_key): (String, String) = tx.query_row(
+            "SELECT state,work_key FROM operations WHERE id=?1",
             [binding.operation_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(state == "loop_active", "operation is not loop_active");
         let (reserved, unknown, completed): (i64, i64, i64) = tx.query_row(
@@ -1255,7 +1281,7 @@ impl Store {
             stop_reason.run_status_without_winner()
         };
         let at = now();
-        let next_at = retry_cooldown_deadline(config, at);
+        let next_at = retry_cooldown_deadline(&tx, config, &work_key, at)?;
         tx.execute(
             "UPDATE answerloop_run SET status=?2,stop_reason=?3,updated_at=?4
              WHERE operation_id=?1",
@@ -1310,7 +1336,6 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let at = now();
-        let next_at = retry_cooldown_deadline(config, at);
         let retired = tx.execute(
             "UPDATE answerloop_run SET retired_at=?1,retired_reason=?2,updated_at=?1
              WHERE retired_at IS NULL",
@@ -1323,6 +1348,7 @@ impl Store {
         // runs with an in-flight slot close in `finish_answerloop_slot`.
         let mut stmt = tx.prepare(
             "SELECT r.operation_id,
+                    o.work_key,
                     EXISTS(SELECT 1 FROM answerloop_slot s
                            WHERE s.operation_id=r.operation_id AND s.execution='unknown')
              FROM answerloop_run r
@@ -1331,16 +1357,17 @@ impl Store {
              AND NOT EXISTS(SELECT 1 FROM answerloop_slot s
                             WHERE s.operation_id=r.operation_id AND s.execution='reserved')",
         )?;
-        let idle_active: Vec<(i64, bool)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let idle_active: Vec<(i64, String, bool)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
-        for (op_id, has_unknown) in idle_active {
+        for (op_id, work_key, has_unknown) in idle_active {
             let next_state = if has_unknown {
                 "model_unknown"
             } else {
                 "discarded"
             };
+            let next_at = retry_cooldown_deadline(&tx, config, &work_key, at)?;
             tx.execute(
                 "UPDATE answerloop_run SET status='retired',stop_reason=COALESCE(stop_reason,'retired'),updated_at=?2
                  WHERE operation_id=?1",
@@ -1479,9 +1506,16 @@ impl Store {
         operation_id: i64,
     ) -> Result<Vec<ObservedSlot>> {
         let mut stmt = db.prepare(
-            "SELECT id,slot_index,stage,round,parent_slot_id,incumbent_slot_id,
-                    challenger_slot_id,launch_at,execution,outcome,decision,reason_code,answer_digest
-             FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
+            "SELECT s.id,s.slot_index,s.stage,s.round,s.parent_slot_id,s.incumbent_slot_id,
+                    s.challenger_slot_id,s.launch_at,s.execution,s.outcome,s.decision,s.reason_code,
+                    s.answer_digest,s.presentation_order,m.content_text
+             FROM answerloop_slot s
+             LEFT JOIN answerloop_material m
+               ON m.id = s.output_material_id
+              AND m.operation_id = s.operation_id
+              AND m.role = 'select_rationale'
+             WHERE s.operation_id=?1
+             ORDER BY s.slot_index ASC",
         )?;
         let mut out = Vec::new();
         let mut rows = stmt.query([operation_id])?;
@@ -1498,8 +1532,27 @@ impl Store {
                 .transpose()?;
             let reason_code: Option<String> = r.get(11)?;
             let answer_digest: Option<String> = r.get(12)?;
-            let incumbent_disqualified =
-                reason_code.as_deref() == Some(crate::answerloop::INCUMBENT_DISQUALIFIED_REASON);
+            let presentation_order: Option<String> = r.get(13)?;
+            let select_material: Option<String> = r.get(14)?;
+            let (mut incumbent_disqualified, mut challenger_disqualified) = match (
+                stage,
+                presentation_order
+                    .as_deref()
+                    .and_then(PresentationOrder::parse),
+                select_material.as_deref(),
+            ) {
+                (Stage::Select, Some(order), Some(raw)) => {
+                    crate::answerloop::decode_select_rule_disqualifications(raw, order)
+                        .unwrap_or((false, false))
+                }
+                _ => (false, false),
+            };
+            if reason_code.as_deref() == Some(crate::answerloop::INCUMBENT_DISQUALIFIED_REASON) {
+                incumbent_disqualified = true;
+            }
+            if reason_code.as_deref() == Some("incumbent_kept_rules_not_preserved") {
+                challenger_disqualified = true;
+            }
             out.push(ObservedSlot {
                 id: r.get(0)?,
                 slot_index: u32::try_from(r.get::<_, i64>(1)?)?,
@@ -1514,6 +1567,7 @@ impl Store {
                 decision,
                 answer_digest,
                 incumbent_disqualified,
+                challenger_disqualified,
             });
         }
         Ok(out)

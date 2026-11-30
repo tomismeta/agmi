@@ -2,7 +2,6 @@
 """Actual-CLI administration acceptance; stdlib only, no production actions."""
 import argparse
 import concurrent.futures
-import errno
 import fcntl
 import hashlib
 import http.server

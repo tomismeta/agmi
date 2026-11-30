@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.parse
 
-from participation_smoke import OUTSTANDING, TXID, old_judgment
+from participation_smoke import OUTSTANDING, old_judgment
 from work_first_smoke import WorkFixture
 
 

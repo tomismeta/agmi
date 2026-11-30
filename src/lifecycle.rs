@@ -666,15 +666,26 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
                 "credential changed during verification; retry"
             );
         }
+        let persist_locked = |target: &Path, content: &[u8]| -> Result<()> {
+            for guard in std::iter::once(&_directory)
+                .chain(_credential_directory.iter())
+                .chain(guidance_guards.iter().flatten())
+            {
+                if guard.matches_parent(target) {
+                    return guard.persist_file(target, content);
+                }
+            }
+            anyhow::bail!("missing directory guard for onboarding publication")
+        };
         for (target, contents) in &guidance {
             if admin::read_optional(target, true)?.is_none() {
-                admin::persist(target, contents.as_bytes())?;
+                persist_locked(target, contents.as_bytes())?;
             }
         }
         if options.credential_file.is_none() && existing_credential.is_none() {
-            admin::persist(&config.network.credential_file, &bytes.0)?;
+            persist_locked(&config.network.credential_file, &bytes.0)?;
         }
-        admin::persist(&path, toml::to_string_pretty(&config)?.as_bytes())?;
+        _directory.persist_file(&path, toml::to_string_pretty(&config)?.as_bytes())?;
     }
     Ok(
         json!({"path":path,"dry_run":options.dry_run,"identity_verified":true,"account":config.network.address,"paused":true,
@@ -727,6 +738,21 @@ async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value>
                 ensure!(
                     fs::canonicalize(guidance).ok().as_ref() != Some(&target),
                     "credential target overlaps model guidance"
+                );
+            }
+        }
+        if let Some(loop_cfg) = &config.capabilities.answer.preparation.answer_loop {
+            for file in [
+                &loop_cfg.rubric_file,
+                &loop_cfg.sharpen_guidance_file,
+                &loop_cfg.select_guidance_file,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                ensure!(
+                    fs::canonicalize(file).ok().as_ref() != Some(&target),
+                    "credential target overlaps AnswerLoop guidance"
                 );
             }
         }
@@ -791,7 +817,10 @@ async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value>
         "credential or identity changed during verification; retry with the current file"
     );
     if !dry_run {
-        admin::persist(&target, bytes)?;
+        _credential_directory
+            .as_ref()
+            .unwrap_or(&_directory)
+            .persist_file(&target, bytes)?;
     }
     Ok(
         json!({"dry_run":dry_run,"identity_verified":true,"paused":true,"state_preserved":true,

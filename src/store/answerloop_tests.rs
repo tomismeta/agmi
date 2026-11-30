@@ -1469,3 +1469,345 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
         tx.commit().unwrap();
     }
 }
+
+#[test]
+fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_orders() {
+    use crate::answerloop::{
+        SelectChoice, SelectReasonCode, SelectVerdict, encode_select_evidence,
+    };
+
+    for (idx, order) in [
+        PresentationOrder::IncumbentFirst,
+        PresentationOrder::ChallengerFirst,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_dir, mut config, _writer, mut store) = answerloop_fixture(CountLimit::Bounded(12));
+        if let Some(loop_cfg) = config.capabilities.answer.preparation.answer_loop.as_mut() {
+            loop_cfg.pitch_count = 3;
+            loop_cfg.max_sharpen_rounds = 0;
+        }
+        let account = AccountAdmissionGuard::try_acquire(&config).unwrap();
+        let lane = LaneAdmissionGuard::try_acquire(&config, LaneId::Answer).unwrap();
+        let stamp = current_stamp(&store, &config);
+        let policy = answer_policy(&config, &stamp);
+        let epoch = 500 + idx as u64;
+        let work_key = format!("{epoch}:mixed-veto");
+        let req = sample_request(epoch);
+        let frozen = serde_json::to_string(&req).unwrap();
+        let (op, binding) = store
+            .begin_answerloop_preparation(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                AnswerLoopRunDraft {
+                    work_key: &work_key,
+                    epoch,
+                    request: &req,
+                    frozen_request_json: &frozen,
+                    core_guidance: "core",
+                    user_guidance: "user",
+                    sharpen_guidance: "sharpen",
+                    select_guidance: "select",
+                    rubric: "rubric",
+                    policy: &policy,
+                    retry: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let bad_a =
+            "State and journal draft A that fails a hard operator rule despite meeting length.";
+        let good_b =
+            "State and journal draft B that preserves every challenge and operator rule cleanly.";
+
+        // Slot 0: Pitch A (violates a rule)
+        let s0 = store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                AnswerLoopSlotReservation {
+                    slot_index: 0,
+                    stage: Stage::Pitch,
+                    round: 0,
+                    parent_slot_id: None,
+                    incumbent_slot_id: None,
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: "inv-p0",
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .admit_answerloop_slot_launch(
+                    &config,
+                    &account,
+                    &lane,
+                    &stamp,
+                    &binding,
+                    s0,
+                    now() + 60,
+                )
+                .unwrap()
+        );
+        store
+            .finish_answerloop_slot(
+                &config,
+                &binding,
+                AnswerLoopSlotOutcome {
+                    slot_id: s0,
+                    observed_route_json: None,
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(SlotDecision::CandidateValid),
+                    reason_code: "captured",
+                    draft_answer: Some(bad_a),
+                    select_rationale: None,
+                },
+            )
+            .unwrap();
+
+        // Slot 1: Pitch B (preserves rules)
+        let s1 = store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                AnswerLoopSlotReservation {
+                    slot_index: 1,
+                    stage: Stage::Pitch,
+                    round: 0,
+                    parent_slot_id: None,
+                    incumbent_slot_id: Some(s0),
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: "inv-p1",
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .admit_answerloop_slot_launch(
+                    &config,
+                    &account,
+                    &lane,
+                    &stamp,
+                    &binding,
+                    s1,
+                    now() + 60,
+                )
+                .unwrap()
+        );
+        store
+            .finish_answerloop_slot(
+                &config,
+                &binding,
+                AnswerLoopSlotOutcome {
+                    slot_id: s1,
+                    observed_route_json: None,
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(SlotDecision::CandidateValid),
+                    reason_code: "captured",
+                    draft_answer: Some(good_b),
+                    select_rationale: None,
+                },
+            )
+            .unwrap();
+
+        // Slot 2: Mixed Select verdict — A fails rules, B passes -> PromoteChallenger(B).
+        let verdict = match order {
+            PresentationOrder::IncumbentFirst => SelectVerdict {
+                choice: SelectChoice::B,
+                reason_code: SelectReasonCode::BetterConstraintFit,
+                grade_a: 1,
+                grade_b: 3,
+                preserves_rules_a: false,
+                preserves_rules_b: true,
+            },
+            PresentationOrder::ChallengerFirst => SelectVerdict {
+                choice: SelectChoice::A,
+                reason_code: SelectReasonCode::BetterConstraintFit,
+                grade_a: 3,
+                grade_b: 1,
+                preserves_rules_a: true,
+                preserves_rules_b: false,
+            },
+        };
+        let (dec, rsn) = order.resolve_verdict(verdict, false);
+        assert_eq!(dec, SlotDecision::PromoteChallenger);
+        let rationale = encode_select_evidence(verdict, "Incumbent violated hard rule.");
+        let s2 = store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                AnswerLoopSlotReservation {
+                    slot_index: 2,
+                    stage: Stage::Select,
+                    round: 0,
+                    parent_slot_id: None,
+                    incumbent_slot_id: Some(s0),
+                    challenger_slot_id: Some(s1),
+                    presentation_order: Some(order),
+                    requested_route_json: "{}",
+                    invocation_id: "inv-sel1",
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .admit_answerloop_slot_launch(
+                    &config,
+                    &account,
+                    &lane,
+                    &stamp,
+                    &binding,
+                    s2,
+                    now() + 60,
+                )
+                .unwrap()
+        );
+        store
+            .finish_answerloop_slot(
+                &config,
+                &binding,
+                AnswerLoopSlotOutcome {
+                    slot_id: s2,
+                    observed_route_json: None,
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(dec),
+                    reason_code: rsn,
+                    draft_answer: None,
+                    select_rationale: Some(&rationale),
+                },
+            )
+            .unwrap();
+
+        // Slot 3: Later Pitch reproduces bad_a byte-for-byte -> must be rejected at capture!
+        let s3 = store
+            .reserve_answerloop_slot(
+                &config,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                AnswerLoopSlotReservation {
+                    slot_index: 3,
+                    stage: Stage::Pitch,
+                    round: 0,
+                    parent_slot_id: None,
+                    incumbent_slot_id: Some(s1),
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: "inv-p2-clone",
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .admit_answerloop_slot_launch(
+                    &config,
+                    &account,
+                    &lane,
+                    &stamp,
+                    &binding,
+                    s3,
+                    now() + 60,
+                )
+                .unwrap()
+        );
+        store
+            .finish_answerloop_slot(
+                &config,
+                &binding,
+                AnswerLoopSlotOutcome {
+                    slot_id: s3,
+                    observed_route_json: None,
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(SlotDecision::CandidateValid),
+                    reason_code: "captured",
+                    draft_answer: Some(bad_a),
+                    select_rationale: None,
+                },
+            )
+            .unwrap();
+        let (s3_dec, s3_reason): (Option<String>, Option<String>) = store
+            .db
+            .query_row(
+                "SELECT decision,reason_code FROM answerloop_slot WHERE id=?1",
+                [s3],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(s3_dec.as_deref(), Some("candidate_invalid"));
+        assert_eq!(
+            s3_reason.as_deref(),
+            Some("draft_matches_disqualified_answer")
+        );
+
+        // Even attempting to commit s0 (bad_a) directly must fail closed!
+        assert!(
+            store
+                .commit_answerloop_winner(
+                    &config,
+                    &binding,
+                    s0,
+                    StopReason::PlanCompleted,
+                    &json!({})
+                )
+                .is_err()
+        );
+        let payload_before: Option<String> = store
+            .db
+            .query_row("SELECT payload FROM operations WHERE id=?1", [op.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(payload_before.is_none());
+
+        // Committing compliant s1 (good_b) succeeds and writes exact good_b into operations.payload.
+        let committed = store
+            .commit_answerloop_winner(
+                &config,
+                &binding,
+                s1,
+                StopReason::PlanCompleted,
+                &json!({"model": "fixture"}),
+            )
+            .unwrap();
+        assert_eq!(committed.state, "generated");
+        let payload_text: String = store
+            .db
+            .query_row("SELECT payload FROM operations WHERE id=?1", [op.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let payload_val: Value = serde_json::from_str(&payload_text).unwrap();
+        assert_eq!(payload_val["answer"].as_str(), Some(good_b));
+    }
+}

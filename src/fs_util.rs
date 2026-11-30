@@ -306,6 +306,7 @@ pub(crate) fn validate_regular_metadata(
     Ok(())
 }
 
+#[cfg(any(test, not(unix)))]
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     let dir = if path.as_os_str().is_empty() {
         Path::new(".")
@@ -315,7 +316,9 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+#[cfg(any(test, not(unix)))]
 struct TempGuard(PathBuf);
+#[cfg(any(test, not(unix)))]
 impl Drop for TempGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -323,6 +326,7 @@ impl Drop for TempGuard {
 }
 
 /// Atomically write a private 0600 file with fsync and parent-directory fsync.
+#[cfg(any(test, not(unix)))]
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8], prefix: &str) -> io::Result<()> {
     let parent = path
         .parent()
@@ -422,39 +426,149 @@ pub(crate) fn atomic_write_in_dir(
     Ok(())
 }
 
-/// Atomically publish a new private 0600 file WITHOUT replacing any existing file.
-/// Fails with `ErrorKind::AlreadyExists` if `path` already exists (including symlinks).
-pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8], prefix: &str) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let (guard, mut file) = loop {
+/// Atomically publish a new private 0600 file inside an already-pinned parent
+/// directory descriptor WITHOUT replacing any existing entry and WITHOUT creating
+/// a `nlink == 2` hardlink crash window (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `renameatx_np(RENAME_EXCL)` on macOS).
+#[cfg(unix)]
+pub(crate) fn atomic_write_new_in_dir(
+    dir_file: &File,
+    file_name: &std::ffi::OsStr,
+    bytes: &[u8],
+    prefix: &str,
+) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir_fd = dir_file.as_raw_fd();
+    let target_c = CString::new(file_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid filename"))?;
+    let (tmp_c, mut file) = loop {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let name = parent.join(format!(".{prefix}-{}-{serial}.tmp", std::process::id()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let tmp_name = format!(".{prefix}-{}-{serial}.tmp", std::process::id());
+        let tmp_c = CString::new(tmp_name.as_bytes()).expect("ascii temp filename");
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            break (tmp_c, unsafe { File::from_raw_fd(fd) });
         }
-        match options.open(&name) {
-            Ok(file) => break (TempGuard(name), file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            continue;
         }
+        return Err(err);
+    };
+    struct UnlinkAt<'a> {
+        dir_fd: libc::c_int,
+        name: &'a CString,
+        armed: bool,
+    }
+    impl Drop for UnlinkAt<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                unsafe {
+                    libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+                }
+            }
+        }
+    }
+    let mut guard = UnlinkAt {
+        dir_fd,
+        name: &tmp_c,
+        armed: true,
     };
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    // POSIX link(2) atomically binds `path` iff it does not exist, never overwriting.
-    fs::hard_link(&guard.0, path)?;
-    drop(guard);
-    sync_directory(parent)?;
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dir_fd,
+            tmp_c.as_ptr(),
+            dir_fd,
+            target_c.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_uint,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renameatx_np(
+            dir_fd,
+            tmp_c.as_ptr(),
+            dir_fd,
+            target_c.as_ptr(),
+            libc::RENAME_EXCL,
+        ) as libc::c_long
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let rc = unsafe {
+        let linked = libc::linkat(dir_fd, tmp_c.as_ptr(), dir_fd, target_c.as_ptr(), 0);
+        if linked == 0 {
+            libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0);
+        }
+        linked as libc::c_long
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    guard.armed = false;
+    dir_file.sync_all()?;
     Ok(())
+}
+
+/// Atomically publish a new private 0600 file WITHOUT replacing any existing file.
+/// Fails with `ErrorKind::AlreadyExists` if `path` already exists (including symlinks).
+#[cfg(any(test, not(unix)))]
+pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8], prefix: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing filename"))?;
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)?;
+        atomic_write_new_in_dir(&dir_file, file_name, bytes, prefix)
+    }
+    #[cfg(not(unix))]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let (guard, mut file) = loop {
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let name = parent.join(format!(".{prefix}-{}-{serial}.tmp", std::process::id()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            match options.open(&name) {
+                Ok(file) => break (TempGuard(name), file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&guard.0, path)?;
+        drop(guard);
+        sync_directory(parent)?;
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

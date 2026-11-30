@@ -644,17 +644,16 @@ fn validate_answer_fields(
 }
 
 fn validate_artifact(output: &str, request: &SolverRequest) -> Result<Artifact> {
-    let artifact: Artifact = parse_json_artifact(
-        output,
-        request.kind == LaneId::Answer,
-        |candidate, object| {
-            if request.kind == LaneId::Judge {
-                invalid_grade(invalid_grade_shape(candidate, object))
-            } else {
-                NativeFailure("protocol_output_invalid").into()
-            }
-        },
-    )?;
+    // Stock single-shot Answer and Judge preserve exact artifact_json_invalid
+    // (Unknown) classification for non-JSON output so default-off spend parity
+    // never triggers an automatic paid retry under retry_uncertain=false.
+    let artifact: Artifact = parse_json_artifact(output, false, |candidate, object| {
+        if request.kind == LaneId::Judge {
+            invalid_grade(invalid_grade_shape(candidate, object))
+        } else {
+            NativeFailure("protocol_output_invalid").into()
+        }
+    })?;
     match request.kind {
         LaneId::Answer => {
             validate_answer_fields(
@@ -876,6 +875,54 @@ fn path_string(path: &Path) -> Result<String> {
         .context("adapter path is not UTF-8")
 }
 
+#[cfg(unix)]
+fn is_trusted_dir_metadata(meta: &std::fs::Metadata, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !meta.is_dir() {
+        return false;
+    }
+    let uid = meta.uid();
+    let mode = meta.mode();
+    if uid != 0 && uid != euid {
+        return false;
+    }
+    // Root-owned sticky directories (e.g., /tmp, /private/tmp) prevent unprivileged
+    // users from renaming or removing entries owned by another account.
+    if uid == 0 && (mode & libc::S_ISVTX as u32) != 0 {
+        return true;
+    }
+    (mode & 0o022) == 0
+}
+
+#[cfg(unix)]
+fn trusted_parent_chain(path: &Path) -> bool {
+    let euid = unsafe { libc::geteuid() };
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return false;
+    };
+    let Some(parent) = abs.parent() else {
+        return false;
+    };
+    let mut checked = false;
+    for ancestor in parent.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(ancestor) else {
+            return false;
+        };
+        if !is_trusted_dir_metadata(&meta, euid) {
+            return false;
+        }
+        checked = true;
+    }
+    checked
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -886,6 +933,15 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        let uid = meta.uid();
+        if (uid != 0 && uid != euid) || (meta.mode() & 0o022) != 0 {
+            return false;
+        }
+        if !trusted_parent_chain(path) {
+            return false;
+        }
         std::ffi::CString::new(path.as_os_str().as_bytes())
             .is_ok_and(|cstr| unsafe { libc::access(cstr.as_ptr(), libc::X_OK) == 0 })
     }
@@ -900,6 +956,17 @@ fn resolve_executable_in_path(
     search_path: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
     if path.components().count() > 1 || path.is_absolute() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let euid = unsafe { libc::geteuid() };
+            let entry_meta =
+                std::fs::symlink_metadata(path).context("native harness executable unavailable")?;
+            ensure!(
+                (entry_meta.uid() == 0 || entry_meta.uid() == euid) && trusted_parent_chain(path),
+                "native harness executable unavailable"
+            );
+        }
         let resolved =
             std::fs::canonicalize(path).context("native harness executable unavailable")?;
         ensure!(
@@ -916,13 +983,23 @@ fn resolve_executable_in_path(
             continue;
         }
         let candidate = directory.join(path);
-        if is_executable_file(&candidate) {
-            let resolved = std::fs::canonicalize(candidate)
-                .context("native harness executable unavailable")?;
-            ensure!(
-                is_executable_file(&resolved),
-                "native harness executable unavailable"
-            );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let euid = unsafe { libc::geteuid() };
+            let Ok(entry_meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if (entry_meta.uid() != 0 && entry_meta.uid() != euid)
+                || !trusted_parent_chain(&candidate)
+            {
+                continue;
+            }
+        }
+        if is_executable_file(&candidate)
+            && let Ok(resolved) = std::fs::canonicalize(&candidate)
+            && is_executable_file(&resolved)
+        {
             return Ok(resolved);
         }
     }
@@ -1794,7 +1871,7 @@ invocation=${invocation%%\"*}
         let mut truncated_json = envelope.clone();
         truncated_json["output"] = json!("{\"answer\":\"secret-canary");
         for (value, code) in [
-            (envelope, "protocol_output_invalid"),
+            (envelope, "artifact_json_invalid"),
             (truncated_json, "artifact_json_invalid"),
             (wrong_provider, "native_provenance_mismatch"),
             (fallback_true, "native_provenance_mismatch"),
@@ -1966,13 +2043,37 @@ invocation=${invocation%%\"*}
         let with_prose = "Sure!\n```json\n{\"answer\":\"A bridge bond scales linearly with keys.\",\"score\":null,\"reasoning\":null}\n```";
         assert!(validate_artifact(with_prose, &req).is_err());
 
-        // Plain-text prose with no JSON braces classifies as completed_artifact_invalid
-        // (so AnswerLoop can advance cleanly) while truncated JSON stays Unknown.
-        let prose_err = validate_artifact("A bridge bond scales linearly with keys.", &req)
+        // Single-shot / stock validate_artifact preserves v0.3.2 spend parity: plain-text
+        // prose without JSON stays artifact_json_invalid (Unknown, not auto-retried when
+        // retry_uncertain=false). AnswerLoop Sharpen classifies complete plain prose as
+        // completed_artifact_invalid so Sharpen can advance cleanly, while truncated JSON
+        // stays Unknown for both.
+        let stock_prose_err = validate_artifact("A bridge bond scales linearly with keys.", &req)
             .err()
             .unwrap();
-        assert!(completed_artifact_invalid(&prose_err));
-        assert_eq!(failure_code(&prose_err), "protocol_output_invalid");
+        assert!(!completed_artifact_invalid(&stock_prose_err));
+        assert_eq!(failure_code(&stock_prose_err), "artifact_json_invalid");
+
+        let sharpen_req = SharpenRequest {
+            id: req.id.clone(),
+            epoch: req.epoch,
+            words: req.words.clone(),
+            min_chars: req.min_chars,
+            max_chars: req.max_chars,
+            history: req.history.clone(),
+            incumbent_draft: "An older bridge draft with weaker verification.".into(),
+            round: 1,
+            rubric: "Grade strictly.".into(),
+            guidance: String::new(),
+            core_guidance: req.core_guidance.clone(),
+            sharpen_guidance: String::new(),
+        };
+        let sharpen_prose_err =
+            validate_sharpen_artifact("A bridge bond scales linearly with keys.", &sharpen_req)
+                .err()
+                .unwrap();
+        assert!(completed_artifact_invalid(&sharpen_prose_err));
+        assert_eq!(failure_code(&sharpen_prose_err), "protocol_output_invalid");
 
         // Truncated JSON fragments, unclosed fences, and tool markup stay Unknown (never completed_artifact_invalid).
         for uncertain in [
@@ -2660,12 +2761,27 @@ invocation=${invocation%%\"*}
             p
         };
         let non_exec = make("non-exec", 0o600);
+        let world_writable = make("world-writable", 0o777);
+        let group_writable = make("group-writable", 0o775);
         let valid_owner = make("valid-owner", 0o700);
         let valid_rx = make("valid-rx", 0o755);
         let symlink_non_exec = dir.path().join("link-non-exec");
         symlink(&non_exec, &symlink_non_exec).unwrap();
 
+        let writable_dir = dir.path().join("writable-dir");
+        std::fs::create_dir(&writable_dir).unwrap();
+        let in_writable = writable_dir.join("in-writable");
+        std::fs::write(&in_writable, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&in_writable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let symlink_in_writable = writable_dir.join("link-to-valid");
+        symlink(&valid_rx, &symlink_in_writable).unwrap();
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
         assert!(resolve_executable_in_path(&non_exec, None).is_err());
+        assert!(resolve_executable_in_path(&world_writable, None).is_err());
+        assert!(resolve_executable_in_path(&group_writable, None).is_err());
+        assert!(resolve_executable_in_path(&in_writable, None).is_err());
+        assert!(resolve_executable_in_path(&symlink_in_writable, None).is_err());
         assert!(resolve_executable_in_path(&symlink_non_exec, None).is_err());
         assert!(resolve_executable_in_path(dir.path(), None).is_err());
         assert_eq!(
@@ -2677,13 +2793,20 @@ invocation=${invocation%%\"*}
             std::fs::canonicalize(&valid_rx).unwrap()
         );
 
-        // Empty or relative PATH entries must not resolve executables from CWD.
+        // Empty, relative, or writable PATH entries must be ignored/rejected.
         let bad_path = std::ffi::OsStr::new(":.:relative/bin");
         assert!(resolve_executable_in_path(Path::new("valid-rx"), Some(bad_path)).is_err());
-        let good_path = std::env::join_paths([Path::new(""), Path::new("."), dir.path()]).unwrap();
+        assert!(
+            resolve_executable_in_path(Path::new("in-writable"), Some(writable_dir.as_os_str()),)
+                .is_err()
+        );
+        let good_path =
+            std::env::join_paths([Path::new(""), Path::new("."), &writable_dir, dir.path()])
+                .unwrap();
         assert_eq!(
             resolve_executable_in_path(Path::new("valid-rx"), Some(&good_path)).unwrap(),
             std::fs::canonicalize(&valid_rx).unwrap()
         );
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

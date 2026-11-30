@@ -162,26 +162,22 @@ fn reserved_target(config_path: &Path, config: &Config, target: &Path) -> bool {
     )
 }
 
-fn validate_private_dir(dir: &Path, create: bool) -> Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            ensure!(
-                !meta.file_type().is_symlink() && meta.is_dir(),
-                "simulation directory must be a real non-symlink directory"
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                ensure!(
-                    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
-                    "simulation directory must be owned by this user and private (0700)"
-                );
-            }
-            Ok(())
+fn open_private_dir(dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
+    let open_checked = |path: &Path| -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
+        opts.open(path)
+    };
+    let file = match open_checked(dir) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if !create {
-                return Ok(());
+                return Ok(None);
             }
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true);
@@ -193,21 +189,41 @@ fn validate_private_dir(dir: &Path, create: bool) -> Result<()> {
             builder
                 .create(dir)
                 .context("cannot create private simulation directory")?;
-            validate_private_dir(dir, false)
+            open_checked(dir).context("cannot open private simulation directory")?
         }
-        Err(err) => Err(err).context("cannot inspect simulation directory"),
+        Err(err) => {
+            return Err(err).context("simulation directory must be a real non-symlink directory");
+        }
+    };
+    let meta = file
+        .metadata()
+        .context("cannot inspect simulation directory")?;
+    ensure!(
+        meta.is_dir(),
+        "simulation directory must be a real non-symlink directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+            "simulation directory must be owned by this user and private (0700)"
+        );
     }
+    Ok(Some(file))
 }
 
 /// Validate simulation report destination BEFORE dry-run returns or any model calls run.
 /// Explicit `--output` may never target `config.toml`, `credential_file`, symlinks,
 /// directories, or any path inside `state_dir`.
+/// When `create_dir` is true, returns the pinned private parent directory FD so
+/// report publication cannot race intermediate directory renames.
 fn validate_report_destination(
     config_path: &Path,
     config: &Config,
     output: Option<&Path>,
     create_dir: bool,
-) -> Result<()> {
+) -> Result<Option<std::fs::File>> {
     if let Some(target) = output {
         ensure!(
             !reserved_target(config_path, config, target),
@@ -226,12 +242,11 @@ fn validate_report_destination(
             !reserved_target(config_path, config, parent),
             "simulation --output parent cannot reside inside production state_dir"
         );
-        validate_private_dir(parent, create_dir)?;
+        open_private_dir(parent, create_dir)
     } else {
         let dir = config.state_dir.join("simulations");
-        validate_private_dir(&dir, create_dir)?;
+        open_private_dir(&dir, create_dir)
     }
-    Ok(())
 }
 
 fn read_cli_guidance_file(
@@ -946,6 +961,7 @@ where
             decision: Some(SlotDecision::CandidateValid),
             answer_digest: Some(sha256_hex(submitted.as_bytes())),
             incumbent_disqualified: false,
+            challenger_disqualified: false,
         });
         slot_reports.push(json!({
             "slot_id": next_slot_id,
@@ -1038,6 +1054,7 @@ where
                     decision,
                     answer_digest: draft_text.as_deref().map(|s| sha256_hex(s.as_bytes())),
                     incumbent_disqualified: false,
+                    challenger_disqualified: false,
                 });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
@@ -1122,6 +1139,7 @@ where
                     decision,
                     answer_digest: draft_text.as_deref().map(|s| sha256_hex(s.as_bytes())),
                     incumbent_disqualified: false,
+                    challenger_disqualified: false,
                 });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
@@ -1181,7 +1199,7 @@ where
                 if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                     calls_used = calls_used.saturating_add(1);
                 }
-                let (decision, reason, rationale, grades) = match comp.result {
+                let (decision, reason, rationale, grades, inc_disq, chal_disq) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
                         let (dec, rsn) = presentation_order.resolve_verdict(
                             SelectVerdict {
@@ -1194,6 +1212,8 @@ where
                             },
                             require_strict_upgrade,
                         );
+                        let (inc_disq, chal_disq) = presentation_order
+                            .rule_disqualifications(sel.preserves_rules_a, sel.preserves_rules_b);
                         (
                             Some(dec),
                             rsn.to_owned(),
@@ -1204,6 +1224,8 @@ where
                                 "preserves_rules_a": sel.preserves_rules_a,
                                 "preserves_rules_b": sel.preserves_rules_b,
                             })),
+                            inc_disq,
+                            chal_disq,
                         )
                     }
                     _ => {
@@ -1214,9 +1236,23 @@ where
                         }
                         .to_owned();
                         if exec == SlotExecution::NotStarted || exec == SlotExecution::Completed {
-                            (Some(SlotDecision::KeepIncumbent), err_code, None, None)
+                            (
+                                Some(SlotDecision::KeepIncumbent),
+                                err_code,
+                                None,
+                                None,
+                                false,
+                                false,
+                            )
                         } else {
-                            (Some(SlotDecision::NoDecision), err_code, None, None)
+                            (
+                                Some(SlotDecision::NoDecision),
+                                err_code,
+                                None,
+                                None,
+                                false,
+                                false,
+                            )
                         }
                     }
                 };
@@ -1233,8 +1269,8 @@ where
                     outcome,
                     decision,
                     answer_digest: None,
-                    incumbent_disqualified: reason
-                        == crate::answerloop::INCUMBENT_DISQUALIFIED_REASON,
+                    incumbent_disqualified: inc_disq,
+                    challenger_disqualified: chal_disq,
                 });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
@@ -1320,7 +1356,9 @@ where
                         },
                         false,
                     );
-                    let preferred = if sel.choice == SelectChoice::Tie {
+                    let preferred = if !sel.preserves_rules_a && !sel.preserves_rules_b {
+                        "neither_eligible"
+                    } else if sel.choice == SelectChoice::Tie {
                         "tie"
                     } else {
                         match dec {
@@ -1355,7 +1393,9 @@ where
         }
     }
 
-    validate_report_destination(config_path, config, opts.output.as_deref(), true)?;
+    let pinned_dir =
+        validate_report_destination(config_path, config, opts.output.as_deref(), true)?
+            .context("private simulation report directory descriptor unavailable")?;
     let report_path = if let Some(path) = &opts.output {
         path.clone()
     } else {
@@ -1388,8 +1428,25 @@ where
         "slots": slot_reports,
     });
     let report_bytes = serde_json::to_vec_pretty(&report)?;
-    crate::fs_util::atomic_write_new(&report_path, &report_bytes, "agmi-sim")
+    #[cfg(unix)]
+    {
+        let report_name = report_path
+            .file_name()
+            .context("simulation report path missing filename")?;
+        crate::fs_util::atomic_write_new_in_dir(
+            &pinned_dir,
+            report_name,
+            &report_bytes,
+            "agmi-sim",
+        )
         .context("cannot publish private simulation report without replacement")?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pinned_dir;
+        crate::fs_util::atomic_write_new(&report_path, &report_bytes, "agmi-sim")
+            .context("cannot publish private simulation report without replacement")?;
+    }
 
     // Keep free-form model rationale prose strictly inside the private 0600 report file;
     // stdout carries only structured decisions, typed reason codes, and the report path.
@@ -2492,5 +2549,83 @@ mod tests {
             submitted_shorthand["stage_routes"]["select"]["model"],
             "grok-4.7"
         );
+    }
+
+    #[tokio::test]
+    async fn simulate_comparison_emits_neither_eligible_when_both_violate_rules() {
+        let (dir, config, native_id, _) = sim_fixture();
+        let config_path = dir.path().join("config.toml");
+        let report_dir = dir.path().join("sim-out");
+        std::fs::create_dir(&report_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&report_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let report_path = report_dir.join("neither-eligible.json");
+        let summary = simulate_answer_with_runner(
+            &config_path,
+            &config,
+            &SimulateAnswerOptions {
+                operation_id: native_id,
+                pitch_count: Some(1),
+                max_sharpen_rounds: Some(0),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: Some(report_path.clone()),
+                confirm: true,
+            },
+            |req, _, _| async move {
+                match req {
+                    NativeRequest::Answer(_) => Ok(fake_ok_answer(
+                        "Simulated state and journal answer that violates a subtle rule.",
+                    )),
+                    NativeRequest::Select(_) => Ok(NativeCompletion {
+                        result: Ok(NativeArtifact::Select(SelectArtifact {
+                            choice: SelectChoice::Tie,
+                            reason_code: SelectReasonCode::TieEquivalent,
+                            grade_a: 1,
+                            grade_b: 1,
+                            preserves_rules_a: false,
+                            preserves_rules_b: false,
+                            rationale: "Both candidates violate hard rules.".into(),
+                            provider: "test".into(),
+                            model: "openai/test".into(),
+                            run_id: "sim-sel".into(),
+                        })),
+                        evidence: NativeAttemptCompletion {
+                            phase: NativePhase::ArtifactValidation,
+                            execution: NativeExecution::Completed,
+                            outcome: NativeOutcome::Captured,
+                            reason_code: NativeReasonCode::Captured,
+                            grade_failure: None,
+                            collected_at: Some(now()),
+                            preflight_started_at: Some(now()),
+                            inference_spawned_at: Some(now()),
+                            reported: Default::default(),
+                            cancellation: Default::default(),
+                        },
+                    }),
+                    _ => unreachable!("unexpected stage"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            summary["simulated_local_comparison"]["preferred"],
+            "neither_eligible"
+        );
+        assert_eq!(
+            summary["simulated_local_comparison"]["decision"],
+            "no_decision"
+        );
+        assert!(report_path.exists());
     }
 }

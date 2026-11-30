@@ -52,6 +52,7 @@ MATCH="$(awk -v f="$ARCHIVE" 'NF == 2 && $2 == f { print; c++ } END { exit (c ==
   && WORK="$(mktemp -d)" \
   && tar -xzf "$ARCHIVE" -C "$WORK" agmi \
   && mkdir -p "$HOME/.local/bin" \
+  && [ ! -L "$HOME/.local/bin/agmi" ] \
   && [ ! -d "$HOME/.local/bin/agmi" ] \
   && STAGE="$(mktemp "$HOME/.local/bin/.agmi.XXXXXX")" \
   && cp "$WORK/agmi" "$STAGE" && chmod 0755 "$STAGE" && "$STAGE" --version \
@@ -129,10 +130,13 @@ agmi resume
 agmi run
 ```
 
-**Unattended Linux (user-systemd):** run
-`agmi install --binary /path/to/agmi --sha256 <SHA256>` to stage the verified
-binary and register `agmi.service` and `agmi-health.timer`, then
-`agmi service start` and `agmi resume`. See [Supervision](docs/OPERATIONS.md#supervision).
+**Unattended Linux (user-systemd):** stage the verified binary at a bootstrap path
+outside `~/.local/bin/agmi` (for example `AGMI_INSTALL_DIR=/tmp/agmi-bootstrap`
+with `install.sh`, since managed `agmi install` creates the symlink at
+`~/.local/bin/agmi` and refuses to overwrite an existing regular file), run
+`/tmp/agmi-bootstrap/agmi install --binary /tmp/agmi-bootstrap/agmi --sha256 <SHA256>`,
+remove `/tmp/agmi-bootstrap`, then run `agmi service start` and `agmi resume`.
+See [Supervision](docs/OPERATIONS.md#supervision).
 
 ---
 

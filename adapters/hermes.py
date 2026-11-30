@@ -1,4 +1,4 @@
-"""Embedded by agmi; native Hermes OAuth only, never a MinePOA credential reader.
+"""Embedded by agmi; native Hermes authentication only, never a MinePOA credential reader.
 
 The launcher supplies bootstrap source as data. Only its literal source-directory
 insertion is accepted; launcher code is not evaluated. Unsupported embedding APIs
@@ -171,10 +171,15 @@ def main():
         if deadline_ms is not None:
             if not isinstance(deadline_ms, int) or isinstance(deadline_ms, bool):
                 raise RuntimeError("invalid model deadline")
-            remaining_seconds = math.floor((deadline_ms - time.time() * 1000) / 1000)
-            if remaining_seconds < 1:
+            remaining_ms = deadline_ms - time.time() * 1000
+            if remaining_ms <= 0:
                 PRELAUNCH_CODE = 81
                 raise RuntimeError("model deadline exceeded before call")
+            remaining_seconds = (
+                math.floor(remaining_ms / 1000)
+                if remaining_ms >= 1000
+                else remaining_ms / 1000.0
+            )
             run_budget = min(run_budget, remaining_seconds)
         reasoning_effort = payload["reasoning"]
         reasoning_cfg = (
@@ -222,7 +227,7 @@ def main():
                 raise RuntimeError("reasoning setting changed")
             if agent.session_id != invocation_id:
                 raise RuntimeError("native session identity changed")
-            if deadline_ms is not None and math.floor((deadline_ms - time.time() * 1000) / 1000) < 1:
+            if deadline_ms is not None and (deadline_ms - time.time() * 1000) <= 0:
                 PRELAUNCH_CODE = 81
                 raise RuntimeError("model deadline exceeded before call")
             REPORTED = capture(agent)

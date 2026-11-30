@@ -313,7 +313,6 @@ fn terminal_failure(terminal: &Value) -> NativeFailure {
         Some("model_deadline_exceeded") => "model_deadline_exceeded",
         Some("native_api_unsupported") => "native_api_unsupported",
         Some("native_auth_unavailable") => "native_auth_unavailable",
-        Some("native_route_mismatch") => "native_route_mismatch",
         Some("native_process_failed") => "native_process_failed",
         // A failed provider stream is not a failed local process: it leaves
         // inference completion unknown rather than completed-invalid.

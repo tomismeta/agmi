@@ -128,9 +128,9 @@ Contradictory expiry and its retry floor commit together with the original bindi
 a later expiry alone cannot clear that dispute. Same-epoch answer retries
 stop for that dispute, but authoritative job or receipt evidence can still
 settle the original operation.
-The journal stays at format 4. Older binaries can still open it directly but
-do not honor the retained dispute fence. Do not start an older controller
-against this journal; roll forward to a compatible release.
+The current release uses journal format 5; older binaries cannot open format-5
+journals directly and do not honor the retained dispute fence. Do not start an
+older controller against this journal; roll forward to a compatible release.
 Retained server minima still apply, including an earlier one-hour `Retry-After`;
 maintenance prose or an expected server fix does not shorten them.
 
@@ -306,7 +306,7 @@ Configuration failures include a bounded `details.reason` and, where known, a so
 
 ### Atomic capability migration
 
-Versions 0.2.0 and 0.3.x use unversioned per-lane configuration and journal format 4. **v0.1.0 and v0.1.1 use global-shaped configuration and journal format 2.** Inspect actual configuration, journal, authority and migration seal rather than inferring compatibility from a version label. This is a permanent explicit cutover, not a legacy-bot importer. Preserve private backups for investigation; never restore older state to regain availability.
+Versions 0.4.x use unversioned per-lane configuration and journal format 5. Versions 0.2.0 and 0.3.x used unversioned per-lane configuration and journal format 4; **v0.1.0 and v0.1.1 used global-shaped configuration and journal format 2.** Inspect actual configuration, journal, authority and migration seal rather than inferring compatibility from a version label. This is a permanent explicit cutover, not a legacy-bot importer. Preserve private backups for investigation; never restore older state to regain availability.
 
 Plain managed `update` verifies the incoming target before maintenance, captures durable original intent, stops cleanly when needed, and performs supported canonical policy-preserving conversion. It then verifies local configuration/authority/process structure and restores independent runtime/timer activity, boot enablement and global pause intent. A necessary pause can advance generation and invalidate stale grants/captures; accounting and uncertain history are never reset. Missing policy choices, changed/unproven risk and initial authority adoption remain explicit decisions.
 
@@ -314,7 +314,7 @@ Automatic decisions include bounded `migration.decision_reason`: `lane_limits_re
 
 `update --migrate` retains conservative stopped, boot-disabled maintenance when conversion is needed, without automatic doctor, repair or participation resume. Already-compatible updates keep ordinary no-extra-pause/generation behavior. Explicit proposal preparation can itself stop/pause and select the incoming target to bind an exact preview; it is disruptive, **not a dry run**.
 
-**One-time 0.1.x bootstrap:** v0.1.0 has no latest-stable updater; v0.1.1 online discovery requires journal format 2 before downloading and cannot fetch a journal-4 release. Old CLIs do not learn the new migration flags. Acquire the correct new executable through the publisher/operator trust path; verify origin, archive checksum, extracted executable checksum, and published manifest/build identity **before executing it**. Checksums under publisher trust are not independent signatures. Invoke that verified new executable directly; do not overwrite the managed binary by hand or install an intermediate bridge release:
+**One-time 0.1.x bootstrap:** v0.1.0 has no latest-stable updater; v0.1.1 online discovery requires journal format 2 before downloading and cannot fetch a journal-4/5 release. Old CLIs do not learn the new migration flags. Acquire the correct new executable through the publisher/operator trust path; verify origin, archive checksum, extracted executable checksum, and published manifest/build identity **before executing it**. Checksums under publisher trust are not independent signatures. Invoke that verified new executable directly; do not overwrite the managed binary by hand or install an intermediate bridge release:
 
 ```sh
 # NEW_AGMI is the verified new executable; EXPECTED_SHA256 is operator-trusted.
@@ -345,11 +345,11 @@ jq '.data.preview.request' migration-preview.json > request.json
 
 Use the preview's exact returned `request`, never a reconstructed proposal. The approval tuple is **selected release ID + exact request + migration token**. Continuation requires an explicit `--release` equal to the currently selected verified candidate and never re-resolves latest or selects a different candidate incidentally. Source/config/guidance/journal/authority or selection changes require refusal and a fresh explicit review, not automatic reapproval. Risk acknowledgment must equal the expected token. Changed/unproven effect exposure, answer-attempt or uncertain-retry allowances, model spending and historical backlog are assessed independently; strict mode alone is not proof. `--migrate` conflicts with `--repair` and `--migration-only`.
 
-Per-lane retired-marker removal and supported journal-3 conversion use canonical exact `{}` internally when every preservation dimension is positively proven; no external token is invented or needed for that preserving path. Existing identity, controls, authority, operations, charges and retry floors remain. Formatting/comments and configuration/lane/producer revisions may change; historical captures retain their original facts and charges. Global-layout conversion still requires explicit choices where preservation cannot be proven.
+Per-lane retired-marker removal and supported journal-3/4 conversion use canonical exact `{}` internally when every preservation dimension is positively proven; no external token is invented or needed for that preserving path. Existing identity, controls, authority, operations, charges and retry floors remain. Formatting/comments and configuration/lane/producer revisions may change; historical captures retain their original facts and charges. Global-layout conversion still requires explicit choices where preservation cannot be proven.
 
 Ordinary compatible updates leave configuration bytes, pause and generation unchanged. An already-current compatible update does not stop/restart the controller. A same-version/release label is not permission to skip actual source inspection. Normal completion reports `updated`/`current` with separate restoration evidence; explicit conversion maintenance reports `migration_complete_stopped`.
 
-The lower-level `--stopped --migration-only` explicit-source bootstrap remains available for supported 2/3-to-4 installation selection without conversion. It disables boot activation and never starts or repairs participation; use canonical standalone preview/apply with caller-managed stopping for noncanonical foreground installations. Partial bootstrap failures retain bounded `bootstrap_recovery` evidence for disable, definition restoration and manager reload; inspect actual selected release and manager state before retrying, never automatically enable/start.
+The lower-level `--stopped --migration-only` explicit-source bootstrap remains available for supported 2/3/4-to-5 installation selection without conversion. It disables boot activation and never starts or repairs participation; use canonical standalone preview/apply with caller-managed stopping for noncanonical foreground installations. Partial bootstrap failures retain bounded `bootstrap_recovery` evidence for disable, definition restoration and manager reload; inspect actual selected release and manager state before retrying, never automatically enable/start.
 
 Eligible initial unbound schema-1 authority additionally requires `adopt_legacy: true`. Preview returns the proposed initial database ID in `request`; reuse it. Conversion and initial authority sealing share one durable transaction. Missing or conflicting established schema-2 authority is never recreated.
 
@@ -370,13 +370,16 @@ For an interrupted managed operation, rerun plain `agmi update` first: its durab
 Across a boot change, an incomplete operation keeps captured activity independent of boot enablement: runtime-only enablement expires, not its separate recorded activity. An already-complete ordinary operation instead verifies durable target/configuration/authority/boot state and any currently running target, then removes the completed record without replaying or requiring prior-boot transient activity. It reports restoration `not_needed` and service `unchanged`, not fresh restoration of obsolete activity. This distinction is not proof of a tested kernel reboot.
 
 Integrated recovery reports `pending` separately from further work. Only a pending
-seal gets an old-token continuation. A completed target-3 seal gets a fresh,
-separate current-format preparation, never reuse of its old approval. A completed
-pre-gate seal exposes the bounded `authority_adoption` prerequisite: keep every
-controller/native task stopped, inspect admission authority and separately approve
-canonical `recover adopt`. Neither prerequisite authorizes service activation.
+seal gets an old-token continuation. A completed historical target-3 or target-4
+seal gets a fresh, separate current-format preparation, never reuse of its old
+approval. A completed pre-gate writer-only seal exposes the bounded
+`authority_adoption` prerequisite: keep every controller/native task stopped,
+inspect admission authority and separately run stopped `recover adopt` (which
+supports authority-only format-4 adoption without opening or mutating the
+format-4 SQLite journal) before converting to format 5. Neither prerequisite
+authorizes service activation.
 
-A recognized historical seal without an explicit target resumes only its exact original target-3 conversion, retaining its token and archived seal. It then needs a separate explicit 3-to-current preview/apply. Never relabel that seal or run the intermediate journal with the current binary. New conversion approvals authenticate both permanent writer and account-admission inodes without resetting database identity or witness. Authentic earlier explicit-4 approvals finish their unchanged writer-only destination; stopped `recover adopt` separately establishes the missing account-gate anchor before ordinary use. Completed migration resume only acknowledges completion, never retrofits anchors. Missing or contradictory established authority is a refusal, not a repair opportunity.
+A recognized historical seal without an explicit target resumes only its exact original target-3 conversion, retaining its token and archived seal; recognized historical target-4 seals likewise resume only their exact target-4 conversion. Both return `further_migration_required = true` and require a separate explicit current-format preview/apply. Never relabel a seal or run an intermediate journal with the current binary. New conversion approvals authenticate both permanent writer and account-admission inodes without resetting database identity or witness. Authentic earlier writer-only target-4 approvals finish their unchanged writer-only destination; stopped `recover adopt` separately establishes the missing account-gate anchor before format-5 conversion and ordinary use. Completed migration resume only acknowledges completion, never retrofits anchors. Missing or contradictory established authority is a refusal, not a repair opportunity.
 
 Pending migration fences ordinary mutators. Migration status/private export remain available even if the installed configuration conflicts. With no journal and no bound authority, conversion changes configuration only and creates neither journal nor authority. Retained legacy floors remain absolute and are never renewed by restart.
 
@@ -471,7 +474,7 @@ Use a native CLI executable, not a shell command or an arbitrary JSON adapter. T
 
 The user service sets `PATH` to `$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin`; it does not load shell startup files. Configure the native harness executable by absolute path and make OpenClaw's compatible `node` available on that service PATH. A working interactive `nvm`/`fnm` shell is not sufficient. Provision and authenticate the harness as the runtime OS account, then verify model execution under supervision before leaving it unattended.
 
-Unsupported native contracts fail explicitly; a matching product name alone does not establish compatibility. Hermes uses its existing authenticated Codex subscription route; the inspected OpenClaw route uses its native `openai` provider authentication. Other providers are not silently substituted. Reasoning values must be supported by the selected native model.
+Unsupported native contracts fail explicitly; a matching product name alone does not establish compatibility. Hermes uses its existing native authentication (defaulting to OpenAI Codex, or an explicit `model.provider` route configured in Hermes); OpenClaw uses its configured Gateway `provider/model` route; `omp` uses its native `provider/model` authentication. Other providers are not silently substituted. Reasoning values must be supported by the selected native model.
 
 `capabilities.answer.model.hermes_api_url` and `capabilities.judge.model.hermes_api_url` independently declare the expected authenticated Hermes URL, defaulted from [`defaults/model.toml`](../defaults/model.toml). It must match the native authentication route; changing it never silently redirects a native key. OpenClaw resolves its endpoint through its existing Gateway configuration.
 
@@ -757,7 +760,7 @@ Fresh initialization and registration use the same platform data-directory defau
 
 ## Supervision
 
-The canonical Rust Linux user-systemd installer stages versioned matching binary/unit sets under `~/.local/share/agmi/releases`; no shell installer is shipped. State, credentials and native authentication stay outside those release sets. Build from this Git checkout or a Cargo package retaining `.cargo_vcs_info.json`; `agmi build-info --manifest` exposes commit, dirty marker, target, schema and embedded unit/adapter checksums. The installer requires known commit/dirty labels. Cargo package VCS labels are metadata, not signed source proof; an archive without either its own Git identity or valid Cargo VCS metadata remains unknown.
+The canonical Rust Linux user-systemd installer stages versioned matching binary/unit sets under `~/.local/share/agmi/releases`; no user-systemd shell installer is shipped (`install.sh` only downloads and verifies the standalone binary). State, credentials and native authentication stay outside those release sets. Build from this Git checkout or a Cargo package retaining `.cargo_vcs_info.json`; `agmi build-info --manifest` exposes commit, dirty marker, target, schema and embedded unit/adapter checksums. The installer requires known commit/dirty labels. Cargo package VCS labels are metadata, not signed source proof; an archive without either its own Git identity or valid Cargo VCS metadata remains unknown.
 
 ```sh
 # EXPECTED_SHA256 must come from an operator-trusted source.

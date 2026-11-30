@@ -74,7 +74,6 @@ const FAILURE_REASONS: Readonly<Record<string, string>> = Object.freeze(Object.a
   native_deadline: "model_deadline_exceeded",
   native_auth: "native_auth_unavailable",
   native_provider_load: "native_api_unsupported",
-  native_bootstrap: "native_api_unsupported",
   native_startup: "native_api_unsupported",
   native_binding: "native_run_binding_mismatch",
   native_request: "native_run_binding_mismatch",
@@ -614,13 +613,13 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
   if (isChatCompletions(api)) {
     const hasBadCitations = hasMeaningfulValue(data.citations);
     if (data.choices === undefined) {
-      return { model: data.model, badStop: hasBadCitations };
+      return { model: data.model, policyViolation: hasBadCitations };
     }
     if (!Array.isArray(data.choices)) {
       return { model: data.model, badStop: true };
     }
     if (data.choices.length === 0) {
-      return { model: data.model, badStop: hasBadCitations };
+      return { model: data.model, policyViolation: hasBadCitations };
     }
     const first = record(data.choices[0]);
     const delta = record(first?.delta);
@@ -629,13 +628,12 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
     return {
       model: data.model,
       chatStop: validStop,
-      badStop: hasBadCitations
+      policyViolation: hasBadCitations
         || data.choices.length > 1
-        || first === undefined
         || hasMeaningfulValue(delta?.tool_calls)
         || hasMeaningfulValue(delta?.function_call)
-        || hasMeaningfulValue(delta?.annotations)
-        || (reason != null && !validStop),
+        || hasMeaningfulValue(delta?.annotations),
+      badStop: first === undefined || (reason != null && !validStop),
     };
   }
   if (isResponsesApi(api)) {
@@ -649,10 +647,12 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
       && (!Array.isArray(response.output) || response.output.some(item => !isSafeResponsesItem(item)));
     const terminalEvent = eventType === "response.completed" || eventType === "response.done";
     const completedOk = terminalEvent && response?.status === "completed";
+    const streamErrorEvent = eventType === "response.failed" || eventType === "response.incomplete";
     return {
       model: response?.model,
       responsesComplete: completedOk,
-      badStop: !allowedEvent || badItem || badPart || badOutput || (terminalEvent && !completedOk),
+      policyViolation: (!allowedEvent && !streamErrorEvent) || badItem || badPart || badOutput,
+      badStop: streamErrorEvent || (terminalEvent && !completedOk),
     };
   }
   switch (api) {
@@ -662,12 +662,12 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
         const block = record(data.content_block);
         const blockType = block?.type;
         const allowedBlock = blockType === "text" || blockType === "thinking" || blockType === "redacted_thinking";
-        return { badStop: !allowedBlock || hasMeaningfulValue(block?.citations) };
+        return { policyViolation: !allowedBlock || hasMeaningfulValue(block?.citations) };
       }
       if (data.type === "content_block_delta") {
         const deltaType = record(data.delta)?.type;
         const allowedDelta = deltaType === "text_delta" || deltaType === "thinking_delta" || deltaType === "signature_delta";
-        return { badStop: !allowedDelta };
+        return { policyViolation: !allowedDelta };
       }
       if (data.type === "message_start") {
         const message = record(data.message);
@@ -686,18 +686,17 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
     }
     case "google-generative-ai": {
       const toolUseTokens = record(data.usageMetadata)?.toolUsePromptTokenCount;
-      const promptBlocked = record(data.promptFeedback)?.blockReason != null
-        || data.error != null
-        || (typeof toolUseTokens === "number" && toolUseTokens > 0);
+      const toolUseViolation = typeof toolUseTokens === "number" && toolUseTokens > 0;
+      const promptBlocked = record(data.promptFeedback)?.blockReason != null || data.error != null;
       if (data.candidates === undefined || (Array.isArray(data.candidates) && data.candidates.length === 0)) {
-        return { model: data.modelVersion, badStop: promptBlocked };
+        return { model: data.modelVersion, policyViolation: toolUseViolation, badStop: promptBlocked };
       }
       if (!Array.isArray(data.candidates)) {
-        return { model: data.modelVersion, badStop: true };
+        return { model: data.modelVersion, policyViolation: toolUseViolation, badStop: true };
       }
       const first = record(data.candidates[0]);
       if (!first) {
-        return { model: data.modelVersion, badStop: true };
+        return { model: data.modelVersion, policyViolation: toolUseViolation, badStop: true };
       }
       const reason = first.finishReason;
       const hasRawContent = first.content !== undefined && first.content !== null;
@@ -710,15 +709,15 @@ function wireEvidence(event: RawSseEvent, api: Model["api"]) {
       return {
         model: data.modelVersion,
         googleStop: reason === "STOP",
-        badStop: promptBlocked
+        policyViolation: toolUseViolation
           || data.candidates.length > 1
           || badContent
           || hasMeaningfulValue(first.groundingMetadata)
           || hasMeaningfulValue(first.urlContextMetadata)
           || hasMeaningfulValue(first.groundingAttributions)
           || hasMeaningfulValue(first.retrievalMetadata)
-          || hasUnsafePart
-          || (reason != null && reason !== "STOP"),
+          || hasUnsafePart,
+        badStop: promptBlocked || (reason != null && reason !== "STOP"),
       };
     }
     default:
@@ -929,6 +928,7 @@ export default async function (pi: ExtensionAPI) {
       let wireModel: string | null = null;
       let requestFailure: Failure | undefined;
       let wireMismatch = false;
+      let wirePolicyViolation = false;
       let wireBadStop = false;
       let anthropicResponse: { id?: string | null; stopped: boolean; ended: boolean } | undefined;
       let sawGoogle = false;
@@ -1092,8 +1092,14 @@ export default async function (pi: ExtensionAPI) {
             requestModel = id;
           },
           onResponse: (_response, servingModel) => {
-            // Reset per-response completion witnesses on each HTTP response,
-            // including replays that reuse the same payload.
+            // Reset per-response completion witnesses, stream error flags, and
+            // wire model identity on each HTTP response so a preceding retry
+            // attempt cannot leak stale state into the final response. Policy
+            // violations (`wirePolicyViolation`) and provenance mismatches
+            // (`wireMismatch`) stay permanently latched across retries.
+            wireModel = null;
+            wireBadStop = false;
+            wireOverflow = false;
             const api = (servingModel ?? model).api;
             if (api === "anthropic-messages") {
               anthropicResponse = { stopped: false, ended: false };
@@ -1113,6 +1119,7 @@ export default async function (pi: ExtensionAPI) {
             try {
               const api = (servingModel ?? model).api;
               const observed = wireEvidence(event, api);
+              wirePolicyViolation ||= observed.policyViolation === true;
               wireBadStop ||= observed.badStop === true;
               if (api === "google-generative-ai") {
                 sawGoogle = true;
@@ -1170,7 +1177,7 @@ export default async function (pi: ExtensionAPI) {
             && sameModel(final.upstreamModel, requestModel ?? selectedWireModel, openrouter, true))), "native_identity");
         requireThat(final.role === "assistant" && final.stopReason === "stop" && final.errorMessage == null
           && final.stopDetails?.type !== "pause_turn" && final.stopDetails?.type !== "compaction"
-          && !wireBadStop, "native_completion");
+          && !wirePolicyViolation && !wireBadStop, "native_completion");
         if (anthropicResponse || model.api === "anthropic-messages" || final.api === "anthropic-messages") {
           requireThat(
             typeof anthropicResponse?.id === "string"

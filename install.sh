@@ -1,6 +1,9 @@
 #!/bin/sh
 # Install the verified prebuilt Linux x86-64 static `agmi` binary.
 # Honors optional AGMI_VERSION (e.g. vX.Y.Z) and AGMI_INSTALL_DIR (default: ~/.local/bin).
+# For unattended managed user-systemd installation (`agmi install`), download into a
+# separate bootstrap directory (e.g. AGMI_INSTALL_DIR=/tmp/agmi-bootstrap) so
+# ~/.local/bin/agmi remains free for the managed release symlink.
 # Requires curl, tar, awk, mktemp, and sha256sum (or shasum).
 set -eu
 
