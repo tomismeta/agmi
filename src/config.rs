@@ -249,6 +249,11 @@ impl OmpConfig {
         ensure!(
             self.env.len() <= 64
                 && self.env.iter().all(|name| {
+                    let allowed_broker = matches!(
+                        name.as_str(),
+                        "OMP_AUTH_BROKER_URL" | "OMP_AUTH_BROKER_TOKEN" | "OMP_AUTH_BROKER_ACCOUNT"
+                    );
+                    let upper = name.to_ascii_uppercase();
                     !name.is_empty()
                         && name.len() <= 128
                         && name.bytes().enumerate().all(|(index, b)| {
@@ -257,32 +262,28 @@ impl OmpConfig {
                                 || (index > 0 && b.is_ascii_digit())
                         })
                         && !matches!(
-                            name.as_str(),
+                            upper.as_str(),
                             "HOME"
                                 | "PATH"
                                 | "LANG"
                                 | "TMPDIR"
                                 | "TMP"
                                 | "TEMP"
-                                | "OMP_PROFILE"
-                                | "PI_PROFILE"
-                                | "PI_CONFIG_DIR"
-                                | "PI_CODING_AGENT_DIR"
-                                | "PI_CONFIG_FILES"
                                 | "SSL_CERT_FILE"
                                 | "SSL_CERT_DIR"
                                 | "CURL_CA_BUNDLE"
+                                | "SSLKEYLOGFILE"
+                                | "REQUESTS_CA_BUNDLE"
                         )
-                        && !{
-                            let upper = name.to_ascii_uppercase();
-                            upper.starts_with("LD_")
-                                || upper.starts_with("DYLD_")
-                                || upper.starts_with("NODE_")
-                                || upper.starts_with("BUN_")
-                                || upper.starts_with("XDG_")
-                                || upper.starts_with("AGMI_")
-                                || upper.ends_with("_PROXY")
-                        }
+                        && !(upper.starts_with("LD_")
+                            || upper.starts_with("DYLD_")
+                            || upper.starts_with("NODE_")
+                            || upper.starts_with("BUN_")
+                            || upper.starts_with("XDG_")
+                            || upper.starts_with("AGMI_")
+                            || upper.ends_with("_PROXY")
+                            || (!allowed_broker
+                                && (upper.starts_with("PI_") || upper.starts_with("OMP_"))))
                 }),
             "invalid omp environment inheritance"
         );
@@ -397,10 +398,15 @@ impl ModelConfig {
         {
             return Err(OmpSelectionError::Route);
         }
-        if is_tool_enabled_model(provider, model) {
+        let has_online_suffix = model
+            .to_ascii_lowercase()
+            .split(':')
+            .skip(1)
+            .any(|suffix| suffix == "online");
+        if has_online_suffix || is_tool_enabled_model(provider, model) {
             return Err(OmpSelectionError::ToolEnabled);
         }
-        // Local wire vocabulary of the bridge; the runtime validates per-model support.
+        // Local reasoning vocabulary; the runtime validates per-model support.
         if !matches!(
             self.reasoning.as_str(),
             "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -3467,6 +3473,15 @@ mod tests {
             "http_proxy",
             "SSL_CERT_FILE",
             "CURL_CA_BUNDLE",
+            "SSLKEYLOGFILE",
+            "REQUESTS_CA_BUNDLE",
+            "home",
+            "PI_CONFIG_FILES",
+            "pi_config_files",
+            "PI_AUTH_BROKER_URL",
+            "OMP_PROFILE",
+            "OMP_AUTH_BROKER_CACHE_PATH",
+            "omp_auth_broker_url",
         ] {
             assert!(
                 OmpConfig {
@@ -3479,12 +3494,35 @@ mod tests {
             );
         }
         OmpConfig {
-            env: vec!["OPENAI_API_KEY".into()],
+            env: vec![
+                "OPENAI_API_KEY".into(),
+                "OMP_AUTH_BROKER_URL".into(),
+                "OMP_AUTH_BROKER_TOKEN".into(),
+                "OMP_AUTH_BROKER_ACCOUNT".into(),
+            ],
             ..Default::default()
         }
         .validate()
         .unwrap();
-        for bad_route in ["-provider/model", "provider/-model", "provider/ns/-model"] {
+        for ok_route in [
+            "ollama/qwen3:32b",
+            "bedrock/anthropic.claude-3-5-sonnet:0",
+            "openrouter/z-ai/glm-5.3:nitro",
+        ] {
+            let model = ModelConfig {
+                harness: Harness::Omp,
+                model: ok_route.into(),
+                reasoning: "high".into(),
+                ..Default::default()
+            };
+            assert!(model.omp_selection().is_ok(), "{ok_route}");
+        }
+        for bad_route in [
+            "-provider/model",
+            "provider/-model",
+            "provider/ns/-model",
+            "custom-proxy/claude-sonnet:online",
+        ] {
             let model = ModelConfig {
                 harness: Harness::Omp,
                 model: bad_route.into(),

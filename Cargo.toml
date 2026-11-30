@@ -22,7 +22,6 @@ include = [
     "/tests/health.rs",
     "/adapters/hermes.py",
     "/adapters/openclaw.mjs",
-    "/adapters/omp.ts",
     "/defaults/model.toml",
     "/defaults/network.toml",
     "/defaults/answerloop_rubric.md",
@@ -52,7 +51,6 @@ targets = []
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
 clap_complete = "4"
 dirs = "6"

@@ -1,988 +1,779 @@
-//! Single-use public omp RPC shell. No agent turn, inherited transcript, or provider client.
+//! Black-box OMP client over `omp auth-gateway stdio` (`GET /v1/pi/models` +
+//! `POST /v1/pi/stream` with `stream: false`). No TypeScript bridge, no API
+//! allowlist/denylist, and one `OwnedChild` carried from preflight to dispatch.
 use super::contract::*;
 use super::*;
 use crate::config::OmpConfig;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use EvidenceSource::{AdapterContract, NativeEnvelope};
 use std::io::Write;
-mod rpc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout, timeout_at};
 
-const BRIDGE: &str = include_str!("../../adapters/omp.ts");
-const COMMAND: &str = "agmi-omp-once-v1";
-const READY: &str = "agmi_omp_ready_v1";
-const DISPATCH: &str = "agmi_omp_dispatch_v1";
-const TERMINAL: &str = "agmi_omp_result_v1";
-const BODY_LIMIT: usize = 2 * MAX_INPUT + 16 * 1024;
-const STDERR_LIMIT: usize = 256 * 1024;
+const OVERLAY_YAML: &[u8] = b"retry:\n  enabled: false\n  modelFallback: false\nproviders:\n  cacheWarming: off\nstartup:\n  checkUpdate: false\nupdate:\n  auto: false\n";
+const INV: &str = "native_envelope_invalid";
+const UNSUP: &str = "native_api_unsupported";
+const PIPE: &str = "native_pipe_failed";
+const LIM: &str = "native_output_limit";
+const STREAM: &str = "native_stream_failed";
 
-pub(super) struct Prepared {
-    pub args: Vec<String>,
-    pub input: Vec<u8>,
+fn nf(code: &'static str) -> anyhow::Error {
+    NativeFailure(code).into()
 }
-
-fn selection(model: &ModelConfig) -> Result<(String, String, String)> {
-    let selection = ModelSelection::new(model)?;
-    let provider = selection.provider().to_owned();
-    let name = selection.model().to_owned();
-    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&selection)?));
-    Ok((provider, name, digest))
+fn ns(code: &'static str) -> anyhow::Error {
+    SolverNotStarted(code).into()
 }
-
-fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    file.write_all(bytes)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o400))
-            .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    }
-    Ok(())
+fn check(ok: bool, code: &'static str) -> Result<()> {
+    if ok { Ok(()) } else { Err(nf(code)) }
 }
-
-fn remaining_ms(deadline: ExecutionDeadline) -> Result<u64> {
-    let remaining = deadline
-        .at
-        .saturating_duration_since(tokio::time::Instant::now());
-    ensure!(
-        !remaining.is_zero(),
-        NativeFailure("model_deadline_exceeded")
-    );
-    Ok(u64::try_from(remaining.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1))
+fn str_of(v: &Value) -> Result<&str> {
+    v.as_str().ok_or_else(|| nf(INV))
 }
-
-pub(super) fn prepare(
-    model: &ModelConfig,
-    request: &NativeRequest,
-    invocation_id: &str,
-    scratch: &Path,
-    deadline: ExecutionDeadline,
-) -> Result<Prepared> {
-    let request_json = String::from_utf8(request.encode_payload()?)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    let policy = request.policy_prompt();
-    ensure!(
-        scratch.is_absolute() && safe_identifier(invocation_id),
-        SolverNotStarted("invalid_solver_setup")
-    );
-    let default_route = OmpConfig::default();
-    let route = model.omp.as_ref().unwrap_or(&default_route);
-    let (provider, name, selection_digest) = selection(model)?;
-    let request_digest = format!("{:x}", Sha256::digest(request_json.as_bytes()));
-    let home = if route.provider_discovery_cwd.is_none() {
-        dirs::home_dir()
-    } else {
-        None
-    };
-    let discovery = route
-        .provider_discovery_cwd
-        .as_deref()
-        .or(home.as_deref())
-        .context(SolverNotStarted("invalid_solver_setup"))?;
-    ensure!(
-        discovery.is_absolute(),
-        SolverNotStarted("invalid_solver_setup")
-    );
-    let timeout_ms = remaining_ms(deadline)?;
-    let bootstrap = json!({
-        "protocol":1, "invocation_id":invocation_id, "request_digest":request_digest,
-        "selection_digest":selection_digest, "provider":provider, "model":name,
-        "reasoning_effort":model.reasoning, "provider_discovery_cwd":discovery,
-        "deadline_unix_ms":deadline.unix_millis()
-    });
-    let mut body = json!({
-        "protocol":1, "invocation_id":invocation_id, "request_digest":request_digest,
-        "selection_digest":selection_digest, "provider":provider, "model":name,
-        "reasoning_effort":model.reasoning,
-        "policy":policy, "timeout_ms":timeout_ms
-    });
-    body["request_json"] = Value::String(request_json);
-    let input = serde_json::to_vec(&body)?;
-    ensure!(
-        input.len() <= BODY_LIMIT,
-        SolverNotStarted("invalid_solver_setup")
-    );
-    let bridge = scratch.join("omp.ts");
-    let overlay = scratch.join("omp-overlay.json");
-    private_file(&bridge, BRIDGE.as_bytes())?;
-    private_file(
-        &scratch.join("omp-bootstrap.json"),
-        &serde_json::to_vec(&bootstrap)?,
-    )?;
-    private_file(
-        &overlay,
-        br#"{"autoResume":false,"retry":{"enabled":false,"modelFallback":false},"providers":{"cacheWarming":"off"},"startup":{"checkUpdate":false},"update":{"auto":false},"mcp":{"enableProjectConfig":false,"shared":false},"memory":{"backend":"off"},"memories":{"enabled":false},"autolearn":{"enabled":false}}"#,
-    )?;
-    let tmp = scratch.join("tmp");
-    let mut directory = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory
-        .create(&tmp)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    // omp >= 19.3 forbids combining `--no-tools` with `--trusted-extension`;
-    // `--no-extensions --tools ""` disables ambient extensions and built-in
-    // tools across omp 19.0.1 through 19.3+.
-    let mut args = [
-        "--mode",
-        "rpc",
-        "--no-ui",
-        "--no-session",
-        "--no-extensions",
-        "--tools",
-        "",
-        "--no-lsp",
-        "--no-pty",
-        "--no-skills",
-        "--no-rules",
-        "--no-context-files",
-        "--no-prewalk",
-        "--no-title",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    args.extend([
-        "--model".into(),
-        model.model.clone(),
-        "--thinking".into(),
-        model.reasoning.clone(),
-        "--trusted-extension".into(),
-        bridge
-            .to_str()
-            .context(SolverNotStarted("invalid_solver_setup"))?
-            .into(),
-        "--config".into(),
-        overlay
-            .to_str()
-            .context(SolverNotStarted("invalid_solver_setup"))?
-            .into(),
-    ]);
-    if let Some(profile) = &route.profile {
-        args.extend(["--profile".into(), profile.clone()]);
-    }
-    Ok(Prepared { args, input })
-}
-
-pub(super) fn spawn(
-    executable: &Path,
-    args: &[String],
-    cwd: &Path,
-    route: &OmpConfig,
-) -> Result<OwnedChild> {
-    let home = dirs::home_dir().context(SolverNotStarted("invalid_solver_setup"))?;
-    route
-        .validate()
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    let mut command = Command::new(executable);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .env("HOME", home)
-        .env(
-            "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
-        )
-        .env("LANG", "C.UTF-8");
-    for name in &route.env {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    command.env("OMP_PROFILE", route.profile.as_deref().unwrap_or("default"));
-    if let Some(directory) = &route.agent_dir {
-        command.env("PI_CODING_AGENT_DIR", directory);
-    }
-    command.env("TMPDIR", cwd.join("tmp"));
-    spawn_owned(command)
-}
-
-const BINDING_KEYS: [&str; 7] = [
-    "protocol",
-    "invocation_id",
-    "request_digest",
-    "selection_digest",
-    "provider",
-    "model",
-    "reasoning_effort",
-];
-
-fn binding(value: &Value, expected: &Value) -> Result<()> {
-    ensure!(value.is_object(), NativeFailure("native_envelope_invalid"));
-    for key in BINDING_KEYS {
-        ensure!(
-            value.get(key).is_some() && value.get(key) == expected.get(key),
-            NativeFailure("native_run_binding_mismatch")
-        );
-    }
-    Ok(())
-}
-
-fn entries(data: &Value) -> Result<&[Value]> {
-    let entries = data["entries"]
-        .as_array()
-        .context(NativeFailure("native_envelope_invalid"))?;
-    ensure!(entries.len() <= 32, NativeFailure("native_output_limit"));
-    let mut ids = std::collections::HashSet::new();
-    for entry in entries {
-        let id = entry["id"]
-            .as_str()
-            .filter(|s| safe_identifier(s))
-            .context(NativeFailure("native_envelope_invalid"))?;
-        ensure!(ids.insert(id), NativeFailure("native_run_binding_mismatch"));
-    }
-    Ok(entries)
-}
-
-fn ready_entry(data: &Value, expected: &Value) -> Result<String> {
-    let mut ready = None;
-    let mut refusal = None;
-    for entry in entries(data)? {
-        if entry["type"] == "custom" && entry["customType"] == READY {
-            ensure!(
-                ready.is_none() && refusal.is_none(),
-                NativeFailure("native_run_binding_mismatch")
-            );
-            binding(&entry["data"], expected)?;
-            ready = entry["id"].as_str();
-        } else if entry["type"] == "custom" && entry["customType"] == TERMINAL {
-            let terminal = &entry["data"];
-            binding(terminal, expected)?;
-            ensure!(
-                ready.is_none() && refusal.is_none(),
-                NativeFailure("native_run_binding_mismatch")
-            );
-            // Only this exact phase can prove no inference request was sent.
-            // Inspect the whole snapshot: a ready, dispatch, message, or
-            // second result anywhere in it invalidates the refusal proof.
-            let reason = terminal_failure(terminal).0;
-            ensure!(
-                terminal["ok"] == false
-                    && terminal["stage"] == "startup"
-                    && terminal
-                        .as_object()
-                        .is_some_and(|data| data.len() == BINDING_KEYS.len() + 3)
-                    && matches!(
-                        reason,
-                        "native_api_unsupported"
-                            | "native_auth_unavailable"
-                            | "native_failure"
-                            | "model_deadline_exceeded"
-                    ),
-                NativeFailure("native_envelope_invalid")
-            );
-            refusal = Some(reason);
-        } else {
-            ensure!(
-                entry["type"].is_string()
-                    && entry["type"] != "message"
-                    && !entry["customType"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("agmi_omp_")),
-                NativeFailure("native_envelope_invalid")
-            );
-        }
-    }
-    if let Some(reason) = refusal {
-        return Err(SolverNotStarted(reason).into());
-    }
-    ready
-        .map(str::to_owned)
-        .context(NativeFailure("native_envelope_invalid"))
-}
-
-fn terminal_failure(terminal: &Value) -> NativeFailure {
-    NativeFailure(match terminal["reason_code"].as_str() {
-        Some("native_output_limit") => "native_output_limit",
-        Some("native_provenance_mismatch") => "native_provenance_mismatch",
-        Some("native_run_binding_mismatch") => "native_run_binding_mismatch",
-        Some("model_deadline_exceeded") => "model_deadline_exceeded",
-        Some("native_api_unsupported") => "native_api_unsupported",
-        Some("native_auth_unavailable") => "native_auth_unavailable",
-        Some("native_process_failed") => "native_process_failed",
-        // A failed provider stream is not a failed local process: it leaves
-        // inference completion unknown rather than completed-invalid.
-        Some("native_stream_failed") => "native_stream_failed",
-        Some("native_failure") => "native_failure",
-        _ => "native_envelope_invalid",
+fn rep(v: &str, source: EvidenceSource) -> Option<Reported<String>> {
+    Some(Reported {
+        value: v.to_owned(),
+        source,
     })
 }
-
-fn terminal_entry<'a>(
-    data: &'a Value,
-    expected: &Value,
-    evidence: &mut NativeReportedEvidence,
-) -> Result<&'a Value> {
-    let entries = entries(data)?;
-    ensure!(
-        (1..=2).contains(&entries.len()),
-        NativeFailure("native_envelope_invalid")
-    );
-    if entries.len() == 2 {
-        ensure!(
-            entries[0]["type"] == "custom" && entries[0]["customType"] == DISPATCH,
-            NativeFailure("native_envelope_invalid")
-        );
-        binding(&entries[0]["data"], expected)?;
+async fn timed<T>(at: Instant, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    match timeout_at(at, fut).await {
+        Ok(res) if Instant::now() < at => res,
+        _ => Err(nf("model_deadline_exceeded")),
     }
-    // Post-command failures remain ambiguous even without a DISPATCH entry:
-    // a native SDK transport could skip the extension's fetch callback.
-    let last = &entries[entries.len() - 1];
-    ensure!(
-        last["type"] == "custom" && last["customType"] == TERMINAL,
-        NativeFailure("native_envelope_invalid")
-    );
-    binding(&last["data"], expected)?;
-    ensure!(
-        last["data"].get("stage").is_none(),
-        NativeFailure("native_envelope_invalid")
-    );
-    let terminal = &last["data"];
-    let report = |key: &str, source| -> Result<Option<Reported<String>>> {
-        match terminal.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(value)) if safe_identifier(value) => Ok(Some(Reported {
-                value: value.clone(),
-                source,
-            })),
-            _ => Err(NativeFailure("native_envelope_invalid").into()),
-        }
-    };
-    // SDK provider/model name the catalog route. Do not turn a requested
-    // model echo into evidence of which model the provider actually served.
-    evidence.provider = report("native_provider", EvidenceSource::AdapterContract)?;
-    evidence.model = report("wire_model", EvidenceSource::NativeEnvelope)?;
-    evidence.winner_model = report("upstream_model", EvidenceSource::NativeEnvelope)?;
-    evidence.winner_provider = report("upstream_provider", EvidenceSource::NativeEnvelope)?;
-    evidence.run_id = terminal["invocation_id"].as_str().map(|value| Reported {
-        value: value.to_owned(),
-        source: EvidenceSource::AdapterContract,
-    });
-    if entries.len() == 2 {
-        evidence.reasoning_effort = terminal["reasoning_effort"].as_str().map(|value| Reported {
-            value: value.to_owned(),
-            source: EvidenceSource::AdapterContract,
-        });
-    }
-    if terminal["ok"] == false {
-        return Err(terminal_failure(terminal).into());
-    }
-    ensure!(
-        entries.len() == 2 && terminal["ok"] == true && terminal.get("reason_code").is_none(),
-        NativeFailure("native_envelope_invalid")
-    );
-    ensure!(
-        terminal["native_provider"] == expected["provider"]
-            && terminal["native_model"] == expected["model"],
-        NativeFailure("native_provenance_mismatch")
-    );
-    ensure!(
-        matches!(terminal.get("output_phase"), Some(Value::Null))
-            || terminal["output_phase"] == "final_answer",
-        NativeFailure("native_envelope_invalid")
-    );
-    ensure!(
-        ["wire_model", "upstream_model", "upstream_provider"]
-            .iter()
-            .all(|&key| terminal.get(key).is_some()),
-        NativeFailure("native_envelope_invalid")
-    );
-    let output = terminal["output"]
-        .as_str()
-        .context(NativeFailure("native_envelope_invalid"))?;
-    ensure!(
-        output.len() <= MAX_OUTPUT,
-        NativeFailure("native_output_limit")
-    );
-    Ok(terminal)
 }
 
-async fn drain_stderr(mut reader: impl AsyncRead + Unpin) -> Result<()> {
-    let mut buffer = [0u8; 8192];
-    let mut total = 0;
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|_| NativeFailure("native_pipe_failed"))?;
-        if count == 0 {
-            return Ok(());
+pub(super) struct OmpSession {
+    child: OwnedChild,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr: Option<JoinHandle<Result<()>>>,
+    stderr_failed: Arc<AtomicBool>,
+    dispatch_line: Vec<u8>,
+}
+impl OmpSession {
+    pub(super) fn is_healthy(&self) -> bool {
+        !self.stderr_failed.load(Ordering::Acquire)
+            && matches!(self.child.exited_unreaped(), Ok(false))
+    }
+    pub(super) async fn stop_and_observe(&mut self) -> bool {
+        self.stdin.take();
+        let stopped = self.child.stop_and_observe().await;
+        if let Some(task) = self.stderr.take() {
+            task.abort();
         }
-        total += count;
-        ensure!(total <= STDERR_LIMIT, NativeFailure("native_output_limit"));
+        stopped
+    }
+    async fn read_line(&mut self, limit: usize, eof: &'static str) -> Result<Vec<u8>> {
+        with_stderr(
+            &mut self.stderr,
+            read_bounded_line(&mut self.stdout, limit, eof),
+        )
+        .await
+    }
+}
+impl Drop for OmpSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr.take() {
+            task.abort();
+        }
     }
 }
 
 pub(super) struct ReceivedTerminal {
-    entries: Value,
-    binding: Value,
-    startup: bool,
+    body: Value,
+    provider: String,
+    model_id: String,
+    invocation_id: String,
+    reasoning: String,
 }
-
 impl ReceivedTerminal {
-    fn new(entries: Value, mut binding: Value, startup: bool) -> Self {
-        if let Some(body) = binding.as_object_mut() {
-            body.retain(|key, _| BINDING_KEYS.contains(&key.as_str()));
-        }
-        Self {
-            entries,
-            binding,
-            startup,
-        }
-    }
-
     pub(super) fn verify(
-        mut self,
+        self,
         model: String,
         reported: &mut NativeReportedEvidence,
     ) -> Result<(String, String, String, String)> {
-        if self.startup {
-            ready_entry(&self.entries, &self.binding)?;
-            return Err(NativeFailure("native_envelope_invalid").into());
-        }
-        terminal_entry(&self.entries, &self.binding, reported)?;
-        // Move the checked native value without re-encoding.
-        let terminal = self
-            .entries
-            .get_mut("entries")
-            .and_then(Value::as_array_mut)
-            .and_then(|entries| entries.last_mut())
-            .and_then(|entry| entry.get_mut("data"))
-            .context(NativeFailure("native_envelope_invalid"))?;
-        let take = |value: &mut Value, key| match value[key].take() {
-            Value::String(text) => Ok(text),
-            _ => Err(NativeFailure("native_envelope_invalid")),
+        let out = self.verify_message(reported)?;
+        Ok((self.provider, model, self.invocation_id, out))
+    }
+
+    fn verify_message(&self, reported: &mut NativeReportedEvidence) -> Result<String> {
+        reported.run_id = rep(&self.invocation_id, AdapterContract);
+        reported.reasoning_effort = rep(&self.reasoning, AdapterContract);
+        reported.model = None;
+        let msg = &self.body["message"];
+        check(msg["role"].as_str() == Some("assistant"), INV)?;
+        let opt_id = |k: &str| match msg.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(v)) if safe_identifier(v) => Ok(rep(v, NativeEnvelope)),
+            _ => Err(nf(INV)),
         };
-        Ok((
-            take(terminal, "provider")?,
-            model,
-            take(terminal, "invocation_id")?,
-            take(terminal, "output")?,
-        ))
+        reported.winner_provider = opt_id("upstreamProvider")?;
+        reported.winner_model = opt_id("upstreamModel")?;
+        let (msg_prov, msg_model) = (str_of(&msg["provider"])?, str_of(&msg["model"])?);
+        if msg_prov != self.provider || msg_model != self.model_id {
+            if safe_identifier(msg_prov) {
+                reported.provider = rep(msg_prov, NativeEnvelope);
+            }
+            return Err(nf("native_provenance_mismatch"));
+        }
+        reported.provider = rep(&self.provider, AdapterContract);
+        check(
+            matches!(msg.get("errorMessage"), None | Some(Value::Null)),
+            STREAM,
+        )?;
+        if let Some(d) = msg.get("stopDetails").filter(|v| !v.is_null()) {
+            check(
+                !matches!(str_of(&d["type"])?, "pause_turn" | "compaction"),
+                INV,
+            )?;
+        }
+        match msg["stopReason"].as_str() {
+            Some("stop") => extract_text(msg),
+            Some("toolUse") => Err(nf(UNSUP)),
+            Some("aborted" | "error") => Err(nf(STREAM)),
+            _ => Err(nf(INV)),
+        }
     }
 }
 
-pub(super) async fn collect(
-    owner: &mut OwnedChild,
-    input: Vec<u8>,
-    deadline: ExecutionDeadline,
-    facts: &mut NativeAttemptCompletion,
-) -> Result<ReceivedTerminal> {
-    use base64::Engine as _;
-    let operation = async {
-        ensure!(
-            input.len() <= BODY_LIMIT,
-            NativeFailure("native_envelope_invalid")
-        );
-        let mut body: Value =
-            serde_json::from_slice(&input).map_err(|_| NativeFailure("native_envelope_invalid"))?;
-        drop(input);
-        let mut writer = owner
-            .child
-            .stdin
-            .take()
-            .context(NativeFailure("native_pipe_failed"))?;
-        let stdout = owner
-            .child
-            .stdout
-            .take()
-            .context(NativeFailure("native_pipe_failed"))?;
-        let stderr = owner
-            .child
-            .stderr
-            .take()
-            .context(NativeFailure("native_pipe_failed"))?;
-        let conversation = async {
-            let mut reader = rpc::Reader::new(stdout);
-            let ready = reader.next().await?;
-            reader.negotiate(&ready)?;
-            let negotiation = rpc::exchange(
-                &mut writer,
-                &mut reader,
-                &json!({"id":"negotiate","type":"negotiate_protocol","protocolVersion":2}),
-            )
-            .await?;
-            ensure!(
-                negotiation["protocolVersion"] == 2,
-                NativeFailure("native_envelope_invalid")
-            );
-            reader.enable_v2();
-            let commands = rpc::exchange(
-                &mut writer,
-                &mut reader,
-                &json!({"id":"commands","type":"get_available_commands"}),
-            )
-            .await?;
-            let commands = commands["commands"]
-                .as_array()
-                .context(NativeFailure("native_envelope_invalid"))?;
-            ensure!(
-                commands.len() <= 256
-                    && commands.iter().filter(|c| c["name"] == COMMAND).count() == 1,
-                NativeFailure("native_envelope_invalid")
-            );
-            let initial = rpc::exchange(
-                &mut writer,
-                &mut reader,
-                &json!({"id":"ready-entries","type":"get_entries"}),
-            )
-            .await?;
-            if initial["entries"]
-                .as_array()
-                .is_some_and(|entries| entries.iter().any(|entry| entry["customType"] == TERMINAL))
+pub(super) fn spawn(executable: &Path, scratch: &Path, route: &OmpConfig) -> Result<OmpSession> {
+    let setup = || ns("invalid_solver_setup");
+    let home = dirs::home_dir().ok_or_else(setup)?;
+    let cwd = route.provider_discovery_cwd.as_deref().unwrap_or(scratch);
+    if !scratch.is_absolute() || !cwd.is_absolute() || route.validate().is_err() {
+        return Err(setup());
+    }
+    let tmp = scratch.join("tmp");
+    private_directory(&tmp).map_err(|_| setup())?;
+    let overlay = scratch.join("omp-overlay.yml");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&overlay).map_err(|_| setup())?;
+    f.write_all(OVERLAY_YAML).map_err(|_| setup())?;
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
+        .map_err(|_| setup())?;
+    let mut cmd = Command::new(executable);
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    cmd.args(["auth-gateway", "stdio"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs([
+            ("HOME", home.as_os_str()),
+            ("PATH", &path),
+            ("TMPDIR", tmp.as_os_str()),
+            ("PI_CONFIG_FILES", overlay.as_os_str()),
+        ])
+        .env("LANG", "C.UTF-8");
+    for name in &route.env {
+        // Fail closed when a configured broker/provider var is missing or empty.
+        let val = std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(setup)?;
+        cmd.env(name, val);
+    }
+    match &route.agent_dir {
+        Some(d) => cmd.env("PI_CODING_AGENT_DIR", d),
+        None => cmd.env("OMP_PROFILE", route.profile.as_deref().unwrap_or("default")),
+    };
+    let mut child = spawn_owned(cmd)?;
+    Ok(OmpSession {
+        stdin: Some(child.child.stdin.take().ok_or_else(setup)?),
+        stdout: BufReader::new(child.child.stdout.take().ok_or_else(setup)?),
+        child,
+        stderr: None,
+        stderr_failed: Arc::new(AtomicBool::new(false)),
+        dispatch_line: Vec::new(),
+    })
+}
+
+async fn drain_stderr(mut reader: impl AsyncRead + Unpin, failed: Arc<AtomicBool>) -> Result<()> {
+    let (mut buf, mut total) = ([0u8; 8192], 0usize);
+    loop {
+        let code = match reader.read(&mut buf).await {
+            Ok(0) => return Ok(()),
+            Ok(n)
+                if {
+                    total = total.saturating_add(n);
+                    total <= 256 * 1024
+                } =>
             {
-                // Do not dispatch after a potential startup refusal. Only the
-                // controller validates the bound terminal and classifies it.
-                return Ok(ReceivedTerminal::new(initial, body, true));
+                continue;
             }
-            let cursor = ready_entry(&initial, &body)?;
-            body["timeout_ms"] = json!(remaining_ms(deadline)?);
-            let bytes =
-                serde_json::to_vec(&body).map_err(|_| NativeFailure("native_envelope_invalid"))?;
-            ensure!(
-                bytes.len() <= BODY_LIMIT,
-                NativeFailure("native_output_limit")
-            );
-            let mut message =
-                String::with_capacity(COMMAND.len() + 2 + bytes.len().div_ceil(3) * 4);
-            message.push('/');
-            message.push_str(COMMAND);
-            message.push(' ');
-            URL_SAFE_NO_PAD.encode_string(&bytes, &mut message);
-            let receipt = rpc::exchange(
-                &mut writer,
-                &mut reader,
-                &json!({"id":"once","type":"prompt","message":message}),
-            )
-            .await?;
-            ensure!(receipt.is_null(), NativeFailure("native_envelope_invalid"));
-            rpc::local_completion(&mut reader, "once").await?;
-            let final_entries = rpc::exchange(
-                &mut writer,
-                &mut reader,
-                &json!({"id":"terminal-entries","type":"get_entries","since":cursor}),
-            )
-            .await?;
-            Ok(ReceivedTerminal::new(final_entries, body, false))
+            Ok(_) => LIM,
+            Err(_) => PIPE,
         };
-        tokio::pin!(conversation);
-        let drain = drain_stderr(stderr);
-        tokio::pin!(drain);
+        failed.store(true, Ordering::Release);
+        return Err(nf(code));
+    }
+}
+
+async fn write_line(stdin: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
+    stdin.write_all(bytes).await.map_err(|_| nf(PIPE))?;
+    stdin.flush().await.map_err(|_| nf(PIPE))
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<ChildStdout>,
+    limit: usize,
+    eof: &'static str,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await.map_err(|_| nf(PIPE))?;
+        if buf.is_empty() {
+            check(!out.is_empty(), eof)?;
+            return Ok(out);
+        }
+        let (chunk, done) = buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or((buf, false), |i| (&buf[..i], true));
+        check(out.len().saturating_add(chunk.len()) <= limit, LIM)?;
+        out.extend_from_slice(chunk);
+        let consumed = chunk.len() + usize::from(done);
+        reader.consume(consumed);
+        if done {
+            out.pop_if(|b| *b == b'\r');
+            return Ok(out);
+        }
+    }
+}
+
+async fn with_stderr<T, F: std::future::Future<Output = Result<T>>>(
+    stderr: &mut Option<JoinHandle<Result<()>>>,
+    fut: F,
+) -> Result<T> {
+    tokio::pin!(fut);
+    loop {
         tokio::select! {
-            result = &mut conversation => result,
-            drained = &mut drain => { drained?; conversation.await }
+            res = &mut fut => return res,
+            res = async { stderr.as_mut().expect("guarded").await }, if stderr.is_some() => {
+                *stderr = None;
+                res.map_err(|_| nf("native_process_failed"))??;
+            }
+        }
+    }
+}
+
+fn qualify_catalog_model(
+    models: &[Value],
+    provider: &str,
+    model_id: &str,
+    reasoning: &str,
+) -> Result<u64> {
+    let mut hits = models
+        .iter()
+        .filter(|m| m["provider"].as_str() == Some(provider) && m["id"].as_str() == Some(model_id));
+    let entry = hits.next().ok_or_else(|| ns("native_auth_unavailable"))?;
+    let is_chat = matches!(entry.get("kind"), None | Some(Value::Null))
+        || entry.get("kind").and_then(Value::as_str) == Some("chat");
+    if hits.next().is_some() || !is_chat {
+        return Err(ns(UNSUP));
+    }
+    if reasoning != "off" {
+        let ok = entry["reasoning"].as_bool() == Some(true)
+            && entry["thinking"]["efforts"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|e| e.as_str() == Some(reasoning)));
+        if !ok {
+            return Err(ns(UNSUP));
+        }
+    }
+    let cap = (MAX_OUTPUT / 4) as u64;
+    Ok(entry["maxTokens"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .map_or(cap, |n| n.min(cap)))
+}
+
+pub(super) async fn preflight(
+    session: &mut OmpSession,
+    model: &ModelConfig,
+    policy: &str,
+    prompt: &str,
+    invocation_id: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let (provider, model_id) = model
+        .omp_selection()
+        .map_err(|_| ns("invalid_solver_setup"))?;
+    if !safe_identifier(invocation_id) || invocation_id == "preflight" {
+        return Err(ns("invalid_solver_setup"));
+    }
+    if session.stderr.is_none()
+        && let Some(pipe) = session.child.child.stderr.take()
+    {
+        session.stderr = Some(tokio::spawn(drain_stderr(
+            pipe,
+            Arc::clone(&session.stderr_failed),
+        )));
+    }
+    let op = async {
+        let ready: Value = serde_json::from_slice(&session.read_line(64 * 1024, UNSUP).await?)
+            .map_err(|_| nf(UNSUP))?;
+        check(ready["ready"] == Value::Bool(true), UNSUP)?;
+        let stdin = session.stdin.as_mut().ok_or_else(|| nf(PIPE))?;
+        let req = b"{\"id\":\"preflight\",\"method\":\"GET\",\"path\":\"/v1/pi/models\"}\n";
+        with_stderr(&mut session.stderr, write_line(stdin, req)).await?;
+        let raw = session.read_line(16 * 1024 * 1024, UNSUP).await?;
+        let frame: Value = serde_json::from_slice(&raw).map_err(|_| nf(INV))?;
+        check(frame["id"].as_str() == Some("preflight"), INV)?;
+        check(frame["status"].as_u64() == Some(200), UNSUP)?;
+        let models = frame["body"]["models"].as_array().ok_or_else(|| nf(INV))?;
+        let max_tokens = qualify_catalog_model(models, provider, model_id, &model.reasoning)?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let off = model.reasoning == "off";
+        let mut body = json!({
+            "id": invocation_id, "method": "POST", "path": "/v1/pi/stream",
+            "body": {
+                "model": format!("{provider}/{model_id}"),
+                "context": {
+                    "systemPrompt": [policy],
+                    "messages": [{"role": "user", "content": prompt, "timestamp": now_ms}],
+                    "tools": [],
+                },
+                "options": {
+                    "disableReasoning": off, "forceReasoningOff": off, "toolChoice": "none",
+                    "maxHttpAttempts": 1, "acceptEmptyResponse": true, "maxTokens": max_tokens,
+                    "sessionId": invocation_id, "storeResponses": false,
+                },
+                "stream": false,
+            },
+        });
+        if !off {
+            body["body"]["options"]["reasoning"] = json!(model.reasoning);
+        }
+        let mut line = serde_json::to_vec(&body).map_err(|_| ns("invalid_solver_setup"))?;
+        line.push(b'\n');
+        check(line.len() <= 2 * 1024 * 1024, "invalid_solver_setup")?;
+        check(session.is_healthy(), "native_process_failed")?;
+        session.dispatch_line = line;
+        Ok(())
+    };
+    timed(deadline, op).await.map_err(|e| {
+        if e.is::<SolverNotStarted>() {
+            e
+        } else {
+            ns(failure_code(&e))
+        }
+    })
+}
+
+pub(super) async fn dispatch(
+    session: &mut OmpSession,
+    model: &ModelConfig,
+    invocation_id: &str,
+    deadline: ExecutionDeadline,
+) -> Result<ReceivedTerminal> {
+    let (p, m) = model.omp_selection().map_err(|_| nf(INV))?;
+    let (provider, model_id, reasoning) = (p.to_owned(), m.to_owned(), model.reasoning.clone());
+    let op = async {
+        let stdin = session.stdin.as_mut().ok_or_else(|| nf(PIPE))?;
+        let (write_fut, read_fut) = (
+            write_line(stdin, &session.dispatch_line),
+            read_bounded_line(&mut session.stdout, 2 * 1024 * 1024, PIPE),
+        );
+        tokio::pin!(write_fut, read_fut);
+        let (mut write_done, mut write_failed) = (false, false);
+        let line = loop {
+            tokio::select! {
+                res = &mut write_fut, if !write_done => { write_done = true; write_failed = res.is_err(); }
+                res = &mut read_fut => break res?,
+                res = async { session.stderr.as_mut().expect("guarded").await }, if session.stderr.is_some() => {
+                    session.stderr = None;
+                    res.map_err(|_| nf("native_process_failed"))??;
+                }
+            }
+        };
+        let mut frame: Value = serde_json::from_slice(&line).map_err(|_| nf(INV))?;
+        check(
+            frame["id"].as_str() == Some(invocation_id),
+            "native_run_binding_mismatch",
+        )?;
+        match frame["status"].as_u64() {
+            Some(200) => {
+                check(!write_failed, PIPE)?;
+                if !write_done {
+                    with_stderr(&mut session.stderr, write_fut).await?;
+                }
+                let body = frame
+                    .get_mut("body")
+                    .map(Value::take)
+                    .ok_or_else(|| nf(INV))?;
+                Ok(ReceivedTerminal {
+                    body,
+                    provider,
+                    model_id,
+                    invocation_id: invocation_id.to_owned(),
+                    reasoning,
+                })
+            }
+            Some(499) if Instant::now() >= deadline.at => Err(nf("model_deadline_exceeded")),
+            Some(401 | 403) => Err(nf("native_auth_unavailable")),
+            Some(_) => Err(nf(STREAM)),
+            None => Err(nf(INV)),
         }
     };
-    let outcome = match tokio::time::timeout_at(deadline.at, operation).await {
-        Ok(outcome) if tokio::time::Instant::now() < deadline.at => outcome,
-        _ => Err(NativeFailure("model_deadline_exceeded").into()),
+    timed(deadline.at, op).await
+}
+
+pub(super) async fn cleanup(mut session: OmpSession, deadline: ExecutionDeadline) {
+    session.stdin.take();
+    let grace =
+        Duration::from_millis(250).min(deadline.at.saturating_duration_since(Instant::now()));
+    if grace.is_zero() || !matches!(timeout(grace, session.child.wait()).await, Ok(Ok(_))) {
+        let _ = session.stop_and_observe().await;
+    }
+    drop(session);
+}
+
+fn parse_phase(val: Option<&Value>) -> Result<Option<(String, String)>> {
+    let Some(Value::String(sig)) = val else {
+        return check(val.is_none_or(Value::is_null), INV).map(|()| None);
     };
-    let requested_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .try_into()
-        .unwrap_or(i64::MAX);
-    // Stop the owned group without delaying terminal delivery for process reaping.
-    let stopped = owner.stop_and_observe().await;
-    facts.cancellation = CancellationEvidence {
-        requested_at: Some(requested_at),
-        local_process_stop: if stopped {
-            LocalProcessStop::Observed
-        } else {
-            LocalProcessStop::Unknown
-        },
-        remote_run_stop: RemoteRunStop::Unknown,
-    };
-    outcome
+    if !sig.starts_with('{') {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_str(sig).map_err(|_| nf(INV))?;
+    let id = str_of(&v["id"])?;
+    check(v["v"].as_u64() == Some(1) && !id.is_empty(), INV)?;
+    match v.get("phase") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(p)) => Ok(Some((id.to_owned(), p.clone()))),
+        _ => Err(nf(INV)),
+    }
+}
+
+fn extract_text(msg: &Value) -> Result<String> {
+    let content = msg["content"].as_array().ok_or_else(|| nf(INV))?;
+    check(content.len() <= 4096, LIM)?;
+    let (mut total, mut has_phased, mut parts) = (0usize, false, Vec::new());
+    for part in content {
+        check(part.is_object(), INV)?;
+        match part["type"].as_str() {
+            Some("thinking") => total = total.saturating_add(str_of(&part["thinking"])?.len()),
+            Some("redactedThinking") => total = total.saturating_add(str_of(&part["data"])?.len()),
+            Some("text") => {
+                let text = str_of(&part["text"])?;
+                total = total.saturating_add(text.len());
+                let phased = parse_phase(part.get("textSignature"))?;
+                has_phased |= phased.is_some();
+                parts.push((text, phased));
+            }
+            Some(_) => return Err(nf(UNSUP)),
+            None => return Err(nf(INV)),
+        }
+        check(total <= MAX_OUTPUT, LIM)?;
+    }
+    let (mut output, mut final_id) = (String::new(), None::<String>);
+    for (text, phased) in parts {
+        match (has_phased, phased) {
+            (false, _) => output.push_str(text),
+            (true, None) => check(text.trim().is_empty(), INV)?,
+            (true, Some((_, p))) if matches!(p.as_str(), "commentary" | "partial_answer") => {
+                check(final_id.is_none(), INV)?
+            }
+            (true, Some((id, p))) if p == "final_answer" => {
+                check(*final_id.get_or_insert(id.clone()) == id, INV)?;
+                output.push_str(text);
+            }
+            _ => return Err(nf(INV)),
+        }
+    }
+    check(!has_phased || final_id.is_some(), INV)?;
+    check(!output.trim().is_empty(), INV)?;
+    check(output.len() <= MAX_OUTPUT, LIM)?;
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn expected() -> Value {
-        json!({"protocol":1,"invocation_id":"invocation","request_digest":"request","selection_digest":"selection","provider":"provider","model":"model/name","reasoning_effort":"high"})
-    }
-    fn entry(id: &str, kind: &str, data: Value) -> Value {
-        json!({"id":id,"type":"custom","customType":kind,"data":data})
-    }
-    #[test]
-    fn requires_unique_bound_readiness() {
-        let e = expected();
-        let ready = entry("ready", READY, e.clone());
-        assert_eq!(
-            ready_entry(&json!({"entries":[ready.clone()]}), &e).unwrap(),
-            "ready"
-        );
-        assert!(
-            ready_entry(
-                &json!({"entries":[ready.clone(),entry("duplicate",READY,e.clone())]}),
-                &e
-            )
-            .is_err()
-        );
-        let mut wrong = e.clone();
-        wrong["request_digest"] = json!("wrong");
-        let error = ready_entry(&json!({"entries":[entry("ready",READY,wrong)]}), &e).unwrap_err();
-        assert_eq!(failure_code(&error), "native_run_binding_mismatch");
-    }
-    #[test]
-    fn only_a_unique_startup_refusal_without_contradictions_proves_no_dispatch() {
-        let e = expected();
-        let mut terminal = e.clone();
-        terminal["ok"] = json!(false);
-        terminal["reason_code"] = json!("native_api_unsupported");
-        terminal["stage"] = json!("startup");
-        let refusal = entry("refused", TERMINAL, terminal.clone());
-        let error = ready_entry(&json!({"entries":[refusal.clone()]}), &e).unwrap_err();
-        assert_eq!(failure_code(&error), "native_api_unsupported");
-        assert!(!execution_may_have_started(&error));
 
-        let mut wrong = terminal.clone();
-        wrong["request_digest"] = json!("wrong");
-        let mut not_startup = terminal.clone();
-        not_startup.as_object_mut().unwrap().remove("stage");
-        let mut claimed_output = terminal;
-        claimed_output["output"] = json!("not a refusal");
-        for entries in [
-            json!([refusal.clone(), entry("dispatch", DISPATCH, e.clone())]),
-            json!([entry("ready", READY, e.clone()), refusal.clone()]),
-            json!([refusal.clone(), entry("ready", READY, e.clone())]),
-            json!([refusal,{"id":"message","type":"message"}]),
-            json!([entry("wrong", TERMINAL, wrong)]),
-            json!([entry("without-stage", TERMINAL, not_startup)]),
-            json!([entry("with-output", TERMINAL, claimed_output)]),
-        ] {
-            let error = ready_entry(&json!({"entries":entries}), &e).unwrap_err();
-            assert!(execution_may_have_started(&error));
+    fn catalog_entry(
+        provider: &str,
+        id: &str,
+        kind: Option<&str>,
+        reasoning: Option<bool>,
+        efforts: Option<&[&str]>,
+        max_tokens: Option<u64>,
+    ) -> Value {
+        json!({
+            "provider": provider,
+            "id": id,
+            "kind": kind,
+            "reasoning": reasoning,
+            "thinking": efforts.map(|e| json!({"efforts": e})),
+            "maxTokens": max_tokens,
+        })
+    }
+
+    fn verify_message(
+        body: &Value,
+        (provider, model_id, invocation_id, reasoning): (&str, &str, &str, &str),
+        reported: &mut NativeReportedEvidence,
+    ) -> Result<String> {
+        ReceivedTerminal {
+            body: body.clone(),
+            provider: provider.into(),
+            model_id: model_id.into(),
+            invocation_id: invocation_id.into(),
+            reasoning: reasoning.into(),
         }
+        .verify_message(reported)
+    }
+
+    fn base_message(content: Value) -> Value {
+        json!({
+            "message": {
+                "role": "assistant",
+                "provider": "opencode-go",
+                "model": "glm-5.3",
+                "stopReason": "stop",
+                "content": content,
+            }
+        })
     }
 
     #[test]
-    fn requires_phase_and_explicit_unknown_served_identity() {
-        let expected = expected();
-        let mut terminal = expected.clone();
-        terminal["ok"] = json!(true);
-        terminal["native_provider"] = json!("provider");
-        terminal["native_model"] = json!("model/name");
-        terminal["output"] = json!("artifact");
-        terminal["output_phase"] = Value::Null;
-        terminal["wire_model"] = Value::Null;
-        terminal["upstream_model"] = Value::Null;
-        terminal["upstream_provider"] = Value::Null;
-        let response = |terminal| {
-            json!({"entries":[
-                entry("dispatch",DISPATCH,expected.clone()),
-                entry("terminal",TERMINAL,terminal)
-            ]})
-        };
-        let mut evidence = NativeReportedEvidence::default();
-        terminal_entry(&response(terminal.clone()), &expected, &mut evidence).unwrap();
+    fn catalog_qualification_checks_uniqueness_kind_and_reasoning() {
+        let models = vec![
+            catalog_entry(
+                "google",
+                "gemini-2.5-flash",
+                None,
+                Some(true),
+                Some(&["low", "medium", "high"]),
+                Some(8192),
+            ),
+            catalog_entry(
+                "google",
+                "gemini-2.5-flash-image",
+                Some("image"),
+                Some(false),
+                None,
+                None,
+            ),
+            catalog_entry("custom", "dup", Some("chat"), Some(false), None, None),
+            catalog_entry("custom", "dup", Some("chat"), Some(false), None, None),
+        ];
+
         assert_eq!(
-            evidence.provider.unwrap().source,
+            qualify_catalog_model(&models, "google", "gemini-2.5-flash", "off").unwrap(),
+            8192
+        );
+        assert_eq!(
+            qualify_catalog_model(&models, "google", "gemini-2.5-flash", "high").unwrap(),
+            8192
+        );
+        let err = qualify_catalog_model(&models, "google", "gemini-2.5-flash", "max").unwrap_err();
+        assert_eq!(failure_code(&err), "native_api_unsupported");
+        assert!(!execution_may_have_started(&err));
+        let err =
+            qualify_catalog_model(&models, "google", "gemini-2.5-flash-image", "off").unwrap_err();
+        assert_eq!(failure_code(&err), "native_api_unsupported");
+        assert!(!execution_may_have_started(&err));
+        let err = qualify_catalog_model(&models, "google", "missing", "off").unwrap_err();
+        assert_eq!(failure_code(&err), "native_auth_unavailable");
+        assert!(!execution_may_have_started(&err));
+        let err = qualify_catalog_model(&models, "custom", "dup", "off").unwrap_err();
+        assert_eq!(failure_code(&err), "native_api_unsupported");
+        assert!(!execution_may_have_started(&err));
+    }
+
+    #[test]
+    fn verifies_honest_provenance_and_upstream_fields() {
+        let mut body = base_message(json!([{"type": "text", "text": "{\"answer\":\"ok\"}"}]));
+        body["message"]["upstreamProvider"] = json!("upstream-prov");
+        body["message"]["upstreamModel"] = json!("claude-sonnet-4-5");
+        let mut reported = NativeReportedEvidence::default();
+        let output = verify_message(
+            &body,
+            ("opencode-go", "glm-5.3", "inv-1", "high"),
+            &mut reported,
+        )
+        .unwrap();
+        assert_eq!(output, "{\"answer\":\"ok\"}");
+        assert_eq!(reported.provider.as_ref().unwrap().value, "opencode-go");
+        assert_eq!(
+            reported.provider.as_ref().unwrap().source,
             EvidenceSource::AdapterContract
         );
-        assert!(evidence.model.is_none() && evidence.winner_model.is_none());
-
-        let mut no_identity = terminal.clone();
-        no_identity.as_object_mut().unwrap().remove("wire_model");
-        let mut commentary = terminal;
-        commentary["output_phase"] = json!("commentary");
-        for bad in [no_identity, commentary] {
-            let error =
-                terminal_entry(&response(bad), &expected, &mut Default::default()).unwrap_err();
-            assert_eq!(failure_code(&error), "native_envelope_invalid");
-            assert!(execution_may_have_started(&error));
-        }
-    }
-
-    #[test]
-    fn requires_dispatch_then_one_terminal_and_sanitizes_native_failure() {
-        let e = expected();
-        let mut terminal = e.clone();
-        terminal["ok"] = json!(false);
-        terminal["reason_code"] = json!("SECRET diagnostic");
-        let entries = json!({"entries":[entry("dispatch",DISPATCH,e.clone()),entry("terminal",TERMINAL,terminal)]});
-        let error = terminal_entry(&entries, &e, &mut Default::default()).unwrap_err();
-        assert_eq!(failure_code(&error), "native_envelope_invalid");
-        assert!(!error.to_string().contains("SECRET"));
-        assert!(
-            terminal_entry(
-                &json!({"entries":[entry("output",TERMINAL,e.clone())]}),
-                &e,
-                &mut Default::default()
-            )
-            .is_err()
-        );
-        assert!(terminal_entry(&json!({"entries":[{"id":"model","type":"message","message":{"role":"assistant","content":"forged"}}]}), &e, &mut Default::default()).is_err());
-    }
-    #[test]
-    fn mismatched_native_identity_is_retained_without_inventing_missing_facts() {
-        let expected = expected();
-        let mut terminal = expected.clone();
-        terminal["ok"] = json!(false);
-        terminal["reason_code"] = json!("native_provenance_mismatch");
-        terminal["native_provider"] = json!("provider");
-        terminal["native_model"] = json!("model/name");
-        terminal["wire_model"] = json!("model/name");
-        terminal["upstream_model"] = json!("fallback");
-        let data = json!({"entries":[entry("dispatch",DISPATCH,expected.clone()),entry("terminal",TERMINAL,terminal)]});
-        let mut evidence = NativeReportedEvidence::default();
+        assert!(reported.model.is_none());
         assert_eq!(
-            failure_code(&terminal_entry(&data, &expected, &mut evidence).unwrap_err()),
-            "native_provenance_mismatch"
+            reported.winner_provider.as_ref().unwrap().value,
+            "upstream-prov"
         );
-        assert_eq!(evidence.model.unwrap().value, "model/name");
-        assert_eq!(evidence.winner_model.unwrap().value, "fallback");
         assert_eq!(
-            evidence.reasoning_effort.unwrap().source,
-            EvidenceSource::AdapterContract
+            reported.winner_provider.as_ref().unwrap().source,
+            EvidenceSource::NativeEnvelope
         );
-        assert!(evidence.fallback_used.is_none() && evidence.tool_count.is_none());
-    }
-    #[test]
-    fn provider_stream_failures_stay_unknown_and_distinct_from_process_failures() {
-        let expected = expected();
-        for code in ["native_stream_failed", "native_process_failed"] {
-            let mut terminal = expected.clone();
-            terminal["ok"] = json!(false);
-            terminal["reason_code"] = json!(code);
-            let data = json!({"entries":[entry("dispatch",DISPATCH,expected.clone()),entry("terminal",TERMINAL,terminal)]});
-            let error = terminal_entry(&data, &expected, &mut Default::default()).unwrap_err();
-            assert_eq!(failure_code(&error), code);
-            // Neither failure proves inference finished; only an invalid
-            // artifact graduates to completed-invalid accounting.
-            assert!(!completed_artifact_invalid(&error));
-            assert!(execution_may_have_started(&error));
-            assert!(!format!("{error:?}").contains("secret"));
-        }
+        assert_eq!(
+            reported.winner_model.as_ref().unwrap().value,
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(reported.run_id.as_ref().unwrap().value, "inv-1");
+        assert_eq!(reported.reasoning_effort.as_ref().unwrap().value, "high");
+
+        let mut wrong = base_message(json!([{"type": "text", "text": "x"}]));
+        wrong["message"]["provider"] = json!("fallback-provider");
+        let mut mismatch_rep = NativeReportedEvidence::default();
+        let err = verify_message(
+            &wrong,
+            ("opencode-go", "glm-5.3", "inv-2", "high"),
+            &mut mismatch_rep,
+        )
+        .unwrap_err();
+        assert_eq!(failure_code(&err), "native_provenance_mismatch");
+        assert_eq!(
+            mismatch_rep.provider.as_ref().unwrap().value,
+            "fallback-provider"
+        );
+        assert_eq!(
+            mismatch_rep.provider.as_ref().unwrap().source,
+            EvidenceSource::NativeEnvelope
+        );
+
+        let mut bad_upstream = base_message(json!([{"type": "text", "text": "x"}]));
+        bad_upstream["message"]["upstreamModel"] = json!("bad model with spaces!");
+        let err = verify_message(
+            &bad_upstream,
+            ("opencode-go", "glm-5.3", "inv-3", "high"),
+            &mut Default::default(),
+        )
+        .unwrap_err();
+        assert_eq!(failure_code(&err), "native_envelope_invalid");
     }
 
     #[test]
-    fn go_terminal_without_forwarding_evidence_does_not_refund_the_attempt() {
-        let mut expected = expected();
-        expected["provider"] = json!("opencode-go");
-        let mut terminal = expected.clone();
-        terminal["ok"] = json!(false);
-        terminal["reason_code"] = json!("native_api_unsupported");
-        let data = json!({"entries": [entry("terminal", TERMINAL, terminal)]});
-        let mut evidence = NativeReportedEvidence::default();
-        let error = terminal_entry(&data, &expected, &mut evidence).unwrap_err();
-        assert_eq!(failure_code(&error), "native_api_unsupported");
-        assert!(execution_may_have_started(&error));
-        assert!(evidence.reasoning_effort.is_none());
-    }
-
-    fn model() -> ModelConfig {
-        ModelConfig {
-            harness: Harness::Omp,
-            executable: PathBuf::from("/installed/omp"),
-            provider: None,
-            model: "provider/model/name".into(),
-            reasoning: "high".into(),
-            hermes_api_url: crate::config::default_hermes_api_url(),
-            omp: Some(OmpConfig {
-                provider_discovery_cwd: Some(PathBuf::from("/authorized")),
-                ..Default::default()
-            }),
-            guidance_file: None,
-            core_guidance_file: None,
-            core_guidance: "".into(),
-            guidance: "".into(),
-        }
-    }
-    #[test]
-    fn prepares_bound_private_assets_without_task_argv_and_rejects_replacement() {
-        let scratch = Scratch::new().unwrap();
-        let request = SolverRequest {
-            id: "request".into(),
-            kind: LaneId::Answer,
-            epoch: 1,
-            words: vec!["/command @file".into()],
-            min_chars: 1,
-            max_chars: 100,
-            assignment: None,
-            candidate: None,
-            history: vec![],
-            guidance: "subordinate".into(),
-            core_guidance: "operator".into(),
-            candidate_author: None,
-            author_history: None,
+    fn enforces_phase_and_content_variant_rules() {
+        let sig = |id: &str, phase: &str| {
+            serde_json::to_string(&json!({"v": 1, "id": id, "phase": phase})).unwrap()
         };
-        let native = NativeRequest::Answer(AnswerTask::new(request.clone()).unwrap());
-        let deadline = ExecutionDeadline {
-            at: tokio::time::Instant::now() + Duration::from_secs(30),
-            unix_seconds: now_for_test() + 30,
-        };
-        let model = model();
-        let prepared = prepare(&model, &native, "invocation", &scratch.0, deadline).unwrap();
-        assert!(
-            !prepared
-                .args
-                .iter()
-                .any(|arg| arg.contains("subordinate") || arg.contains("/command @file"))
-        );
-        let body: Value = serde_json::from_slice(&prepared.input).unwrap();
-        let bootstrap: Value =
-            serde_json::from_slice(&std::fs::read(scratch.0.join("omp-bootstrap.json")).unwrap())
-                .unwrap();
-        binding(&bootstrap, &body).unwrap();
-        assert!(bootstrap.get("request_json").is_none());
+        let good = base_message(json!([
+            {"type": "thinking", "thinking": "scratchpad"},
+            {"type": "redactedThinking", "data": "opaque-encrypted-blob"},
+            {"type": "text", "text": "let me think", "textSignature": sig("m1", "commentary")},
+            {"type": "text", "text": "{\"ans", "textSignature": sig("m2", "final_answer")},
+            {"type": "text", "text": "wer\":\"ok\"}", "textSignature": sig("m2", "final_answer")},
+        ]));
+        let output = verify_message(
+            &good,
+            ("opencode-go", "glm-5.3", "inv-1", "high"),
+            &mut Default::default(),
+        )
+        .unwrap();
+        assert_eq!(output, "{\"answer\":\"ok\"}");
+
+        let commentary_only = base_message(json!([
+            {"type": "text", "text": "still thinking", "textSignature": sig("m1", "commentary")},
+        ]));
         assert_eq!(
-            body["request_json"],
-            String::from_utf8(encode_request(&request).unwrap()).unwrap()
+            failure_code(
+                &verify_message(
+                    &commentary_only,
+                    ("opencode-go", "glm-5.3", "inv-2", "high"),
+                    &mut Default::default(),
+                )
+                .unwrap_err()
+            ),
+            "native_envelope_invalid"
         );
+
+        let mixed = base_message(json!([
+            {"type": "text", "text": "stray"},
+            {"type": "text", "text": "final", "textSignature": sig("m1", "final_answer")},
+        ]));
         assert_eq!(
-            body["request_digest"],
-            format!("{:x}", Sha256::digest(encode_request(&request).unwrap()))
+            failure_code(
+                &verify_message(
+                    &mixed,
+                    ("opencode-go", "glm-5.3", "inv-3", "high"),
+                    &mut Default::default(),
+                )
+                .unwrap_err()
+            ),
+            "native_envelope_invalid"
         );
-        assert_eq!(body["model"], "model/name");
-        assert_eq!(bootstrap["provider_discovery_cwd"], "/authorized");
-        assert!(prepare(&model, &native, "other", &scratch.0, deadline).is_err());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(scratch.0.join("omp-bootstrap.json"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o400
-            );
-            assert_eq!(
-                std::fs::metadata(scratch.0.join("tmp"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-        }
-    }
-    fn now_for_test() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-    }
-    #[test]
-    fn selection_and_result_require_exact_route_effort_and_host_invocation() {
-        let model = model();
-        let (provider, name, digest) = selection(&model).unwrap();
-        let binding = json!({"protocol":1,"invocation_id":"invocation","selection_digest":digest,
-            "request_digest":"sample","provider":provider,"model":name,"reasoning_effort":"high"});
-        let mut value = binding.clone();
-        value.as_object_mut().unwrap().extend(
-            json!({"ok":true,"native_provider":"provider","native_model":"model/name","output":"artifact",
-                "wire_model":null,"upstream_model":null,"upstream_provider":null,"output_phase":null})
-                .as_object().unwrap().clone(),
-        );
-        let check = |terminal| {
-            ReceivedTerminal::new(
-                json!({"entries":[
-                    {"id":"dispatch","type":"custom","customType":DISPATCH,"data":binding},
-                    {"id":"terminal","type":"custom","customType":TERMINAL,"data":terminal},
-                ]}),
-                binding.clone(),
-                false,
-            )
-            .verify(model.model.clone(), &mut Default::default())
-        };
+
+        let missing_data = base_message(json!([
+            {"type": "redactedThinking"},
+            {"type": "text", "text": "ok"},
+        ]));
         assert_eq!(
-            check(value.clone()).unwrap(),
-            (
-                "provider".into(),
-                "provider/model/name".into(),
-                "invocation".into(),
-                "artifact".into()
-            )
+            failure_code(
+                &verify_message(
+                    &missing_data,
+                    ("opencode-go", "glm-5.3", "inv-4", "high"),
+                    &mut Default::default(),
+                )
+                .unwrap_err()
+            ),
+            "native_envelope_invalid"
         );
-        let mut wrong = value.clone();
-        wrong["native_model"] = json!("fallback");
+        let huge_redacted = base_message(json!([
+            {"type": "redactedThinking", "data": "x".repeat(MAX_OUTPUT + 1)},
+            {"type": "text", "text": "ok"},
+        ]));
         assert_eq!(
-            failure_code(&check(wrong).unwrap_err()),
-            "native_provenance_mismatch"
+            failure_code(
+                &verify_message(
+                    &huge_redacted,
+                    ("opencode-go", "glm-5.3", "inv-5", "high"),
+                    &mut Default::default(),
+                )
+                .unwrap_err()
+            ),
+            "native_output_limit"
         );
-        value["invocation_id"] = json!("other");
+
+        let tool_call = base_message(json!([{"type": "toolCall", "name": "bash"}]));
         assert_eq!(
-            failure_code(&check(value).unwrap_err()),
-            "native_run_binding_mismatch"
+            failure_code(
+                &verify_message(
+                    &tool_call,
+                    ("opencode-go", "glm-5.3", "inv-6", "high"),
+                    &mut Default::default(),
+                )
+                .unwrap_err()
+            ),
+            "native_api_unsupported"
         );
-        let mut changed = model.clone();
-        changed.omp.as_mut().unwrap().profile = Some("another".into());
-        assert_ne!(selection(&changed).unwrap().2, selection(&model).unwrap().2);
+        let mut pause_turn = base_message(json!([{"type": "text", "text": "ok"}]));
+        pause_turn["message"]["stopDetails"] = json!({"type": "pause_turn"});
+        assert_eq!(
+            failure_code(
+                &verify_message(
+                    &pause_turn,
+                    ("opencode-go", "glm-5.3", "inv-7", "high"),
+                    &mut Default::default(),
+                )
+                .unwrap_err()
+            ),
+            "native_envelope_invalid"
+        );
     }
 
     #[test]
-    fn prepares_sharpen_and_select_payloads_with_required_omp_kind() {
-        let model = model();
-        let deadline = ExecutionDeadline {
-            at: tokio::time::Instant::now() + Duration::from_secs(30),
-            unix_seconds: now_for_test() + 30,
+    fn missing_configured_env_fails_closed_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = OmpConfig {
+            env: vec!["AGMI_DEFINITELY_MISSING_TEST_BROKER_VAR".into()],
+            ..Default::default()
         };
-        let sharpen = NativeRequest::Sharpen(
-            SharpenTask::new(SharpenRequest {
-                id: "sharpen-1".into(),
-                epoch: 7,
-                words: vec!["clock".into()],
-                min_chars: 10,
-                max_chars: 500,
-                history: vec![],
-                incumbent_draft: "A clock enforces per-identity work.".into(),
-                round: 1,
-                rubric: "Score 0-3 on concrete Sybil resistance.".into(),
-                guidance: "be concise".into(),
-                core_guidance: "operator core".into(),
-                sharpen_guidance: "fix one weakness".into(),
-            })
-            .unwrap(),
-        );
-        let select = NativeRequest::Select(
-            SelectTask::new(SelectRequest {
-                id: "select-1".into(),
-                epoch: 7,
-                words: vec!["clock".into()],
-                min_chars: 10,
-                max_chars: 500,
-                candidate_a: "Candidate A uses a clock.".into(),
-                candidate_b: "Candidate B uses a stricter clock.".into(),
-                rubric: "Score 0-3 on concrete Sybil resistance.".into(),
-                core_guidance: "operator core".into(),
-                select_guidance: "pick stronger draft".into(),
-            })
-            .unwrap(),
-        );
-
-        for (native, expected_kind, expected_policy) in [
-            (&sharpen, "sharpen", SHARPEN_SECURITY_AND_OUTPUT),
-            (&select, "select", SELECT_SECURITY_AND_OUTPUT),
-        ] {
-            let scratch = Scratch::new().unwrap();
-            let prepared = prepare(&model, native, "invocation", &scratch.0, deadline).unwrap();
-            let body: Value = serde_json::from_slice(&prepared.input).unwrap();
-            let req_json = body["request_json"].as_str().unwrap();
-            let req_val: Value = serde_json::from_str(req_json).unwrap();
-            assert_eq!(req_val["kind"], expected_kind);
-            assert_eq!(
-                body["request_digest"],
-                format!("{:x}", Sha256::digest(req_json.as_bytes()))
-            );
-            assert_eq!(body["policy"], expected_policy);
-        }
+        let err = spawn(Path::new("/bin/true"), dir.path(), &route)
+            .err()
+            .unwrap();
+        assert_eq!(failure_code(&err), "invalid_solver_setup");
+        assert!(!execution_may_have_started(&err));
     }
 }

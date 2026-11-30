@@ -505,37 +505,28 @@ async fn shutdown_validates_delivered_omp_terminal_with_no_remaining_budget() {
     use crate::config::{Harness, OmpConfig};
     use std::os::unix::fs::PermissionsExt;
 
-    // A real child speaks RPC but stays alive after returning the terminal.
-    // Shutdown owns validation even when its join deadline is already spent.
-    const RPC: &str = r#"
+    // A real child speaks `omp auth-gateway stdio` (`GET /v1/pi/models` +
+    // `POST /v1/pi/stream`) and refuses to exit after writing the terminal.
+    // 1. Phase 1 refusal returns NotStarted before admission (`inference_spawned_at: None`, 0 attempts).
+    // 2. Shutdown after terminal frame read but BEFORE child exit (during the 250 ms cleanup
+    //    grace, with zero shutdown budget remaining) STILL captures the valid answer once!
+    const GATEWAY: &str = r#"
 printf '%s\n' "$$" > "$marker"
-binding=$(sed -E 's/"(deadline_unix_ms|provider_discovery_cwd)":("[^"]*"|[0-9]+),?//g; s/,?\}$//' omp-bootstrap.json)
-reply() {
-    IFS= read -r request || exit 1
-    printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$1" "$2" "$3"
-}
-entry() {
-    printf '{"id":"%s","type":"custom","customType":"agmi_omp_%s_v1","data":%s}' "$1" "$1" "$2"
-}
-echo '{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[2],"maxFrameBytes":4096,"maxReassembledFrameBytes":4096}'
-reply negotiate negotiate_protocol '{"protocolVersion":2}'
-reply commands get_available_commands '{"commands":[{"name":"agmi-omp-once-v1"}]}'
+[ "$1" = "auth-gateway" ] && [ "$2" = "stdio" ] || exit 2
+echo '{"ready":true}'
+IFS= read -r models_req || exit 1
 if [ "$refusal" = true ]; then
-    terminal=$(entry result "$binding"',"ok":false,"reason_code":"native_api_unsupported","stage":"startup"}')
-    reply ready-entries get_entries "{\"entries\":[$terminal]}"
-else
-    ready=$(entry ready "$binding}")
-    reply ready-entries get_entries "{\"entries\":[$ready]}"
-    reply once prompt null
-    echo '{"type":"prompt_result","id":"once","agentInvoked":false,"status":"completed"}'
-    dispatch=$(entry dispatch "$binding}")
-    terminal=$(entry result "$binding"',"ok":true,"native_provider":"fixture","native_model":"model","wire_model":null,"upstream_model":null,"upstream_provider":null,"output_phase":null,"output":"{\"answer\":\"A fixture result\",\"score\":null,\"reasoning\":null}"}')
-    reply terminal-entries get_entries "{\"entries\":[$dispatch,$terminal]}"
+    echo '{"id":"preflight","status":404,"body":{"error":{"type":"not_found"}}}'
+    exec sleep 60
 fi
+echo '{"id":"preflight","status":200,"body":{"models":[{"provider":"fixture","id":"model","kind":"chat","reasoning":true,"thinking":{"efforts":["high"]},"maxTokens":4096}]}}'
+IFS= read -r stream_req || exit 1
+inv=$(printf '%s' "$stream_req" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+printf '{"id":"%s","status":200,"body":{"message":{"role":"assistant","provider":"fixture","model":"model","stopReason":"stop","content":[{"type":"text","text":"{\\"answer\\":\\"A fixture result\\",\\"score\\":null,\\"reasoning\\":null}"}]}}}\n' "$inv"
 exec sleep 60
 "#;
     const KEY: &str = "8:shutdown-omp";
-    for refusal in [false, true] {
+    for refusal in [true, false] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
         config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -547,7 +538,7 @@ exec sleep 60
         std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nmarker='{}'\nrefusal={refusal}\n{RPC}",
+                "#!/bin/sh\nmarker='{}'\nrefusal={refusal}\n{GATEWAY}",
                 marker.display()
             ),
         )
@@ -591,59 +582,92 @@ exec sleep 60
             .unwrap()
         );
         let id = slot.0.work.as_ref().unwrap().op.id;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while slot.pending_work().is_none() {
-                slot.0.collect(&mut host).unwrap();
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let key = slot.pending_work().unwrap().key;
-        let revision = observation.stamp.lane_config_revision.clone();
-        slot.0
-            .launch_matched(&mut host, key, observation, revision)
-            .unwrap();
-        let Stage::Running { result, .. } = &slot.0.work.as_ref().unwrap().stage else {
-            panic!("omp inference collector missing");
-        };
-        // Leave the unverified terminal handoff on the channel for shutdown.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while result.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("omp worker did not deliver terminal evidence");
-        host.cancel_answer_model(&mut slot, tokio::time::Instant::now())
-            .await
-            .unwrap();
-        stop.send(true).unwrap();
-        host.shutdown().await.unwrap();
-
-        let op = host.ctx.store.operation(id).unwrap().unwrap();
-        let completion = &attempt(&host, id)["completion"];
         if refusal {
+            // Phase 1 refusal completes during preflight before launch admission!
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while slot.0.work.is_some() {
+                    slot.0.collect(&mut host).unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("omp phase 1 refusal did not settle");
+            stop.send(true).unwrap();
+            host.shutdown().await.unwrap();
+
+            let op = host.ctx.store.operation(id).unwrap().unwrap();
+            let completion = &attempt(&host, id)["completion"];
             assert_eq!(op.state, "prelaunch_failed");
             assert_eq!(completion["reason_code"], "native_api_unsupported");
             assert_eq!(completion["execution"], "not_started");
+            assert!(completion["inference_spawned_at"].is_null());
+            assert!(
+                host.ctx
+                    .store
+                    .model_attempt(id)
+                    .unwrap()
+                    .unwrap()
+                    .launch
+                    .is_none()
+            );
+            assert!(!host.ctx.store.attempted(LaneId::Answer, KEY).unwrap());
         } else {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while slot.pending_work().is_none() {
+                    slot.0.collect(&mut host).unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let key = slot.pending_work().unwrap().key;
+            let revision = observation.stamp.lane_config_revision.clone();
+            slot.0
+                .launch_matched(&mut host, key, observation, revision)
+                .unwrap();
+            let Stage::Running { result, .. } = &slot.0.work.as_ref().unwrap().stage else {
+                panic!("omp inference collector missing");
+            };
+            // Wait until the terminal frame is published onto the channel; because
+            // the mock runs `exec sleep 60` after writing stdout, the child is STILL
+            // alive inside the 250 ms cleanup grace when we trigger immediate shutdown.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while result.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("omp worker did not publish terminal before cleanup");
+            let pid: i32 = std::fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Prove the terminal was published BEFORE child exit/reap!
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+            host.cancel_answer_model(&mut slot, tokio::time::Instant::now())
+                .await
+                .unwrap();
+            stop.send(true).unwrap();
+            host.shutdown().await.unwrap();
+
+            let op = host.ctx.store.operation(id).unwrap().unwrap();
+            let completion = &attempt(&host, id)["completion"];
             assert_eq!(op.state, "generated");
             assert_eq!(op.result.unwrap()["answer"], "A fixture result");
             assert_eq!(completion["reason_code"], "captured");
             assert_eq!(completion["execution"], "completed");
+            assert_eq!(
+                completion["cancellation"]["remote_run_stop"],
+                "not_requested"
+            );
+            assert!(host.effect.is_none());
+            assert_eq!(
+                host.ctx.store.attempt_count(LaneId::Answer, KEY).unwrap(),
+                1
+            );
         }
-        assert!(completion["cancellation"]["requested_at"].is_i64());
-        assert_eq!(
-            completion["cancellation"]["remote_run_stop"],
-            "not_requested"
-        );
-        assert!(host.effect.is_none());
-        assert_eq!(
-            host.ctx.store.attempt_count(LaneId::Answer, KEY).unwrap(),
-            1
-        );
-        let pid: i32 = std::fs::read_to_string(marker)
+        let pid: i32 = std::fs::read_to_string(&marker)
             .unwrap()
             .trim()
             .parse()

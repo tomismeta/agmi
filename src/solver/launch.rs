@@ -2,11 +2,14 @@ use super::contract::*;
 use super::*;
 
 pub(crate) struct PendingLaunch {
+    // Keep any live child strictly before `scratch` so Drop tears it down before TMPDIR removal.
+    omp_session: Option<Box<omp::OmpSession>>,
     model: ModelConfig,
     request: NativeRequest,
     invocation_id: String,
     input: Vec<u8>,
     executable: PathBuf,
+    arg0: Option<PathBuf>,
     args: Vec<String>,
     protocol: NativeProtocol,
     scratch: Scratch,
@@ -46,7 +49,9 @@ pub(crate) enum InferenceStart {
     Finished(Box<NativeCompletion>),
 }
 pub(crate) struct PreflightFlight {
+    // Keep child processes strictly before `scratch` so Drop stops them before TMPDIR removal.
     child: Option<OwnedChild>,
+    omp_session: Option<Box<omp::OmpSession>>,
     model: ModelConfig,
     request: NativeRequest,
     invocation_id: String,
@@ -57,8 +62,13 @@ pub(crate) struct PreflightFlight {
     execution_deadline: ExecutionDeadline,
     started_at: i64,
 }
+enum FlightProcess {
+    Native(OwnedChild),
+    Omp(Box<omp::OmpSession>),
+}
 pub(crate) struct InferenceFlight {
-    child: OwnedChild,
+    // Keep the running process strictly before `pending` (which owns `scratch`).
+    process: FlightProcess,
     pending: PendingLaunch,
     spawned_at: i64,
 }
@@ -230,6 +240,7 @@ fn evidence(
         outcome: NativeOutcome::NotStarted,
         reason_code: NativeReasonCode::InvalidSolverSetup,
         grade_failure: None,
+        process_failure: None,
         collected_at: Some(now()),
         preflight_started_at: started,
         inference_spawned_at: spawned,
@@ -241,6 +252,7 @@ fn failed(error: anyhow::Error, mut facts: NativeAttemptCompletion) -> NativeCom
     let code = NativeReasonCode::from_error(&error);
     facts.reason_code = code;
     facts.grade_failure = error.downcast_ref::<GradeFailure>().copied();
+    facts.process_failure = error.downcast_ref::<ProcessFailureEvidence>().copied();
     facts.collected_at = Some(now());
     if facts.inference_spawned_at.is_some() && execution_may_have_started(&error) {
         facts.execution = NativeExecution::Unknown;
@@ -316,7 +328,7 @@ pub(crate) fn start_preflight_with_invocation(
         let invocation_id = match invocation_id {
             Some(id) => {
                 ensure!(
-                    safe_identifier(&id),
+                    safe_identifier(&id) && id != "preflight",
                     SolverNotStarted("invalid_solver_setup")
                 );
                 id
@@ -324,8 +336,7 @@ pub(crate) fn start_preflight_with_invocation(
             None => new_invocation_id()?,
         };
         let prompt = match model.harness {
-            Harness::Omp => String::new(),
-            Harness::Openclaw => request.prompt_envelope_for(true)?,
+            Harness::Openclaw | Harness::Omp => request.prompt_envelope_for(true)?,
             Harness::Hermes => {
                 // Non-OpenAI Hermes providers (e.g. opencode-go, openrouter)
                 // may use chat_completions without strict json_schema overrides;
@@ -342,17 +353,30 @@ pub(crate) fn start_preflight_with_invocation(
             tokio::time::Instant::now() < deadline,
             SolverNotStarted("model_deadline_exceeded")
         );
-        let child = match model.harness {
-            Harness::Hermes => Some(spawn_native(
-                &executable,
-                &["--print-runtime-command".into()],
-                &scratch.0,
-            )?),
-            Harness::Openclaw | Harness::Omp => None,
+        let (child, omp_session) = match model.harness {
+            Harness::Hermes => (
+                Some(spawn_native(
+                    &executable,
+                    None,
+                    &["--print-runtime-command".into()],
+                    &scratch.0,
+                )?),
+                None,
+            ),
+            Harness::Omp => (
+                None,
+                Some(Box::new(omp::spawn(
+                    &executable,
+                    &scratch.0,
+                    model.omp.as_ref().unwrap_or(&Default::default()),
+                )?)),
+            ),
+            Harness::Openclaw => (None, None),
         };
         let started_at = now();
         Ok(PreflightFlight {
             child,
+            omp_session,
             model,
             request,
             invocation_id,
@@ -391,7 +415,7 @@ impl PreflightFlight {
             } else {
                 Vec::new()
             };
-            let (executable, mut args, protocol) = match self.model.harness {
+            let (executable, arg0, args, protocol) = match self.model.harness {
                 Harness::Hermes => {
                     let runtime: Vec<String> = serde_json::from_slice(&bytes)
                         .map_err(|_| NativeFailure("native_envelope_invalid"))?;
@@ -402,10 +426,15 @@ impl PreflightFlight {
                             && Path::new(&runtime[0]).is_absolute(),
                         NativeFailure("native_envelope_invalid")
                     );
-                    let python = resolve_executable(Path::new(&runtime[0]))
+                    let lexical_python = PathBuf::from(&runtime[0]);
+                    let python = resolve_executable(&lexical_python)
                         .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
+                    // Execute the canonical trust-verified binary while keeping argv[0]
+                    // at the venv launcher path so Python resolves pyvenv.cfg/sys.executable
+                    // without triggering hermes_bootstrap's os.execv re-exec.
                     (
                         python,
+                        Some(lexical_python),
                         vec![
                             "-I".into(),
                             "-c".into(),
@@ -420,6 +449,7 @@ impl PreflightFlight {
                         .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
                     (
                         node,
+                        None,
                         vec![
                             "--input-type=module".into(),
                             "-e".into(),
@@ -429,7 +459,12 @@ impl PreflightFlight {
                         NativeProtocol::Openclaw,
                     )
                 }
-                Harness::Omp => (self.executable.clone(), Vec::new(), NativeProtocol::Omp),
+                Harness::Omp => (
+                    self.executable.clone(),
+                    None,
+                    Vec::new(),
+                    NativeProtocol::Omp,
+                ),
             };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let seconds = remaining
@@ -470,15 +505,20 @@ impl PreflightFlight {
                     &self.invocation_id,
                 )?,
                 NativeProtocol::Omp => {
-                    let prepared = omp::prepare(
+                    let session = self
+                        .omp_session
+                        .as_deref_mut()
+                        .context(SolverNotStarted("native_process_failed"))?;
+                    omp::preflight(
+                        session,
                         &self.model,
-                        &self.request,
+                        policy,
+                        &self.prompt,
                         &self.invocation_id,
-                        &self.scratch.0,
-                        self.execution_deadline,
-                    )?;
-                    args = prepared.args;
-                    prepared.input
+                        deadline,
+                    )
+                    .await?;
+                    Vec::new()
                 }
                 NativeProtocol::Discovery => unreachable!(),
             };
@@ -487,20 +527,21 @@ impl PreflightFlight {
                 !remaining.is_zero(),
                 SolverNotStarted("model_deadline_exceeded")
             );
-            Ok((executable, args, protocol, input))
+            Ok((executable, arg0, args, protocol, input))
         };
         let result = tokio::time::timeout_at(deadline, operation).await;
-        // The child/process group is stopped before its workspace is handed off,
-        // including when collection fails. Cancellation drops self in field order.
+        // Stop any preflight child before handing off or dropping its workspace.
         drop(self.child);
         match result {
-            Ok(Ok((executable, args, protocol, input))) => {
+            Ok(Ok((executable, arg0, args, protocol, input))) => {
                 PreflightCompletion::Pending(PendingLaunch {
+                    omp_session: self.omp_session.take(),
                     model: self.model,
                     request: self.request,
                     invocation_id: self.invocation_id,
                     input,
                     executable,
+                    arg0,
                     args,
                     protocol,
                     scratch: self.scratch,
@@ -508,11 +549,23 @@ impl PreflightFlight {
                     preflight_started_at: self.started_at,
                 })
             }
-            Ok(Err(error)) => PreflightCompletion::Finished(failed(error, facts)),
-            Err(_) => PreflightCompletion::Finished(failed(
-                NativeFailure("model_deadline_exceeded").into(),
-                facts,
-            )),
+            outcome => {
+                if let Some(mut session) = self.omp_session.take() {
+                    if tokio::time::Instant::now() < deadline {
+                        let _ = session.stop_and_observe().await;
+                    }
+                    drop(session);
+                }
+                drop(self.scratch);
+                match outcome {
+                    Ok(Err(error)) => PreflightCompletion::Finished(failed(error, facts)),
+                    Err(_) => PreflightCompletion::Finished(failed(
+                        SolverNotStarted("model_deadline_exceeded").into(),
+                        facts,
+                    )),
+                    Ok(Ok(_)) => unreachable!(),
+                }
+            }
         }
     }
 }
@@ -525,13 +578,59 @@ impl PendingLaunch {
     pub(crate) fn execution_deadline(&self) -> ExecutionDeadline {
         self.deadline
     }
-    pub fn start(self, deadline: ExecutionDeadline) -> InferenceStart {
+    pub(crate) fn omp_session_healthy(&self) -> bool {
+        self.omp_session
+            .as_deref()
+            .is_none_or(omp::OmpSession::is_healthy)
+    }
+    pub(crate) fn is_omp(&self) -> bool {
+        self.model.harness == Harness::Omp
+    }
+    pub fn start(mut self, deadline: ExecutionDeadline) -> InferenceStart {
+        let current = tokio::time::Instant::now();
+        if self.model.harness == Harness::Omp {
+            let spawned_at = now();
+            // After launch admission commits, any OMP start failure is strictly Unknown
+            // (never NotStarted / never refunded on recovery).
+            let post_admit = evidence(
+                NativePhase::Inference,
+                Some(self.preflight_started_at),
+                Some(spawned_at),
+            );
+            if deadline.at <= current
+                || deadline.at != self.deadline.at
+                || deadline.unix_seconds != self.deadline.unix_seconds
+            {
+                drop(self.omp_session.take());
+                return InferenceStart::Finished(Box::new(failed(
+                    NativeFailure("model_deadline_exceeded").into(),
+                    post_admit,
+                )));
+            }
+            let Some(session) = self.omp_session.take() else {
+                return InferenceStart::Finished(Box::new(failed(
+                    NativeFailure("native_process_failed").into(),
+                    post_admit,
+                )));
+            };
+            if !session.is_healthy() {
+                drop(session);
+                return InferenceStart::Finished(Box::new(failed(
+                    NativeFailure("native_process_failed").into(),
+                    post_admit,
+                )));
+            }
+            return InferenceStart::Started(Box::new(InferenceFlight {
+                process: FlightProcess::Omp(session),
+                pending: self,
+                spawned_at,
+            }));
+        }
         let facts = evidence(
             NativePhase::Inference,
             Some(self.preflight_started_at),
             None,
         );
-        let current = tokio::time::Instant::now();
         if deadline.at <= current
             || deadline.at != self.deadline.at
             || deadline.unix_seconds != self.deadline.unix_seconds
@@ -547,19 +646,22 @@ impl PendingLaunch {
                 facts,
             )));
         }
-        let spawned = if self.model.harness == Harness::Omp {
-            omp::spawn(
-                &self.executable,
-                &self.args,
-                &self.scratch.0,
-                self.model.omp.as_ref().unwrap_or(&Default::default()),
-            )
-        } else {
-            spawn_native(&self.executable, &self.args, &self.scratch.0)
-        };
-        match spawned {
+        if let Some(arg0) = &self.arg0
+            && resolve_executable(arg0).ok().as_ref() != Some(&self.executable)
+        {
+            return InferenceStart::Finished(Box::new(failed(
+                SolverNotStarted("executable_unavailable").into(),
+                facts,
+            )));
+        }
+        match spawn_native(
+            &self.executable,
+            self.arg0.as_deref(),
+            &self.args,
+            &self.scratch.0,
+        ) {
             Ok(child) => InferenceStart::Started(Box::new(InferenceFlight {
-                child,
+                process: FlightProcess::Native(child),
                 pending: self,
                 spawned_at: now(),
             })),
@@ -579,19 +681,24 @@ impl InferenceFlight {
         self.receive().await.finish()
     }
 
-    pub(crate) async fn receive(mut self) -> ReceivedInference {
+    pub(crate) async fn receive(self) -> ReceivedInference {
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let wake = tokio::sync::Notify::new();
+        self.receive_into(sender, &wake).await;
+        receiver.try_recv().expect("receive_into always publishes")
+    }
+
+    pub(crate) async fn receive_into(
+        mut self,
+        sender: tokio::sync::oneshot::Sender<ReceivedInference>,
+        wake: &tokio::sync::Notify,
+    ) {
         let mut facts = evidence(
             NativePhase::Inference,
             Some(self.pending.preflight_started_at),
             Some(self.spawned_at),
         );
         let deadline = self.pending.deadline;
-        if deadline.at <= tokio::time::Instant::now() {
-            return ReceivedInference(Received::Finished(failed(
-                NativeFailure("model_deadline_exceeded").into(),
-                facts,
-            )));
-        }
         facts.reported.prompt_channel = Some(Reported {
             value: match self.pending.model.harness {
                 Harness::Hermes | Harness::Omp => "privileged_policy",
@@ -600,96 +707,182 @@ impl InferenceFlight {
             .into(),
             source: EvidenceSource::AdapterContract,
         });
-        let p = &mut self.pending;
-        let input = std::mem::take(&mut p.input);
-        if matches!(p.protocol, NativeProtocol::Omp) {
-            let terminal = omp::collect(&mut self.child, input, deadline, &mut facts).await;
-            let PendingLaunch { model, request, .. } = self.pending;
-            return ReceivedInference(Received::Omp {
-                terminal,
-                model: model.model,
-                request,
-                evidence: facts,
-            });
-        }
-        let operation = async {
-            let bytes = collect_native_evidence(
-                &mut self.child,
-                input,
-                p.protocol,
-                Some(p.invocation_id.as_str()),
-                &mut facts.reported,
-            )
-            .await?;
-            let value = serde_json::from_slice(&bytes)
-                .map_err(|_| NativeFailure("native_envelope_invalid"))?;
-            let output = match p.model.harness {
-                Harness::Hermes => {
-                    let result: HermesOutput = serde_json::from_value(value)
-                        .map_err(|_| NativeFailure("native_envelope_invalid"))?;
-                    let (expected_provider, expected_model) = p.model.hermes_selection();
-                    let expected_effort = if p.model.reasoning == "none" {
-                        "off"
-                    } else {
-                        p.model.reasoning.as_str()
+        match self.process {
+            FlightProcess::Omp(mut session) => {
+                if deadline.at <= tokio::time::Instant::now() {
+                    let requested_at = now();
+                    let stopped = session.stop_and_observe().await;
+                    facts.cancellation = CancellationEvidence {
+                        requested_at: Some(requested_at),
+                        local_process_stop: if stopped {
+                            LocalProcessStop::Observed
+                        } else {
+                            LocalProcessStop::Unknown
+                        },
+                        remote_run_stop: RemoteRunStop::Unknown,
                     };
-                    ensure!(
-                        result.provider == expected_provider
-                            && result.model == expected_model
-                            && result.reasoning_effort == expected_effort
-                            && result.fallback_used == Some(false)
-                            && result.tool_count == Some(0),
-                        NativeFailure("native_provenance_mismatch")
-                    );
-                    ensure!(
-                        result.run_id == p.invocation_id
-                            && valid_native_turn(&result.native_turn_id, &p.invocation_id),
-                        NativeFailure("native_run_binding_mismatch")
-                    );
-                    (result.provider, result.model, result.run_id, result.output)
+                    drop(session);
+                    drop(self.pending.scratch);
+                    let _ = sender.send(ReceivedInference(Received::Finished(failed(
+                        NativeFailure("model_deadline_exceeded").into(),
+                        facts,
+                    ))));
+                    wake.notify_one();
+                    return;
                 }
-                Harness::Openclaw => {
-                    if let Some(error) = openclaw_failure(&value) {
-                        return Err(error.into());
+                let terminal = omp::dispatch(
+                    &mut session,
+                    &self.pending.model,
+                    &self.pending.invocation_id,
+                    deadline,
+                )
+                .await;
+                match terminal {
+                    Ok(received) => {
+                        let PendingLaunch {
+                            model,
+                            request,
+                            scratch,
+                            ..
+                        } = self.pending;
+                        // Publish the immutable terminal BEFORE awaiting bounded cleanup so
+                        // shutdown during child exit can never lose an already-received answer.
+                        let _ = sender.send(ReceivedInference(Received::Omp {
+                            terminal: Ok(received),
+                            model: model.model,
+                            request,
+                            evidence: facts,
+                        }));
+                        wake.notify_one();
+                        omp::cleanup(*session, deadline).await;
+                        drop(scratch);
                     }
-                    ensure!(
-                        value.get("ok") == Some(&Value::Bool(true))
-                            && value.get("status").and_then(Value::as_str) == Some("ok")
-                            && value.get("error").is_none(),
-                        NativeFailure("native_envelope_invalid")
-                    );
-                    let (provider, model) = p
-                        .model
-                        .model
-                        .split_once('/')
-                        .context(NativeFailure("native_provenance_mismatch"))?;
-                    ensure!(
-                        value.get("provider").and_then(Value::as_str) == Some(provider)
-                            && value.get("model").and_then(Value::as_str) == Some(model),
-                        NativeFailure("native_provenance_mismatch")
-                    );
-                    validate_gateway_evidence(&value, &p.model, &p.invocation_id)?;
-                    let output = value
-                        .get("final")
-                        .and_then(Value::as_str)
-                        .context(NativeFailure("native_envelope_invalid"))?
-                        .to_owned();
-                    let run = value
-                        .get("runId")
-                        .and_then(Value::as_str)
-                        .context(NativeFailure("native_run_binding_mismatch"))?
-                        .to_owned();
-                    (provider.to_owned(), p.model.model.clone(), run, output)
+                    Err(error) => {
+                        let requested_at = now();
+                        let stopped = session.stop_and_observe().await;
+                        facts.cancellation = CancellationEvidence {
+                            requested_at: Some(requested_at),
+                            local_process_stop: if stopped {
+                                LocalProcessStop::Observed
+                            } else {
+                                LocalProcessStop::Unknown
+                            },
+                            remote_run_stop: RemoteRunStop::Unknown,
+                        };
+                        drop(session);
+                        let PendingLaunch {
+                            model,
+                            request,
+                            scratch,
+                            ..
+                        } = self.pending;
+                        drop(scratch);
+                        let _ = sender.send(ReceivedInference(Received::Omp {
+                            terminal: Err(error),
+                            model: model.model,
+                            request,
+                            evidence: facts,
+                        }));
+                        wake.notify_one();
+                    }
                 }
-                Harness::Omp => unreachable!("omp terminal collected separately"),
-            };
-            validated_result(&p.request, output)
-        };
-        let result = tokio::time::timeout_at(deadline.at, operation)
-            .await
-            .unwrap_or_else(|_| Err(NativeFailure("model_deadline_exceeded").into()));
-        drop(self.child);
-        drop(self.pending.scratch);
-        ReceivedInference(Received::Finished(inference_completion(result, facts)))
+            }
+            FlightProcess::Native(mut child) => {
+                if deadline.at <= tokio::time::Instant::now() {
+                    drop(child);
+                    drop(self.pending.scratch);
+                    let _ = sender.send(ReceivedInference(Received::Finished(failed(
+                        NativeFailure("model_deadline_exceeded").into(),
+                        facts,
+                    ))));
+                    wake.notify_one();
+                    return;
+                }
+                let p = &mut self.pending;
+                let input = std::mem::take(&mut p.input);
+                let operation = async {
+                    let bytes = collect_native_evidence(
+                        &mut child,
+                        input,
+                        p.protocol,
+                        Some(p.invocation_id.as_str()),
+                        &mut facts.reported,
+                    )
+                    .await?;
+                    let value = serde_json::from_slice(&bytes)
+                        .map_err(|_| NativeFailure("native_envelope_invalid"))?;
+                    let output = match p.model.harness {
+                        Harness::Hermes => {
+                            let result: HermesOutput = serde_json::from_value(value)
+                                .map_err(|_| NativeFailure("native_envelope_invalid"))?;
+                            let (expected_provider, expected_model) = p.model.hermes_selection();
+                            let expected_effort = if p.model.reasoning == "none" {
+                                "off"
+                            } else {
+                                p.model.reasoning.as_str()
+                            };
+                            ensure!(
+                                result.provider == expected_provider
+                                    && result.model == expected_model
+                                    && result.reasoning_effort == expected_effort
+                                    && result.fallback_used == Some(false)
+                                    && result.tool_count == Some(0),
+                                NativeFailure("native_provenance_mismatch")
+                            );
+                            ensure!(
+                                result.run_id == p.invocation_id
+                                    && valid_native_turn(&result.native_turn_id, &p.invocation_id),
+                                NativeFailure("native_run_binding_mismatch")
+                            );
+                            (result.provider, result.model, result.run_id, result.output)
+                        }
+                        Harness::Openclaw => {
+                            if let Some(error) = openclaw_failure(&value) {
+                                return Err(error.into());
+                            }
+                            ensure!(
+                                value.get("ok") == Some(&Value::Bool(true))
+                                    && value.get("status").and_then(Value::as_str) == Some("ok")
+                                    && value.get("error").is_none(),
+                                NativeFailure("native_envelope_invalid")
+                            );
+                            let (provider, model) = p
+                                .model
+                                .model
+                                .split_once('/')
+                                .context(NativeFailure("native_provenance_mismatch"))?;
+                            ensure!(
+                                value.get("provider").and_then(Value::as_str) == Some(provider)
+                                    && value.get("model").and_then(Value::as_str) == Some(model),
+                                NativeFailure("native_provenance_mismatch")
+                            );
+                            validate_gateway_evidence(&value, &p.model, &p.invocation_id)?;
+                            let output = value
+                                .get("final")
+                                .and_then(Value::as_str)
+                                .context(NativeFailure("native_envelope_invalid"))?
+                                .to_owned();
+                            let run = value
+                                .get("runId")
+                                .and_then(Value::as_str)
+                                .context(NativeFailure("native_run_binding_mismatch"))?
+                                .to_owned();
+                            (provider.to_owned(), p.model.model.clone(), run, output)
+                        }
+                        Harness::Omp => unreachable!("omp terminal collected separately"),
+                    };
+                    validated_result(&p.request, output)
+                };
+                let result = tokio::time::timeout_at(deadline.at, operation)
+                    .await
+                    .unwrap_or_else(|_| Err(NativeFailure("model_deadline_exceeded").into()));
+                drop(child);
+                drop(self.pending.scratch);
+                let _ = sender.send(ReceivedInference(Received::Finished(inference_completion(
+                    result, facts,
+                ))));
+                wake.notify_one();
+            }
+        }
     }
 }

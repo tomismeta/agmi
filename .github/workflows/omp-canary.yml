@@ -2,7 +2,7 @@ name: omp-canary
 
 on:
   schedule:
-    - cron: '0 9 * * 1'
+    - cron: '0 9 * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   canary:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     defaults:
@@ -25,6 +25,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+      - name: Install Rust and build agmi
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          cargo +1.96.0 build --locked --bin agmi
       - name: Download latest upstream omp (unexecuted on host)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -64,17 +68,20 @@ jobs:
           echo "omp_canary_tag=$tag"
           echo "omp_canary_sha256=$digest"
           printf 'OMP_CANARY_BIN=%s\n' "$bin" >> "$GITHUB_ENV"
-      - name: Run 4-API omp acceptance strictly inside locked-down container
+      - name: Run 5-API packaged omp acceptance strictly inside locked-down container
         run: |
           set -euo pipefail
           ctx="$RUNNER_TEMP/omp-canary-image"
           mkdir -p "$ctx"
+          cp "$OMP_CANARY_BIN" "$ctx/omp"
           cat >"$ctx/Dockerfile" <<'EOF'
           FROM ubuntu:24.04
           RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
               && rm -rf /var/lib/apt/lists/* \
               && useradd --uid 17321 --create-home --shell /bin/sh agmi-canary \
-              && chmod 0700 /home/agmi-canary
+              && chmod 0700 /home/agmi-canary \
+              && install -d -m 0755 /usr/local/libexec/agmi-omp
+          COPY --chown=0:0 --chmod=0555 omp /usr/local/libexec/agmi-omp/omp
           EOF
           docker build -t agmi-omp-canary "$ctx"
           cname="agmi-omp-canary-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -85,7 +92,7 @@ jobs:
           }
           echo "::stop-commands::$stop_token"
           trap cleanup EXIT
-          timeout --signal=KILL 10m docker run --rm --init --name "$cname" \
+          timeout --signal=KILL 15m docker run --rm --init --name "$cname" \
             --network=none \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
@@ -99,8 +106,7 @@ jobs:
             --env HOME=/home/agmi-canary \
             --tmpfs /tmp:exec,nosuid,nodev,mode=1777,size=1g \
             --tmpfs /home/agmi-canary:rw,exec,nosuid,nodev,uid=17321,gid=17321,mode=0700,size=1g \
-            -v "$OMP_CANARY_BIN:/input/omp:ro" \
-            -v "$PWD/adapters/omp.ts:/workspace/adapters/omp.ts:ro" \
-            -v "$PWD/tests/omp_native_smoke.py:/workspace/tests/omp_native_smoke.py:ro" \
+            -v "$PWD/target/debug/agmi:/input/agmi:ro" \
+            -v "$PWD/tests:/tests:ro" \
             --entrypoint python3 \
-            agmi-omp-canary -B -u /workspace/tests/omp_native_smoke.py --omp /input/omp
+            agmi-omp-canary -B -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp

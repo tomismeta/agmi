@@ -174,6 +174,7 @@ fn native_completion(
         outcome,
         reason_code: NativeReasonCode::NativeArtifactInvalid,
         grade_failure: None,
+        process_failure: None,
         collected_at: Some(now()),
         preflight_started_at: Some(now()),
         inference_spawned_at: Some(now()),
@@ -986,6 +987,60 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
             .admit_answerloop_slot_launch(&config, &account, &gate, &stamp, &bind, sel0, now() + 60)
             .unwrap()
     );
+    // Missing, plain-text, or contradictory select_rationale on a completed/captured
+    // Select slot must fail closed!
+    for (bad_reason, bad_rationale) in [
+        ("stronger_mechanism", None),
+        (
+            "stronger_mechanism",
+            Some("plain prose without canonical JSON verdict".to_owned()),
+        ),
+        (
+            "better_constraint_fit",
+            Some(crate::answerloop::encode_select_evidence(
+                crate::answerloop::SelectVerdict {
+                    choice: crate::answerloop::SelectChoice::A,
+                    reason_code: crate::answerloop::SelectReasonCode::StrongerMechanism,
+                    grade_a: 3,
+                    grade_b: 2,
+                    preserves_rules_a: true,
+                    preserves_rules_b: true,
+                },
+                "Reason code disagrees with stored verdict.",
+            )),
+        ),
+    ] {
+        assert!(
+            store
+                .finish_answerloop_slot(
+                    &config,
+                    &bind,
+                    AnswerLoopSlotOutcome {
+                        slot_id: sel0,
+                        observed_route_json: None,
+                        execution: SlotExecution::Completed,
+                        outcome: SlotOutcome::Captured,
+                        decision: Some(SlotDecision::PromoteChallenger),
+                        reason_code: bad_reason,
+                        draft_answer: None,
+                        select_rationale: bad_rationale.as_deref(),
+                    },
+                )
+                .is_err(),
+            "expected failure for {bad_reason}/{bad_rationale:?}"
+        );
+    }
+    let valid_select_evidence = crate::answerloop::encode_select_evidence(
+        crate::answerloop::SelectVerdict {
+            choice: crate::answerloop::SelectChoice::A,
+            reason_code: crate::answerloop::SelectReasonCode::StrongerMechanism,
+            grade_a: 3,
+            grade_b: 2,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        },
+        "Challenger gave concrete mechanisms.",
+    );
     store
         .finish_answerloop_slot(
             &config,
@@ -996,10 +1051,43 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                 execution: SlotExecution::Completed,
                 outcome: SlotOutcome::Captured,
                 decision: Some(SlotDecision::PromoteChallenger),
-                reason_code: "better_reasoning",
+                reason_code: "stronger_mechanism",
                 draft_answer: None,
-                select_rationale: Some("Challenger gave concrete mechanisms."),
+                select_rationale: Some(&valid_select_evidence),
             },
+        )
+        .unwrap();
+    // Corrupting or redacting select_rationale on an ACTIVE run must fail closed in answerloop_slots.
+    let saved_mat_id: i64 = store
+        .db
+        .query_row(
+            "SELECT output_material_id FROM answerloop_slot WHERE id=?1",
+            [sel0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_material SET content_text='corrupt-not-json' WHERE id=?1",
+            [saved_mat_id],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_material SET content_text=NULL WHERE id=?1",
+            [saved_mat_id],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    // Restore canonical evidence so active-run winner commit proceeds cleanly.
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_material SET content_text=?2 WHERE id=?1",
+            params![saved_mat_id, valid_select_evidence],
         )
         .unwrap();
     assert_eq!(

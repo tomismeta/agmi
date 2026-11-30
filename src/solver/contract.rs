@@ -289,9 +289,11 @@ impl ModelSelection {
             omp: model.omp.clone(),
         })
     }
+    #[cfg(test)]
     pub fn provider(&self) -> &str {
         &self.provider
     }
+    #[cfg(test)]
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -431,6 +433,28 @@ codes!(GradeFailure {
     ReasoningTooShort,
     ReasoningTooLong,
 });
+codes!(StdoutShape {
+    Empty,
+    NonJson,
+    InvalidEnvelope,
+    ErrorEnvelope,
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessFailureEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    pub stdout_shape: StdoutShape,
+}
+
+impl std::fmt::Display for ProcessFailureEvidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("native process failed")
+    }
+}
+impl std::error::Error for ProcessFailureEvidence {}
 
 codes!(EvidenceSource {
     NativeEnvelope,
@@ -638,6 +662,8 @@ pub struct NativeAttemptCompletion {
     pub reason_code: NativeReasonCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade_failure: Option<GradeFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_failure: Option<ProcessFailureEvidence>,
     pub collected_at: Option<i64>,
     pub preflight_started_at: Option<i64>,
     pub inference_spawned_at: Option<i64>,
@@ -696,6 +722,58 @@ pub(super) fn reported(value: &Value) -> NativeReportedEvidence {
         bootstrap_file_count: count("bootstrap_file_count").or_else(|| count("bootstrapFileCount")),
         prompt_channel: None,
     }
+}
+
+/// Strictly additive observed-route summary shared by live AnswerLoop slots and
+/// `agmi simulate` reports. Keeps top-level `provider`, `model`, and `run_id`
+/// as `string | null` and never echoes a configured route as wire-observed `model`.
+pub(crate) fn observed_route_value(
+    reported: &NativeReportedEvidence,
+    fallback_run_id: Option<&str>,
+) -> Option<Value> {
+    let provider = reported.provider.as_ref().map(|r| r.value.as_str());
+    let model = reported.model.as_ref().map(|r| r.value.as_str());
+    let winner_provider = reported.winner_provider.as_ref().map(|r| r.value.as_str());
+    let winner_model = reported.winner_model.as_ref().map(|r| r.value.as_str());
+    let run_id = reported
+        .run_id
+        .as_ref()
+        .map(|r| r.value.as_str())
+        .or(fallback_run_id);
+    let reasoning_effort = reported.reasoning_effort.as_ref().map(|r| r.value.as_str());
+    if provider.is_none()
+        && model.is_none()
+        && winner_provider.is_none()
+        && winner_model.is_none()
+        && run_id.is_none()
+    {
+        return None;
+    }
+    let mut sources = serde_json::Map::new();
+    for (key, item) in [
+        ("provider", &reported.provider),
+        ("model", &reported.model),
+        ("winner_provider", &reported.winner_provider),
+        ("winner_model", &reported.winner_model),
+        ("run_id", &reported.run_id),
+        ("reasoning_effort", &reported.reasoning_effort),
+    ] {
+        if let Some(entry) = item {
+            sources.insert(
+                key.into(),
+                serde_json::to_value(entry.source).unwrap_or(Value::Null),
+            );
+        }
+    }
+    Some(json!({
+        "provider": provider,
+        "model": model,
+        "winner_provider": winner_provider,
+        "winner_model": winner_model,
+        "run_id": run_id,
+        "reasoning_effort": reasoning_effort,
+        "sources": sources,
+    }))
 }
 
 #[cfg(test)]
@@ -858,18 +936,22 @@ mod tests {
             words: vec!["state".into(), "journal".into()],
             min_chars: 10,
             max_chars: 500,
+            history: vec!["history-canary prior epoch answer".into()],
             candidate_a: "cand-a-canary state and journal".into(),
             candidate_b: "cand-b-canary state and journal".into(),
             rubric: "rubric-canary compare blindly".into(),
+            guidance: "user-guidance-canary avoid cliches".into(),
             core_guidance: "core-canary instructions".into(),
             select_guidance: "select-canary pairwise".into(),
         };
         let select_task = SelectTask::new(select_req).unwrap();
         let select_dbg = format!("{select_task:?}");
         for secret in [
+            "history-canary",
             "cand-a-canary",
             "cand-b-canary",
             "rubric-canary",
+            "user-guidance-canary",
             "core-canary",
             "select-canary",
         ] {
@@ -879,6 +961,8 @@ mod tests {
         let native_select = NativeRequest::Select(select_task);
         let select_env = native_select.prompt_envelope_for(true).unwrap();
         assert!(select_env.contains("\"kind\":\"select\""));
+        assert!(select_env.contains("history-canary prior epoch answer"));
+        assert!(select_env.contains("user-guidance-canary avoid cliches"));
         assert!(
             select_env.find("\"request\":").unwrap()
                 < select_env.find("\"output_requirement\":").unwrap(),
@@ -960,9 +1044,11 @@ mod tests {
             words: vec!["state".into()],
             min_chars: 10,
             max_chars: 10_000,
+            history: vec!["prior answer with state".into()],
             candidate_a: "a".repeat(10_000),
             candidate_b: "b".repeat(10_000),
             rubric: "r".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES),
+            guidance: "u".repeat(MAX_GUIDANCE_BYTES),
             core_guidance: "c".repeat(MAX_GUIDANCE_BYTES),
             select_guidance: "s".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES),
         })
@@ -979,5 +1065,105 @@ mod tests {
         )
         .unwrap();
         assert!(openclaw.len() <= MAX_OPENCLAW_INPUT);
+
+        // Negative bounds on SelectTask::new: >100 history entries or >MAX_GUIDANCE_BYTES guidance.
+        assert!(
+            SelectTask::new(SelectRequest {
+                id: "select-too-many-history".into(),
+                epoch: 1,
+                words: vec!["state".into()],
+                min_chars: 10,
+                max_chars: 500,
+                history: vec!["h".into(); 101],
+                candidate_a: "Candidate A state explanation.".into(),
+                candidate_b: "Candidate B state explanation.".into(),
+                rubric: "rubric".into(),
+                guidance: String::new(),
+                core_guidance: String::new(),
+                select_guidance: String::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            SelectTask::new(SelectRequest {
+                id: "select-oversized-guidance".into(),
+                epoch: 1,
+                words: vec!["state".into()],
+                min_chars: 10,
+                max_chars: 500,
+                history: vec![],
+                candidate_a: "Candidate A state explanation.".into(),
+                candidate_b: "Candidate B state explanation.".into(),
+                rubric: "rubric".into(),
+                guidance: "g".repeat(MAX_GUIDANCE_BYTES + 1),
+                core_guidance: String::new(),
+                select_guidance: String::new(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn observed_route_value_is_null_honest_and_preserves_additive_upstream_fields() {
+        // 1. All fields absent + no fallback -> None.
+        assert!(observed_route_value(&NativeReportedEvidence::default(), None).is_none());
+
+        // 2. Fallback run_id alone -> Some with run_id set and excluded from sources.
+        let fallback_only =
+            observed_route_value(&NativeReportedEvidence::default(), Some("fallback-run")).unwrap();
+        assert_eq!(fallback_only["provider"], Value::Null);
+        assert_eq!(fallback_only["model"], Value::Null);
+        assert_eq!(fallback_only["run_id"], "fallback-run");
+        assert_eq!(fallback_only["sources"], json!({}));
+
+        // 3. Winner-only evidence still produces Some (never silently dropped).
+        let winner_only = NativeReportedEvidence {
+            winner_model: Some(Reported {
+                value: "upstream-model-id".into(),
+                source: EvidenceSource::NativeEnvelope,
+            }),
+            ..Default::default()
+        };
+        let winner_val = observed_route_value(&winner_only, None).unwrap();
+        assert_eq!(winner_val["model"], Value::Null);
+        assert_eq!(winner_val["winner_model"], "upstream-model-id");
+        assert_eq!(winner_val["sources"]["winner_model"], "native_envelope");
+
+        // 4. Full OMP evidence keeps model null while emitting provider, upstream winner, effort, and sources.
+        let omp_reported = NativeReportedEvidence {
+            provider: Some(Reported {
+                value: "openrouter".into(),
+                source: EvidenceSource::NativeEnvelope,
+            }),
+            winner_provider: Some(Reported {
+                value: "anthropic".into(),
+                source: EvidenceSource::NativeEnvelope,
+            }),
+            winner_model: Some(Reported {
+                value: "claude-sonnet-4-5".into(),
+                source: EvidenceSource::NativeEnvelope,
+            }),
+            reasoning_effort: Some(Reported {
+                value: "high".into(),
+                source: EvidenceSource::AdapterContract,
+            }),
+            run_id: Some(Reported {
+                value: "inv-123".into(),
+                source: EvidenceSource::NativeEnvelope,
+            }),
+            ..Default::default()
+        };
+        let omp_val = observed_route_value(&omp_reported, Some("unused-fallback")).unwrap();
+        assert_eq!(omp_val["provider"], "openrouter");
+        assert_eq!(omp_val["model"], Value::Null);
+        assert_eq!(omp_val["run_id"], "inv-123");
+        assert_eq!(omp_val["winner_provider"], "anthropic");
+        assert_eq!(omp_val["winner_model"], "claude-sonnet-4-5");
+        assert_eq!(omp_val["reasoning_effort"], "high");
+        assert_eq!(omp_val["sources"]["provider"], "native_envelope");
+        assert_eq!(omp_val["sources"]["winner_provider"], "native_envelope");
+        assert_eq!(omp_val["sources"]["winner_model"], "native_envelope");
+        assert_eq!(omp_val["sources"]["reasoning_effort"], "adapter_contract");
+        assert_eq!(omp_val["sources"]["run_id"], "native_envelope");
     }
 }

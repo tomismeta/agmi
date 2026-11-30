@@ -351,7 +351,12 @@ impl AnswerLoopSlot {
                     }
                 },
                 SlotFlight::Running { result, .. } => match result.try_recv() {
-                    Ok(received) => Some(received.finish()),
+                    Ok(received) => {
+                        // Disarm Drop's task.abort() so bounded omp::cleanup finishes
+                        // naturally rather than SIGKILLing omp on every normal slot.
+                        slot.flight = SlotFlight::Admitting;
+                        Some(received.finish())
+                    }
                     Err(oneshot::error::TryRecvError::Empty) => None,
                     Err(oneshot::error::TryRecvError::Closed) => {
                         Some(Self::interrupted(slot, true, None))
@@ -907,9 +912,11 @@ impl AnswerLoopSlot {
                     words: run.request.words.clone(),
                     min_chars: run.request.min_chars,
                     max_chars: run.request.max_chars,
+                    history: run.request.history.clone(),
                     candidate_a,
                     candidate_b,
                     rubric: run.rubric.clone(),
+                    guidance: run.user_guidance.clone(),
                     core_guidance: run.core_guidance.clone(),
                     select_guidance: run.select_guidance.clone(),
                 })?;
@@ -976,11 +983,18 @@ impl AnswerLoopSlot {
         }
         let stamp = host.admission_stamp(kind)?;
         let slot = run.slot.as_ref().expect("pending loop slot");
-        let deadline = slot
-            .pending
-            .as_ref()
-            .expect("pending loop launch")
-            .execution_deadline();
+        let pending = slot.pending.as_ref().expect("pending loop launch");
+        if !pending.omp_session_healthy() {
+            drop(lane);
+            drop(account);
+            return self.retire_pending(
+                host,
+                &key,
+                NativeReasonCode::NativeProcessFailed.as_str(),
+                false,
+            );
+        }
+        let deadline = pending.execution_deadline();
         let effective_deadline_unix = deadline.unix_seconds.min(run.run_deadline_at);
         if !host.store.admit_answerloop_slot_launch(
             &host.config,
@@ -1043,8 +1057,7 @@ impl AnswerLoopSlot {
                 let (sender, result) = oneshot::channel();
                 let wake = Arc::clone(&host.wake);
                 let task = tokio::spawn(async move {
-                    let _ = sender.send(flight.receive().await);
-                    wake.notify_one();
+                    flight.receive_into(sender, &wake).await;
                 });
                 slot.flight = SlotFlight::Running { task, result };
                 run.slot = Some(slot);
@@ -1089,7 +1102,15 @@ impl AnswerLoopSlot {
         host: &mut HostContext,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
-        self.collect(host)?;
+        if !matches!(
+            self.run
+                .as_ref()
+                .and_then(|r| r.slot.as_ref())
+                .map(|s| &s.flight),
+            Some(SlotFlight::Running { .. })
+        ) {
+            self.collect(host)?;
+        }
         let Some(mut run) = self.run.take() else {
             return Ok(());
         };
@@ -1248,37 +1269,14 @@ impl AnswerLoopSlot {
             NativeExecution::Completed => SlotExecution::Completed,
             NativeExecution::Unknown => SlotExecution::Unknown,
         };
-        let observed_provider = comp
-            .evidence
-            .reported
-            .provider
-            .as_ref()
-            .map(|r| r.value.clone());
-        // Keep requested and wire-observed model identity strictly separate: never
-        // echo a configured/requested model name into observed_route when wire evidence
-        // did not report a model.
-        let observed_model = comp
-            .evidence
-            .reported
-            .model
-            .as_ref()
-            .map(|r| r.value.clone());
-        let mut observed_run_id = comp
-            .evidence
-            .reported
-            .run_id
-            .as_ref()
-            .map(|r| r.value.clone());
-
         match slot.stage {
             Stage::Pitch | Stage::Sharpen => {
                 let mut draft_answer: Option<String> = None;
+                let mut fallback_run_id: Option<String> = None;
                 let (outcome, decision, reason_code) = match comp.result {
                     Ok(NativeArtifact::Answer(ans)) => {
                         let res = ans.into_result();
-                        if observed_run_id.is_none() {
-                            observed_run_id = Some(res.run_id);
-                        }
+                        fallback_run_id = Some(res.run_id);
                         if let Some(answer) = res.answer {
                             draft_answer = Some(answer);
                             (
@@ -1312,18 +1310,12 @@ impl AnswerLoopSlot {
                         ),
                     },
                 };
-                let observed_route_json = if observed_provider.is_some()
-                    || observed_model.is_some()
-                    || observed_run_id.is_some()
-                {
-                    Some(serde_json::to_string(&json!({
-                        "provider": observed_provider,
-                        "model": observed_model,
-                        "run_id": observed_run_id,
-                    }))?)
-                } else {
-                    None
-                };
+                let observed_route_json = crate::solver::contract::observed_route_value(
+                    &comp.evidence.reported,
+                    fallback_run_id.as_deref(),
+                )
+                .map(|v| serde_json::to_string(&v))
+                .transpose()?;
                 let final_exec = if draft_answer.is_some() {
                     SlotExecution::Completed
                 } else {
@@ -1349,11 +1341,10 @@ impl AnswerLoopSlot {
                     .presentation_order
                     .context("select slot missing presentation order")?;
                 let mut select_rationale: Option<String> = None;
+                let mut fallback_run_id: Option<String> = None;
                 let (final_exec, outcome, decision, reason_code) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
-                        if observed_run_id.is_none() {
-                            observed_run_id = Some(sel.run_id);
-                        }
+                        fallback_run_id = Some(sel.run_id);
                         let verdict = SelectVerdict {
                             choice: sel.choice,
                             reason_code: sel.reason_code,
@@ -1403,18 +1394,12 @@ impl AnswerLoopSlot {
                         }
                     }
                 };
-                let observed_route_json = if observed_provider.is_some()
-                    || observed_model.is_some()
-                    || observed_run_id.is_some()
-                {
-                    Some(serde_json::to_string(&json!({
-                        "provider": observed_provider,
-                        "model": observed_model,
-                        "run_id": observed_run_id,
-                    }))?)
-                } else {
-                    None
-                };
+                let observed_route_json = crate::solver::contract::observed_route_value(
+                    &comp.evidence.reported,
+                    fallback_run_id.as_deref(),
+                )
+                .map(|v| serde_json::to_string(&v))
+                .transpose()?;
                 host.store.finish_answerloop_slot(
                     &host.config,
                     &run.binding,
@@ -1458,6 +1443,7 @@ impl AnswerLoopSlot {
                 },
                 reason_code: NativeReasonCode::Interrupted,
                 grade_failure: None,
+                process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: slot.preflight_started_at,
                 inference_spawned_at: slot.inference_spawned_at,

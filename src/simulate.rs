@@ -1017,29 +1017,38 @@ where
                 }
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
                 let mut draft_text: Option<String> = None;
+                let mut fallback_run_id: Option<String> = None;
                 let mut decision = None;
-                if let Ok(NativeArtifact::Answer(ans)) = comp.result
-                    && let Some(text) = ans.into_result().answer
-                {
-                    let digest = sha256_hex(text.as_bytes());
-                    let inc_text = crate::answerloop::derive_incumbent(&observed_slots)
-                        .and_then(|id| drafts.get(&id));
-                    if crate::answerloop::disqualified_answer_digests(&observed_slots)
-                        .contains(digest.as_str())
-                    {
+                if let Ok(NativeArtifact::Answer(ans)) = comp.result {
+                    let res = ans.into_result();
+                    fallback_run_id = Some(res.run_id);
+                    if let Some(text) = res.answer {
+                        let digest = sha256_hex(text.as_bytes());
+                        let inc_text = crate::answerloop::derive_incumbent(&observed_slots)
+                            .and_then(|id| drafts.get(&id));
+                        if crate::answerloop::disqualified_answer_digests(&observed_slots)
+                            .contains(digest.as_str())
+                        {
+                            decision = Some(SlotDecision::CandidateInvalid);
+                            reason = "draft_matches_disqualified_answer".into();
+                        } else if inc_text.is_some_and(|inc| inc == &text) {
+                            decision = Some(SlotDecision::CandidateInvalid);
+                            reason = "pitch_identical_to_incumbent".into();
+                        } else {
+                            decision = Some(SlotDecision::CandidateValid);
+                            drafts.insert(slot_id, text.clone());
+                        }
+                        draft_text = Some(text);
+                    } else if exec == SlotExecution::Completed {
                         decision = Some(SlotDecision::CandidateInvalid);
-                        reason = "draft_matches_disqualified_answer".into();
-                    } else if inc_text.is_some_and(|inc| inc == &text) {
-                        decision = Some(SlotDecision::CandidateInvalid);
-                        reason = "pitch_identical_to_incumbent".into();
-                    } else {
-                        decision = Some(SlotDecision::CandidateValid);
-                        drafts.insert(slot_id, text.clone());
                     }
-                    draft_text = Some(text);
                 } else if exec == SlotExecution::Completed {
                     decision = Some(SlotDecision::CandidateInvalid);
                 }
+                let observed_route = crate::solver::contract::observed_route_value(
+                    &comp.evidence.reported,
+                    fallback_run_id.as_deref(),
+                );
                 observed_slots.push(ObservedSlot {
                     id: slot_id,
                     slot_index,
@@ -1062,6 +1071,7 @@ where
                     "stage": "pitch",
                     "round": pitch_index,
                     "requested_route": route_summary(&inputs.pitch_model),
+                    "observed_route": observed_route,
                     "execution": exec.as_str(),
                     "outcome": outcome.as_str(),
                     "decision": decision.map(SlotDecision::as_str),
@@ -1104,27 +1114,36 @@ where
                 }
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
                 let mut draft_text: Option<String> = None;
+                let mut fallback_run_id: Option<String> = None;
                 let mut decision = None;
-                if let Ok(NativeArtifact::Answer(ans)) = comp.result
-                    && let Some(text) = ans.into_result().answer
-                {
-                    let digest = sha256_hex(text.as_bytes());
-                    if crate::answerloop::disqualified_answer_digests(&observed_slots)
-                        .contains(digest.as_str())
-                    {
+                if let Ok(NativeArtifact::Answer(ans)) = comp.result {
+                    let res = ans.into_result();
+                    fallback_run_id = Some(res.run_id);
+                    if let Some(text) = res.answer {
+                        let digest = sha256_hex(text.as_bytes());
+                        if crate::answerloop::disqualified_answer_digests(&observed_slots)
+                            .contains(digest.as_str())
+                        {
+                            decision = Some(SlotDecision::CandidateInvalid);
+                            reason = "draft_matches_disqualified_answer".into();
+                        } else if text == incumbent_draft {
+                            decision = Some(SlotDecision::CandidateInvalid);
+                            reason = "sharpen_identical_to_incumbent".into();
+                        } else {
+                            decision = Some(SlotDecision::CandidateValid);
+                            drafts.insert(slot_id, text.clone());
+                        }
+                        draft_text = Some(text);
+                    } else if exec == SlotExecution::Completed {
                         decision = Some(SlotDecision::CandidateInvalid);
-                        reason = "draft_matches_disqualified_answer".into();
-                    } else if text == incumbent_draft {
-                        decision = Some(SlotDecision::CandidateInvalid);
-                        reason = "sharpen_identical_to_incumbent".into();
-                    } else {
-                        decision = Some(SlotDecision::CandidateValid);
-                        drafts.insert(slot_id, text.clone());
                     }
-                    draft_text = Some(text);
                 } else if exec == SlotExecution::Completed {
                     decision = Some(SlotDecision::CandidateInvalid);
                 }
+                let observed_route = crate::solver::contract::observed_route_value(
+                    &comp.evidence.reported,
+                    fallback_run_id.as_deref(),
+                );
                 observed_slots.push(ObservedSlot {
                     id: slot_id,
                     slot_index,
@@ -1148,6 +1167,7 @@ where
                     "round": round,
                     "parent_slot_id": parent_slot_id,
                     "requested_route": route_summary(&inputs.sharpen_model),
+                    "observed_route": observed_route,
                     "execution": exec.as_str(),
                     "outcome": outcome.as_str(),
                     "decision": decision.map(SlotDecision::as_str),
@@ -1183,9 +1203,11 @@ where
                     words: inputs.words.clone(),
                     min_chars: inputs.min_chars,
                     max_chars: inputs.max_chars,
+                    history: inputs.history.clone(),
                     candidate_a,
                     candidate_b,
                     rubric: inputs.rubric.clone(),
+                    guidance: inputs.user_guidance.clone(),
                     core_guidance: inputs.core_guidance.clone(),
                     select_guidance: inputs.select_guidance.clone(),
                 })?);
@@ -1199,8 +1221,10 @@ where
                 if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                     calls_used = calls_used.saturating_add(1);
                 }
+                let mut fallback_run_id: Option<String> = None;
                 let (decision, reason, rationale, grades, inc_disq, chal_disq) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
+                        fallback_run_id = Some(sel.run_id);
                         let (dec, rsn) = presentation_order.resolve_verdict(
                             SelectVerdict {
                                 choice: sel.choice,
@@ -1256,6 +1280,10 @@ where
                         }
                     }
                 };
+                let observed_route = crate::solver::contract::observed_route_value(
+                    &comp.evidence.reported,
+                    fallback_run_id.as_deref(),
+                );
                 observed_slots.push(ObservedSlot {
                     id: slot_id,
                     slot_index,
@@ -1281,6 +1309,7 @@ where
                     "challenger_slot_id": challenger_slot_id,
                     "presentation_order": presentation_order.as_str(),
                     "requested_route": route_summary(&inputs.select_model),
+                    "observed_route": observed_route,
                     "execution": exec.as_str(),
                     "outcome": outcome.as_str(),
                     "decision": decision.map(SlotDecision::as_str),
@@ -1331,9 +1360,11 @@ where
                 words: inputs.words.clone(),
                 min_chars: inputs.min_chars,
                 max_chars: inputs.max_chars,
+                history: inputs.history.clone(),
                 candidate_a,
                 candidate_b,
                 rubric: inputs.rubric.clone(),
+                guidance: inputs.user_guidance.clone(),
                 core_guidance: inputs.core_guidance.clone(),
                 select_guidance: inputs.select_guidance.clone(),
             })?);
@@ -1345,6 +1376,10 @@ where
             }
             simulated_local_comparison = match comp.result {
                 Ok(NativeArtifact::Select(sel)) => {
+                    let observed_route = crate::solver::contract::observed_route_value(
+                        &comp.evidence.reported,
+                        Some(&sel.run_id),
+                    );
                     let (dec, rsn) = order.resolve_verdict(
                         SelectVerdict {
                             choice: sel.choice,
@@ -1371,6 +1406,7 @@ where
                         "official_grade": false,
                         "historical_payload_status": inputs.payload_status.as_str(),
                         "presentation_order": order.as_str(),
+                        "observed_route": observed_route,
                         "preferred": preferred,
                         "decision": dec.as_str(),
                         "reason_code": rsn,
@@ -1381,14 +1417,21 @@ where
                         "rationale": sel.rationale,
                     })
                 }
-                _ => json!({
-                    "official_grade": false,
-                    "historical_payload_status": inputs.payload_status.as_str(),
-                    "presentation_order": order.as_str(),
-                    "preferred": "undecided",
-                    "execution": exec.as_str(),
-                    "reason_code": comp.evidence.reason_code.as_str(),
-                }),
+                _ => {
+                    let observed_route = crate::solver::contract::observed_route_value(
+                        &comp.evidence.reported,
+                        None,
+                    );
+                    json!({
+                        "official_grade": false,
+                        "historical_payload_status": inputs.payload_status.as_str(),
+                        "presentation_order": order.as_str(),
+                        "observed_route": observed_route,
+                        "preferred": "undecided",
+                        "execution": exec.as_str(),
+                        "reason_code": comp.evidence.reason_code.as_str(),
+                    })
+                }
             };
         }
     }
@@ -1539,7 +1582,7 @@ mod tests {
                 "min_chars": 10,
                 "max_chars": 500,
                 "words": ["state", "journal"],
-                "history": [],
+                "history": ["Prior epoch state and journal entry."],
                 "core_guidance": "stripped",
                 "guidance": "stripped"
             }
@@ -1648,7 +1691,7 @@ mod tests {
                 "min_chars": 10,
                 "max_chars": 500,
                 "words": ["state", "journal"],
-                "history": [],
+                "history": ["Prior epoch state and journal entry."],
                 "core_guidance": "Historical native core guidance.",
                 "guidance": "Historical native user guidance."
             }
@@ -1688,6 +1731,7 @@ mod tests {
                 outcome: NativeOutcome::Captured,
                 reason_code: NativeReasonCode::Captured,
                 grade_failure: None,
+                process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: Some(now()),
                 inference_spawned_at: Some(now()),
@@ -1722,6 +1766,7 @@ mod tests {
                 outcome: NativeOutcome::Captured,
                 reason_code: NativeReasonCode::Captured,
                 grade_failure: None,
+                process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: Some(now()),
                 inference_spawned_at: Some(now()),
@@ -1839,7 +1884,15 @@ mod tests {
                         sharpen_calls += 1;
                         fake_ok_answer("Simulated sharpened state and journal explanation.")
                     }
-                    NativeRequest::Select(_) => {
+                    NativeRequest::Select(sel_task) => {
+                        assert_eq!(
+                            sel_task.request().history,
+                            vec!["Prior epoch state and journal entry."]
+                        );
+                        assert_eq!(
+                            sel_task.request().guidance,
+                            "Historical loop user guidance."
+                        );
                         select_calls += 1;
                         fake_ok_select(SelectChoice::A)
                     }
@@ -1855,7 +1908,16 @@ mod tests {
         assert_eq!(select_calls, 3); // pitch compare + sharpen compare + blind comparison vs historical submitted
         assert_eq!(res["stop_reason"], "plan_completed");
         assert_eq!(res["simulated_local_comparison"]["official_grade"], false);
+        assert!(res["simulated_local_comparison"]["observed_route"].is_object());
         let report_path = PathBuf::from(res["report_path"].as_str().unwrap());
+        let report_json: Value =
+            serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        for slot in report_json["slots"].as_array().unwrap() {
+            let obs = &slot["observed_route"];
+            assert!(obs.is_object(), "slot missing observed_route: {slot}");
+            assert!(obs["model"].is_null(), "never echo requested model: {obs}");
+            assert_eq!(obs["run_id"].as_str(), Some("sim-run"));
+        }
         assert!(report_path.is_file());
         #[cfg(unix)]
         {
@@ -2605,6 +2667,7 @@ mod tests {
                             outcome: NativeOutcome::Captured,
                             reason_code: NativeReasonCode::Captured,
                             grade_failure: None,
+                            process_failure: None,
                             collected_at: Some(now()),
                             preflight_started_at: Some(now()),
                             inference_spawned_at: Some(now()),

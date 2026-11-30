@@ -187,10 +187,8 @@ pub(crate) fn encode_select_evidence(verdict: SelectVerdict, rationale: &str) ->
     .to_string()
 }
 
-/// Extract typed `rubric_verdict` metadata from a persisted `select_rationale` material.
-/// Requires the explicit schema tag and validated field types/ranges so legacy prose
-/// that happens to be JSON is never misclassified as a typed verdict.
-pub(crate) fn decode_select_verdict(raw: &str) -> Option<serde_json::Value> {
+/// Decode a persisted `select_rationale` payload into its typed `SelectVerdict`.
+pub(crate) fn decode_select_verdict_typed(raw: &str) -> Option<SelectVerdict> {
     let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = parsed.as_object()?;
     if obj.get("schema").and_then(serde_json::Value::as_str) != Some(SELECT_VERDICT_SCHEMA) {
@@ -199,17 +197,33 @@ pub(crate) fn decode_select_verdict(raw: &str) -> Option<serde_json::Value> {
     let choice: SelectChoice = serde_json::from_value(obj.get("choice")?.clone()).ok()?;
     let reason_code: SelectReasonCode =
         serde_json::from_value(obj.get("reason_code")?.clone()).ok()?;
-    let grade_a = obj.get("grade_a")?.as_u64().filter(|g| *g <= 3)?;
-    let grade_b = obj.get("grade_b")?.as_u64().filter(|g| *g <= 3)?;
+    let grade_a = u8::try_from(obj.get("grade_a")?.as_u64().filter(|g| *g <= 3)?).ok()?;
+    let grade_b = u8::try_from(obj.get("grade_b")?.as_u64().filter(|g| *g <= 3)?).ok()?;
     let preserves_rules_a = obj.get("preserves_rules_a")?.as_bool()?;
     let preserves_rules_b = obj.get("preserves_rules_b")?.as_bool()?;
+    let _rationale = obj.get("rationale")?.as_str()?;
+    Some(SelectVerdict {
+        choice,
+        reason_code,
+        grade_a,
+        grade_b,
+        preserves_rules_a,
+        preserves_rules_b,
+    })
+}
+
+/// Extract typed `rubric_verdict` metadata from a persisted `select_rationale` material.
+/// Requires the explicit schema tag and validated field types/ranges so legacy prose
+/// that happens to be JSON is never misclassified as a typed verdict.
+pub(crate) fn decode_select_verdict(raw: &str) -> Option<serde_json::Value> {
+    let v = decode_select_verdict_typed(raw)?;
     Some(serde_json::json!({
-        "choice": choice,
-        "reason_code": reason_code,
-        "grade_a": grade_a,
-        "grade_b": grade_b,
-        "preserves_rules_a": preserves_rules_a,
-        "preserves_rules_b": preserves_rules_b,
+        "choice": v.choice,
+        "reason_code": v.reason_code,
+        "grade_a": v.grade_a,
+        "grade_b": v.grade_b,
+        "preserves_rules_a": v.preserves_rules_a,
+        "preserves_rules_b": v.preserves_rules_b,
     }))
 }
 

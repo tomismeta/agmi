@@ -414,6 +414,36 @@ class HermesContract(unittest.TestCase):
                 self.assert_prelaunch_refusal(result, 78)
                 self.assertEqual(events, [])
 
+    def test_hermes_bootstrap_reexec_preserves_stdin_and_failure_refuses_cleanly(self):
+        orig_bootstrap = (self.native / 'hermes_bootstrap.py').read_text()
+        marker = self.root / 'reexec-once'
+        try:
+            # Simulate hermes_cli/venv_sync.py calling os.execv() inside hermes_bootstrap
+            # before main() reads stdin. Re-exec'd child must still receive full JSON stdin.
+            (self.native / 'hermes_bootstrap.py').write_text(
+                f"import os, sys\nfrom pathlib import Path\nfrom fixture_support import record\n"
+                f"marker = Path({str(marker)!r})\n"
+                f"if not marker.exists():\n"
+                f"    marker.write_text('1')\n"
+                f"    record('reexec')\n"
+                f"    os.execv(sys.executable, [sys.executable, '-I', '-c', open({str(REPO / 'adapters/hermes.py')!r}).read(), sys.argv[1]])\n"
+                f"record('bootstrap')\n"
+            )
+            result, events = self.invoke()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['output'], FINAL)
+            self.assertEqual([e['event'] for e in events[:2]], ['reexec', 'bootstrap'])
+            # Failure inside hermes_bootstrap BEFORE stdin is read still emits typed refusal JSON.
+            (self.native / 'hermes_bootstrap.py').write_text(
+                "raise RuntimeError('bootstrap-secret-canary')\n"
+            )
+            bad, _ = self.invoke()
+            self.assert_prelaunch_refusal(bad, 78)
+            self.assertNotIn(b'bootstrap-secret-canary', bad.stdout)
+            self.assertNotIn(b'bootstrap-secret-canary', bad.stderr)
+        finally:
+            (self.native / 'hermes_bootstrap.py').write_text(orig_bootstrap)
+
     def test_auth_and_route_checks_precede_agent_creation(self):
         for source in ('hermes-auth-store', 'manual:device_code', 'device_code'):
             with self.subTest(source=source):

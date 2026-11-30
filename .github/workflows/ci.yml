@@ -51,11 +51,9 @@ jobs:
             printf '%s  %s\n' "$digest" "$output" | sha256sum --strict --check
             chmod 0755 "$output"
           }
-          # Reproducible test inputs, not runtime version requirements.
+          # Reproducible test inputs for packaged omp acceptance (19.0.1 version-floor refusal, 19.3.0 full suite).
           fetch_omp 19.0.1 6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415
           fetch_omp 19.3.0 426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96
-          python3 tests/omp_native_smoke.py --omp "$omp_dir/omp-19.0.1"
-          python3 tests/omp_native_smoke.py --omp "$omp_dir/omp-19.3.0"
       - name: Behavior tests
         run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
       - name: Lints
@@ -265,9 +263,9 @@ jobs:
               install -m 0755 /input/omp/omp-19.0.1 /usr/local/libexec/agmi-omp/omp-19.0.1
               install -m 0755 /input/omp/omp-19.3.0 /usr/local/libexec/agmi-omp/omp-19.3.0
               runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /usr/local/libexec/agmi-omp/omp-19.0.1
+                python3 -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /usr/local/libexec/agmi-omp/omp-19.3.0
               runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.0.1
+                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.0.1 --expect-unsupported
               runuser -u agmi-systemd-fixture -- \
                 python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.3.0
               runuser -u agmi-systemd-fixture -- \

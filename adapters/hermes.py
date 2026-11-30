@@ -98,11 +98,6 @@ def validate_turn(agent, result, invocation_id, prompt, output):
 
 def main():
     global STARTED, PRELAUNCH_CODE, REPORTED, REQUESTED_RUN_ID
-    payload = json.load(sys.stdin)
-    invocation_id = identifier(payload.get("invocation_id"))
-    if invocation_id is None:
-        raise RuntimeError("missing native invocation identity")
-    REQUESTED_RUN_ID = invocation_id
     tree = ast.parse(sys.argv[1])
     roots = []
     for node in ast.walk(tree):
@@ -119,9 +114,17 @@ def main():
         raise RuntimeError("unsupported Hermes launcher bootstrap")
     sys.path.insert(0, roots[0])
     logging.disable(logging.CRITICAL)
-    # Keep third-party diagnostics out of the sole machine-readable result.
+    # Bootstrap Hermes BEFORE draining stdin so any venv re-exec (os.execv)
+    # inside hermes_bootstrap preserves the unread request payload on stdin.
     with contextlib.redirect_stdout(sys.stderr):
         import hermes_bootstrap  # noqa: F401
+    payload = json.load(sys.stdin)
+    invocation_id = identifier(payload.get("invocation_id"))
+    if invocation_id is None:
+        raise RuntimeError("missing native invocation identity")
+    REQUESTED_RUN_ID = invocation_id
+    # Keep third-party diagnostics out of the sole machine-readable result.
+    with contextlib.redirect_stdout(sys.stderr):
         from hermes_cli.runtime_provider import resolve_runtime_provider
         from run_agent import AIAgent
         from hermes_state import SessionDB
@@ -274,7 +277,15 @@ if __name__ == "__main__":
             elif isinstance(error, (asyncio.CancelledError, KeyboardInterrupt)):
                 kind = "cancelled"
             print(json.dumps({"ok": False, **REPORTED, "error": {"kind": kind}}))
-        elif REQUESTED_RUN_ID is not None:
+        elif REQUESTED_RUN_ID is None:
+            # Best-effort recovery of invocation_id when prelaunch fails before stdin is read.
+            try:
+                raw = json.load(sys.stdin)
+                if isinstance(raw, dict):
+                    REQUESTED_RUN_ID = identifier(raw.get("invocation_id"))
+            except Exception:
+                pass
+        if not STARTED and REQUESTED_RUN_ID is not None:
             print(json.dumps({"ok": False, "status": "error", "runId": REQUESTED_RUN_ID,
                               "error": {"kind": "hermes_refused_before_call"}}))
         raise SystemExit(1 if STARTED else PRELAUNCH_CODE)

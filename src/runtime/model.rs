@@ -314,7 +314,12 @@ impl ModelSlot {
                 }
             },
             Stage::Running { result, .. } => match result.try_recv() {
-                Ok(received) => Some(received.finish()),
+                Ok(received) => {
+                    // Disarm Drop's task.abort() so bounded omp::cleanup (<= 250 ms EOF grace)
+                    // finishes naturally instead of SIGKILLing omp on every normal completion.
+                    work.stage = Stage::Admitting;
+                    Some(received.finish())
+                }
                 Err(oneshot::error::TryRecvError::Empty) => None,
                 Err(oneshot::error::TryRecvError::Closed) => {
                     Some(Self::interrupted(work, true, None))
@@ -373,11 +378,13 @@ impl ModelSlot {
             return Ok(());
         }
         let stamp = host.admission_stamp(kind)?;
-        let deadline = work
-            .pending
-            .as_ref()
-            .expect("pending model launch")
-            .execution_deadline();
+        let pending = work.pending.as_ref().expect("pending model launch");
+        if !pending.omp_session_healthy() {
+            drop(lane);
+            drop(account);
+            return self.retire(host, &key, "native_process_failed");
+        }
+        let deadline = pending.execution_deadline();
         if !host.store.admit_model_launch(
             &host.config,
             &account,
@@ -408,7 +415,12 @@ impl ModelSlot {
         work.stage = Stage::Admitting;
         let current = Self::final_start_current(host, &work, &observation);
         if !matches!(current, Ok(true)) || Self::pending_expired(&work) {
-            Self::finish_not_started(host, &work, "model_launch_no_longer_current")?;
+            if work.pending.as_ref().is_some_and(PendingLaunch::is_omp) {
+                let _ = work.pending.take();
+                Self::capture(host, &work, Self::interrupted(&work, true, None))?;
+            } else {
+                Self::finish_not_started(host, &work, "model_launch_no_longer_current")?;
+            }
             current?;
             return Ok(());
         }
@@ -425,8 +437,7 @@ impl ModelSlot {
                 let (sender, result) = oneshot::channel();
                 let wake = Arc::clone(&host.wake);
                 let task = tokio::spawn(async move {
-                    let _ = sender.send(flight.receive().await);
-                    wake.notify_one();
+                    flight.receive_into(sender, &wake).await;
                 });
                 work.stage = Stage::Running { task, result };
                 self.work = Some(work);
@@ -517,6 +528,7 @@ impl ModelSlot {
                 },
                 reason_code: NativeReasonCode::Interrupted,
                 grade_failure: None,
+                process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: work.preflight_started_at,
                 inference_spawned_at: work.inference_spawned_at,
@@ -597,8 +609,15 @@ impl ModelSlot {
         host: &mut HostContext,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
-        // Drain any published completion without advancing pending work.
-        self.collect(host)?;
+        // Drain non-Running completions without advancing pending work; for Running,
+        // abort and await the task before draining any published terminal so cancel()
+        // never detaches an active omp cleanup process.
+        if !matches!(
+            self.work.as_ref().map(|w| &w.stage),
+            Some(Stage::Running { .. })
+        ) {
+            self.collect(host)?;
+        }
         let Some(mut work) = self.work.take() else {
             return Ok(());
         };

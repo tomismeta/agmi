@@ -783,16 +783,17 @@ impl Store {
             Self::validate_operation_binding_in(&tx, binding)?,
             "answerloop operation binding changed"
         );
-        let (stage_raw, execution_raw, launch_at, challenger_slot_id): (
+        let (stage_raw, execution_raw, launch_at, challenger_slot_id, presentation_order): (
             String,
             String,
             Option<i64>,
             Option<i64>,
+            Option<String>,
         ) = tx.query_row(
-            "SELECT stage,execution,launch_at,challenger_slot_id FROM answerloop_slot
+            "SELECT stage,execution,launch_at,challenger_slot_id,presentation_order FROM answerloop_slot
              WHERE id=?1 AND operation_id=?2",
             params![outcome.slot_id, binding.operation_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         ensure!(
             execution_raw == "reserved",
@@ -842,6 +843,35 @@ impl Store {
                             && outcome.reason_code
                                 == crate::answerloop::INCUMBENT_DISQUALIFIED_REASON),
                         "completed captured select requires keep_incumbent, promote_challenger, or incumbent_disqualified no_decision"
+                    );
+                    let raw = outcome.select_rationale.context(
+                        "completed captured select requires structured select_rationale",
+                    )?;
+                    let verdict = crate::answerloop::decode_select_verdict_typed(raw).context(
+                        "completed captured select requires canonical select verdict JSON",
+                    )?;
+                    let order = presentation_order
+                        .as_deref()
+                        .and_then(PresentationOrder::parse)
+                        .context("completed captured select missing presentation_order")?;
+                    let require_strict_upgrade: bool = match challenger_slot_id {
+                        Some(chal_id) => tx
+                            .query_row(
+                                "SELECT stage='sharpen' FROM answerloop_slot
+                                 WHERE id=?1 AND operation_id=?2",
+                                params![chal_id, binding.operation_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    let (expected_decision, expected_reason) =
+                        order.resolve_verdict(verdict, require_strict_upgrade);
+                    ensure!(
+                        outcome.decision == Some(expected_decision)
+                            && outcome.reason_code == expected_reason,
+                        "completed captured select decision/reason disagrees with select_rationale verdict"
                     );
                 }
                 if outcome.decision == Some(SlotDecision::PromoteChallenger) {
@@ -1505,6 +1535,14 @@ impl Store {
         db: &Connection,
         operation_id: i64,
     ) -> Result<Vec<ObservedSlot>> {
+        let run_active: bool = db
+            .query_row(
+                "SELECT status='active' FROM answerloop_run WHERE operation_id=?1",
+                [operation_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         let mut stmt = db.prepare(
             "SELECT s.id,s.slot_index,s.stage,s.round,s.parent_slot_id,s.incumbent_slot_id,
                     s.challenger_slot_id,s.launch_at,s.execution,s.outcome,s.decision,s.reason_code,
@@ -1534,18 +1572,37 @@ impl Store {
             let answer_digest: Option<String> = r.get(12)?;
             let presentation_order: Option<String> = r.get(13)?;
             let select_material: Option<String> = r.get(14)?;
-            let (mut incumbent_disqualified, mut challenger_disqualified) = match (
-                stage,
-                presentation_order
-                    .as_deref()
-                    .and_then(PresentationOrder::parse),
-                select_material.as_deref(),
-            ) {
-                (Stage::Select, Some(order), Some(raw)) => {
+            let (mut incumbent_disqualified, mut challenger_disqualified) = if stage
+                == Stage::Select
+                && execution == SlotExecution::Completed
+                && outcome == SlotOutcome::Captured
+            {
+                if run_active {
+                    let order = presentation_order
+                        .as_deref()
+                        .and_then(PresentationOrder::parse)
+                        .context("active select slot missing presentation_order")?;
+                    let raw = select_material
+                        .as_deref()
+                        .context("active select slot missing select_rationale evidence")?;
                     crate::answerloop::decode_select_rule_disqualifications(raw, order)
-                        .unwrap_or((false, false))
+                        .context("active select slot has malformed select_rationale evidence")?
+                } else {
+                    match (
+                        presentation_order
+                            .as_deref()
+                            .and_then(PresentationOrder::parse),
+                        select_material.as_deref(),
+                    ) {
+                        (Some(order), Some(raw)) => {
+                            crate::answerloop::decode_select_rule_disqualifications(raw, order)
+                                .unwrap_or((false, false))
+                        }
+                        _ => (false, false),
+                    }
                 }
-                _ => (false, false),
+            } else {
+                (false, false)
             };
             if reason_code.as_deref() == Some(crate::answerloop::INCUMBENT_DISQUALIFIED_REASON) {
                 incumbent_disqualified = true;
