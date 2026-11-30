@@ -969,6 +969,15 @@ export default async function (pi: ExtensionAPI) {
         requireThat(remaining > 0, "native_deadline");
         const requestController = controller = new AbortController();
         const signal = requestController.signal;
+        const failRequest = (failure: Failure): never => {
+          requestFailure ??= failure;
+          requestController.abort();
+          throw requestFailure;
+        };
+        activeRequestFailure = (failure: Failure) => {
+          requestFailure ??= failure;
+          requestController.abort();
+        };
         timer = setTimeout(() => requestController.abort(), remaining);
         // Independent Context: native history, hooks, rules and outer prompts never enter this object.
         const user = JSON.stringify({ kind: request.kind, request });
@@ -980,7 +989,13 @@ export default async function (pi: ExtensionAPI) {
         if (!stockGo) {
           pi.appendEntry("agmi_omp_dispatch_v1", binding);
         }
-        const stream = streamSimple(model, context, {
+        // OpenCode Go anthropic-messages always authenticates via x-api-key, never
+        // Anthropic OAuth; clear models.yml's implicit isOAuth default so omp does
+        // not emit Claude Code OAuth headers/betas or fallback-credit headers.
+        const streamModel = stockGo && model.api === "anthropic-messages"
+          ? ({ ...model, isOAuth: false } as Model)
+          : model;
+        const stream = streamSimple(streamModel, context, {
           ...options,
           ...(stockGo || isResponsesApi(model.api) ? { transport: "sse" as const } : {}),
           apiKey: loopbackGo ? syntheticKey : ctx.modelRegistry.resolver(model, boot.invocation_id),
@@ -1041,8 +1056,7 @@ export default async function (pi: ExtensionAPI) {
               // Forward only the checked URL, immutable body and headers snapshot.
               outgoing = { method: "POST", body: serialized, headers, signal: effectiveSignal, redirect: "error" };
             } catch (e) {
-              requestFailure = e instanceof Failure ? e : new Failure("native_identity");
-              throw requestFailure;
+              failRequest(e instanceof Failure ? e : new Failure("native_identity"));
             }
             forwardedGoPost = true;
             requestModel = boot.model;
@@ -1059,8 +1073,7 @@ export default async function (pi: ExtensionAPI) {
               // Wire-boundary validation happens strictly on the serialized HTTP
               // POST in options.fetch; keep onPayload single-attempt latched.
               if (sawPayload) {
-                requestFailure = new Failure("native_effort");
-                throw requestFailure;
+                failRequest(new Failure("native_effort"));
               }
               sawPayload = true;
               return;
@@ -1069,8 +1082,7 @@ export default async function (pi: ExtensionAPI) {
             // Factory also forwards this hook from the shared completions
             // encoder. A rebuilt payload can silently negotiate a new effort.
             if (isChatCompletions(transport.api) && sawPayload) {
-              requestFailure = new Failure("native_effort");
-              throw requestFailure;
+              failRequest(new Failure("native_effort"));
             }
             sawPayload = true;
             const mode = transport.compat?.wireModelIdMode;
@@ -1082,12 +1094,10 @@ export default async function (pi: ExtensionAPI) {
             if (id === undefined) return;
             if (typeof id !== "string" || !sameModel(id, selectedWireModel, openrouter, false)
               || (requestModel !== undefined && requestModel !== id)) {
-              requestFailure = new Failure("native_identity");
-              throw requestFailure;
+              failRequest(new Failure("native_identity"));
             }
             if (toolEnabledModel(id, openrouter)) {
-              requestFailure = new Failure("native_tool_call");
-              throw requestFailure;
+              failRequest(new Failure("native_tool_call"));
             }
             requestModel = id;
           },
@@ -1154,6 +1164,7 @@ export default async function (pi: ExtensionAPI) {
         });
         let retained = 0;
         for await (const event of stream) {
+          if (requestFailure) throw requestFailure;
           requireThat(!signal.aborted, "native_deadline");
           requireThat(!final, "native_completion");
           requireThat(!event.type.startsWith("toolcall"), "native_tool_call");
@@ -1161,15 +1172,18 @@ export default async function (pi: ExtensionAPI) {
             retained += bytes(event.delta);
             requireThat(retained <= MAX_OUTPUT, "native_output_limit");
           }
-          if (event.type === "error") throw new Failure("native_stream");
+          if (event.type === "error") {
+            if (requestFailure) throw requestFailure;
+            throw new Failure("native_stream");
+          }
           if (event.type === "done") {
             final = event.message;
             requireThat(event.reason === "stop" && final.stopReason === "stop" && final.errorMessage == null,
               "native_completion");
           }
         }
-        requireThat(!signal.aborted && Date.now() < deadline, "native_deadline");
         if (requestFailure) throw requestFailure;
+        requireThat(!signal.aborted && Date.now() < deadline, "native_deadline");
         requireThat(!stockGo || forwardedGoPost, "native_identity");
         requireThat(!wireOverflow, "native_output_limit");
         requireThat(!wireMismatch && final && final.provider === boot.provider && final.model === boot.model
