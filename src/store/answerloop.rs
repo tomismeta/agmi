@@ -78,7 +78,7 @@ fn lp(digest: &mut Sha256, bytes: &[u8]) {
     digest.update(bytes);
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -218,6 +218,109 @@ fn retry_cooldown_deadline(
     };
     let delay = base.saturating_add(jitter).max(1).min(i64::MAX as u64) as i64;
     Ok(at.saturating_add(delay))
+}
+
+struct ActiveSelectCheck<'a> {
+    raw_rationale: Option<&'a str>,
+    material_digest: Option<&'a str>,
+    presentation_order: Option<&'a str>,
+    incumbent_slot_id: Option<i64>,
+    challenger_slot_id: Option<i64>,
+    require_strict_upgrade: bool,
+    recorded_decision: Option<SlotDecision>,
+    recorded_reason: Option<&'a str>,
+}
+
+fn validate_active_select_slot(check: ActiveSelectCheck<'_>) -> Result<(bool, bool)> {
+    ensure!(
+        check.incumbent_slot_id.is_some()
+            && check.challenger_slot_id.is_some()
+            && check.incumbent_slot_id != check.challenger_slot_id,
+        "completed captured select requires distinct incumbent and challenger slots"
+    );
+    let raw = check
+        .raw_rationale
+        .context("completed captured select requires structured select_rationale")?;
+    if let Some(expected_digest) = check.material_digest {
+        ensure!(
+            sha256_hex(raw.as_bytes()) == expected_digest,
+            "active select_rationale content digest mismatch"
+        );
+    }
+    let order = check
+        .presentation_order
+        .and_then(PresentationOrder::parse)
+        .context("completed captured select missing presentation_order")?;
+    let verdict = crate::answerloop::decode_select_verdict_typed(raw)
+        .context("completed captured select requires canonical select verdict JSON")?;
+    let (expected_decision, expected_reason) =
+        order.resolve_verdict(verdict, check.require_strict_upgrade);
+    ensure!(
+        check.recorded_decision == Some(expected_decision)
+            && check.recorded_reason == Some(expected_reason),
+        "completed captured select decision/reason disagrees with select_rationale verdict"
+    );
+    crate::answerloop::decode_select_rule_disqualifications(raw, order)
+        .context("completed captured select has malformed select_rationale evidence")
+}
+
+struct CandidateSlotRow {
+    stage_raw: String,
+    exec_raw: String,
+    outcome_raw: String,
+    decision_raw: Option<String>,
+    answer_digest: Option<String>,
+    draft_text: Option<String>,
+    draft_digest: Option<String>,
+}
+
+fn verify_active_candidate_slot_in(
+    tx: &rusqlite::Transaction<'_>,
+    operation_id: i64,
+    slot_id: i64,
+) -> Result<Stage> {
+    let row = tx.query_row(
+        "SELECT s.stage,s.execution,s.outcome,s.decision,s.answer_digest,
+                m.content_text,m.content_digest
+         FROM answerloop_slot s
+         LEFT JOIN answerloop_material m
+           ON m.id = s.output_material_id
+          AND m.operation_id = s.operation_id
+          AND m.role = 'draft_answer'
+         WHERE s.id=?1 AND s.operation_id=?2",
+        params![slot_id, operation_id],
+        |r| {
+            Ok(CandidateSlotRow {
+                stage_raw: r.get(0)?,
+                exec_raw: r.get(1)?,
+                outcome_raw: r.get(2)?,
+                decision_raw: r.get(3)?,
+                answer_digest: r.get(4)?,
+                draft_text: r.get(5)?,
+                draft_digest: r.get(6)?,
+            })
+        },
+    )?;
+    let stage = Stage::parse(&row.stage_raw).context("invalid candidate stage")?;
+    let digest = row
+        .answer_digest
+        .context("candidate slot missing answer_digest")?;
+    let text = row
+        .draft_text
+        .context("candidate slot missing draft_answer text")?;
+    let mat_digest = row
+        .draft_digest
+        .context("candidate slot missing draft_answer digest")?;
+    ensure!(
+        matches!(stage, Stage::Pitch | Stage::Sharpen)
+            && row.exec_raw == "completed"
+            && row.outcome_raw == "captured"
+            && row.decision_raw.as_deref() == Some("candidate_valid")
+            && digest == mat_digest
+            && sha256_hex(text.as_bytes()) == digest,
+        "select participant is not a verified captured candidate"
+    );
+    Ok(stage)
 }
 
 impl Store {
@@ -783,17 +886,35 @@ impl Store {
             Self::validate_operation_binding_in(&tx, binding)?,
             "answerloop operation binding changed"
         );
-        let (stage_raw, execution_raw, launch_at, challenger_slot_id, presentation_order): (
+        let (
+            stage_raw,
+            execution_raw,
+            launch_at,
+            select_incumbent_slot_id,
+            challenger_slot_id,
+            presentation_order,
+        ): (
             String,
             String,
+            Option<i64>,
             Option<i64>,
             Option<i64>,
             Option<String>,
         ) = tx.query_row(
-            "SELECT stage,execution,launch_at,challenger_slot_id,presentation_order FROM answerloop_slot
+            "SELECT stage,execution,launch_at,incumbent_slot_id,challenger_slot_id,presentation_order
+             FROM answerloop_slot
              WHERE id=?1 AND operation_id=?2",
             params![outcome.slot_id, binding.operation_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )?;
         ensure!(
             execution_raw == "reserved",
@@ -844,35 +965,23 @@ impl Store {
                                 == crate::answerloop::INCUMBENT_DISQUALIFIED_REASON),
                         "completed captured select requires keep_incumbent, promote_challenger, or incumbent_disqualified no_decision"
                     );
-                    let raw = outcome.select_rationale.context(
-                        "completed captured select requires structured select_rationale",
-                    )?;
-                    let verdict = crate::answerloop::decode_select_verdict_typed(raw).context(
-                        "completed captured select requires canonical select verdict JSON",
-                    )?;
-                    let order = presentation_order
-                        .as_deref()
-                        .and_then(PresentationOrder::parse)
-                        .context("completed captured select missing presentation_order")?;
-                    let require_strict_upgrade: bool = match challenger_slot_id {
-                        Some(chal_id) => tx
-                            .query_row(
-                                "SELECT stage='sharpen' FROM answerloop_slot
-                                 WHERE id=?1 AND operation_id=?2",
-                                params![chal_id, binding.operation_id],
-                                |r| r.get(0),
-                            )
-                            .optional()?
-                            .unwrap_or(false),
-                        None => false,
-                    };
-                    let (expected_decision, expected_reason) =
-                        order.resolve_verdict(verdict, require_strict_upgrade);
-                    ensure!(
-                        outcome.decision == Some(expected_decision)
-                            && outcome.reason_code == expected_reason,
-                        "completed captured select decision/reason disagrees with select_rationale verdict"
-                    );
+                    let inc_id = select_incumbent_slot_id
+                        .context("completed captured select missing incumbent_slot_id")?;
+                    let chal_id = challenger_slot_id
+                        .context("completed captured select missing challenger_slot_id")?;
+                    verify_active_candidate_slot_in(&tx, binding.operation_id, inc_id)?;
+                    let chal_stage =
+                        verify_active_candidate_slot_in(&tx, binding.operation_id, chal_id)?;
+                    validate_active_select_slot(ActiveSelectCheck {
+                        raw_rationale: outcome.select_rationale,
+                        material_digest: None,
+                        presentation_order: presentation_order.as_deref(),
+                        incumbent_slot_id: select_incumbent_slot_id,
+                        challenger_slot_id,
+                        require_strict_upgrade: chal_stage == Stage::Sharpen,
+                        recorded_decision: outcome.decision,
+                        recorded_reason: Some(outcome.reason_code),
+                    })?;
                 }
                 if outcome.decision == Some(SlotDecision::PromoteChallenger) {
                     ensure!(
@@ -1546,20 +1655,33 @@ impl Store {
         let mut stmt = db.prepare(
             "SELECT s.id,s.slot_index,s.stage,s.round,s.parent_slot_id,s.incumbent_slot_id,
                     s.challenger_slot_id,s.launch_at,s.execution,s.outcome,s.decision,s.reason_code,
-                    s.answer_digest,s.presentation_order,m.content_text
+                    s.answer_digest,s.presentation_order,
+                    ms.content_text,ms.content_digest,
+                    md.content_text,md.content_digest
              FROM answerloop_slot s
-             LEFT JOIN answerloop_material m
-               ON m.id = s.output_material_id
-              AND m.operation_id = s.operation_id
-              AND m.role = 'select_rationale'
+             LEFT JOIN answerloop_material ms
+               ON ms.id = s.output_material_id
+              AND ms.operation_id = s.operation_id
+              AND ms.role = 'select_rationale'
+             LEFT JOIN answerloop_material md
+               ON md.id = s.output_material_id
+              AND md.operation_id = s.operation_id
+              AND md.role = 'draft_answer'
              WHERE s.operation_id=?1
              ORDER BY s.slot_index ASC",
         )?;
-        let mut out = Vec::new();
+        let mut out: Vec<ObservedSlot> = Vec::new();
         let mut rows = stmt.query([operation_id])?;
         while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let slot_index = u32::try_from(r.get::<_, i64>(1)?)?;
             let stage = Stage::parse(r.get_ref(2)?.as_str()?)
                 .context("invalid answerloop stage in store")?;
+            let round = u32::try_from(r.get::<_, i64>(3)?)?;
+            let parent_slot_id: Option<i64> = r.get(4)?;
+            let incumbent_slot_id: Option<i64> = r.get(5)?;
+            let challenger_slot_id: Option<i64> = r.get(6)?;
+            let launch_at: Option<i64> = r.get(7)?;
             let execution = SlotExecution::parse(r.get_ref(8)?.as_str()?)
                 .context("invalid answerloop execution in store")?;
             let outcome = SlotOutcome::parse(r.get_ref(9)?.as_str()?)
@@ -1572,38 +1694,83 @@ impl Store {
             let answer_digest: Option<String> = r.get(12)?;
             let presentation_order: Option<String> = r.get(13)?;
             let select_material: Option<String> = r.get(14)?;
-            let (mut incumbent_disqualified, mut challenger_disqualified) = if stage
-                == Stage::Select
+            let select_material_digest: Option<String> = r.get(15)?;
+            let draft_material: Option<String> = r.get(16)?;
+            let draft_material_digest: Option<String> = r.get(17)?;
+            if run_active
+                && matches!(stage, Stage::Pitch | Stage::Sharpen)
                 && execution == SlotExecution::Completed
                 && outcome == SlotOutcome::Captured
+                && decision == Some(SlotDecision::CandidateValid)
             {
-                if run_active {
-                    let order = presentation_order
-                        .as_deref()
-                        .and_then(PresentationOrder::parse)
-                        .context("active select slot missing presentation_order")?;
-                    let raw = select_material
-                        .as_deref()
-                        .context("active select slot missing select_rationale evidence")?;
-                    crate::answerloop::decode_select_rule_disqualifications(raw, order)
-                        .context("active select slot has malformed select_rationale evidence")?
-                } else {
-                    match (
-                        presentation_order
+                let digest = answer_digest
+                    .as_deref()
+                    .context("active candidate slot missing answer_digest")?;
+                let text = draft_material
+                    .as_deref()
+                    .context("active candidate slot missing draft_answer text")?;
+                let mat_digest = draft_material_digest
+                    .as_deref()
+                    .context("active candidate slot missing draft_answer digest")?;
+                ensure!(
+                    digest == mat_digest && sha256_hex(text.as_bytes()) == digest,
+                    "active candidate draft digest mismatch"
+                );
+            }
+            let (mut incumbent_disqualified, mut challenger_disqualified) =
+                if stage == Stage::Select
+                    && execution == SlotExecution::Completed
+                    && outcome == SlotOutcome::Captured
+                {
+                    if run_active {
+                        let find_candidate = |target_id: Option<i64>| -> Result<&ObservedSlot> {
+                            let target = target_id
+                                .context("active select slot missing participant slot id")?;
+                            let slot = out.iter().find(|s| s.id == target).context(
+                                "active select references unknown or non-prior participant",
+                            )?;
+                            ensure!(
+                                matches!(slot.stage, Stage::Pitch | Stage::Sharpen)
+                                    && slot.execution == SlotExecution::Completed
+                                    && slot.outcome == SlotOutcome::Captured
+                                    && slot.decision == Some(SlotDecision::CandidateValid)
+                                    && slot.answer_digest.is_some(),
+                                "active select participant is not a verified valid candidate"
+                            );
+                            Ok(slot)
+                        };
+                        let _inc = find_candidate(incumbent_slot_id)?;
+                        let chal = find_candidate(challenger_slot_id)?;
+                        let mat_digest = select_material_digest
                             .as_deref()
-                            .and_then(PresentationOrder::parse),
-                        select_material.as_deref(),
-                    ) {
-                        (Some(order), Some(raw)) => {
-                            crate::answerloop::decode_select_rule_disqualifications(raw, order)
-                                .unwrap_or((false, false))
+                            .context("active select slot missing select_rationale digest")?;
+                        validate_active_select_slot(ActiveSelectCheck {
+                            raw_rationale: select_material.as_deref(),
+                            material_digest: Some(mat_digest),
+                            presentation_order: presentation_order.as_deref(),
+                            incumbent_slot_id,
+                            challenger_slot_id,
+                            require_strict_upgrade: chal.stage == Stage::Sharpen,
+                            recorded_decision: decision,
+                            recorded_reason: reason_code.as_deref(),
+                        })?
+                    } else {
+                        match (
+                            presentation_order
+                                .as_deref()
+                                .and_then(PresentationOrder::parse),
+                            select_material.as_deref(),
+                        ) {
+                            (Some(order), Some(raw)) => {
+                                crate::answerloop::decode_select_rule_disqualifications(raw, order)
+                                    .unwrap_or((false, false))
+                            }
+                            _ => (false, false),
                         }
-                        _ => (false, false),
                     }
-                }
-            } else {
-                (false, false)
-            };
+                } else {
+                    (false, false)
+                };
             if reason_code.as_deref() == Some(crate::answerloop::INCUMBENT_DISQUALIFIED_REASON) {
                 incumbent_disqualified = true;
             }
@@ -1611,14 +1778,14 @@ impl Store {
                 challenger_disqualified = true;
             }
             out.push(ObservedSlot {
-                id: r.get(0)?,
-                slot_index: u32::try_from(r.get::<_, i64>(1)?)?,
+                id,
+                slot_index,
                 stage,
-                round: u32::try_from(r.get::<_, i64>(3)?)?,
-                parent_slot_id: r.get(4)?,
-                incumbent_slot_id: r.get(5)?,
-                challenger_slot_id: r.get(6)?,
-                launch_at: r.get(7)?,
+                round,
+                parent_slot_id,
+                incumbent_slot_id,
+                challenger_slot_id,
+                launch_at,
                 execution,
                 outcome,
                 decision,

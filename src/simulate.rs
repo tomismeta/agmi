@@ -972,6 +972,7 @@ where
             "outcome": "captured",
             "decision": "candidate_valid",
             "reason_code": "historical_submitted_seed",
+            "observed_route": Value::Null,
             "draft_digest": sha256_hex(submitted.as_bytes()),
             "draft_answer": submitted,
         }));
@@ -1976,6 +1977,14 @@ mod tests {
         assert_eq!(sub_pitch, 0);
         assert_eq!(sub_sharpen, 1);
         assert_eq!(sub_select, 1);
+        let sub_report_path = PathBuf::from(res_sub["report_path"].as_str().unwrap());
+        let sub_report: Value =
+            serde_json::from_slice(&std::fs::read(&sub_report_path).unwrap()).unwrap();
+        assert_eq!(sub_report["slots"][0]["stage"], "submitted_seed");
+        assert_eq!(
+            sub_report["slots"][0].get("observed_route"),
+            Some(&Value::Null)
+        );
         assert!(res_sub["simulated_local_comparison"].is_null());
 
         // 5. Production state.sqlite3 was NEVER modified!

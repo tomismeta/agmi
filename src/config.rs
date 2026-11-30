@@ -246,47 +246,51 @@ impl OmpConfig {
                 "invalid omp native path"
             );
         }
-        ensure!(
-            self.env.len() <= 64
-                && self.env.iter().all(|name| {
-                    let allowed_broker = matches!(
-                        name.as_str(),
-                        "OMP_AUTH_BROKER_URL" | "OMP_AUTH_BROKER_TOKEN" | "OMP_AUTH_BROKER_ACCOUNT"
-                    );
-                    let upper = name.to_ascii_uppercase();
-                    !name.is_empty()
-                        && name.len() <= 128
-                        && name.bytes().enumerate().all(|(index, b)| {
-                            b.is_ascii_alphabetic()
-                                || b == b'_'
-                                || (index > 0 && b.is_ascii_digit())
-                        })
-                        && !matches!(
-                            upper.as_str(),
-                            "HOME"
-                                | "PATH"
-                                | "LANG"
-                                | "TMPDIR"
-                                | "TMP"
-                                | "TEMP"
-                                | "SSL_CERT_FILE"
-                                | "SSL_CERT_DIR"
-                                | "CURL_CA_BUNDLE"
-                                | "SSLKEYLOGFILE"
-                                | "REQUESTS_CA_BUNDLE"
-                        )
-                        && !(upper.starts_with("LD_")
-                            || upper.starts_with("DYLD_")
-                            || upper.starts_with("NODE_")
-                            || upper.starts_with("BUN_")
-                            || upper.starts_with("XDG_")
-                            || upper.starts_with("AGMI_")
-                            || upper.ends_with("_PROXY")
-                            || (!allowed_broker
-                                && (upper.starts_with("PI_") || upper.starts_with("OMP_"))))
-                }),
-            "invalid omp environment inheritance"
-        );
+        ensure!(self.env.len() <= 64, "invalid omp environment inheritance");
+        for name in &self.env {
+            let upper = name.to_ascii_uppercase();
+            ensure!(
+                upper != "OMP_AUTH_BROKER_ACCOUNT",
+                "OMP_AUTH_BROKER_ACCOUNT is ignored by omp; use OMP_AUTH_BROKER_ACCOUNT_POOL_FILE or broker-side scoping"
+            );
+            let allowed_broker = matches!(
+                name.as_str(),
+                "OMP_AUTH_BROKER_URL"
+                    | "OMP_AUTH_BROKER_TOKEN"
+                    | "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE"
+            );
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= 128
+                    && name.bytes().enumerate().all(|(index, b)| {
+                        b.is_ascii_alphabetic() || b == b'_' || (index > 0 && b.is_ascii_digit())
+                    })
+                    && !matches!(
+                        upper.as_str(),
+                        "HOME"
+                            | "PATH"
+                            | "LANG"
+                            | "TMPDIR"
+                            | "TMP"
+                            | "TEMP"
+                            | "SSL_CERT_FILE"
+                            | "SSL_CERT_DIR"
+                            | "CURL_CA_BUNDLE"
+                            | "SSLKEYLOGFILE"
+                            | "REQUESTS_CA_BUNDLE"
+                    )
+                    && !(upper.starts_with("LD_")
+                        || upper.starts_with("DYLD_")
+                        || upper.starts_with("NODE_")
+                        || upper.starts_with("BUN_")
+                        || upper.starts_with("XDG_")
+                        || upper.starts_with("AGMI_")
+                        || upper.ends_with("_PROXY")
+                        || (!allowed_broker
+                            && (upper.starts_with("PI_") || upper.starts_with("OMP_")))),
+                "invalid omp environment inheritance"
+            );
+        }
         Ok(())
     }
 }
@@ -3480,6 +3484,8 @@ mod tests {
             "pi_config_files",
             "PI_AUTH_BROKER_URL",
             "OMP_PROFILE",
+            "OMP_AUTH_BROKER_ACCOUNT",
+            "omp_auth_broker_account",
             "OMP_AUTH_BROKER_CACHE_PATH",
             "omp_auth_broker_url",
         ] {
@@ -3493,12 +3499,24 @@ mod tests {
                 "{forbidden}"
             );
         }
+        let ignored_err = OmpConfig {
+            env: vec!["OMP_AUTH_BROKER_ACCOUNT".into()],
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            ignored_err
+                .to_string()
+                .contains("OMP_AUTH_BROKER_ACCOUNT_POOL_FILE"),
+            "{ignored_err}"
+        );
         OmpConfig {
             env: vec![
                 "OPENAI_API_KEY".into(),
                 "OMP_AUTH_BROKER_URL".into(),
                 "OMP_AUTH_BROKER_TOKEN".into(),
-                "OMP_AUTH_BROKER_ACCOUNT".into(),
+                "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE".into(),
             ],
             ..Default::default()
         }

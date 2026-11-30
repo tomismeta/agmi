@@ -739,7 +739,7 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
             "provider_discovery_cwd":{"type":["string","null"]},
             "env":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128,
                 "pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},
-                "constraint":"Case-insensitively blocks HOME, PATH, LANG, TMPDIR/TMP/TEMP, SSL_CERT_FILE, SSL_CERT_DIR, CURL_CA_BUNDLE, SSLKEYLOGFILE, REQUESTS_CA_BUNDLE, LD_*, DYLD_*, NODE_*, BUN_*, XDG_*, AGMI_*, *_PROXY, and all PI_*/OMP_* except exact case-sensitive OMP_AUTH_BROKER_URL, OMP_AUTH_BROKER_TOKEN, OMP_AUTH_BROKER_ACCOUNT. Every listed variable must be set and non-empty at launch."}
+                "constraint":"Case-insensitively blocks HOME, PATH, LANG, TMPDIR/TMP/TEMP, SSL_CERT_FILE, SSL_CERT_DIR, CURL_CA_BUNDLE, SSLKEYLOGFILE, REQUESTS_CA_BUNDLE, LD_*, DYLD_*, NODE_*, BUN_*, XDG_*, AGMI_*, *_PROXY, and all PI_*/OMP_* except exact case-sensitive OMP_AUTH_BROKER_URL, OMP_AUTH_BROKER_TOKEN, OMP_AUTH_BROKER_ACCOUNT_POOL_FILE (OMP_AUTH_BROKER_ACCOUNT is rejected because omp ignores it). Every listed variable must be set and non-empty at launch; OMP_AUTH_BROKER_ACCOUNT_POOL_FILE must name a private, owner-trusted, non-symlink JSON file."}
         });
         setting["not"] = json!({"type":"object","required":["profile","agent_dir"],
             "properties":{"profile":{"type":"string"},"agent_dir":{"type":"string"}}});

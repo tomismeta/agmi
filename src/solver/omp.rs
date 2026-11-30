@@ -7,41 +7,59 @@ use crate::config::OmpConfig;
 use EvidenceSource::{AdapterContract, NativeEnvelope};
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 const OVERLAY_YAML: &[u8] = b"retry:\n  enabled: false\n  modelFallback: false\nproviders:\n  cacheWarming: off\nstartup:\n  checkUpdate: false\nupdate:\n  auto: false\n";
-const INV: &str = "native_envelope_invalid";
-const UNSUP: &str = "native_api_unsupported";
-const PIPE: &str = "native_pipe_failed";
-const LIM: &str = "native_output_limit";
-const STREAM: &str = "native_stream_failed";
+const INVALID_ENVELOPE: &str = "native_envelope_invalid";
+const API_UNSUPPORTED: &str = "native_api_unsupported";
+const PIPE_FAILED: &str = "native_pipe_failed";
+const OUTPUT_LIMIT: &str = "native_output_limit";
+const STREAM_FAILED: &str = "native_stream_failed";
 
-fn nf(code: &'static str) -> anyhow::Error {
+const STDERR_OK: u8 = 0;
+const STDERR_OUTPUT_LIMIT: u8 = 1;
+const STDERR_PIPE_FAILED: u8 = 2;
+
+fn native_failure(code: &'static str) -> anyhow::Error {
     NativeFailure(code).into()
 }
-fn ns(code: &'static str) -> anyhow::Error {
+
+fn not_started(code: &'static str) -> anyhow::Error {
     SolverNotStarted(code).into()
 }
-fn check(ok: bool, code: &'static str) -> Result<()> {
-    if ok { Ok(()) } else { Err(nf(code)) }
+
+fn ensure_failure(ok: bool, code: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(native_failure(code))
+    }
 }
-fn str_of(v: &Value) -> Result<&str> {
-    v.as_str().ok_or_else(|| nf(INV))
+
+fn required_str(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .ok_or_else(|| native_failure(INVALID_ENVELOPE))
 }
-fn rep(v: &str, source: EvidenceSource) -> Option<Reported<String>> {
+
+fn reported_value(value: &str, source: EvidenceSource) -> Option<Reported<String>> {
     Some(Reported {
-        value: v.to_owned(),
+        value: value.to_owned(),
         source,
     })
 }
-async fn timed<T>(at: Instant, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+
+async fn within_deadline<T>(
+    at: Instant,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
     match timeout_at(at, fut).await {
         Ok(res) if Instant::now() < at => res,
-        _ => Err(nf("model_deadline_exceeded")),
+        _ => Err(native_failure("model_deadline_exceeded")),
     }
 }
 
@@ -50,14 +68,28 @@ pub(super) struct OmpSession {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr: Option<JoinHandle<Result<()>>>,
-    stderr_failed: Arc<AtomicBool>,
+    stderr_failure: Arc<AtomicU8>,
     dispatch_line: Vec<u8>,
 }
+
+fn check_stderr_flag(flag: &AtomicU8) -> Result<()> {
+    match flag.load(Ordering::Acquire) {
+        STDERR_OK => Ok(()),
+        STDERR_OUTPUT_LIMIT => Err(native_failure(OUTPUT_LIMIT)),
+        _ => Err(native_failure(PIPE_FAILED)),
+    }
+}
+
 impl OmpSession {
+    fn check_stderr_failure(&self) -> Result<()> {
+        check_stderr_flag(&self.stderr_failure)
+    }
+
     pub(super) fn is_healthy(&self) -> bool {
-        !self.stderr_failed.load(Ordering::Acquire)
+        self.stderr_failure.load(Ordering::Acquire) == STDERR_OK
             && matches!(self.child.exited_unreaped(), Ok(false))
     }
+
     pub(super) async fn stop_and_observe(&mut self) -> bool {
         self.stdin.take();
         let stopped = self.child.stop_and_observe().await;
@@ -66,20 +98,29 @@ impl OmpSession {
         }
         stopped
     }
-    async fn read_line(&mut self, limit: usize, eof: &'static str) -> Result<Vec<u8>> {
-        with_stderr(
+
+    async fn read_line(&mut self, limit: usize, eof_code: &'static str) -> Result<Vec<u8>> {
+        let line = with_stderr(
             &mut self.stderr,
-            read_bounded_line(&mut self.stdout, limit, eof),
+            read_bounded_line(&mut self.stdout, limit, eof_code),
         )
-        .await
+        .await?;
+        self.check_stderr_failure()?;
+        Ok(line)
     }
 }
+
 impl Drop for OmpSession {
     fn drop(&mut self) {
         if let Some(task) = self.stderr.take() {
             task.abort();
         }
     }
+}
+
+pub(super) enum DispatchOutcome {
+    Terminal(ReceivedTerminal),
+    ErrorFrame(&'static str),
 }
 
 pub(super) struct ReceivedTerminal {
@@ -89,6 +130,7 @@ pub(super) struct ReceivedTerminal {
     invocation_id: String,
     reasoning: String,
 }
+
 impl ReceivedTerminal {
     pub(super) fn verify(
         self,
@@ -100,72 +142,90 @@ impl ReceivedTerminal {
     }
 
     fn verify_message(&self, reported: &mut NativeReportedEvidence) -> Result<String> {
-        reported.run_id = rep(&self.invocation_id, AdapterContract);
-        reported.reasoning_effort = rep(&self.reasoning, AdapterContract);
+        reported.run_id = reported_value(&self.invocation_id, AdapterContract);
+        reported.reasoning_effort = reported_value(&self.reasoning, AdapterContract);
         reported.model = None;
         let msg = &self.body["message"];
-        check(msg["role"].as_str() == Some("assistant"), INV)?;
-        let opt_id = |k: &str| match msg.get(k) {
+        ensure_failure(msg["role"].as_str() == Some("assistant"), INVALID_ENVELOPE)?;
+        let optional_id = |key: &str| match msg.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::String(v)) if safe_identifier(v) => Ok(rep(v, NativeEnvelope)),
-            _ => Err(nf(INV)),
-        };
-        reported.winner_provider = opt_id("upstreamProvider")?;
-        reported.winner_model = opt_id("upstreamModel")?;
-        let (msg_prov, msg_model) = (str_of(&msg["provider"])?, str_of(&msg["model"])?);
-        if msg_prov != self.provider || msg_model != self.model_id {
-            if safe_identifier(msg_prov) {
-                reported.provider = rep(msg_prov, NativeEnvelope);
+            Some(Value::String(val)) if safe_identifier(val) => {
+                Ok(reported_value(val, NativeEnvelope))
             }
-            return Err(nf("native_provenance_mismatch"));
+            _ => Err(native_failure(INVALID_ENVELOPE)),
+        };
+        reported.winner_provider = optional_id("upstreamProvider")?;
+        reported.winner_model = optional_id("upstreamModel")?;
+        let msg_provider = required_str(&msg["provider"])?;
+        let msg_model = required_str(&msg["model"])?;
+        if msg_provider != self.provider || msg_model != self.model_id {
+            if safe_identifier(msg_provider) {
+                reported.provider = reported_value(msg_provider, NativeEnvelope);
+            }
+            return Err(native_failure("native_provenance_mismatch"));
         }
-        reported.provider = rep(&self.provider, AdapterContract);
-        check(
+        reported.provider = reported_value(&self.provider, AdapterContract);
+        ensure_failure(
             matches!(msg.get("errorMessage"), None | Some(Value::Null)),
-            STREAM,
+            STREAM_FAILED,
         )?;
-        if let Some(d) = msg.get("stopDetails").filter(|v| !v.is_null()) {
-            check(
-                !matches!(str_of(&d["type"])?, "pause_turn" | "compaction"),
-                INV,
+        if let Some(details) = msg.get("stopDetails").filter(|v| !v.is_null()) {
+            ensure_failure(
+                !matches!(required_str(&details["type"])?, "pause_turn" | "compaction"),
+                INVALID_ENVELOPE,
             )?;
         }
         match msg["stopReason"].as_str() {
             Some("stop") => extract_text(msg),
-            Some("toolUse") => Err(nf(UNSUP)),
-            Some("aborted" | "error") => Err(nf(STREAM)),
-            _ => Err(nf(INV)),
+            Some("toolUse") => Err(native_failure(API_UNSUPPORTED)),
+            Some("aborted" | "error") => Err(native_failure(STREAM_FAILED)),
+            _ => Err(native_failure(INVALID_ENVELOPE)),
         }
     }
 }
 
+fn validate_broker_pool_file(path: &Path) -> Result<()> {
+    validate_trusted_regular_file(path)?;
+    let bytes = std::fs::read(path)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= 256 * 1024,
+        "invalid broker account pool file"
+    );
+    let text = std::str::from_utf8(&bytes)?;
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let parsed: Value = serde_json::from_str(trimmed)?;
+    ensure!(parsed.is_object(), "invalid broker account pool file");
+    Ok(())
+}
+
 pub(super) fn spawn(executable: &Path, scratch: &Path, route: &OmpConfig) -> Result<OmpSession> {
-    let setup = || ns("invalid_solver_setup");
-    let home = dirs::home_dir().ok_or_else(setup)?;
+    let invalid_setup = || not_started("invalid_solver_setup");
+    let home = dirs::home_dir().ok_or_else(invalid_setup)?;
     let cwd = route.provider_discovery_cwd.as_deref().unwrap_or(scratch);
     if !scratch.is_absolute() || !cwd.is_absolute() || route.validate().is_err() {
-        return Err(setup());
+        return Err(invalid_setup());
     }
     let tmp = scratch.join("tmp");
-    private_directory(&tmp).map_err(|_| setup())?;
+    private_directory(&tmp).map_err(|_| invalid_setup())?;
     let overlay = scratch.join("omp-overlay.yml");
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut f = opts.open(&overlay).map_err(|_| setup())?;
-    f.write_all(OVERLAY_YAML).map_err(|_| setup())?;
+    let mut file = opts.open(&overlay).map_err(|_| invalid_setup())?;
+    file.write_all(OVERLAY_YAML).map_err(|_| invalid_setup())?;
     #[cfg(unix)]
-    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
-        .map_err(|_| setup())?;
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
+        .map_err(|_| invalid_setup())?;
+
     let mut cmd = Command::new(executable);
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    let safe_path = sanitized_child_path(std::env::var_os("PATH").as_deref());
     cmd.args(["auth-gateway", "stdio"])
         .current_dir(cwd)
         .env_clear()
         .envs([
             ("HOME", home.as_os_str()),
-            ("PATH", &path),
+            ("PATH", safe_path.as_os_str()),
             ("TMPDIR", tmp.as_os_str()),
             ("PI_CONFIG_FILES", overlay.as_os_str()),
         ])
@@ -174,67 +234,75 @@ pub(super) fn spawn(executable: &Path, scratch: &Path, route: &OmpConfig) -> Res
         // Fail closed when a configured broker/provider var is missing or empty.
         let val = std::env::var_os(name)
             .filter(|v| !v.is_empty())
-            .ok_or_else(setup)?;
+            .ok_or_else(invalid_setup)?;
+        if name == "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE" {
+            validate_broker_pool_file(Path::new(&val)).map_err(|_| invalid_setup())?;
+        }
         cmd.env(name, val);
     }
     match &route.agent_dir {
-        Some(d) => cmd.env("PI_CODING_AGENT_DIR", d),
+        Some(dir) => cmd.env("PI_CODING_AGENT_DIR", dir),
         None => cmd.env("OMP_PROFILE", route.profile.as_deref().unwrap_or("default")),
     };
     let mut child = spawn_owned(cmd)?;
     Ok(OmpSession {
-        stdin: Some(child.child.stdin.take().ok_or_else(setup)?),
-        stdout: BufReader::new(child.child.stdout.take().ok_or_else(setup)?),
+        stdin: Some(child.child.stdin.take().ok_or_else(invalid_setup)?),
+        stdout: BufReader::new(child.child.stdout.take().ok_or_else(invalid_setup)?),
         child,
         stderr: None,
-        stderr_failed: Arc::new(AtomicBool::new(false)),
+        stderr_failure: Arc::new(AtomicU8::new(STDERR_OK)),
         dispatch_line: Vec::new(),
     })
 }
 
-async fn drain_stderr(mut reader: impl AsyncRead + Unpin, failed: Arc<AtomicBool>) -> Result<()> {
-    let (mut buf, mut total) = ([0u8; 8192], 0usize);
+async fn drain_stderr(mut reader: impl AsyncRead + Unpin, failure: Arc<AtomicU8>) -> Result<()> {
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
     loop {
-        let code = match reader.read(&mut buf).await {
+        let (flag, code) = match reader.read(&mut buf).await {
             Ok(0) => return Ok(()),
-            Ok(n)
-                if {
-                    total = total.saturating_add(n);
-                    total <= 256 * 1024
-                } =>
-            {
-                continue;
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if total <= 256 * 1024 {
+                    continue;
+                }
+                (STDERR_OUTPUT_LIMIT, OUTPUT_LIMIT)
             }
-            Ok(_) => LIM,
-            Err(_) => PIPE,
+            Err(_) => (STDERR_PIPE_FAILED, PIPE_FAILED),
         };
-        failed.store(true, Ordering::Release);
-        return Err(nf(code));
+        failure.store(flag, Ordering::Release);
+        return Err(native_failure(code));
     }
 }
 
 async fn write_line(stdin: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
-    stdin.write_all(bytes).await.map_err(|_| nf(PIPE))?;
-    stdin.flush().await.map_err(|_| nf(PIPE))
+    stdin
+        .write_all(bytes)
+        .await
+        .map_err(|_| native_failure(PIPE_FAILED))?;
+    stdin.flush().await.map_err(|_| native_failure(PIPE_FAILED))
 }
 
 async fn read_bounded_line(
     reader: &mut BufReader<ChildStdout>,
     limit: usize,
-    eof: &'static str,
+    eof_code: &'static str,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let buf = reader.fill_buf().await.map_err(|_| nf(PIPE))?;
+        let buf = reader
+            .fill_buf()
+            .await
+            .map_err(|_| native_failure(PIPE_FAILED))?;
         if buf.is_empty() {
-            check(!out.is_empty(), eof)?;
+            ensure_failure(!out.is_empty(), eof_code)?;
             return Ok(out);
         }
         let (chunk, done) = buf
             .iter()
             .position(|&b| b == b'\n')
             .map_or((buf, false), |i| (&buf[..i], true));
-        check(out.len().saturating_add(chunk.len()) <= limit, LIM)?;
+        ensure_failure(out.len().saturating_add(chunk.len()) <= limit, OUTPUT_LIMIT)?;
         out.extend_from_slice(chunk);
         let consumed = chunk.len() + usize::from(done);
         reader.consume(consumed);
@@ -255,10 +323,41 @@ async fn with_stderr<T, F: std::future::Future<Output = Result<T>>>(
             res = &mut fut => return res,
             res = async { stderr.as_mut().expect("guarded").await }, if stderr.is_some() => {
                 *stderr = None;
-                res.map_err(|_| nf("native_process_failed"))??;
+                res.map_err(|_| native_failure("native_process_failed"))??;
             }
         }
     }
+}
+
+fn openrouter_base_model<'a>(provider: &str, model_id: &'a str) -> Option<&'a str> {
+    if provider != "openrouter" {
+        return None;
+    }
+    for suffix in [":nitro", ":floor", ":exacto"] {
+        if let Some(base) = model_id.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return Some(base);
+        }
+    }
+    None
+}
+
+fn find_unique_catalog_model<'a>(
+    models: &'a [Value],
+    provider: &str,
+    target_id: &str,
+) -> Result<Option<&'a Value>> {
+    let mut hits = models.iter().filter(|m| {
+        m["provider"].as_str() == Some(provider) && m["id"].as_str() == Some(target_id)
+    });
+    let Some(entry) = hits.next() else {
+        return Ok(None);
+    };
+    if hits.next().is_some() {
+        return Err(not_started(API_UNSUPPORTED));
+    }
+    Ok(Some(entry))
 }
 
 fn qualify_catalog_model(
@@ -267,22 +366,34 @@ fn qualify_catalog_model(
     model_id: &str,
     reasoning: &str,
 ) -> Result<u64> {
-    let mut hits = models
-        .iter()
-        .filter(|m| m["provider"].as_str() == Some(provider) && m["id"].as_str() == Some(model_id));
-    let entry = hits.next().ok_or_else(|| ns("native_auth_unavailable"))?;
+    let entry = match find_unique_catalog_model(models, provider, model_id)? {
+        Some(entry) => entry,
+        None => {
+            if let Some(base_id) = openrouter_base_model(provider, model_id) {
+                find_unique_catalog_model(models, provider, base_id)?
+                    .ok_or_else(|| not_started("native_auth_unavailable"))?
+            } else if provider == "openrouter"
+                && let Some((base_id, _)) = model_id.rsplit_once(':')
+                && find_unique_catalog_model(models, provider, base_id)?.is_some()
+            {
+                return Err(not_started(API_UNSUPPORTED));
+            } else {
+                return Err(not_started("native_auth_unavailable"));
+            }
+        }
+    };
     let is_chat = matches!(entry.get("kind"), None | Some(Value::Null))
         || entry.get("kind").and_then(Value::as_str) == Some("chat");
-    if hits.next().is_some() || !is_chat {
-        return Err(ns(UNSUP));
+    if !is_chat {
+        return Err(not_started(API_UNSUPPORTED));
     }
     if reasoning != "off" {
-        let ok = entry["reasoning"].as_bool() == Some(true)
+        let supported = entry["reasoning"].as_bool() == Some(true)
             && entry["thinking"]["efforts"]
                 .as_array()
                 .is_some_and(|list| list.iter().any(|e| e.as_str() == Some(reasoning)));
-        if !ok {
-            return Err(ns(UNSUP));
+        if !supported {
+            return Err(not_started(API_UNSUPPORTED));
         }
     }
     let cap = (MAX_OUTPUT / 4) as u64;
@@ -302,38 +413,47 @@ pub(super) async fn preflight(
 ) -> Result<()> {
     let (provider, model_id) = model
         .omp_selection()
-        .map_err(|_| ns("invalid_solver_setup"))?;
+        .map_err(|_| not_started("invalid_solver_setup"))?;
     if !safe_identifier(invocation_id) || invocation_id == "preflight" {
-        return Err(ns("invalid_solver_setup"));
+        return Err(not_started("invalid_solver_setup"));
     }
     if session.stderr.is_none()
         && let Some(pipe) = session.child.child.stderr.take()
     {
         session.stderr = Some(tokio::spawn(drain_stderr(
             pipe,
-            Arc::clone(&session.stderr_failed),
+            Arc::clone(&session.stderr_failure),
         )));
     }
     let op = async {
-        let ready: Value = serde_json::from_slice(&session.read_line(64 * 1024, UNSUP).await?)
-            .map_err(|_| nf(UNSUP))?;
-        check(ready["ready"] == Value::Bool(true), UNSUP)?;
-        let stdin = session.stdin.as_mut().ok_or_else(|| nf(PIPE))?;
+        let ready_line = session.read_line(64 * 1024, API_UNSUPPORTED).await?;
+        let ready: Value =
+            serde_json::from_slice(&ready_line).map_err(|_| native_failure(API_UNSUPPORTED))?;
+        ensure_failure(ready["ready"] == Value::Bool(true), API_UNSUPPORTED)?;
+        let stdin = session
+            .stdin
+            .as_mut()
+            .ok_or_else(|| native_failure(PIPE_FAILED))?;
         let req = b"{\"id\":\"preflight\",\"method\":\"GET\",\"path\":\"/v1/pi/models\"}\n";
         with_stderr(&mut session.stderr, write_line(stdin, req)).await?;
-        let raw = session.read_line(16 * 1024 * 1024, UNSUP).await?;
-        let frame: Value = serde_json::from_slice(&raw).map_err(|_| nf(INV))?;
-        check(frame["id"].as_str() == Some("preflight"), INV)?;
-        check(frame["status"].as_u64() == Some(200), UNSUP)?;
-        let models = frame["body"]["models"].as_array().ok_or_else(|| nf(INV))?;
+        let raw = session.read_line(16 * 1024 * 1024, API_UNSUPPORTED).await?;
+        let frame: Value =
+            serde_json::from_slice(&raw).map_err(|_| native_failure(INVALID_ENVELOPE))?;
+        ensure_failure(frame["id"].as_str() == Some("preflight"), INVALID_ENVELOPE)?;
+        ensure_failure(frame["status"].as_u64() == Some(200), API_UNSUPPORTED)?;
+        let models = frame["body"]["models"]
+            .as_array()
+            .ok_or_else(|| native_failure(INVALID_ENVELOPE))?;
         let max_tokens = qualify_catalog_model(models, provider, model_id, &model.reasoning)?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let off = model.reasoning == "off";
+        let reasoning_off = model.reasoning == "off";
         let mut body = json!({
-            "id": invocation_id, "method": "POST", "path": "/v1/pi/stream",
+            "id": invocation_id,
+            "method": "POST",
+            "path": "/v1/pi/stream",
             "body": {
                 "model": format!("{provider}/{model_id}"),
                 "context": {
@@ -342,28 +462,35 @@ pub(super) async fn preflight(
                     "tools": [],
                 },
                 "options": {
-                    "disableReasoning": off, "forceReasoningOff": off, "toolChoice": "none",
-                    "maxHttpAttempts": 1, "acceptEmptyResponse": true, "maxTokens": max_tokens,
-                    "sessionId": invocation_id, "storeResponses": false,
+                    "disableReasoning": reasoning_off,
+                    "forceReasoningOff": reasoning_off,
+                    "toolChoice": "none",
+                    "maxHttpAttempts": 1,
+                    "acceptEmptyResponse": true,
+                    "maxTokens": max_tokens,
+                    "sessionId": invocation_id,
+                    "storeResponses": false,
                 },
                 "stream": false,
             },
         });
-        if !off {
+        if !reasoning_off {
             body["body"]["options"]["reasoning"] = json!(model.reasoning);
         }
-        let mut line = serde_json::to_vec(&body).map_err(|_| ns("invalid_solver_setup"))?;
+        let mut line =
+            serde_json::to_vec(&body).map_err(|_| not_started("invalid_solver_setup"))?;
         line.push(b'\n');
-        check(line.len() <= 2 * 1024 * 1024, "invalid_solver_setup")?;
-        check(session.is_healthy(), "native_process_failed")?;
+        ensure_failure(line.len() <= 2 * 1024 * 1024, "invalid_solver_setup")?;
+        session.check_stderr_failure()?;
+        ensure_failure(session.is_healthy(), "native_process_failed")?;
         session.dispatch_line = line;
         Ok(())
     };
-    timed(deadline, op).await.map_err(|e| {
-        if e.is::<SolverNotStarted>() {
-            e
+    within_deadline(deadline, op).await.map_err(|err| {
+        if err.is::<SolverNotStarted>() {
+            err
         } else {
-            ns(failure_code(&e))
+            not_started(failure_code(&err))
         }
     })
 }
@@ -373,57 +500,71 @@ pub(super) async fn dispatch(
     model: &ModelConfig,
     invocation_id: &str,
     deadline: ExecutionDeadline,
-) -> Result<ReceivedTerminal> {
-    let (p, m) = model.omp_selection().map_err(|_| nf(INV))?;
-    let (provider, model_id, reasoning) = (p.to_owned(), m.to_owned(), model.reasoning.clone());
+) -> Result<DispatchOutcome> {
+    let (provider_ref, model_ref) = model
+        .omp_selection()
+        .map_err(|_| native_failure(INVALID_ENVELOPE))?;
+    let provider = provider_ref.to_owned();
+    let model_id = model_ref.to_owned();
+    let reasoning = model.reasoning.clone();
     let op = async {
-        let stdin = session.stdin.as_mut().ok_or_else(|| nf(PIPE))?;
-        let (write_fut, read_fut) = (
-            write_line(stdin, &session.dispatch_line),
-            read_bounded_line(&mut session.stdout, 2 * 1024 * 1024, PIPE),
-        );
+        let stdin = session
+            .stdin
+            .as_mut()
+            .ok_or_else(|| native_failure(PIPE_FAILED))?;
+        let write_fut = write_line(stdin, &session.dispatch_line);
+        let read_fut = read_bounded_line(&mut session.stdout, 2 * 1024 * 1024, PIPE_FAILED);
         tokio::pin!(write_fut, read_fut);
-        let (mut write_done, mut write_failed) = (false, false);
+        let mut write_done = false;
+        let mut write_failed = false;
         let line = loop {
             tokio::select! {
-                res = &mut write_fut, if !write_done => { write_done = true; write_failed = res.is_err(); }
+                res = &mut write_fut, if !write_done => {
+                    write_done = true;
+                    write_failed = res.is_err();
+                }
                 res = &mut read_fut => break res?,
                 res = async { session.stderr.as_mut().expect("guarded").await }, if session.stderr.is_some() => {
                     session.stderr = None;
-                    res.map_err(|_| nf("native_process_failed"))??;
+                    res.map_err(|_| native_failure("native_process_failed"))??;
                 }
             }
         };
-        let mut frame: Value = serde_json::from_slice(&line).map_err(|_| nf(INV))?;
-        check(
-            frame["id"].as_str() == Some(invocation_id),
-            "native_run_binding_mismatch",
-        )?;
+        let Ok(mut frame) = serde_json::from_slice::<Value>(&line) else {
+            return Ok(DispatchOutcome::ErrorFrame(INVALID_ENVELOPE));
+        };
+        if frame["id"].as_str() != Some(invocation_id) {
+            return Ok(DispatchOutcome::ErrorFrame("native_run_binding_mismatch"));
+        }
         match frame["status"].as_u64() {
             Some(200) => {
-                check(!write_failed, PIPE)?;
+                ensure_failure(!write_failed, PIPE_FAILED)?;
                 if !write_done {
                     with_stderr(&mut session.stderr, write_fut).await?;
                 }
-                let body = frame
-                    .get_mut("body")
-                    .map(Value::take)
-                    .ok_or_else(|| nf(INV))?;
-                Ok(ReceivedTerminal {
+                // Check latched stderr overflow/pipe failure deterministically without
+                // waiting for stderr EOF (a descendant may legitimately hold stderr open).
+                check_stderr_flag(&session.stderr_failure)?;
+                let Some(body) = frame.get_mut("body").map(Value::take) else {
+                    return Ok(DispatchOutcome::ErrorFrame(INVALID_ENVELOPE));
+                };
+                Ok(DispatchOutcome::Terminal(ReceivedTerminal {
                     body,
                     provider,
                     model_id,
                     invocation_id: invocation_id.to_owned(),
                     reasoning,
-                })
+                }))
             }
-            Some(499) if Instant::now() >= deadline.at => Err(nf("model_deadline_exceeded")),
-            Some(401 | 403) => Err(nf("native_auth_unavailable")),
-            Some(_) => Err(nf(STREAM)),
-            None => Err(nf(INV)),
+            Some(499) if Instant::now() >= deadline.at => {
+                Ok(DispatchOutcome::ErrorFrame("model_deadline_exceeded"))
+            }
+            Some(401 | 403) => Ok(DispatchOutcome::ErrorFrame("native_auth_unavailable")),
+            Some(_) => Ok(DispatchOutcome::ErrorFrame(STREAM_FAILED)),
+            None => Ok(DispatchOutcome::ErrorFrame(INVALID_ENVELOPE)),
         }
     };
-    timed(deadline.at, op).await
+    within_deadline(deadline.at, op).await
 }
 
 pub(super) async fn cleanup(mut session: OmpSession, deadline: ExecutionDeadline) {
@@ -438,60 +579,74 @@ pub(super) async fn cleanup(mut session: OmpSession, deadline: ExecutionDeadline
 
 fn parse_phase(val: Option<&Value>) -> Result<Option<(String, String)>> {
     let Some(Value::String(sig)) = val else {
-        return check(val.is_none_or(Value::is_null), INV).map(|()| None);
+        return ensure_failure(val.is_none_or(Value::is_null), INVALID_ENVELOPE).map(|()| None);
     };
     if !sig.starts_with('{') {
         return Ok(None);
     }
-    let v: Value = serde_json::from_str(sig).map_err(|_| nf(INV))?;
-    let id = str_of(&v["id"])?;
-    check(v["v"].as_u64() == Some(1) && !id.is_empty(), INV)?;
-    match v.get("phase") {
+    let parsed: Value = serde_json::from_str(sig).map_err(|_| native_failure(INVALID_ENVELOPE))?;
+    let id = required_str(&parsed["id"])?;
+    ensure_failure(
+        parsed["v"].as_u64() == Some(1) && !id.is_empty(),
+        INVALID_ENVELOPE,
+    )?;
+    match parsed.get("phase") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(p)) => Ok(Some((id.to_owned(), p.clone()))),
-        _ => Err(nf(INV)),
+        Some(Value::String(phase)) => Ok(Some((id.to_owned(), phase.clone()))),
+        _ => Err(native_failure(INVALID_ENVELOPE)),
     }
 }
 
 fn extract_text(msg: &Value) -> Result<String> {
-    let content = msg["content"].as_array().ok_or_else(|| nf(INV))?;
-    check(content.len() <= 4096, LIM)?;
-    let (mut total, mut has_phased, mut parts) = (0usize, false, Vec::new());
+    let content = msg["content"]
+        .as_array()
+        .ok_or_else(|| native_failure(INVALID_ENVELOPE))?;
+    ensure_failure(content.len() <= 4096, OUTPUT_LIMIT)?;
+    let mut total = 0usize;
+    let mut has_phased = false;
+    let mut parts = Vec::new();
     for part in content {
-        check(part.is_object(), INV)?;
+        ensure_failure(part.is_object(), INVALID_ENVELOPE)?;
         match part["type"].as_str() {
-            Some("thinking") => total = total.saturating_add(str_of(&part["thinking"])?.len()),
-            Some("redactedThinking") => total = total.saturating_add(str_of(&part["data"])?.len()),
+            Some("thinking") => {
+                total = total.saturating_add(required_str(&part["thinking"])?.len());
+            }
+            Some("redactedThinking") => {
+                total = total.saturating_add(required_str(&part["data"])?.len());
+            }
             Some("text") => {
-                let text = str_of(&part["text"])?;
+                let text = required_str(&part["text"])?;
                 total = total.saturating_add(text.len());
                 let phased = parse_phase(part.get("textSignature"))?;
                 has_phased |= phased.is_some();
                 parts.push((text, phased));
             }
-            Some(_) => return Err(nf(UNSUP)),
-            None => return Err(nf(INV)),
+            Some(_) => return Err(native_failure(API_UNSUPPORTED)),
+            None => return Err(native_failure(INVALID_ENVELOPE)),
         }
-        check(total <= MAX_OUTPUT, LIM)?;
+        ensure_failure(total <= MAX_OUTPUT, OUTPUT_LIMIT)?;
     }
-    let (mut output, mut final_id) = (String::new(), None::<String>);
+    let mut output = String::new();
+    let mut final_id: Option<String> = None;
     for (text, phased) in parts {
         match (has_phased, phased) {
             (false, _) => output.push_str(text),
-            (true, None) => check(text.trim().is_empty(), INV)?,
-            (true, Some((_, p))) if matches!(p.as_str(), "commentary" | "partial_answer") => {
-                check(final_id.is_none(), INV)?
+            (true, None) => ensure_failure(text.trim().is_empty(), INVALID_ENVELOPE)?,
+            (true, Some((_, phase)))
+                if matches!(phase.as_str(), "commentary" | "partial_answer") =>
+            {
+                ensure_failure(final_id.is_none(), INVALID_ENVELOPE)?;
             }
-            (true, Some((id, p))) if p == "final_answer" => {
-                check(*final_id.get_or_insert(id.clone()) == id, INV)?;
+            (true, Some((id, phase))) if phase == "final_answer" => {
+                ensure_failure(*final_id.get_or_insert(id.clone()) == id, INVALID_ENVELOPE)?;
                 output.push_str(text);
             }
-            _ => return Err(nf(INV)),
+            _ => return Err(native_failure(INVALID_ENVELOPE)),
         }
     }
-    check(!has_phased || final_id.is_some(), INV)?;
-    check(!output.trim().is_empty(), INV)?;
-    check(output.len() <= MAX_OUTPUT, LIM)?;
+    ensure_failure(!has_phased || final_id.is_some(), INVALID_ENVELOPE)?;
+    ensure_failure(!output.trim().is_empty(), INVALID_ENVELOPE)?;
+    ensure_failure(output.len() <= MAX_OUTPUT, OUTPUT_LIMIT)?;
     Ok(output)
 }
 
@@ -565,12 +720,38 @@ mod tests {
             ),
             catalog_entry("custom", "dup", Some("chat"), Some(false), None, None),
             catalog_entry("custom", "dup", Some("chat"), Some(false), None, None),
+            catalog_entry(
+                "openrouter",
+                "z-ai/glm-5.3",
+                Some("chat"),
+                Some(true),
+                Some(&["low", "high"]),
+                Some(16384),
+            ),
         ];
 
         assert_eq!(
             qualify_catalog_model(&models, "google", "gemini-2.5-flash", "off").unwrap(),
             8192
         );
+        // OpenRouter dynamic routing suffixes resolve against the base catalog model;
+        // unknown suffixes on an authenticated base model report unsupported (not missing auth).
+        assert_eq!(
+            qualify_catalog_model(&models, "openrouter", "z-ai/glm-5.3:nitro", "high").unwrap(),
+            16384
+        );
+        assert_eq!(
+            qualify_catalog_model(&models, "openrouter", "z-ai/glm-5.3:floor", "off").unwrap(),
+            16384
+        );
+        assert_eq!(
+            qualify_catalog_model(&models, "openrouter", "z-ai/glm-5.3:exacto", "low").unwrap(),
+            16384
+        );
+        let bogus_variant =
+            qualify_catalog_model(&models, "openrouter", "z-ai/glm-5.3:bogus", "off").unwrap_err();
+        assert_eq!(failure_code(&bogus_variant), "native_api_unsupported");
+        assert!(!execution_may_have_started(&bogus_variant));
         assert_eq!(
             qualify_catalog_model(&models, "google", "gemini-2.5-flash", "high").unwrap(),
             8192
@@ -775,5 +956,37 @@ mod tests {
             .unwrap();
         assert_eq!(failure_code(&err), "invalid_solver_setup");
         assert!(!execution_may_have_started(&err));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broker_account_pool_file_validator_requires_private_json_object() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let good = dir.path().join("pool.json");
+        std::fs::write(&good, r#"{"openai-codex":["acct-1"]}"#).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_broker_pool_file(&good).is_ok());
+
+        let array_json = dir.path().join("array.json");
+        std::fs::write(&array_json, r#"["acct-1"]"#).unwrap();
+        std::fs::set_permissions(&array_json, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_broker_pool_file(&array_json).is_err());
+
+        let symlink = dir.path().join("pool-link.json");
+        std::os::unix::fs::symlink(&good, &symlink).unwrap();
+        assert!(validate_broker_pool_file(&symlink).is_err());
+    }
+
+    #[tokio::test]
+    async fn stderr_overflow_latches_deterministically_before_accepting_200() {
+        let flag = Arc::new(AtomicU8::new(STDERR_OK));
+        let overflow = vec![b'E'; 256 * 1024 + 1];
+        let err = drain_stderr(overflow.as_slice(), Arc::clone(&flag))
+            .await
+            .unwrap_err();
+        assert_eq!(failure_code(&err), "native_output_limit");
+        assert_eq!(flag.load(Ordering::Acquire), STDERR_OUTPUT_LIMIT);
     }
 }

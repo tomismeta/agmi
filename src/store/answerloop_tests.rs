@@ -1082,12 +1082,84 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         )
         .unwrap();
     assert!(store.answerloop_slots(op.id).is_err());
-    // Restore canonical evidence so active-run winner commit proceeds cleanly.
+    // Restore canonical evidence, then verify well-formed active replay mismatches fail closed:
+    // (a) stored decision disagrees with canonical select_rationale verdict,
+    // (b) modifying only the losing candidate's rule flag breaks content_digest,
+    // (c) well-formed verdict + matching digest whose recomputed reason disagrees with stored reason_code.
     store
         .db
         .execute(
             "UPDATE answerloop_material SET content_text=?2 WHERE id=?1",
             params![saved_mat_id, valid_select_evidence],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET decision='keep_incumbent' WHERE id=?1",
+            [sel0],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    assert!(
+        store
+            .commit_answerloop_winner(&config, &bind, sh0, StopReason::PlanCompleted, &json!({}))
+            .is_err()
+    );
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_slot SET decision='promote_challenger' WHERE id=?1",
+            [sel0],
+        )
+        .unwrap();
+    let flipped_loser_evidence = crate::answerloop::encode_select_evidence(
+        crate::answerloop::SelectVerdict {
+            choice: crate::answerloop::SelectChoice::A,
+            reason_code: crate::answerloop::SelectReasonCode::StrongerMechanism,
+            grade_a: 3,
+            grade_b: 2,
+            preserves_rules_a: true,
+            preserves_rules_b: false,
+        },
+        "Tampered loser rule flag without updating digest.",
+    );
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_material SET content_text=?2 WHERE id=?1",
+            params![saved_mat_id, flipped_loser_evidence],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    let wrong_reason_evidence = crate::answerloop::encode_select_evidence(
+        crate::answerloop::SelectVerdict {
+            choice: crate::answerloop::SelectChoice::A,
+            reason_code: crate::answerloop::SelectReasonCode::BetterConstraintFit,
+            grade_a: 3,
+            grade_b: 2,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        },
+        "Recomputed reason disagrees with stored reason_code.",
+    );
+    let wrong_reason_digest =
+        crate::store::answerloop::sha256_hex(wrong_reason_evidence.as_bytes());
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_material SET content_text=?2, content_digest=?3 WHERE id=?1",
+            params![saved_mat_id, wrong_reason_evidence, wrong_reason_digest],
+        )
+        .unwrap();
+    assert!(store.answerloop_slots(op.id).is_err());
+    // Restore canonical evidence + digest so active-run winner commit proceeds cleanly.
+    let valid_digest = crate::store::answerloop::sha256_hex(valid_select_evidence.as_bytes());
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_material SET content_text=?2, content_digest=?3 WHERE id=?1",
+            params![saved_mat_id, valid_select_evidence, valid_digest],
         )
         .unwrap();
     assert_eq!(

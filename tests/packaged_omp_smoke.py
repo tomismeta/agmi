@@ -24,13 +24,65 @@ COMMENTARY = json.dumps(dict(answer=ANSWER + " This is commentary, not the final
                              score=None, reasoning=None))
 
 
-def dummy_codex_jwt():
+def dummy_codex_jwt(account_id="acct_fixture"):
     def b64u(obj):
         raw = json.dumps(obj, separators=(",", ":")).encode()
         return base64.urlsafe_b64encode(raw).decode().rstrip("=")
     header = b64u({"alg": "none", "typ": "JWT"})
-    payload = b64u({"https://api.openai.com/auth": {"chatgpt_account_id": "acct_fixture"}})
+    payload = b64u({"https://api.openai.com/auth": {"chatgpt_account_id": account_id}})
     return f"{header}.{payload}.fixture"
+
+
+class SyntheticBroker(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization")
+        self.server.requests.append((self.path, auth == f"Bearer {self.server.token}"))
+        if auth != f"Bearer {self.server.token}":
+            self.send_response(401)
+            self.end_headers()
+            return
+        if self.path == "/v1/snapshot":
+            now_ms = int(time.time() * 1000)
+            body = {
+                "generation": 1,
+                "generatedAt": now_ms,
+                "serverNowMs": now_ms,
+                "refresher": {
+                    "enabled": False,
+                    "intervalMs": 60000,
+                    "skewMs": 1000,
+                    "nextSweepInMs": 60000,
+                },
+                "credentials": [
+                    {
+                        "id": idx + 1,
+                        "provider": "openai-codex",
+                        "credential": {
+                            "type": "oauth",
+                            "refresh": "__remote__",
+                            "access": jwt_tok,
+                            "expires": now_ms + 3_600_000,
+                            "accountId": acct_id,
+                        },
+                        "identityKey": acct_id,
+                        "rotatesInMs": None,
+                    }
+                    for idx, (acct_id, jwt_tok) in enumerate(self.server.accounts)
+                ],
+            }
+            raw = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("ETag", '"1"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        else:
+            self.send_response(404)
+            self.end_headers()
 
 
 class Inference(http.server.BaseHTTPRequestHandler):
@@ -49,7 +101,9 @@ class Inference(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
-        if self.server.http_status != 200:
+        if self.server.http_status != 200 and (
+            self.server.fail_model is None or body.get("model") == self.server.fail_model
+        ):
             err = json.dumps({"error": {"message": "forced upstream failure", "type": "server_error"}}).encode()
             self.send_response(self.server.http_status)
             self.send_header("Content-Type", "application/json")
@@ -228,9 +282,10 @@ def discover_non_chat_model(omp: Path, scratch: Path) -> str:
 def run_case(agmi, omp, root, case, code, execution, outcome, *,
              api="openai-completions", provider_name="fixture-prov", model_id="m-chat",
              target_model=None, effort="high", thinking=None, extra_models=None,
-             api_key="agmi-loopback-fixture", config_yaml=None, responses_mode="plain",
-             http_status=200, large=False, stall=False, cancel=False,
-             omp_env=None, wrap_stderr=False):
+             api_key="agmi-loopback-fixture", expected_account_id="acct_fixture",
+             config_yaml=None, responses_mode="plain", http_status=200, fail_model=None,
+             verify_fallback_without_overlay=False, large=False, stall=False, cancel=False,
+             omp_env=None, extra_env=None, wrap_stderr=False):
     root.mkdir(mode=0o700)
     root.chmod(0o700)
     fixture = Fixture(agmi, root)
@@ -240,6 +295,7 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
     provider.release = threading.Event()
     provider.responses_mode = responses_mode
     provider.http_status = http_status
+    provider.fail_model = fail_model
     thread = threading.Thread(target=provider.serve_forever, daemon=True)
     thread.start()
     descendant_pid_file = root / "descendant.pid"
@@ -280,6 +336,45 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
         (agent / "config.yml").write_text(
             config_yaml if config_yaml is not None else "retry:\n  modelFallback: false\n"
         )
+        if verify_fallback_without_overlay:
+            # Positive control: prove that WITHOUT agmi's PI_CONFIG_FILES overlay
+            # and maxHttpAttempts=1, omp genuinely retries and falls back to m-fallback.
+            ctrl = subprocess.Popen(
+                [str(omp), "auth-gateway", "stdio"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={
+                    "PATH": os.defpath, "HOME": str(home), "PI_CODING_AGENT_DIR": str(agent),
+                    "NO_PROXY": "127.0.0.1,localhost",
+                },
+            )
+            try:
+                ready = json.loads(ctrl.stdout.readline().decode())
+                assert ready.get("ready") is True, ready
+                req = {
+                    "id": "ctrl-fallback", "method": "POST", "path": "/v1/pi/stream",
+                    "body": {
+                        "model": f"{provider_name}/{model_id}",
+                        "stream": False,
+                        "context": {
+                            "systemPrompt": ["control"],
+                            "messages": [{"role": "user", "content": "hi", "timestamp": 1}],
+                            "tools": [],
+                        },
+                        "options": {},
+                    },
+                }
+                ctrl.stdin.write((json.dumps(req) + "\n").encode())
+                ctrl.stdin.flush()
+                ctrl_resp = json.loads(ctrl.stdout.readline().decode())
+                assert ctrl_resp.get("status") == 200, ctrl_resp
+                assert ctrl_resp["body"]["message"]["model"] == "m-fallback", ctrl_resp
+                assert any(c[2].get("model") == "m-fallback" for c in provider.calls), (
+                    "positive control failed: fallback model was never reached without overlay"
+                )
+            finally:
+                ctrl.stdin.close()
+                ctrl.wait(timeout=5)
+            provider.calls.clear()
 
         executable = omp
         if wrap_stderr or stall:
@@ -311,6 +406,8 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
             XDG_CACHE_HOME=str(home / ".cache"), AGMI_UPDATE_CHECKS="0",
             NO_PROXY="127.0.0.1,localhost",
         )
+        if extra_env:
+            fixture.env.update(extra_env)
         guidance = large_guidance("fixture user: ", "\u0001") if large else "fixture user"
         core = large_guidance("fixture core: ", "\u0002") if large else "fixture core"
         guide = root / "user-guidance.md"
@@ -372,32 +469,50 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
             assert completion["inference_spawned_at"] is None, completion
         else:
             assert len(provider.calls) == 1, f"{case}: expected 1 provider call, got {len(provider.calls)}"
-            req_path, _req_headers, call = provider.calls[0]
+            req_path, req_headers, call = provider.calls[0]
+            hdrs = {k.lower(): v for k, v in req_headers.items()}
+            expected_wire_model = (
+                target_model.split("/", 1)[1] if target_model is not None else model_id
+            )
             if api == "openai-completions":
                 assert req_path == "/v1/chat/completions", req_path
-                assert call["model"] == model_id
+                assert hdrs.get("authorization") == f"Bearer {api_key}", "missing synthetic bearer auth"
+                assert call["model"] == expected_wire_model
                 assert not call.get("tools") and call.get("tool_choice") in (None, "none")
                 assert "No tools or external actions" in json.dumps(call["messages"])
                 if effort != "off":
-                    assert call.get("reasoning_effort") == effort, call
+                    assert (
+                        call.get("reasoning_effort") == effort
+                        or (call.get("reasoning") or {}).get("effort") == effort
+                    ), call
                 else:
                     assert call.get("reasoning_effort") in (None, "none", "off"), call
             elif api in ("openai-responses", "openai-codex-responses"):
                 assert req_path in ("/v1/responses", "/codex/responses", "/v1/codex/responses"), req_path
-                assert call["model"] == model_id
+                assert hdrs.get("authorization") == f"Bearer {api_key}", "missing synthetic bearer auth"
+                if api == "openai-codex-responses":
+                    assert hdrs.get("chatgpt-account-id") == expected_account_id, (
+                        "missing or mismatched synthetic chatgpt-account-id header"
+                    )
+                assert call["model"] == expected_wire_model
                 assert not call.get("tools") and call.get("tool_choice") in (None, "none")
                 assert "No tools or external actions" in json.dumps(call)
                 if effort != "off":
                     assert (call.get("reasoning") or {}).get("effort") == effort, call
             elif api == "anthropic-messages":
                 assert req_path == "/v1/messages", req_path
-                assert call["model"] == model_id and not call.get("tools")
+                assert (
+                    hdrs.get("x-api-key") == api_key
+                    or hdrs.get("authorization") == f"Bearer {api_key}"
+                ), "missing synthetic anthropic auth header"
+                assert call["model"] == expected_wire_model and not call.get("tools")
                 assert "No tools or external actions" in json.dumps(call.get("system"))
                 if effort != "off":
                     thinking_cfg = call.get("thinking") or {}
                     assert thinking_cfg.get("type") == "enabled" and thinking_cfg.get("budget_tokens", 0) > 0, call
             elif api == "google-generative-ai":
-                assert req_path == f"/v1/models/{model_id}:streamGenerateContent", req_path
+                assert req_path == f"/v1/models/{expected_wire_model}:streamGenerateContent", req_path
+                assert hdrs.get("x-goog-api-key") == api_key, "missing synthetic google auth header"
                 assert not call.get("tools") and not call.get("toolConfig")
                 assert "No tools or external actions" in json.dumps(call.get("systemInstruction"))
                 tc = (call.get("generationConfig") or {}).get("thinkingConfig")
@@ -466,6 +581,181 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
         provider.shutdown()
         provider.server_close()
         thread.join(timeout=5)
+
+
+def run_broker_account_pool_case(agmi: Path, omp: Path, root: Path):
+    """Prove OMP_AUTH_BROKER_ACCOUNT_POOL_FILE selects the scoped account across
+    two synthetic broker accounts (both directions) and rejects symlinked pool files."""
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    jwt_alpha = dummy_codex_jwt("acct-alpha")
+    jwt_beta = dummy_codex_jwt("acct-beta")
+    broker_token = "broker-tok-fixture"
+
+    broker = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SyntheticBroker)
+    broker.token = broker_token
+    broker.accounts = [("acct-alpha", jwt_alpha), ("acct-beta", jwt_beta)]
+    broker.requests = []
+    broker_thread = threading.Thread(target=broker.serve_forever, daemon=True)
+    broker_thread.start()
+
+    provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Inference)
+    provider.calls = []
+    provider.stall = False
+    provider.release = threading.Event()
+    provider.responses_mode = "plain"
+    provider.http_status = 200
+    provider.fail_model = None
+    prov_thread = threading.Thread(target=provider.serve_forever, daemon=True)
+    prov_thread.start()
+
+    try:
+        # Discover a live chat model id under openai-codex so canary stays version-agnostic.
+        disc_agent = root / "discover-codex"
+        disc_agent.mkdir(mode=0o700)
+        (disc_agent / "models.yml").write_text(json.dumps({
+            "providers": {"openai-codex": {"baseUrl": f"http://127.0.0.1:{provider.server_port}"}}
+        }))
+        disc_proc = subprocess.Popen(
+            [str(omp), "auth-gateway", "stdio"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={
+                "PATH": os.defpath, "HOME": str(root), "PI_CODING_AGENT_DIR": str(disc_agent),
+                "OMP_AUTH_BROKER_URL": f"http://127.0.0.1:{broker.server_port}",
+                "OMP_AUTH_BROKER_TOKEN": broker_token,
+                "NO_PROXY": "127.0.0.1,localhost",
+            },
+        )
+        try:
+            assert json.loads(disc_proc.stdout.readline().decode()).get("ready") is True
+            disc_proc.stdin.write(b'{"id":"preflight","method":"GET","path":"/v1/pi/models"}\n')
+            disc_proc.stdin.flush()
+            models = json.loads(disc_proc.stdout.readline().decode())["body"]["models"]
+            codex_model = next(
+                m for m in models
+                if m.get("provider") == "openai-codex" and (m.get("kind") or "chat") == "chat"
+            )
+            codex_id = codex_model["id"]
+            efforts = ((codex_model.get("thinking") or {}).get("efforts") or [])
+            codex_effort = "high" if "high" in efforts else "off"
+        finally:
+            disc_proc.stdin.close()
+            disc_proc.wait(timeout=5)
+
+        def invoke_with_pool(sub_name: str, pool_path: Path, expect_acct: str | None, expect_jwt: str | None):
+            sub_root = root / sub_name
+            sub_root.mkdir(mode=0o700)
+            sub_root.chmod(0o700)
+            provider.calls.clear()
+            broker.requests.clear()
+            fixture = Fixture(agmi, sub_root)
+            try:
+                home = sub_root / "home"
+                agent = home / "omp-agent"
+                agent.mkdir(parents=True)
+                (agent / "models.yml").write_text(json.dumps({
+                    "providers": {"openai-codex": {"baseUrl": f"http://127.0.0.1:{provider.server_port}"}}
+                }))
+                (agent / "config.yml").write_text("retry:\n  modelFallback: false\n")
+                scratch = sub_root / "tmp"
+                scratch.mkdir(mode=0o700)
+                guide = sub_root / "user-guidance.md"
+                guide.write_text("fixture user")
+                guide.chmod(0o600)
+                fixture.core.write_text("fixture core")
+                fixture.env = dict(
+                    HOME=str(home), PATH=os.defpath, LANG="C.UTF-8",
+                    TMPDIR=str(scratch), XDG_CONFIG_HOME=str(home / ".config"),
+                    XDG_DATA_HOME=str(home / ".local/share"),
+                    XDG_CACHE_HOME=str(home / ".cache"), AGMI_UPDATE_CHECKS="0",
+                    NO_PROXY="127.0.0.1,localhost",
+                    OMP_AUTH_BROKER_URL=f"http://127.0.0.1:{broker.server_port}",
+                    OMP_AUTH_BROKER_TOKEN=broker_token,
+                    OMP_AUTH_BROKER_ACCOUNT_POOL_FILE=str(pool_path),
+                )
+                lane = fixture.lanes["answer"]
+                lane["model"] = dict(
+                    harness="omp", executable=str(omp), model=f"openai-codex/{codex_id}",
+                    reasoning=codex_effort, core_guidance_file=str(fixture.core),
+                    guidance_file=str(guide),
+                    omp=dict(
+                        agent_dir=str(agent),
+                        env=[
+                            "OMP_AUTH_BROKER_URL",
+                            "OMP_AUTH_BROKER_TOKEN",
+                            "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
+                        ],
+                    ),
+                )
+                lane["preparation"]["max_attempts_per_work"] = 1
+                lane["timeouts"]["model_seconds"] = 30
+                fixture.answer_response = "included"
+                fixture.receipt_state = "final"
+                fixture.configure()
+                fixture.invoke("config", "check")
+                fixture.start(resume=True)
+                wait_for(
+                    fixture,
+                    lambda: any(rec.get("completion") for _, rec in model_attempts(fixture)),
+                    f"broker pool case {sub_name} did not settle",
+                )
+                if expect_acct is not None:
+                    wait_for(
+                        fixture,
+                        lambda: any(row["state"] == "final" for row in fixture.operations()),
+                        f"broker pool case {sub_name} did not finalize",
+                    )
+                fixture.stop()
+                attempts = model_attempts(fixture)
+                assert len(attempts) == 1, attempts
+                state, rec = attempts[0]
+                comp = rec["completion"]
+                if expect_acct is None:
+                    assert state == "prelaunch_failed", (state, comp)
+                    assert (comp["reason_code"], comp["execution"], comp["outcome"]) == (
+                        "invalid_solver_setup", "not_started", "not_started"
+                    ), comp
+                    assert comp["inference_spawned_at"] is None and not provider.calls and not broker.requests
+                else:
+                    assert state == "final" and comp["outcome"] == "captured", (state, comp)
+                    assert any(p == "/v1/snapshot" and ok for p, ok in broker.requests), broker.requests
+                    assert len(provider.calls) == 1, len(provider.calls)
+                    _, req_headers, _ = provider.calls[0]
+                    hdrs = {k.lower(): v for k, v in req_headers.items()}
+                    assert hdrs.get("chatgpt-account-id") == expect_acct, (
+                        f"expected account {expect_acct}, broker pool scoping failed"
+                    )
+                    assert hdrs.get("authorization") == f"Bearer {expect_jwt}", (
+                        f"expected synthetic bearer JWT for {expect_acct}"
+                    )
+            finally:
+                fixture.close()
+
+        # Select acct-beta first (acct-alpha is #1 in snapshot!), then swap to acct-alpha.
+        pool_beta = root / "pool-beta.json"
+        pool_beta.write_text(json.dumps({"openai-codex": ["acct-beta"]}))
+        pool_beta.chmod(0o600)
+        invoke_with_pool("select-beta", pool_beta, "acct-beta", jwt_beta)
+
+        pool_alpha = root / "pool-alpha.json"
+        pool_alpha.write_text(json.dumps({"openai-codex": ["acct-alpha"]}))
+        pool_alpha.chmod(0o600)
+        invoke_with_pool("select-alpha", pool_alpha, "acct-alpha", jwt_alpha)
+
+        # Symlinked pool file must fail closed before launching omp or touching the broker.
+        pool_link = root / "pool-symlink.json"
+        pool_link.symlink_to(pool_beta)
+        invoke_with_pool("reject-symlink-pool", pool_link, None, None)
+
+        print("PASS packaged omp broker-account-pool-selection", flush=True)
+    finally:
+        provider.release.set()
+        broker.shutdown()
+        broker.server_close()
+        provider.shutdown()
+        provider.server_close()
+        broker_thread.join(timeout=5)
+        prov_thread.join(timeout=5)
 
 
 def main():
@@ -558,7 +848,15 @@ def main():
             responses_mode="commentary_only",
             thinking={"efforts": ["low", "high"], "mode": "effort"},
         )
-        # Hostile fallbackChains blocked by PI_CONFIG_FILES + HTTP 500 single attempt
+        # OpenRouter dynamic :nitro variant resolves against the base catalog entry
+        check(
+            "openrouter-nitro-variant", "captured", "completed", "captured",
+            api="openai-completions", provider_name="openrouter", model_id="z-ai/glm-5.3",
+            target_model="openrouter/z-ai/glm-5.3:nitro", effort="high",
+            thinking={"efforts": ["low", "high"], "mode": "effort"},
+        )
+        # Hostile retry.fallbackChains: prove fallback IS reachable without PI_CONFIG_FILES,
+        # and strictly blocked to 1 primary call with agmi's PI_CONFIG_FILES + maxHttpAttempts=1.
         fallback_model = {
             "id": "m-fallback", "name": "Forbidden Fallback", "api": "openai-completions",
             "reasoning": False, "input": ["text"],
@@ -570,16 +868,18 @@ def main():
             "  enabled: true\n"
             "  maxRetries: 3\n"
             "  modelFallback: true\n"
-            "fallbackChains:\n"
-            "  fixture-prov/m-primary:\n"
-            "    - fixture-prov/m-fallback\n"
+            "  fallbackChains:\n"
+            "    fixture-prov/m-primary:\n"
+            "      - fixture-prov/m-fallback\n"
         )
         check(
             "hostile-fallback-http500-single-attempt", "native_stream_failed", "unknown", "unknown",
             api="openai-completions", model_id="m-primary", effort="high",
-            extra_models=[fallback_model], config_yaml=hostile_cfg, http_status=500,
+            extra_models=[fallback_model], config_yaml=hostile_cfg,
+            http_status=500, fail_model="m-primary", verify_fallback_without_overlay=True,
             thinking={"efforts": ["low", "high"], "mode": "effort"},
         )
+        run_broker_account_pool_case(agmi, omp, root / "broker-account-pool-selection")
         # Pre-ready stderr pressure + lingering stderr descendant after valid terminal
         check(
             "stderr-pressure-and-lingering-descendant", "captured", "completed", "captured",

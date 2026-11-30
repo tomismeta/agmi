@@ -507,26 +507,32 @@ async fn shutdown_validates_delivered_omp_terminal_with_no_remaining_budget() {
 
     // A real child speaks `omp auth-gateway stdio` (`GET /v1/pi/models` +
     // `POST /v1/pi/stream`) and refuses to exit after writing the terminal.
-    // 1. Phase 1 refusal returns NotStarted before admission (`inference_spawned_at: None`, 0 attempts).
-    // 2. Shutdown after terminal frame read but BEFORE child exit (during the 250 ms cleanup
-    //    grace, with zero shutdown budget remaining) STILL captures the valid answer once!
+    // 1. Phase 1 refusal (`preflight_404`) returns NotStarted before admission (`launch: None`, `!attempted`).
+    // 2. Shutdown after a `200` terminal frame is read but BEFORE child exit (during the 250 ms
+    //    cleanup grace, with zero shutdown budget remaining) STILL captures the valid answer once!
+    // 3. Shutdown after a `401` error frame is read but BEFORE child exit (zero budget remaining)
+    //    STILL preserves `native_auth_unavailable` rather than losing it to `interrupted`!
     const GATEWAY: &str = r#"
 printf '%s\n' "$$" > "$marker"
 [ "$1" = "auth-gateway" ] && [ "$2" = "stdio" ] || exit 2
 echo '{"ready":true}'
 IFS= read -r models_req || exit 1
-if [ "$refusal" = true ]; then
+if [ "$mode" = preflight_404 ]; then
     echo '{"id":"preflight","status":404,"body":{"error":{"type":"not_found"}}}'
     exec sleep 60
 fi
 echo '{"id":"preflight","status":200,"body":{"models":[{"provider":"fixture","id":"model","kind":"chat","reasoning":true,"thinking":{"efforts":["high"]},"maxTokens":4096}]}}'
 IFS= read -r stream_req || exit 1
 inv=$(printf '%s' "$stream_req" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+if [ "$mode" = error_401 ]; then
+    printf '{"id":"%s","status":401,"body":{"error":{"type":"unauthorized"}}}\n' "$inv"
+    exec sleep 60
+fi
 printf '{"id":"%s","status":200,"body":{"message":{"role":"assistant","provider":"fixture","model":"model","stopReason":"stop","content":[{"type":"text","text":"{\\"answer\\":\\"A fixture result\\",\\"score\\":null,\\"reasoning\\":null}"}]}}}\n' "$inv"
 exec sleep 60
 "#;
     const KEY: &str = "8:shutdown-omp";
-    for refusal in [true, false] {
+    for mode in ["preflight_404", "ok_200", "error_401"] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
         config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -538,7 +544,7 @@ exec sleep 60
         std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nmarker='{}'\nrefusal={refusal}\n{GATEWAY}",
+                "#!/bin/sh\nmarker='{}'\nmode={mode}\n{GATEWAY}",
                 marker.display()
             ),
         )
@@ -582,7 +588,7 @@ exec sleep 60
             .unwrap()
         );
         let id = slot.0.work.as_ref().unwrap().op.id;
-        if refusal {
+        if mode == "preflight_404" {
             // Phase 1 refusal completes during preflight before launch admission!
             tokio::time::timeout(Duration::from_secs(2), async {
                 while slot.0.work.is_some() {
@@ -653,14 +659,22 @@ exec sleep 60
 
             let op = host.ctx.store.operation(id).unwrap().unwrap();
             let completion = &attempt(&host, id)["completion"];
-            assert_eq!(op.state, "generated");
-            assert_eq!(op.result.unwrap()["answer"], "A fixture result");
-            assert_eq!(completion["reason_code"], "captured");
-            assert_eq!(completion["execution"], "completed");
-            assert_eq!(
-                completion["cancellation"]["remote_run_stop"],
-                "not_requested"
-            );
+            if mode == "ok_200" {
+                assert_eq!(op.state, "generated");
+                assert_eq!(op.result.unwrap()["answer"], "A fixture result");
+                assert_eq!(completion["reason_code"], "captured");
+                assert_eq!(completion["execution"], "completed");
+                assert_eq!(
+                    completion["cancellation"]["remote_run_stop"],
+                    "not_requested"
+                );
+            } else {
+                // Classified 401 error frame published BEFORE cleanup must survive
+                // zero-budget shutdown as `native_auth_unavailable`, never `interrupted`.
+                assert_eq!(completion["reason_code"], "native_auth_unavailable");
+                assert_eq!(completion["execution"], "unknown");
+                assert_eq!(completion["outcome"], "unknown");
+            }
             assert!(host.effect.is_none());
             assert_eq!(
                 host.ctx.store.attempt_count(LaneId::Answer, KEY).unwrap(),

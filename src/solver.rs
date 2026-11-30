@@ -231,7 +231,6 @@ enum NativeProtocol {
     Discovery,
     Hermes,
     Openclaw,
-    Omp,
 }
 
 fn native_refused_before_call(output: &[u8], invocation_id: &str, kind: &str) -> bool {
@@ -880,13 +879,15 @@ fn path_string(path: &Path) -> Result<String> {
         .context("adapter path is not UTF-8")
 }
 
-/// Standard immutable system prefixes where host-root-owned binaries and
+/// Standard OS-managed system prefixes where host-root-owned binaries and
 /// ancestor directories legitimately reside when Linux's `systemd --user`
 /// `PrivateTmp=true` runs the daemon inside a single-UID user namespace (where
 /// host UID 0 is unmapped and reported by `stat(2)` as `overflowuid`, typically
-/// 65534). Multi-tenant / user-writable trees (`/home`, `/tmp`, `/var/tmp`,
-/// `/dev/shm`, `/run/user`) are intentionally excluded so an unmapped file
-/// owned by another local user can never masquerade as root-owned.
+/// 65534). Multi-tenant / third-party trees (`/home`, `/tmp`, `/var/tmp`,
+/// `/opt`, `/snap`, `/dev/shm`, `/run/user`) are excluded so separately
+/// administered non-root subtrees cannot masquerade as host-root-owned; on
+/// shared multi-user Linux hosts prefer a service-user-owned install (e.g.
+/// `$HOME/.local/bin`) whose `euid` ownership is verified directly.
 #[cfg(unix)]
 const UNMAPPED_ROOT_SYSTEM_PREFIXES: &[&str] = &[
     "/usr",
@@ -894,9 +895,7 @@ const UNMAPPED_ROOT_SYSTEM_PREFIXES: &[&str] = &[
     "/sbin",
     "/lib",
     "/lib64",
-    "/opt",
-    "/nix",
-    "/snap",
+    "/nix/store",
     "/run/current-system",
 ];
 
@@ -1223,6 +1222,77 @@ fn resolve_executable(path: &Path) -> Result<PathBuf> {
     resolve_executable_in_path(path, std::env::var_os("PATH").as_deref())
 }
 
+/// Filter a raw `PATH` value down to clean-absolute directories whose entire
+/// component chain passes the same symlink and ownership checks enforced by
+/// `resolve_executable`. Prevents `#!/usr/bin/env ...` child launchers from
+/// resolving an interpreter from an unsafe search directory.
+pub(super) fn sanitized_child_path(raw: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let default_path = std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin");
+    let source = raw.filter(|v| !v.is_empty()).unwrap_or(default_path);
+    #[cfg(unix)]
+    let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
+    let mut trusted = Vec::new();
+    for dir in std::env::split_paths(source) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(resolved) = validate_symlink_chain(&dir, euid, unmapped_root)
+                && std::fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir())
+            {
+                trusted.push(resolved);
+            }
+        }
+        #[cfg(not(unix))]
+        if std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            trusted.push(dir);
+        }
+    }
+    if trusted.is_empty() {
+        return std::ffi::OsString::from("/usr/bin:/bin");
+    }
+    std::env::join_paths(trusted).unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"))
+}
+
+/// Verify that a sensitive config/pool file path (e.g. `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE`)
+/// is a clean-absolute regular non-symlink file owned by the service user or root,
+/// not group/world-writable, beneath a verified parent chain.
+pub(super) fn validate_trusted_regular_file(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path.as_os_str().len() <= 4096
+            && path
+                .to_str()
+                .is_some_and(|s| !s.chars().any(char::is_control)),
+        "untrusted file path"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(is_clean_absolute(path), "untrusted file path");
+        let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
+        let parent = path.parent().context("untrusted file path")?;
+        let file_name = path.file_name().context("untrusted file path")?;
+        let resolved_parent = validate_symlink_chain(parent, euid, unmapped_root)?;
+        let leaf = resolved_parent.join(file_name);
+        let meta = std::fs::symlink_metadata(&leaf).context("untrusted file path")?;
+        ensure!(
+            meta.file_type().is_file()
+                && !meta.file_type().is_symlink()
+                && is_trusted_owner_for_path(&leaf, meta.uid(), euid, unmapped_root)
+                && (meta.mode() & 0o022) == 0,
+            "untrusted file path"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).context("untrusted file path")?;
+        ensure!(meta.file_type().is_file(), "untrusted file path");
+    }
+    Ok(())
+}
+
 /// Own all descendants, including when solve's future is dropped by shutdown or
 /// its deadline. Pause fences admission/results, not in-flight inference.
 /// kill_on_drop also reaps the direct child through Tokio's reaper.
@@ -1416,7 +1486,7 @@ fn spawn_native(
         )
         .env(
             "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+            sanitized_child_path(std::env::var_os("PATH").as_deref()),
         )
         .env("LANG", "C.UTF-8")
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -3214,6 +3284,18 @@ invocation=${invocation%%\"*}
             Some(overflow),
         ));
         assert!(!is_trusted_owner_for_path(
+            Path::new("/opt/thirdparty/omp"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_owner_for_path(
+            Path::new("/snap/bin/omp"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_owner_for_path(
             Path::new("/usr/../home/attacker/omp"),
             overflow,
             euid,
@@ -3319,5 +3401,35 @@ invocation=${invocation%%\"*}
         std::os::unix::fs::symlink("/bin", &dir_link).unwrap();
         let bogus_euid = euid.wrapping_add(1).max(1);
         assert!(validate_symlink_chain(&dir_link.join("sh"), bogus_euid, None).is_err());
+
+        // Child PATH sanitization strips relative and group/world-writable directories
+        // while keeping private owner-trusted directories and /usr/bin.
+        let unsafe_dir = root.path().join("world-writable");
+        std::fs::create_dir(&unsafe_dir).unwrap();
+        std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let raw_path = std::env::join_paths([
+            Path::new("."),
+            Path::new("relative/bin"),
+            &unsafe_dir,
+            &bin_dir,
+            Path::new("/usr/bin"),
+        ])
+        .unwrap();
+        let sanitized = sanitized_child_path(Some(raw_path.as_os_str()));
+        let entries: Vec<PathBuf> = std::env::split_paths(&sanitized).collect();
+        assert!(entries.contains(&std::fs::canonicalize(&bin_dir).unwrap()));
+        assert!(!entries.iter().any(|p| !p.is_absolute()));
+        assert!(!entries.iter().any(|p| p.ends_with("world-writable")));
+
+        // Trusted regular file check accepts private regular files and rejects symlinks & 0o644/0o664 writable files.
+        let pool = bin_dir.join("pool.json");
+        std::fs::write(&pool, b"{}").unwrap();
+        std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_trusted_regular_file(&pool).is_ok());
+        std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(validate_trusted_regular_file(&pool).is_err());
+        let pool_link = bin_dir.join("pool-link.json");
+        std::os::unix::fs::symlink(&pool, &pool_link).unwrap();
+        assert!(validate_trusted_regular_file(&pool_link).is_err());
     }
 }
