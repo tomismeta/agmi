@@ -384,52 +384,11 @@ credential_file = {json.dumps(str(self.key))}
             writes = list(self.writes)
             reads_count = len(self.reads)
             recent_reads = list(self.reads[-5:])
-        status = self.status()
         evidence = self.rows('SELECT operation_id, model_attempt FROM operation_evidence ORDER BY operation_id')
-        paths = []
-        candidates = [self.native, self.root / 'fixture-python', *self.native.parents]
-        if os.environ.get('XDG_RUNTIME_DIR'):
-            candidates.append(pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / 'agmi')
-        for candidate in candidates:
-            try:
-                st = os.lstat(candidate)
-                paths.append(dict(path=str(candidate), mode=oct(st.st_mode),
-                                  uid=st.st_uid, gid=st.st_gid,
-                                  is_link=os.path.islink(candidate),
-                                  access_x=os.access(candidate, os.X_OK),
-                                  real=str(candidate.resolve())))
-            except OSError as err:
-                paths.append(dict(path=str(candidate), error=str(err)))
-        runtime_cmd = None
-        with contextlib.suppress(Exception):
-            probe = subprocess.run([str(self.native), '--print-runtime-command'],
-                                   capture_output=True, text=True, timeout=5, check=False)
-            runtime_cmd = dict(returncode=probe.returncode, stdout=probe.stdout, stderr=probe.stderr)
-        proc_info = dict(uid=os.getuid(), euid=os.geteuid(), gid=os.getgid(), egid=os.getegid())
-        if sys.platform == 'linux':
-            with contextlib.suppress(Exception):
-                pid = (status.get('process_observation') or {}).get('pid')
-                if pid:
-                    lines = pathlib.Path(f'/proc/{pid}/status').read_text().splitlines()
-                    proc_info['service_pid'] = pid
-                    proc_info['service_status'] = [
-                        line for line in lines
-                        if line.startswith(('Uid:', 'Gid:', 'Groups:', 'NoNewPrivs:', 'CapEff:', 'Umask:'))
-                    ]
-                    proc_info['service_cwd'] = os.readlink(f'/proc/{pid}/cwd')
-                    env_items = pathlib.Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
-                    proc_info['service_env'] = [
-                        item.decode('utf-8', 'replace') for item in env_items
-                        if item.startswith((b'PATH=', b'HOME=', b'TMPDIR=', b'RUNTIME_DIRECTORY=', b'USER=', b'XDG_'))
-                    ]
-        calls_path = self.root / 'calls'
-        calls = calls_path.read_text() if calls_path.exists() else ''
         raise AssertionError(json.dumps(dict(failure=description, writes=writes,
                                              reads_count=reads_count, recent_reads=recent_reads,
                                              operations=self.operations(), evidence=evidence,
-                                             paths=paths, runtime_cmd=runtime_cmd,
-                                             proc_info=proc_info, calls=calls,
-                                             stderr=stderr, status=status)))
+                                             stderr=stderr, status=self.status())))
 
     def loaded(self):
         expected_revision = self.invoke('config', 'check')['revision']

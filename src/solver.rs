@@ -875,28 +875,129 @@ fn path_string(path: &Path) -> Result<String> {
         .context("adapter path is not UTF-8")
 }
 
+/// Standard immutable system prefixes where host-root-owned binaries and
+/// ancestor directories legitimately reside when Linux's `systemd --user`
+/// `PrivateTmp=true` runs the daemon inside a single-UID user namespace (where
+/// host UID 0 is unmapped and reported by `stat(2)` as `overflowuid`, typically
+/// 65534). Multi-tenant / user-writable trees (`/home`, `/tmp`, `/var/tmp`,
+/// `/dev/shm`, `/run/user`) are intentionally excluded so an unmapped file
+/// owned by another local user can never masquerade as root-owned.
 #[cfg(unix)]
-fn is_trusted_dir_metadata(meta: &std::fs::Metadata, euid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if !meta.is_dir() {
-        return false;
-    }
-    let uid = meta.uid();
-    let mode = meta.mode();
-    if uid != 0 && uid != euid {
-        return false;
-    }
-    // Root-owned sticky directories (e.g., /tmp, /private/tmp) prevent unprivileged
-    // users from renaming or removing entries owned by another account.
-    if uid == 0 && (mode & 0o1000) != 0 {
-        return true;
-    }
-    (mode & 0o022) == 0
+const UNMAPPED_ROOT_SYSTEM_PREFIXES: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/opt",
+    "/nix",
+    "/snap",
+    "/run/current-system",
+];
+
+#[cfg(unix)]
+fn is_clean_absolute(path: &Path) -> bool {
+    use std::path::Component;
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::RootDir))
+        && components.all(|component| matches!(component, Component::Normal(_)))
 }
 
 #[cfg(unix)]
-fn trusted_parent_chain(path: &Path) -> bool {
-    let euid = unsafe { libc::geteuid() };
+fn is_unmapped_root_system_path(path: &Path) -> bool {
+    is_clean_absolute(path)
+        && UNMAPPED_ROOT_SYSTEM_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_uid_map_maps_host_root(uid_map: &str) -> bool {
+    uid_map.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(_inside), Some(outside), Some(len)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        outside.parse::<u64>().ok() == Some(0) && len.parse::<u64>().ok().is_some_and(|n| n > 0)
+    })
+}
+
+/// Returns `Some(overflow_uid)` only on Linux when `/proc/self/uid_map` proves
+/// host UID 0 is not mapped into this user namespace and `/` actually reports
+/// that `overflow_uid`. In any normal namespace where UID 0 is mapped, or on
+/// non-Linux platforms, returns `None`.
+#[cfg(target_os = "linux")]
+fn unmapped_root_overflow_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let map = std::fs::read_to_string("/proc/self/uid_map").ok()?;
+    if parse_uid_map_maps_host_root(&map) {
+        return None;
+    }
+    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(65534);
+    let root_uid = std::fs::metadata("/").ok()?.uid();
+    (root_uid == overflow).then_some(overflow)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unmapped_root_overflow_uid() -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn is_trusted_owner_for_path(path: &Path, uid: u32, euid: u32, unmapped_root: Option<u32>) -> bool {
+    if uid == 0 || uid == euid {
+        return true;
+    }
+    unmapped_root == Some(uid) && is_unmapped_root_system_path(path)
+}
+
+#[cfg(unix)]
+fn is_trusted_dir_for_path(
+    path: &Path,
+    is_dir: bool,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+    unmapped_root: Option<u32>,
+    account_home: Option<&Path>,
+) -> bool {
+    if !is_dir {
+        return false;
+    }
+    if uid == 0 {
+        // Root-owned sticky directories (e.g., /tmp, /private/tmp) prevent unprivileged
+        // users from renaming or removing entries owned by another account.
+        if (mode & 0o1000) != 0 {
+            return true;
+        }
+        return (mode & 0o022) == 0;
+    }
+    if uid == euid {
+        return (mode & 0o022) == 0;
+    }
+    if unmapped_root == Some(uid) && is_clean_absolute(path) {
+        if (path == Path::new("/tmp") || path == Path::new("/var/tmp")) && (mode & 0o1000) != 0 {
+            return true;
+        }
+        let allowed_system_ancestor = path == Path::new("/")
+            || path == Path::new("/run")
+            || path == Path::new("/var")
+            || is_unmapped_root_system_path(path)
+            || account_home.is_some_and(|home| {
+                is_clean_absolute(home) && home != path && home.starts_with(path)
+            });
+        return allowed_system_ancestor && (mode & 0o022) == 0;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn trusted_parent_chain(path: &Path, euid: u32, unmapped_root: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -907,6 +1008,7 @@ fn trusted_parent_chain(path: &Path) -> bool {
     let Some(parent) = abs.parent() else {
         return false;
     };
+    let account_home = unmapped_root.and_then(|_| crate::store::account_home().ok());
     let mut checked = false;
     for ancestor in parent.ancestors() {
         if ancestor.as_os_str().is_empty() {
@@ -915,7 +1017,15 @@ fn trusted_parent_chain(path: &Path) -> bool {
         let Ok(meta) = std::fs::metadata(ancestor) else {
             return false;
         };
-        if !is_trusted_dir_metadata(&meta, euid) {
+        if !is_trusted_dir_for_path(
+            ancestor,
+            meta.is_dir(),
+            meta.uid(),
+            meta.mode(),
+            euid,
+            unmapped_root,
+            account_home.as_deref(),
+        ) {
             return false;
         }
         checked = true;
@@ -924,55 +1034,65 @@ fn trusted_parent_chain(path: &Path) -> bool {
 }
 
 fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        let unmapped_root = unmapped_root_overflow_uid();
+        is_executable_file_with_context(path, euid, unmapped_root)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+    }
+}
+
+#[cfg(unix)]
+fn is_executable_file_with_context(path: &Path, euid: u32, unmapped_root: Option<u32>) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
     if !meta.is_file() {
         return false;
     }
-    #[cfg(unix)]
+    if !is_trusted_owner_for_path(path, meta.uid(), euid, unmapped_root)
+        || (meta.mode() & 0o022) != 0
     {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::MetadataExt;
-        let euid = unsafe { libc::geteuid() };
-        let uid = meta.uid();
-        if (uid != 0 && uid != euid) || (meta.mode() & 0o022) != 0 {
-            return false;
-        }
-        if !trusted_parent_chain(path) {
-            return false;
-        }
-        std::ffi::CString::new(path.as_os_str().as_bytes())
-            .is_ok_and(|cstr| unsafe { libc::access(cstr.as_ptr(), libc::X_OK) == 0 })
+        return false;
     }
-    #[cfg(not(unix))]
-    {
-        true
+    if !trusted_parent_chain(path, euid, unmapped_root) {
+        return false;
     }
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|cstr| unsafe { libc::access(cstr.as_ptr(), libc::X_OK) == 0 })
 }
 
 fn resolve_executable_in_path(
     path: &Path,
     search_path: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
     if path.components().count() > 1 || path.is_absolute() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let euid = unsafe { libc::geteuid() };
             let entry_meta =
                 std::fs::symlink_metadata(path).context("native harness executable unavailable")?;
             ensure!(
-                (entry_meta.uid() == 0 || entry_meta.uid() == euid) && trusted_parent_chain(path),
+                is_trusted_owner_for_path(path, entry_meta.uid(), euid, unmapped_root)
+                    && trusted_parent_chain(path, euid, unmapped_root),
                 "native harness executable unavailable"
             );
         }
         let resolved =
             std::fs::canonicalize(path).context("native harness executable unavailable")?;
-        ensure!(
-            is_executable_file(&resolved),
-            "native harness executable unavailable"
-        );
+        #[cfg(unix)]
+        let valid = is_executable_file_with_context(&resolved, euid, unmapped_root);
+        #[cfg(not(unix))]
+        let valid = is_executable_file(&resolved);
+        ensure!(valid, "native harness executable unavailable");
         return Ok(resolved);
     }
     let Some(search_path) = search_path else {
@@ -986,16 +1106,22 @@ fn resolve_executable_in_path(
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let euid = unsafe { libc::geteuid() };
             let Ok(entry_meta) = std::fs::symlink_metadata(&candidate) else {
                 continue;
             };
-            if (entry_meta.uid() != 0 && entry_meta.uid() != euid)
-                || !trusted_parent_chain(&candidate)
+            if !is_trusted_owner_for_path(&candidate, entry_meta.uid(), euid, unmapped_root)
+                || !trusted_parent_chain(&candidate, euid, unmapped_root)
             {
                 continue;
             }
+            if is_executable_file_with_context(&candidate, euid, unmapped_root)
+                && let Ok(resolved) = std::fs::canonicalize(&candidate)
+                && is_executable_file_with_context(&resolved, euid, unmapped_root)
+            {
+                return Ok(resolved);
+            }
         }
+        #[cfg(not(unix))]
         if is_executable_file(&candidate)
             && let Ok(resolved) = std::fs::canonicalize(&candidate)
             && is_executable_file(&resolved)
@@ -2808,5 +2934,162 @@ invocation=${invocation%%\"*}
             std::fs::canonicalize(&valid_rx).unwrap()
         );
         std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unmapped_root_user_namespace_trusts_only_system_paths_and_home_ancestors() {
+        assert!(parse_uid_map_maps_host_root(
+            "         0          0 4294967295\n"
+        ));
+        assert!(!parse_uid_map_maps_host_root(
+            "      1000       1000          1\n"
+        ));
+        assert!(!parse_uid_map_maps_host_root(
+            "     17321      17321          1\n"
+        ));
+        assert!(!parse_uid_map_maps_host_root(
+            "         0     100000      65536\n"
+        ));
+        assert!(!parse_uid_map_maps_host_root(
+            "         0          0          0\n"
+        ));
+        assert!(!parse_uid_map_maps_host_root(""));
+
+        let euid = 17321_u32;
+        let overflow = 65534_u32;
+        let home = Path::new("/home/agmi-systemd-fixture");
+
+        // Outside an unmapped-root user namespace, overflowuid (nobody) is never trusted.
+        assert!(!is_trusted_dir_for_path(
+            Path::new("/home"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            None,
+            Some(home),
+        ));
+        assert!(!is_trusted_owner_for_path(
+            Path::new("/usr/bin/node"),
+            overflow,
+            euid,
+            None,
+        ));
+
+        // Inside a single-UID user namespace (e.g. systemd --user PrivateTmp=true),
+        // non-writable root system directories and strict ancestors of account_home
+        // are trusted, while attacker/other-user paths and writable modes stay rejected.
+        assert!(is_trusted_dir_for_path(
+            Path::new("/"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(is_trusted_dir_for_path(
+            Path::new("/home"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(!is_trusted_dir_for_path(
+            Path::new("/home"),
+            true,
+            overflow,
+            0o40775,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(!is_trusted_dir_for_path(
+            home,
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(!is_trusted_dir_for_path(
+            Path::new("/home/attacker"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(is_trusted_dir_for_path(
+            Path::new("/usr/bin"),
+            true,
+            overflow,
+            0o40755,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(is_trusted_dir_for_path(
+            Path::new("/tmp"),
+            true,
+            overflow,
+            0o41777,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+        assert!(!is_trusted_dir_for_path(
+            Path::new("/tmp/attacker"),
+            true,
+            overflow,
+            0o41777,
+            euid,
+            Some(overflow),
+            Some(home),
+        ));
+
+        // Executables owned by overflowuid are only accepted under immutable system
+        // prefixes, never under /home, /tmp, or paths containing `..` traversal.
+        assert!(is_trusted_owner_for_path(
+            Path::new("/usr/bin/node"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(is_trusted_owner_for_path(
+            Path::new("/usr/bin/openclaw"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_owner_for_path(
+            Path::new("/home/attacker/bin/omp"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_owner_for_path(
+            Path::new("/tmp/attacker/omp"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(!is_trusted_owner_for_path(
+            Path::new("/usr/../home/attacker/omp"),
+            overflow,
+            euid,
+            Some(overflow),
+        ));
+        assert!(is_trusted_owner_for_path(
+            Path::new("/home/agmi-systemd-fixture/.config/agmi/hermes"),
+            euid,
+            euid,
+            Some(overflow),
+        ));
     }
 }
