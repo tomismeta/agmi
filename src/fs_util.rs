@@ -495,7 +495,7 @@ pub(crate) fn atomic_write_new_in_dir(
             tmp_c.as_ptr(),
             dir_fd,
             target_c.as_ptr(),
-            libc::RENAME_NOREPLACE as libc::c_uint,
+            libc::RENAME_NOREPLACE,
         )
     };
     #[cfg(target_os = "macos")]

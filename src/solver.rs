@@ -888,7 +888,7 @@ fn is_trusted_dir_metadata(meta: &std::fs::Metadata, euid: u32) -> bool {
     }
     // Root-owned sticky directories (e.g., /tmp, /private/tmp) prevent unprivileged
     // users from renaming or removing entries owned by another account.
-    if uid == 0 && (mode & libc::S_ISVTX as u32) != 0 {
+    if uid == 0 && (mode & 0o1000) != 0 {
         return true;
     }
     (mode & 0o022) == 0
