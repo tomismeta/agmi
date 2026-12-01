@@ -65,7 +65,9 @@ def scenario(binary, mode):
             script = native.read_text()
             script = script.replace('import json, pathlib, sys', 'import json, pathlib, sys, os, time')
             script = script.replace('artifact = ', '''root = pathlib.Path(__file__).parent
-(root / 'native-started').write_text(str(os.getpid()))
+tmp = root / 'native-started.tmp'
+tmp.write_text(str(os.getpid()))
+os.replace(tmp, root / 'native-started')
 while not (root / 'release-native').exists():
     time.sleep(0.02)
 artifact = ''')
@@ -74,8 +76,11 @@ artifact = ''')
             fixture.lanes['answer']['timeouts']['model_seconds'] = 90
             fixture.configure()
             fixture.start(resume=True)
-            fixture.wait(lambda: (root / 'native-started').exists(), 'held inference was not spawned')
-            native_pid = int((root / 'native-started').read_text())
+            fixture.wait(
+                lambda: (root / 'native-started').exists() and (root / 'native-started').read_text().strip().isdigit(),
+                'held inference was not spawned',
+            )
+            native_pid = int((root / 'native-started').read_text().strip())
             assert alive(native_pid), 'fixture did not hold a real inference child'
             fixture.wait(lambda: any(row['state'] == 'generating' for row in fixture.operations('answer')),
                          'held native child has no generating journal operation')
