@@ -1265,3 +1265,285 @@ async fn answerloop_once_allows_genuine_one_call_pitch_override() {
     assert_eq!(submit_count.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_slot_deadline_starts_at_launch_after_pending_contention() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(3),
+        run_timeout_seconds: Some(60),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+
+    // Fake Hermes interpreter that records stdin payload metadata and sleeps 1.0s
+    // during inference so a truncated preflight-based 3s deadline would fail after a
+    // 3.3s Pending wait, while a fresh 3s launch-based deadline succeeds with headroom.
+    let captured_meta = temp.path().join("captured_meta.json");
+    let interpreter = temp.path().join("slow-hermes-interpreter.py");
+    let py = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+raw = sys.stdin.read()
+payload = json.loads(raw)
+with open({meta:?}, "w") as f:
+    json.dump({{
+        "timeout_seconds": payload.get("timeout_seconds"),
+        "deadline_unix_ms": payload.get("deadline_unix_ms"),
+        "started_ms": int(time.time() * 1000),
+    }}, f)
+time.sleep(1.0)
+inv_id = payload.get("invocation_id", "run-1")
+out = json.dumps({{
+    "answer": "Pitch draft explains burn with launch-scoped deadline and durable proof.",
+    "score": None,
+    "reasoning": None,
+}})
+print(json.dumps({{
+    "provider": "openai-codex",
+    "model": payload.get("model", "fixture-model"),
+    "reasoning_effort": payload.get("reasoning", "high"),
+    "run_id": inv_id,
+    "native_turn_id": f"{{inv_id}}:{{inv_id}}:00000001",
+    "fallback_used": False,
+    "tool_count": 0,
+    "output": out,
+}}))
+"#,
+        meta = captured_meta.to_str().unwrap(),
+    );
+    std::fs::write(&interpreter, py).unwrap();
+    std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = temp.path().join("fake-slow-hermes");
+    let command = serde_json::to_string(&vec![
+        interpreter.to_str().unwrap(),
+        "-I",
+        "-c",
+        "fixture-native",
+    ])
+    .unwrap();
+    std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s' '{command}'\n")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    host.ctx.config.capabilities.answer.model.executable = executable;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
+
+    identity_fixture(&mut host, &listener).await;
+    let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    let challenge = Challenge {
+        epoch: 42,
+        words: vec!["burn".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-42".into(),
+    };
+    let mut slot = AnswerLoopSlot::default();
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge, "42:fp-42", None, &obs)
+            .unwrap()
+    );
+    let op_id = slot.run.as_ref().unwrap().op.id;
+
+    // Wait for Slot 0 preflight -> Pending.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.pending_slot().is_none() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let preflight_done_at = now();
+
+    // Simulate Judge / MinePOA contention holding the slot in Pending for longer than
+    // `slot_timeout_seconds` (3.3s > 3s) while `run_timeout_seconds` (60s) still has headroom.
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+    host.collect_answerloop(&mut slot).unwrap();
+    let pending = slot
+        .pending_slot()
+        .expect("pending slot must stay alive within run_deadline_at despite exceeding slot_timeout_seconds");
+    let key = pending.key.clone();
+    let rev = pending.lane_config_revision.to_owned();
+    let fresh_obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    slot.launch_matched(&mut host, key, fresh_obs, rev).unwrap();
+    assert!(slot.busy(), "Slot 0 must now be Running");
+
+    // Verify persisted `operation_evidence.model_deadline` was anchored to `launch_at`, not preflight.
+    let slots_at_launch = host.ctx.store.answerloop_slots(op_id).unwrap();
+    let launch_at = slots_at_launch[0]
+        .launch_at
+        .expect("admitted slot must persist launch_at");
+    let run_deadline_at = host
+        .ctx
+        .store
+        .answerloop_run(op_id)
+        .unwrap()
+        .unwrap()
+        .run_deadline_at;
+    let persisted_model_deadline: Option<i64> =
+        rusqlite::Connection::open(host.ctx.config.state_dir.join("state.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT model_deadline FROM operation_evidence WHERE operation_id=?1",
+                [op_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    let persisted_model_deadline =
+        persisted_model_deadline.expect("operation_evidence.model_deadline must be set on launch");
+    assert!(
+        persisted_model_deadline >= launch_at + 3 && persisted_model_deadline <= run_deadline_at,
+        "persisted model_deadline ({persisted_model_deadline}) must be anchored at launch_at ({launch_at}) + 3s and <= run_deadline_at ({run_deadline_at})"
+    );
+    assert!(
+        persisted_model_deadline > preflight_done_at + 3,
+        "persisted model_deadline ({persisted_model_deadline}) must exceed stale preflight deadline ({})",
+        preflight_done_at + 3
+    );
+
+    // Wait for Slot 0's 1.0s inference to finish cleanly within its fresh 3s launch budget.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            host.collect_answerloop(&mut slot).unwrap();
+            let slots = host.ctx.store.answerloop_slots(op_id).unwrap();
+            if slots[0].execution != SlotExecution::Reserved {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let slots = host.ctx.store.answerloop_slots(op_id).unwrap();
+    assert_eq!(slots[0].execution, SlotExecution::Completed);
+    assert_eq!(slots[0].outcome, SlotOutcome::Captured);
+    assert_eq!(slots[0].decision, Some(SlotDecision::CandidateValid));
+
+    let meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(&captured_meta).unwrap()).unwrap();
+    assert_eq!(
+        meta["timeout_seconds"].as_u64(),
+        Some(3),
+        "Hermes bridge must receive the full launch-scoped slot_timeout_seconds"
+    );
+    let started_ms = meta["started_ms"].as_u64().unwrap();
+    let deadline_unix_ms = meta["deadline_unix_ms"].as_u64().unwrap();
+    assert!(
+        deadline_unix_ms >= started_ms + 1500,
+        "Hermes deadline_unix_ms ({deadline_unix_ms}) must be freshly anchored at launch ({started_ms})"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_pending_slot_retires_when_run_deadline_elapses_and_clamps_budget() {
+    let past = now() - 1;
+    assert!(
+        crate::solver::ExecutionDeadline::from_budget_capped(Duration::from_secs(30), past)
+            .is_none()
+    );
+    let cap = now() + 5;
+    let clamped =
+        crate::solver::ExecutionDeadline::from_budget_capped(Duration::from_secs(300), cap)
+            .expect("future cap yields clamped deadline");
+    assert_eq!(clamped.unix_seconds, cap);
+    assert!(clamped.at <= tokio::time::Instant::now() + Duration::from_secs(5));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(2),
+        run_timeout_seconds: Some(2),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
+
+    identity_fixture(&mut host, &listener).await;
+    let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    let challenge = Challenge {
+        epoch: 42,
+        words: vec!["burn".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-42".into(),
+    };
+    let mut slot = AnswerLoopSlot::default();
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge, "42:fp-42", None, &obs)
+            .unwrap()
+    );
+    let op_id = slot.run.as_ref().unwrap().op.id;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.pending_slot().is_none() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Wait past the 2s run_deadline_at; pending slot must retire cleanly as NotStarted
+    // without ever launching the model.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    host.collect_answerloop(&mut slot).unwrap();
+    assert!(slot.pending_slot().is_none());
+    let slots = host.ctx.store.answerloop_slots(op_id).unwrap();
+    assert_eq!(slots[0].execution, SlotExecution::NotStarted);
+    assert_eq!(slots[0].outcome, SlotOutcome::NotStarted);
+    assert!(slots[0].launch_at.is_none());
+    assert!(!counter.exists(), "expired run must never launch model");
+}

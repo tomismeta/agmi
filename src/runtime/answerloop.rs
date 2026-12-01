@@ -78,6 +78,7 @@ struct ActiveRun {
     producer_revision: String,
     authority_epoch: u64,
     run_deadline_at: i64,
+    run_deadline_instant: tokio::time::Instant,
     eff: EffectiveAnswerLoop,
     slot: Option<ActiveSlot>,
 }
@@ -123,18 +124,26 @@ impl AnswerLoopSlot {
         }
     }
 
-    fn pending_expired_at(run_deadline_at: i64, slot: &ActiveSlot) -> bool {
-        if now() >= run_deadline_at {
-            return true;
-        }
-        slot.pending.as_ref().is_some_and(|pending| {
-            let deadline = pending.execution_deadline();
-            tokio::time::Instant::now() >= deadline.at || now() >= deadline.unix_seconds
-        })
+    fn pending_expired_at(
+        run_deadline_at: i64,
+        run_deadline_instant: tokio::time::Instant,
+    ) -> bool {
+        now() >= run_deadline_at || tokio::time::Instant::now() >= run_deadline_instant
     }
 
-    fn pending_expired(run: &ActiveRun, slot: &ActiveSlot) -> bool {
-        Self::pending_expired_at(run.run_deadline_at, slot)
+    fn pending_expired(run: &ActiveRun) -> bool {
+        Self::pending_expired_at(run.run_deadline_at, run.run_deadline_instant)
+    }
+
+    fn slot_launch_deadline(run: &ActiveRun) -> Option<crate::solver::ExecutionDeadline> {
+        let remaining_monotonic = run
+            .run_deadline_instant
+            .checked_duration_since(tokio::time::Instant::now())?;
+        if remaining_monotonic.is_zero() {
+            return None;
+        }
+        let budget = Duration::from_secs(run.eff.slot_timeout_seconds).min(remaining_monotonic);
+        crate::solver::ExecutionDeadline::from_budget_capped(budget, run.run_deadline_at)
     }
 
     fn begin(
@@ -280,6 +289,10 @@ impl AnswerLoopSlot {
             .store
             .answerloop_run(op.id)?
             .context("created answerloop run missing")?;
+        let run_deadline_instant = tokio::time::Instant::now()
+            + Duration::from_secs(
+                u64::try_from(run_rec.run_deadline_at.saturating_sub(now())).unwrap_or(0),
+            );
         self.run = Some(ActiveRun {
             op,
             binding,
@@ -294,6 +307,7 @@ impl AnswerLoopSlot {
             producer_revision,
             authority_epoch: host.authority_epoch,
             run_deadline_at: run_rec.run_deadline_at,
+            run_deadline_instant,
             eff,
             slot: None,
         });
@@ -309,7 +323,7 @@ impl AnswerLoopSlot {
         if let Some(slot) = run.slot.as_ref()
             && matches!(slot.flight, SlotFlight::Pending)
         {
-            if Self::pending_expired(run, slot) {
+            if Self::pending_expired(run) {
                 let slot = run.slot.take().expect("expired pending loop slot");
                 Self::finish_not_started_slot(
                     host,
@@ -333,6 +347,7 @@ impl AnswerLoopSlot {
             }
         }
         let run_deadline_at = run.run_deadline_at;
+        let run_deadline_instant = run.run_deadline_instant;
         let mut expired_pending = false;
         let completion = if let Some(slot) = run.slot.as_mut() {
             match &mut slot.flight {
@@ -340,7 +355,7 @@ impl AnswerLoopSlot {
                     Ok(PreflightCompletion::Pending(pending)) => {
                         slot.pending = Some(pending);
                         slot.flight = SlotFlight::Pending;
-                        if Self::pending_expired_at(run_deadline_at, slot) {
+                        if Self::pending_expired_at(run_deadline_at, run_deadline_instant) {
                             expired_pending = true;
                         }
                         None
@@ -943,7 +958,7 @@ impl AnswerLoopSlot {
         if !matches!(slot.flight, SlotFlight::Pending) || Self::slot_key(run, slot) != key {
             return Ok(());
         }
-        if Self::pending_expired(run, slot) {
+        if Self::pending_expired(run) {
             return self.retire_pending(
                 host,
                 &key,
@@ -996,8 +1011,16 @@ impl AnswerLoopSlot {
                 false,
             );
         }
-        let deadline = pending.execution_deadline();
-        let effective_deadline_unix = deadline.unix_seconds.min(run.run_deadline_at);
+        let Some(deadline) = Self::slot_launch_deadline(run) else {
+            drop(lane);
+            drop(account);
+            return self.retire_pending(
+                host,
+                &key,
+                NativeReasonCode::PendingRetired.as_str(),
+                false,
+            );
+        };
         if !host.store.admit_answerloop_slot_launch(
             &host.config,
             &account,
@@ -1005,9 +1028,9 @@ impl AnswerLoopSlot {
             &stamp,
             &run.binding,
             slot.slot_id,
-            effective_deadline_unix,
+            deadline.unix_seconds,
         )? {
-            if Self::pending_expired(run, slot) {
+            if Self::pending_expired(run) {
                 drop(lane);
                 drop(account);
                 return self.retire_pending(
@@ -1035,7 +1058,10 @@ impl AnswerLoopSlot {
         slot.launch_admitted = true;
         slot.flight = SlotFlight::Admitting;
         let current = Self::final_start_current(host, run, &observation);
-        if !matches!(current, Ok(true)) || Self::pending_expired(run, &slot) {
+        if !matches!(current, Ok(true))
+            || Self::pending_expired(run)
+            || deadline.at <= tokio::time::Instant::now()
+        {
             drop(lane);
             drop(account);
             // Launch admission already committed `launch_at`; conservatively close as Unknown
@@ -1050,7 +1076,7 @@ impl AnswerLoopSlot {
             .pending
             .take()
             .expect("pending loop launch")
-            .start(deadline);
+            .start_with_launch_deadline(deadline);
         match started {
             InferenceStart::Started(flight) => {
                 slot.inference_spawned_at = Some(flight.inference_spawned_at());

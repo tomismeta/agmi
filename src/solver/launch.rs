@@ -7,13 +7,18 @@ enum PreflightProcess {
     Openclaw,
 }
 
+enum NativePayload {
+    Hermes { policy: String, prompt: String },
+    Openclaw { policy: String, prompt: String },
+}
+
 enum PendingTransport {
     Native {
         executable: PathBuf,
         arg0: Option<PathBuf>,
         args: Vec<String>,
         protocol: NativeProtocol,
-        input: Vec<u8>,
+        payload: NativePayload,
     },
     Omp(Box<omp::OmpSession>),
 }
@@ -35,6 +40,30 @@ pub(crate) struct ExecutionDeadline {
 }
 
 impl ExecutionDeadline {
+    pub(crate) fn from_budget_capped(budget: Duration, max_unix_seconds: i64) -> Option<Self> {
+        if budget.is_zero() || max_unix_seconds <= 0 {
+            return None;
+        }
+        // Capture monotonic instant before wall clock so `at` never overshoots `max_unix_seconds`.
+        let now_instant = tokio::time::Instant::now();
+        let wall_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let cap_wall = Duration::from_secs(u64::try_from(max_unix_seconds).ok()?);
+        let remaining_cap = cap_wall.checked_sub(wall_now)?;
+        if remaining_cap.is_zero() {
+            return None;
+        }
+        let effective = budget.min(remaining_cap);
+        let at = now_instant.checked_add(effective)?;
+        let target_wall = wall_now.saturating_add(effective);
+        let unix_seconds = i64::try_from(target_wall.as_secs())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::from(target_wall.subsec_nanos() != 0))
+            .min(max_unix_seconds);
+        Some(Self { at, unix_seconds })
+    }
+
     pub(super) fn unix_millis(self) -> u64 {
         // Only the monotonic deadline controls local execution. For native
         // bridges, project its remaining budget onto the wall clock without
@@ -441,32 +470,6 @@ impl PreflightFlight {
                         .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
                     let _ = sanitized_child_path(std::env::var_os("PATH").as_deref())
                         .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let seconds = remaining
-                        .as_secs()
-                        .saturating_add(u64::from(remaining.subsec_nanos() != 0));
-                    let (hermes_provider, hermes_model) = self.model.hermes_selection();
-                    let (schema_name, schema_body) = self.request.output_schema();
-                    let mut body = json!({
-                        "invocation_id": self.invocation_id,
-                        "output_schema": {
-                            "name": schema_name,
-                            "schema": schema_body,
-                        },
-                        "model": hermes_model,
-                        "reasoning": self.model.reasoning,
-                        "hermes_api_url": self.model.hermes_api_url,
-                        "timeout_seconds": seconds,
-                        "deadline_unix_ms": self.execution_deadline.unix_millis(),
-                        "policy": policy,
-                        "prompt": self.prompt,
-                    });
-                    if hermes_provider != "openai-codex" {
-                        body["provider"] = json!(hermes_provider);
-                        if self.model.hermes_api_url != crate::config::default_hermes_api_url() {
-                            body["hermes_api_url_explicit"] = json!(true);
-                        }
-                    }
                     // Execute the canonical trust-verified binary while keeping argv[0]
                     // at the venv launcher path so Python resolves pyvenv.cfg/sys.executable
                     // without triggering hermes_bootstrap's os.execv re-exec.
@@ -480,7 +483,10 @@ impl PreflightFlight {
                             runtime[3].clone(),
                         ],
                         protocol: NativeProtocol::Hermes,
-                        input: serde_json::to_vec(&body)?,
+                        payload: NativePayload::Hermes {
+                            policy: policy.to_owned(),
+                            prompt: self.prompt.clone(),
+                        },
                     })
                 }
                 PreflightProcess::Openclaw => {
@@ -488,9 +494,11 @@ impl PreflightFlight {
                         .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
                     let _ = sanitized_child_path(std::env::var_os("PATH").as_deref())
                         .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-                    let input = encode_openclaw_input(
+                    // Validate input size during preflight with worst-case timestamp width
+                    // so re-encoding with the final execution deadline cannot exceed bounds.
+                    let _ = encode_openclaw_input(
                         &self.model,
-                        self.execution_deadline.unix_millis(),
+                        u64::MAX,
                         policy,
                         &self.prompt,
                         &self.invocation_id,
@@ -505,7 +513,10 @@ impl PreflightFlight {
                             path_string(&self.executable)?,
                         ],
                         protocol: NativeProtocol::Openclaw,
-                        input,
+                        payload: NativePayload::Openclaw {
+                            policy: policy.to_owned(),
+                            prompt: self.prompt.clone(),
+                        },
                     })
                 }
                 PreflightProcess::Omp(session) => {
@@ -574,6 +585,45 @@ impl PreflightFlight {
         }
     }
 }
+fn encode_hermes_input(
+    model: &ModelConfig,
+    request: &NativeRequest,
+    invocation_id: &str,
+    policy: &str,
+    prompt: &str,
+    deadline: ExecutionDeadline,
+    current: tokio::time::Instant,
+) -> Result<Vec<u8>> {
+    let remaining = deadline.at.saturating_duration_since(current);
+    let seconds = remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() != 0))
+        .max(1);
+    let (hermes_provider, hermes_model) = model.hermes_selection();
+    let (schema_name, schema_body) = request.output_schema();
+    let mut body = json!({
+        "invocation_id": invocation_id,
+        "output_schema": {
+            "name": schema_name,
+            "schema": schema_body,
+        },
+        "model": hermes_model,
+        "reasoning": model.reasoning,
+        "hermes_api_url": model.hermes_api_url,
+        "timeout_seconds": seconds,
+        "deadline_unix_ms": deadline.unix_millis(),
+        "policy": policy,
+        "prompt": prompt,
+    });
+    if hermes_provider != "openai-codex" {
+        body["provider"] = json!(hermes_provider);
+        if model.hermes_api_url != crate::config::default_hermes_api_url() {
+            body["hermes_api_url_explicit"] = json!(true);
+        }
+    }
+    Ok(serde_json::to_vec(&body)?)
+}
+
 impl PendingLaunch {
     pub(crate) fn remaining_execution_budget(&self) -> Duration {
         self.deadline
@@ -593,6 +643,16 @@ impl PendingLaunch {
         matches!(self.transport, PendingTransport::Omp(_))
     }
     pub fn start(self, deadline: ExecutionDeadline) -> InferenceStart {
+        self.start_inner(deadline, true)
+    }
+    pub fn start_with_launch_deadline(self, deadline: ExecutionDeadline) -> InferenceStart {
+        self.start_inner(deadline, false)
+    }
+    fn start_inner(
+        self,
+        deadline: ExecutionDeadline,
+        require_pending_match: bool,
+    ) -> InferenceStart {
         let current = tokio::time::Instant::now();
         let PendingLaunch {
             transport,
@@ -603,6 +663,9 @@ impl PendingLaunch {
             deadline: pending_deadline,
             preflight_started_at,
         } = self;
+        let deadline_mismatch = require_pending_match
+            && (deadline.at != pending_deadline.at
+                || deadline.unix_seconds != pending_deadline.unix_seconds);
         match transport {
             PendingTransport::Omp(session) => {
                 let spawned_at = now();
@@ -613,10 +676,7 @@ impl PendingLaunch {
                     Some(preflight_started_at),
                     Some(spawned_at),
                 );
-                if deadline.at <= current
-                    || deadline.at != pending_deadline.at
-                    || deadline.unix_seconds != pending_deadline.unix_seconds
-                {
+                if deadline.at <= current || deadline_mismatch {
                     drop(session);
                     drop(scratch);
                     return InferenceStart::Finished(Box::new(failed(
@@ -638,7 +698,7 @@ impl PendingLaunch {
                     request,
                     invocation_id,
                     scratch,
-                    deadline: pending_deadline,
+                    deadline,
                     preflight_started_at,
                     spawned_at,
                 }))
@@ -648,13 +708,10 @@ impl PendingLaunch {
                 arg0,
                 args,
                 protocol,
-                input,
+                payload,
             } => {
                 let facts = evidence(NativePhase::Inference, Some(preflight_started_at), None);
-                if deadline.at <= current
-                    || deadline.at != pending_deadline.at
-                    || deadline.unix_seconds != pending_deadline.unix_seconds
-                {
+                if deadline.at <= current || deadline_mismatch {
                     return InferenceStart::Finished(Box::new(failed(
                         SolverNotStarted("model_deadline_exceeded").into(),
                         facts,
@@ -674,6 +731,30 @@ impl PendingLaunch {
                         facts,
                     )));
                 }
+                let encoded = match payload {
+                    NativePayload::Hermes { policy, prompt } => encode_hermes_input(
+                        &model,
+                        &request,
+                        &invocation_id,
+                        &policy,
+                        &prompt,
+                        deadline,
+                        current,
+                    ),
+                    NativePayload::Openclaw { policy, prompt } => encode_openclaw_input(
+                        &model,
+                        deadline.unix_millis(),
+                        &policy,
+                        &prompt,
+                        &invocation_id,
+                    ),
+                };
+                let input = match encoded {
+                    Ok(input) => input,
+                    Err(error) => {
+                        return InferenceStart::Finished(Box::new(failed(error, facts)));
+                    }
+                };
                 match spawn_native(&executable, arg0.as_deref(), &args, &scratch.0) {
                     Ok(child) => InferenceStart::Started(Box::new(InferenceFlight {
                         process: FlightProcess::Native {
@@ -685,7 +766,7 @@ impl PendingLaunch {
                         request,
                         invocation_id,
                         scratch,
-                        deadline: pending_deadline,
+                        deadline,
                         preflight_started_at,
                         spawned_at: now(),
                     })),
