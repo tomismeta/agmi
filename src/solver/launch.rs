@@ -439,6 +439,8 @@ impl PreflightFlight {
                     let lexical_python = PathBuf::from(&runtime[0]);
                     let python = resolve_executable(&lexical_python)
                         .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
+                    let _ = sanitized_child_path(std::env::var_os("PATH").as_deref())
+                        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let seconds = remaining
                         .as_secs()
@@ -484,6 +486,8 @@ impl PreflightFlight {
                 PreflightProcess::Openclaw => {
                     let node = resolve_executable(Path::new("node"))
                         .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
+                    let _ = sanitized_child_path(std::env::var_os("PATH").as_deref())
+                        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
                     let input = encode_openclaw_input(
                         &self.model,
                         self.execution_deadline.unix_millis(),

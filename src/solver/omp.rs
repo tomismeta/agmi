@@ -390,16 +390,19 @@ fn qualify_catalog_model(
     model_id: &str,
     reasoning: &str,
 ) -> Result<u64> {
+    let provider_present = || {
+        models
+            .iter()
+            .any(|m| m["provider"].as_str() == Some(provider))
+    };
     let entry = match find_unique_catalog_model(models, provider, model_id)? {
         Some(entry) => entry,
         None => {
-            if let Some(base_id) = openrouter_base_model(provider, model_id) {
-                find_unique_catalog_model(models, provider, base_id)?
-                    .ok_or_else(|| not_started("native_auth_unavailable"))?
-            } else if provider == "openrouter"
-                && let Some((base_id, _)) = model_id.rsplit_once(':')
-                && find_unique_catalog_model(models, provider, base_id)?.is_some()
+            if let Some(base_id) = openrouter_base_model(provider, model_id)
+                && let Some(entry) = find_unique_catalog_model(models, provider, base_id)?
             {
+                entry
+            } else if provider_present() {
                 return Err(not_started(API_UNSUPPORTED));
             } else {
                 return Err(not_started("native_auth_unavailable"));
@@ -788,6 +791,13 @@ mod tests {
         assert_eq!(failure_code(&err), "native_api_unsupported");
         assert!(!execution_may_have_started(&err));
         let err = qualify_catalog_model(&models, "google", "missing", "off").unwrap_err();
+        assert_eq!(failure_code(&err), "native_api_unsupported");
+        assert!(!execution_may_have_started(&err));
+        let err =
+            qualify_catalog_model(&models, "openrouter", "missing/model:nitro", "off").unwrap_err();
+        assert_eq!(failure_code(&err), "native_api_unsupported");
+        assert!(!execution_may_have_started(&err));
+        let err = qualify_catalog_model(&models, "unauthenticated", "missing", "off").unwrap_err();
         assert_eq!(failure_code(&err), "native_auth_unavailable");
         assert!(!execution_may_have_started(&err));
         let err = qualify_catalog_model(&models, "custom", "dup", "off").unwrap_err();
