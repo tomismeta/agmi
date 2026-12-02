@@ -54,6 +54,18 @@ jobs:
           # Reproducible test inputs for packaged omp acceptance (19.0.1 version-floor refusal, 19.3.0 full suite).
           fetch_omp 19.0.1 6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415
           fetch_omp 19.3.0 426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96
+          # Reproducible published v0.3.2 release binary for authentic format 4 -> 5 seamless upgrade acceptance.
+          v032_dir="$RUNNER_TEMP/agmi-v032"
+          mkdir -p "$v032_dir"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/tomismeta/agmi/releases/download/v0.3.2/agmi-v0.3.2-x86_64-unknown-linux-musl.tar.gz" \
+            --output "$v032_dir/agmi-v0.3.2.tar.gz"
+          printf '7256b1546a809edd3e429250b49d17af1df4ed8b428b83f4a1215fdbf57c326d  %s\n' "$v032_dir/agmi-v0.3.2.tar.gz" \
+            | sha256sum --strict --check
+          tar -xzf "$v032_dir/agmi-v0.3.2.tar.gz" -C "$v032_dir" agmi
+          chmod 0755 "$v032_dir/agmi"
+          v032_sha=$(sha256sum "$v032_dir/agmi" | cut -d ' ' -f 1)
+          printf 'AGMI_V032_BINARY=%s\nAGMI_V032_SHA256=%s\n' "$v032_dir/agmi" "$v032_sha" >> "$GITHUB_ENV"
       - name: Behavior tests
         run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
       - name: Lints
@@ -312,6 +324,22 @@ jobs:
             docker rm -f "$name"
             trap - EXIT
           done
+      - name: Isolated systemd published v0.3.2 seamless upgrade
+        timeout-minutes: 8
+        run: |
+          name="agmi-v032-upgrade-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
+            -v "$AGMI_V032_BINARY:/input/agmi-v032:ro" agmi-systemd-fixture
+          timeout 60 docker exec "$name" sh -c \
+            'until systemctl start user@17321.service; do sleep 1; done'
+          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -u /src/tests/systemd_smoke.py /input/agmi --suite published032 \
+            --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
       - name: Isolated model workspace recovery
         run: |
           name="agmi-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

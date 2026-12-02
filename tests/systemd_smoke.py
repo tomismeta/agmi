@@ -929,6 +929,98 @@ def published_upgrade(binary, old, expected_hash, home):
             print(f'Additional fixture cleanup failure: {error}', file=sys.stderr)
 
 
+def published_v032_upgrade(binary, old, expected_hash, home):
+    assert old is not None and expected_hash and digest(old) == expected_hash
+    before_manifest = embedded_manifest(old)
+    target_manifest = embedded_manifest(binary)
+    assert before_manifest['package_version'] == '0.3.2', before_manifest
+    assert before_manifest['journal_schema'] == '4', before_manifest
+    assert target_manifest['journal_schema'] == '5', target_manifest
+    target_hash = digest(binary)
+    assert target_hash != expected_hash
+    config_root = home / '.config/agmi'
+    config_root.mkdir(parents=True, mode=0o700)
+    fixture = Fixture(str(old), config_root)
+    for lane in fixture.lanes.values():
+        lane['mode'] = 'off'
+    fixture.configure()
+    private_files = {path: path.read_bytes() for path in (fixture.config, fixture.key, fixture.core)}
+    releases = home / '.local/share/agmi/releases'
+    record = releases / '.update-state.json'
+    installed = home / '.local/bin/agmi'
+
+    def cli(executable, *words):
+        result = run([str(executable), '--json', *words])
+        envelope = json.loads(result.stdout)
+        assert envelope['ok'] is True, envelope
+        return envelope['data']
+
+    def control():
+        with closing(sqlite3.connect(fixture.database.as_uri() + '?mode=ro', uri=True)) as db:
+            return db.execute('SELECT paused,generation,version FROM control WHERE singleton=1').fetchone()
+
+    def authority():
+        with closing(sqlite3.connect(fixture.database.as_uri() + '?mode=ro', uri=True)) as db:
+            return db.execute('SELECT database_id,dispatch_sequence FROM authority WHERE singleton=1').fetchone()
+
+    try:
+        cli(old, 'pause')
+        assert control()[2] == 4
+        cli(old, 'install', '--binary', str(old), '--sha256', expected_hash)
+        assert installed.is_symlink() and digest(installed) == expected_hash
+        cli(installed, 'resume')
+        cli(installed, 'service', 'enable')
+        cli(installed, 'service', 'start')
+        assert active('agmi.service') and active('agmi-health.timer')
+        before_states = (property_value('agmi.service', 'UnitFileState'),
+                         property_value('agmi-health.timer', 'UnitFileState'))
+        assert before_states == ('enabled', 'enabled'), before_states
+        old_pid = int(property_value('agmi.service', 'MainPID'))
+        assert old_pid > 0 and digest(pathlib.Path(f'/proc/{old_pid}/exe')) == expected_hash
+        initial_authority = authority()
+        before_control = control()
+        assert before_control[0] == 0 and before_control[2] == 4
+
+        # Invoke the installed managed v0.3.2 symlink's plain `agmi update` (no --migrate).
+        result = cli(installed, 'update', '--binary', str(binary), '--sha256', target_hash)
+        assert result['update']['status'] == 'updated', result
+        assert result['restoration']['verified'] is True, result
+        assert (releases / 'current').resolve().name == 'r-' + target_hash
+        assert installed.is_symlink() and digest(installed) == target_hash
+        assert not record.exists()
+        after_control = control()
+        assert after_control == (0, before_control[1] + 2, 5), (before_control, after_control)
+        assert authority() == initial_authority
+        assert all(path.read_bytes() == value for path, value in private_files.items())
+        assert active('agmi.service') and active('agmi-health.timer')
+        assert (property_value('agmi.service', 'UnitFileState'),
+                property_value('agmi-health.timer', 'UnitFileState')) == before_states
+        new_pid = int(property_value('agmi.service', 'MainPID'))
+        assert new_pid > 0 and new_pid != old_pid
+        assert digest(pathlib.Path(f'/proc/{new_pid}/exe')) == target_hash
+        with closing(sqlite3.connect(fixture.database.as_uri() + '?mode=ro', uri=True)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {'answerloop_run', 'answerloop_slot', 'answerloop_material'} <= tables
+        cli(installed, 'config', 'check')
+        cli(installed, 'status')
+        assert not fixture.writes and not fixture.model_calls('answer')
+        print('PASS authentic published v0.3.2 plain `agmi update` converts format 4->5 and restores live service', flush=True)
+    finally:
+        primary_failure = sys.exc_info()[0] is not None
+        try:
+            try:
+                loaded = [unit for unit in reversed(UNITS)
+                          if property_value(unit, 'LoadState') != 'not-found']
+                if loaded:
+                    systemctl('stop', *loaded)
+            finally:
+                fixture.close()
+        except Exception as error:
+            if not primary_failure:
+                raise
+            print(f'Additional fixture cleanup failure: {error}', file=sys.stderr)
+
+
 def retained_rollback(binary, old, expected_hash, home):
     assert old is not None and expected_hash and digest(old) == expected_hash
     before = embedded_manifest(old)
@@ -1242,7 +1334,7 @@ def main():
     parser.add_argument('--suite', choices=('current', 'managed-health', 'retained-rollback', 'seamless',
                         'seamless-maintenance', 'seamless-config-only', 'future-refusal',
                         'future-recovery', 'compatibility', 'compatibility-no-selection',
-                        'compatibility-auto', 'published010', 'published011', 'after-reboot'),
+                        'compatibility-auto', 'published010', 'published011', 'published032', 'after-reboot'),
                         default='current')
     parser.add_argument('--old-binary', type=pathlib.Path)
     parser.add_argument('--old-sha256')
@@ -1265,6 +1357,10 @@ def main():
     if args.suite in ('published010', 'published011'):
         published_upgrade(binary, args.old_binary.resolve(strict=True) if args.old_binary else None,
                           args.old_sha256, home)
+        return
+    if args.suite == 'published032':
+        published_v032_upgrade(binary, args.old_binary.resolve(strict=True) if args.old_binary else None,
+                               args.old_sha256, home)
         return
     if args.suite in ('future-refusal', 'future-recovery'):
         future_handoff(binary, args.future_binary.resolve(strict=True) if args.future_binary else None,
