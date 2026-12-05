@@ -35,6 +35,7 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
             return out;
         }
         "epoch" => render_epoch(&mut out, data, ui),
+        "commands" => render_commands(&mut out, data, ui),
         "reads" => render_reads(&mut out, data, ui),
         "operations_list" => render_operations_list(&mut out, data, ui),
         "logs" => render_logs(&mut out, data, ui),
@@ -80,7 +81,14 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
     out
 }
 
+fn anchor_ui(data: &Value, ui: &Ui) -> Ui {
+    data["checked_at"]
+        .as_i64()
+        .map_or(*ui, |at| ui.with_now(at))
+}
+
 fn render_status(out: &mut String, data: &Value, ui: &Ui) {
+    let ui = &anchor_ui(data, ui);
     let op_status = data["operational"]["status"].as_str().unwrap_or("unknown");
     let epoch_part = match data["current_epoch"]["epoch"].as_u64() {
         Some(ep) => {
@@ -127,6 +135,7 @@ fn render_status(out: &mut String, data: &Value, ui: &Ui) {
 }
 
 fn render_health(out: &mut String, data: &Value, ui: &Ui) {
+    let ui = &anchor_ui(data, ui);
     let verdict = match &data["healthy"] {
         Value::Bool(true) => ui.ok("healthy"),
         Value::Bool(false) => ui.err("attention required"),
@@ -253,6 +262,48 @@ fn render_health(out: &mut String, data: &Value, ui: &Ui) {
     render_diagnostic_tail(out, data, ui, false);
 }
 
+fn is_automatic_upstream_wait(data: &Value) -> bool {
+    if data["healthy"] != false {
+        return false;
+    }
+    let ctrl_comp = data["controller"]["component_state"]
+        .as_str()
+        .unwrap_or("unknown");
+    let ctrl_state = data["controller"]["state"].as_str().unwrap_or("unknown");
+    ctrl_comp == "ok"
+        && ctrl_state != "stopped"
+        && data["controller"]["reload_blocked"] != true
+        && data["participation"]["status"] == "degraded_waiting_automatically"
+}
+
+fn summary_wait_deadline(data: &Value, ui: &Ui) -> Option<i64> {
+    if let Some(until) = data["next_actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|step| step["kind"] == "wait")
+        .and_then(|step| step["until"].as_i64())
+    {
+        return Some(until);
+    }
+    agmi::capability::LaneId::NAMES
+        .iter()
+        .filter_map(|lane| {
+            let info = &data["participation"]["lanes"][lane];
+            (info["intervention"] == "automatic_recovery")
+                .then(|| info["next_at"].as_i64())
+                .flatten()
+                .filter(|ts| *ts > ui.now_unix)
+        })
+        .min()
+        .or_else(|| {
+            agmi::capability::LaneId::NAMES
+                .iter()
+                .filter_map(|lane| data["participation"]["lanes"][lane]["next_at"].as_i64())
+                .min()
+        })
+}
+
 fn summary_binding_axis(data: &Value, ui: &Ui) -> String {
     if data["healthy"] == true {
         if data["historical_reconciliation"]["status"] == "needs_triage" {
@@ -274,32 +325,25 @@ fn summary_binding_axis(data: &Value, ui: &Ui) -> String {
             || data["controller"]["reload_blocked"] == true
         {
             "Local fault · operator action required".to_owned()
-        } else {
-            let part_status = data["participation"]["status"]
-                .as_str()
-                .unwrap_or("unknown");
-            let earliest_next = agmi::capability::LaneId::NAMES
-                .iter()
-                .filter_map(|lane| data["participation"]["lanes"][lane]["next_at"].as_i64())
-                .min();
-            if part_status == "degraded_waiting_automatically" {
-                match earliest_next {
-                    Some(ts) => format!(
-                        "Upstream wait · next {} · no operator action",
-                        ui.format_ts(ts)
-                    ),
-                    None => "Upstream wait · automatic recovery · no operator action".to_owned(),
-                }
-            } else {
-                "Local/lane blocker · operator action required".to_owned()
+        } else if is_automatic_upstream_wait(data) {
+            match summary_wait_deadline(data, ui) {
+                Some(ts) => format!(
+                    "Upstream wait · next {} · no operator action",
+                    ui.format_ts(ts)
+                ),
+                None => "Upstream wait · automatic recovery · no operator action".to_owned(),
             }
+        } else {
+            "Local/lane blocker · operator action required".to_owned()
         }
     }
 }
 
 fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
+    let ui = &anchor_ui(data, ui);
     let verdict = match &data["healthy"] {
         Value::Bool(true) => ui.ok("healthy"),
+        Value::Bool(false) if is_automatic_upstream_wait(data) => ui.warn("degraded"),
         Value::Bool(false) => ui.err("attention required"),
         _ => ui.warn("unknown"),
     };
@@ -398,6 +442,7 @@ fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
 }
 
 fn render_doctor(out: &mut String, data: &Value, ui: &Ui) {
+    let ui = &anchor_ui(data, ui);
     let outcome = data["repair_outcome"]
         .as_str()
         .map(str::to_owned)
@@ -582,6 +627,37 @@ fn render_update(out: &mut String, data: &Value, ui: &Ui) {
     render_actions(out, &data["next_actions"], ui);
 }
 
+fn render_commands(out: &mut String, data: &Value, ui: &Ui) {
+    let commands = data["commands"].as_array().map_or(&[][..], Vec::as_slice);
+    let _ = writeln!(out, "{} ({}):", ui.bold("Commands"), commands.len());
+    for cmd in commands {
+        let name = cmd["name"].as_str().unwrap_or("?");
+        let mut effects = Vec::new();
+        for (key, label) in [
+            ("network_reads", "net-read"),
+            ("network_writes", "net-write"),
+            ("model_calls", "model"),
+            ("local_writes", "local-write"),
+        ] {
+            match &cmd[key] {
+                Value::Bool(true) => effects.push(label.to_owned()),
+                Value::String(cond) => effects.push(format!("{label} ({cond})")),
+                _ => {}
+            }
+        }
+        let effect_text = if effects.is_empty() {
+            "read-only".to_owned()
+        } else {
+            effects.join(", ")
+        };
+        let _ = writeln!(out, "  {name:<24} {effect_text}");
+    }
+    let _ = writeln!(
+        out,
+        "Use `agmi <command> --help` for usage or `agmi --json commands` for full machine metadata."
+    );
+}
+
 fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let _ = writeln!(
         out,
@@ -628,7 +704,11 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     }
     let rows = data["rows"].as_array().map_or(&[][..], Vec::as_slice);
     if rows.is_empty() {
-        let _ = writeln!(out, "Rows: none recorded for this page.");
+        if data["work_epoch"].is_null() && data["close_epoch"].is_null() {
+            let _ = writeln!(out, "Rows: no local work epochs recorded yet.");
+        } else {
+            let _ = writeln!(out, "Rows: none recorded for this page.");
+        }
     } else {
         let _ = writeln!(out, "Rows ({}):", rows.len());
         for row in rows {
@@ -2108,6 +2188,15 @@ fn render_lane_row(out: &mut String, data: &Value, lane: &str, ui: &Ui) {
             Some("artifact_grade_invalid") => {
                 let _ = write!(out, "; completed inference returned an invalid grade");
                 if let Some(detail) = model["grade_failure"].as_str() {
+                    let _ = write!(out, " ({detail})");
+                }
+            }
+            Some("artifact_select_invalid") => {
+                let _ = write!(
+                    out,
+                    "; completed inference returned an invalid select verdict"
+                );
+                if let Some(detail) = model["select_failure"].as_str() {
                     let _ = write!(out, " ({detail})");
                 }
             }

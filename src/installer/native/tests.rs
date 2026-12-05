@@ -2144,7 +2144,21 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
         "dry-run must not create .install-lock (M4)"
     );
 
-    // 1d. H5 proof: unavailable /proc refuses destructive prune fail-closed, AND a drop-in .conf protects ids[0].
+    // 1d. H5 proof: unavailable /proc refuses BOTH preview (--dry-run) and apply fail-closed
+    //     without creating `.install-lock` on dry-run or deleting candidates/orphans.
+    let dry_proc_err = releases_prune_at(&home, None, 2, true).unwrap_err();
+    assert_eq!(
+        dry_proc_err
+            .downcast_ref::<crate::lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "releases_process_scan_unavailable"
+    );
+    assert!(
+        !root.join(".install-lock").exists(),
+        "refused dry-run must still not create .install-lock (M4)"
+    );
+    assert!(root.join(&ids[0]).is_dir() && orphan_stage.is_dir());
     let proc_err = releases_prune_at(&home, None, 2, false).unwrap_err();
     assert_eq!(
         proc_err
@@ -2153,6 +2167,75 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
             .code,
         "releases_process_scan_unavailable"
     );
+    // Real Linux systemd --user / (sd-pam) / sshd-session helpers set PR_SET_DUMPABLE=0
+    // so /proc/<pid>/exe returns EACCES while comm & cmdline remain readable. Verify
+    // provably non-agmi helpers pass while non-dumpable agmi or root-referencing helpers fail closed.
+    {
+        let nd_root = temp.path.join("non-dumpable-proc");
+        let helper_systemd = nd_root.join("234");
+        let helper_sdpam = nd_root.join("235");
+        let helper_agmi = nd_root.join("999");
+        let helper_rootref = nd_root.join("1000");
+        let helper_missing = nd_root.join("1001");
+        for p in [
+            &helper_systemd,
+            &helper_sdpam,
+            &helper_agmi,
+            &helper_rootref,
+        ] {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(helper_systemd.join("comm"), b"systemd\n")?;
+        fs::write(
+            helper_systemd.join("cmdline"),
+            b"/usr/lib/systemd/systemd\0--user\0",
+        )?;
+        fs::write(helper_sdpam.join("comm"), b"(sd-pam)\n")?;
+        fs::write(helper_sdpam.join("cmdline"), b"(sd-pam)\0")?;
+        fs::write(helper_agmi.join("comm"), b"agmi\n")?;
+        fs::write(helper_agmi.join("cmdline"), b"/usr/local/bin/agmi\0run\0")?;
+        fs::write(helper_rootref.join("comm"), b"wrapper\n")?;
+        fs::write(
+            helper_rootref.join("cmdline"),
+            format!("/bin/sh\0-c\0{}/{}/agmi\0", root.display(), ids[0]).as_bytes(),
+        )?;
+        let canon_root = fs::canonicalize(&root)?;
+        let mut active = std::collections::BTreeSet::new();
+        assert!(verify_non_dumpable_own_proc(
+            &helper_systemd,
+            &root,
+            &canon_root,
+            &mut active
+        ));
+        assert!(verify_non_dumpable_own_proc(
+            &helper_sdpam,
+            &root,
+            &canon_root,
+            &mut active
+        ));
+        assert!(verify_non_dumpable_own_proc(
+            &helper_missing,
+            &root,
+            &canon_root,
+            &mut active
+        ));
+        assert!(!verify_non_dumpable_own_proc(
+            &helper_agmi,
+            &root,
+            &canon_root,
+            &mut active
+        ));
+        assert!(!verify_non_dumpable_own_proc(
+            &helper_rootref,
+            &root,
+            &canon_root,
+            &mut active
+        ));
+        assert!(
+            active.contains(&ids[0]),
+            "release id seen in non-dumpable cmdline must still be protected"
+        );
+    }
     let dropin_dir = units.join("agmi.service.d");
     fs::create_dir_all(&dropin_dir)?;
     // Include multi-byte UTF-8 comment near `r-` to verify zero UTF-8 slicing panic (H5).
@@ -2173,16 +2256,18 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
     );
     fs::remove_dir_all(&dropin_dir)?;
 
-    // Corrupt .previous-release must fail closed on destructive prune rather than clearing rollback protection.
+    // Corrupt .previous-release must fail closed on BOTH preview (--dry-run) and apply.
     fs::write(root.join(PREVIOUS_RELEASE_FILE), b"not-a-release-id\n")?;
-    let bad_prev = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
-    assert_eq!(
-        bad_prev
-            .downcast_ref::<crate::lifecycle::LifecycleError>()
-            .unwrap()
-            .code,
-        "releases_references_unverifiable"
-    );
+    for dry_run in [true, false] {
+        let bad_prev = releases_prune_at(&home, Some(&proc_dir), 2, dry_run).unwrap_err();
+        assert_eq!(
+            bad_prev
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "releases_references_unverifiable"
+        );
+    }
     record_previous_release(&root, &ids[3], &ids[4])?;
 
     // Failed predecessor persistence (e.g. read-only releases root) must propagate Err rather
@@ -2301,17 +2386,19 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
         assert!(root.join(&ids[0]).is_dir());
         fs::write(&manifest_path, manifests[0].as_bytes())?;
 
-        // Tampered candidate binary digest must fail closed.
+        // Tampered candidate binary digest must fail closed on BOTH preview and apply.
         let bin_path = root.join(&ids[0]).join("agmi");
         fs::write(&bin_path, b"tampered-binary")?;
-        let digest_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
-        assert_eq!(
-            digest_err
-                .downcast_ref::<crate::lifecycle::LifecycleError>()
-                .unwrap()
-                .code,
-            "releases_references_unverifiable"
-        );
+        for dry_run in [true, false] {
+            let digest_err = releases_prune_at(&home, Some(&proc_dir), 2, dry_run).unwrap_err();
+            assert_eq!(
+                digest_err
+                    .downcast_ref::<crate::lifecycle::LifecycleError>()
+                    .unwrap()
+                    .code,
+                "releases_references_unverifiable"
+            );
+        }
         assert!(root.join(&ids[0]).is_dir());
         fs::write(&bin_path, &bodies[0])?;
     }

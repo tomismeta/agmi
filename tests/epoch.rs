@@ -299,3 +299,20 @@ fn expired_raw_parse_deadline_cannot_manufacture_empty_account_reward() {
     );
     assert!(result.is_err());
 }
+
+#[test]
+fn bare_epoch_view_without_local_work_returns_unobserved_not_epoch_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.state_dir = dir.path().join("state");
+    config.network.chain = format!(
+        "epoch-bare-{}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    );
+    config.network.address = own();
+    let report = epoch::view(&config, EpochQuery::default()).unwrap();
+    assert!(report["work_epoch"].is_null());
+    assert!(report["close_epoch"].is_null());
+    assert_eq!(report["rows"].as_array().unwrap().len(), 0);
+    assert_eq!(report["cache"], "not_selected");
+}

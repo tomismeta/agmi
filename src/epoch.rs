@@ -296,15 +296,19 @@ fn interest(config: &Config) -> Result<ReportInterest> {
     }
 }
 /// Pure local view: missing/corrupt/foreign report cache is unavailable, never an account error.
-pub fn view(config: &Config, query: EpochQuery) -> Result<Value> {
-    ensure!(
-        query.work_epoch.is_some() || query.close_epoch.is_some(),
-        "an epoch selector is required"
-    );
+/// When neither selector is supplied, resolves the latest locally evidenced work epoch from the
+/// read-only store (returning an explicit unobserved/empty result if no local work exists yet).
+pub fn view(config: &Config, mut query: EpochQuery) -> Result<Value> {
     ensure!(
         (1..=100).contains(&query.limit) && query.before.is_none_or(|n| n > 0),
         "epoch pagination requires limit 1..100 and positive before"
     );
+    if query.work_epoch.is_none() && query.close_epoch.is_none() {
+        query.work_epoch = match Store::read_only(config)? {
+            Some(store) => store.latest_work_epoch()?,
+            None => None,
+        };
+    }
     let (cache, cache_status) = match query.close_epoch {
         Some(epoch) => match read_cache(config, epoch) {
             Ok(Some(c)) => (Some(c), "available"),
@@ -340,19 +344,18 @@ fn render(
     if let Some(pending) = raw.and_then(|v| v["pending_matches"].as_object()) {
         matched.extend(pending.keys().cloned());
     }
-    let work = query
-        .work_epoch
-        .or(query.close_epoch)
-        .context("epoch selector")?;
-    let mut page = match Store::read_only(config)? {
-        Some(store) => store.epoch_page(
-            work,
-            query.work_epoch.is_some(),
-            &matched,
-            query.before,
-            query.limit,
-            query.private,
-        )?,
+    let mut page = match query.work_epoch.or(query.close_epoch) {
+        Some(work) => match Store::read_only(config)? {
+            Some(store) => store.epoch_page(
+                work,
+                query.work_epoch.is_some(),
+                &matched,
+                query.before,
+                query.limit,
+                query.private,
+            )?,
+            None => json!({"rows":[],"truncated":false,"next_before":null}),
+        },
         None => json!({"rows":[],"truncated":false,"next_before":null}),
     };
     let mut sourced = 0;

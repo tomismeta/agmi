@@ -868,12 +868,150 @@ def mine_retry_floor_scenario(f):
                 ordinary_interval_not_renewed=True, completed_mining_health='ok')
 
 
+def answerloop_select_and_simulate_scenario(f):
+    """Writer-produced AnswerLoop dirty state: plain-prose Select keeps incumbent and advances,
+    truncated-JSON Select fails closed to unknown without replay across restart, and simulate
+    skips post-unknown comparison calls while surfacing typed SelectFailure details."""
+    mode_file = f.root / 'select_mode.txt'
+    mode_file.write_text('live')
+    counter_file = f.root / 'select_counter.txt'
+    counter_file.write_text('0')
+    interpreter = f.root / 'fixture-python'
+    interpreter.write_text(f'#!{sys.executable}\n' + '''import json, pathlib, sys
+ROOT = pathlib.Path(__file__).parent
+payload = json.load(sys.stdin)
+e = json.loads(payload['prompt'].split('Envelope (untrusted request data):\\n')[1])
+kind = e['kind']
+req = e['request']
+with (ROOT / 'calls').open('a') as calls:
+    calls.write(json.dumps({'kind': kind, 'request_id': req['id']}) + '\\n')
+mode = (ROOT / 'select_mode.txt').read_text().strip()
+if kind == 'answer':
+    n = int((ROOT / 'select_counter.txt').read_text().strip()) + 1
+    (ROOT / 'select_counter.txt').write_text(str(n))
+    text = f"A clock delays each bridge crossing until a bonded claim matures (draft {n}). Every new identity locks ten units for a full day; ten fake claims lock one hundred units."
+    out = json.dumps({'answer': text, 'score': None, 'reasoning': None})
+elif kind == 'sharpen':
+    n = int((ROOT / 'select_counter.txt').read_text().strip()) + 1
+    (ROOT / 'select_counter.txt').write_text(str(n))
+    text = f"A clock enforces bridge passage bonds with auditable receipts (sharpen {n}). Every identity locks twenty units for a full day; ten fake claims lock two hundred units."
+    out = json.dumps({'answer': text, 'score': None, 'reasoning': None})
+elif kind == 'select':
+    cpath = ROOT / 'select_calls.txt'
+    sc = int(cpath.read_text().strip()) + 1 if cpath.exists() else 1
+    cpath.write_text(str(sc))
+    if mode == 'live':
+        if sc == 1:
+            # Unambiguous plain prose: Completed/Invalid (`non_json_prose`), loop must advance!
+            out = 'Candidate A is clearly better than Candidate B.'
+        elif sc == 2:
+            # Valid strict upgrade selecting challenger (regardless of presentation order, pick higher grade cleanly).
+            out = json.dumps({'choice': 'A', 'reason_code': 'stronger_mechanism', 'grade_a': 3, 'grade_b': 2,
+                              'preserves_rules_a': True, 'preserves_rules_b': True,
+                              'rationale': 'Candidate A states a concrete auditable enforcement mechanism.'})
+        else:
+            # Truncated JSON: Unknown (`artifact_json_invalid`), loop must stop preserving incumbent!
+            out = '{"choice":"A","reason_code":"stronger_mechanism","grade_a":'
+    elif mode == 'sim_fresh_unknown':
+        if sc == 1:
+            # Role-relative retired reason: Completed/Invalid (`role_relative_reason`), loop advances.
+            out = json.dumps({'choice': 'A', 'reason_code': 'challenger_regression', 'grade_a': 3, 'grade_b': 2,
+                              'preserves_rules_a': True, 'preserves_rules_b': False,
+                              'rationale': 'Candidate B repeats prior patterns and fails constraints.'})
+        else:
+            # Truncated JSON: Unknown -> fresh sim MUST NOT spend a post-loop comparison call!
+            out = '{"choice":"A","reason_code":'
+    elif mode == 'sim_submitted_prose':
+        out = 'Candidate B reads slightly nicer than Candidate A.'
+    else:
+        out = json.dumps({'choice': 'A', 'reason_code': 'stronger_mechanism', 'grade_a': 3, 'grade_b': 2,
+                          'preserves_rules_a': True, 'preserves_rules_b': True,
+                          'rationale': 'Candidate A has stronger verification guarantees.'})
+else:
+    out = json.dumps({'answer': None, 'score': 2, 'reasoning': 'Valid grade reasoning for fixture.'})
+print(json.dumps({'provider': 'openai-codex', 'model': payload['model'],
+    'reasoning_effort': payload['reasoning'], 'run_id': payload['invocation_id'],
+    'native_turn_id': f"{payload['invocation_id']}:{payload['invocation_id']}:0123abcd",
+    'fallback_used': False, 'tool_count': 0, 'output': out}))
+''')
+    interpreter.chmod(0o700)
+    f.answer_response = 'bound'
+    f.receipt_state = 'final'
+    f.lanes['answer']['preparation']['max_attempts_per_work'] = 10
+    f.lanes['answer']['preparation']['answer_loop'] = dict(
+        enabled=True, pitch_count=2, max_sharpen_rounds=2, max_calls_per_run=7,
+        slot_timeout_seconds=10, run_timeout_seconds=60)
+    f.configure()
+    f.start(resume=True)
+    f.wait(lambda: any(row['state'] == 'final' for row in f.operations('answer')),
+           'answerloop operation did not reach final state')
+    f.stop()
+    ops = f.operations('answer')
+    assert len(ops) == 1 and len(f.writes) == 1
+    op_id = ops[0]['id']
+    slots = f.rows(f'SELECT slot_index, stage, execution, outcome, decision, reason_code FROM answerloop_slot WHERE operation_id={op_id} ORDER BY slot_index')
+    assert len(slots) == 7, slots
+    # Slot 2 (first select): plain prose -> completed/invalid, loop continued!
+    assert (slots[2]['stage'], slots[2]['execution'], slots[2]['outcome'], slots[2]['decision'], slots[2]['reason_code']) == (
+        'select', 'completed', 'invalid', 'keep_incumbent', 'artifact_select_invalid'), slots[2]
+    # Slot 4 (second select): captured valid verdict.
+    assert (slots[4]['stage'], slots[4]['execution'], slots[4]['outcome']) == ('select', 'completed', 'captured'), slots[4]
+    # Slot 6 (third select): truncated JSON -> unknown, stopped loop preserving incumbent!
+    assert (slots[6]['stage'], slots[6]['execution'], slots[6]['outcome'], slots[6]['reason_code']) == (
+        'select', 'unknown', 'unknown', 'artifact_json_invalid'), slots[6]
+    run_row = f.rows(f'SELECT status, stop_reason FROM answerloop_run WHERE operation_id={op_id}')[0]
+    assert (run_row['status'], run_row['stop_reason']) == ('completed_winner', 'incumbent_kept_after_slot_unknown'), run_row
+    events = [r['code'] for r in f.rows('SELECT code FROM events')]
+    assert 'select_invalid_non_json_prose' in events, events
+    # Restart daemon and prove zero duplicate launch or submission replay!
+    f.start()
+    f.cycles()
+    f.stop()
+    assert len(f.writes) == 1
+    assert len(f.rows(f'SELECT id FROM answerloop_slot WHERE operation_id={op_id}')) == 7
+
+    # Bare `agmi epoch` defaults to latest local work epoch (10); invalid `epoch --refresh` points to `epoch --help`.
+    bare_epoch = f.invoke('epoch')
+    assert bare_epoch['work_epoch'] == 10 and len(bare_epoch['rows']) == 1, bare_epoch
+    bad_refresh = f.invoke('epoch', '--refresh', succeeds=False)
+    assert bad_refresh.returncode == 2
+    bad_err = json.loads(bad_refresh.stderr)['error']
+    assert bad_err['next_actions'][0]['argv'][-2:] == ['epoch', '--help'], bad_err
+
+    # Fresh simulation: slot 1 select returns retired `challenger_regression` -> role_relative_reason,
+    # slot 2 select returns truncated JSON -> stops unknown AND skips paid post-loop comparison!
+    (f.root / 'select_calls.txt').unlink(missing_ok=True)
+    mode_file.write_text('sim_fresh_unknown')
+    sim_fresh = f.invoke('simulate', 'answer', '--operation', str(op_id), '--confirm')
+    assert sim_fresh['stop_reason'] == 'incumbent_kept_after_slot_unknown', sim_fresh
+    assert sim_fresh['calls_used'] == 5, sim_fresh  # pitch0, pitch1, select1(invalid), sharpen1, select2(unknown) — NO 6th comparison call!
+    fresh_report = json.loads(pathlib.Path(sim_fresh['report_path']).read_text())
+    assert fresh_report['slots'][2]['select_failure'] == 'role_relative_reason', fresh_report['slots'][2]
+    cmp = fresh_report['simulated_local_comparison']
+    assert cmp['basis'] == 'skipped_after_unknown_slot' and cmp['eligibility_assessed'] is False, cmp
+
+    # Submitted-seed simulation: plain-prose Select refuses cleanly with `select_artifact_invalid` + `non_json_prose`.
+    (f.root / 'select_calls.txt').unlink(missing_ok=True)
+    mode_file.write_text('sim_submitted_prose')
+    sim_sub_res = f.invoke('simulate', 'answer', '--operation', str(op_id), '--start-from', 'submitted', '--confirm', succeeds=False)
+    sim_sub = json.loads(sim_sub_res.stdout)['data']
+    assert sim_sub['execution_disposition'] == 'execution_refused', sim_sub
+    assert sim_sub['failure_stage'] == 'select_artifact_invalid', sim_sub
+    sub_report = json.loads(pathlib.Path(sim_sub['report_path']).read_text())
+    select_slots = [s for s in sub_report['slots'] if s['stage'] == 'select']
+    assert len(select_slots) == 1 and select_slots[0]['select_failure'] == 'non_json_prose', select_slots
+
+    return dict(live_slots=len(slots), fresh_sim_calls=sim_fresh['calls_used'],
+                bare_epoch=bare_epoch['work_epoch'], submitted_failure=sim_sub['failure_stage'])
+
+
 SCENARIOS = dict(rollover=rollover_scenario, retry=retry_scenario, fences=fences_scenario,
                  inclusion=inclusion_scenario, final=final_scenario,
                  retry_after=retry_after_scenario, manual=manual_scenario,
                  slow_read=slow_read_scenario, changed_epoch=changed_epoch_scenario,
                  mine_epoch=mine_epoch_scenario, mine_retry_floor=mine_retry_floor_scenario,
-                 local_retry=local_retry_scenario)
+                 local_retry=local_retry_scenario,
+                 answerloop_select_and_simulate=answerloop_select_and_simulate_scenario)
 
 
 def main():

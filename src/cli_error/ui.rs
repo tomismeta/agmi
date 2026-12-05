@@ -35,6 +35,10 @@ impl Ui {
         }
     }
 
+    pub(crate) fn with_now(self, now_unix: i64) -> Self {
+        Self { now_unix, ..self }
+    }
+
     fn paint(&self, style: Style, text: &str) -> String {
         if self.color {
             format!("{style}{text}{style:#}")

@@ -1342,3 +1342,146 @@ fn render_human_covers_fleet_ox_enhancements() {
     assert!(rendered_refused.contains("stage=native_prelaunch_refused"));
     assert!(!rendered_refused.contains("simulation complete"));
 }
+
+#[test]
+fn dirty_state_operator_ux_contracts() {
+    use super::ui::Ui;
+    use clap::CommandFactory;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    // 1. work_evidence_unavailable maps to read-only `reads`, never a `status` self-loop.
+    let mut status_data = json!({
+        "checked_at": 1_700_000_000,
+        "healthy": false,
+        "issues": ["work_evidence_unavailable"],
+        "warnings": [],
+        "components": {
+            "controller": {"state": "ok", "reasons": []},
+            "answer": {"state": "ok", "reasons": []},
+            "judge": {"state": "unknown", "reasons": ["work_evidence_unavailable"]},
+            "mine": {"state": "ok", "reasons": []}
+        },
+        "intervention": {
+            "status": "operator_required",
+            "reason": "work_evidence_unavailable",
+            "next_action": "inspect_local_evidence",
+            "controller": {"owner": "managed", "state": "running", "run_mode": "continuous", "ready": true}
+        },
+        "work": {
+            "answer": {"intervention": {"status": "none_required"}},
+            "judge": {"intervention": {"status": "operator_required", "reason": "work_evidence_unavailable", "next_action": "inspect_local_evidence"}},
+            "mine": {"intervention": {"status": "none_required"}}
+        },
+        "lane_controls": {}
+    });
+    super::diagnostics(&mut status_data, Some(Path::new("/tmp/cfg.toml")));
+    let actions = status_data["next_actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["argv"] == json!(["agmi", "--config", "/tmp/cfg.toml", "reads"])),
+        "work_evidence_unavailable must point to reads: {actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a["argv"] == json!(["agmi", "--config", "/tmp/cfg.toml", "status"])),
+        "work_evidence_unavailable must not self-loop to status: {actions:?}"
+    );
+
+    // 2. health --summary renders automatic upstream wait as `degraded`, anchors both headline
+    //    and Wait action to `checked_at` (ignoring a +3s Ui clock skew), and lets local blockers win.
+    let skewed_ui = Ui::fixed(1_700_000_003);
+    let wait_summary = json!({
+        "healthy": false,
+        "checked_at": 1_700_000_000,
+        "current_epoch": {"epoch": 165, "answered": true},
+        "controller": {"state": "running", "component_state": "ok", "heartbeat_age_seconds": 4, "state_free_mib": 4096, "reload_blocked": false},
+        "participation": {
+            "status": "degraded_waiting_automatically",
+            "hosted_identity": "verified",
+            "lanes": {
+                "answer": {"state": "ok", "progress": "complete", "intervention": "none_required", "next_at": 1_700_000_001},
+                "judge": {"state": "degraded", "progress": "waiting", "intervention": "automatic_recovery", "next_at": 1_700_000_016},
+                "mine": {"state": "ok", "progress": "complete", "intervention": "none_required", "next_at": null}
+            }
+        },
+        "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+        "next_actions": [{"kind": "wait", "until": 1_700_000_016, "authorization_required": false}]
+    });
+    let rendered_wait = render_human("health_summary", &wait_summary, &skewed_ui);
+    assert!(
+        rendered_wait.contains(
+            "Health summary: degraded · epoch 165 (answered) · Upstream wait · next in 16s"
+        )
+    );
+    assert!(rendered_wait.contains("no operator action"));
+    assert!(!rendered_wait.contains("attention required"));
+    assert!(
+        rendered_wait.contains("Wait until in 16s"),
+        "{rendered_wait}"
+    );
+
+    let mut mixed_blocker = wait_summary.clone();
+    mixed_blocker["controller"]["reload_blocked"] = json!(true);
+    let rendered_mixed = render_human("health_summary", &mixed_blocker, &skewed_ui);
+    assert!(rendered_mixed.contains("Health summary: attention required"));
+    assert!(rendered_mixed.contains("Local fault · operator action required"));
+
+    // 3. Human `commands` prints compact 1-line summary (no pretty-JSON dump).
+    let discovery = json!({
+        "commands": [
+            {"name": "status", "network_reads": false, "network_writes": false, "model_calls": false, "local_writes": false},
+            {"name": "simulate answer", "network_reads": false, "network_writes": false, "model_calls": "only with --confirm", "local_writes": "private report file only with --confirm"}
+        ]
+    });
+    let rendered_cmds = render_human("commands", &discovery, &skewed_ui);
+    assert!(rendered_cmds.contains("Commands (2):"));
+    assert!(rendered_cmds.contains("status") && rendered_cmds.contains("read-only"));
+    assert!(
+        rendered_cmds.contains("simulate answer")
+            && rendered_cmds.contains("model (only with --confirm)")
+    );
+    assert!(rendered_cmds.contains("agmi --json commands"));
+    assert!(!rendered_cmds.contains('{'));
+
+    // 4. `lane show` keeps control_token visible for CAS while incidental actions stay redacted.
+    let lane_show = json!({
+        "desired": {"lane_id": "answer", "paused": false, "control_revision": 2, "control_token": "tok-cas-123"},
+        "authoritative_closure": {"state": "not_closed", "reasons": []},
+        "observed_admission": {"state": "open", "freshness": "fresh", "source": "runtime", "observed_at": 1, "valid_until": 2, "observed_control_revision": 2, "accepted_config_revision": 1},
+        "dispatch_uncertainty": {"dispatch_intent_unsettled_count": 0, "dispatch_intent_unsettled_ids": [], "ids_truncated": false, "unresolved_sent_count": 0}
+    });
+    let rendered_lane = render_human("lane_show", &lane_show, &skewed_ui);
+    assert!(rendered_lane.contains("token=tok-cas-123"));
+
+    // 5. Parser errors for recognized subcommands offer `<subcommand> --help` preserving `--config`,
+    //    and never echo arbitrary/unrecognized argv tokens.
+    let epoch_args: Vec<OsString> = ["agmi", "--config", "/tmp/c.toml", "epoch", "--refresh"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let epoch_err = crate::Cli::command()
+        .try_get_matches_from(&epoch_args)
+        .unwrap_err();
+    let parsed_epoch = super::parser(&epoch_err, Some(Path::new("/tmp/c.toml")), &epoch_args);
+    assert_eq!(
+        parsed_epoch["next_actions"][0]["argv"],
+        json!(["agmi", "--config", "/tmp/c.toml", "epoch", "--help"])
+    );
+
+    let bogus_args: Vec<OsString> = ["agmi", "evil-injected-token"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let bogus_err = crate::Cli::command()
+        .try_get_matches_from(&bogus_args)
+        .unwrap_err();
+    let parsed_bogus = super::parser(&bogus_err, None, &bogus_args);
+    assert_eq!(
+        parsed_bogus["next_actions"][0]["argv"],
+        json!(["agmi", "--help"])
+    );
+    assert!(!parsed_bogus.to_string().contains("evil-injected-token"));
+}

@@ -528,6 +528,7 @@ impl ModelSlot {
                 },
                 reason_code: NativeReasonCode::Interrupted,
                 grade_failure: None,
+                select_failure: None,
                 process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: work.preflight_started_at,

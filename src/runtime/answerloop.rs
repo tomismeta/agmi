@@ -1618,6 +1618,7 @@ impl AnswerLoopSlot {
                         }
                     }
                 };
+                let select_failure = comp.evidence.select_failure;
                 let observed_route_json = crate::solver::contract::observed_route_value(
                     &comp.evidence.reported,
                     fallback_run_id.as_deref(),
@@ -1637,7 +1638,14 @@ impl AnswerLoopSlot {
                         draft_answer: None,
                         select_rationale: select_rationale.as_deref(),
                     },
-                )
+                )?;
+                // Best-effort sanitized diagnostic after recording execution so diagnostic
+                // persistence is never a precondition for capturing the slot outcome.
+                if let Some(detail) = select_failure {
+                    let event_code = format!("select_invalid_{}", detail.as_str());
+                    let _ = host.store.event(&event_code, Some(LaneId::Answer));
+                }
+                Ok(())
             }
         }
     }
@@ -1667,6 +1675,7 @@ impl AnswerLoopSlot {
                 },
                 reason_code: NativeReasonCode::Interrupted,
                 grade_failure: None,
+                select_failure: None,
                 process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: slot.preflight_started_at,

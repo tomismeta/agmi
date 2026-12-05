@@ -715,6 +715,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                 "operation_id",
                 "failure_category",
                 "grade_failure",
+                "select_failure",
                 "current_route",
                 "current_runtime",
                 "budget_used",

@@ -410,6 +410,7 @@ pub(crate) enum SelectReasonCode {
 }
 
 impl SelectReasonCode {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 7] = [
         Self::StrongerMechanism,
         Self::BetterConstraintFit,
@@ -417,6 +418,17 @@ impl SelectReasonCode {
         Self::ClearerPrecision,
         Self::TieEquivalent,
         Self::ChallengerRegression,
+        Self::InsufficientEvidence,
+    ];
+
+    /// Role-neutral reason codes permitted for new blind A/B `Select` outputs.
+    /// `ChallengerRegression` stays in `ALL` only for decoding historical verdicts.
+    pub(crate) const BLIND_ALL: [Self; 6] = [
+        Self::StrongerMechanism,
+        Self::BetterConstraintFit,
+        Self::HigherOriginality,
+        Self::ClearerPrecision,
+        Self::TieEquivalent,
         Self::InsufficientEvidence,
     ];
 
@@ -1131,6 +1143,62 @@ mod tests {
         assert_eq!(
             PresentationOrder::IncumbentFirst.resolve_verdict(ceiling_tie, true),
             (SlotDecision::KeepIncumbent, "incumbent_kept_tie")
+        );
+
+        // Mirror the canary rule-disqualified verdict under both presentation orders:
+        // identical role-relative decision & disqualification regardless of A/B slot order.
+        let canary_chal_first = SelectVerdict {
+            choice: SelectChoice::A,
+            reason_code: SelectReasonCode::BetterConstraintFit,
+            grade_a: 3,
+            grade_b: 2,
+            preserves_rules_a: true,
+            preserves_rules_b: false,
+        };
+        let canary_inc_first = SelectVerdict {
+            choice: SelectChoice::B,
+            reason_code: SelectReasonCode::BetterConstraintFit,
+            grade_a: 2,
+            grade_b: 3,
+            preserves_rules_a: false,
+            preserves_rules_b: true,
+        };
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.resolve_verdict(canary_chal_first, false),
+            (SlotDecision::PromoteChallenger, "better_constraint_fit")
+        );
+        assert_eq!(
+            PresentationOrder::IncumbentFirst.resolve_verdict(canary_inc_first, false),
+            (SlotDecision::PromoteChallenger, "better_constraint_fit")
+        );
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.rule_disqualifications(true, false),
+            (true, false)
+        );
+        assert_eq!(
+            PresentationOrder::IncumbentFirst.rule_disqualifications(false, true),
+            (true, false)
+        );
+
+        // Blind vocabulary excludes ChallengerRegression, while historical bound verdicts
+        // carrying ChallengerRegression still decode and replay cleanly.
+        assert!(!SelectReasonCode::BLIND_ALL.contains(&SelectReasonCode::ChallengerRegression));
+        assert!(SelectReasonCode::ALL.contains(&SelectReasonCode::ChallengerRegression));
+        let historical_verdict = SelectVerdict {
+            choice: SelectChoice::A,
+            reason_code: SelectReasonCode::ChallengerRegression,
+            grade_a: 3,
+            grade_b: 1,
+            preserves_rules_a: true,
+            preserves_rules_b: false,
+        };
+        let encoded = encode_select_evidence("legacy-inv-1", historical_verdict, "Legacy verdict.");
+        let decoded = decode_select_evidence_typed(&encoded).expect("legacy verdict decodes");
+        assert_eq!(decoded.invocation_id.as_deref(), Some("legacy-inv-1"));
+        assert_eq!(decoded.verdict, historical_verdict);
+        assert_eq!(
+            PresentationOrder::IncumbentFirst.resolve_verdict(decoded.verdict, false),
+            (SlotDecision::KeepIncumbent, "challenger_regression")
         );
 
         // Rule-losing challenger never promotes even with a higher grade.

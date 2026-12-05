@@ -1587,8 +1587,12 @@ impl Store {
                             .filter(|completion| completion.outcome != NativeOutcome::Captured)
                             .map(|completion| completion.reason_code.as_str())
                     );
-                    if let Some(detail) = completion.and_then(|entry| entry.grade_failure) {
+                    if let Some(detail) = completion.as_ref().and_then(|entry| entry.grade_failure)
+                    {
                         model["grade_failure"] = json!(detail);
+                    }
+                    if let Some(detail) = completion.and_then(|entry| entry.select_failure) {
+                        model["select_failure"] = json!(detail);
                     }
                     model["current_route"] = json!(
                         lane_revisions[kind.as_str()]

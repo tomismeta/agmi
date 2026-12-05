@@ -1289,6 +1289,13 @@ def managed_health_exit(binary, home):
         assert code == 1 and ordinary['data']['healthy'] is False, ordinary
         code, managed = health('--managed-exit')
         assert code == 3 and managed['ok'] is False and managed['data']['healthy'] is False, managed
+        human_wait = subprocess.run([str(binary), 'health', '--summary'], capture_output=True,
+                                    text=True, timeout=15, check=False)
+        assert human_wait.returncode == 1, human_wait.stdout
+        assert ('Health summary: degraded' in human_wait.stdout
+                and 'Upstream wait' in human_wait.stdout
+                and 'no operator action' in human_wait.stdout
+                and 'attention required' not in human_wait.stdout), human_wait.stdout
         managed_status(3, 'success')
         service = json.loads(run([str(binary), '--json', 'service', 'status']).stdout)['data']
         assert service['manager']['controller']['active'] == 'active', service
@@ -1298,6 +1305,10 @@ def managed_health_exit(binary, home):
         run([str(binary), 'pause'])
         code, paused = health('--managed-exit')
         assert code == 1 and 'participation_paused' in paused['data']['issues'], paused
+        human_paused = subprocess.run([str(binary), 'health', '--summary'], capture_output=True,
+                                      text=True, timeout=15, check=False)
+        assert human_paused.returncode == 1, human_paused.stdout
+        assert 'Health summary: attention required' in human_paused.stdout, human_paused.stdout
         managed_status(1, 'exit-code')
         service = json.loads(run([str(binary), '--json', 'service', 'status']).stdout)['data']
         assert service['manager']['controller']['active'] == 'active', service
@@ -1587,7 +1598,11 @@ def main():
         activate(first)
         selected(first, runtime=True, timer=True)
         assert not scratch_marker.exists(), 'retained activation retained the old runtime root'
-        print('PASS running forward update and retained activation with real process identity', flush=True)
+        listed_releases = cli('releases', 'list')
+        assert listed_releases['process_scan_verified'] is True, listed_releases
+        dry_prune = cli('releases', 'prune', '--dry-run')
+        assert dry_prune['dry_run'] is True and dry_prune['pruned_count'] == 0, dry_prune
+        print('PASS running forward update, retained activation, and real systemd /proc release scan', flush=True)
 
         systemctl('stop', 'agmi.service')
         assert not scratch.exists()

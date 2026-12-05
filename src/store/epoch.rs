@@ -53,6 +53,19 @@ impl Store {
         Ok(interest)
     }
 
+    /// Highest locally recorded work epoch in `operations` (strictly by numeric
+    /// epoch, never by wall clock, last-updated row, or close cache).
+    pub(crate) fn latest_work_epoch(&self) -> Result<Option<u64>> {
+        let strict_epoch = sql_strict_solver_epoch_expr("request");
+        let sql = format!(
+            "SELECT MAX({strict_epoch}) FROM operations
+             WHERE {strict_epoch} IS NOT NULL
+               AND json_extract(CASE WHEN json_valid(request) THEN request ELSE '{{}}' END,'$.solver.kind')=kind"
+        );
+        let latest: Option<i64> = self.db.query_row(&sql, [], |row| row.get(0))?;
+        Ok(latest.and_then(|v| u64::try_from(v).ok()))
+    }
+
     pub(crate) fn epoch_page(
         &self,
         work: u64,
@@ -428,6 +441,16 @@ mod tests {
             store.epoch_page(4, true, &[], None, 50, false).unwrap()["rows"][1]["mining"]["status"],
             "not_recorded"
         );
+    }
+
+    #[test]
+    fn latest_work_epoch_selects_highest_numeric_epoch_not_last_inserted_row() {
+        let (_dir, store) = fixture();
+        assert_eq!(store.latest_work_epoch().unwrap(), None);
+        // Insert epoch 15 first, then an older epoch 11 row later.
+        seed(&store, 1, "answer:15", json!(15), "answer", None, None);
+        seed(&store, 2, "answer:11", json!(11), "answer", None, None);
+        assert_eq!(store.latest_work_epoch().unwrap(), Some(15));
     }
 
     #[test]

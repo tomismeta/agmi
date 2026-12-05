@@ -1997,7 +1997,7 @@ where
                     incumbent_disqualified: inc_disq,
                     challenger_disqualified: chal_disq,
                 });
-                slot_reports.push(json!({
+                let mut slot_report = json!({
                     "slot_id": slot_id,
                     "slot_index": slot_index,
                     "stage": "select",
@@ -2013,7 +2013,11 @@ where
                     "reason_code": reason,
                     "rubric_verdict": grades,
                     "select_rationale": rationale,
-                }));
+                });
+                if let Some(detail) = comp.evidence.select_failure {
+                    slot_report["select_failure"] = json!(detail.as_str());
+                }
+                slot_reports.push(slot_report);
                 // In `--start-from submitted`, an invalid completed Select makes the run's
                 // refusal (`select_artifact_invalid`) irrevocable; stop immediately after
                 // recording and charging this terminal slot instead of spending doomed calls
@@ -2049,6 +2053,21 @@ where
                 "preferred": "tie",
                 "decision": "keep_incumbent",
                 "reason_code": "tie_equivalent",
+            });
+        } else if matches!(
+            stop_reason,
+            crate::answerloop::StopReason::IncumbentKeptAfterSlotUnknown
+                | crate::answerloop::StopReason::AbortedUnknown
+        ) || observed_slots
+            .iter()
+            .any(|s| s.execution == SlotExecution::Unknown)
+        {
+            simulated_local_comparison = json!({
+                "official_grade": false,
+                "eligibility_assessed": false,
+                "historical_payload_status": inputs.payload_status.as_str(),
+                "basis": "skipped_after_unknown_slot",
+                "preferred": "undecided",
             });
         } else if now() >= run_deadline_at {
             simulated_local_comparison = json!({
@@ -2141,7 +2160,7 @@ where
                         &comp.evidence.reported,
                         None,
                     );
-                    json!({
+                    let mut cmp_report = json!({
                         "official_grade": false,
                         "eligibility_assessed": false,
                         "historical_payload_status": inputs.payload_status.as_str(),
@@ -2151,7 +2170,11 @@ where
                         "preferred": "undecided",
                         "execution": exec.as_str(),
                         "reason_code": comp.evidence.reason_code.as_str(),
-                    })
+                    });
+                    if let Some(detail) = comp.evidence.select_failure {
+                        cmp_report["select_failure"] = json!(detail.as_str());
+                    }
+                    cmp_report
                 }
             };
         }
@@ -3371,6 +3394,7 @@ mod tests {
                 outcome: NativeOutcome::Captured,
                 reason_code: NativeReasonCode::Captured,
                 grade_failure: None,
+                select_failure: None,
                 process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: Some(now()),
@@ -3406,6 +3430,7 @@ mod tests {
                 outcome: NativeOutcome::Captured,
                 reason_code: NativeReasonCode::Captured,
                 grade_failure: None,
+                select_failure: None,
                 process_failure: None,
                 collected_at: Some(now()),
                 preflight_started_at: Some(now()),
@@ -4335,6 +4360,7 @@ mod tests {
                             outcome: NativeOutcome::Captured,
                             reason_code: NativeReasonCode::Captured,
                             grade_failure: None,
+                            select_failure: None,
                             process_failure: None,
                             collected_at: Some(now()),
                             preflight_started_at: Some(now()),
@@ -4595,6 +4621,7 @@ mod tests {
                                 outcome: NativeOutcome::Captured,
                                 reason_code: NativeReasonCode::Captured,
                                 grade_failure: None,
+                                select_failure: None,
                                 process_failure: None,
                                 collected_at: Some(now()),
                                 preflight_started_at: Some(now()),
@@ -4680,6 +4707,7 @@ mod tests {
                         outcome: NativeOutcome::NotStarted,
                         reason_code: NativeReasonCode::NativeAuthUnavailable,
                         grade_failure: None,
+                        select_failure: None,
                         process_failure: None,
                         collected_at: Some(now()),
                         preflight_started_at: Some(now()),
@@ -4784,6 +4812,7 @@ mod tests {
                                     outcome: NativeOutcome::Captured,
                                     reason_code: NativeReasonCode::Captured,
                                     grade_failure: None,
+                                    select_failure: None,
                                     process_failure: None,
                                     collected_at: Some(now()),
                                     preflight_started_at: Some(now()),
@@ -5008,6 +5037,7 @@ mod tests {
                         outcome: NativeOutcome::NotStarted,
                         reason_code: NativeReasonCode::NativeAuthUnavailable,
                         grade_failure: None,
+                        select_failure: None,
                         process_failure: None,
                         collected_at: Some(now()),
                         preflight_started_at: Some(now()),
@@ -5060,6 +5090,7 @@ mod tests {
                             outcome: NativeOutcome::Invalid,
                             reason_code: NativeReasonCode::NativeArtifactInvalid,
                             grade_failure: None,
+                            select_failure: None,
                             process_failure: None,
                             collected_at: Some(now()),
                             preflight_started_at: Some(now()),
@@ -5151,6 +5182,7 @@ mod tests {
                             outcome: NativeOutcome::Unknown,
                             reason_code: NativeReasonCode::HermesTimeout,
                             grade_failure: None,
+                            select_failure: None,
                             process_failure: None,
                             collected_at: Some(now()),
                             preflight_started_at: Some(now()),
@@ -5235,6 +5267,7 @@ mod tests {
                                 outcome: NativeOutcome::Invalid,
                                 reason_code: NativeReasonCode::NativeArtifactInvalid,
                                 grade_failure: None,
+                                select_failure: None,
                                 process_failure: None,
                                 collected_at: Some(now()),
                                 preflight_started_at: Some(now()),
@@ -5300,6 +5333,7 @@ mod tests {
                                             outcome: NativeOutcome::Invalid,
                                             reason_code: NativeReasonCode::NativeArtifactInvalid,
                                             grade_failure: None,
+                                            select_failure: None,
                                             process_failure: None,
                                             collected_at: Some(now()),
                                             preflight_started_at: Some(now()),
@@ -5362,6 +5396,7 @@ mod tests {
                                     outcome: NativeOutcome::Invalid,
                                     reason_code: NativeReasonCode::NativeArtifactInvalid,
                                     grade_failure: None,
+                                    select_failure: None,
                                     process_failure: None,
                                     collected_at: Some(now()),
                                     preflight_started_at: Some(now()),

@@ -176,10 +176,11 @@ impl NativeRequest {
                 }),
             ),
             Self::Select(_) => {
-                let reason_codes: Vec<&'static str> = crate::answerloop::SelectReasonCode::ALL
-                    .iter()
-                    .map(|code| code.as_str())
-                    .collect();
+                let reason_codes: Vec<&'static str> =
+                    crate::answerloop::SelectReasonCode::BLIND_ALL
+                        .iter()
+                        .map(|code| code.as_str())
+                        .collect();
                 (
                     "agmi_select",
                     json!({
@@ -468,6 +469,28 @@ codes!(GradeFailure {
     ReasoningTooShort,
     ReasoningTooLong,
 });
+codes!(SelectFailure {
+    InvalidFields,
+    RoleRelativeReason,
+    RationaleTooShort,
+    RationaleTooLong,
+    GradeOutOfRange,
+    InconsistentVerdict,
+    NonJsonProse,
+});
+impl SelectFailure {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidFields => "invalid_fields",
+            Self::RoleRelativeReason => "role_relative_reason",
+            Self::RationaleTooShort => "rationale_too_short",
+            Self::RationaleTooLong => "rationale_too_long",
+            Self::GradeOutOfRange => "grade_out_of_range",
+            Self::InconsistentVerdict => "inconsistent_verdict",
+            Self::NonJsonProse => "non_json_prose",
+        }
+    }
+}
 codes!(StdoutShape {
     Empty,
     NonJson,
@@ -732,6 +755,8 @@ pub struct NativeAttemptCompletion {
     pub reason_code: NativeReasonCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade_failure: Option<GradeFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_failure: Option<SelectFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_failure: Option<ProcessFailureEvidence>,
     pub collected_at: Option<i64>,

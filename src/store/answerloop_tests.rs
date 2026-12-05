@@ -174,6 +174,7 @@ fn native_completion(
         outcome,
         reason_code: NativeReasonCode::NativeArtifactInvalid,
         grade_failure: None,
+        select_failure: None,
         process_failure: None,
         collected_at: Some(now()),
         preflight_started_at: Some(now()),

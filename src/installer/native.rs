@@ -1831,6 +1831,71 @@ struct ReferenceScan {
     proc_verified: bool,
 }
 
+fn read_proc_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular proc file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Inspect a non-dumpable (`PR_SET_DUMPABLE=0`) own-UID process whose `/proc/<pid>/exe`
+/// returned `PermissionDenied` (e.g. `systemd --user`, `(sd-pam)`, `sshd-session`).
+/// Returns `true` only when the process either exited mid-scan or is provably a
+/// non-`agmi` helper whose `comm` and `cmdline` do not reference `agmi` or the
+/// releases root; any release IDs observed in `cmdline` are still protected.
+fn verify_non_dumpable_own_proc(
+    pid_dir: &Path,
+    root: &Path,
+    canonical_root: &Path,
+    active_proc: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    let comm_bytes = match read_proc_bytes(&pid_dir.join("comm"), 256) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let cmdline_bytes = match read_proc_bytes(&pid_dir.join("cmdline"), 64 * 1024) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let cmdline_lossy = String::from_utf8_lossy(&cmdline_bytes);
+    extract_release_ids_from_text(&cmdline_lossy, active_proc);
+    let comm = String::from_utf8_lossy(&comm_bytes);
+    let comm = comm.trim();
+    if comm.is_empty() || comm == "agmi" || comm.starts_with("agmi-") {
+        return false;
+    }
+    let argv0 = cmdline_bytes
+        .split(|&b| b == 0)
+        .next()
+        .map(|s| String::from_utf8_lossy(s))
+        .unwrap_or_default();
+    let argv0_base = Path::new(argv0.as_ref())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if argv0_base == "agmi" || argv0_base.starts_with("agmi-") {
+        return false;
+    }
+    let root_str = root.to_string_lossy();
+    let canon_str = canonical_root.to_string_lossy();
+    if cmdline_lossy.contains(root_str.as_ref()) || cmdline_lossy.contains(canon_str.as_ref()) {
+        return false;
+    }
+    true
+}
+
 fn collect_referenced_release_ids(
     root: &Path,
     bin: &Path,
@@ -1969,9 +2034,12 @@ fn collect_referenced_release_ids(
         }
     }
     // Inspect active processes via /proc/*/exe; mark proc_verified=false if proc_root is absent,
-    // unreadable, or an own-UID process's `exe` symlink fails with a non-NotFound error.
+    // unreadable, /proc/self/exe is unreadable on real /proc, or an own-UID process's `exe`
+    // symlink fails with a non-NotFound error that is not a provably non-agmi non-dumpable helper
+    // (such as `systemd --user`, `(sd-pam)`, or `sshd-session`).
     let mut proc_verified = false;
     if let Some(proc_dir) = proc_root
+        && (proc_dir != Path::new("/proc") || fs::read_link(proc_dir.join("self/exe")).is_ok())
         && let Ok(entries) = fs::read_dir(proc_dir)
     {
         use std::os::unix::fs::MetadataExt;
@@ -2012,6 +2080,16 @@ fn collect_referenced_release_ids(
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if !verify_non_dumpable_own_proc(
+                        &entry.path(),
+                        root,
+                        &canonical_root,
+                        &mut active_proc,
+                    ) {
+                        proc_verified = false;
+                    }
+                }
                 Err(_) => {
                     proc_verified = false;
                 }
@@ -2203,27 +2281,27 @@ pub(super) fn releases_prune_at(
     }
     let refs = collect_referenced_release_ids(&root, &bin, &units, proc_root);
     let rollback_result = read_previous_release(&root, refs.current_id.as_deref());
-    // H4/H5: Refuse destructive pruning whenever managed links, units, drop-ins, rollback
-    // pointer, or process scan cannot be verified.
-    if !dry_run && (refs.unverifiable_refs || rollback_result.is_err()) {
+    // H4/H5: Refuse both preview (--dry-run) and destructive prune identically whenever
+    // managed links, units, drop-ins, rollback pointer, or process scan cannot be verified.
+    if refs.unverifiable_refs || rollback_result.is_err() {
         return Err(crate::lifecycle::LifecycleError {
             code: "releases_references_unverifiable",
-            message: "Refusing destructive release prune because one or more managed links, units, drop-in overrides, or the rollback pointer could not be verified.",
+            message: "Refusing release prune because one or more managed links, units, drop-in overrides, or the rollback pointer could not be verified.",
         }
         .into());
     }
-    if !dry_run && !refs.proc_verified {
+    if !refs.proc_verified {
         return Err(crate::lifecycle::LifecycleError {
             code: "releases_process_scan_unavailable",
-            message: "Refusing destructive release prune because running-process verification (/proc) is unavailable.",
+            message: "Refusing release prune because running-process verification (/proc) is unavailable.",
         }
         .into());
     }
     let entries = scan_releases(&root)?;
-    if !dry_run && account_owned_ancestors(&root, home).is_err() {
+    if account_owned_ancestors(&root, home).is_err() {
         return Err(crate::lifecycle::LifecycleError {
             code: "releases_references_unverifiable",
-            message: "Refusing destructive release prune because the releases root ancestry is not exclusively account-owned.",
+            message: "Refusing release prune because the releases root ancestry is not exclusively account-owned.",
         }
         .into());
     }
@@ -2239,22 +2317,20 @@ pub(super) fn releases_prune_at(
             kept_ids.insert(entry.id.clone());
         }
     }
-    if !dry_run {
-        // Refuse destructive deletion of any release directory whose MANIFEST identity,
-        // binary SHA-256 digest, or exclusive account ownership cannot be verified.
-        for entry in &entries {
-            if !kept_ids.contains(&entry.id) {
-                let candidate_dir = root.join(&entry.id);
-                if !entry.manifest_verified
-                    || account_owned(&candidate_dir).is_err()
-                    || verified_release_executable(&candidate_dir, &entry.id, false).is_err()
-                {
-                    return Err(crate::lifecycle::LifecycleError {
-                        code: "releases_references_unverifiable",
-                        message: "Refusing destructive release prune because a candidate release failed manifest, binary digest, or ownership verification.",
-                    }
-                    .into());
+    // Refuse both preview and deletion of any candidate release directory whose MANIFEST
+    // identity, binary SHA-256 digest, or exclusive account ownership cannot be verified.
+    for entry in &entries {
+        if !kept_ids.contains(&entry.id) {
+            let candidate_dir = root.join(&entry.id);
+            if !entry.manifest_verified
+                || account_owned(&candidate_dir).is_err()
+                || verified_release_executable(&candidate_dir, &entry.id, false).is_err()
+            {
+                return Err(crate::lifecycle::LifecycleError {
+                    code: "releases_references_unverifiable",
+                    message: "Refusing release prune because a candidate release failed manifest, binary digest, or ownership verification.",
                 }
+                .into());
             }
         }
     }

@@ -226,11 +226,11 @@ enum Command {
         #[command(subcommand)]
         command: OperationsCommand,
     },
-    /// Inspect local epoch evidence; fetch public reports only with --refresh.
+    /// Inspect local epoch evidence (defaults to latest local work epoch); fetch public reports only with --refresh.
     Epoch {
-        #[arg(long, required_unless_present = "close_epoch")]
+        #[arg(long)]
         work_epoch: Option<u64>,
-        #[arg(long, required_unless_present = "work_epoch")]
+        #[arg(long)]
         close_epoch: Option<u64>,
         /// Refresh bounded public close-report evidence without credentials.
         #[arg(long, requires = "close_epoch")]
@@ -2526,7 +2526,7 @@ async fn main() {
                     .map(PathBuf::from)
             })
         });
-    let cli = match Cli::try_parse_from(arguments) {
+    let cli = match Cli::try_parse_from(&arguments) {
         Ok(cli) => cli,
         Err(error)
             if matches!(
@@ -2537,7 +2537,7 @@ async fn main() {
             error.exit()
         }
         Err(error) => {
-            let error = cli_error::parser(&error, parser_config.as_deref());
+            let error = cli_error::parser(&error, parser_config.as_deref(), &arguments);
             if json_requested {
                 eprintln!(
                     "{}",

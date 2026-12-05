@@ -81,7 +81,36 @@ pub(super) fn token_lane(argv: &Value) -> Option<&str> {
         .then_some(lane)
 }
 
-pub(crate) fn parser(error: &clap::Error, config: Option<&Path>) -> Value {
+fn recognized_epoch_subcommand(args: &[std::ffi::OsString]) -> bool {
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if text == "--config" {
+            skip_next = true;
+            continue;
+        }
+        if text.starts_with('-') {
+            continue;
+        }
+        return text == "epoch";
+    }
+    false
+}
+
+pub(crate) fn parser(
+    error: &clap::Error,
+    config: Option<&Path>,
+    args: &[std::ffi::OsString],
+) -> Value {
     fn fields(command: &clap::Command, names: &mut Vec<String>) {
         for arg in command.get_arguments() {
             if let Some(long) = arg.get_long() {
@@ -120,10 +149,15 @@ pub(crate) fn parser(error: &clap::Error, config: Option<&Path>) -> Value {
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => "invalid_field_value",
         _ => "invalid_arguments",
     };
+    let help_action = if recognized_epoch_subcommand(args) {
+        action(config, &["epoch", "--help"], false)
+    } else {
+        action(config, &["--help"], false)
+    };
     json!({"code":"invalid_arguments","message":"Invalid command arguments.",
         "details":{"reason":reason,"fields":fields,
             "missing_fields":if error.kind() == ErrorKind::MissingRequiredArgument { fields.clone() } else { Vec::new() }},
-        "next_actions":[action(config, &["--help"], false)]})
+        "next_actions":[help_action]})
 }
 
 pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
@@ -507,7 +541,8 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
             "model_work_overdue" | "model_execution_unresolved" | "participation_risk_admitted" |
             "admission_blocked" => (&["operations", "list"], false),
             "challenge_unobserved" | "challenge_observation_stale" | "current_epoch_unanswered" |
-            "answer_evidence_unavailable" | "hosted_identity_unverified" | "hosted_identity_unobserved" |
+            "answer_evidence_unavailable" | "work_evidence_unavailable" |
+            "hosted_identity_unverified" | "hosted_identity_unobserved" |
             "hosted_identity_unavailable" | "hosted_identity_invalid_response" |
             "hosted_identity_legacy_unknown" | "hosted_identity_authentication_failed" => (&["reads"], false),
             "hosted_identity_mismatch" => (&["config", "show"], false),

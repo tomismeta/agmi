@@ -290,6 +290,7 @@ fn evidence(
         outcome: NativeOutcome::NotStarted,
         reason_code: NativeReasonCode::InvalidSolverSetup,
         grade_failure: None,
+        select_failure: None,
         process_failure: None,
         collected_at: Some(now()),
         preflight_started_at: started,
@@ -302,6 +303,7 @@ fn failed(error: anyhow::Error, mut facts: NativeAttemptCompletion) -> NativeCom
     let code = NativeReasonCode::from_error(&error);
     facts.reason_code = code;
     facts.grade_failure = error.downcast_ref::<GradeFailure>().copied();
+    facts.select_failure = error.downcast_ref::<SelectFailure>().copied();
     facts.process_failure = error.downcast_ref::<ProcessFailureEvidence>().copied();
     facts.collected_at = Some(now());
     if facts.inference_spawned_at.is_some() && execution_may_have_started(&error) {
