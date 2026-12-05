@@ -254,9 +254,33 @@ def large_guidance(label, char):
     return label + char * (64 * 1024 - len(label))
 
 
-def discover_non_chat_model(omp: Path, scratch: Path) -> str:
+def discover_omp_capabilities(omp: Path, scratch: Path) -> tuple[str, bool]:
+    """Query `GET /v1/pi/models` once to discover a built-in non-chat model and
+    whether this omp version flags unverified custom openai-completions reasoning
+    models with `thinking.dialectUnverified = true` (introduced in omp 19.4+)."""
     agent = scratch / "discover-agent"
     agent.mkdir(parents=True, exist_ok=True)
+    probe_cfg = {
+        "providers": {
+            "probe-prov": {
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "apiKey": "probe-key",
+                "api": "openai-completions",
+                "models": [{
+                    "id": "probe-unverified",
+                    "name": "probe-unverified",
+                    "api": "openai-completions",
+                    "reasoning": True,
+                    "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 131072,
+                    "maxTokens": 32768,
+                    "thinking": {"efforts": ["low", "medium", "high"], "mode": "effort"},
+                }],
+            }
+        }
+    }
+    (agent / "models.yml").write_text(json.dumps(probe_cfg))
     proc = subprocess.Popen(
         [str(omp), "auth-gateway", "stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -273,7 +297,14 @@ def discover_non_chat_model(omp: Path, scratch: Path) -> str:
         non_chat = [m for m in models if m.get("kind") and m.get("kind") != "chat"]
         assert non_chat, "omp catalog returned no non-chat models to test kind refusal"
         chosen = next((m for m in non_chat if m["kind"] == "image"), non_chat[0])
-        return f"{chosen['provider']}/{chosen['id']}"
+        probe_model = next(
+            (m for m in models if m.get("provider") == "probe-prov" and m.get("id") == "probe-unverified"),
+            None,
+        )
+        emits_dialect_unverified = bool(
+            probe_model and (probe_model.get("thinking") or {}).get("dialectUnverified") is True
+        )
+        return f"{chosen['provider']}/{chosen['id']}", emits_dialect_unverified
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)
@@ -834,16 +865,28 @@ def main():
             thinking={"efforts": ["low", "medium", "high"], "mode": "effort"},
             compat_thinking_format=None,
         )
-        # Reasoning enabled ("high") on an unverified custom openai-completions model must
-        # fail closed in Phase 1 (0 provider calls) rather than firing multi-call thinking probes (H3).
-        check(
-            "reasoning-enabled-unverified-openai-refusal", "native_api_unsupported", "not_started", "not_started",
-            api="openai-completions", model_id="m-chat-high-unverified", effort="high",
-            thinking={"efforts": ["low", "medium", "high"], "mode": "effort", "dialectUnverified": True},
-            compat_thinking_format=None,
-        )
+        # Discover omp catalog capabilities once (non-chat model + 19.4+ dialectUnverified).
+        non_chat_model, emits_dialect_unverified = discover_omp_capabilities(omp, root)
+
+        # Reasoning enabled ("high") on an unverified custom openai-completions model:
+        # on omp 19.4+ (which sets thinking.dialectUnverified=true), agmi fails closed in
+        # Phase 1 (0 provider calls) rather than firing multi-call thinking probes; on omp
+        # 19.3.x (predating dialectUnverified/probing), a single direct call captures cleanly.
+        if emits_dialect_unverified:
+            check(
+                "reasoning-enabled-unverified-openai-refusal", "native_api_unsupported", "not_started", "not_started",
+                api="openai-completions", model_id="m-chat-high-unverified", effort="high",
+                thinking={"efforts": ["low", "medium", "high"], "mode": "effort"},
+                compat_thinking_format=None,
+            )
+        else:
+            check(
+                "reasoning-enabled-unverified-openai-legacy-capture", "captured", "completed", "captured",
+                api="openai-completions", model_id="m-chat-high-unverified", effort="high",
+                thinking={"efforts": ["low", "medium", "high"], "mode": "effort"},
+                compat_thinking_format=None,
+            )
         # Phase 1 refusals (0 HTTP calls, inference_spawned_at is None)
-        non_chat_model = discover_non_chat_model(omp, root)
         check(
             "non-chat-model-refusal", "native_api_unsupported", "not_started", "not_started",
             target_model=non_chat_model, effort="off",
