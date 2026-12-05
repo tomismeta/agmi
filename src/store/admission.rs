@@ -31,6 +31,7 @@ pub(crate) struct EffectCandidate<'a> {
     pub stamp: &'a AdmissionStampSnapshot,
     pub observation_admit_before: Instant,
     pub observation_admit_before_unix: i64,
+    pub identity_permit_admit_before: Instant,
     pub due_at: i64,
     pub coordinator_exclusion: Option<&'static str>,
 }
@@ -324,7 +325,8 @@ impl Store {
         if op.kind == LaneId::Judge {
             return Ok(false);
         }
-        Ok(db.query_row(
+        let op_epoch = op.strict_epoch;
+        let same_lane_contradicts: bool = db.query_row(
             "WITH latest AS (
                  SELECT o.lane,o.epoch,o.answered,o.fingerprint,o.generation,o.authority_epoch,o.request_sequence,
                         json_extract(r.lane_participation,'$.challenge_provenance.'||o.lane) AS provenance
@@ -343,11 +345,30 @@ impl Store {
                 stamp.authority_epoch,
                 stamp.lane_control_revision,
                 stamp.lane_config_revision,
-                op.request["solver"]["epoch"].as_u64(),
+                op_epoch,
                 op.request["challenge_fingerprint"].as_str(),
             ],
             |row| row.get(0),
-        )?)
+        )?;
+        if same_lane_contradicts {
+            return Ok(true);
+        }
+        // Cross-lane shared `/challenge` guard (H4): if the sibling challenge lane (Mine/Answer)
+        // under the same authority/generation has already observed a strictly newer epoch, reject
+        // submitting a stale-epoch effect even if a targeted CDN response returned the older epoch.
+        let newer_shared_epoch: bool = match op_epoch {
+            Some(ep) => db.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM lane_observations
+                     WHERE lane IN ('answer','mine')
+                       AND authority_epoch=?1 AND generation=?2 AND epoch>?3
+                 )",
+                params![stamp.authority_epoch, stamp.account_generation, ep],
+                |row| row.get(0),
+            )?,
+            None => false,
+        };
+        Ok(newer_shared_epoch)
     }
 
     fn select_ready_effect_in(
@@ -387,6 +408,10 @@ impl Store {
             };
             if current >= candidate.observation_admit_before {
                 exclusions[index] = Some("observation_expired");
+                continue;
+            }
+            if current >= candidate.identity_permit_admit_before {
+                exclusions[index] = Some("identity_permit_expired");
                 continue;
             }
             if !matches!(op.state.as_str(), "generated" | "prepared" | "retry")
@@ -556,7 +581,10 @@ impl Store {
             |r| r.get(0),
         )?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
-        if Instant::now() >= candidate.observation_admit_before {
+        let commit_now = Instant::now();
+        if commit_now >= candidate.observation_admit_before
+            || commit_now >= candidate.identity_permit_admit_before
+        {
             return Ok(None);
         }
         tx.commit()?;

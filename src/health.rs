@@ -13,6 +13,7 @@ mod compact;
 mod intervention;
 pub(crate) mod vocabulary;
 pub use compact::compact_diagnostics;
+pub use intervention::lane_intervention_uses_synthetic_checked_at;
 
 /// A bounded view of canonical evidence, not an upstream-response classifier.
 /// Only structured evidence establishes identity state.
@@ -380,22 +381,22 @@ fn age(value: &Value, at: i64) -> Option<u64> {
 }
 
 fn model_awaiting_admission(work: &Value) -> bool {
-    work["state"] == "generating"
-        && work["model_deadline"].is_null()
-        && (work["pending_execution_deadline"].as_i64().is_some()
-            || (work["diagnostic"]["stage"] == "model_preflight"
-                && work["diagnostic"]["execution"] == "not_started"
-                && work["diagnostic"]["state"] == "awaiting_admission"))
+    let awaiting_evidence = work["diagnostic"]["stage"] == "model_preflight"
+        && work["diagnostic"]["execution"] == "not_started"
+        && work["diagnostic"]["state"] == "awaiting_admission";
+    let has_pending = work["pending_execution_deadline"].as_i64().is_some() || awaiting_evidence;
+    (work["state"] == "generating" && work["model_deadline"].is_null() && has_pending)
+        || (work["state"] == "loop_active" && has_pending)
 }
 
 fn model_overdue(work: &Value, at: i64, poll: u64, fallback: Option<u64>) -> Option<bool> {
-    if let Some(deadline) = work["model_deadline"].as_i64() {
-        return Some(at > deadline.saturating_add(poll as i64));
-    }
     if model_awaiting_admission(work) {
         return work["pending_execution_deadline"]
             .as_i64()
             .map(|deadline| at >= deadline);
+    }
+    if let Some(deadline) = work["model_deadline"].as_i64() {
+        return Some(at > deadline.saturating_add(poll as i64));
     }
     Some(age(&work["created_at"], at)? > fallback?)
 }
@@ -494,7 +495,7 @@ fn work_timing(status: &Value, lane: &str, options: Options) -> Option<WorkTimin
     })
 }
 
-fn evaluate(config: &Config, options: Options, status: &Value, at: i64) -> Value {
+pub(crate) fn evaluate(config: &Config, options: Options, status: &Value, at: i64) -> Value {
     let mut result = evaluate_evidence(options, status, at);
     result["captured_work"] = status["captured_work"].clone();
     result["pending_work"] = status["pending_work"].clone();
@@ -606,13 +607,30 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         .chain(status["pending_work"].as_array().into_iter().flatten())
         .chain(status["captured_work"].as_array().into_iter().flatten())
     {
-        if work["state"] == "unknown" && !warnings.contains(&"pending_outcome_uncertain") {
-            warnings.push("pending_outcome_uncertain");
+        let acknowledged_historical = work["operator_acknowledged_at"].as_i64().is_some()
+            && work["historical_unbound_unknown"] == true;
+        if work["state"] == "unknown" {
+            let code = if acknowledged_historical {
+                "acknowledged_historical_uncertainty"
+            } else if work["historical_uncertainty_aged"] == true {
+                "historical_outcome_uncertain"
+            } else {
+                "pending_outcome_uncertain"
+            };
+            if !warnings.contains(&code) {
+                warnings.push(code);
+            }
+        }
+        if work["settlement_status"] == "settlement_window_closed" {
+            if !warnings.contains(&"settlement_window_closed") {
+                warnings.push("settlement_window_closed");
+            }
+            continue;
         }
         // Remote follow-up retains risk without becoming a dependency of
         // canonical distinct or already completed participation.
         if work["nonblocking_for_fresh_work"] == true {
-            if !warnings.contains(&"background_remote_work_retained") {
+            if !acknowledged_historical && !warnings.contains(&"background_remote_work_retained") {
                 warnings.push("background_remote_work_retained");
             }
             continue;
@@ -713,15 +731,26 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     } else if admission.is_none() {
         issues.push("admission_unobserved");
     }
-    let risk_attention = status["participation"]["unresolved_count"]
+    let acknowledged_unknowns = status["pending_work"].as_array().map_or(0u64, |rows| {
+        rows.iter()
+            .filter(|work| {
+                work["state"] == "unknown"
+                    && work["operator_acknowledged_at"].as_i64().is_some()
+                    && work["historical_unbound_unknown"] == true
+            })
+            .count() as u64
+    });
+    let unacknowledged_unresolved = status["participation"]["unresolved_count"]
         .as_u64()
         .unwrap_or(0)
-        > 0
+        .saturating_sub(acknowledged_unknowns);
+    let risk_attention = unacknowledged_unresolved > 0
         || issues.contains(&"dispatch_outcome_uncertain")
         || warnings.iter().any(|code| {
             matches!(
                 *code,
                 "pending_outcome_uncertain"
+                    | "historical_outcome_uncertain"
                     | "model_execution_unresolved"
                     | "participation_risk_admitted"
                     | "background_remote_work_retained"
@@ -748,6 +777,7 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "issues":issues,"warnings":warnings,"attention_required":!issues.is_empty() || !warnings.is_empty(),
         "unresolved_model_attempts":unresolved_models,"initialized":initialized,"paused":paused,
         "expect_participation":options.expect_participation,
+        "reload_blocked":effective["reload_blocked"].as_bool(),
         "controller_stopped":status["controller_stopped"].as_bool().unwrap_or(false),
         "hosted_identity_verified":identity.verified(),"hosted_identity":identity.value(),
         "heartbeat_age_seconds":heartbeat_age,"observation_age_seconds":observation_age,
@@ -848,10 +878,6 @@ pub fn managed_health_wait(report: &Value) -> bool {
             .and_then(|reason| intervention::floor_kind(reason, &Value::Null))
             .is_some()
     };
-    let stale_limit = report["thresholds"]["stale_seconds"]
-        .as_i64()
-        .filter(|&s| s > 0)
-        .unwrap_or(Options::default().stale_seconds as i64);
     let mut explained: Vec<&str> = Vec::new();
     let mut aggregate_covered = false;
     for lane in LANES {
@@ -873,43 +899,82 @@ pub fn managed_health_wait(report: &Value) -> bool {
         if reasons.is_empty() {
             return false;
         }
+        // Use the failing lane's own stale threshold rather than the controller-wide max.
+        let lane_stale_limit = report["thresholds"]["lanes"][lane]["stale_seconds"]
+            .as_i64()
+            .or_else(|| report["thresholds"]["stale_seconds"].as_i64())
+            .filter(|&s| s > 0)
+            .unwrap_or(Options::default().stale_seconds as i64);
         let next = intervention["next_at"].as_i64().filter(|&next| next > at);
-        if component["mode"] != "active"
-            || intervention["status"] != "automatic_recovery"
-            || next.is_none()
+        let in_flight_discovery = intervention["status"] == "none_required"
+            && intervention["reason"] == "read_in_flight"
+            && matches!(
+                intervention["next_action"].as_str(),
+                Some("await_challenge" | "await_assignments")
+            )
+            && intervention["read_dependency"]
+                .as_str()
+                .is_none_or(intervention::is_discovery_dependency);
+        let in_flight_next_obs = intervention["status"] == "automatic_recovery"
+            && intervention["next_observation"]["status"] == "in_flight";
+        if !matches!(component["mode"].as_str(), Some("active" | "read_only")) {
+            return false;
+        }
+        if !in_flight_discovery
+            && (intervention["status"] != "automatic_recovery"
+                || (next.is_none() && !in_flight_next_obs))
         {
             return false;
         }
-        let next_at = next.expect("checked future next_at");
-        let is_strict_blocked_wait = reasons.len() == 1
+        let is_strict_blocked_wait = component["mode"] == "active"
+            && next.is_some()
+            && reasons.len() == 1
             && component["state"] == "blocked"
             && intervention["reason"] == reasons[0]
             && intervention["next_action"] == "await_retry_eligibility"
             && intervention["observation_fresh"] == true
             && timed_reason(&reasons[0]);
-        let last_success_at = if lane == "judge" {
-            report["work"]["judge"]["assessment"]["observed_at"].as_i64()
+        // When waiting on a per-assignment hydration read (`candidate_wait` for discovery or
+        // `read_dependency == "assignment"`), use the exact assignment read's `read_last_success_at`
+        // emitted by `intervention::project` so healthy inventory refreshes never excuse a broken
+        // assignment hydration read.
+        let is_assignment_read_wait = (intervention["candidate_wait"].is_object()
+            && intervention["candidate_wait"]["target"] != "preparation")
+            || intervention["read_dependency"] == "assignment";
+        let last_success_at = if is_assignment_read_wait {
+            intervention["read_last_success_at"].as_i64()
+        } else if lane == "judge" {
+            report["work"]["judge"]["assessment"]["observed_at"]
+                .as_i64()
+                .or_else(|| report["components"]["api"]["lanes"][lane]["last_success_at"].as_i64())
         } else {
-            report["observations"][lane]["observed_at"].as_i64()
-        }
-        .or_else(|| report["components"]["api"]["lanes"][lane]["last_success_at"].as_i64());
-        let bounded_outage_age = intervention["observation_fresh"] == true
+            report["observations"][lane]["observed_at"]
+                .as_i64()
+                .or_else(|| report["components"]["api"]["lanes"][lane]["last_success_at"].as_i64())
+        };
+        let bounded_outage_age = (!is_assignment_read_wait
+            && intervention["observation_fresh"] == true)
             || last_success_at.is_some_and(|ts| {
                 ts <= at
                     && at.saturating_sub(ts) as u64
-                        <= (stale_limit.max(60) as u64).saturating_mul(2)
+                        <= (lane_stale_limit.max(60) as u64).saturating_mul(2)
             });
+        let within_next_window = if in_flight_discovery || in_flight_next_obs {
+            true
+        } else {
+            next.is_some_and(|next_at| next_at.saturating_sub(at) <= lane_stale_limit.max(60))
+        };
         let is_transient_upstream_wait = !is_strict_blocked_wait
             && bounded_outage_age
-            && next_at.saturating_sub(at) <= stale_limit.max(60)
-            && matches!(
-                intervention["reason"].as_str(),
-                Some("read_backoff" | "shared_server_restriction")
-            )
-            && matches!(
-                intervention["next_action"].as_str(),
-                Some("observe_challenge" | "observe_assignments" | "await_retry_eligibility")
-            )
+            && within_next_window
+            && (in_flight_discovery
+                || (matches!(
+                    intervention["reason"].as_str(),
+                    Some("read_backoff" | "shared_server_restriction")
+                ) && matches!(
+                    intervention["next_action"].as_str(),
+                    Some("observe_challenge" | "observe_assignments" | "await_retry_eligibility")
+                )))
             && matches!(component["state"].as_str(), Some("degraded" | "blocked"))
             && reasons.iter().all(|reason| {
                 matches!(
@@ -960,6 +1025,130 @@ pub fn managed_health_wait(report: &Value) -> bool {
                 && report["admission_blocked"] == true)
                 || explained.contains(&code)
         })
+    })
+}
+
+/// Compact 3-axis operator summary for `agmi health --summary`: separates
+/// controller liveness, current participation posture, and retained historical risk.
+/// Preserves `unknown` / `null` / `intentionally_inactive` honestly rather than
+/// turning missing evidence into positive "clear" or "operational" claims (M5).
+pub fn summary_report(report: &Value) -> Value {
+    let controller_state = report["intervention"]["controller"]["state"]
+        .as_str()
+        .or_else(|| {
+            if report["controller_stopped"] == true {
+                Some("stopped")
+            } else {
+                report["components"]["controller"]["state"].as_str()
+            }
+        })
+        .unwrap_or("unknown");
+    let all_lanes_inactive = LANES.iter().all(|lane| {
+        matches!(
+            report["components"][lane]["state"].as_str(),
+            Some("disabled")
+        ) || matches!(report["components"][lane]["mode"].as_str(), Some("off"))
+    });
+    let any_lane_active = LANES
+        .iter()
+        .any(|lane| report["components"][lane]["mode"] == "active");
+    let any_lane_read_only = LANES
+        .iter()
+        .any(|lane| report["components"][lane]["mode"] == "read_only");
+    let reload_is_blocked =
+        report["reload_blocked"] == true || report["effective_runtime"]["reload_blocked"] == true;
+    let participation_status = if report["healthy"] == true {
+        if report["paused"] == true || all_lanes_inactive {
+            "intentionally_inactive"
+        } else if !any_lane_active && any_lane_read_only {
+            "read_only"
+        } else if reload_is_blocked {
+            "degraded"
+        } else {
+            "operational"
+        }
+    } else if managed_health_wait(report) {
+        "degraded_waiting_automatically"
+    } else if report["intervention"]["status"] == "automatic_recovery" {
+        "degraded"
+    } else if report["healthy"].as_bool().is_none()
+        || report["components"]["controller"]["state"] == "unknown"
+    {
+        "unknown"
+    } else {
+        "blocked"
+    };
+    let unresolved = report["risk"]["unresolved_effects"].as_u64();
+    let models = report["risk"]["unresolved_model_attempts"].as_u64();
+    let background = report["risk"]["background_remote_work"].as_u64();
+    let historical_status = if report["risk"]["attention_required"] == true {
+        if report["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|c| c == "pending_outcome_uncertain"))
+        {
+            "needs_triage"
+        } else {
+            "retained"
+        }
+    } else if let (Some(u), Some(m), Some(b)) = (unresolved, models, background) {
+        if u == 0 && m == 0 && b == 0 {
+            "clear"
+        } else {
+            "retained"
+        }
+    } else {
+        "unknown"
+    };
+    let reload_blocked: Value = report["reload_blocked"]
+        .as_bool()
+        .or_else(|| report["effective_runtime"]["reload_blocked"].as_bool())
+        .map_or(Value::Null, Value::from);
+    let mut lanes = serde_json::Map::new();
+    for lane in LANES {
+        lanes.insert(
+            lane.to_owned(),
+            json!({
+                "mode": report["components"][lane]["mode"],
+                "state": report["components"][lane]["state"],
+                "progress": report["work"][lane]["progress"],
+                "intervention": report["work"][lane]["intervention"]["status"],
+                "reason": report["work"][lane]["intervention"]["reason"],
+                "next_at": report["work"][lane]["intervention"]["next_at"],
+            }),
+        );
+    }
+    json!({
+        "summary": true,
+        "healthy": report["healthy"],
+        "attention_required": report["attention_required"],
+        "checked_at": report["checked_at"],
+        "operational_now": report["operational"]["status"],
+        "controller": {
+            "state": controller_state,
+            "component_state": report["components"]["controller"]["state"],
+            "heartbeat_age_seconds": report["heartbeat_age_seconds"],
+            "state_free_mib": report["state_free_mib"],
+            "reload_blocked": reload_blocked,
+        },
+        "participation": {
+            "status": participation_status,
+            "paused": report["paused"],
+            "hosted_identity": report["hosted_identity"]["status"],
+            "lanes": lanes,
+        },
+        "historical_reconciliation": {
+            "status": historical_status,
+            "unresolved_effects": report["risk"]["unresolved_effects"],
+            "unresolved_model_attempts": report["risk"]["unresolved_model_attempts"],
+            "background_remote_work": report["risk"]["background_remote_work"],
+            "attention_required": report["risk"]["attention_required"],
+        },
+        "current_epoch": report["current_epoch"],
+        "answerloop": report["work"]["answer"]["answerloop"],
+        "issues": report["issues"],
+        "warnings": report["warnings"],
+        "next_actions": report["next_actions"],
+        "evidence": "local_only",
     })
 }
 
@@ -1155,7 +1344,7 @@ pub(crate) fn model_route_fault(model: &Value) -> Option<&'static str> {
         | "core_guidance_missing"
         | "invalid_solver_setup"
         | "unsupported_harness_version"
-        // Historical v0.3.x reason codes retained for SQLite journal backward compatibility.
+        // Legacy retired reason codes retained for SQLite journal backward compatibility.
         | "native_qualification_failed"
         | "native_qualification_unavailable"
         | "invalid_model_deadline" => Some("model_configuration_failed"),

@@ -33,6 +33,17 @@ pub(super) fn validate_source(db: &Connection, version: i64) -> Result<()> {
                 "legacy journal contains AnswerLoop tables; hybrid format requires explicit recovery"
             );
         }
+        if table_exists(db, "operations")? {
+            let stray_loop: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE state='loop_active')",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !stray_loop,
+                "legacy journal contains active AnswerLoop operations; hybrid format requires explicit recovery"
+            );
+        }
     }
     if version == 3 || version == 4 {
         // Mandatory predecessor tables shared by format 3 and format 4. Missing safety

@@ -43,6 +43,7 @@ const IDENTITY_FIELDS: &[&str] = &[
     "adapter_openclaw_sha256",
 ];
 
+#[derive(Default)]
 pub struct Options<'a> {
     pub release: Option<&'a str>,
     pub binary: Option<&'a Path>,
@@ -58,6 +59,295 @@ pub struct Options<'a> {
     pub accept_risk_change: Option<&'a str>,
     /// Internal incoming-installer fence; not a release-selection override.
     pub expected_release: Option<&'a str>,
+    /// Optional bounded drain window in seconds to wait for active AnswerLoop runs before stopping.
+    pub drain_seconds: Option<u64>,
+    /// Bypass the active AnswerLoop drain guard and interrupt immediately.
+    pub force: bool,
+}
+
+enum ActiveRunsProbe {
+    Absent,
+    SkipForHandoff,
+    Loaded {
+        state_dir: std::path::PathBuf,
+        active: bool,
+        active_info: Option<crate::store::answerloop::ActiveAnswerLoopSummary>,
+    },
+}
+
+fn drain_unavailable(message: &'static str) -> anyhow::Error {
+    lifecycle::LifecycleError {
+        code: "update_drain_check_unavailable",
+        message,
+    }
+    .into()
+}
+
+#[cfg(test)]
+fn probe_active_answerloop_runs(
+    config_path: &Path,
+    probe_deadline: tokio::time::Instant,
+) -> Result<ActiveRunsProbe> {
+    probe_active_answerloop_runs_with_handoff(config_path, probe_deadline, false)
+}
+
+fn probe_active_answerloop_runs_with_handoff(
+    config_path: &Path,
+    probe_deadline: tokio::time::Instant,
+    allow_pinned_handoff: bool,
+) -> Result<ActiveRunsProbe> {
+    if !config_path
+        .try_exists()
+        .map_err(|_| drain_unavailable("Could not inspect configuration path for active AnswerLoop runs. Pass --force to override."))?
+    {
+        return Ok(ActiveRunsProbe::Absent);
+    }
+    let remaining_budget = || -> Result<Duration> {
+        probe_deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .map(|d| d.min(Duration::from_secs(5)))
+            .ok_or_else(|| {
+                drain_unavailable(
+                    "Timed out verifying whether an AnswerLoop run is active before updating. Inspect host state or pass --force to override.",
+                )
+            })
+    };
+    let config = if allow_pinned_handoff {
+        // Pinned recovery routes to the retained target before strict source-data parsing:
+        // inspect `control.version` first so newer journals (> CURRENT_JOURNAL_FORMAT, even
+        // with future TOML keys) hand off cleanly without requiring `--force`, while current-
+        // format journals (including `MarkerOnly` configs) are still parsed and drained safely.
+        match crate::store::migration::inspect_current_format_config_for_handoff_with_timeout(
+            config_path,
+            remaining_budget()?,
+        ) {
+            Ok(Some(config)) => config,
+            Ok(None) => return Ok(ActiveRunsProbe::SkipForHandoff),
+            Err(_) => {
+                return Err(drain_unavailable(
+                    "Could not verify whether an AnswerLoop run is active (configuration or journal unreadable). Inspect host state or pass --force to override.",
+                ));
+            }
+        }
+    } else {
+        // Use the format-aware upgrade inspector with the shared probe deadline so verified
+        // pre-AnswerLoop journals (e.g. format-4 upgrades) never fail closed before conversion,
+        // `MarkerOnly` current-format configs parse cleanly without `Config::load_metadata`,
+        // and corrupt, hybrid, or contradictory journals (including stray `loop_active` rows)
+        // fail closed within the caller's bounded timeout.
+        let (inspected, config) = crate::store::migration::inspect_upgrade_with_config_timeout(
+            config_path,
+            remaining_budget()?,
+        )
+        .map_err(|_| {
+            drain_unavailable(
+                "Could not verify whether an AnswerLoop run is active (configuration or journal unreadable). Inspect host state or pass --force to override.",
+            )
+        })?;
+        let Some(format) = inspected.journal_format else {
+            return Ok(ActiveRunsProbe::Loaded {
+                state_dir: inspected.state_dir,
+                active: false,
+                active_info: None,
+            });
+        };
+        if format < crate::journal::CURRENT_JOURNAL_FORMAT {
+            return Ok(ActiveRunsProbe::Loaded {
+                state_dir: inspected.state_dir,
+                active: false,
+                active_info: None,
+            });
+        }
+        config
+    };
+    let state_dir = config.state_dir.clone();
+    // Synchronize with the Answer lane admission gate (nonblocking) before checking SQLite:
+    // because new AnswerLoop run admission holds this gate across both checking `.update-drain.lock`
+    // and committing `loop_active`, acquiring it after taking the shared drain lock closes the
+    // TOCTOU window completely without holding any lock across sleeps.
+    // Once inspection positively confirmed a current-format journal, missing lane control
+    // or disappearing journal fails closed.
+    let _answer_gate = match crate::store::LaneAdmissionGuard::try_acquire_with_timeout(
+        &config,
+        crate::capability::LaneId::Answer,
+        remaining_budget()?.min(Duration::from_millis(250)),
+    ) {
+        Ok(gate) => gate,
+        Err(err)
+            if err.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<crate::store::LaneControlError>(),
+                    Some(crate::store::LaneControlError::Busy)
+                )
+            }) =>
+        {
+            return Ok(ActiveRunsProbe::Loaded {
+                state_dir,
+                active: true,
+                active_info: None,
+            });
+        }
+        Err(_) => {
+            return Err(drain_unavailable(
+                "Could not synchronize with the Answer admission gate to check active runs. Inspect host state or pass --force to override.",
+            ));
+        }
+    };
+    let Some(store) = crate::store::Store::read_only_with_timeout(&config, remaining_budget()?)
+        .map_err(|_| {
+            drain_unavailable(
+                "Could not verify whether an AnswerLoop run is active (journal unreadable). Inspect host state or pass --force to override.",
+            )
+        })?
+    else {
+        return Err(drain_unavailable(
+            "Journal disappeared while checking active AnswerLoop runs. Inspect host state or pass --force to override.",
+        ));
+    };
+    let active_info = store.active_answerloop_operation_summary().map_err(|_| {
+        drain_unavailable(
+            "Could not verify whether an AnswerLoop run is active (journal query failed). Inspect host state or pass --force to override.",
+        )
+    })?;
+    Ok(ActiveRunsProbe::Loaded {
+        state_dir,
+        active: active_info.is_some(),
+        active_info,
+    })
+}
+
+async fn drain_before_update(
+    config_path: &Path,
+    options: &Options<'_>,
+) -> Result<(Option<lifecycle::UpdateDrainFence>, Option<u64>)> {
+    drain_before_update_with_handoff(config_path, options, false).await
+}
+
+async fn drain_before_update_with_handoff(
+    config_path: &Path,
+    options: &Options<'_>,
+    allow_pinned_handoff: bool,
+) -> Result<(Option<lifecycle::UpdateDrainFence>, Option<u64>)> {
+    if options.dry_run || options.check || options.migration_only || options.force {
+        return Ok((None, options.drain_seconds));
+    }
+    let wait_secs = options.drain_seconds.unwrap_or(0);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(wait_secs);
+    let probe_deadline = if wait_secs == 0 {
+        started + Duration::from_secs(2)
+    } else {
+        deadline
+    };
+    let (state_dir, mut active, mut active_info) = match probe_active_answerloop_runs_with_handoff(
+        config_path,
+        probe_deadline,
+        allow_pinned_handoff,
+    )? {
+        ActiveRunsProbe::Absent => return Ok((None, Some(0))),
+        ActiveRunsProbe::SkipForHandoff => return Ok((None, options.drain_seconds)),
+        ActiveRunsProbe::Loaded {
+            state_dir,
+            active,
+            active_info,
+        } => (state_dir, active, active_info),
+    };
+    // Acquire kernel-enforced shared drain lock BEFORE re-checking SQLite; new AnswerLoop
+    // runs check the lock inside their commit transaction under `LaneAdmissionGuard(Answer)`.
+    let fence = lifecycle::acquire_update_drain_fence(&state_dir).map_err(|_| {
+        drain_unavailable(
+            "Could not acquire update drain lock in state_dir. Inspect host permissions or pass --force to override.",
+        )
+    })?;
+    if !active
+        && let ActiveRunsProbe::Loaded {
+            active: recheck,
+            active_info: recheck_info,
+            ..
+        } = probe_active_answerloop_runs_with_handoff(
+            config_path,
+            probe_deadline,
+            allow_pinned_handoff,
+        )?
+    {
+        active = recheck;
+        active_info = recheck_info;
+    }
+    let remaining_secs = || {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_secs()
+    };
+    if !active {
+        return Ok((fence, options.drain_seconds.map(|_| remaining_secs())));
+    }
+    let mut active_info_verified_current = active_info.is_some();
+    if wait_secs > 0 {
+        while active && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(500))).await;
+            let probe_budget =
+                deadline.max(tokio::time::Instant::now() + Duration::from_millis(250));
+            match probe_active_answerloop_runs_with_handoff(
+                config_path,
+                probe_budget,
+                allow_pinned_handoff,
+            ) {
+                Ok(ActiveRunsProbe::Absent | ActiveRunsProbe::SkipForHandoff) => {
+                    active = false;
+                    active_info = None;
+                    active_info_verified_current = true;
+                }
+                Ok(ActiveRunsProbe::Loaded {
+                    active: next_active,
+                    active_info: next_info,
+                    ..
+                }) => {
+                    active = next_active;
+                    if !next_active {
+                        active_info = None;
+                        active_info_verified_current = true;
+                    } else if next_info.is_some() {
+                        active_info = next_info;
+                        active_info_verified_current = true;
+                    } else {
+                        active_info_verified_current = false;
+                    }
+                }
+                Err(err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        active_info_verified_current = false;
+                        break;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if !active {
+            return Ok((fence, Some(remaining_secs())));
+        }
+    }
+    drop(fence);
+    Err(lifecycle::update_deferred_error_with_certainty(
+        active_info,
+        active_info_verified_current,
+    ))
+}
+
+fn append_drain_arguments(
+    options: &Options<'_>,
+    remaining_drain: Option<u64>,
+    arguments: &mut Vec<String>,
+) {
+    if options.dry_run {
+        return;
+    }
+    if options.force {
+        arguments.push("--force".into());
+    } else if let Some(rem) = remaining_drain {
+        arguments.extend(["--drain-seconds".into(), rem.to_string()]);
+    }
 }
 
 fn failure(code: &'static str) -> anyhow::Error {
@@ -1350,10 +1640,18 @@ fn install(
     arguments: &[String],
     dry_run: bool,
     private_preparation: bool,
-) -> bool {
+) -> Result<bool> {
     match lifecycle::installer(arguments, dry_run) {
         Ok(result) => installer_outcome(report, &result, true, dry_run, private_preparation),
         Err(error) => {
+            if let Some(lifecycle_err) = error.downcast_ref::<lifecycle::LifecycleError>()
+                && matches!(
+                    lifecycle_err.code,
+                    "update_deferred_active_answerloop" | "update_drain_check_unavailable"
+                )
+            {
+                return Err(error);
+            }
             let evidence = error
                 .downcast_ref::<lifecycle::InstallerError>()
                 .map(|error| error.evidence.clone())
@@ -1361,11 +1659,11 @@ fn install(
             installer_outcome(report, &evidence, false, dry_run, false);
         }
     }
-    report["success"] == true
+    Ok(report["success"] == true
         && matches!(
             report["update"]["status"].as_str(),
             Some("updated" | "current")
-        )
+        ))
 }
 
 // Own this private file until the synchronous installer (including handoff) ends.
@@ -1491,11 +1789,13 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
     }
     // Recovery routing is deliberately before release discovery, no-op handling,
     // or any interpretation of configuration/journal data by this executable.
-    let pending = if options.dry_run {
+    let pending_state = if options.dry_run {
         None
     } else {
-        installer::pending_update_target(config_path)?
+        installer::pending_update_state(config_path)?
     };
+    let pending_prepared = pending_state.as_ref().is_some_and(|(_, prep)| *prep);
+    let pending = pending_state.map(|(target, _)| target);
     if let Some(target) = pending.as_deref() {
         validate_pending_target(&options, target)?;
     }
@@ -1545,17 +1845,48 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
             },
         );
         let _proposal = migration_arguments(&options, &mut arguments)?;
+        let verified_noop = pending.is_none()
+            && release.is_some()
+            && !options.repair
+            && !options.stopped
+            && !options.migrate
+            && options.proposal.is_none()
+            && installed().is_ok_and(|(sel, _)| Some(sel.release.as_str()) == release);
+        if verified_noop
+            && options.expected_release.is_none()
+            && let Some(rel) = release
+        {
+            arguments.extend(["--expected-release".into(), rel.into()]);
+        }
+        let needs_drain = if pending.is_some() {
+            pending_prepared
+        } else {
+            !verified_noop
+        };
+        let (_drain_fence, remaining_drain) = if needs_drain {
+            drain_before_update_with_handoff(config_path, &options, pending.is_some()).await?
+        } else {
+            (None, options.drain_seconds)
+        };
+        append_drain_arguments(&options, remaining_drain, &mut arguments);
         if install(
             &mut report,
             &arguments,
             options.dry_run,
             options.proposal.is_some() && options.expected_token.is_none() && !options.dry_run,
-        ) && !options.dry_run
+        )? && !options.dry_run
             && options.expected_release.is_none()
             && !options.migration_only
             && !options.migrate
             && report["installation"]["operation_mode"] != "maintenance"
         {
+            // If a later-phase crash recovery skipped pre-install drain and `--repair`
+            // may now stop the restored service, drain before repair runs.
+            let _repair_fence = if options.repair && !needs_drain {
+                drain_before_update(config_path, &options).await?.0
+            } else {
+                None
+            };
             diagnose(&mut report, options.repair, Some(&target)).await;
         }
         return Ok(report);
@@ -1580,6 +1911,7 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
         sums,
     } = discover_publication(&client, false).await?;
     complete_discovery(
+        config_path,
         options,
         report,
         current,
@@ -1638,6 +1970,7 @@ async fn discover_publication(client: &Client, bounded: bool) -> Result<Publicat
 }
 
 async fn complete_discovery(
+    config_path: &Path,
     options: Options<'_>,
     mut report: Value,
     current: Result<(installer::InstalledIdentity, Identity)>,
@@ -1705,12 +2038,22 @@ async fn complete_discovery(
                     arguments.push("--stopped".into());
                 }
                 let _proposal = migration_arguments(&options, &mut arguments)?;
+                let may_stop_controller = options.repair
+                    || options.stopped
+                    || options.migrate
+                    || options.proposal.is_some();
+                let (_drain_fence, remaining_drain) = if may_stop_controller {
+                    drain_before_update(config_path, &options).await?
+                } else {
+                    (None, options.drain_seconds)
+                };
+                append_drain_arguments(&options, remaining_drain, &mut arguments);
                 if install(
                     &mut report,
                     &arguments,
                     false,
                     options.proposal.is_some() && options.expected_token.is_none(),
-                ) && !options.migrate
+                )? && !options.migrate
                     && report["installation"]["operation_mode"] != "maintenance"
                 {
                     diagnose(&mut report, options.repair, Some(&selected.release)).await;
@@ -1802,12 +2145,14 @@ async fn complete_discovery(
         arguments.push("--stopped".into());
     }
     let _proposal = migration_arguments(&options, &mut arguments)?;
+    let (_drain_fence, remaining_drain) = drain_before_update(config_path, &options).await?;
+    append_drain_arguments(&options, remaining_drain, &mut arguments);
     if install(
         &mut report,
         &arguments,
         false,
         options.proposal.is_some() && options.expected_token.is_none(),
-    ) && !options.migrate
+    )? && !options.migrate
         && report["installation"]["operation_mode"] != "maintenance"
     {
         diagnose(&mut report, options.repair, Some(&target)).await;

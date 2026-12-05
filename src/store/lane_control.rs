@@ -197,7 +197,15 @@ impl LaneAdmissionGuard {
     }
 
     pub(crate) fn try_acquire(config: &Config, lane: LaneId) -> Result<Self> {
-        let control = ExistingLaneControlStore::open(config, false, Duration::from_millis(250))?;
+        Self::try_acquire_with_timeout(config, lane, Duration::from_millis(250))
+    }
+
+    pub(crate) fn try_acquire_with_timeout(
+        config: &Config,
+        lane: LaneId,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let control = ExistingLaneControlStore::open(config, false, timeout)?;
         let guard = Self::lock(config, &control.binding.database_id, lane, false, None)?;
         guard.validate(&control.db, config)?;
         control.check_files()?;

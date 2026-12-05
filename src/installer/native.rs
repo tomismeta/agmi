@@ -245,7 +245,7 @@ pub(super) use repair::with_advisory_owner;
 use repair::*;
 pub(super) use repair::{
     guard_managed_recovery, guard_managed_run, installed_identity, managed_root,
-    pending_update_target, with_repair_runtime,
+    pending_update_state, pending_update_target, with_repair_runtime,
 };
 use staging::*;
 use upgrade_inputs::*;
@@ -274,6 +274,7 @@ struct Installation {
     stop_on_failure: bool,
     migration_only: bool,
     migrate: bool,
+    force_drain: bool,
     automatic: bool,
     already_current: bool,
     transaction: Option<Record>,
@@ -311,6 +312,7 @@ impl Installation {
             stop_on_failure: false,
             migration_only: false,
             migrate: false,
+            force_drain: false,
             automatic: false,
             already_current: false,
             transaction: None,
@@ -489,10 +491,10 @@ impl Installation {
     }
 
     fn systemctl(&self, arguments: &[&str], cancellable: bool) -> Result<Output> {
-        capture(
-            Command::new(&self.systemctl).arg("--user").args(arguments),
-            cancellable,
-        )
+        let mut command = Command::new(&self.systemctl);
+        command.arg("--user").args(arguments);
+        apply_verified_user_dbus_env(&mut command);
+        capture(&mut command, cancellable)
     }
     fn control(&self, arguments: &[&str]) -> Result<()> {
         ensure!(
@@ -810,6 +812,7 @@ impl Installation {
         self.failure = "unit_invalid";
         let mut command = Command::new(&self.analyze);
         command.args(["--user", "verify"]);
+        apply_verified_user_dbus_env(&mut command);
         for (unit, _, _) in UNITS {
             command.arg(release.join(unit));
         }
@@ -1152,6 +1155,7 @@ impl Installation {
         self.verify_units(&release)?;
         self.failure = "release_invalid";
         let current = self.root.join("current");
+        let mut previous_release: Option<String> = None;
         if exists(&current)? {
             let previous = fs::read_link(&current)?;
             let previous = previous.to_str().context("invalid current release")?;
@@ -1159,6 +1163,7 @@ impl Installation {
                 valid_id(previous),
                 "current is not a versioned release pointer"
             );
+            previous_release = Some(previous.to_owned());
             validate_release_metadata(&self.root.join(previous), previous, true)?;
             let old = fs::read_to_string(self.root.join(previous).join("MANIFEST"))?;
             let new = fs::read_to_string(release.join("MANIFEST"))?;
@@ -1197,10 +1202,14 @@ impl Installation {
         checkpoint()?;
         self.phase = "stopping";
         self.failure = "stop_failed";
+        // Acquire stop exclusion BEFORE arming `stop_on_failure` or mutating activation
+        // state so any refusal leaves services completely untouched (fail-closed).
+        let _stop_exclusion = self.acquire_stop_exclusion()?;
         self.activation = "in_progress";
         self.stop_on_failure = true;
         self.stop_units(true)?;
         self.verify_stopped()?;
+        drop(_stop_exclusion);
         self.failure = "journal_incompatible";
         self.verify_journal_activation()?;
         self.service = "stopped";
@@ -1227,10 +1236,16 @@ impl Installation {
             self.failure = "switch_failed";
         }
         checkpoint()?;
+        if let Some(prev) = previous_release.as_deref() {
+            stage_previous_release(&self.root, prev, id)?;
+        }
         self.activation = "unknown";
         replace_link(Path::new(id), &current)?;
         self.activation = "selected";
         sync_directory(&self.root)?;
+        if let Some(prev) = previous_release.as_deref() {
+            record_previous_release(&self.root, prev, id)?;
+        }
         self.phase = "reloading";
         self.failure = "reload_failed";
         self.control(&["daemon-reload"])?;
@@ -1413,6 +1428,245 @@ fn resolve_missing(path: &Path) -> Result<PathBuf> {
     walk(path, &mut resolved, &mut 0)?;
     Ok(resolved)
 }
+const PREVIOUS_RELEASE_FILE: &str = ".previous-release";
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn sanitize_manifest_field(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn write_previous_release_lines(root: &Path, lines: &[&str]) -> Result<()> {
+    let mut body = String::new();
+    for line in lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    let tmp = root.join(format!(
+        ".previous-release.tmp.{}.{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let dest = root.join(PREVIOUS_RELEASE_FILE);
+    write_file(&tmp, body.as_bytes(), 0o600)?;
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    sync_directory(root)?;
+    Ok(())
+}
+
+fn validate_previous_release_dir(root: &Path, source: &str) -> Result<bool> {
+    let source_dir = root.join(source);
+    match fs::symlink_metadata(&source_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+        Ok(meta) if !meta.file_type().is_dir() || meta.file_type().is_symlink() => {
+            anyhow::bail!("previous release directory is not a canonical directory");
+        }
+        Ok(_) => Ok(true),
+    }
+}
+
+/// Durably stage rollback evidence BEFORE nontransactional `current` cutover so a crash
+/// on either side of `replace_link` preserves the active selection's predecessor (preserving
+/// any existing predecessor while `current` still points to `source`, and protecting `source`
+/// immediately once `current` points to `target`).
+pub(super) fn stage_previous_release(root: &Path, source: &str, target: &str) -> Result<()> {
+    if source == target || !valid_id(source) {
+        return Ok(());
+    }
+    if !validate_previous_release_dir(root, source)? {
+        return Ok(());
+    }
+    let prior = read_previous_release(root, Some(source))
+        .map_err(|_| anyhow::anyhow!("existing rollback pointer is unreadable or invalid"))?;
+    match prior.as_deref() {
+        Some(prior_id) if prior_id != source => {
+            write_previous_release_lines(root, &[source, prior_id])
+        }
+        _ => write_previous_release_lines(root, &[source]),
+    }
+}
+
+/// Durably record the verified previously active release ID before removing `.update-state.json`
+/// (or to narrow a staged cutover pointer after `current` is synced). Caller MUST hold
+/// `.install-lock`. Returns an error on persistence failure so callers never lose the rollback
+/// record.
+pub(super) fn record_previous_release(root: &Path, source: &str, target: &str) -> Result<()> {
+    if source == target || !valid_id(source) {
+        return Ok(());
+    }
+    if !validate_previous_release_dir(root, source)? {
+        return Ok(());
+    }
+    write_previous_release_lines(root, &[source])
+}
+
+/// Returns `Ok(None)` when absent, `Ok(Some(id))` when valid, or `Err(())` when the
+/// `.previous-release` file exists but is unreadable, symlinked, malformed, or its
+/// target directory inspection fails with a non-NotFound error (fail closed).
+/// Accepts a canonical 1-line record (`<source>`) or an in-flight 2-line cutover record
+/// (`<source>\n<prior>`), selecting the first entry distinct from `current_id`.
+pub(super) fn read_previous_release(
+    root: &Path,
+    current_id: Option<&str>,
+) -> std::result::Result<Option<String>, ()> {
+    let path = root.join(PREVIOUS_RELEASE_FILE);
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+        Ok(meta) if !meta.file_type().is_file() || meta.file_type().is_symlink() => return Err(()),
+        Ok(_) => {}
+    }
+    let raw = read_bounded_regular_file(&path, 256).ok_or(())?;
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > 2 || !lines.iter().all(|id| valid_id(id)) {
+        return Err(());
+    }
+    let Some(id) = lines
+        .into_iter()
+        .find(|candidate| current_id != Some(*candidate))
+    else {
+        return Ok(None);
+    };
+    let dir = root.join(id);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => Ok(Some(id.to_owned())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) | Err(_) => Err(()),
+    }
+}
+
+fn is_two_digit_suffix(suffix: &str) -> bool {
+    let Some((a, b)) = suffix.split_once('.') else {
+        return false;
+    };
+    !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn is_valid_orphan_name(name: &str, allow_stage: bool) -> bool {
+    if allow_stage
+        && let Some(rest) = name.strip_prefix(".stage.")
+        && is_two_digit_suffix(rest)
+    {
+        return true;
+    }
+    name.strip_prefix(".agmi-link.")
+        .is_some_and(is_two_digit_suffix)
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+}
+
+fn list_sweepable_orphans(
+    root: &Path,
+    bin: Option<&Path>,
+    units: Option<&Path>,
+) -> Vec<(PathBuf, bool)> {
+    let mut targets = Vec::new();
+    if is_real_directory(root)
+        && let Ok(entries) = fs::read_dir(root)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !is_valid_orphan_name(name_str, true) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if name_str.starts_with(".stage.") {
+                if meta.file_type().is_dir() {
+                    targets.push((path, true));
+                } else if meta.file_type().is_symlink() || meta.file_type().is_file() {
+                    targets.push((path, false));
+                }
+            } else if name_str.starts_with(".agmi-link.") && meta.file_type().is_symlink() {
+                targets.push((path, false));
+            }
+        }
+    }
+    for dir in [bin, units].into_iter().flatten() {
+        if !is_real_directory(dir) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !is_valid_orphan_name(name_str, false) {
+                continue;
+            }
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                targets.push((path, false));
+            }
+        }
+    }
+    targets
+}
+
+/// Sweep orphaned `.stage.<pid>.<seq>` and `.agmi-link.<pid>.<seq>` temp entries left behind
+/// by a hard-killed installer. Caller MUST hold the exclusive non-inherited `.install-lock`
+/// and verify no `.update-state.json` transaction is in progress. Never follows symlinked parents.
+pub(super) fn sweep_orphaned_staging(
+    root: &Path,
+    bin: Option<&Path>,
+    units: Option<&Path>,
+) -> Result<usize> {
+    let mut removed = 0usize;
+    for (path, is_dir) in list_sweepable_orphans(root, bin, units) {
+        let ok = if is_dir {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn replace_link(target: &Path, destination: &Path) -> Result<()> {
     checkpoint()?;
     let parent = destination.parent().context("missing link parent")?;
@@ -1447,6 +1701,618 @@ fn prerequisite(program: &Path) -> bool {
         std::env::split_paths(&paths).any(|path| executable(&path.join(program)))
     })
 }
+/// Hardened SSH D-Bus auto-detection for non-root Linux sessions where
+/// `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS` was stripped by SSH.
+/// Strictly verifies ownership, mode 0700, non-symlink directory, Unix socket,
+/// and consistency with any already-set partial environment variable (L5).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn verified_user_dbus_env_at(
+    run_user_base: &Path,
+    euid: u32,
+    existing_xdg: Option<&std::ffi::OsStr>,
+    existing_dbus: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, String)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let xdg_val = existing_xdg.filter(|v| !v.is_empty());
+    let dbus_val = existing_dbus.filter(|v| !v.is_empty());
+    if euid == 0 || (xdg_val.is_some() && dbus_val.is_some()) {
+        return None;
+    }
+    let runtime_dir = run_user_base.join(euid.to_string());
+    let dir_meta = fs::symlink_metadata(&runtime_dir).ok()?;
+    if !dir_meta.file_type().is_dir()
+        || dir_meta.file_type().is_symlink()
+        || dir_meta.uid() != euid
+        || (dir_meta.mode() & 0o777) != 0o700
+    {
+        return None;
+    }
+    let bus_path = runtime_dir.join("bus");
+    let bus_meta = fs::symlink_metadata(&bus_path).ok()?;
+    if !bus_meta.file_type().is_socket()
+        || bus_meta.file_type().is_symlink()
+        || bus_meta.uid() != euid
+    {
+        return None;
+    }
+    let canonical_bus = format!("unix:path={}", bus_path.display());
+    // Never mix a deliberately custom/non-canonical XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS
+    // with the canonical `/run/user/<euid>` session pair.
+    if let Some(xdg) = xdg_val
+        && Path::new(xdg) != runtime_dir
+    {
+        return None;
+    }
+    if let Some(dbus) = dbus_val
+        && dbus != std::ffi::OsStr::new(&canonical_bus)
+    {
+        return None;
+    }
+    Some((runtime_dir, canonical_bus))
+}
+
+pub(super) fn apply_verified_user_dbus_env(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let xdg_env = std::env::var_os("XDG_RUNTIME_DIR");
+        let dbus_env = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+        let xdg_present = xdg_env.as_deref().is_some_and(|v| !v.is_empty());
+        let dbus_present = dbus_env.as_deref().is_some_and(|v| !v.is_empty());
+        let euid = unsafe { libc::geteuid() };
+        if let Some((runtime_dir, dbus_addr)) = verified_user_dbus_env_at(
+            Path::new("/run/user"),
+            euid,
+            xdg_env.as_deref(),
+            dbus_env.as_deref(),
+        ) {
+            if !xdg_present {
+                command.env("XDG_RUNTIME_DIR", runtime_dir);
+            }
+            if !dbus_present {
+                command.env("DBUS_SESSION_BUS_ADDRESS", dbus_addr);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+fn release_id_in_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let first = rel.components().next()?.as_os_str().to_str()?;
+    valid_id(first).then(|| first.to_owned())
+}
+
+fn extract_release_ids_from_text(text: &str, out: &mut std::collections::BTreeSet<String>) {
+    // Scan pure ASCII bytes so valid non-ASCII UTF-8 text can never panic on a byte slice boundary.
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 66 <= bytes.len() {
+        if bytes[i] == b'r'
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2..i + 66]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            let candidate = std::str::from_utf8(&bytes[i..i + 66]).expect("ascii hex release id");
+            out.insert(candidate.to_owned());
+            i += 66;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+struct ReferenceScan {
+    current_id: Option<String>,
+    symlink_refs: std::collections::BTreeSet<String>,
+    active_proc: std::collections::BTreeSet<String>,
+    unverifiable_refs: bool,
+    proc_verified: bool,
+}
+
+fn collect_referenced_release_ids(
+    root: &Path,
+    bin: &Path,
+    units: &Path,
+    proc_root: Option<&Path>,
+) -> ReferenceScan {
+    use std::collections::BTreeSet;
+    let mut symlink_refs = BTreeSet::new();
+    let mut active_proc = BTreeSet::new();
+    let mut unverifiable_refs = false;
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // Resolve `current` canonically first so multi-hop links / `..` cannot misattribute target.
+    let current_link = root.join("current");
+    let current_id = match fs::symlink_metadata(&current_link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if let Ok(canon) = fs::canonicalize(&current_link) {
+                if let Some(id) = release_id_in_path(&canonical_root, &canon) {
+                    Some(id)
+                } else {
+                    unverifiable_refs = true;
+                    None
+                }
+            } else {
+                // Dangling `current` symlink: fail closed for destructive prune, fall back lexically for display.
+                unverifiable_refs = true;
+                fs::read_link(&current_link).ok().and_then(|target| {
+                    if target.is_absolute() {
+                        release_id_in_path(root, &target)
+                    } else {
+                        target.to_str().filter(|s| valid_id(s)).map(str::to_owned)
+                    }
+                })
+            }
+        }
+        Ok(_) => {
+            unverifiable_refs = true;
+            None
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            unverifiable_refs = true;
+            None
+        }
+    };
+    // Inspect bin/agmi and managed unit symlinks, regular unit files, and drop-in directories (H5).
+    let inspect_ref_path =
+        |path: &Path, is_unit: bool, refs: &mut BTreeSet<String>, unverifiable: &mut bool| {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if let Ok(canon) = fs::canonicalize(path) {
+                        if let Some(id) = release_id_in_path(&canonical_root, &canon) {
+                            refs.insert(id);
+                        } else if is_unit {
+                            // External unit symlink resolving outside releases root: scan its
+                            // text for inspection visibility AND mark unverifiable so destructive
+                            // prune never guesses over an indirect external unit reference.
+                            if let Some(text) = read_bounded_regular_file(&canon, 64 * 1024) {
+                                extract_release_ids_from_text(&text, refs);
+                            }
+                            *unverifiable = true;
+                        }
+                    } else {
+                        // Dangling link: try lexical pin AND mark unverifiable so destructive GC refuses.
+                        *unverifiable = true;
+                        if let Ok(target) = fs::read_link(path) {
+                            let resolved = if target.is_absolute() {
+                                target
+                            } else {
+                                path.parent().unwrap_or(root).join(target)
+                            };
+                            if let Some(id) = release_id_in_path(root, &resolved)
+                                .or_else(|| release_id_in_path(&canonical_root, &resolved))
+                            {
+                                refs.insert(id);
+                            }
+                        }
+                    }
+                }
+                Ok(meta) if meta.file_type().is_file() && is_unit => {
+                    if let Some(text) = read_bounded_regular_file(path, 64 * 1024) {
+                        extract_release_ids_from_text(&text, refs);
+                    } else {
+                        *unverifiable = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    *unverifiable = true;
+                }
+            }
+        };
+    inspect_ref_path(
+        &bin.join("agmi"),
+        false,
+        &mut symlink_refs,
+        &mut unverifiable_refs,
+    );
+    for (unit, _, _) in UNITS {
+        inspect_ref_path(
+            &units.join(unit),
+            true,
+            &mut symlink_refs,
+            &mut unverifiable_refs,
+        );
+        // Inspect systemd drop-in overrides (`<unit>.d/*.conf`).
+        let dropin_dir = units.join(format!("{unit}.d"));
+        match fs::symlink_metadata(&dropin_dir) {
+            Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+                if let Ok(entries) = fs::read_dir(&dropin_dir) {
+                    for entry in entries {
+                        let Ok(entry) = entry else {
+                            unverifiable_refs = true;
+                            continue;
+                        };
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("conf") {
+                            if let Some(text) = read_bounded_regular_file(&p, 64 * 1024) {
+                                extract_release_ids_from_text(&text, &mut symlink_refs);
+                            } else {
+                                unverifiable_refs = true;
+                            }
+                        }
+                    }
+                } else {
+                    unverifiable_refs = true;
+                }
+            }
+            Ok(_) => {
+                unverifiable_refs = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                unverifiable_refs = true;
+            }
+        }
+    }
+    // Inspect active processes via /proc/*/exe; mark proc_verified=false if proc_root is absent,
+    // unreadable, or an own-UID process's `exe` symlink fails with a non-NotFound error.
+    let mut proc_verified = false;
+    if let Some(proc_dir) = proc_root
+        && let Ok(entries) = fs::read_dir(proc_dir)
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        proc_verified = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                proc_verified = false;
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let own_proc = match entry.metadata() {
+                Ok(m) => m.uid() == my_uid,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    proc_verified = false;
+                    continue;
+                }
+            };
+            if !own_proc {
+                continue;
+            }
+            match fs::read_link(entry.path().join("exe")) {
+                Ok(exe) => {
+                    let exe_str = exe.to_string_lossy();
+                    let clean = exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str);
+                    let clean_path = Path::new(clean);
+                    if let Some(id) = release_id_in_path(root, clean_path)
+                        .or_else(|| release_id_in_path(&canonical_root, clean_path))
+                    {
+                        active_proc.insert(id);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    proc_verified = false;
+                }
+            }
+        }
+    }
+    ReferenceScan {
+        current_id,
+        symlink_refs,
+        active_proc,
+        unverifiable_refs,
+        proc_verified,
+    }
+}
+
+fn count_orphaned_staging(root: &Path, bin: &Path, units: &Path) -> usize {
+    list_sweepable_orphans(root, Some(bin), Some(units)).len()
+}
+
+struct ReleaseEntry {
+    id: String,
+    version: Option<String>,
+    commit: Option<String>,
+    target: Option<String>,
+    size_bytes: u64,
+    modified_at: i64,
+    manifest_verified: bool,
+}
+
+fn scan_releases(root: &Path) -> Result<Vec<ReleaseEntry>> {
+    let mut entries = Vec::new();
+    if !root.is_dir() {
+        return Ok(entries);
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else {
+            continue;
+        };
+        if !valid_id(id) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let modified_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let manifest = read_bounded_regular_file(&path.join("MANIFEST"), 16 * 1024);
+        let field = |key: &str| {
+            manifest
+                .as_deref()
+                .and_then(|text| metadata(text, key).ok())
+                .and_then(sanitize_manifest_field)
+        };
+        let version = field("package_version");
+        let commit = field("commit");
+        let target = field("target");
+        let manifest_verified = manifest.is_some()
+            && field("release_id").as_deref() == Some(id)
+            && field("binary_sha256").as_deref() == Some(&id[2..])
+            && field("build_format").as_deref() == Some("1")
+            && version.is_some()
+            && commit.as_deref().is_some_and(|c| hex(c, 40));
+        entries.push(ReleaseEntry {
+            id: id.to_owned(),
+            version,
+            commit,
+            target,
+            size_bytes: dir_size_bytes(&path),
+            modified_at,
+            manifest_verified,
+        });
+    }
+    // Newest first; tie-break deterministically by release id descending.
+    entries.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(entries)
+}
+
+fn update_transaction_active(root: &Path) -> bool {
+    fs::symlink_metadata(root.join(".update-state.json")).is_ok()
+        || !matches!(update_state::read(root), Ok(None))
+}
+
+pub(super) fn releases_list_at(home: &Path, proc_root: Option<&Path>) -> Result<Value> {
+    let root = home.join(".local/share/agmi/releases");
+    let bin = home.join(".local/bin");
+    let units = home.join(".config/systemd/user");
+    let refs = collect_referenced_release_ids(&root, &bin, &units, proc_root);
+    let entries = scan_releases(&root)?;
+    // H4: Read the durably recorded previous active release rather than guessing by mtime.
+    let rollback_result = read_previous_release(&root, refs.current_id.as_deref());
+    let rollback_unverifiable = rollback_result.is_err();
+    let rollback_id = rollback_result.ok().flatten();
+    let update_in_progress = update_transaction_active(&root);
+    let orphaned_temp_count = count_orphaned_staging(&root, &bin, &units);
+    let rows: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            let is_current = refs.current_id.as_deref() == Some(e.id.as_str());
+            let is_rollback = rollback_id.as_deref() == Some(e.id.as_str());
+            let is_active_proc = refs.active_proc.contains(&e.id);
+            let is_unit_or_bin = refs.symlink_refs.contains(&e.id);
+            json!({
+                "id": e.id,
+                "version": e.version,
+                "commit": e.commit,
+                "target": e.target,
+                "size_bytes": e.size_bytes,
+                "modified_at": e.modified_at,
+                "current": is_current,
+                "rollback_target": is_rollback,
+                "active_process": is_active_proc,
+                "unit_or_bin_referenced": is_unit_or_bin,
+                "protected": is_current || is_rollback || is_active_proc || is_unit_or_bin,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "root": root.to_string_lossy(),
+        "current": refs.current_id,
+        "rollback_target": rollback_id,
+        "count": rows.len(),
+        "update_in_progress": update_in_progress,
+        "orphaned_temp_count": orphaned_temp_count,
+        "references_verified": !refs.unverifiable_refs && !rollback_unverifiable,
+        "process_scan_verified": refs.proc_verified,
+        "releases": rows,
+    }))
+}
+
+pub(super) fn releases_prune_at(
+    home: &Path,
+    proc_root: Option<&Path>,
+    keep: usize,
+    dry_run: bool,
+) -> Result<Value> {
+    if keep < 2 {
+        return Err(crate::lifecycle::LifecycleError {
+            code: "releases_invalid_keep",
+            message: "Release pruning requires --keep >= 2 (current release plus at least one rollback target).",
+        }
+        .into());
+    }
+    let mut installation = Installation::new(home.to_path_buf())?;
+    let root = installation.root.clone();
+    let bin = installation.bin.clone();
+    let units = installation.units.clone();
+    if !is_real_directory(&root) {
+        return Ok(json!({
+            "dry_run": dry_run,
+            "keep": keep,
+            "kept_count": 0,
+            "pruned_count": 0,
+            "kept": [],
+            "pruned": [],
+            "reclaimed_bytes": 0,
+            "orphans_swept": 0,
+            "would_sweep_orphans": 0,
+        }));
+    }
+    // M4: --dry-run is strictly mutation-free (never creates bin/, units/, or .install-lock).
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(installation.prepare(true).map_err(|_| crate::lifecycle::LifecycleError {
+            code: "releases_installer_busy",
+            message: "Cannot acquire installer lock to prune releases; another install or update may be running.",
+        })?)
+    };
+    if update_transaction_active(&root) {
+        return Err(crate::lifecycle::LifecycleError {
+            code: "releases_update_in_progress",
+            message: "Cannot prune releases while an update transaction (.update-state.json) is in progress.",
+        }
+        .into());
+    }
+    let refs = collect_referenced_release_ids(&root, &bin, &units, proc_root);
+    let rollback_result = read_previous_release(&root, refs.current_id.as_deref());
+    // H4/H5: Refuse destructive pruning whenever managed links, units, drop-ins, rollback
+    // pointer, or process scan cannot be verified.
+    if !dry_run && (refs.unverifiable_refs || rollback_result.is_err()) {
+        return Err(crate::lifecycle::LifecycleError {
+            code: "releases_references_unverifiable",
+            message: "Refusing destructive release prune because one or more managed links, units, drop-in overrides, or the rollback pointer could not be verified.",
+        }
+        .into());
+    }
+    if !dry_run && !refs.proc_verified {
+        return Err(crate::lifecycle::LifecycleError {
+            code: "releases_process_scan_unavailable",
+            message: "Refusing destructive release prune because running-process verification (/proc) is unavailable.",
+        }
+        .into());
+    }
+    let entries = scan_releases(&root)?;
+    if !dry_run && account_owned_ancestors(&root, home).is_err() {
+        return Err(crate::lifecycle::LifecycleError {
+            code: "releases_references_unverifiable",
+            message: "Refusing destructive release prune because the releases root ancestry is not exclusively account-owned.",
+        }
+        .into());
+    }
+    let rollback_id = rollback_result.ok().flatten();
+    let mut kept_ids = std::collections::BTreeSet::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let protected = refs.current_id.as_deref() == Some(entry.id.as_str())
+            || rollback_id.as_deref() == Some(entry.id.as_str())
+            || refs.symlink_refs.contains(&entry.id)
+            || refs.active_proc.contains(&entry.id)
+            || idx < keep;
+        if protected {
+            kept_ids.insert(entry.id.clone());
+        }
+    }
+    if !dry_run {
+        // Refuse destructive deletion of any release directory whose MANIFEST identity,
+        // binary SHA-256 digest, or exclusive account ownership cannot be verified.
+        for entry in &entries {
+            if !kept_ids.contains(&entry.id) {
+                let candidate_dir = root.join(&entry.id);
+                if !entry.manifest_verified
+                    || account_owned(&candidate_dir).is_err()
+                    || verified_release_executable(&candidate_dir, &entry.id, false).is_err()
+                {
+                    return Err(crate::lifecycle::LifecycleError {
+                        code: "releases_references_unverifiable",
+                        message: "Refusing destructive release prune because a candidate release failed manifest, binary digest, or ownership verification.",
+                    }
+                    .into());
+                }
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    let mut pruned = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+    for entry in &entries {
+        if kept_ids.contains(&entry.id) {
+            kept.push(json!({
+                "id": entry.id,
+                "version": entry.version,
+                "size_bytes": entry.size_bytes,
+                "current": refs.current_id.as_deref() == Some(entry.id.as_str()),
+                "rollback_target": rollback_id.as_deref() == Some(entry.id.as_str()),
+            }));
+        } else {
+            if !dry_run {
+                fs::remove_dir_all(root.join(&entry.id))?;
+            }
+            reclaimed_bytes = reclaimed_bytes.saturating_add(entry.size_bytes);
+            pruned.push(json!({
+                "id": entry.id,
+                "version": entry.version,
+                "size_bytes": entry.size_bytes,
+            }));
+        }
+    }
+    let (orphans_swept, would_sweep_orphans) = if dry_run {
+        (0usize, count_orphaned_staging(&root, &bin, &units))
+    } else {
+        let swept = sweep_orphaned_staging(&root, Some(&bin), Some(&units))?;
+        (swept, swept)
+    };
+    Ok(json!({
+        "dry_run": dry_run,
+        "keep": keep,
+        "kept_count": kept.len(),
+        "pruned_count": pruned.len(),
+        "reclaimed_bytes": reclaimed_bytes,
+        "orphans_swept": orphans_swept,
+        "would_sweep_orphans": would_sweep_orphans,
+        "kept": kept,
+        "pruned": pruned,
+    }))
+}
+
+pub(super) fn releases_list() -> Result<Value> {
+    let home: PathBuf = std::env::var_os("HOME").context("HOME unavailable")?.into();
+    let proc_root = cfg!(target_os = "linux").then(|| Path::new("/proc"));
+    releases_list_at(&home, proc_root)
+}
+
+pub(super) fn releases_prune(keep: usize, dry_run: bool) -> Result<Value> {
+    let home: PathBuf = std::env::var_os("HOME").context("HOME unavailable")?.into();
+    let proc_root = cfg!(target_os = "linux").then(|| Path::new("/proc"));
+    releases_prune_at(&home, proc_root, keep, dry_run)
+}
+
 pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
     let request =
         Request::parse(arguments).map_err(|_| installer_preflight_error("invalid_arguments"))?;
@@ -1537,6 +2403,23 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             request.action == "service" && matches!(request.target, "start" | "restart" | "enable");
         installation.lock =
             Some(installation.prepare(request.action != "stage" && !positive_service)?);
+        if !installation
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.inherited)
+            && update_state::read(&installation.root)?.is_none()
+        {
+            // M2: Stage-only operations sweep only releases root, never activation directories.
+            if request.action == "stage" {
+                let _ = sweep_orphaned_staging(&installation.root, None, None);
+            } else {
+                let _ = sweep_orphaned_staging(
+                    &installation.root,
+                    Some(&installation.bin),
+                    Some(&installation.units),
+                );
+            }
+        }
         // Check the selected executable while holding the installer lease,
         // before cancelling saved intent or recovering unit definitions.
         let selected = positive_service
@@ -1596,6 +2479,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             request.target.to_owned()
         };
         if request.action != "stage" {
+            installation.force_drain = request.force;
             if matches!(request.action, "update" | "activate") && !request.migration_only {
                 installation.managed_update(&id, &request)?;
             } else {
@@ -1669,6 +2553,15 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                     .is_some_and(|r| r.cancelled);
                 installation
                     .observed_restoration(if cancelled { "cancelled" } else { "failed" }, false);
+            }
+            // Preserve typed update drain deferrals from incoming-binary handoff.
+            if let Some(le) = error.downcast_ref::<crate::lifecycle::LifecycleError>()
+                && matches!(
+                    le.code,
+                    "update_deferred_active_answerloop" | "update_drain_check_unavailable"
+                )
+            {
+                return Err(error);
             }
             // Private-copy errors precede staging, but failures at a later
             // boundary must retain that boundary's actual machine evidence.

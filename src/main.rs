@@ -121,7 +121,7 @@ enum Command {
     },
     /// Update to latest, convert when needed, and restore prior operating intent.
     #[command(
-        after_help = "EXAMPLES\n  agmi update --check\n  agmi update\n  agmi update --repair\n  agmi update --dry-run\n  agmi update --binary /path/to/agmi --sha256 <trusted-digest>\n  agmi update --proposal proposal.json\n  agmi update --release r-<selected-sha256> --proposal request.json --expected-token <token>\n\nDefault source: published stable releases from tomismeta/agmi, never main.\nChecks/dry runs never execute incoming code or assess operational compatibility.\n--check works without configuration or a journal and writes only passive release\nmetadata to the private user cache. It never activates, repairs or converts.\nPlain update stops cleanly when needed, performs supported policy-preserving\nconversion, verifies local structure and restores prior service/timer/boot/pause\nintent. Previously stopped or paused participation is never turned on by default.\nIncomplete work stays pinned to its verified target; rerun update to reconcile it.\nMissing policy choices, changed/unproven risk or initial authority adoption need\nexplicit private proposal/token approval, never invented defaults. --proposal\nFILE|- reads private JSON (64 KiB maximum); only explicit '-' reads stdin.\nUse --json and private output files when a decision returns a private preview.\n--migrate explicitly requests conservative stopped, boot-disabled maintenance;\nit is not needed for ordinary upgrades and does not resume participation.\nChanged revisions may invalidate stale grants/captures, never reset accounting.\nPublished 0.1.0 lacks latest discovery; 0.1.1 cannot discover a newer journal format.\nThese frozen clients need a one-time trusted new executable invoked directly.\n--repair authorizes only guarded refusal recovery, not abandonment or replay.\nManaged updates use the default configuration. Remote outages are separate from\ninstallation success. No force, automatic risk approval or older-journal rollback."
+        after_help = "EXAMPLES\n  agmi update --check\n  agmi update\n  agmi update --drain-seconds 300\n  agmi update --repair\n  agmi update --dry-run\n  agmi update --binary /path/to/agmi --sha256 <trusted-digest>\n  agmi update --proposal proposal.json\n  agmi update --release r-<selected-sha256> --proposal request.json --expected-token <token>\n\nDefault source: published stable releases from tomismeta/agmi, never main.\nChecks/dry runs never execute incoming code or assess operational compatibility.\n--check works without configuration or a journal and writes only passive release\nmetadata to the private user cache. It never activates, repairs or converts.\nPlain update stops cleanly when needed, performs supported policy-preserving\nconversion, verifies local structure and restores prior service/timer/boot/pause\nintent. Previously stopped or paused participation is never turned on by default.\nIncomplete work stays pinned to its verified target; rerun update to reconcile it.\nMissing policy choices, changed/unproven risk or initial authority adoption need\nexplicit private proposal/token approval, never invented defaults. --proposal\nFILE|- reads private JSON (64 KiB maximum); only explicit '-' reads stdin.\nUse --json and private output files when a decision returns a private preview.\n--migrate explicitly requests conservative stopped, boot-disabled maintenance;\nit is not needed for ordinary upgrades and does not resume participation.\nChanged revisions may invalidate stale grants/captures, never reset accounting.\nEarlier frozen clients lacking latest discovery or newer journal format support\nneed a one-time trusted new executable invoked directly.\n--repair authorizes only guarded refusal recovery, not abandonment or replay.\nManaged updates use the default configuration. Remote outages are separate from\ninstallation success. --force bypasses only the active AnswerLoop drain wait;\nthere is no automatic risk approval or older-journal rollback."
     )]
     Update {
         /// Select a retained compatible release instead of downloading.
@@ -162,6 +162,12 @@ enum Command {
         /// Show the update/repair plan without applying changes.
         #[arg(long)]
         dry_run: bool,
+        /// Wait up to this many seconds for an active AnswerLoop run to finish before stopping.
+        #[arg(long, conflicts_with_all = ["check", "migration_only"], value_parser = clap::value_parser!(u64).range(0..=3600))]
+        drain_seconds: Option<u64>,
+        /// Interrupt any active AnswerLoop run immediately instead of deferring the update.
+        #[arg(long, conflicts_with_all = ["check", "migration_only"])]
+        force: bool,
     },
     /// Explicit user-systemd controls; never change participation pause.
     Service {
@@ -169,6 +175,11 @@ enum Command {
         action: String,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Inspect or safely prune retained managed releases under ~/.local/share/agmi/releases.
+    Releases {
+        #[command(subcommand)]
+        command: ReleasesCommand,
     },
     /// Inspect private recovery evidence or reconcile an already-bound request.
     Recover {
@@ -183,16 +194,22 @@ enum Command {
     },
     /// Inspect local durable state without contacting MinePOA or a model.
     #[command(
-        after_help = "Local snapshot only; no network or model calls. Exit zero means the snapshot was\nread successfully, not that participation is healthy; use health for that check.\nOperational health and retained risk are separate. Historical unknowns do not fail\nan open fresh-work path; actual blockers and unavailable current evidence still do.\nCurrent actions precede background reconciliation. --verbose shows retained detail."
+        after_help = "Local snapshot only; no network or model calls. Exit zero means the snapshot was\nread successfully, not that participation is healthy; use health for that check.\nOperational health and retained risk are separate. Historical unknowns do not fail\nan open fresh-work path; actual blockers and unavailable current evidence still do.\nCurrent actions precede background reconciliation. --verbose shows retained detail.\n--watch refreshes the read-only local snapshot periodically until Ctrl-C.\nWith --json, --watch emits one compact agmi.cli.v1 status JSON object per line\non startup and whenever durable status changes (no ANSI escapes)."
     )]
     Status {
         /// Include complete retained diagnostic evidence.
         #[arg(long)]
         verbose: bool,
+        /// Refresh local status periodically (read-only SQLite, no network/model calls).
+        #[arg(long)]
+        watch: bool,
+        /// Refresh interval in seconds for --watch (1..=300).
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=300))]
+        interval: u64,
     },
     /// Diagnose unattended progress; optionally apply guarded local evidence repairs.
     #[command(
-        after_help = "EXAMPLES\n  agmi doctor\n  agmi --json doctor\n  agmi doctor --repair\n\nRead-only by default. Exit zero means an unattended path exists and repair did not\nfail; it is not a healthy or settled outcome. Inspect operational health separately.\n--repair authorizes only evidence-proven refusal recovery and eligible legacy\nidentity normalization. It never clears blanket unknowns, replays uncertain work,\nverifies identity, replaces credentials, raises budgets or changes retry deadlines.\nCurrent blockers take precedence over background reconciliation. Automatic recovery\nis a retained path, not a promise that old outcomes will ever resolve."
+        after_help = "EXAMPLES\n  agmi doctor\n  agmi --json doctor\n  agmi doctor --repair\n\nEXIT CODES\n  0  Unattended path exists and repair (if requested) did not fail\n  1  Operator action required, undetermined path, or repair failed\n  2  Invalid CLI arguments\n\nRead-only by default. Exit zero means an unattended path exists and repair did not\nfail; it is not a healthy or settled outcome. Inspect operational health separately.\n--repair authorizes only evidence-proven refusal recovery and eligible legacy\nidentity normalization. It never clears blanket unknowns, replays uncertain work,\nverifies identity, replaces credentials, raises budgets or changes retry deadlines.\nCurrent blockers take precedence over background reconciliation. Automatic recovery\nis a retained path, not a promise that old outcomes will ever resolve."
     )]
     Doctor {
         /// Apply eligible local repairs, briefly stopping/restoring a matching managed runtime if needed.
@@ -231,12 +248,15 @@ enum Command {
     },
     /// Check sanitized local liveness and participation evidence without side effects.
     #[command(
-        after_help = "Local checks for controller, answer, judge and mine; no network or model calls.\nExit zero means operationally clear under the selected checks, not remote finality.\nRetained unknowns and accepted work awaiting finality can require risk attention\nwhile healthy remains true, under finite or unbounded policy. Actual capacity or\nsame-work blockers, overdue local execution and unavailable current evidence still\nfail the check. Fresh complete empty judging inventory is healthy idle; stale or\npartial inventory is not proof of no work. Unknown outcomes never authorize replay.\n--verbose shows full evidence; model failures describe native completion, not receipt errors."
+        after_help = "EXIT CODES\n  0  Operationally clear under the selected checks\n  1  Unhealthy, blocked, degraded, or local evidence unavailable\n  2  Invalid CLI arguments\n  3  Proven timed admission wait (only with --managed-exit)\n\nLocal checks for controller, answer, judge and mine; no network or model calls.\nExit zero means operationally clear under the selected checks, not remote finality.\nRetained unknowns and accepted work awaiting finality can require risk attention\nwhile healthy remains true, under finite or unbounded policy. Actual capacity or\nsame-work blockers, overdue local execution and unavailable current evidence still\nfail the check. Fresh complete empty judging inventory is healthy idle; stale or\npartial inventory is not proof of no work. Unknown outcomes never authorize replay.\n--verbose shows full evidence; model failures describe native completion, not receipt errors."
     )]
     Health {
         /// Include complete retained diagnostic evidence.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "summary")]
         verbose: bool,
+        /// Emit a compact 3-axis summary (controller, participation, historical reconciliation).
+        #[arg(long, conflicts_with = "verbose")]
+        summary: bool,
         /// Exit 3 for a proven timed admission wait; intended for the managed health unit.
         #[arg(long)]
         managed_exit: bool,
@@ -312,11 +332,20 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SimulateCommand {
-    /// Simulate AnswerLoop against a recorded historical answer operation (read-only journal, zero submissions).
+    /// Simulate AnswerLoop against a recorded historical answer operation or epoch range (read-only journal, zero submissions).
     Answer {
         /// Historical answer operation ID to reconstruct from the local journal.
-        #[arg(long)]
-        operation: i64,
+        #[arg(long, conflicts_with = "epochs", required_unless_present = "epochs")]
+        operation: Option<i64>,
+        /// Inclusive historical epoch range START-END (max 20 epochs) to batch-simulate sequentially.
+        #[arg(
+            long,
+            conflicts_with = "operation",
+            required_unless_present = "operation",
+            value_name = "START-END",
+            value_parser = parse_cli_epoch_range
+        )]
+        epochs: Option<(u64, u64)>,
         /// Override number of independent pitches (1..=8; forbidden with --start-from submitted).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
         pitch_count: Option<u32>,
@@ -338,6 +367,9 @@ enum SimulateCommand {
         /// Override rubric file (bounded regular UTF-8 file <= 16 KiB).
         #[arg(long)]
         rubric_file: Option<PathBuf>,
+        /// Override user guidance file (bounded regular UTF-8 file <= 64 KiB).
+        #[arg(long)]
+        user_guidance_file: Option<PathBuf>,
         /// Override Sharpen guidance file (bounded regular UTF-8 file <= 16 KiB).
         #[arg(long)]
         sharpen_guidance_file: Option<PathBuf>,
@@ -354,6 +386,19 @@ enum SimulateCommand {
         #[arg(long)]
         confirm: bool,
     },
+}
+
+fn parse_cli_duration(raw: &str) -> std::result::Result<u64, String> {
+    agmi::store::parse_human_duration_seconds(raw).map_err(|err| err.to_string())
+}
+
+fn parse_cli_since(raw: &str) -> std::result::Result<String, String> {
+    agmi::store::parse_since_timestamp(raw, 0).map_err(|err| err.to_string())?;
+    Ok(raw.trim().to_owned())
+}
+
+fn parse_cli_epoch_range(raw: &str) -> std::result::Result<(u64, u64), String> {
+    agmi::simulate::parse_epoch_range(raw).map_err(|err| err.to_string())
 }
 
 fn lane_parser() -> clap::builder::PossibleValuesParser {
@@ -477,7 +522,7 @@ enum RecoveryCommand {
     Adopt,
     /// Grant one risk-admitted dispatch while stopped, in explicit manual mode.
     Authorize {
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
         epoch: u64,
         #[arg(long, value_parser = lane_parser())]
         kind: String,
@@ -493,6 +538,45 @@ enum RecoveryCommand {
     Revoke {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         grant: i64,
+    },
+    /// Record an audited operator acknowledgement on immutable 'unknown' operation(s) (never mutates state or permits replay).
+    Ack {
+        /// Acknowledge a single specific operation ID.
+        #[arg(
+            long,
+            conflicts_with_all = ["bucket", "lane", "older_than", "dry_run"],
+            required_unless_present = "bucket"
+        )]
+        operation: Option<i64>,
+        /// Bulk-acknowledge strictly historical, unbound, unacknowledged unknown operations (capped at 500 per run).
+        #[arg(
+            long,
+            value_parser = ["historical_unbound_unacknowledged"],
+            conflicts_with = "operation",
+            required_unless_present = "operation"
+        )]
+        bucket: Option<String>,
+        /// Optional lane filter when bulk-acknowledging a bucket.
+        #[arg(long, value_parser = lane_parser(), requires = "bucket")]
+        lane: Option<String>,
+        /// Only include operations older than this duration (e.g. 30m, 6h, 7d) when bulk-acknowledging.
+        #[arg(long, requires = "bucket", value_name = "DURATION", value_parser = parse_cli_duration)]
+        older_than: Option<u64>,
+        /// Read-only preview of matching operations without acquiring a writer lock or mutating metadata.
+        #[arg(long, requires = "bucket")]
+        dry_run: bool,
+    },
+    /// Group unresolved operations by current vs. historical, bound vs. unbound, age, and safe recovery path (read-only).
+    Triage {
+        /// Restrict triage to a single lane.
+        #[arg(long, value_parser = lane_parser())]
+        lane: Option<String>,
+        /// Restrict triage to operations matching a specific solver work epoch.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
+        epoch: Option<u64>,
+        /// Exclude operations that already have an operator acknowledgement note.
+        #[arg(long)]
+        unacknowledged: bool,
     },
     /// Verify bound terminal evidence, or preview/retire a retained pre-enqueue refusal locally.
     Resolve {
@@ -515,6 +599,21 @@ enum RecoveryCommand {
 }
 
 #[derive(Subcommand)]
+enum ReleasesCommand {
+    /// List retained managed releases, active references, and orphaned staging artifacts.
+    List,
+    /// Prune unprotected older releases while always retaining current + rollback targets (--keep >= 2).
+    Prune {
+        /// Minimum number of newest releases to retain (must be >= 2).
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(2..=100))]
+        keep: u16,
+        /// Preview what would be pruned without deleting any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum OperationsCommand {
     /// Newest-first stable pagination; next_before continues the filtered list.
     List {
@@ -522,6 +621,15 @@ enum OperationsCommand {
         kind: Option<String>,
         #[arg(long)]
         state: Option<String>,
+        /// Filter to operations matching a specific solver work epoch.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
+        epoch: Option<u64>,
+        /// Filter operations created at or after a Unix timestamp (seconds) or lookback duration (e.g. 30m, 6h, 7d).
+        #[arg(long, value_name = "UNIX_OR_DURATION", value_parser = parse_cli_since)]
+        since: Option<String>,
+        /// Exclude operations that already have an operator acknowledgement note.
+        #[arg(long)]
+        unacknowledged: bool,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         before: Option<i64>,
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
@@ -983,54 +1091,63 @@ fn initialize(path: &Path) -> Result<Value> {
 }
 
 fn discovery() -> Value {
-    let mut value = json!({"commands":[
-        {"name":"identity create","network_reads":"only with --confirm","network_writes":"only with --confirm; at most one registration POST per durable attempt","model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"without --confirm: nonmutating plan; explicit bounded hosted identity creation; never starts, initializes or resumes participation"},
-        {"name":"identity status","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local sanitized registration evidence and safe next actions; never retries registration"},
-        {"name":"identity resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"nonmutating plan or explicit local-only publication from retained successful registration evidence; never repeats proof work or registration"},
-        {"name":"init","network_reads":true,"network_writes":false,"local_writes":"unless --dry-run","purpose":"existing hosted identity only; hidden prompt by default, or --account with --api-key-file or --key-stdin; never registers or resumes"},
-        {"name":"credentials rotate","network_reads":true,"network_writes":false,"local_writes":"credential only unless --dry-run","purpose":"requires initialized, paused, stopped account; verifies replacement identity; file/stdin/hidden prompt"},
-        {"name":"install","network_reads":false,"network_writes":false,"local_writes":"unless --dry-run","purpose":"--binary local-path --sha256 trusted-digest; fresh install selects stopped; --stage-only only publishes; --migration-only permits supported older journal formats to current, disables boot activation, stays stopped and never converts state"},
-        {"name":"update","network_reads":"latest stable metadata/assets unless explicit local source","network_writes":false,"model_calls":false,"local_writes":"unless --dry-run; --check writes only passive user-cache evidence","confirmation_flag":"--repair for guarded recovery; --migrate for stopped migration maintenance","private_output":"canonical preview only for explicitly requested migration preparation","purpose":"ordinary compatible update preserves configuration, guidance, credentials, pause/generation and runtime intent, then doctor; --check works without configuration/journal and never activates; --migrate disables boot activation, stops and may pause, prepares private conversion approval or completes exact marker-only conversion, never resumes participation; --expected-token requires --release; --proposal FILE|- is private JSON, never argv JSON; --migration-only is stopped bootstrap without conversion"},
-        {"name":"service","network_reads":false,"network_writes":false,"local_writes":"unless status or --dry-run","purpose":"status/start/stop/restart/enable/disable; does not resume participation"},
-        {"name":"run","network_reads":true,"model_calls":"active capabilities only","network_writes":"active capabilities and resumed state only","local_writes":true},
-        {"name":"status","network_reads":false,"network_writes":false,"purpose":"local operational state, current blockers and separate retained risk; success means snapshot read, not healthy"},
-        {"name":"reads","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized read progress, failure categories and retry deadlines"},
-        {"name":"health","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local operational health for core and each lane; retained risk alone does not fail health; unhealthy exits nonzero; --managed-exit distinguishes a proven timed admission wait (3)"},
-        {"name":"doctor","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --repair","confirmation_flag":"--repair","purpose":"local unattended/intervention diagnosis; --repair orchestrates existing guarded refusal recovery, preserving runtime intent; a restored runtime may resume its configured network/model work"},
-        {"name":"config init","network_writes":false,"local_writes":true},
-        {"name":"config show","network_writes":false,"local_writes":false},
-        {"name":"config check","network_writes":false,"local_writes":false,"purpose":"validate saved configuration and guidance; file_revision is the edit token, effective_revision includes guidance and is not an observation of the running controller"},
-        {"name":"config state-path","network_writes":false,"local_writes":false,"purpose":"plain absolute state path without opening journal"},
-        {"name":"config schema","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"setting types, defaults and immutable boundaries; no config required"},
-        {"name":"config apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"nested JSON merge patch on stdin; --expected-revision from config check.file_revision or config show.file_revision"},
-        {"name":"config migrate preview","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"JSON proposal on stdin; explicit per-lane caps/candidate for legacy sources, or {} for unchanged current-shape config with format-3 or format-4 journal; requires stopped durable global pause; snapshot token binds target_journal_format","target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT},
-        {"name":"config migrate apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"private_output":true,"purpose":"preview request JSON on stdin; --expected-token and, when required, matching --accept-risk-change token; converts only the token-bound target while stopped and remains paused"},
-        {"name":"config migrate resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"--state-dir and --expected-token; finishes only the exact sealed target; recognized historical target-3/4 seals return further_migration_required=true and require separate current-format preview/apply; never resumes participation or retargets evidence"},
-        {"name":"config migrate status","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"--state-dir; recovery_supported, recovery_prerequisite and preserved history without loading conflicting configuration"},
-        {"name":"config migrate export","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"--state-dir and --expected-token; privately export sealed inputs for explicit conflict recovery"},
-        {"name":"guidance show","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"--kind answer|judge --layer core|user (default user); private text and revision tokens"},
-        {"name":"guidance set","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","private_output":true,"purpose":"UTF-8 stdin; --kind, --layer core|user, --expected-config-revision and --expected-revision; missing means create-only"},
-        {"name":"build-info","network_writes":false,"local_writes":false,"purpose":"compiled release identity; --manifest emits installer manifest verbatim"},
-        {"name":"pause","network_writes":false,"local_writes":true},
-        {"name":"resume","network_writes":false,"local_writes":true,"purpose":"authorize configured capabilities"},
-        {"name":"lane show","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"<lane>; read desired.control_token, journal closure, sourced admission observation and dispatch uncertainty; control evidence, not health certification; use status or health for operational readiness"},
-        {"name":"lane pause","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; commit local admission fence only; no cancellation, settlement or uncertainty erasure"},
-        {"name":"lane resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; remove only lane pause override; no retry authority or proof of open admission"},
-        {"name":"recover-model","network_writes":false,"local_writes":true,"purpose":"abandon local model preparation; requires stopped writer; retry policy and recorded execution exposure remain binding"},
-        {"name":"recover inspect","network_reads":false,"network_writes":false,"local_writes":false,"purpose":"private captured operation and evidence; may contain payload/model text"},
-        {"name":"recover adopt","network_reads":false,"network_writes":false,"local_writes":true,"purpose":"stopped-writer anchoring of compatible intact state; legacy schema conversion uses config migrate"},
-        {"name":"recover resolve","network_reads":true,"network_writes":false,"local_writes":true,"purpose":"verify already-bound terminal evidence; --operation ID --refusal --dry-run is local-only and nonmutating; --refusal --apply TOKEN retires the reviewed refusal while stopped without network calls or replay"},
-        {"name":"recover authorize","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"stopped-writer one-dispatch manual participation grant; --epoch N --kind answer|judge|mine"},
-        {"name":"recover grants","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"paginated grant history; --limit N --before ID"},
-        {"name":"recover revoke","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"stopped-writer revoke --grant ID without erasing grant history"},
-        {"name":"operations list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized paginated operation IDs, state, epoch, timing and linkage; --kind --state --before --limit"},
-        {"name":"epoch","network_reads":"only with --refresh; --raw adds bounded raw close audit","network_writes":false,"model_calls":false,"local_writes":"private report cache only with --refresh","confirmation_flag":"--refresh","private_output":"only with --private","purpose":"--work-epoch and/or --close-epoch; sourced outcomes, pending-as-of-close, private captured mechanism history and node-reported account close reward; never settlement, strategy or replay authority"},
-        {"name":"logs","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized local events; --follow streams retained tail then new IDs, stopping on retention gaps or journal replacement"},
-        {"name":"completions","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"print Bash, Zsh or Fish completions from command definitions; never installs shell files"},
-        {"name":"agents","network_reads":false,"network_writes":false,"local_writes":false,"model_calls":false,"purpose":"independent desired answer/judge harness, model and guidance references; mine has no model route; not effective or native-reported evidence"},
-        {"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"purpose":"read-only historical AnswerLoop simulation against a recorded answer operation; never submits to MinePOA or mutates production state.sqlite3"},
-        {"name":"commands","network_writes":false,"local_writes":false}
-    ],"capabilities":LaneId::ALL,"lane_descriptors":agmi::capability::DESCRIPTORS,"modes":["active","read_only","off"],
+    let mut commands = vec![
+        json!({"name":"identity create","network_reads":"only with --confirm","network_writes":"only with --confirm; at most one registration POST per durable attempt","model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"without --confirm: nonmutating plan; explicit bounded hosted identity creation; never starts, initializes or resumes participation"}),
+        json!({"name":"identity status","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local sanitized registration evidence and safe next actions; never retries registration"}),
+        json!({"name":"identity resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"nonmutating plan or explicit local-only publication from retained successful registration evidence; never repeats proof work or registration"}),
+        json!({"name":"init","network_reads":true,"network_writes":false,"local_writes":"unless --dry-run","purpose":"existing hosted identity only; hidden prompt by default, or --account with --api-key-file or --key-stdin; never registers or resumes"}),
+        json!({"name":"credentials rotate","network_reads":true,"network_writes":false,"local_writes":"credential only unless --dry-run","purpose":"requires initialized, paused, stopped account; verifies replacement identity; file/stdin/hidden prompt"}),
+        json!({"name":"install","network_reads":false,"network_writes":false,"local_writes":"unless --dry-run","purpose":"--binary local-path --sha256 trusted-digest; fresh install selects stopped; --stage-only only publishes; --migration-only permits supported older journal formats to current, disables boot activation, stays stopped and never converts state"}),
+        json!({"name":"update","network_reads":"latest stable metadata/assets unless explicit local source","network_writes":false,"model_calls":false,"local_writes":"unless --dry-run; --check writes only passive user-cache evidence","confirmation_flag":"--repair for guarded recovery; --migrate for stopped migration maintenance","private_output":"canonical preview only for explicitly requested migration preparation","purpose":"ordinary compatible update preserves configuration, guidance, credentials, pause/generation and runtime intent, then doctor; --check works without configuration/journal and never activates; --migrate disables boot activation, stops and may pause, prepares private conversion approval or completes exact marker-only conversion, never resumes participation; --expected-token requires --release; --proposal FILE|- is private JSON, never argv JSON; --migration-only is stopped bootstrap without conversion"}),
+        json!({"name":"service","network_reads":false,"network_writes":false,"local_writes":"unless status or --dry-run","purpose":"status/start/stop/restart/enable/disable; does not resume participation"}),
+        json!({"name":"releases list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"list retained managed releases under ~/.local/share/agmi/releases, current/rollback/active references, and orphaned staging counts"}),
+        json!({"name":"releases prune","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"safely prune unprotected older releases under .install-lock (--keep >= 2, refused while .update-state.json exists) and sweep orphaned staging entries"}),
+        json!({"name":"run","network_reads":true,"model_calls":"active capabilities only","network_writes":"active capabilities and resumed state only","local_writes":true}),
+        json!({"name":"status","network_reads":false,"network_writes":false,"purpose":"local operational state, current blockers and separate retained risk; success means snapshot read, not healthy; --watch refreshes read-only"}),
+        json!({"name":"reads","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized read progress, failure categories and retry deadlines"}),
+        json!({"name":"health","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local operational health for core and each lane; retained risk alone does not fail health; unhealthy exits nonzero; --managed-exit distinguishes a proven timed admission wait (3); --summary emits a compact 3-axis summary"}),
+        json!({"name":"doctor","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --repair","confirmation_flag":"--repair","purpose":"local unattended/intervention diagnosis; --repair orchestrates existing guarded refusal recovery, preserving runtime intent; a restored runtime may resume its configured network/model work"}),
+        json!({"name":"config init","network_writes":false,"local_writes":true}),
+        json!({"name":"config show","network_writes":false,"local_writes":false}),
+        json!({"name":"config check","network_writes":false,"local_writes":false,"purpose":"validate saved configuration and guidance; file_revision is the edit token, effective_revision includes guidance and is not an observation of the running controller"}),
+        json!({"name":"config state-path","network_writes":false,"local_writes":false,"purpose":"plain absolute state path without opening journal"}),
+        json!({"name":"config schema","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"setting types, defaults and immutable boundaries; no config required"}),
+        json!({"name":"config apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"nested JSON merge patch on stdin; --expected-revision from config check.file_revision or config show.file_revision"}),
+        json!({"name":"config migrate preview","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"JSON proposal on stdin; explicit per-lane caps/candidate for legacy sources, or {} for unchanged current-shape config with format-3 or format-4 journal; requires stopped durable global pause; snapshot token binds target_journal_format","target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT}),
+        json!({"name":"config migrate apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"private_output":true,"purpose":"preview request JSON on stdin; --expected-token and, when required, matching --accept-risk-change token; converts only the token-bound target while stopped and remains paused"}),
+        json!({"name":"config migrate resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"--state-dir and --expected-token; finishes only the exact sealed target; recognized historical target-3/4 seals return further_migration_required=true and require separate current-format preview/apply; never resumes participation or retargets evidence"}),
+        json!({"name":"config migrate status","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"--state-dir; recovery_supported, recovery_prerequisite and preserved history without loading conflicting configuration"}),
+        json!({"name":"config migrate export","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"--state-dir and --expected-token; privately export sealed inputs for explicit conflict recovery"}),
+        json!({"name":"guidance show","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"--kind answer|judge --layer core|user (default user); private text and revision tokens"}),
+        json!({"name":"guidance set","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","private_output":true,"purpose":"UTF-8 stdin; --kind, --layer core|user, --expected-config-revision and --expected-revision; missing means create-only"}),
+        json!({"name":"build-info","network_writes":false,"local_writes":false,"purpose":"compiled release identity; --manifest emits installer manifest verbatim"}),
+        json!({"name":"pause","network_writes":false,"local_writes":true}),
+        json!({"name":"resume","network_writes":false,"local_writes":true,"purpose":"authorize configured capabilities"}),
+        json!({"name":"lane show","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"<lane>; read desired.control_token, journal closure, sourced admission observation and dispatch uncertainty; control evidence, not health certification; use status or health for operational readiness"}),
+        json!({"name":"lane pause","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; commit local admission fence only; no cancellation, settlement or uncertainty erasure"}),
+        json!({"name":"lane resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; remove only lane pause override; no retry authority or proof of open admission"}),
+        json!({"name":"recover-model","network_writes":false,"local_writes":true,"purpose":"abandon local model preparation; requires stopped writer; retry policy and recorded execution exposure remain binding"}),
+        json!({"name":"recover inspect","network_reads":false,"network_writes":false,"local_writes":false,"purpose":"private captured operation and evidence; may contain payload/model text"}),
+        json!({"name":"recover adopt","network_reads":false,"network_writes":false,"local_writes":true,"purpose":"stopped-writer anchoring of compatible intact state; legacy schema conversion uses config migrate"}),
+        json!({"name":"recover resolve","network_reads":true,"network_writes":false,"local_writes":true,"purpose":"verify already-bound terminal evidence; --operation ID --refusal --dry-run is local-only and nonmutating; --refusal --apply TOKEN retires the reviewed refusal while stopped without network calls or replay"}),
+        json!({"name":"recover authorize","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"stopped-writer one-dispatch manual participation grant; --epoch N --kind answer|judge|mine"}),
+        json!({"name":"recover grants","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"paginated grant history; --limit N --before ID"}),
+        json!({"name":"recover revoke","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"stopped-writer revoke --grant ID without erasing grant history"}),
+        json!({"name":"recover ack","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"record an audited operator acknowledgement on immutable 'unknown' operation(s) via --operation ID or safe --bucket historical_unbound_unacknowledged [--lane] [--older-than] [--dry-run] without mutating ledger state or permitting replay"}),
+        json!({"name":"recover triage","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"read-only uncertainty breakdown grouped by current vs. historical, bound vs. unbound, age, category history, and safe recovery path (--lane --epoch --unacknowledged); never authorizes replay"}),
+        json!({"name":"operations list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized paginated operation IDs, state, epoch, acknowledgement, timing and linkage; --kind --state --epoch --since --unacknowledged --before --limit"}),
+        json!({"name":"epoch","network_reads":"only with --refresh; --raw adds bounded raw close audit","network_writes":false,"model_calls":false,"local_writes":"private report cache only with --refresh","confirmation_flag":"--refresh","private_output":"only with --private","purpose":"--work-epoch and/or --close-epoch; sourced outcomes, pending-as-of-close, private captured mechanism history and node-reported account close reward; never settlement, strategy or replay authority"}),
+        json!({"name":"logs","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized local events; --follow streams retained tail then new IDs, stopping on retention gaps or journal replacement"}),
+        json!({"name":"completions","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"print Bash, Zsh or Fish completions from command definitions; never installs shell files"}),
+        json!({"name":"agents","network_reads":false,"network_writes":false,"local_writes":false,"model_calls":false,"purpose":"independent desired answer/judge harness, model and guidance references; mine has no model route; not effective or native-reported evidence"}),
+        json!({"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"purpose":"read-only historical AnswerLoop simulation against --operation ID or --epochs START-END (max 20); supports --user-guidance-file; never submits to MinePOA or mutates production state.sqlite3"}),
+        json!({"name":"commands","network_writes":false,"local_writes":false}),
+    ];
+    for command in &mut commands {
+        command["authorization_required"] =
+            json!(command["local_writes"] == true || command["local_writes"].is_string());
+    }
+    json!({"commands":commands,"capabilities":LaneId::ALL,"lane_descriptors":agmi::capability::DESCRIPTORS,"modes":["active","read_only","off"],
         "participation_modes":["strict","participation_first","manual"],
         "lane_control":{"token_source":"lane show <lane>: desired.control_token","expected_flag":"--expected-control","wait_seconds":{"default":30,"minimum":1,"maximum":300,"scope":"acquisition_not_stalled_os_io"},"fence_scope":"local_admission","resume_proves_open":false,"config_save_is_fence":false},
         "fairness":{"policy":"served_in_round","eligibility_before_preference":true,"successful_opportunity_bound":2 * LaneId::COUNT - 1,"bound_scope":"continuously eligible lane; successful effect opportunities, not wall-clock time"},
@@ -1039,15 +1156,7 @@ fn discovery() -> Value {
             "raw_exception":"build-info --manifest is raw manifest text even with --json",
             "logs_follow":"with --json, one log_event envelope per event; retention gaps and journal replacement fail explicitly",
             "completions":"raw shell script without --json; normal envelope containing shell and script with --json",
-            "state_path":"config state-path is plain text only without --json"}});
-    for command in value["commands"]
-        .as_array_mut()
-        .expect("discovery commands")
-    {
-        command["authorization_required"] =
-            json!(command["local_writes"] == true || command["local_writes"].is_string());
-    }
-    value
+            "state_path":"config state-path is plain text only without --json"}})
 }
 
 fn managed_control_mutation(command: &Command) -> bool {
@@ -1065,6 +1174,11 @@ fn managed_control_mutation(command: &Command) -> bool {
         | Command::Guidance {
             command: GuidanceCommand::Set { dry_run, .. },
         } => !dry_run,
+        Command::Recover {
+            command: RecoveryCommand::Ack {
+                bucket, dry_run, ..
+            },
+        } => !dry_run && bucket.is_none(),
         Command::Config {
             command:
                 ConfigCommand::Init
@@ -1104,6 +1218,22 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         }
     ) {
         return Ok(("config_schema", admin::schema()));
+    }
+    if let Command::Releases { command } = &cli.command {
+        anyhow::ensure!(
+            cli.config.is_none(),
+            cli_error::BoundaryError(
+                "service_config_unsupported",
+                "Managed releases use only ~/.local/share/agmi/releases; --config is unsupported."
+            )
+        );
+        return match command {
+            ReleasesCommand::List => Ok(("releases_list", lifecycle::releases_list()?)),
+            ReleasesCommand::Prune { keep, dry_run } => Ok((
+                "releases_prune",
+                lifecycle::releases_prune(usize::from(*keep), *dry_run)?,
+            )),
+        };
     }
     let path = match config_path(cli) {
         Ok(path) => path,
@@ -1294,6 +1424,8 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             expected_token,
             accept_risk_change,
             dry_run,
+            drain_seconds,
+            force,
         } => {
             anyhow::ensure!(
                 cli.config.is_none() || *check,
@@ -1329,6 +1461,8 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         expected_token: expected_token.as_deref(),
                         accept_risk_change: accept_risk_change.as_deref(),
                         dry_run: *dry_run,
+                        drain_seconds: *drain_seconds,
+                        force: *force,
                     },
                 )
                 .await?,
@@ -1494,6 +1628,11 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         | Command::Recover {
             command:
                 RecoveryCommand::Adopt
+                | RecoveryCommand::Ack {
+                    bucket: None,
+                    dry_run: false,
+                    ..
+                }
                 | RecoveryCommand::Authorize { .. }
                 | RecoveryCommand::Revoke { .. },
         } => Some(admin::lock_config_directory(&path)?),
@@ -1561,6 +1700,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             command:
                 SimulateCommand::Answer {
                     operation,
+                    epochs,
                     pitch_count,
                     max_sharpen_rounds,
                     model,
@@ -1568,53 +1708,102 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     sharpen_model,
                     select_model,
                     rubric_file,
+                    user_guidance_file,
                     sharpen_guidance_file,
                     select_guidance_file,
                     start_from,
                     output,
                     confirm,
                 },
-        } => Ok((
-            "simulate_answer",
-            agmi::simulate::simulate_answer(
-                &path,
-                &config,
-                &agmi::simulate::SimulateAnswerOptions {
-                    operation_id: *operation,
-                    pitch_count: *pitch_count,
-                    max_sharpen_rounds: *max_sharpen_rounds,
-                    model: model.clone(),
-                    pitch_model: pitch_model.clone(),
-                    sharpen_model: sharpen_model.clone(),
-                    select_model: select_model.clone(),
-                    rubric_file: rubric_file.clone(),
-                    sharpen_guidance_file: sharpen_guidance_file.clone(),
-                    select_guidance_file: select_guidance_file.clone(),
-                    start_from: agmi::simulate::StartFrom::parse(start_from)?,
-                    output: output.clone(),
-                    confirm: *confirm,
-                },
-            )
-            .await?,
-        )),
+        } => {
+            let parsed_start_from = agmi::simulate::StartFrom::parse(start_from)?;
+            if let Some((start_epoch, end_epoch)) = *epochs {
+                Ok((
+                    "simulate_answer",
+                    agmi::simulate::simulate_answer_batch(
+                        &path,
+                        &config,
+                        &agmi::simulate::SimulateAnswerBatchOptions {
+                            start_epoch,
+                            end_epoch,
+                            pitch_count: *pitch_count,
+                            max_sharpen_rounds: *max_sharpen_rounds,
+                            model: model.clone(),
+                            pitch_model: pitch_model.clone(),
+                            sharpen_model: sharpen_model.clone(),
+                            select_model: select_model.clone(),
+                            rubric_file: rubric_file.clone(),
+                            user_guidance_file: user_guidance_file.clone(),
+                            sharpen_guidance_file: sharpen_guidance_file.clone(),
+                            select_guidance_file: select_guidance_file.clone(),
+                            start_from: parsed_start_from,
+                            output: output.clone(),
+                            confirm: *confirm,
+                        },
+                    )
+                    .await?,
+                ))
+            } else {
+                let operation_id =
+                    operation.context("either --operation or --epochs is required")?;
+                Ok((
+                    "simulate_answer",
+                    agmi::simulate::simulate_answer(
+                        &path,
+                        &config,
+                        &agmi::simulate::SimulateAnswerOptions {
+                            operation_id,
+                            pitch_count: *pitch_count,
+                            max_sharpen_rounds: *max_sharpen_rounds,
+                            model: model.clone(),
+                            pitch_model: pitch_model.clone(),
+                            sharpen_model: sharpen_model.clone(),
+                            select_model: select_model.clone(),
+                            rubric_file: rubric_file.clone(),
+                            user_guidance_file: user_guidance_file.clone(),
+                            sharpen_guidance_file: sharpen_guidance_file.clone(),
+                            select_guidance_file: select_guidance_file.clone(),
+                            start_from: parsed_start_from,
+                            output: output.clone(),
+                            confirm: *confirm,
+                        },
+                    )
+                    .await?,
+                ))
+            }
+        }
         Command::Operations {
             command:
                 OperationsCommand::List {
                     kind,
                     state,
+                    epoch,
+                    since,
+                    unacknowledged,
                     before,
                     limit,
                 },
-        } => Ok((
-            "operations_list",
-            runtime::operations_list(
-                &config,
-                kind.as_deref().map(work_kind),
-                state.as_deref(),
-                *before,
-                usize::from(*limit),
-            )?,
-        )),
+        } => {
+            let since_ts = since
+                .as_deref()
+                .map(agmi::store::parse_since_timestamp_now)
+                .transpose()?;
+            Ok((
+                "operations_list",
+                runtime::operations_list_query(
+                    &config,
+                    agmi::store::OperationsFilter {
+                        kind: kind.as_deref().map(work_kind),
+                        state: state.as_deref(),
+                        epoch: *epoch,
+                        since: since_ts,
+                        unacknowledged: *unacknowledged,
+                        before: *before,
+                        limit: usize::from(*limit),
+                    },
+                )?,
+            ))
+        }
         Command::Epoch {
             work_epoch,
             close_epoch,
@@ -1657,6 +1846,68 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             RecoveryCommand::Grants { before, limit } => Ok((
                 "recovery_grants",
                 runtime::recovery_grants(&config, *before, usize::from(*limit))?,
+            )),
+            RecoveryCommand::Ack {
+                operation,
+                bucket,
+                lane,
+                older_than,
+                dry_run,
+            } => {
+                if let Some(bucket_name) = bucket.as_deref() {
+                    anyhow::ensure!(
+                        bucket_name == "historical_unbound_unacknowledged",
+                        "unsupported bulk acknowledgement bucket '{bucket_name}'"
+                    );
+                    let lane_filter = lane.as_deref().map(work_kind);
+                    if *dry_run {
+                        Ok((
+                            "recovery_ack",
+                            runtime::recovery_ack_batch(&config, lane_filter, *older_than, true)?,
+                        ))
+                    } else {
+                        // Pre-select candidate IDs + verified file-identity/data_version
+                        // observer BEFORE acquiring the managed mutation lease and
+                        // configuration-directory lock, then acquire both in the established
+                        // order (managed lease -> config-dir lock -> account/writer locks)
+                        // and reload config so sparse scans never block pause/lane controls.
+                        let plan = runtime::preselect_recovery_ack_batch(
+                            &config,
+                            lane_filter,
+                            *older_than,
+                        )?;
+                        let _managed_control = lifecycle::guard_managed_mutation(&path)?;
+                        let _config_guard = admin::lock_config_directory(&path)?;
+                        let locked_config = Config::load_metadata(&path)?;
+                        Ok((
+                            "recovery_ack",
+                            runtime::apply_recovery_ack_batch(
+                                &locked_config,
+                                lane_filter,
+                                *older_than,
+                                plan,
+                            )?,
+                        ))
+                    }
+                } else {
+                    let op_id = operation.context("either --operation or --bucket is required")?;
+                    Ok(("recovery_ack", runtime::recovery_ack(&config, op_id)?))
+                }
+            }
+            RecoveryCommand::Triage {
+                lane,
+                epoch,
+                unacknowledged,
+            } => Ok((
+                "recovery_triage",
+                runtime::recovery_triage_filtered(
+                    &config,
+                    agmi::store::TriageFilter {
+                        lane: lane.as_deref().map(work_kind),
+                        epoch: *epoch,
+                        unacknowledged: *unacknowledged,
+                    },
+                )?,
             )),
             RecoveryCommand::Revoke { grant } => Ok((
                 "recovery_revoke",
@@ -1750,6 +2001,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         | Command::Install { .. }
         | Command::Update { .. }
         | Command::Service { .. }
+        | Command::Releases { .. }
         | Command::Run { .. }
         | Command::Commands
         | Command::Completions { .. }
@@ -1769,6 +2021,494 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
 }
 
 const MANAGED_WAIT_EXIT: i32 = 3;
+
+fn render_status_watch_frame(
+    data: &Value,
+    interval_seconds: u64,
+    verbose: bool,
+    is_tty: bool,
+    first: bool,
+    ui: &cli_error::ui::Ui,
+) -> String {
+    let body = cli_error::render_human("status", data, ui);
+    let mut frame = String::new();
+    if is_tty && ui.color {
+        frame.push_str("\x1b[H\x1b[J");
+    } else if !first {
+        frame.push_str("---\n");
+    }
+    frame.push_str(&format!(
+        "{} · every {}s · {}\n",
+        ui.bold("agmi status --watch"),
+        interval_seconds,
+        ui.dim(&format!(
+            "read-only · updated {} · Ctrl-C to stop",
+            ui.format_clock(ui.now_unix)
+        ))
+    ));
+    frame.push_str(&body);
+    if verbose {
+        frame.push_str(&cli_error::format_verbose_human(data));
+    }
+    frame
+}
+
+/// Apply watch-stream disclosure projection (redacting CAS `control_token` fields and
+/// replacing `--expected-control` mutation argv with `lane show`) BEFORE both transition
+/// deduplication and NDJSON serialization so fleet watch streams never publish control tokens.
+fn sanitize_status_watch_json(data: &Value) -> Value {
+    cli_error::sanitize_for_human(data)
+}
+
+/// Strip strictly wall-clock-advancing fields (`checked_at`, `inspected_at`, `*_age_seconds`,
+/// `blocked_seconds`, `wait` elapsed renderings, already-due `work.<lane>.next_at` and its
+/// derived `intervention`/`continuation` deadline copies, and per-lane closed active-mode
+/// `authoritative_closure` clocks) by exact producer provenance while preserving durable lane,
+/// read, inventory, runtime, and identity observation timestamps and real future deadlines so
+/// `status --watch --json` emits a new NDJSON line whenever durable evidence or status changes.
+#[cfg(test)]
+fn status_watch_transition_key(value: &Value) -> Value {
+    status_watch_transition_key_with_context(value, value)
+}
+
+/// Compute a transition-detection key for `status --watch --json` using `provenance_source`
+/// (the pre-compaction sanitized payload) to identify volatile synthetic clocks, already-due
+/// lane/retry deadlines, and closed active-mode `authoritative_closure` findings even when
+/// `value` was compacted by `health::compact_diagnostics`.
+fn status_watch_transition_key_with_context(value: &Value, provenance_source: &Value) -> Value {
+    let checked_at = provenance_source
+        .get("checked_at")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            provenance_source
+                .pointer("/health/checked_at")
+                .and_then(Value::as_i64)
+        })
+        .or_else(|| value.get("checked_at").and_then(Value::as_i64))
+        .or_else(|| value.pointer("/health/checked_at").and_then(Value::as_i64));
+    // Collect ONLY lanes where `authoritative_closure.state == "closed"`, `components.<lane>.mode`
+    // is EXPLICITLY `"active"` (missing mode fails closed), `components.<lane>.reasons[0]` matches
+    // that lane's primary closure reason, AND `components.<lane>.observed_at == closure_ts`.
+    // In that exact producer case (`src/health.rs:1796-1815` + `src/health/assessment.rs:379-389`),
+    // health copies that single synthetic closure clock onto `components.<lane>` AND onto every
+    // `target == "lane"` finding emitted from `components.<lane>.reasons`.
+    let mut closed_component_clocks: std::collections::HashMap<
+        String,
+        (i64, std::collections::HashSet<String>),
+    > = std::collections::HashMap::new();
+    for lanes_root in [
+        provenance_source.get("lane_controls"),
+        provenance_source.pointer("/health/lane_controls"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(lanes) = lanes_root.as_object() {
+            for (lane_name, lane) in lanes {
+                let Some(closure) = lane.get("authoritative_closure") else {
+                    continue;
+                };
+                if closure.get("state").and_then(Value::as_str) != Some("closed") {
+                    continue;
+                }
+                let Some(ts) = closure.get("observed_at").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let has_reason = |code: &str| {
+                    closure
+                        .get("reasons")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|r| r.as_str() == Some(code)))
+                };
+                let expected_primary = if has_reason("global_paused") {
+                    "admission_paused"
+                } else if has_reason("lane_paused") {
+                    "lane_paused"
+                } else {
+                    "admission_blocked"
+                };
+                let comp = provenance_source
+                    .pointer(&format!("/components/{lane_name}"))
+                    .or_else(|| {
+                        provenance_source.pointer(&format!("/health/components/{lane_name}"))
+                    });
+                let Some(comp_obj) = comp.and_then(Value::as_object) else {
+                    continue;
+                };
+                if comp_obj.get("mode").and_then(Value::as_str) != Some("active") {
+                    continue;
+                }
+                if comp_obj.get("observed_at").and_then(Value::as_i64) != Some(ts) {
+                    continue;
+                }
+                let Some(reasons_arr) = comp_obj.get("reasons").and_then(Value::as_array) else {
+                    continue;
+                };
+                if reasons_arr.first().and_then(Value::as_str) != Some(expected_primary) {
+                    continue;
+                }
+                let derived_reasons: std::collections::HashSet<String> = reasons_arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                closed_component_clocks.insert(lane_name.clone(), (ts, derived_reasons));
+            }
+        }
+    }
+
+    // Collect already-due per-lane deadlines (`work.<lane>.next_at` AND `work.<lane>.retry.next_at`
+    // where `<= checked_at`) and synthetic `qualify_operational` lane intervention clocks
+    // (`work.<lane>.intervention.observed_at == checked_at` for synthetic operational reasons)
+    // from the pre-compaction source so BOTH full and compacted frames normalize exact derived
+    // copies without touching future deadlines or durable observation timestamps.
+    let mut due_lane_deadlines: std::collections::HashMap<String, std::collections::HashSet<i64>> =
+        std::collections::HashMap::new();
+    let mut synthetic_intervention_clocks: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    if let Some(at) = checked_at {
+        for (work_root, comp_root) in [
+            (
+                provenance_source.get("work"),
+                provenance_source.get("components"),
+            ),
+            (
+                provenance_source.pointer("/health/work"),
+                provenance_source.pointer("/health/components"),
+            ),
+        ] {
+            if let Some(lanes) = work_root.and_then(Value::as_object) {
+                for (lane_name, lane_val) in lanes {
+                    if matches!(lane_name.as_str(), "answer" | "judge" | "mine") {
+                        if let Some(ts) = lane_val.get("next_at").and_then(Value::as_i64)
+                            && ts <= at
+                        {
+                            due_lane_deadlines
+                                .entry(lane_name.clone())
+                                .or_default()
+                                .insert(ts);
+                        }
+                        if let Some(ts) = lane_val.pointer("/retry/next_at").and_then(Value::as_i64)
+                            && ts <= at
+                        {
+                            due_lane_deadlines
+                                .entry(lane_name.clone())
+                                .or_default()
+                                .insert(ts);
+                        }
+                        let component = comp_root
+                            .and_then(|c| c.get(lane_name))
+                            .or_else(|| lane_val.get("operational"))
+                            .unwrap_or(&Value::Null);
+                        if let Some(intv) = lane_val.get("intervention")
+                            && agmi::health::lane_intervention_uses_synthetic_checked_at(
+                                component, intv, at,
+                            )
+                        {
+                            synthetic_intervention_clocks.insert(lane_name.clone(), at);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn strip_in(
+        value: &Value,
+        grandparent: Option<&str>,
+        parent: Option<&str>,
+        current_lane: Option<&str>,
+        closed_component_clocks: &std::collections::HashMap<
+            String,
+            (i64, std::collections::HashSet<String>),
+        >,
+        due_lane_deadlines: &std::collections::HashMap<String, std::collections::HashSet<i64>>,
+        synthetic_intervention_clocks: &std::collections::HashMap<String, i64>,
+    ) -> Value {
+        match value {
+            Value::Object(map) => {
+                let is_synthetic_finding_clock = grandparent == Some("findings")
+                    && parent == Some("items")
+                    && map.get("target").and_then(Value::as_str) == Some("lane")
+                    && current_lane.is_some_and(|lane| {
+                        closed_component_clocks.get(lane).is_some_and(
+                            |(closure_ts, derived_reasons)| {
+                                map.get("observed_at").and_then(Value::as_i64) == Some(*closure_ts)
+                                    && map
+                                        .get("reason")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|r| derived_reasons.contains(r))
+                            },
+                        )
+                    });
+                let is_synthetic_component_clock = grandparent == Some("components")
+                    && parent.is_some_and(|lane| {
+                        closed_component_clocks
+                            .get(lane)
+                            .is_some_and(|(closure_ts, _)| {
+                                map.get("mode").and_then(Value::as_str) == Some("active")
+                                    && map.get("observed_at").and_then(Value::as_i64)
+                                        == Some(*closure_ts)
+                            })
+                    });
+                let is_work_lane_obj = grandparent == Some("work")
+                    && matches!(parent, Some("answer" | "judge" | "mine"));
+                let is_lane_retry_obj = parent == Some("retry")
+                    && matches!(grandparent, Some("answer" | "judge" | "mine"));
+                let is_lane_intervention_obj = parent == Some("intervention")
+                    && matches!(grandparent, Some("answer" | "judge" | "mine"));
+                let is_lane_continuation_obj = parent == Some("continuation")
+                    && matches!(grandparent, Some("answer" | "judge" | "mine"));
+                let is_root_intervention_obj =
+                    parent == Some("intervention") && matches!(grandparent, None | Some("health"));
+                // Only `work.<lane>.intervention.observed_at` can inherit synthetic `checked_at`
+                // from `qualify_operational`; root `intervention.observed_at` stays owned by
+                // `effective_runtime.observed_at` (heartbeat) and must never be stripped.
+                let is_synthetic_lane_intervention_clock = is_lane_intervention_obj
+                    && current_lane.is_some_and(|lane| {
+                        synthetic_intervention_clocks.get(lane).is_some_and(|ts| {
+                            map.get("observed_at").and_then(Value::as_i64) == Some(*ts)
+                        })
+                    });
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if matches!(
+                        k.as_str(),
+                        "checked_at"
+                            | "inspected_at"
+                            | "heartbeat_age_seconds"
+                            | "observation_age_seconds"
+                            | "age_seconds"
+                            | "binding_age_seconds"
+                            | "blocked_seconds"
+                            | "pending_age_seconds"
+                            | "epoch_observed_age_seconds"
+                            | "oldest_unresolved_age_seconds"
+                            | "progress_age_seconds"
+                            | "due_in_seconds"
+                            | "as_of"
+                    ) {
+                        continue;
+                    }
+                    if k == "observed_at"
+                        && (matches!(parent, Some("authoritative_closure" | "wait"))
+                            || is_synthetic_finding_clock
+                            || is_synthetic_component_clock
+                            || is_synthetic_lane_intervention_clock)
+                    {
+                        continue;
+                    }
+                    if parent == Some("wait")
+                        && matches!(
+                            k.as_str(),
+                            "generation_age_seconds"
+                                | "unsent_since_capture_seconds"
+                                | "queued_age_seconds"
+                                | "effect_age_seconds"
+                        )
+                    {
+                        continue;
+                    }
+                    let is_due_for = |lane: &str, ts: i64| {
+                        due_lane_deadlines
+                            .get(lane)
+                            .is_some_and(|set| set.contains(&ts))
+                    };
+                    // Normalize already-due `work.<lane>.next_at`, `work.<lane>.retry.next_at`,
+                    // and exact derived copies (`work.<lane>.intervention.next_at`,
+                    // `work.<lane>.continuation.not_before`, and root `intervention.next_at` when
+                    // owned by that lane) to `"due_now"`, while preserving future deadlines.
+                    if is_work_lane_obj
+                        && k == "next_at"
+                        && let (Some(lane), Some(ts)) = (parent, v.as_i64())
+                        && is_due_for(lane, ts)
+                    {
+                        out.insert(k.clone(), json!("due_now"));
+                        continue;
+                    }
+                    if is_lane_retry_obj
+                        && k == "next_at"
+                        && let (Some(lane), Some(ts)) = (current_lane, v.as_i64())
+                        && is_due_for(lane, ts)
+                    {
+                        out.insert(k.clone(), json!("due_now"));
+                        continue;
+                    }
+                    if is_lane_intervention_obj
+                        && k == "next_at"
+                        && let (Some(lane), Some(ts)) = (current_lane, v.as_i64())
+                        && is_due_for(lane, ts)
+                    {
+                        out.insert(k.clone(), json!("due_now"));
+                        continue;
+                    }
+                    if is_lane_continuation_obj
+                        && k == "not_before"
+                        && let (Some(lane), Some(ts)) = (current_lane, v.as_i64())
+                        && is_due_for(lane, ts)
+                    {
+                        out.insert(k.clone(), json!("due_now"));
+                        continue;
+                    }
+                    if is_root_intervention_obj
+                        && k == "next_at"
+                        && let (Some(owner), Some(ts)) =
+                            (map.get("owner").and_then(Value::as_str), v.as_i64())
+                        && is_due_for(owner, ts)
+                    {
+                        out.insert(k.clone(), json!("due_now"));
+                        continue;
+                    }
+                    let next_lane = if matches!(parent, Some("work" | "components"))
+                        && matches!(k.as_str(), "answer" | "judge" | "mine")
+                    {
+                        Some(k.as_str())
+                    } else if parent.is_none() {
+                        None
+                    } else {
+                        current_lane
+                    };
+                    out.insert(
+                        k.clone(),
+                        strip_in(
+                            v,
+                            parent,
+                            Some(k.as_str()),
+                            next_lane,
+                            closed_component_clocks,
+                            due_lane_deadlines,
+                            synthetic_intervention_clocks,
+                        ),
+                    );
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|v| {
+                        strip_in(
+                            v,
+                            grandparent,
+                            parent,
+                            current_lane,
+                            closed_component_clocks,
+                            due_lane_deadlines,
+                            synthetic_intervention_clocks,
+                        )
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    strip_in(
+        value,
+        None,
+        None,
+        None,
+        &closed_component_clocks,
+        &due_lane_deadlines,
+        &synthetic_intervention_clocks,
+    )
+}
+
+fn format_status_watch_ndjson(data: &Value) -> Result<String> {
+    let mut line = serde_json::to_string(&json!({
+        "schema": SCHEMA,
+        "ok": true,
+        "type": "status",
+        "data": data,
+    }))?;
+    line.push('\n');
+    Ok(line)
+}
+
+async fn status_watch(
+    path: &Path,
+    interval_seconds: u64,
+    verbose: bool,
+    json_mode: bool,
+) -> Result<()> {
+    use std::io::IsTerminal;
+    let is_tty = std::io::stdout().is_terminal();
+    let interval = std::time::Duration::from_secs(interval_seconds.max(1));
+    #[cfg(unix)]
+    let (mut sigint, mut sigterm) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    let mut first = true;
+    let mut last_transition_key: Option<Value> = None;
+    loop {
+        let config = Config::load_metadata(path)?;
+        let mut data = runtime::status(path, &config)?;
+        cli_error::diagnostics(&mut data, Some(path));
+        if json_mode {
+            let full_safe = sanitize_status_watch_json(&data);
+            if !verbose {
+                health::compact_diagnostics(&mut data);
+            }
+            let emitted_safe = if verbose {
+                full_safe.clone()
+            } else {
+                sanitize_status_watch_json(&data)
+            };
+            let key = status_watch_transition_key_with_context(&emitted_safe, &full_safe);
+            if last_transition_key.as_ref() != Some(&key) {
+                let line = format_status_watch_ndjson(&emitted_safe)?;
+                if !cli_error::ui::write_stdout_open(&line)? {
+                    break;
+                }
+                last_transition_key = Some(key);
+            }
+        } else {
+            if !verbose {
+                health::compact_diagnostics(&mut data);
+            }
+            let ui = cli_error::ui::Ui::detect();
+            let frame =
+                render_status_watch_frame(&data, interval_seconds, verbose, is_tty, first, &ui);
+            if !cli_error::ui::write_stdout_open(&frame)? {
+                break;
+            }
+        }
+        first = false;
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = sigint.recv() => break,
+                _ = sigterm.recv() => break,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::signal::ctrl_c() => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn simulate_answer_cli_ok(data: &Value) -> bool {
+    if data["confirmed"] != true {
+        return true;
+    }
+    if data["batch"] == true {
+        data["all_failed"] != true
+            && data["aggregate_report_published"] != false
+            && data["aggregate_durability_confirmed"] != false
+    } else {
+        data["execution_disposition"] != "execution_refused"
+            && data["report_durability_confirmed"] != false
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -1810,7 +2550,12 @@ async fn main() {
         }
     };
     if matches!(cli.command, Command::BuildInfo { manifest: true, .. }) {
-        print!("{}", include_str!(env!("AGMI_BUILD_MANIFEST_PATH")));
+        if let Err(err) =
+            cli_error::ui::write_stdout_safe(include_str!(env!("AGMI_BUILD_MANIFEST_PATH")))
+        {
+            eprintln!("stdout write failed: {err}");
+            std::process::exit(1);
+        }
         return;
     }
     if matches!(
@@ -1820,7 +2565,10 @@ async fn main() {
             ..
         }
     ) {
-        println!("bound_dispute_fence=1");
+        if let Err(err) = cli_error::ui::write_stdout_safe("bound_dispute_fence=1\n") {
+            eprintln!("stdout write failed: {err}");
+            std::process::exit(1);
+        }
         return;
     }
     if let Command::Completions { shell } = &cli.command {
@@ -1851,6 +2599,31 @@ async fn main() {
         return;
     }
     let action_config = config_path(&cli).ok();
+    if let Command::Status {
+        verbose,
+        watch: true,
+        interval,
+    } = cli.command
+    {
+        let result = async {
+            let path = config_path(&cli)?;
+            status_watch(&path, interval, verbose, cli.json).await
+        }
+        .await;
+        if let Err(error) = result {
+            let diagnostic = cli_error::execution(&error, action_config.as_deref());
+            if cli.json {
+                eprintln!(
+                    "{}",
+                    json!({"schema":SCHEMA,"ok":false,"type":"error","error":diagnostic})
+                );
+            } else {
+                cli_error::human_error(&diagnostic);
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Command::Logs {
         limit,
         follow: true,
@@ -1879,7 +2652,10 @@ async fn main() {
     match execute(&cli).await {
         Ok((kind, mut data)) => {
             if kind == "config_state_path" && !cli.json {
-                println!("{}", data["path"].as_str().expect("state path is UTF-8"));
+                let _ = cli_error::ui::write_stdout_safe(&format!(
+                    "{}\n",
+                    data["path"].as_str().expect("state path is UTF-8")
+                ));
                 return;
             }
             if kind == "init" {
@@ -1924,6 +2700,7 @@ async fn main() {
                     | Command::RecoverModel
                     | Command::Recover {
                         command: RecoveryCommand::Adopt
+                            | RecoveryCommand::Ack { .. }
                             | RecoveryCommand::Authorize { .. }
                             | RecoveryCommand::Revoke { .. }
                             | RecoveryCommand::Resolve { .. }
@@ -1939,6 +2716,9 @@ async fn main() {
                     | Command::Guidance {
                         command: GuidanceCommand::Set { .. }
                     }
+                    | Command::Releases {
+                        command: ReleasesCommand::Prune { .. }
+                    }
             ) || matches!(&cli.command, Command::Service { action, .. } if action != "status")
             {
                 data["authorization"] = json!({"required":true,"source":"explicit_command",
@@ -1952,6 +2732,7 @@ async fn main() {
                 }
                 "update" => data["success"] == true,
                 "epoch" => data.get("refresh_ok").is_none_or(|value| value == true),
+                "simulate_answer" => simulate_answer_cli_ok(&data),
                 _ => true,
             };
             let managed_wait = !ok
@@ -1966,11 +2747,14 @@ async fn main() {
                 && health::managed_health_wait(&data);
             let verbose = matches!(
                 cli.command,
-                Command::Status { verbose: true }
+                Command::Status { verbose: true, .. }
                     | Command::Health { verbose: true, .. }
                     | Command::Doctor { verbose: true, .. }
             );
-            if !verbose {
+            let health_summary = matches!(cli.command, Command::Health { summary: true, .. });
+            if health_summary && kind == "health" {
+                data = health::summary_report(&data);
+            } else if !verbose {
                 match kind {
                     "doctor" => doctor::compact_report(&mut data),
                     "status" | "health" => health::compact_diagnostics(&mut data),
@@ -1978,19 +2762,28 @@ async fn main() {
                 }
             }
             let value = json!({"schema":SCHEMA,"ok":ok,"type":kind,"data":data});
-            if cli.json {
-                println!("{value}");
+            let write_result = if cli.json {
+                cli_error::ui::write_stdout_safe(&format!("{value}\n"))
             } else {
-                cli_error::human(kind, &value["data"]);
-                if kind == "update" {
+                let human_kind = if health_summary && kind == "health" {
+                    "health_summary"
+                } else {
+                    kind
+                };
+                let mut res = cli_error::human(human_kind, &value["data"]);
+                if res.is_ok() && kind == "update" {
                     update_consequences(&value["data"]);
                 }
-                if verbose {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&value["data"]).expect("diagnostic JSON")
-                    );
+                if res.is_ok() && verbose {
+                    res = cli_error::ui::write_stdout_safe(&cli_error::format_verbose_human(
+                        &value["data"],
+                    ));
                 }
+                res
+            };
+            if let Err(err) = write_result {
+                eprintln!("stdout write failed: {err}");
+                std::process::exit(1);
             }
             if !ok {
                 std::process::exit(if managed_wait { MANAGED_WAIT_EXIT } else { 1 });
@@ -2326,5 +3119,1045 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(arguments).is_err());
         }
+    }
+
+    #[test]
+    fn operator_cli_flags_validate_bounds_and_conflicts() {
+        // status --watch and --interval (both human and --json NDJSON mode)
+        let cli = Cli::try_parse_from(["agmi", "status", "--watch", "--interval", "5"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Status {
+                watch: true,
+                interval: 5,
+                ..
+            }
+        ));
+        let cli_before = Cli::try_parse_from(["agmi", "--json", "status", "--watch"]).unwrap();
+        assert!(cli_before.json);
+        assert!(matches!(
+            cli_before.command,
+            Command::Status { watch: true, .. }
+        ));
+        let cli_after = Cli::try_parse_from(["agmi", "status", "--watch", "--json"]).unwrap();
+        assert!(cli_after.json);
+        assert!(matches!(
+            cli_after.command,
+            Command::Status { watch: true, .. }
+        ));
+        // interval bounds
+        assert!(Cli::try_parse_from(["agmi", "status", "--watch", "--interval", "0"]).is_err());
+        assert!(Cli::try_parse_from(["agmi", "status", "--watch", "--interval", "301"]).is_err());
+
+        // operations list --epoch, --since, --unacknowledged
+        let cli = Cli::try_parse_from([
+            "agmi",
+            "operations",
+            "list",
+            "--epoch",
+            "420",
+            "--since",
+            "6h",
+            "--unacknowledged",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Operations {
+                command: OperationsCommand::List {
+                    epoch: Some(420),
+                    since: Some(_),
+                    unacknowledged: true,
+                    ..
+                }
+            }
+        ));
+
+        // releases list & prune bounds (--keep >= 2)
+        assert!(Cli::try_parse_from(["agmi", "releases", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["agmi", "releases", "prune", "--keep", "1"]).is_err());
+        let cli =
+            Cli::try_parse_from(["agmi", "releases", "prune", "--keep", "3", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Releases {
+                command: ReleasesCommand::Prune {
+                    keep: 3,
+                    dry_run: true
+                }
+            }
+        ));
+
+        // simulate answer --operation vs --epochs mutual exclusion
+        let cli = Cli::try_parse_from([
+            "agmi",
+            "simulate",
+            "answer",
+            "--operation",
+            "7",
+            "--user-guidance-file",
+            "/tmp/voice.md",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Simulate {
+                command: SimulateCommand::Answer {
+                    operation: Some(7),
+                    epochs: None,
+                    user_guidance_file: Some(_),
+                    ..
+                }
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["agmi", "simulate", "answer", "--epochs", "150-160"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Simulate {
+                command: SimulateCommand::Answer {
+                    operation: None,
+                    epochs: Some((150, 160)),
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["agmi", "simulate", "answer"]).is_err());
+        assert!(
+            Cli::try_parse_from(["agmi", "simulate", "answer", "--epochs", "160-150"]).is_err(),
+            "reversed --epochs range must fail at CLI parse (exit 2)"
+        );
+        assert!(
+            Cli::try_parse_from(["agmi", "simulate", "answer", "--epochs", "100-120"]).is_err(),
+            "oversized --epochs range must fail at CLI parse (exit 2)"
+        );
+        assert!(
+            Cli::try_parse_from(["agmi", "operations", "list", "--since", "bad"]).is_err(),
+            "invalid --since syntax must fail at CLI parse (exit 2)"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agmi",
+                "operations",
+                "list",
+                "--epoch",
+                &u64::MAX.to_string(),
+            ])
+            .is_err(),
+            "out-of-range --epoch must fail at CLI parse (exit 2)"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agmi",
+                "recover",
+                "ack",
+                "--bucket",
+                "historical_unbound_unacknowledged",
+                "--older-than",
+                "0h",
+            ])
+            .is_err(),
+            "invalid --older-than must fail at CLI parse (exit 2)"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agmi",
+                "simulate",
+                "answer",
+                "--operation",
+                "7",
+                "--epochs",
+                "150-160",
+            ])
+            .is_err()
+        );
+
+        // recover ack (single-op vs strictly safe historical bulk bucket) & recover triage filters
+        let cli = Cli::try_parse_from(["agmi", "recover", "ack", "--operation", "9"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Recover {
+                command: RecoveryCommand::Ack {
+                    operation: Some(9),
+                    bucket: None,
+                    dry_run: false,
+                    ..
+                }
+            }
+        ));
+        assert!(managed_control_mutation(&cli.command));
+        let cli_dry = Cli::try_parse_from([
+            "agmi",
+            "recover",
+            "ack",
+            "--bucket",
+            "historical_unbound_unacknowledged",
+            "--lane",
+            "judge",
+            "--older-than",
+            "6h",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(!managed_control_mutation(&cli_dry.command));
+        let cli_live = Cli::try_parse_from([
+            "agmi",
+            "recover",
+            "ack",
+            "--bucket",
+            "historical_unbound_unacknowledged",
+        ])
+        .unwrap();
+        // Live `--bucket` bulk ack acquires the managed mutation lease AFTER preselection so
+        // sparse read-only scans never block managed pause/lane controls; single-op `--operation`
+        // ack still takes the outer managed mutation lease.
+        assert!(!managed_control_mutation(&cli_live.command));
+        let cli_single_ack =
+            Cli::try_parse_from(["agmi", "recover", "ack", "--operation", "9"]).unwrap();
+        assert!(managed_control_mutation(&cli_single_ack.command));
+        // Unsafe buckets and conflicting flags must be rejected by CLI parser
+        assert!(Cli::try_parse_from(["agmi", "recover", "ack"]).is_err());
+        assert!(
+            Cli::try_parse_from(["agmi", "recover", "ack", "--bucket", "current_unbound"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agmi", "recover", "ack", "--bucket", "historical_bound"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agmi",
+                "recover",
+                "ack",
+                "--operation",
+                "9",
+                "--bucket",
+                "historical_unbound_unacknowledged",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agmi", "recover", "ack", "--operation", "9", "--dry-run"])
+                .is_err()
+        );
+        let cli_triage = Cli::try_parse_from([
+            "agmi",
+            "recover",
+            "triage",
+            "--lane",
+            "answer",
+            "--epoch",
+            "120",
+            "--unacknowledged",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_triage.command,
+            Command::Recover {
+                command: RecoveryCommand::Triage {
+                    lane: Some(_),
+                    epoch: Some(120),
+                    unacknowledged: true,
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["agmi", "recover", "triage"]).is_ok());
+
+        // health --summary conflicts with --verbose
+        assert!(Cli::try_parse_from(["agmi", "health", "--summary"]).is_ok());
+        assert!(Cli::try_parse_from(["agmi", "health", "--summary", "--verbose"]).is_err());
+
+        // recover authorize --epoch enforces signed-SQLite epoch bound at CLI parse boundary (exit 2)
+        assert!(
+            Cli::try_parse_from([
+                "agmi",
+                "recover",
+                "authorize",
+                "--epoch",
+                "120",
+                "--kind",
+                "answer"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agmi",
+                "recover",
+                "authorize",
+                "--epoch",
+                "18446744073709551615",
+                "--kind",
+                "answer",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn status_watch_json_transition_key_deduplicates_clock_jitter_and_emits_ndjson() {
+        let tick1 = json!({
+            "paused": false,
+            "checked_at": 1_700_000_000,
+            "heartbeat_age_seconds": 3,
+            "observation_age_seconds": 5,
+            "operational": {"status": "clear", "issues": []},
+            "components": {"controller": {"state": "ok", "age_seconds": 3}},
+            "work": {"answer": {"phase": "idle", "answerloop": {"status": "active", "slots_executed": 1}}},
+            "process_observation": {"state": "running", "inspected_at": 1_700_000_000}
+        });
+        let tick2_same_state = json!({
+            "paused": false,
+            "checked_at": 1_700_000_005,
+            "heartbeat_age_seconds": 8,
+            "observation_age_seconds": 10,
+            "operational": {"status": "clear", "issues": []},
+            "components": {"controller": {"state": "ok", "age_seconds": 8}},
+            "work": {"answer": {"phase": "idle", "answerloop": {"status": "active", "slots_executed": 1}}},
+            "process_observation": {"state": "running", "inspected_at": 1_700_000_005}
+        });
+        let mut tick3_slot_advanced = tick2_same_state.clone();
+        tick3_slot_advanced["work"]["answer"]["answerloop"]["slots_executed"] = json!(2);
+
+        assert_eq!(
+            status_watch_transition_key(&tick1),
+            status_watch_transition_key(&tick2_same_state),
+            "idle wall-clock ticks must produce identical transition keys"
+        );
+        assert_ne!(
+            status_watch_transition_key(&tick2_same_state),
+            status_watch_transition_key(&tick3_slot_advanced),
+            "meaningful state transitions must trigger a fresh NDJSON line"
+        );
+        let line = format_status_watch_ndjson(&tick3_slot_advanced).unwrap();
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1, "must be single-line NDJSON");
+        assert!(
+            !line.contains("\x1b["),
+            "NDJSON must contain zero ANSI escapes"
+        );
+        let parsed: Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed["schema"], SCHEMA);
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["type"], "status");
+        assert_eq!(
+            parsed["data"]["work"]["answer"]["answerloop"]["slots_executed"],
+            2
+        );
+    }
+
+    #[test]
+    fn status_watch_json_sanitizes_control_tokens_and_deduplicates_real_idle_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred_path = dir.path().join("cred.txt");
+        std::fs::write(&cred_path, "dummy-secret").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let state_dir = dir.path().join("state");
+        let addr = format!("poa1{}2", "1".repeat(31));
+        let chain = format!(
+            "watch-test-{}",
+            dir.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .replace('.', "")
+        );
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"state_dir = {state_dir:?}
+
+[network]
+chain = "{chain}"
+address = "{addr}"
+credential_file = {cred_path:?}
+
+[capabilities.answer]
+mode = "active"
+
+[capabilities.judge]
+mode = "off"
+
+[capabilities.mine]
+mode = "off"
+"#
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_metadata(&cfg_path).unwrap();
+        runtime::pause(&cfg).unwrap();
+
+        // Pause the Answer lane so live diagnostics inject a real CAS `control_token`
+        // AND `--expected-control <token>` mutation argv into `next_actions`.
+        let show = agmi::store::lane_control_status(&cfg, LaneId::Answer).unwrap();
+        let initial_token = show["desired"]["control_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        agmi::store::set_lane_paused(&cfg, LaneId::Answer, true, &initial_token, deadline).unwrap();
+        let show_paused = agmi::store::lane_control_status(&cfg, LaneId::Answer).unwrap();
+        let paused_token = show_paused["desired"]["control_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let capture_watch_snapshot = |verbose: bool| -> Value {
+            let mut data = runtime::status(&cfg_path, &cfg).unwrap();
+            cli_error::diagnostics(&mut data, Some(&cfg_path));
+            if !verbose {
+                health::compact_diagnostics(&mut data);
+            }
+            sanitize_status_watch_json(&data)
+        };
+
+        // Both compact AND verbose NDJSON streams must scrub the real CAS token and mutation argv.
+        let compact_1 = capture_watch_snapshot(false);
+        let verbose_1 = capture_watch_snapshot(true);
+        let compact_line = format_status_watch_ndjson(&compact_1).unwrap();
+        let verbose_line = format_status_watch_ndjson(&verbose_1).unwrap();
+        assert!(
+            !compact_line.contains(&paused_token) && !compact_line.contains("--expected-control"),
+            "compact status --watch --json must never leak CAS control tokens:\n{compact_line}"
+        );
+        assert!(
+            !verbose_line.contains(&paused_token) && !verbose_line.contains("--expected-control"),
+            "verbose status --watch --json must never leak CAS control tokens:\n{verbose_line}"
+        );
+
+        // Seed a retained `queued` operation + durable transition events so `work.answer.wait`
+        // actively computes advancing `queued_age_seconds` / `effect_age_seconds` from wall clock!
+        {
+            let conn = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                - 30;
+            let control_gen: i64 = conn
+                .query_row(
+                    "SELECT generation FROM control WHERE singleton=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_policy(singleton,policy) VALUES (1,?1)",
+                rusqlite::params![
+                    json!({
+                        "capabilities": cfg.capabilities,
+                        "identity": cfg.identity,
+                        "runtime": cfg.runtime,
+                        "lane_revisions": {
+                            "answer": cfg.lane_revision(LaneId::Answer).unwrap(),
+                            "judge": cfg.lane_revision(LaneId::Judge).unwrap(),
+                            "mine": cfg.lane_revision(LaneId::Mine).unwrap(),
+                        },
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_state(singleton,effective_revision,reload_blocked,capabilities,observed_at,controller_stopped)
+                 VALUES (1,?1,0,?2,?3,0)",
+                rusqlite::params![
+                    cfg.revision().unwrap(),
+                    serde_json::to_string(&cfg.capabilities).unwrap(),
+                    ts,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+                 VALUES ('answer',1,?1,1,?2,?2,42,?2,0,'queued-watch','{\"epoch\":42,\"answered\":false}')",
+                rusqlite::params![control_gen, ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,job_id,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer','42:queued-watch','queued','job-watch-1','{\"solver\":{\"epoch\":42}}',?1,?2,1,0,?3,?3)",
+                rusqlite::params![cfg.lane_revision(LaneId::Answer).unwrap(), control_gen, ts],
+            )
+            .unwrap();
+            let op_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,'submission_queued','answer',?2)",
+                rusqlite::params![ts, op_id],
+            )
+            .unwrap();
+        }
+
+        // Advance real wall-clock time on the UNCHANGED journal WITH active queued wait ages;
+        // BOTH compact AND verbose watch transition keys must stay identical!
+        let compact_q1 = capture_watch_snapshot(false);
+        let verbose_q1 = capture_watch_snapshot(true);
+        assert!(
+            verbose_q1["work"]["answer"]["wait"]["queued_age_seconds"]
+                .as_u64()
+                .is_some(),
+            "test fixture must populate live wait.queued_age_seconds: work.answer={} pending_work={}",
+            verbose_q1["work"]["answer"],
+            verbose_q1["pending_work"],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let compact_q2 = capture_watch_snapshot(false);
+        let verbose_q2 = capture_watch_snapshot(true);
+        assert_ne!(
+            verbose_q1["work"]["answer"]["wait"]["queued_age_seconds"],
+            verbose_q2["work"]["answer"]["wait"]["queued_age_seconds"],
+            "wall-clock sleep must advance raw queued_age_seconds"
+        );
+        assert_eq!(
+            status_watch_transition_key(&compact_q1),
+            status_watch_transition_key(&compact_q2),
+            "unchanged real journal with queued work must deduplicate compact watch ticks"
+        );
+        assert_eq!(
+            status_watch_transition_key(&verbose_q1),
+            status_watch_transition_key(&verbose_q2),
+            "unchanged real journal with queued work must deduplicate verbose watch ticks"
+        );
+
+        // A genuine lane control transition MUST produce a distinct transition key immediately.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        agmi::store::set_lane_paused(&cfg, LaneId::Answer, false, &paused_token, deadline).unwrap();
+        let compact_3 = capture_watch_snapshot(false);
+        assert_ne!(
+            status_watch_transition_key(&compact_q2),
+            status_watch_transition_key(&compact_3),
+            "resuming a paused lane must emit a fresh watch transition"
+        );
+
+        // Provenance check (independent finding-only, component-only, open-lane collision,
+        // cross-lane collision, secondary closure reason, and due-work `next_at` normalization):
+        // 1. Finding-only durable change MUST emit a fresh transition!
+        let base_durable = json!({
+            "checked_at": 1_700_000_100,
+            "lane_controls": {
+                "answer": {"authoritative_closure": {"state": "not_closed", "reasons": [], "observed_at": 1_700_000_100}},
+                "mine": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_100}}
+            },
+            "components": {
+                "answer": {"mode": "active", "state": "blocked", "reasons": ["admission_blocked"], "observed_at": 1_700_000_100}
+            },
+            "work": {
+                "answer": {
+                    "next_at": 1_700_000_100,
+                    "findings": {"items": [{"target": "lane", "state": "blocked", "reason": "admission_blocked", "observed_at": 1_700_000_100}]}
+                }
+            }
+        });
+        // Even though BOTH `answer` (not_closed) AND `mine` (closed with global_paused) have
+        // `authoritative_closure.observed_at == 1_700_000_100`, `answer` is NOT closed, so
+        // changing ONLY `work.answer.findings` OR ONLY `components.answer` MUST survive!
+        let mut finding_only_changed = base_durable.clone();
+        finding_only_changed["work"]["answer"]["findings"]["items"][0]["observed_at"] =
+            json!(1_700_000_105);
+        assert_ne!(
+            status_watch_transition_key(&base_durable),
+            status_watch_transition_key(&finding_only_changed),
+            "finding-only durable observed_at change must survive same-second open/other-lane closure clocks"
+        );
+        let mut component_only_changed = base_durable.clone();
+        component_only_changed["components"]["answer"]["observed_at"] = json!(1_700_000_105);
+        assert_ne!(
+            status_watch_transition_key(&base_durable),
+            status_watch_transition_key(&component_only_changed),
+            "component-only durable observed_at change must survive same-second open/other-lane closure clocks"
+        );
+        // Secondary closure reason in `components.mine.reasons` when primary reason is durable
+        // MUST NOT strip `components.mine.observed_at`!
+        let sec_a = json!({
+            "checked_at": 1_700_000_100,
+            "lane_controls": {"mine": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_100}}},
+            "components": {"mine": {"mode": "active", "state": "degraded", "reasons": ["model_overdue", "admission_paused"], "observed_at": 1_700_000_100}}
+        });
+        let mut sec_b = sec_a.clone();
+        sec_b["components"]["mine"]["observed_at"] = json!(1_700_000_106);
+        assert_ne!(
+            status_watch_transition_key(&sec_a),
+            status_watch_transition_key(&sec_b),
+            "secondary closure reason must never strip durable primary component observed_at"
+        );
+        // Producer-shaped closed active lane WITH a secondary `api_dependency_unavailable`
+        // finding (`target: "lane"`, sharing component's synthetic closure clock) MUST deduplicate
+        // across ticks, whereas a separate `target: "discovery"` finding MUST keep its durable clock,
+        // and a component with missing `mode` MUST fail closed (NOT strip)!
+        let closed_sec_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "lane_controls": {"mine": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_100}}},
+            "components": {"mine": {"mode": "active", "state": "blocked", "reasons": ["admission_paused", "api_dependency_unavailable"], "observed_at": 1_700_000_100}},
+            "work": {
+                "mine": {
+                    "findings": {
+                        "items": [
+                            {"target": "lane", "state": "blocked", "reason": "admission_paused", "observed_at": 1_700_000_100},
+                            {"target": "lane", "state": "blocked", "reason": "api_dependency_unavailable", "observed_at": 1_700_000_100},
+                            {"target": "discovery", "state": "degraded", "reason": "read_failed", "observed_at": 1_700_000_050}
+                        ]
+                    }
+                }
+            }
+        });
+        let closed_sec_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "lane_controls": {"mine": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_105}}},
+            "components": {"mine": {"mode": "active", "state": "blocked", "reasons": ["admission_paused", "api_dependency_unavailable"], "observed_at": 1_700_000_105}},
+            "work": {
+                "mine": {
+                    "findings": {
+                        "items": [
+                            {"target": "lane", "state": "blocked", "reason": "admission_paused", "observed_at": 1_700_000_105},
+                            {"target": "lane", "state": "blocked", "reason": "api_dependency_unavailable", "observed_at": 1_700_000_105},
+                            {"target": "discovery", "state": "degraded", "reason": "read_failed", "observed_at": 1_700_000_050}
+                        ]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            status_watch_transition_key(&closed_sec_t1),
+            status_watch_transition_key(&closed_sec_t2),
+            "closed active lane component + secondary target=lane finding must deduplicate across ticks"
+        );
+        let mut discovery_changed = closed_sec_t2.clone();
+        discovery_changed["work"]["mine"]["findings"]["items"][2]["observed_at"] =
+            json!(1_700_000_060);
+        assert_ne!(
+            status_watch_transition_key(&closed_sec_t1),
+            status_watch_transition_key(&discovery_changed),
+            "durable target=discovery finding must emit a fresh transition"
+        );
+        let missing_mode_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "lane_controls": {"mine": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_100}}},
+            "components": {"mine": {"state": "blocked", "reasons": ["admission_paused"], "observed_at": 1_700_000_100}}
+        });
+        let missing_mode_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "lane_controls": {"mine": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_105}}},
+            "components": {"mine": {"state": "blocked", "reasons": ["admission_paused"], "observed_at": 1_700_000_105}}
+        });
+        assert_ne!(
+            status_watch_transition_key(&missing_mode_t1),
+            status_watch_transition_key(&missing_mode_t2),
+            "missing component mode must fail closed and not strip observed_at"
+        );
+
+        // Already-due `work.<lane>.next_at` (`<= checked_at`) AND its derived copies in
+        // `work.<lane>.intervention.next_at`, `work.<lane>.continuation.not_before`, and root
+        // `intervention.next_at` (when owned by that lane) advancing with `checked_at` MUST
+        // deduplicate, while a real future deadline (`> checked_at`) change MUST emit!
+        let due_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "phase": "observing",
+                    "next_at": 1_700_000_100,
+                    "intervention": {"status": "automatic_recovery", "next_at": 1_700_000_100},
+                    "continuation": {"state": "ready", "not_before": 1_700_000_100}
+                }
+            }
+        });
+        let due_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_105},
+            "work": {
+                "answer": {
+                    "phase": "observing",
+                    "next_at": 1_700_000_105,
+                    "intervention": {"status": "automatic_recovery", "next_at": 1_700_000_105},
+                    "continuation": {"state": "ready", "not_before": 1_700_000_105}
+                }
+            }
+        });
+        assert_eq!(
+            status_watch_transition_key(&due_t1),
+            status_watch_transition_key(&due_t2),
+            "unchanged already-due work next_at and derived intervention/continuation copies must deduplicate"
+        );
+        let future_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_160},
+            "work": {
+                "answer": {
+                    "phase": "observing",
+                    "next_at": 1_700_000_160,
+                    "intervention": {"status": "automatic_recovery", "next_at": 1_700_000_160},
+                    "continuation": {"state": "waiting", "not_before": 1_700_000_160}
+                }
+            }
+        });
+        let future_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_220},
+            "work": {
+                "answer": {
+                    "phase": "observing",
+                    "next_at": 1_700_000_220,
+                    "intervention": {"status": "automatic_recovery", "next_at": 1_700_000_220},
+                    "continuation": {"state": "waiting", "not_before": 1_700_000_220}
+                }
+            }
+        });
+        assert_ne!(
+            status_watch_transition_key(&future_t1),
+            status_watch_transition_key(&future_t2),
+            "real future work.answer.next_at deadline change must emit a fresh transition"
+        );
+
+        // `work.<lane>.retry.next_at`: already-due (`<= checked_at`) AND its derived copies in
+        // `work.<lane>.intervention.next_at`, `work.<lane>.continuation.not_before`, and root
+        // `intervention.next_at` deduplicate across ticks, while a future retry deadline emits.
+        let retry_due_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "next_at": 1_700_000_200,
+                    "retry": {"next_at": 1_700_000_100, "attempts": 1},
+                    "intervention": {"status": "automatic_recovery", "next_at": 1_700_000_100},
+                    "continuation": {"state": "ready", "not_before": 1_700_000_100}
+                }
+            }
+        });
+        let retry_due_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_105},
+            "work": {
+                "answer": {
+                    "next_at": 1_700_000_200,
+                    "retry": {"next_at": 1_700_000_105, "attempts": 1},
+                    "intervention": {"status": "automatic_recovery", "next_at": 1_700_000_105},
+                    "continuation": {"state": "ready", "not_before": 1_700_000_105}
+                }
+            }
+        });
+        assert_eq!(
+            status_watch_transition_key(&retry_due_t1),
+            status_watch_transition_key(&retry_due_t2),
+            "already-due work.answer.retry.next_at and its derived intervention/continuation copies must deduplicate"
+        );
+        // Unchanged `pending_work_overdue` synthetic `observed_at == checked_at` (with
+        // `evidence_fresh: null` and matching `components.answer.reasons[0]`) in
+        // `work.<lane>.intervention` must NOT churn across ticks `T` and `T+1` when root
+        // `intervention.observed_at` remains pinned to the fixed runtime heartbeat `T`, AND a
+        // genuine heartbeat advance in root `intervention.observed_at` MUST emit a new transition!
+        let overdue_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "components": {
+                "answer": {"state": "unknown", "reasons": ["pending_work_overdue"]}
+            },
+            "intervention": {"owner": "answer", "reason": "pending_work_overdue", "observed_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "intervention": {"status": "undetermined", "reason": "pending_work_overdue", "next_action": "inspect_operations", "evidence_fresh": null, "observed_at": 1_700_000_100}
+                }
+            }
+        });
+        let overdue_t2 = json!({
+            "checked_at": 1_700_000_101,
+            "components": {
+                "answer": {"state": "unknown", "reasons": ["pending_work_overdue"]}
+            },
+            "intervention": {"owner": "answer", "reason": "pending_work_overdue", "observed_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "intervention": {"status": "undetermined", "reason": "pending_work_overdue", "next_action": "inspect_operations", "evidence_fresh": null, "observed_at": 1_700_000_101}
+                }
+            }
+        });
+        assert_eq!(
+            status_watch_transition_key(&overdue_t1),
+            status_watch_transition_key(&overdue_t2),
+            "unchanged pending_work_overdue lane clock advancing while root heartbeat stays fixed at T must not churn between T and T+1"
+        );
+        let overdue_new_heartbeat = json!({
+            "checked_at": 1_700_000_105,
+            "components": {
+                "answer": {"state": "unknown", "reasons": ["pending_work_overdue"]}
+            },
+            "intervention": {"owner": "answer", "reason": "pending_work_overdue", "observed_at": 1_700_000_105},
+            "work": {
+                "answer": {
+                    "intervention": {"status": "undetermined", "reason": "pending_work_overdue", "next_action": "inspect_operations", "evidence_fresh": null, "observed_at": 1_700_000_105}
+                }
+            }
+        });
+        assert_ne!(
+            status_watch_transition_key(&overdue_t2),
+            status_watch_transition_key(&overdue_new_heartbeat),
+            "genuine runtime heartbeat advance in root intervention.observed_at must not be stripped"
+        );
+        // Base lane finding (`model_attempt_budget_exhausted`) carrying a DURABLE heartbeat
+        // clock `T` while `components.answer.reasons[0]` is `api_dependency_unavailable` (so
+        // `qualify_operational` did NOT replace it!) MUST preserve `observed_at: T` at BOTH
+        // tick `T` and tick `T+1` without a false transition!
+        let base_budget_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "components": {
+                "answer": {"state": "degraded", "reasons": ["api_dependency_unavailable"]}
+            },
+            "intervention": {"owner": "answer", "reason": "model_attempt_budget_exhausted", "observed_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "intervention": {"status": "operator_required", "reason": "model_attempt_budget_exhausted", "next_action": "inspect_model_attempts", "evidence_fresh": true, "observed_at": 1_700_000_100}
+                }
+            }
+        });
+        let base_budget_t2 = json!({
+            "checked_at": 1_700_000_101,
+            "components": {
+                "answer": {"state": "degraded", "reasons": ["api_dependency_unavailable"]}
+            },
+            "intervention": {"owner": "answer", "reason": "model_attempt_budget_exhausted", "observed_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "intervention": {"status": "operator_required", "reason": "model_attempt_budget_exhausted", "next_action": "inspect_model_attempts", "evidence_fresh": true, "observed_at": 1_700_000_100}
+                }
+            }
+        });
+        assert_eq!(
+            status_watch_transition_key(&base_budget_t1),
+            status_watch_transition_key(&base_budget_t2),
+            "non-replaced base model_attempt_budget_exhausted durable heartbeat clock must not be stripped at T and restored at T+1"
+        );
+        assert_eq!(
+            status_watch_transition_key(&base_budget_t1)["work"]["answer"]["intervention"]["observed_at"],
+            1_700_000_100,
+            "durable heartbeat clock on non-replaced lane intervention must remain present at T"
+        );
+        // Verbose watch (`--verbose`) retains `status.reads[]`: derived `due_in_seconds`
+        // countdown ticking down for a fixed future `next_at` MUST NOT churn, while changing
+        // the durable `next_at` deadline MUST emit a fresh transition!
+        let verbose_backoff_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "status": {
+                "reads": [{"owner": "answer", "purpose": "discovery", "next_at": 1_700_000_200, "due_in_seconds": 100}]
+            }
+        });
+        let verbose_backoff_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "status": {
+                "reads": [{"owner": "answer", "purpose": "discovery", "next_at": 1_700_000_200, "due_in_seconds": 95}]
+            }
+        });
+        let verbose_backoff_moved = json!({
+            "checked_at": 1_700_000_105,
+            "status": {
+                "reads": [{"owner": "answer", "purpose": "discovery", "next_at": 1_700_000_260, "due_in_seconds": 155}]
+            }
+        });
+        assert_eq!(
+            status_watch_transition_key(&verbose_backoff_t1),
+            status_watch_transition_key(&verbose_backoff_t2),
+            "derived reads[].due_in_seconds countdown must not cause verbose watch churn"
+        );
+        assert_ne!(
+            status_watch_transition_key(&verbose_backoff_t2),
+            status_watch_transition_key(&verbose_backoff_moved),
+            "durable reads[].next_at deadline change must still emit a fresh verbose transition"
+        );
+        let retry_future_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "work": {"answer": {"retry": {"next_at": 1_700_000_160, "attempts": 1}}}
+        });
+        let retry_future_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "work": {"answer": {"retry": {"next_at": 1_700_000_220, "attempts": 1}}}
+        });
+        assert_ne!(
+            status_watch_transition_key(&retry_future_t1),
+            status_watch_transition_key(&retry_future_t2),
+            "future work.answer.retry.next_at change must emit a fresh transition"
+        );
+
+        // Compacted (`extended_details`) frame lacking `components`, `lane_controls`, and direct
+        // `work.<lane>.next_at` MUST still deduplicate when paired with its pre-compaction full
+        // context via `status_watch_transition_key_with_context`.
+        let full_ctx_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "lane_controls": {
+                "answer": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_100}}
+            },
+            "components": {
+                "answer": {"mode": "active", "state": "blocked", "reasons": ["admission_paused"], "observed_at": 1_700_000_100}
+            },
+            "intervention": {"owner": "answer", "next_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "next_at": 1_700_000_100,
+                    "intervention": {"next_at": 1_700_000_100},
+                    "continuation": {"not_before": 1_700_000_100},
+                    "findings": {"items": [{"target": "lane", "reason": "admission_paused", "observed_at": 1_700_000_100}]}
+                }
+            }
+        });
+        let compact_t1 = json!({
+            "checked_at": 1_700_000_100,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_100},
+            "work": {
+                "answer": {
+                    "intervention": {"next_at": 1_700_000_100},
+                    "continuation": {"not_before": 1_700_000_100},
+                    "findings": {"items": [{"target": "lane", "reason": "admission_paused", "observed_at": 1_700_000_100}]}
+                }
+            }
+        });
+        let full_ctx_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "lane_controls": {
+                "answer": {"authoritative_closure": {"state": "closed", "reasons": ["global_paused"], "observed_at": 1_700_000_105}}
+            },
+            "components": {
+                "answer": {"mode": "active", "state": "blocked", "reasons": ["admission_paused"], "observed_at": 1_700_000_105}
+            },
+            "intervention": {"owner": "answer", "next_at": 1_700_000_105},
+            "work": {
+                "answer": {
+                    "next_at": 1_700_000_105,
+                    "intervention": {"next_at": 1_700_000_105},
+                    "continuation": {"not_before": 1_700_000_105},
+                    "findings": {"items": [{"target": "lane", "reason": "admission_paused", "observed_at": 1_700_000_105}]}
+                }
+            }
+        });
+        let compact_t2 = json!({
+            "checked_at": 1_700_000_105,
+            "intervention": {"owner": "answer", "next_at": 1_700_000_105},
+            "work": {
+                "answer": {
+                    "intervention": {"next_at": 1_700_000_105},
+                    "continuation": {"not_before": 1_700_000_105},
+                    "findings": {"items": [{"target": "lane", "reason": "admission_paused", "observed_at": 1_700_000_105}]}
+                }
+            }
+        });
+        assert_eq!(
+            status_watch_transition_key_with_context(&compact_t1, &full_ctx_t1),
+            status_watch_transition_key_with_context(&compact_t2, &full_ctx_t2),
+            "compacted frame must preserve deduplication using pre-compaction provenance context"
+        );
+
+        // Verify live `--bucket` bulk ack does NOT take outer managed mutation lease before
+        // preselection (while single-op `--operation` ack still does).
+        assert!(!managed_control_mutation(&Command::Recover {
+            command: RecoveryCommand::Ack {
+                operation: None,
+                bucket: Some("historical_unbound_unacknowledged".into()),
+                lane: None,
+                older_than: None,
+                dry_run: false,
+            },
+        }));
+        assert!(managed_control_mutation(&Command::Recover {
+            command: RecoveryCommand::Ack {
+                operation: Some(1),
+                bucket: None,
+                lane: None,
+                older_than: None,
+                dry_run: false,
+            },
+        }));
+
+        // Verify CLI `ok` envelope predicate for both single-op and batch confirmed simulations.
+        assert!(simulate_answer_cli_ok(
+            &json!({"confirmed": false, "batch": true, "all_failed": true})
+        ));
+        assert!(simulate_answer_cli_ok(
+            &json!({"confirmed": true, "batch": true, "all_failed": false, "aggregate_report_published": true})
+        ));
+        assert!(!simulate_answer_cli_ok(
+            &json!({"confirmed": true, "batch": true, "all_failed": true, "aggregate_report_published": true})
+        ));
+        assert!(!simulate_answer_cli_ok(
+            &json!({"confirmed": true, "batch": true, "all_failed": false, "aggregate_report_published": false})
+        ));
+        assert!(!simulate_answer_cli_ok(
+            &json!({"confirmed": true, "batch": true, "all_failed": false, "aggregate_report_published": true, "aggregate_durability_confirmed": false})
+        ));
+        assert!(simulate_answer_cli_ok(
+            &json!({"confirmed": true, "execution_disposition": "completed"})
+        ));
+        assert!(!simulate_answer_cli_ok(
+            &json!({"confirmed": true, "execution_disposition": "execution_refused"})
+        ));
+        assert!(!simulate_answer_cli_ok(
+            &json!({"confirmed": true, "execution_disposition": "completed", "report_durability_confirmed": false})
+        ));
+    }
+
+    #[test]
+    fn status_watch_verbose_redacts_control_tokens_and_mutation_argv() {
+        let secret = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let mut data = json!({
+            "paused": false,
+            "control_generation": 1,
+            "lane_controls": {
+                "answer": {
+                    "desired": {
+                        "paused": true,
+                        "control_revision": 2,
+                        "control_token": secret,
+                        "paused_reason": "operator_pause"
+                    }
+                }
+            },
+            "work": {
+                "answer": {
+                    "phase": "paused",
+                    "reason": "lane_paused",
+                    "intervention": {
+                        "status": "operator_required",
+                        "next_action": "resume",
+                        "next_at": null
+                    }
+                }
+            },
+            "health": {
+                "operational": {"status": "paused", "issues": []},
+                "warnings": [],
+                "issues": []
+            },
+            "operations": []
+        });
+        cli_error::diagnostics(&mut data, Some(Path::new("/selected/config.toml")));
+        // Verify raw diagnostics indeed generated a mutation argv containing the CAS token
+        // so the test proves watch verbose actually sanitizes live diagnostics.
+        assert!(
+            data["work"]["answer"]["next_actions"]
+                .to_string()
+                .contains(secret)
+                && data["work"]["answer"]["next_actions"]
+                    .to_string()
+                    .contains("--expected-control"),
+            "test fixture must exercise real paused-lane CAS token diagnostics"
+        );
+        let ui = cli_error::ui::Ui::fixed(1_700_000_000);
+        let frame = render_status_watch_frame(&data, 5, true, false, true, &ui);
+        assert!(
+            !frame.contains(secret),
+            "status --watch --verbose must redact raw CAS control tokens:\n{frame}"
+        );
+        assert!(
+            !frame.contains("--expected-control"),
+            "status --watch --verbose must replace --expected-control mutation argv:\n{frame}"
+        );
+        assert!(
+            frame.contains("<redacted; inspect via agmi lane show>"),
+            "status --watch --verbose must emit standard redaction marker:\n{frame}"
+        );
     }
 }

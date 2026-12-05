@@ -52,6 +52,11 @@ pub(crate) const DIAGNOSTIC_REASONS: &[&str] = &[
     "model_configuration_failed",
     "model_attempt_budget_exhausted",
     "model_deadline_unavailable",
+    "model_launch_awaiting_admission",
+    "pending_model_execution_expired",
+    "model_work_overdue",
+    "awaiting_admission",
+    "model_running",
     "native_workspace_unavailable",
     "native_workspace_capacity",
     "native_workspace_permission",
@@ -118,6 +123,9 @@ pub(crate) const DIAGNOSTIC_REASONS: &[&str] = &[
     "current_epoch_unanswered",
     "work_in_progress",
     "evidence_unavailable",
+    "historical_outcome_uncertain",
+    "acknowledged_historical_uncertainty",
+    "settlement_window_closed",
 ];
 
 pub(crate) const NEXT_ACTIONS: &[&str] = &[

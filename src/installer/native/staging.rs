@@ -263,6 +263,8 @@ pub(super) struct Request<'a> {
     pub(super) proposal: Option<&'a str>,
     pub(super) expected_token: Option<&'a str>,
     pub(super) accept_risk_change: Option<&'a str>,
+    pub(super) force: bool,
+    pub(super) drain_seconds: Option<u64>,
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(arguments: &'a [String]) -> Result<Self> {
@@ -279,6 +281,8 @@ impl<'a> Request<'a> {
             proposal: None,
             expected_token: None,
             accept_risk_change: None,
+            force: false,
+            drain_seconds: None,
         };
         let mut rest = arguments[2..].iter();
         let mut stopped_seen = false;
@@ -333,6 +337,18 @@ impl<'a> Request<'a> {
                 "--stopped" if matches!(action, "activate" | "update") && !stopped_seen => {
                     stopped_seen = true;
                     request.stopped = true;
+                }
+                "--force" if matches!(action, "activate" | "update") && !request.force => {
+                    request.force = true;
+                }
+                "--drain-seconds"
+                    if matches!(action, "activate" | "update")
+                        && request.drain_seconds.is_none() =>
+                {
+                    let raw = rest.next().context("missing drain seconds")?;
+                    let secs: u64 = raw.parse().context("invalid drain seconds")?;
+                    ensure!(secs <= 3600, "drain seconds out of bounds");
+                    request.drain_seconds = Some(secs);
                 }
                 _ => anyhow::bail!("invalid installer option"),
             }
@@ -398,6 +414,14 @@ pub(super) fn selected_replay_fence_capable(executable: &File, cancellable: bool
     }) || bound_dispute_capable(&executable_fd_path(executable), cancellable)
 }
 
+fn incoming_supports_drain_flags(binary: &Path) -> bool {
+    capture(Command::new(binary).args(["update", "--help"]), true).is_ok_and(|probe| {
+        probe.status.success()
+            && std::str::from_utf8(&probe.stdout)
+                .is_ok_and(|out| out.contains("--drain-seconds") && out.contains("--force"))
+    })
+}
+
 pub(super) fn incoming(binary: &Path, request: &Request<'_>) -> Result<Value> {
     // Staging does not select an executable or transfer lifecycle authority.
     ensure!(
@@ -434,6 +458,17 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>) -> Result<Value> {
     if request.migrate {
         command.arg("--migrate");
     }
+    if action == "update"
+        && (request.force || request.drain_seconds.is_some())
+        && incoming_supports_drain_flags(binary)
+    {
+        if request.force {
+            command.arg("--force");
+        }
+        if let Some(secs) = request.drain_seconds {
+            command.args(["--drain-seconds", &secs.to_string()]);
+        }
+    }
     for (flag, value) in [
         ("--proposal", request.proposal),
         ("--expected-token", request.expected_token),
@@ -457,6 +492,48 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>) -> Result<Value> {
         }
     })?;
     if !output.status.success() {
+        // Preserve typed drain deferrals emitted by a drain-aware incoming binary
+        // instead of collapsing them into generic `installer_failed`.
+        for stream in [&output.stderr, &output.stdout] {
+            for line in stream.split(|byte| *byte == b'\n') {
+                if let Ok(value) = serde_json::from_slice::<Value>(line)
+                    && value["schema"] == "agmi.cli.v1"
+                    && value["type"] == "error"
+                {
+                    match value["error"]["code"].as_str() {
+                        Some("update_deferred_active_answerloop") => {
+                            let details = &value["error"]["details"];
+                            let verified_current =
+                                details["active_info_verified_current"].as_bool() != Some(false);
+                            let active = details["active_operation_id"]
+                                .as_i64()
+                                .or_else(|| details["last_observed_operation_id"].as_i64())
+                                .map(|op_id| crate::store::answerloop::ActiveAnswerLoopSummary {
+                                    operation_id: op_id,
+                                    epoch: details["active_epoch"]
+                                        .as_u64()
+                                        .or_else(|| details["last_observed_epoch"].as_u64()),
+                                    run_deadline_at: details["run_deadline_at"].as_i64().or_else(
+                                        || details["last_observed_run_deadline_at"].as_i64(),
+                                    ),
+                                });
+                            return Err(crate::lifecycle::update_deferred_error_with_certainty(
+                                active,
+                                verified_current,
+                            ));
+                        }
+                        Some("update_drain_check_unavailable") => {
+                            return Err(crate::lifecycle::LifecycleError {
+                                code: "update_drain_check_unavailable",
+                                message: "Could not verify whether an AnswerLoop run is active (config or journal unreadable). Inspect host state or pass --force to override.",
+                            }
+                            .into());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // Newer update commands preserve partial activation in their stdout
         // report even when subsequent diagnosis/repair exits unsuccessfully.
         if let Ok(envelope) = serde_json::from_slice::<Value>(&output.stdout)

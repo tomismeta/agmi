@@ -626,14 +626,25 @@ impl Default for RuntimePolicy {
 #[serde(default, deny_unknown_fields)]
 pub struct IdentityPolicy {
     pub read_http_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_ttl_seconds: Option<u64>,
     pub retry_seconds: u64,
     pub backoff_max_seconds: u64,
     pub jitter_seconds: u64,
+}
+impl IdentityPolicy {
+    pub const DEFAULT_PERMIT_TTL_SECONDS: u64 = 300;
+
+    pub fn effective_permit_ttl_seconds(&self) -> u64 {
+        self.permit_ttl_seconds
+            .unwrap_or(Self::DEFAULT_PERMIT_TTL_SECONDS)
+    }
 }
 impl Default for IdentityPolicy {
     fn default() -> Self {
         Self {
             read_http_seconds: 90,
+            permit_ttl_seconds: None,
             retry_seconds: 180,
             backoff_max_seconds: 900,
             jitter_seconds: 30,
@@ -1153,6 +1164,8 @@ impl Config {
         let mut config = Self::default();
         let read_http_seconds = 120;
         config.identity.read_http_seconds = read_http_seconds;
+        config.identity.retry_seconds = 30;
+        config.identity.backoff_max_seconds = 120;
         let lanes = &mut config.capabilities;
         let participation = Participation {
             mode: ParticipationMode::ParticipationFirst,
@@ -1830,6 +1843,11 @@ impl Config {
             (
                 "identity.read_http_seconds",
                 self.identity.read_http_seconds,
+                false,
+            ),
+            (
+                "identity.permit_ttl_seconds",
+                self.identity.effective_permit_ttl_seconds(),
                 false,
             ),
             ("identity.retry_seconds", self.identity.retry_seconds, false),
@@ -3928,7 +3946,7 @@ mod tests {
     fn model_provider_field_and_uniform_search_and_dot_segment_guards_apply_across_harnesses() {
         let mut cfg = Config::default();
         let baseline_rev = cfg.revision().unwrap();
-        // `provider = None` preserves exact 0.3.x revision parity and defaults Hermes to openai-codex.
+        // `provider = None` preserves baseline revision parity and defaults Hermes to openai-codex.
         assert_eq!(
             cfg.capabilities.answer.model.hermes_selection(),
             ("openai-codex", cfg.capabilities.answer.model.model.as_str())
@@ -3987,5 +4005,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn identity_permit_ttl_defaults_rollback_safely_and_validates_independently() {
+        let mut config = Config::default();
+        assert_eq!(config.identity.permit_ttl_seconds, None);
+        assert_eq!(config.identity.effective_permit_ttl_seconds(), 300);
+        // Rollback-safe: omitted when None so prior releases with deny_unknown_fields load unmodified configs.
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(!serialized.contains("permit_ttl_seconds"));
+        config.validate().unwrap();
+
+        // Explicit positive override serializes and overrides effective TTL independently of read_http_seconds.
+        config.identity.read_http_seconds = 30;
+        config.identity.permit_ttl_seconds = Some(180);
+        assert_eq!(config.identity.effective_permit_ttl_seconds(), 180);
+        assert!(
+            toml::to_string(&config)
+                .unwrap()
+                .contains("permit_ttl_seconds = 180")
+        );
+        config.validate().unwrap();
+
+        // Zero is rejected.
+        config.identity.permit_ttl_seconds = Some(0);
+        assert!(config.validate().is_err());
     }
 }

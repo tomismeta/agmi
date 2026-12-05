@@ -291,6 +291,7 @@ fn candidates(ready: &[Ready]) -> Vec<EffectCandidate<'_>> {
             stamp: &item.stamp,
             observation_admit_before: item.deadline,
             observation_admit_before_unix: item.deadline_unix,
+            identity_permit_admit_before: Instant::now() + Duration::from_secs(30),
             due_at: item.due_at,
         })
         .collect()
@@ -328,7 +329,7 @@ fn newer_same_lane_challenge_vetoes_the_final_transaction() {
 }
 
 #[test]
-fn matching_challenge_ignores_other_lanes_regressed_reads_and_partial_inventory() {
+fn matching_challenge_ignores_regressed_reads_partial_inventory_and_blocks_newer_shared_epoch() {
     for lane in LaneId::ALL {
         let mut fixture = Fixture::new();
         fixture.store.runtime_state(&fixture.config, false).unwrap();
@@ -352,14 +353,35 @@ fn matching_challenge_ignores_other_lanes_regressed_reads_and_partial_inventory(
         } else {
             LaneId::Answer
         };
-        assert!(fixture.observe(other, 1, 12, 9, "unrelated", true));
-        assert!(
-            !fixture
-                .store
-                .challenge_contradicts_ready(&ready.operation, &ready.stamp)
-                .unwrap()
-        );
-        assert_eq!(fixture.dispatch(&ready), 1);
+        if lane == LaneId::Judge {
+            // Judge grades older answer epochs and must ignore newer Answer/Mine challenge epochs.
+            assert!(fixture.observe(other, 1, 12, 9, "unrelated", true));
+            assert!(
+                !fixture
+                    .store
+                    .challenge_contradicts_ready(&ready.operation, &ready.stamp)
+                    .unwrap()
+            );
+            assert_eq!(fixture.dispatch(&ready), 1);
+        } else {
+            // Same-epoch sibling observation does not contradict, but a strictly newer
+            // same-authority epoch on the shared `/challenge` endpoint MUST veto stale dispatch (H4).
+            assert!(fixture.observe(other, 1, 11, 7, "fixture", lane == LaneId::Mine));
+            assert!(
+                !fixture
+                    .store
+                    .challenge_contradicts_ready(&ready.operation, &ready.stamp)
+                    .unwrap()
+            );
+            assert!(fixture.observe(other, 2, 12, 9, "newer-epoch", false));
+            assert!(
+                fixture
+                    .store
+                    .challenge_contradicts_ready(&ready.operation, &ready.stamp)
+                    .unwrap(),
+                "H4: sibling challenge lane observing newer epoch must contradict stale prepared {lane:?}"
+            );
+        }
     }
 }
 

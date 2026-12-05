@@ -390,11 +390,14 @@ pub(super) fn observation_properties(
     remaining: &mut usize,
 ) -> Result<std::collections::BTreeMap<String, String>> {
     use std::os::unix::process::CommandExt;
-    let mut child = Command::new("systemctl")
+    let mut command = Command::new("systemctl");
+    command
         .args(["--user", "show", "agmi.service", "--no-pager",
             "--property=MainPID,InvocationID,ActiveState,SubState,LoadState,FragmentPath,DropInPaths,User"])
         .env("SYSTEMD_PAGER", "").stdin(Stdio::null())
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    super::apply_verified_user_dbus_env(&mut command);
+    let mut child = command.spawn()?;
     let mut reaped = false;
     let result = (|| -> Result<Vec<u8>> {
         let mut stdout = child.stdout.take().context("missing stdout")?;

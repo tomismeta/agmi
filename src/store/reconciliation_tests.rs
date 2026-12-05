@@ -1803,7 +1803,8 @@ fn judge_history_requires_complete_positive_inventory_absence() {
         authority_epoch: 1,
         lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
     };
-    let assessment = json!({"observed_at":at,"valid_until":at+120,"completeness":"complete",
+    let assessment = json!({"source":"validated_assignment_inventory","observed_at":at,"valid_until":at+120,"completeness":"complete",
+        "negative_proof":"single_page_request_start",
         "observed_opportunities":0,"eligible_candidates":0,"exclusions":{},"locally_judgeable":false,
         "excluded_work":[],"excluded_work_truncated":false});
     let set = |assessment: Value| {
@@ -1821,22 +1822,33 @@ fn judge_history_requires_complete_positive_inventory_absence() {
             .remote_observation_context(&config, LaneId::Judge, at, true)
             .unwrap()
     };
-    assert!(current().historical(None, "known-private-key"));
+    assert!(current().historical(None, "known-private-key", at - 1));
+    assert!(
+        !current().historical(None, "known-private-key", at),
+        "same-second operation updated_at must not be proven absent by observed_at == updated_at"
+    );
+    let mut missing_source = assessment.clone();
+    missing_source.as_object_mut().unwrap().remove("source");
+    set(missing_source);
+    assert!(
+        !current().historical(None, "known-private-key", at - 1),
+        "assessment lacking source must fail unified judging_assignment_proven_absent proof"
+    );
     let mut partial = assessment.clone();
     partial["excluded_work_truncated"] = json!(true);
     set(partial);
-    assert!(!current().historical(None, "known-private-key"));
+    assert!(!current().historical(None, "known-private-key", at - 1));
     let mut present = assessment.clone();
     present["observed_opportunities"] = json!(1);
     present["exclusions"] = json!({"already_attempted":1});
     present["excluded_work"] =
         json!([{"work_key":"known-private-key","reason":"already_attempted"}]);
     set(present);
-    assert!(!current().historical(None, "known-private-key"));
+    assert!(!current().historical(None, "known-private-key", at - 1));
     let mut stale = assessment;
     stale["valid_until"] = json!(at);
     set(stale);
-    assert!(!current().historical(None, "known-private-key"));
+    assert!(!current().historical(None, "known-private-key", at - 1));
 }
 
 #[test]
@@ -2053,7 +2065,9 @@ fn decay_pass_rejects_same_stamp_assessment_replacement_without_reconstruction()
         lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
     };
     let mut assessment = json!({
+        "source":"validated_assignment_inventory",
         "observed_at":at,"valid_until":at+120,"completeness":"complete",
+        "negative_proof":"single_page_request_start",
         "observed_opportunities":1,"eligible_candidates":0,
         "exclusions":{"already_attempted":1},"locally_judgeable":false,
         "excluded_work":[{"work_key":"other-work","reason":"already_attempted"}],

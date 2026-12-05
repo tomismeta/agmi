@@ -3,28 +3,91 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      full_qualification:
+        description: 'Run full Linux musl, crate, and isolated systemd/OMP qualification'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: >-
+    ci-${{
+      (github.ref == 'refs/heads/main' ||
+       startsWith(github.ref, 'refs/tags/') ||
+       github.event_name == 'workflow_dispatch')
+      && format('full-{0}-{1}', github.ref, github.run_id)
+      || format('fast-{0}', github.ref)
+    }}
+  cancel-in-progress: >-
+    ${{
+      github.ref != 'refs/heads/main' &&
+      !startsWith(github.ref, 'refs/tags/') &&
+      github.event_name != 'workflow_dispatch'
+    }}
+
 jobs:
+  plan:
+    name: Determine CI tier
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.tier.outputs.full }}
+      is_tag: ${{ steps.tier.outputs.is_tag }}
+    steps:
+      - id: tier
+        shell: bash
+        env:
+          FULL_EXPR: >-
+            ${{
+              (github.event_name != 'push' || !github.event.deleted) &&
+              (github.event_name == 'pull_request' ||
+               github.ref == 'refs/heads/main' ||
+               startsWith(github.ref, 'refs/tags/v') ||
+               (github.event_name == 'workflow_dispatch' && inputs.full_qualification) ||
+               contains(github.event.head_commit.message, '[full-ci]'))
+            }}
+          TAG_EXPR: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          set -euo pipefail
+          echo "full=${FULL_EXPR}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${TAG_EXPR}" >> "$GITHUB_OUTPUT"
+          echo "CI tier: full=${FULL_EXPR} is_tag=${TAG_EXPR} event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF}"
+
   rustsec:
     uses: ./.github/workflows/rustsec.yml
 
-  rust:
-    needs: rustsec
+  core:
+    name: Core tests & lints
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 20
+    outputs:
+      debug_bin_sha256: ${{ steps.build.outputs.debug_bin_sha256 }}
+      debug_bin_artifact_id: ${{ steps.upload-debug.outputs.artifact-id }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
+      - name: Cache Cargo registry and debug build
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-core-1.96.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-core-1.96.0-
       - name: Formatting
         run: cargo +1.96.0 fmt --all -- --check
       - name: Stage private node fixture for strict executable trust
@@ -37,76 +100,247 @@ jobs:
       - name: Native bridge syntax
         run: node --check adapters/openclaw.mjs
       - name: Native bridge contracts
-        run: python3 tests/native_bridge_smoke.py
-      - name: Standalone omp compatibility fixtures
+        run: python3 -B tests/native_bridge_smoke.py
+      - name: Build binary and verify CLI identity
+        id: build
         run: |
-          omp_dir="$HOME/.agmi-ci-omp"
-          install -d -m 0700 "$omp_dir"
-          fetch_omp() {
-            local version="$1" digest="$2" output="$omp_dir/omp-$1"
-            curl --fail --silent --show-error --location \
-              --proto '=https' --proto-redir '=https' --tlsv1.2 \
-              "https://github.com/can1357/oh-my-pi/releases/download/v$version/omp-linux-x64" \
-              --output "$output"
-            printf '%s  %s\n' "$digest" "$output" | sha256sum --strict --check
-            chmod 0755 "$output"
-          }
-          # Reproducible test inputs for packaged omp acceptance (19.0.1 version-floor refusal, 19.3.0 full suite).
-          fetch_omp 19.0.1 6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415
-          fetch_omp 19.3.0 426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96
-          # Reproducible published v0.3.2 release binary for authentic format 4 -> 5 seamless upgrade acceptance.
-          v032_dir="$RUNNER_TEMP/agmi-v032"
-          mkdir -p "$v032_dir"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://github.com/tomismeta/agmi/releases/download/v0.3.2/agmi-v0.3.2-x86_64-unknown-linux-musl.tar.gz" \
-            --output "$v032_dir/agmi-v0.3.2.tar.gz"
-          printf '7256b1546a809edd3e429250b49d17af1df4ed8b428b83f4a1215fdbf57c326d  %s\n' "$v032_dir/agmi-v0.3.2.tar.gz" \
-            | sha256sum --strict --check
-          tar -xzf "$v032_dir/agmi-v0.3.2.tar.gz" -C "$v032_dir" agmi
-          chmod 0755 "$v032_dir/agmi"
-          v032_sha=$(sha256sum "$v032_dir/agmi" | cut -d ' ' -f 1)
-          printf 'AGMI_V032_BINARY=%s\nAGMI_V032_SHA256=%s\n' "$v032_dir/agmi" "$v032_sha" >> "$GITHUB_ENV"
+          set -euo pipefail
+          cargo +1.96.0 build --locked --bin agmi
+          ./target/debug/agmi commands --json >/dev/null
+          ./target/debug/agmi build-info --manifest
+          sha="$(sha256sum target/debug/agmi | cut -d ' ' -f 1)"
+          echo "debug_bin_sha256=$sha" >> "$GITHUB_OUTPUT"
+      - name: Upload debug binary for smoke shards
+        id: upload-debug
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-debug-bin
+          path: target/debug/agmi
+          if-no-files-found: error
+          retention-days: 1
       - name: Behavior tests
         run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
       - name: Lints
         run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
-      - name: Build authentic format-4 rollback fixture
-        timeout-minutes: 8
+      - name: Registry publish credential boundary
+        run: RUSTUP_TOOLCHAIN=1.96.0 python3 -B tests/crates_io_credential_smoke.py
+
+  smoke:
+    name: Black-box smoke (${{ matrix.shard }})
+    needs: core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/4', '2/4', '3/4', '4/4']
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download debug binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.core.outputs.debug_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/agmi-debug-bin
+      - name: Verify debug binary digest and stage private node fixture
+        env:
+          EXPECTED_SHA256: ${{ needs.core.outputs.debug_bin_sha256 }}
         run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/agmi-debug-bin/agmi"
+          test -f "$bin" && test ! -L "$bin"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$bin" | sha256sum --strict --check
+          chmod 0755 "$bin"
+          priv_bin="$HOME/.agmi-ci-bin"
+          install -d -m 0700 "$priv_bin"
+          install -m 0700 "$(command -v node)" "$priv_bin/node"
+          "$priv_bin/node" --version
+          printf '%s\n' "$priv_bin" >> "$GITHUB_PATH"
+      - name: Run balanced smoke shard
+        run: python3 -B -u tools/run-smoke.py "$RUNNER_TEMP/agmi-debug-bin/agmi" --shard "${{ matrix.shard }}" --jobs 4
+
+  acceptance-fixture:
+    name: Build isolated systemd fixture image
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload-fixture.outputs.artifact-id }}
+      tar_sha256: ${{ steps.build-fixture.outputs.tar_sha256 }}
+      image_id: ${{ steps.build-fixture.outputs.image_id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and export verified fixture image
+        id: build-fixture
+        run: |
+          set -euo pipefail
+          empty_ctx="$(mktemp -d "$RUNNER_TEMP/agmi-fixture-ctx.XXXXXXXX")"
+          docker build --platform linux/amd64 \
+            -f tests/systemd_fixture.Dockerfile \
+            -t agmi-systemd-fixture "$empty_ctx"
+          image_id="$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          out_dir="$(mktemp -d "$RUNNER_TEMP/agmi-fixture-out.XXXXXXXX")"
+          docker save agmi-systemd-fixture | gzip -1n > "$out_dir/systemd-fixture.tar.gz"
+          tar_sha="$(sha256sum "$out_dir/systemd-fixture.tar.gz" | cut -d ' ' -f 1)"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "tar_sha256=$tar_sha" >> "$GITHUB_OUTPUT"
+          echo "fixture_tar=$out_dir/systemd-fixture.tar.gz" >> "$GITHUB_OUTPUT"
+      - name: Upload same-run fixture image artifact
+        id: upload-fixture
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-systemd-fixture
+          path: ${{ steps.build-fixture.outputs.fixture_tar }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build-rollback-fixture:
+    name: Build authentic format-4 rollback fixture
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      artifact_id: ${{ steps.upload-rollback.outputs.artifact-id }}
+      rollback_sha256: ${{ steps.build-rollback.outputs.rollback_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Cache rollback fixture dependencies
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ${{ runner.temp }}/agmi-rollback-target
+          key: ${{ runner.os }}-rollback-v2-1.96.0-55fd8971
+      - name: Build pinned commit 55fd8971
+        id: build-rollback
+        run: |
+          set -euo pipefail
           baseline=55fd89710edf4ccacc968a5f2662eac5a11a6704
           root="$RUNNER_TEMP/agmi-rollback"
           mkdir -p "$root/source"
           git archive "$baseline" | tar -x -C "$root/source"
           printf '{"git":{"sha1":"%s"}}\n' "$baseline" > "$root/source/.cargo_vcs_info.json"
-          # Share already built native dependencies; the next step restores
-          # target/debug/agmi to the candidate build before any smoke tests.
           cargo +1.96.0 build --locked --manifest-path "$root/source/Cargo.toml" \
-            --target-dir "$PWD/target" --bin agmi
-          install -m 0755 target/debug/agmi "$root/agmi"
+            --target-dir "$RUNNER_TEMP/agmi-rollback-target" --bin agmi
+          install -m 0755 "$RUNNER_TEMP/agmi-rollback-target/debug/agmi" "$root/agmi"
           "$root/agmi" build-info --manifest | grep -Fx "commit=$baseline"
-          digest=$(sha256sum "$root/agmi" | cut -d ' ' -f 1)
-          printf 'AGMI_ROLLBACK_BINARY=%s\nAGMI_ROLLBACK_SHA256=%s\n' "$root/agmi" "$digest" >> "$GITHUB_ENV"
-      - name: Build binary
-        run: cargo +1.96.0 build --locked
+          digest="$(sha256sum "$root/agmi" | cut -d ' ' -f 1)"
+          echo "rollback_sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "rollback_bin=$root/agmi" >> "$GITHUB_OUTPUT"
+      - name: Upload rollback fixture binary
+        id: upload-rollback
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-rollback-bin
+          path: ${{ steps.build-rollback.outputs.rollback_bin }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release-musl:
+    name: Build Linux musl release
+    needs:
+      - plan
+      - rustsec
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.stage.outputs.version }}
+      binary_sha256: ${{ steps.stage.outputs.binary_sha256 }}
+      build_info_sha256: ${{ steps.stage.outputs.build_info_sha256 }}
+      archive_sha256: ${{ steps.stage.outputs.archive_sha256 }}
+      sources_sha256: ${{ steps.stage.outputs.sources_sha256 }}
+      provenance_sha256: ${{ steps.stage.outputs.provenance_sha256 }}
+      link_map_sha256: ${{ steps.stage.outputs.link_map_sha256 }}
+      staging_artifact_id: ${{ steps.upload-staging.outputs.artifact-id }}
+      musl_bin_artifact_id: ${{ steps.upload-musl-bin.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Rust and musl target
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup target add --toolchain 1.96.0 x86_64-unknown-linux-musl
+      - name: Cache Cargo registry downloads (revalidated against Cargo.lock)
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: ${{ runner.os }}-registry-1.96.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-registry-1.96.0-
+      - name: Cache toolchain-bound musl dependency artifacts (skipped on tags)
+        if: ${{ needs.plan.outputs.is_tag != 'true' }}
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/agmi-linux-musl
+          key: >-
+            ${{ runner.os }}-musl-v2-rust1.96.0-zig0.17.1-zb0.24.1-llvm22.1.8-${{
+              hashFiles('Cargo.lock', 'tools/build-linux-musl.sh', 'rust-toolchain.toml')
+            }}
       - name: Install pinned Linux release tools
         run: |
-          rustup target add --toolchain 1.96.0 x86_64-unknown-linux-musl
-          cargo +1.96.0 install cargo-zigbuild --version 0.24.1 --locked
-          zig_dir=$(mktemp -d "$RUNNER_TEMP/agmi-zig.XXXXXXXX")
-          curl --fail --silent --show-error --location --proto '=https' \
-            https://ziglang.org/download/index.json --output "$zig_dir/index.json"
-          zig_url=$(jq --exit-status --raw-output '.["0.17.1"]["x86_64-linux"].tarball' "$zig_dir/index.json")
-          zig_sha=$(jq --exit-status --raw-output '.["0.17.1"]["x86_64-linux"].shasum' "$zig_dir/index.json")
-          [[ "$zig_url" = https://ziglang.org/download/0.17.1/* ]]
-          [[ "$zig_sha" =~ ^[0-9a-f]{64}$ ]]
-          curl --fail --silent --show-error --location --proto '=https' \
+          set -euo pipefail
+          zb_dir="$(mktemp -d "$RUNNER_TEMP/agmi-zigbuild.XXXXXXXX")"
+          chmod 0700 "$zb_dir"
+          zb_url="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+          zb_sha="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-filesize 52428800 --max-time 60 \
+            "$zb_url" --output "$zb_dir/zb.tar.xz"
+          printf '%s  %s\n' "$zb_sha" "$zb_dir/zb.tar.xz" | sha256sum --strict --check
+          tar -xJf "$zb_dir/zb.tar.xz" --strip-components=1 -C "$zb_dir" \
+            cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+          test -f "$zb_dir/cargo-zigbuild" && test ! -L "$zb_dir/cargo-zigbuild"
+          chmod 0755 "$zb_dir/cargo-zigbuild"
+          test "$("$zb_dir/cargo-zigbuild" --version)" = "cargo-zigbuild 0.24.1"
+          printf '%s\n' "$zb_dir" >> "$GITHUB_PATH"
+
+          zig_dir="$(mktemp -d "$RUNNER_TEMP/agmi-zig.XXXXXXXX")"
+          zig_url="https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+          zig_sha="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
             "$zig_url" --output "$zig_dir/zig.tar.xz"
           printf '%s  %s\n' "$zig_sha" "$zig_dir/zig.tar.xz" | sha256sum --strict --check
           tar -xJf "$zig_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
           printf '%s\n' "$zig_dir" >> "$GITHUB_PATH"
 
           llvm_key="$RUNNER_TEMP/agmi-llvm.asc"
-          curl --fail --silent --show-error --location --proto '=https' \
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
             https://apt.llvm.org/llvm-snapshot.gpg.key --output "$llvm_key"
           fingerprint=$(gpg --batch --show-keys --with-colons "$llvm_key" \
             | awk -F: '$1 == "pub" { primary=1; next } $1 == "fpr" && primary { print $10; primary=0 }')
@@ -114,7 +348,6 @@ jobs:
           sudo install -m 0644 "$llvm_key" /usr/share/keyrings/agmi-llvm.asc
           echo 'deb [signed-by=/usr/share/keyrings/agmi-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' \
             | sudo tee /etc/apt/sources.list.d/agmi-llvm.list
-          # LLVM packages depend on Ubuntu packages, so refresh both indexes.
           sudo apt-get update
           llvm_version=$(apt-cache madison clang-22 \
             | awk '$3 ~ /^(1:)?22\.1\.8([~+.-]|$)/ && $5 ~ /^https:\/\/apt\.llvm\.org\// { print $3; exit }')
@@ -126,23 +359,28 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/agmi-linux-musl
         run: bash tools/build-linux-musl.sh
-      - name: Stage and verify updater-selected assets
+      - name: Stage and verify musl release assets
+        id: stage
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/agmi-linux-musl
         run: |
+          set -euo pipefail
           target=x86_64-unknown-linux-musl
           binary="$CARGO_TARGET_DIR/$target/release/agmi"
           root="$RUNNER_TEMP/agmi-release"
-          mkdir -p "$root"/{stage,assets,extracted,evidence}
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          mkdir -p "$root"/{stage,assets,extracted,evidence,musl-bin}
+          version=$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            test "${GITHUB_REF_NAME:-}" = "v$version"
+          fi
           archive="agmi-v$version-$target.tar.gz"
           dependency_sources="agmi-$version-third-party-sources"
           mkdir "$root/$dependency_sources"
           cp Cargo.lock "$root/$dependency_sources/"
           cargo +1.96.0 vendor --locked --versioned-dirs "$root/$dependency_sources/vendor"
           sysroot=$(rustup run 1.96.0 rustc --print sysroot)
-          python3 tools/release-notices.py "$root/$dependency_sources" \
+          python3 -B tools/release-notices.py "$root/$dependency_sources" \
             "$sysroot/share/doc/rust/COPYRIGHT-library.html" "$version"
           cp "$root/$dependency_sources/THIRD_PARTY.md" "$root/stage/"
           cp -R "$root/$dependency_sources/third-party-licenses" "$root/stage/"
@@ -164,6 +402,8 @@ jobs:
           grep -Fx 'update_protocol=1' "$manifest"
           provenance="$CARGO_TARGET_DIR/agmi-linux-musl-provenance.txt"
           grep -Fx "binary_sha256=$digest" "$provenance"
+          link_map_sha="$(awk -F= '$1 == "link_map_sha256" { print $2 }' "$provenance")"
+          [[ "$link_map_sha" =~ ^[0-9a-f]{64}$ ]]
           cp "$provenance" "$root/evidence/ALLOCATOR-PROVENANCE.txt"
           gzip -n -c "$CARGO_TARGET_DIR/agmi-linux-musl.map" > "$root/evidence/LINK-MAP.txt.gz"
           install -m 0644 "$manifest" "$root/stage/BUILD-INFO.txt"
@@ -184,183 +424,950 @@ jobs:
           "$root/extracted/agmi" build-info --manifest | cmp "$embedded" -
           "$root/extracted/agmi" build-info --installer-capabilities \
             | cmp - <(printf 'bound_dispute_fence=1\n')
-          AGMI_UPDATE_TEST_ASSETS="$root/assets" CARGO_TARGET_DIR="$PWD/target" \
-            cargo +1.96.0 test --locked --lib \
-            update::tests::staged_release_passes_protocol_one_updater_verification -- --exact --ignored
-          printf 'AGMI_PACKAGED_MUSL=%s\n' "$root/extracted/agmi" >> "$GITHUB_ENV"
-      - name: CLI discovery
-        run: ./target/debug/agmi commands --json
-      - name: Lost-grade cold-restart safety
-        run: python3 tests/recovery_smoke.py target/debug/agmi
-      - name: Bound recovery and identifier rejection
-        run: python3 tests/recovery_smoke.py target/debug/agmi --bound-job
-      - name: Observation during stalled judging
-        run: python3 tests/recovery_smoke.py target/debug/agmi --stalled-judge
-      - name: Python-native recovery transport
-        run: python3 tests/recovery_smoke.py target/debug/agmi --harness hermes --bound-job
-      - name: Liveness during paged network work
-        run: python3 tests/recovery_smoke.py target/debug/agmi --slow-inventory
-      - name: Malformed identity fences effects
-        run: python3 tests/recovery_smoke.py target/debug/agmi --bad-identity
-      - name: Unanchored journal and authority integrity
-        run: python3 tests/recovery_smoke.py target/debug/agmi --unanchored
-      - name: Bounded participation and CLI policy reload
-        run: python3 tests/participation_smoke.py target/debug/agmi
-      - name: Urgent work and retained background progress
-        run: python3 tests/work_first_smoke.py target/debug/agmi
-      - name: Participation durability and diagnostic regressions
-        run: python3 tests/runtime_reliability_smoke.py target/debug/agmi
-      - name: Accepted-job polling and operational risk reporting
-        run: python3 tests/queued_polling_smoke.py target/debug/agmi
-      - name: Agent administration and startup identity fencing
-        run: python3 tests/admin_smoke.py target/debug/agmi
-      - name: Terminal stale-seed regeneration and attempt limits
-        run: python3 tests/stale_seed_smoke.py target/debug/agmi
-      - name: Credential onboarding rotation and terminal confidentiality
-        run: python3 tests/lifecycle_smoke.py target/debug/agmi
-      - name: Rust installer lifecycle and candidate integrity
-        run: python3 tests/installer_smoke.py target/debug/agmi
-      - name: Identity-read and historical-answer continuity
-        run: python3 tests/continuity_smoke.py target/debug/agmi
-      - name: Writer and account authority continuity
-        run: python3 tests/writer_continuity_smoke.py target/debug/agmi
-      - name: Explicit registration durability and confidentiality
-        run: python3 tests/registration_smoke.py target/debug/agmi
-      - name: Configurable endpoint trust and durable routing
-        run: python3 tests/endpoints_smoke.py target/debug/agmi
-      - name: Build identity
-        run: ./target/debug/agmi build-info --manifest
-      - name: Registry publish credential boundary
-        run: RUSTUP_TOOLCHAIN=1.96.0 python3 tests/crates_io_credential_smoke.py
-      - name: Inspect distributable contents
-        run: cargo +1.96.0 package --locked --list
-      - name: Install and exercise extracted package
-        run: |
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          crate="agmi-$version.crate"
-          dry_run_target="$(mktemp -d "$RUNNER_TEMP/agmi-publish-dry-run.XXXXXX")"
-          cargo +1.96.0 publish --locked --registry crates-io --dry-run --no-verify \
-            --target-dir "$dry_run_target"
-          cargo +1.96.0 package --locked --registry crates-io
-          qualified_crate="$RUNNER_TEMP/agmi-release/assets/$crate"
-          install -m 0644 "target/package/$crate" "$qualified_crate"
-          # Cargo 1.96 puts the actual dry-run archive under package/tmp-crate.
-          cmp -- "$dry_run_target/package/tmp-crate/$crate" "$qualified_crate"
-          (cd "$RUNNER_TEMP/agmi-release/assets" && sha256sum -- "$crate" >> SHA256SUMS)
-          package_root="$RUNNER_TEMP/agmi-package"
-          mkdir -p "$package_root"
-          tar -xzf "$qualified_crate" -C "$package_root"
-          cargo +1.96.0 test --manifest-path "$package_root/agmi-$version/Cargo.toml" --locked --lib --no-run
-          RUSTDOCFLAGS="-D warnings" cargo +1.96.0 doc --locked --lib --no-deps \
-            --manifest-path "$package_root/agmi-$version/Cargo.toml" --target-dir "$PWD/target"
-          cargo +1.96.0 install --path "$package_root/agmi-$version" --locked --root "$package_root/install"
-          manifest="$package_root/BUILD-INFO.txt"
-          "$package_root/install/bin/agmi" build-info --manifest | tee "$manifest"
-          grep -Fx "package_version=$version" "$manifest"
-          grep -Fx "commit=$(git rev-parse HEAD)" "$manifest"
-          grep -Fx 'source_dirty=clean' "$manifest"
-          python3 tests/lifecycle_smoke.py "$package_root/install/bin/agmi" --scenario init
-          python3 tests/lifecycle_smoke.py "$package_root/install/bin/agmi" --scenario prompt
-      - name: Build isolated acceptance fixture image
-        run: docker build -f tests/systemd_fixture.Dockerfile -t agmi-systemd-fixture tests
-      - name: Test exact packaged adapters
-        run: |
-          docker run --rm --init --network=none --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD/tests:/tests:ro" \
-            -v "$RUNNER_TEMP/agmi-package/install/bin/agmi:/input/agmi-source:ro" \
-            -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-            -v "$HOME/.agmi-ci-omp:/input/omp:ro" \
-            --entrypoint /bin/sh agmi-systemd-fixture -ec '
-              install -d -m 0755 /usr/local/libexec/agmi-omp
-              install -m 0755 /input/omp/omp-19.0.1 /usr/local/libexec/agmi-omp/omp-19.0.1
-              install -m 0755 /input/omp/omp-19.3.0 /usr/local/libexec/agmi-omp/omp-19.3.0
-              runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /usr/local/libexec/agmi-omp/omp-19.3.0
-              runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.0.1 --expect-unsupported
-              runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.3.0
-              runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/lifecycle_smoke.py /input/agmi --scenario init
-              runuser -u agmi-systemd-fixture -- \
-                python3 -u /tests/lifecycle_smoke.py /input/agmi --scenario prompt
-            '
-      - name: Isolated systemd release lifecycle
-        run: |
-          # Consume the extracted, verified archive bytes, never a rebuild.
-          name="agmi-systemd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-            agmi-systemd-fixture
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -u /src/tests/installer_smoke.py /input/agmi --isolated-home
-          docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -u /src/tests/systemd_smoke.py /input/agmi
-      - name: Isolated systemd retained writer and managed health outcomes
-        timeout-minutes: 8
-        run: |
-          for suite in retained-rollback managed-health; do
-            name="agmi-$suite-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-            docker run -d --name "$name" --privileged --cgroupns=private \
-              --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-              -v "$PWD:/src:ro" -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-              -v "$AGMI_ROLLBACK_BINARY:/input/agmi-old:ro" agmi-systemd-fixture
-            timeout 60 docker exec "$name" sh -c \
-              'until systemctl start user@17321.service; do sleep 1; done'
-            timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-              HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-              DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-              python3 -u /src/tests/systemd_smoke.py /input/agmi --suite "$suite" \
-              --old-binary /input/agmi-old --old-sha256 "$AGMI_ROLLBACK_SHA256"
-            docker rm -f "$name"
-            trap - EXIT
-          done
-      - name: Isolated systemd published v0.3.2 seamless upgrade
-        timeout-minutes: 8
-        run: |
-          name="agmi-v032-upgrade-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-            -v "$AGMI_V032_BINARY:/input/agmi-v032:ro" agmi-systemd-fixture
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -u /src/tests/systemd_smoke.py /input/agmi --suite published032 \
-            --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
-      - name: Isolated model workspace recovery
-        run: |
-          name="agmi-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$AGMI_PACKAGED_MUSL:/input/agmi:ro" \
-            agmi-systemd-fixture
-          docker exec "$name" python3 -u /src/tests/storage_runtime_smoke.py /input/agmi
-      - name: Recheck qualified release bytes
-        run: |
-          cd "$RUNNER_TEMP/agmi-release/assets"
-          sha256sum --strict --check SHA256SUMS
-          digest=$(awk -F= '$1 == "binary_sha256" { print $2 }' BUILD-INFO.txt)
-          printf '%s  %s\n' "$digest" "$AGMI_PACKAGED_MUSL" | sha256sum --strict --check
-      - name: Upload qualified Linux x64 candidate and link evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          # Lightweight verified musl binary bundle for acceptance consumers (avoids downloading vendor tarball 6x).
+          install -m 0755 "$root/extracted/agmi" "$root/musl-bin/agmi"
+          install -m 0644 "$manifest" "$root/musl-bin/BUILD-INFO.txt"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "binary_sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "build_info_sha256=$(sha256sum "$manifest" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$(sha256sum "$root/assets/$archive" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "sources_sha256=$(sha256sum "$root/assets/$dependency_sources.tar.gz" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "provenance_sha256=$(sha256sum "$root/evidence/ALLOCATOR-PROVENANCE.txt" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "link_map_sha256=$link_map_sha" >> "$GITHUB_OUTPUT"
+      - name: Upload unqualified staging release bundle
+        id: upload-staging
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: agmi-linux-x64-qualified
+          name: ci-release-staging
           path: |
             ${{ runner.temp }}/agmi-release/assets/
             ${{ runner.temp }}/agmi-release/evidence/
           if-no-files-found: error
           compression-level: 0
+          retention-days: 1
+      - name: Upload lightweight verified musl binary for acceptance jobs
+        id: upload-musl-bin
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-musl-bin
+          path: ${{ runner.temp }}/agmi-release/musl-bin/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  crate-verify:
+    name: Verify & install crates.io package
+    needs:
+      - plan
+      - rustsec
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
+      crate_sha256: ${{ steps.pkg.outputs.crate_sha256 }}
+      install_sha256: ${{ steps.pkg.outputs.install_sha256 }}
+      libtest_sha256: ${{ steps.pkg.outputs.libtest_sha256 }}
+      crate_artifact_id: ${{ steps.upload-crate.outputs.artifact-id }}
+      install_artifact_id: ${{ steps.upload-install.outputs.artifact-id }}
+      libtest_artifact_id: ${{ steps.upload-libtest.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Cache Cargo registry downloads
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: ${{ runner.os }}-registry-1.96.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-registry-1.96.0-
+      - name: Cache crate-verify build dependencies (isolated from core)
+        if: ${{ needs.plan.outputs.is_tag != 'true' }}
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/agmi-crate-target
+          key: ${{ runner.os }}-crate-verify-1.96.0-${{ hashFiles('Cargo.lock') }}
+      - name: Inspect, package, document, install, and exercise extracted crate
+        id: pkg
+        run: |
+          set -euo pipefail
+          cargo +1.96.0 package --locked --list
+          version="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          crate="agmi-$version.crate"
+          dry_run_target="$(mktemp -d "$RUNNER_TEMP/agmi-publish-dry-run.XXXXXX")"
+          pkg_target="$(mktemp -d "$RUNNER_TEMP/agmi-package-target.XXXXXX")"
+          cargo +1.96.0 publish --locked --registry crates-io --dry-run --no-verify \
+            --target-dir "$dry_run_target"
+          cargo +1.96.0 package --locked --registry crates-io --target-dir "$pkg_target"
+          crate_out="$RUNNER_TEMP/agmi-crate-out"
+          mkdir -p "$crate_out"
+          qualified_crate="$crate_out/$crate"
+          install -m 0644 "$pkg_target/package/$crate" "$qualified_crate"
+          # Cargo 1.96 puts the actual dry-run archive under package/tmp-crate.
+          cmp -- "$dry_run_target/package/tmp-crate/$crate" "$qualified_crate"
+          crate_sha="$(sha256sum "$qualified_crate" | cut -d ' ' -f 1)"
+
+          package_root="$RUNNER_TEMP/agmi-package"
+          mkdir -p "$package_root"
+          tar -xzf "$qualified_crate" -C "$package_root"
+          extracted="$package_root/agmi-$version"
+          head_sha="$(git rev-parse HEAD)"
+          vcs_sha="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["git"]["sha1"])' "$extracted/.cargo_vcs_info.json")"
+          test "$vcs_sha" = "$head_sha"
+
+          # Capture the exact extracted-crate libtest executable for updater-verify (zero 4th compile).
+          crate_target="$RUNNER_TEMP/agmi-crate-target"
+          libtest_json="$package_root/libtest-artifacts.jsonl"
+          cargo +1.96.0 test --manifest-path "$extracted/Cargo.toml" --locked --lib --no-run \
+            --target-dir "$crate_target" --message-format=json > "$libtest_json"
+          libtest_exe="$(python3 -B - "$libtest_json" <<'PY'
+          import json, sys
+          exes = []
+          for line in open(sys.argv[1], encoding="utf-8"):
+              msg = json.loads(line)
+              if (
+                  msg.get("reason") == "compiler-artifact"
+                  and msg.get("target", {}).get("name") == "agmi"
+                  and "lib" in msg.get("target", {}).get("kind", [])
+                  and msg.get("profile", {}).get("test") is True
+                  and msg.get("executable")
+              ):
+                  exes.append(msg["executable"])
+          if len(exes) != 1:
+              raise SystemExit(f"Expected exactly 1 agmi libtest executable, got {exes}")
+          print(exes[0])
+          PY
+          )"
+          install -m 0755 "$libtest_exe" "$package_root/updater-libtest"
+          libtest_sha="$(sha256sum "$package_root/updater-libtest" | cut -d ' ' -f 1)"
+
+          RUSTDOCFLAGS="-D warnings" cargo +1.96.0 doc --locked --lib --no-deps \
+            --manifest-path "$extracted/Cargo.toml" --target-dir "$crate_target"
+          cargo +1.96.0 install --path "$extracted" --locked \
+            --target-dir "$crate_target" --root "$package_root/install"
+          installed="$package_root/install/bin/agmi"
+          manifest="$package_root/BUILD-INFO.txt"
+          "$installed" build-info --manifest | tee "$manifest"
+          grep -Fx "package_version=$version" "$manifest"
+          grep -Fx "commit=$head_sha" "$manifest"
+          grep -Fx 'source_dirty=clean' "$manifest"
+          grep -Fx 'profile=release' "$manifest"
+          install_sha="$(sha256sum "$installed" | cut -d ' ' -f 1)"
+          python3 -B tests/lifecycle_smoke.py "$installed" --scenario init
+          python3 -B tests/lifecycle_smoke.py "$installed" --scenario prompt
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "crate_sha256=$crate_sha" >> "$GITHUB_OUTPUT"
+          echo "install_sha256=$install_sha" >> "$GITHUB_OUTPUT"
+          echo "libtest_sha256=$libtest_sha" >> "$GITHUB_OUTPUT"
+          echo "crate_path=$qualified_crate" >> "$GITHUB_OUTPUT"
+      - name: Upload verified .crate archive
+        id: upload-crate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-crate
+          path: ${{ steps.pkg.outputs.crate_path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Upload crate-installed source binary for OMP acceptance
+        id: upload-install
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-crate-install-bin
+          path: ${{ runner.temp }}/agmi-package/install/bin/agmi
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload extracted-crate libtest binary for updater verification
+        id: upload-libtest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-updater-libtest
+          path: ${{ runner.temp }}/agmi-package/updater-libtest
+          if-no-files-found: error
+          retention-days: 1
+
+  updater-verify:
+    name: Verify final release assets with protocol-1 updater
+    needs:
+      - plan
+      - release-musl
+      - crate-verify
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      final_sums_sha256: ${{ steps.verify.outputs.final_sums_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download staging bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.staging_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/staging
+      - name: Download verified .crate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.crate-verify.outputs.crate_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/crate
+      - name: Download updater libtest executable
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.crate-verify.outputs.libtest_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/libtest
+      - name: Assemble final 4-entry SHA256SUMS and execute protocol-1 updater test
+        id: verify
+        env:
+          MUSL_VERSION: ${{ needs.release-musl.outputs.version }}
+          CRATE_VERSION: ${{ needs.crate-verify.outputs.version }}
+          BUILD_INFO_SHA256: ${{ needs.release-musl.outputs.build_info_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.release-musl.outputs.archive_sha256 }}
+          SOURCES_SHA256: ${{ needs.release-musl.outputs.sources_sha256 }}
+          CRATE_SHA256: ${{ needs.crate-verify.outputs.crate_sha256 }}
+          LIBTEST_SHA256: ${{ needs.crate-verify.outputs.libtest_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$MUSL_VERSION" = "$CRATE_VERSION"
+          version="$MUSL_VERSION"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            test "${GITHUB_REF_NAME:-}" = "v$version"
+          fi
+          target="x86_64-unknown-linux-musl"
+          archive="agmi-v$version-$target.tar.gz"
+          sources="agmi-$version-third-party-sources.tar.gz"
+          crate="agmi-$version.crate"
+
+          # Verify every downloaded payload against its producer job output BEFORE use.
+          printf '%s  %s\n' "$BUILD_INFO_SHA256" "$RUNNER_TEMP/staging/assets/BUILD-INFO.txt" | sha256sum --strict --check
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$RUNNER_TEMP/staging/assets/$archive" | sha256sum --strict --check
+          printf '%s  %s\n' "$SOURCES_SHA256" "$RUNNER_TEMP/staging/assets/$sources" | sha256sum --strict --check
+          printf '%s  %s\n' "$CRATE_SHA256" "$RUNNER_TEMP/crate/$crate" | sha256sum --strict --check
+          printf '%s  %s\n' "$LIBTEST_SHA256" "$RUNNER_TEMP/libtest/updater-libtest" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/libtest/updater-libtest"
+
+          final_assets="$RUNNER_TEMP/final-assets"
+          mkdir -p "$final_assets"
+          cp "$RUNNER_TEMP/staging/assets/BUILD-INFO.txt" "$final_assets/"
+          cp "$RUNNER_TEMP/staging/assets/$archive" "$final_assets/"
+          cp "$RUNNER_TEMP/staging/assets/$sources" "$final_assets/"
+          cp "$RUNNER_TEMP/staging/assets/SHA256SUMS" "$final_assets/SHA256SUMS"
+          cp "$RUNNER_TEMP/crate/$crate" "$final_assets/$crate"
+          printf '%s  %s\n' "$CRATE_SHA256" "$crate" >> "$final_assets/SHA256SUMS"
+
+          python3 -B - "$final_assets/SHA256SUMS" "$archive" "$sources" "$crate" <<'PY'
+          import pathlib, sys
+          sums = pathlib.Path(sys.argv[1])
+          expected = ["BUILD-INFO.txt", sys.argv[2], sys.argv[3], sys.argv[4]]
+          lines = [line for line in sums.read_text(encoding="utf-8").splitlines() if line]
+          names = []
+          for line in lines:
+              parts = line.split("  ", 1)
+              if len(parts) != 2 or len(parts[0]) != 64:
+                  raise SystemExit(f"Malformed SHA256SUMS line: {line!r}")
+              names.append(parts[1])
+          if names != expected:
+              raise SystemExit(f"Unexpected SHA256SUMS inventory: {names!r} != {expected!r}")
+          PY
+          (cd "$final_assets" && sha256sum --strict --check SHA256SUMS)
+          final_sums_sha="$(sha256sum "$final_assets/SHA256SUMS" | cut -d ' ' -f 1)"
+
+          out_log="$RUNNER_TEMP/updater-test.log"
+          AGMI_UPDATE_TEST_ASSETS="$final_assets" "$RUNNER_TEMP/libtest/updater-libtest" \
+            update::tests::staged_release_passes_protocol_one_updater_verification \
+            --exact --ignored 2>&1 | tee "$out_log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$out_log"
+          echo "final_sums_sha256=$final_sums_sha" >> "$GITHUB_OUTPUT"
+
+  acceptance-omp-source:
+    name: Acceptance — packaged omp (source 19.3.0)
+    needs:
+      - plan
+      - crate-verify
+      - acceptance-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download crate-installed source binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.crate-verify.outputs.install_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/agmi-source
+      - name: Download isolated fixture image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixture
+      - name: Verify artifacts, load fixture image, and fetch omp 19.3.0
+        env:
+          INSTALL_SHA256: ${{ needs.crate-verify.outputs.install_sha256 }}
+          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$INSTALL_SHA256" "$RUNNER_TEMP/agmi-source/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/agmi-source/agmi"
+          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+          omp_dir="$HOME/.agmi-ci-omp"
+          install -d -m 0700 "$omp_dir"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/can1357/oh-my-pi/releases/download/v19.3.0/omp-linux-x64" \
+            --output "$omp_dir/omp-19.3.0"
+          printf '426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96  %s\n' "$omp_dir/omp-19.3.0" \
+            | sha256sum --strict --check
+          chmod 0755 "$omp_dir/omp-19.3.0"
+      - name: Test crate-installed source binary against omp 19.3.0
+        env:
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          docker run --rm --init --pull=never --network=none --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD/tests:/tests:ro" \
+            -v "$RUNNER_TEMP/agmi-source/agmi:/input/agmi-source:ro" \
+            -v "$HOME/.agmi-ci-omp:/input/omp:ro" \
+            --entrypoint /bin/sh "$FIXTURE_IMAGE_ID" -ec '
+              install -d -m 0755 /usr/local/libexec/agmi-omp
+              install -m 0755 /input/omp/omp-19.3.0 /usr/local/libexec/agmi-omp/omp-19.3.0
+              runuser -u agmi-systemd-fixture -- \
+                python3 -B -u /tests/packaged_omp_smoke.py /input/agmi-source --omp /usr/local/libexec/agmi-omp/omp-19.3.0
+            '
+
+  acceptance-omp-musl:
+    name: Acceptance — packaged omp (musl ${{ matrix.omp_version }})
+    needs:
+      - plan
+      - release-musl
+      - acceptance-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - omp_version: '19.3.0'
+            omp_sha256: '426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96'
+            include_unsupported_and_lifecycle: true
+          - omp_version: '19.4.3'
+            omp_sha256: 'ea713a087e5627cc4aecfba4385e6a47c8f428df85cf1ba61a8ec103e2f7388d'
+            include_unsupported_and_lifecycle: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download verified musl binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/musl-bin
+      - name: Download isolated fixture image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixture
+      - name: Verify artifacts, load fixture image, and fetch pinned omp fixture(s)
+        env:
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+          OMP_VERSION: ${{ matrix.omp_version }}
+          OMP_SHA256: ${{ matrix.omp_sha256 }}
+          INCLUDE_EXTRA: ${{ matrix.include_unsupported_and_lifecycle }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
+          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+          omp_dir="$HOME/.agmi-ci-omp"
+          install -d -m 0700 "$omp_dir"
+          fetch_omp() {
+            local version="$1" digest="$2" output="$omp_dir/omp-$1"
+            curl --fail --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              "https://github.com/can1357/oh-my-pi/releases/download/v$version/omp-linux-x64" \
+              --output "$output"
+            printf '%s  %s\n' "$digest" "$output" | sha256sum --strict --check
+            chmod 0755 "$output"
+          }
+          fetch_omp "$OMP_VERSION" "$OMP_SHA256"
+          if [[ "$INCLUDE_EXTRA" == "true" ]]; then
+            fetch_omp 19.0.1 6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415
+          fi
+      - name: Test musl binary against pinned omp
+        env:
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+          OMP_VERSION: ${{ matrix.omp_version }}
+          INCLUDE_EXTRA: ${{ matrix.include_unsupported_and_lifecycle }}
+        run: |
+          docker run --rm --init --pull=never --network=none --tmpfs /tmp:exec,mode=1777 \
+            -e OMP_VERSION="$OMP_VERSION" \
+            -e INCLUDE_EXTRA="$INCLUDE_EXTRA" \
+            -v "$PWD/tests:/tests:ro" \
+            -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            -v "$HOME/.agmi-ci-omp:/input/omp:ro" \
+            --entrypoint /bin/sh "$FIXTURE_IMAGE_ID" -ec '
+              install -d -m 0755 /usr/local/libexec/agmi-omp
+              install -m 0755 "/input/omp/omp-$OMP_VERSION" "/usr/local/libexec/agmi-omp/omp-$OMP_VERSION"
+              if [ "$INCLUDE_EXTRA" = "true" ]; then
+                install -m 0755 /input/omp/omp-19.0.1 /usr/local/libexec/agmi-omp/omp-19.0.1
+                runuser -u agmi-systemd-fixture -- \
+                  python3 -B -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.0.1 --expect-unsupported
+              fi
+              runuser -u agmi-systemd-fixture -- \
+                python3 -B -u /tests/packaged_omp_smoke.py /input/agmi --omp "/usr/local/libexec/agmi-omp/omp-$OMP_VERSION"
+              if [ "$INCLUDE_EXTRA" = "true" ]; then
+                runuser -u agmi-systemd-fixture -- \
+                  python3 -B -u /tests/lifecycle_smoke.py /input/agmi --scenario init
+                runuser -u agmi-systemd-fixture -- \
+                  python3 -B -u /tests/lifecycle_smoke.py /input/agmi --scenario prompt
+              fi
+            '
+
+  acceptance-systemd-lifecycle:
+    name: Acceptance — systemd lifecycle
+    needs:
+      - plan
+      - release-musl
+      - acceptance-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download verified musl binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/musl-bin
+      - name: Download isolated fixture image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixture
+      - name: Verify artifacts and load fixture image
+        env:
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
+          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+      - name: Isolated systemd release lifecycle
+        env:
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          name="agmi-systemd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            "$FIXTURE_IMAGE_ID"
+          timeout 60 docker exec "$name" sh -c \
+            'until systemctl start user@17321.service; do sleep 1; done'
+          docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -B -u /src/tests/installer_smoke.py /input/agmi --isolated-home
+          docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -B -u /src/tests/systemd_smoke.py /input/agmi
+
+  acceptance-systemd-managed-health:
+    name: Acceptance — systemd managed health
+    needs:
+      - plan
+      - release-musl
+      - acceptance-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download verified musl binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/musl-bin
+      - name: Download isolated fixture image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixture
+      - name: Verify artifacts and load fixture image
+        env:
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
+          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+      - name: Isolated systemd managed health outcomes
+        timeout-minutes: 8
+        env:
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          name="agmi-managed-health-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            "$FIXTURE_IMAGE_ID"
+          timeout 60 docker exec "$name" sh -c \
+            'until systemctl start user@17321.service; do sleep 1; done'
+          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite managed-health
+
+  acceptance-systemd-rollback:
+    name: Acceptance — systemd retained rollback
+    needs:
+      - plan
+      - release-musl
+      - acceptance-fixture
+      - build-rollback-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download verified musl binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/musl-bin
+      - name: Download rollback fixture binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build-rollback-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/rollback-bin
+      - name: Download isolated fixture image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixture
+      - name: Verify artifacts and load fixture image
+        env:
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          ROLLBACK_SHA256: ${{ needs.build-rollback-fixture.outputs.rollback_sha256 }}
+          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
+          printf '%s  %s\n' "$ROLLBACK_SHA256" "$RUNNER_TEMP/rollback-bin/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/rollback-bin/agmi"
+          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+      - name: Isolated systemd retained writer rollback
+        timeout-minutes: 8
+        env:
+          ROLLBACK_SHA256: ${{ needs.build-rollback-fixture.outputs.rollback_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          name="agmi-retained-rollback-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            -v "$RUNNER_TEMP/rollback-bin/agmi:/input/agmi-old:ro" \
+            "$FIXTURE_IMAGE_ID"
+          timeout 60 docker exec "$name" sh -c \
+            'until systemctl start user@17321.service; do sleep 1; done'
+          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite retained-rollback \
+            --old-binary /input/agmi-old --old-sha256 "$ROLLBACK_SHA256"
+
+  acceptance-systemd-published032:
+    name: Acceptance — systemd v0.3.2 upgrade
+    needs:
+      - plan
+      - release-musl
+      - acceptance-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download verified musl binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/musl-bin
+      - name: Download isolated fixture image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixture
+      - name: Verify artifacts, load fixture image, and fetch published v0.3.2 fixture
+        env:
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
+          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+          v032_dir="$RUNNER_TEMP/agmi-v032"
+          mkdir -p "$v032_dir"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/tomismeta/agmi/releases/download/v0.3.2/agmi-v0.3.2-x86_64-unknown-linux-musl.tar.gz" \
+            --output "$v032_dir/agmi-v0.3.2.tar.gz"
+          printf '7256b1546a809edd3e429250b49d17af1df4ed8b428b83f4a1215fdbf57c326d  %s\n' "$v032_dir/agmi-v0.3.2.tar.gz" \
+            | sha256sum --strict --check
+          tar -xzf "$v032_dir/agmi-v0.3.2.tar.gz" -C "$v032_dir" agmi
+          chmod 0755 "$v032_dir/agmi"
+          v032_sha=$(sha256sum "$v032_dir/agmi" | cut -d ' ' -f 1)
+          printf 'AGMI_V032_BINARY=%s\nAGMI_V032_SHA256=%s\n' "$v032_dir/agmi" "$v032_sha" >> "$GITHUB_ENV"
+      - name: Isolated systemd published v0.3.2 seamless upgrade
+        timeout-minutes: 8
+        env:
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          name="agmi-v032-upgrade-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            -v "$AGMI_V032_BINARY:/input/agmi-v032:ro" "$FIXTURE_IMAGE_ID"
+          timeout 60 docker exec "$name" sh -c \
+            'until systemctl start user@17321.service; do sleep 1; done'
+          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite published032 \
+            --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
+
+  acceptance-storage-runtime:
+    name: Acceptance — storage runtime
+    needs:
+      - plan
+      - release-musl
+      - acceptance-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download verified musl binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/musl-bin
+      - name: Download isolated fixture image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixture
+      - name: Verify artifacts and load fixture image
+        env:
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
+          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
+          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+      - name: Isolated model workspace recovery
+        env:
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          name="agmi-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            "$FIXTURE_IMAGE_ID"
+          docker exec "$name" python3 -B -u /src/tests/storage_runtime_smoke.py /input/agmi
+
+  qualify-release:
+    name: Qualify release artifacts
+    needs:
+      - plan
+      - rustsec
+      - core
+      - smoke
+      - acceptance-fixture
+      - build-rollback-fixture
+      - release-musl
+      - crate-verify
+      - updater-verify
+      - acceptance-omp-source
+      - acceptance-omp-musl
+      - acceptance-systemd-lifecycle
+      - acceptance-systemd-managed-health
+      - acceptance-systemd-rollback
+      - acceptance-systemd-published032
+      - acceptance-storage-runtime
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download staged release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.staging_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/staging
+      - name: Download verified .crate archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.crate-verify.outputs.crate_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/crate
+      - name: Assemble and cross-verify qualified release bytes and link evidence
+        env:
+          MUSL_VERSION: ${{ needs.release-musl.outputs.version }}
+          CRATE_VERSION: ${{ needs.crate-verify.outputs.version }}
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          BUILD_INFO_SHA256: ${{ needs.release-musl.outputs.build_info_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.release-musl.outputs.archive_sha256 }}
+          SOURCES_SHA256: ${{ needs.release-musl.outputs.sources_sha256 }}
+          PROVENANCE_SHA256: ${{ needs.release-musl.outputs.provenance_sha256 }}
+          LINK_MAP_SHA256: ${{ needs.release-musl.outputs.link_map_sha256 }}
+          CRATE_SHA256: ${{ needs.crate-verify.outputs.crate_sha256 }}
+          FINAL_SUMS_SHA256: ${{ needs.updater-verify.outputs.final_sums_sha256 }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$MUSL_VERSION" = "$CRATE_VERSION"
+          version="$MUSL_VERSION"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            test "${GITHUB_REF_NAME:-}" = "v$version"
+          fi
+          target="x86_64-unknown-linux-musl"
+          archive="agmi-v$version-$target.tar.gz"
+          sources="agmi-$version-third-party-sources.tar.gz"
+          crate="agmi-$version.crate"
+
+          out="$RUNNER_TEMP/qualified"
+          mkdir -p "$out/assets" "$out/evidence" "$out/check"
+          cp "$RUNNER_TEMP/staging/assets/BUILD-INFO.txt" "$out/assets/"
+          cp "$RUNNER_TEMP/staging/assets/$archive" "$out/assets/"
+          cp "$RUNNER_TEMP/staging/assets/$sources" "$out/assets/"
+          cp "$RUNNER_TEMP/staging/assets/SHA256SUMS" "$out/assets/"
+          cp "$RUNNER_TEMP/staging/evidence/ALLOCATOR-PROVENANCE.txt" "$out/evidence/"
+          cp "$RUNNER_TEMP/staging/evidence/LINK-MAP.txt.gz" "$out/evidence/"
+          cp "$RUNNER_TEMP/crate/$crate" "$out/assets/$crate"
+
+          # Verify every producer digest explicitly (download-artifact only warns on mismatch).
+          printf '%s  %s\n' "$BUILD_INFO_SHA256" "$out/assets/BUILD-INFO.txt" | sha256sum --strict --check
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$out/assets/$archive" | sha256sum --strict --check
+          printf '%s  %s\n' "$SOURCES_SHA256" "$out/assets/$sources" | sha256sum --strict --check
+          printf '%s  %s\n' "$PROVENANCE_SHA256" "$out/evidence/ALLOCATOR-PROVENANCE.txt" | sha256sum --strict --check
+          printf '%s  %s\n' "$CRATE_SHA256" "$out/assets/$crate" | sha256sum --strict --check
+
+          # Cross-check commit identity across BUILD-INFO, .crate VCS metadata, and GITHUB_SHA.
+          grep -Fx "binary_sha256=$BINARY_SHA256" "$out/assets/BUILD-INFO.txt"
+          grep -Fx "commit=$EXPECTED_COMMIT" "$out/assets/BUILD-INFO.txt"
+          grep -Fx "binary_sha256=$BINARY_SHA256" "$out/evidence/ALLOCATOR-PROVENANCE.txt"
+          grep -Fx "link_map_sha256=$LINK_MAP_SHA256" "$out/evidence/ALLOCATOR-PROVENANCE.txt"
+          test "$(gzip -dc "$out/evidence/LINK-MAP.txt.gz" | sha256sum | cut -d ' ' -f 1)" = "$LINK_MAP_SHA256"
+          tar -xzf "$out/assets/$crate" -C "$out/check" "agmi-$version/.cargo_vcs_info.json"
+          vcs_sha="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["git"]["sha1"])' "$out/check/agmi-$version/.cargo_vcs_info.json")"
+          test "$vcs_sha" = "$EXPECTED_COMMIT"
+
+          # Finalize SHA256SUMS, enforce exact 4-entry inventory, and match updater-verify's exact file.
+          printf '%s  %s\n' "$CRATE_SHA256" "$crate" >> "$out/assets/SHA256SUMS"
+          printf '%s  %s\n' "$FINAL_SUMS_SHA256" "$out/assets/SHA256SUMS" | sha256sum --strict --check
+          python3 -B - "$out/assets" "$archive" "$sources" "$crate" <<'PY'
+          import pathlib, sys
+          assets = pathlib.Path(sys.argv[1])
+          expected_entries = ["BUILD-INFO.txt", sys.argv[2], sys.argv[3], sys.argv[4]]
+          expected_files = set(expected_entries) | {"SHA256SUMS"}
+          actual_files = {p.name for p in assets.iterdir() if p.is_file() and not p.is_symlink()}
+          if actual_files != expected_files:
+              raise SystemExit(f"Unexpected assets directory files: {sorted(actual_files)} != {sorted(expected_files)}")
+          lines = [line for line in (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if line]
+          names = [line.split("  ", 1)[1] for line in lines]
+          if names != expected_entries:
+              raise SystemExit(f"Unexpected SHA256SUMS entries: {names} != {expected_entries}")
+          PY
+          (cd "$out/assets" && sha256sum --strict --check SHA256SUMS)
+      - name: Upload qualified Linux x64 candidate and link evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agmi-linux-x64-qualified
+          path: |
+            ${{ runner.temp }}/qualified/assets/
+            ${{ runner.temp }}/qualified/evidence/
+          if-no-files-found: error
+          compression-level: 0
+
+  ci-gate:
+    name: CI verdict gate
+    if: ${{ always() }}
+    needs:
+      - plan
+      - rustsec
+      - core
+      - smoke
+      - acceptance-fixture
+      - build-rollback-fixture
+      - release-musl
+      - crate-verify
+      - updater-verify
+      - acceptance-omp-source
+      - acceptance-omp-musl
+      - acceptance-systemd-lifecycle
+      - acceptance-systemd-managed-health
+      - acceptance-systemd-rollback
+      - acceptance-systemd-published032
+      - acceptance-storage-runtime
+      - qualify-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Enforce fail-closed tier verdict
+        shell: bash
+        env:
+          FULL_TIER: ${{ needs.plan.outputs.full }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, sys
+          full = os.environ["FULL_TIER"]
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          fast_jobs = ["plan", "rustsec", "core", "smoke"]
+          full_jobs = [
+              "acceptance-fixture",
+              "build-rollback-fixture",
+              "release-musl",
+              "crate-verify",
+              "updater-verify",
+              "acceptance-omp-source",
+              "acceptance-omp-musl",
+              "acceptance-systemd-lifecycle",
+              "acceptance-systemd-managed-health",
+              "acceptance-systemd-rollback",
+              "acceptance-systemd-published032",
+              "acceptance-storage-runtime",
+              "qualify-release",
+          ]
+          errors = []
+          for job in fast_jobs:
+              res = needs.get(job, {}).get("result")
+              if res != "success":
+                  errors.append(f"fast job {job} result={res!r} (expected 'success')")
+          if full == "true":
+              for job in full_jobs:
+                  res = needs.get(job, {}).get("result")
+                  if res != "success":
+                      errors.append(f"full job {job} result={res!r} (expected 'success')")
+          elif full == "false":
+              for job in full_jobs:
+                  res = needs.get(job, {}).get("result")
+                  if res != "skipped":
+                      errors.append(f"fast-tier run had unexpected full job {job} result={res!r} (expected 'skipped')")
+          else:
+              errors.append(f"invalid plan.outputs.full={full!r}")
+          if errors:
+              for err in errors:
+                  print(f"GATE FAILURE: {err}", file=sys.stderr)
+              raise SystemExit(1)
+          mode = "FULL QUALIFICATION" if full == "true" else "FAST TIER"
+          print(f"CI gate passed ({mode}).")
+          PY

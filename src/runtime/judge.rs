@@ -17,7 +17,7 @@ impl GradeInputMatch {
 }
 #[derive(Clone)]
 enum Target {
-    Prepared(Operation),
+    Prepared(Box<Operation>),
     Pending(PendingWorkKey, String),
 }
 impl Target {
@@ -30,6 +30,7 @@ impl Target {
 }
 struct InventorySource {
     observation: Observation,
+    started_at: i64,
     completed_at: i64,
     rows: std::ops::Range<usize>,
 }
@@ -48,7 +49,12 @@ struct Inventory {
     pages: usize,
     start_offset: u64,
     offset: u64,
+    /// True ONLY for a single-page offset-0 scan ending with `has_more: false` and no overlaps
+    /// (atomic snapshot capable of proving negative absence / retiring absent targets).
     complete: bool,
+    /// True for any clean offset-0 traversal reaching `has_more: false` across 1+ pages
+    /// (sufficient to recover discovery read-health without claiming atomic absence).
+    traversal_complete: bool,
     overlapping_pages: bool,
     more: bool,
     usable: bool,
@@ -57,6 +63,9 @@ struct Inventory {
     // Bounded diagnostic witnesses, indexed into the canonical inventory IDs.
     // These identify current dependencies; they never authorize another attempt.
     excluded_work: Vec<(usize, &'static str)>,
+    /// Per-pass exclusions for assignments whose task context was locally rejected;
+    /// keeps `ids`, `response.body["assignments"]`, and `sources` indices 100% aligned.
+    skipped_ungradable: std::collections::HashSet<String>,
     target: Option<Target>,
 }
 impl Inventory {
@@ -90,12 +99,33 @@ struct Selected {
     assignment: Assignment,
     observation: Observation,
 }
+fn sweep_id_digest(id: &str) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(id.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hash[..16]);
+    out
+}
+
+struct DiscoverySweep {
+    /// Original offset-0 page observation (authority stamp + monotonic freshness deadline).
+    /// Multi-window sweeps (>4 pages) remain valid ONLY while this origin observation stays
+    /// current under the exact same authority, control revision, config revision, and TTL.
+    origin_observation: Observation,
+    next_offset: u64,
+    /// 128-bit SHA-256 digests of every assignment ID observed across all windows of this sweep.
+    /// Disqualifies cross-window repetition (e.g. moving pages `A, B, C, D, A`) from clearing
+    /// discovery failure.
+    seen_ids: std::collections::HashSet<[u8; 16]>,
+}
+
 #[derive(Default)]
 pub(super) struct JudgeLane {
     read: Option<JudgeRead>,
     inventory: Option<Inventory>,
     selected: Option<Selected>,
     model: GradeModelSlot,
+    sweep: Option<DiscoverySweep>,
     pub(super) ready: Option<ReadyEffect>,
 }
 impl JudgeLane {
@@ -116,6 +146,7 @@ impl JudgeLane {
         let observation = services.observation(&read.flight)?;
         if !services.observation_current(&observation)? {
             self.inventory = None;
+            self.sweep = None;
             return Ok(());
         }
         match read.kind {
@@ -125,33 +156,61 @@ impl JudgeLane {
                         inventory.more = false;
                         inventory.usable = false;
                     }
+                    self.sweep = None;
                     return Ok(());
                 };
+                // Validate optional echoed `offset` BEFORE parsing `assignments` so a
+                // contradictory or clamped page (even with malformed assignments) rejects
+                // cleanly, resets any stale nonzero cursor to 0 without wedging pagination,
+                // and never qualifies as an offset-0 complete absence proof.
+                if let Some(echoed_offset) = response.body.get("offset")
+                    && !echoed_offset.is_null()
+                    && echoed_offset.as_u64() != Some(offset)
+                {
+                    services.set_inventory_offset(0)?;
+                    services.evaluate_inventory(false)?;
+                    if let Some(inventory) = self.inventory.as_mut() {
+                        inventory.more = false;
+                        inventory.usable = false;
+                    }
+                    self.sweep = None;
+                    return Ok(());
+                }
                 let Ok(mut ids) = assignment_ids(&response) else {
                     services.evaluate_inventory(false)?;
                     if let Some(inventory) = self.inventory.as_mut() {
                         inventory.more = false;
                         inventory.usable = false;
                     }
+                    self.sweep = None;
                     return Ok(());
                 };
                 let has_more = response.body["has_more"].as_bool();
                 let rows = response.body["assignments"]
                     .as_array_mut()
                     .context("assignment rows missing")?;
+                let rows_len = rows.len();
+                let rows_empty = rows.is_empty();
                 let page_complete = has_more == Some(false);
-                let more = has_more == Some(true) && !rows.is_empty();
-                let next_offset = offset.checked_add(rows.len() as u64).unwrap_or(0);
+                let more = has_more == Some(true) && !rows_empty;
+                let next_offset = offset.checked_add(rows_len as u64).unwrap_or(0);
                 // Moving pages can repeat IDs. Advance by the page's raw length,
                 // not novel candidates, and wrap only at an explicit end, empty page,
                 // or unpaginated response (omitted has_more).
                 services.set_inventory_offset(
-                    if page_complete || has_more.is_none() || rows.is_empty() {
+                    if page_complete || has_more.is_none() || rows_empty {
                         0
                     } else {
                         next_offset
                     },
                 )?;
+                let sweep_origin_current = match self.sweep.as_ref() {
+                    Some(sweep) => services.observation_current(&sweep.origin_observation)?,
+                    None => false,
+                };
+                if !sweep_origin_current {
+                    self.sweep = None;
+                }
                 if let Some(inventory) = self.inventory.as_mut() {
                     let known: std::collections::HashSet<_> =
                         inventory.ids.iter().map(String::as_str).collect();
@@ -165,7 +224,22 @@ impl JudgeLane {
                             added += 1;
                         }
                     }
-                    inventory.overlapping_pages |= added != ids.len();
+                    let mut sweep_overlap = false;
+                    if let Some(sweep) = self.sweep.as_mut()
+                        && sweep.next_offset == offset
+                    {
+                        for id in &ids {
+                            if !sweep.seen_ids.insert(sweep_id_digest(id)) {
+                                sweep_overlap = true;
+                            }
+                        }
+                    } else {
+                        self.sweep = None;
+                    }
+                    inventory.overlapping_pages |= added != ids.len() || sweep_overlap;
+                    if inventory.overlapping_pages {
+                        self.sweep = None;
+                    }
                     ids.retain(|id| !known.contains(id.as_str()));
                     drop(known);
                     inventory.ids.append(&mut ids);
@@ -175,26 +249,62 @@ impl JudgeLane {
                         .len();
                     inventory.sources[inventory.pages] = Some(InventorySource {
                         observation,
+                        started_at: read.flight.started_at,
                         completed_at: read.flight.completed_at,
                         rows: end - added..end,
                     });
                     inventory.pages += 1;
                     inventory.offset = next_offset;
-                    inventory.complete = page_complete
-                        && inventory.start_offset == 0
-                        && !inventory.overlapping_pages;
+                    // Multi-page offset/limit scans lack a server snapshot cursor: removing an
+                    // earlier entry between pages can shift an unseen assignment behind the next
+                    // offset without producing a duplicate ID. Only a single-page offset-0 scan
+                    // ending with `has_more: false` proves complete negative absence, while a
+                    // clean non-overlapping same-authority offset-0 -> `has_more: false` traversal
+                    // (single- or multi-window) recovers discovery read-health (`traversal_complete`).
+                    inventory.complete = false;
+                    inventory.traversal_complete =
+                        page_complete && self.sweep.is_some() && !inventory.overlapping_pages;
                     inventory.more = more && inventory.pages < 4;
                     inventory.response.body["has_more"] = json!(!page_complete);
                 } else {
-                    let count = rows.len();
+                    // `assignment_ids(&response)` already rejects intra-page duplicate IDs;
+                    // `seen_ids` additionally tracks every ID across multi-window sweeps.
+                    let mut sweep_overlap = false;
+                    if offset == 0 {
+                        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
+                        for id in &ids {
+                            if !seen_ids.insert(sweep_id_digest(id)) {
+                                sweep_overlap = true;
+                            }
+                        }
+                        self.sweep = (!sweep_overlap).then(|| DiscoverySweep {
+                            origin_observation: observation.clone(),
+                            next_offset: 0,
+                            seen_ids,
+                        });
+                    } else if let Some(sweep) = self.sweep.as_mut()
+                        && sweep.next_offset == offset
+                    {
+                        for id in &ids {
+                            if !sweep.seen_ids.insert(sweep_id_digest(id)) {
+                                sweep_overlap = true;
+                            }
+                        }
+                        if sweep_overlap {
+                            self.sweep = None;
+                        }
+                    } else {
+                        self.sweep = None;
+                    }
                     self.inventory = Some(Inventory {
                         response,
                         ids,
                         sources: [
                             Some(InventorySource {
                                 observation,
+                                started_at: read.flight.started_at,
                                 completed_at: read.flight.completed_at,
-                                rows: 0..count,
+                                rows: 0..rows_len,
                             }),
                             None,
                             None,
@@ -203,13 +313,15 @@ impl JudgeLane {
                         pages: 1,
                         start_offset: offset,
                         offset: next_offset,
-                        complete: page_complete && offset == 0,
-                        overlapping_pages: false,
+                        complete: page_complete && offset == 0 && !sweep_overlap,
+                        traversal_complete: page_complete && self.sweep.is_some() && !sweep_overlap,
+                        overlapping_pages: sweep_overlap,
                         more,
                         usable: true,
                         eligible_candidates: 0,
                         exclusions: Default::default(),
                         excluded_work: Vec::new(),
+                        skipped_ungradable: std::collections::HashSet::new(),
                         target: read.target,
                     });
                 }
@@ -222,13 +334,35 @@ impl JudgeLane {
                     inventory.more = false;
                 }
                 // Bounded and targeted traversals are evidence, not whole-read recovery.
+                // Clean, non-overlapping full offset-0 -> `has_more: false` traversals
+                // (including multi-window >4-page sweeps bound to the original authority &
+                // freshness deadline) recover discovery read-health without asserting atomic
+                // negative absence.
                 if let Some(inventory) = self.inventory.as_ref() {
-                    let mut recovered = inventory.complete && inventory.usable;
+                    let mut sources_current = inventory.usable;
                     for source in inventory.sources.iter().flatten() {
-                        recovered &= services.observation_current(&source.observation)?;
+                        sources_current &= services.observation_current(&source.observation)?;
                     }
-                    if recovered {
+                    if let Some(sweep) = self.sweep.as_ref() {
+                        sources_current &=
+                            services.observation_current(&sweep.origin_observation)?;
+                    }
+                    if !sources_current {
+                        self.sweep = None;
+                    } else if inventory.traversal_complete
+                        && !inventory.overlapping_pages
+                        && self.sweep.is_some()
+                    {
                         services.evaluate_inventory(true)?;
+                        self.sweep = None;
+                    } else if page_complete || has_more.is_none() || rows_empty {
+                        self.sweep = None;
+                    } else if let Some(sweep) = self.sweep.as_mut()
+                        && next_offset > offset
+                    {
+                        sweep.next_offset = next_offset;
+                    } else {
+                        self.sweep = None;
                     }
                 }
                 if let Some(selected) = self.selected.as_ref()
@@ -378,7 +512,7 @@ impl JudgeLane {
                 && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
             {
                 let op_id = op.id;
-                if self.start_inventory(services, Some(Target::Prepared(op)))? {
+                if self.start_inventory(services, Some(Target::Prepared(Box::new(op))))? {
                     services.consume_fresh(op_id, crate::runtime::host::FreshTarget::Prepared);
                     services.start_identity()?;
                 }
@@ -446,6 +580,16 @@ impl JudgeLane {
                 if selection.excluded_work.len() < 32 {
                     selection.excluded_work.push((index, "observation_stale"));
                 }
+            } else if inventory.skipped_ungradable.contains(id) {
+                *selection
+                    .exclusions
+                    .entry("task_context_invalid")
+                    .or_insert(0) += 1;
+                if selection.excluded_work.len() < 32 {
+                    selection
+                        .excluded_work
+                        .push((index, "task_context_invalid"));
+                }
             } else if inventory.target.is_none()
                 && let Some(reason) = services.assignment_blocker(id)?
             {
@@ -485,15 +629,39 @@ impl JudgeLane {
                 .as_ref()
                 .context("inventory source missing")?,
         };
-        let mut complete = inventory.complete && inventory.usable;
+        // Only a single-page offset-0 scan (`pages == 1`) with no overlapping pages is an
+        // atomic server snapshot capable of proving complete negative absence without a cursor.
+        let mut complete = inventory.complete
+            && inventory.usable
+            && inventory.pages == 1
+            && inventory.start_offset == 0
+            && !inventory.overlapping_pages;
         let mut valid_until = source.observation.admit_before_unix;
-        for source in inventory.sources.iter().flatten() {
-            complete &= services.observation_current(&source.observation)?;
-            valid_until = valid_until.min(source.observation.admit_before_unix);
+        let mut observed_at = if candidate.is_none() {
+            source.started_at.min(source.completed_at)
+        } else {
+            source.completed_at
+        };
+        for page_source in inventory.sources.iter().flatten() {
+            complete &= services.observation_current(&page_source.observation)?;
+            valid_until = valid_until.min(page_source.observation.admit_before_unix);
+            // Negative inventory proofs must use the earliest pre-request `started_at`
+            // watermark (before the server sampled the assignment list) so an operation
+            // updated during the HTTP flight or later in the same second can never
+            // falsely appear predated by the inventory scan.
+            if candidate.is_none() {
+                observed_at = observed_at.min(page_source.started_at.min(page_source.completed_at));
+            }
         }
-        services.participation(&source.observation, &json!({"source":"validated_assignment_inventory","observed_at":source.completed_at,
+        let negative_proof = if complete && candidate.is_none() {
+            json!("single_page_request_start")
+        } else {
+            Value::Null
+        };
+        services.participation(&source.observation, &json!({"source":"validated_assignment_inventory","observed_at":observed_at,
             "valid_until":valid_until,
             "completeness":if complete {"complete"} else {"bounded_partial"},
+            "negative_proof":negative_proof,
             "observed_opportunities":count,"eligible_candidates":inventory.eligible_candidates,"exclusions":inventory.exclusions,"locally_judgeable":selected,
             "excluded_work":inventory.excluded_work.iter().map(|(index,reason)|json!({
                 "work_key":inventory.ids[*index],"reason":reason
@@ -518,7 +686,13 @@ impl JudgeLane {
         inventory.excluded_work = excluded_work;
         if candidates.is_empty() {
             if let Some(target) = inventory.target.clone() {
-                let mut complete = inventory.complete && inventory.usable;
+                // Multi-page offset/limit traversal cannot retire a target as absent without a
+                // snapshot cursor; require a single-page complete offset-0 inventory.
+                let mut complete = inventory.complete
+                    && inventory.usable
+                    && inventory.pages == 1
+                    && inventory.start_offset == 0
+                    && !inventory.overlapping_pages;
                 for source in inventory.sources.iter().flatten() {
                     complete &= services.observation_current(&source.observation)?;
                 }
@@ -600,11 +774,30 @@ impl JudgeLane {
                         self.inventory = None;
                         return Ok(());
                     }
-                    let input: Input = serde::Deserialize::deserialize(&op.request)?;
-                    if assignment_matches(&assignment, &input.solver) {
-                        let intent = crate::protocol::GradeIntent::new(
-                            op.payload.as_ref().context("grade payload missing")?,
-                        )?;
+                    let current = if op.strict_epoch == Some(assignment.epoch)
+                        && op.key.eq_ignore_ascii_case(&assignment.id)
+                    {
+                        serde::Deserialize::deserialize(&op.request)
+                            .ok()
+                            .is_some_and(|input: Input| {
+                                assignment_matches(&assignment, &input.solver)
+                            })
+                    } else {
+                        false
+                    };
+                    let matching_intent = if current {
+                        op.payload.as_ref().and_then(|payload| {
+                            crate::protocol::GradeIntent::new_for_assignment(
+                                payload,
+                                &assignment.id,
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(intent) = matching_intent {
                         self.ready = Some(services.emit_ready(
                             intent,
                             binding,
@@ -687,7 +880,17 @@ impl JudgeLane {
             }
             return Ok(());
         }
-        let task = services.task(&selected.assignment)?;
+        let Some(task) = services.task(&selected.assignment)? else {
+            // Local task-construction refusal (e.g., an inherently ungradable oversized
+            // assignment) must not abort Judge or shift inventory indices; record in the
+            // per-pass exclusion set while leaving `ids`/`rows`/`sources` 100% aligned.
+            let bad_id = selected.assignment.id.clone();
+            if let Some(inventory) = self.inventory.as_mut() {
+                inventory.skipped_ungradable.insert(bad_id);
+            }
+            self.selected = None;
+            return Ok(());
+        };
         // Retain the bound input through preflight and pending admission. The
         // generating operation belongs to this slot, not a competing attempt.
         services.begin_model(

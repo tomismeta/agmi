@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           fetch-depth: 1
@@ -75,7 +75,7 @@ jobs:
           mkdir -p "$ctx"
           cp "$OMP_CANARY_BIN" "$ctx/omp"
           cat >"$ctx/Dockerfile" <<'EOF'
-          FROM ubuntu:24.04
+          FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
           RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
               && rm -rf /var/lib/apt/lists/* \
               && useradd --uid 17321 --create-home --shell /bin/sh agmi-canary \

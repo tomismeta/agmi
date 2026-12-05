@@ -195,21 +195,7 @@ fn pending_target_rejects_retargeting_without_replacing_approval() {
 }
 
 fn options<'a>() -> Options<'a> {
-    Options {
-        release: None,
-        binary: None,
-        sha256: None,
-        check: false,
-        dry_run: false,
-        repair: false,
-        stopped: false,
-        migration_only: false,
-        migrate: false,
-        proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
-        expected_release: None,
-    }
+    Options::default()
 }
 
 #[test]
@@ -547,21 +533,7 @@ fn changed_selection_discards_readiness_without_erasing_repair_effects() {
 
 #[test]
 fn readiness_preserves_intervention_but_drops_unbounded_strings() {
-    let options = Options {
-        release: None,
-        binary: None,
-        sha256: None,
-        check: false,
-        dry_run: false,
-        repair: false,
-        stopped: false,
-        migration_only: false,
-        migrate: false,
-        proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
-        expected_release: None,
-    };
+    let options = Options::default();
     let mut result = report(&options, "test");
     let data = json!({"healthy":false,"intervention":{"status":"operator_required",
         "reason":"admission_paused","next_action":"resume","unattended":false,
@@ -1013,19 +985,8 @@ fn manifest_requires_schema_target_digest_and_unique_identity() {
 #[test]
 fn partial_repair_failure_preserves_activation_and_separates_health() {
     let options = Options {
-        release: None,
-        binary: None,
-        sha256: None,
-        check: false,
-        dry_run: false,
         repair: true,
-        stopped: false,
-        migration_only: false,
-        migrate: false,
-        proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
-        expected_release: None,
+        ..Options::default()
     };
     let mut report = report(&options, "test");
     outcome(&mut report, true, "updated", "installer_completed");
@@ -1081,19 +1042,11 @@ async fn explicit_preview_does_not_create_config_or_state() {
     let value = run(
         &config,
         Options {
-            release: None,
             binary: Some(&binary),
             sha256: Some(&digest),
-            check: false,
             dry_run: true,
             repair: true,
-            stopped: false,
-            migration_only: false,
-            migrate: false,
-            proposal: None,
-            expected_token: None,
-            accept_risk_change: None,
-            expected_release: None,
+            ..Options::default()
         },
     )
     .await
@@ -1201,4 +1154,557 @@ fn doctor_readiness_allowlist_covers_all_work_phases_and_static_action_argvs() {
             "child_argv_not_allowlisted"
         );
     }
+}
+
+#[tokio::test]
+async fn drain_before_update_defers_active_answerloop_waits_for_drain_and_respects_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config {
+        state_dir: dir.path().join("state"),
+        ..crate::config::Config::default()
+    };
+    config.network.chain = format!(
+        "test-drain-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    config.network.address = format!("poa1{}", "1".repeat(32));
+    let cred = dir.path().join("key");
+    std::fs::write(&cred, "pk_test_drain_key_12345\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    config.network.credential_file = cred;
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Seed an initialized journal with a `loop_active` operation.
+    let (_lock, mut store) = crate::store::AccountLock::acquire(&config).unwrap();
+    let gate = crate::store::AccountAdmissionGuard::acquire(&config).unwrap();
+    store.set_paused(false, &gate).unwrap();
+    drop(gate);
+    let control = store.control().unwrap();
+    let op = store
+        .seed_operation_for_test(
+            crate::capability::LaneId::Answer,
+            "42:fp",
+            "prepared",
+            &json!({"solver":{"epoch":42}}),
+            control,
+            "rev-1",
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute(
+            "UPDATE operations SET state='loop_active' WHERE id=?1",
+            [op.id],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        probe_active_answerloop_runs(
+            &config_path,
+            tokio::time::Instant::now() + Duration::from_secs(2)
+        )
+        .unwrap(),
+        ActiveRunsProbe::Loaded { active: true, .. }
+    ));
+
+    // 1. Without --drain-seconds or --force, update defers cleanly and drops the fence.
+    let err = drain_before_update(&config_path, &Options::default())
+        .await
+        .err()
+        .expect("expected active answerloop deferral");
+    assert_eq!(
+        err.downcast_ref::<lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "update_deferred_active_answerloop"
+    );
+    let details = lifecycle::update_deferral_details(&err)
+        .expect("deferred update must attach sanitized active run details");
+    assert!(details["active_operation_id"].as_i64().is_some());
+    assert!(
+        !lifecycle::update_drain_active(&config.state_dir),
+        "deferred drain must release its admission fence immediately"
+    );
+
+    // 1b. --stopped also honors drain (leaving stopped still stops a live controller!).
+    let stopped_err = drain_before_update(
+        &config_path,
+        &Options {
+            stopped: true,
+            ..Options::default()
+        },
+    )
+    .await
+    .err()
+    .expect("expected --stopped to honor drain guard");
+    assert_eq!(
+        stopped_err
+            .downcast_ref::<lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "update_deferred_active_answerloop"
+    );
+
+    // 1c. C2: Positive `--drain-seconds 1` that expires while AnswerLoop remains active
+    //     MUST still report `update_deferred_active_answerloop` with run details, NOT
+    //     `update_drain_check_unavailable`!
+    let timeout_err = drain_before_update(
+        &config_path,
+        &Options {
+            drain_seconds: Some(1),
+            ..Options::default()
+        },
+    )
+    .await
+    .err()
+    .expect("expected active run after --drain-seconds 1 to defer update");
+    assert_eq!(
+        timeout_err
+            .downcast_ref::<lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "update_deferred_active_answerloop"
+    );
+    let timeout_details = lifecycle::update_deferral_details(&timeout_err)
+        .expect("timed-out drain must retain known-active run details");
+    assert!(timeout_details["active_operation_id"].as_i64().is_some());
+    assert_eq!(timeout_details["active_info_verified_current"], true);
+
+    // 1d. C2: When final probe was busy (unverified), deferral details MUST NOT label
+    //     last-observed metadata as verified current!
+    let unverified_err = lifecycle::update_deferred_error_with_certainty(
+        Some(crate::store::answerloop::ActiveAnswerLoopSummary {
+            operation_id: op.id,
+            epoch: Some(7),
+            run_deadline_at: Some(1_900_000_000),
+        }),
+        false,
+    );
+    assert!(
+        format!("{unverified_err}").contains("last observed active")
+            && format!("{unverified_err}").contains("unverified"),
+        "C2: unverified deferral message must explicitly qualify certainty: {unverified_err}"
+    );
+    let unverified_details = lifecycle::update_deferral_details(&unverified_err).unwrap();
+    assert_eq!(unverified_details["active_info_verified_current"], false);
+    assert!(unverified_details.get("active_operation_id").is_none());
+    assert_eq!(unverified_details["last_observed_operation_id"], op.id);
+
+    // 1e. L2: First busy probe with NO prior summary MUST say "Could not verify" and still
+    //     emit `active_info_verified_current: false` without claiming any operation ID!
+    let first_busy_err = lifecycle::update_deferred_error_with_certainty(None, false);
+    assert!(
+        format!("{first_busy_err}")
+            .contains("Could not verify whether an AnswerLoop run is active"),
+        "L2: first busy probe must report unable to verify: {first_busy_err}"
+    );
+    let first_busy_details = lifecycle::update_deferral_details(&first_busy_err)
+        .expect("L2: first busy probe must still emit active_info_verified_current: false");
+    assert_eq!(first_busy_details["active_info_verified_current"], false);
+    assert!(first_busy_details.get("active_operation_id").is_none());
+    assert!(
+        first_busy_details
+            .get("last_observed_operation_id")
+            .is_none()
+    );
+
+    // 2. --force bypasses the drain guard immediately.
+    let _ = drain_before_update(
+        &config_path,
+        &Options {
+            force: true,
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3. --drain-seconds publishes the admission fence, waits until active run completes,
+    //    and keeps the fence active until dropped.
+    let db_path = config.state_dir.join("state.sqlite3");
+    let op_id = op.id;
+    let finisher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute(
+            "UPDATE operations SET state='generated' WHERE id=?1",
+            [op_id],
+        )
+        .unwrap();
+    });
+    let (fence, _rem) = drain_before_update(
+        &config_path,
+        &Options {
+            drain_seconds: Some(3),
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+    finisher.await.unwrap();
+    assert!(
+        fence.is_some() && lifecycle::update_drain_active(&config.state_dir),
+        "drain fence must stay active across installer stop handoff"
+    );
+    drop(fence);
+    assert!(
+        !lifecycle::update_drain_active(&config.state_dir),
+        "dropping drain fence must release shared lock cleanly"
+    );
+    assert!(matches!(
+        probe_active_answerloop_runs(
+            &config_path,
+            tokio::time::Instant::now() + Duration::from_secs(2)
+        )
+        .unwrap(),
+        ActiveRunsProbe::Loaded { active: false, .. }
+    ));
+
+    // 3b. Admission already in progress (LaneAdmissionGuard held on Answer):
+    //     drain_before_update must see Busy, wait while the in-flight admission commits a new
+    //     loop_active run and drops the gate, then wait until that run closes cleanly!
+    {
+        let cfg_clone = config.clone();
+        let db_path_race = config.state_dir.join("state.sqlite3");
+        let gate_held = crate::store::LaneAdmissionGuard::try_acquire(
+            &config,
+            crate::capability::LaneId::Answer,
+        )
+        .unwrap();
+        let op_id_race = op.id;
+        let race_driver = std::thread::spawn(move || {
+            let _hold = gate_held;
+            // Hold the Answer admission gate for 250ms while updater starts drain, then commit
+            // an active AnswerLoop run right before releasing the gate, and finish it 250ms later.
+            std::thread::sleep(Duration::from_millis(250));
+            let conn = rusqlite::Connection::open(&db_path_race).unwrap();
+            conn.execute(
+                "UPDATE operations SET state='loop_active' WHERE id=?1",
+                [op_id_race],
+            )
+            .unwrap();
+            drop(_hold);
+            std::thread::sleep(Duration::from_millis(250));
+            conn.execute(
+                "UPDATE operations SET state='generated' WHERE id=?1",
+                [op_id_race],
+            )
+            .unwrap();
+            let _ = cfg_clone;
+        });
+        let started = tokio::time::Instant::now();
+        let (race_fence, _) = drain_before_update(
+            &config_path,
+            &Options {
+                drain_seconds: Some(3),
+                ..Options::default()
+            },
+        )
+        .await
+        .expect("drain must wait through in-flight admission and committed run");
+        let drain_elapsed = started.elapsed();
+        race_driver.join().unwrap();
+        assert!(
+            drain_elapsed >= Duration::from_millis(400),
+            "drain must not return before both admission gate AND committed run finish (elapsed={drain_elapsed:?})"
+        );
+        drop(race_fence);
+    }
+
+    // 3c. Overlapping updaters hold kernel LOCK_SH independently: dropping in EITHER order
+    //     (A-first OR reverse B-first!) keeps the drain lock active until the LAST live updater drops!
+    {
+        let fence_a = lifecycle::acquire_update_drain_fence(&config.state_dir)
+            .unwrap()
+            .unwrap();
+        let fence_b = lifecycle::acquire_update_drain_fence(&config.state_dir)
+            .unwrap()
+            .unwrap();
+        drop(fence_a);
+        assert!(
+            lifecycle::update_drain_active(&config.state_dir),
+            "dropping fence_a first must keep fence_b active"
+        );
+        drop(fence_b);
+        assert!(!lifecycle::update_drain_active(&config.state_dir));
+    }
+    {
+        let fence_a = lifecycle::acquire_update_drain_fence(&config.state_dir)
+            .unwrap()
+            .unwrap();
+        let fence_b = lifecycle::acquire_update_drain_fence(&config.state_dir)
+            .unwrap()
+            .unwrap();
+        drop(fence_b);
+        assert!(
+            lifecycle::update_drain_active(&config.state_dir),
+            "dropping newer fence_b first (reverse order) must keep fence_a active"
+        );
+        drop(fence_a);
+        assert!(!lifecycle::update_drain_active(&config.state_dir));
+    }
+
+    // 3d. Fence acquisition failure (unwritable state_dir without lockfile) fails closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_file(config.state_dir.join(".update-drain.lock"));
+        let orig_mode = std::fs::metadata(&config.state_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let fence_err = drain_before_update(&config_path, &Options::default())
+            .await
+            .err();
+        std::fs::set_permissions(
+            &config.state_dir,
+            std::fs::Permissions::from_mode(orig_mode),
+        )
+        .unwrap();
+        let err = fence_err.expect("unwritable state_dir must fail closed on drain lock creation");
+        assert_eq!(
+            err.downcast_ref::<lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "update_drain_check_unavailable"
+        );
+    }
+
+    // 3e. Verified pre-AnswerLoop format-4 journal passes drain without --force (published upgrade path!),
+    //     while hybrid format-4 (with AnswerLoop tables) OR contradictory format-4 (stray `loop_active` row)
+    //     still fails closed!
+    {
+        let conn = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute("UPDATE control SET version = 4 WHERE singleton = 1", [])
+            .unwrap();
+    }
+    assert!(
+        probe_active_answerloop_runs(
+            &config_path,
+            tokio::time::Instant::now() + Duration::from_secs(2)
+        )
+        .is_err(),
+        "hybrid format-4 journal with AnswerLoop tables must still fail closed"
+    );
+    {
+        let conn = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE answerloop_material;
+             DROP TABLE answerloop_slot;
+             DROP TABLE answerloop_run;",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE operations SET state='loop_active' WHERE id=?1",
+            [op.id],
+        )
+        .unwrap();
+    }
+    assert!(
+        probe_active_answerloop_runs(
+            &config_path,
+            tokio::time::Instant::now() + Duration::from_secs(2)
+        )
+        .is_err(),
+        "contradictory format-4 journal with stray loop_active operation must fail closed"
+    );
+    {
+        let conn = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute(
+            "UPDATE operations SET state='generated' WHERE id=?1",
+            [op.id],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        probe_active_answerloop_runs(
+            &config_path,
+            tokio::time::Instant::now() + Duration::from_secs(2)
+        )
+        .unwrap(),
+        ActiveRunsProbe::Loaded { active: false, .. }
+    ));
+    let (_fmt4_fence, _) = drain_before_update(&config_path, &Options::default())
+        .await
+        .expect("verified format-4 journal must pass drain without --force");
+
+    // 4. Unreadable/corrupt config fails closed with update_drain_check_unavailable instead of failing open!
+    let bad_cfg = dir.path().join("bad-config.toml");
+    std::fs::write(&bad_cfg, "not valid toml = [[[\n").unwrap();
+    let probe_err = drain_before_update(&bad_cfg, &Options::default())
+        .await
+        .err()
+        .expect("corrupt config must fail closed");
+    assert_eq!(
+        probe_err
+            .downcast_ref::<lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "update_drain_check_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn plain_pinned_recovery_handles_format6_and_marker_only_without_force() {
+    let setup = |dir: &std::path::Path, suffix: &str| {
+        let mut config = crate::config::Config {
+            state_dir: dir.join("state"),
+            ..crate::config::Config::default()
+        };
+        config.network.chain = format!(
+            "test-h6-{suffix}-{}",
+            dir.file_name().unwrap().to_string_lossy().replace('.', "")
+        );
+        config.network.address = format!("poa1{}", "1".repeat(32));
+        let cred = dir.join("key");
+        std::fs::write(&cred, "pk_test_h6_key_12345\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        config.network.credential_file = cred;
+        let (_lock, store) = crate::store::AccountLock::acquire(&config).unwrap();
+        drop(store);
+        config
+    };
+
+    // 1. Format-5 journal + MarkerOnly (`schema_version = 2`) config:
+    //    BOTH plain pinned recovery (`allow_pinned_handoff = true`) AND ordinary drain
+    //    (`allow_pinned_handoff = false`) MUST parse the marker-bearing config cleanly
+    //    WITHOUT `--force`, AND still defer if an AnswerLoop run is actually active!
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path(), "marker");
+    let marker_cfg = dir.path().join("marker-config.toml");
+    let raw_toml = format!("schema_version = 2\n{}", toml::to_string(&config).unwrap());
+    std::fs::write(&marker_cfg, &raw_toml).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&marker_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let inspected_marker =
+        crate::store::migration::inspect_current_format_config_for_handoff_with_timeout(
+            &marker_cfg,
+            Duration::from_secs(5),
+        )
+        .expect("inspect_current_format_config_for_handoff_with_timeout failed");
+    assert!(inspected_marker.is_some());
+    let (_fence_pinned, _) = drain_before_update_with_handoff(
+        &marker_cfg,
+        &Options::default(),
+        true,
+    )
+    .await
+    .expect("H6: pinned recovery drain on format-5 MarkerOnly config must succeed without --force");
+    let (_fence_plain, _) = drain_before_update(&marker_cfg, &Options::default())
+        .await
+        .expect("H6: ordinary drain on format-5 MarkerOnly config must succeed without --force");
+    // Now seed an active `loop_active` run on the MarkerOnly format-5 journal and verify
+    // pinned recovery still detects and defers it cleanly (no silent bypass!):
+    {
+        let (_lock, mut store) = crate::store::AccountLock::acquire(&config).unwrap();
+        let gate = crate::store::AccountAdmissionGuard::acquire(&config).unwrap();
+        store.set_paused(false, &gate).unwrap();
+        drop(gate);
+        let control = store.control().unwrap();
+        let op = store
+            .seed_operation_for_test(
+                crate::capability::LaneId::Answer,
+                "43:marker",
+                "prepared",
+                &json!({"solver":{"epoch":43}}),
+                control,
+                "rev-marker",
+            )
+            .unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute(
+            "UPDATE operations SET state='loop_active' WHERE id=?1",
+            [op.id],
+        )
+        .unwrap();
+    }
+    let active_err = drain_before_update_with_handoff(&marker_cfg, &Options::default(), true)
+        .await
+        .err()
+        .expect("H6: MarkerOnly format-5 journal with active AnswerLoop must still defer");
+    assert_eq!(
+        active_err
+            .downcast_ref::<lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "update_deferred_active_answerloop"
+    );
+
+    // 2. Format-6 (future) journal + unknown future TOML key:
+    //    Plain pinned recovery (`allow_pinned_handoff = true`) MUST inspect `control.version`
+    //    first, skip local AnswerLoop draining cleanly WITHOUT `--force`, AND preserve the
+    //    operator's `--drain-seconds` budget for the pinned target executable!
+    let fut_dir = tempfile::tempdir().unwrap();
+    let fut_config = setup(fut_dir.path(), "future");
+    {
+        let conn = rusqlite::Connection::open(fut_config.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute("UPDATE control SET version=6 WHERE singleton=1", [])
+            .unwrap();
+    }
+    let fut_cfg_path = fut_dir.path().join("future-config.toml");
+    let fut_toml = format!(
+        "future_unknown_field = \"v6\"\n{}",
+        toml::to_string(&fut_config).unwrap()
+    );
+    std::fs::write(&fut_cfg_path, &fut_toml).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fut_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (fut_fence, rem_secs) = drain_before_update_with_handoff(
+        &fut_cfg_path,
+        &Options {
+            drain_seconds: Some(45),
+            ..Options::default()
+        },
+        true,
+    )
+    .await
+    .expect("H6: plain pinned recovery on format-6 journal with future TOML keys must hand off cleanly without --force");
+    assert!(
+        fut_fence.is_none(),
+        "H6: format-6 pinned handoff skips local drain fence cleanly"
+    );
+    assert_eq!(
+        rem_secs,
+        Some(45),
+        "H6: format-6 pinned handoff must forward full operator --drain-seconds budget to pinned target"
+    );
+    // Without a pending pinned transaction, unsupported format-6 + unknown TOML key still fails closed:
+    let non_pending_err = drain_before_update(&fut_cfg_path, &Options::default())
+        .await
+        .err()
+        .expect("non-pending drain on format-6 journal with unknown key must fail closed");
+    assert_eq!(
+        non_pending_err
+            .downcast_ref::<lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "update_drain_check_unavailable"
+    );
 }

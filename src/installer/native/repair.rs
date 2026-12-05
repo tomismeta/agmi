@@ -180,7 +180,7 @@ pub(super) fn verified_pinned_executable(
     Ok(executable)
 }
 
-pub(in super::super) fn pending_update_target(config_path: &Path) -> Result<Option<String>> {
+pub(in super::super) fn pending_update_state(config_path: &Path) -> Result<Option<(String, bool)>> {
     let Some(root) = managed_root(config_path)? else {
         return Ok(None);
     };
@@ -189,7 +189,16 @@ pub(in super::super) fn pending_update_target(config_path: &Path) -> Result<Opti
     };
     let selected = fs::read_link(root.join("current"))?;
     verified_pinned_executable(&root, config_path, &record, &selected, None)?;
-    Ok(Some(record.header.target))
+    // Both `prepared` and `quiescing` are persisted BEFORE verified controller stop.
+    let requires_drain = matches!(
+        record.payload["phase"].as_str(),
+        Some("prepared" | "quiescing")
+    );
+    Ok(Some((record.header.target, requires_drain)))
+}
+
+pub(in super::super) fn pending_update_target(config_path: &Path) -> Result<Option<String>> {
+    Ok(pending_update_state(config_path)?.map(|(target, _)| target))
 }
 
 pub(super) fn selected_runtime_executable(root: &Path, selected: &Path) -> Result<File> {
@@ -535,6 +544,9 @@ impl Installation {
         let result = (|| {
             checkpoint()?;
             if intent.runtime == "active" {
+                let _stop_exclusion = self.acquire_stop_exclusion().inspect_err(|_| {
+                    failure = Some("repair_runtime_unavailable");
+                })?;
                 stop_attempted = true;
                 restoration["manager_action"] = json!("runtime_stop_attempted");
                 failure = Some("repair_runtime_stop_failed");

@@ -13,8 +13,9 @@ struct UncertainRow {
 }
 
 fn visit_uncertain(db: &Connection, mut visit: impl FnMut(UncertainRow)) -> Result<()> {
+    let historical_answers = historical_answers_sql();
     let mut statement = db.prepare(&format!(
-        "WITH historical AS ({HISTORICAL_ANSWERS})
+        "WITH historical AS ({historical_answers})
          SELECT o.id,o.kind,o.state='dispatching',COALESCE(e.blocked_since,o.created_at),h.accepted_answer_id
          FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
          LEFT JOIN historical h ON h.operation_id=o.id
@@ -364,7 +365,7 @@ pub(super) fn risk_decision_with(
     }
     let policy = config.participation(op.kind);
     let answer = &config.capabilities.answer.participation;
-    let epoch = op.request["solver"]["epoch"].as_u64();
+    let epoch = op.strict_epoch;
     let retry_of: Option<i64> = db
         .query_row(
             "SELECT retry_of FROM operation_links WHERE operation_id=?1",
@@ -765,6 +766,7 @@ mod tests {
             key: "9:2".into(),
             state: "prepared".into(),
             request: json!({"solver":{"epoch":9}}),
+            strict_epoch: Some(9),
             result: None,
             payload: None,
             job_id: None,

@@ -285,7 +285,7 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
              api_key="agmi-loopback-fixture", expected_account_id="acct_fixture",
              config_yaml=None, responses_mode="plain", http_status=200, fail_model=None,
              verify_fallback_without_overlay=False, large=False, stall=False, cancel=False,
-             omp_env=None, extra_env=None, wrap_stderr=False):
+             omp_env=None, extra_env=None, wrap_stderr=False, compat_thinking_format="openai"):
     root.mkdir(mode=0o700)
     root.chmod(0o700)
     fixture = Fixture(agmi, root)
@@ -321,6 +321,8 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
         }
         if thinking is not None:
             primary_model["thinking"] = thinking
+        if api == "openai-completions" and compat_thinking_format is not None:
+            primary_model["compat"] = {"thinkingFormat": compat_thinking_format}
         models_list = [primary_model] + list(extra_models or [])
         models_cfg = {
             "providers": {
@@ -486,7 +488,12 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
                         or (call.get("reasoning") or {}).get("effort") == effort
                     ), call
                 else:
-                    assert call.get("reasoning_effort") in (None, "none", "off"), call
+                    allowed_off = (
+                        (None, "none", "off")
+                        if compat_thinking_format is not None
+                        else (None, "none", "off", "low")
+                    )
+                    assert call.get("reasoning_effort") in allowed_off, call
             elif api in ("openai-responses", "openai-codex-responses"):
                 assert req_path in ("/v1/responses", "/codex/responses", "/v1/codex/responses"), req_path
                 assert hdrs.get("authorization") == f"Bearer {api_key}", "missing synthetic bearer auth"
@@ -818,6 +825,22 @@ def main():
             "reasoning-off-on-reasoning-model", "captured", "completed", "captured",
             api="google-generative-ai", model_id="m-gem-off", effort="off",
             thinking={"efforts": ["low", "medium", "high"], "mode": "google-level"},
+        )
+        # Reasoning "off" on an unverified custom openai-completions reasoning model must
+        # use forceReasoningOff without disableReasoning so omp sends 1 call (0 probes).
+        check(
+            "reasoning-off-unverified-openai-no-probe", "captured", "completed", "captured",
+            api="openai-completions", model_id="m-chat-off-unverified", effort="off",
+            thinking={"efforts": ["low", "medium", "high"], "mode": "effort"},
+            compat_thinking_format=None,
+        )
+        # Reasoning enabled ("high") on an unverified custom openai-completions model must
+        # fail closed in Phase 1 (0 provider calls) rather than firing multi-call thinking probes (H3).
+        check(
+            "reasoning-enabled-unverified-openai-refusal", "native_api_unsupported", "not_started", "not_started",
+            api="openai-completions", model_id="m-chat-high-unverified", effort="high",
+            thinking={"efforts": ["low", "medium", "high"], "mode": "effort", "dialectUnverified": True},
+            compat_thinking_format=None,
         )
         # Phase 1 refusals (0 HTTP calls, inference_spawned_at is None)
         non_chat_model = discover_non_chat_model(omp, root)

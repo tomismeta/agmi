@@ -1,6 +1,202 @@
 //! Operator recovery inspection, refusal handling, and paged operation listing.
 use super::*;
 
+/// Hard ceiling on operations acknowledged in a single `recover ack --bucket` batch.
+pub const MAX_BULK_ACK_BATCH: usize = 500;
+const MAX_DURATION_SECONDS: u64 = 3_650 * 86_400;
+const MAX_PRELAUNCH_STORMS: usize = 10;
+const PRELAUNCH_STORM_MIN_ATTEMPTS: u64 = 5;
+const PRELAUNCH_STORM_WINDOW_SECONDS: i64 = 86_400;
+
+/// Parse a strict positive human duration string such as `30s`, `15m`, `6h`, `7d`, or bare seconds.
+pub fn parse_human_duration_seconds(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "invalid duration; expected positive integer with optional s/m/h/d suffix (e.g. 30m, 6h, 7d)"
+        );
+    }
+    let last = trimmed.as_bytes()[trimmed.len() - 1];
+    let (digits, mult) = match last {
+        b's' | b'S' => (&trimmed[..trimmed.len() - 1], 1u64),
+        b'm' | b'M' => (&trimmed[..trimmed.len() - 1], 60u64),
+        b'h' | b'H' => (&trimmed[..trimmed.len() - 1], 3_600u64),
+        b'd' | b'D' => (&trimmed[..trimmed.len() - 1], 86_400u64),
+        b'0'..=b'9' => (trimmed, 1u64),
+        _ => bail!(
+            "invalid duration; expected positive integer with optional s/m/h/d suffix (e.g. 30m, 6h, 7d)"
+        ),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "invalid duration; expected positive integer with optional s/m/h/d suffix (e.g. 30m, 6h, 7d)"
+        );
+    }
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid duration; numeric value exceeds supported range"))?;
+    if count == 0 {
+        bail!("invalid duration; value must be at least 1 second");
+    }
+    let secs = count
+        .checked_mul(mult)
+        .filter(|total| *total <= MAX_DURATION_SECONDS)
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid duration; exceeds maximum supported lookback (3650d)")
+        })?;
+    Ok(secs)
+}
+
+/// Parse `--since` against the current wall-clock Unix timestamp.
+pub fn parse_since_timestamp_now(raw: &str) -> Result<i64> {
+    parse_since_timestamp(raw, now())
+}
+
+/// Parse `--since` accepting either a relative lookback duration with unit (`30m`, `6h`, `7d`, `3600s`)
+/// or an explicit non-negative Unix timestamp in seconds.
+pub fn parse_since_timestamp(raw: &str, reference_now: i64) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "invalid --since value; expected Unix timestamp seconds or lookback duration (e.g. 30m, 6h, 7d)"
+        );
+    }
+    let last = trimmed.as_bytes()[trimmed.len() - 1];
+    if last.is_ascii_alphabetic() {
+        let secs = parse_human_duration_seconds(trimmed)?;
+        let delta = i64::try_from(secs).unwrap_or(i64::MAX);
+        return Ok(reference_now.saturating_sub(delta).max(0));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "invalid --since value; expected Unix timestamp seconds or lookback duration (e.g. 30m, 6h, 7d)"
+        );
+    }
+    let ts: i64 = trimmed.parse().map_err(|_| {
+        anyhow::anyhow!("invalid --since Unix timestamp; value exceeds supported range")
+    })?;
+    Ok(ts)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OperationsFilter<'a> {
+    pub kind: Option<LaneId>,
+    pub state: Option<&'a str>,
+    pub epoch: Option<u64>,
+    pub since: Option<i64>,
+    pub unacknowledged: bool,
+    pub before: Option<i64>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TriageFilter {
+    pub lane: Option<LaneId>,
+    pub epoch: Option<u64>,
+    pub unacknowledged: bool,
+}
+
+pub(super) fn parse_lane_id(raw: &str) -> Option<LaneId> {
+    LaneId::ALL.into_iter().find(|lane| lane.as_str() == raw)
+}
+
+fn safe_native_reason_code(value: &Value) -> Option<&'static str> {
+    serde_json::from_value::<crate::solver::contract::NativeReasonCode>(value.clone())
+        .ok()
+        .map(crate::solver::contract::NativeReasonCode::as_str)
+}
+
+/// Closed allowlist for `operation_evidence.evidence` (`error_category` / `reason`)
+/// so unrecognized or corrupted journal text can never leak onto public diagnostic views.
+fn safe_operation_evidence_label(raw: &str) -> &'static str {
+    match raw {
+        "queued" => "queued",
+        "included" => "included",
+        "proven_not_accepted" => "proven_not_accepted",
+        "bound_job_expired" => "bound_job_expired",
+        "completed" => "completed",
+        "transport_unknown" => "transport_unknown",
+        "unknown" => "unknown",
+        "rejected" => "rejected",
+        "refused" => "refused",
+        "policy_refusal" => "policy_refusal",
+        "pre_enqueue_refusal" => "pre_enqueue_refusal",
+        "rate_limited" => "rate_limited",
+        "not_found" => "not_found",
+        "service_unavailable" => "service_unavailable",
+        "bad_gateway" => "bad_gateway",
+        "gateway_timeout" => "gateway_timeout",
+        "upstream_error" => "upstream_error",
+        "upstream_rejected" => "upstream_rejected",
+        "authentication_rejected" => "authentication_rejected",
+        "permission_denied" => "permission_denied",
+        "endpoint_halted" => "endpoint_halted",
+        "redirect_refused" => "redirect_refused",
+        "request_timeout" => "request_timeout",
+        "request_rejected" => "request_rejected",
+        "gone" => "gone",
+        "timeout" => "timeout",
+        "connect" => "connect",
+        "request" => "request",
+        "body_interrupted" => "body_interrupted",
+        "response_too_large" => "response_too_large",
+        "invalid_json" => "invalid_json",
+        "credential_echo_redacted" => "credential_echo_redacted",
+        "http_status" => "http_status",
+        crate::protocol::BOUND_JOB_EXPIRY_CONFLICT => crate::protocol::BOUND_JOB_EXPIRY_CONFLICT,
+        _ => "unrecognized_reason",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BulkAckChangeWitness {
+    database_id: String,
+    journal_device: Option<u64>,
+    journal_inode: Option<u64>,
+    dispatch_sequence: i64,
+    control_generation: i64,
+    paused: bool,
+    max_operation_id: Option<i64>,
+    max_event_id: Option<i64>,
+    routing_profile_digest: Option<String>,
+    runtime_policy_digest: Option<String>,
+    lane_participation_digest: Option<String>,
+    lane_observations_digest: String,
+    judge_observed_at: Option<i64>,
+    judge_valid_until: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+struct PlannedAckCandidate {
+    id: i64,
+    kind: LaneId,
+    work_key: String,
+    epoch: Option<u64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+/// Read-only preselected bulk-ack plan bound to verified journal file identity, an
+/// independent SQLite `PRAGMA data_version` change observer, and an O(1) change witness
+/// covering all eligibility inputs so writer-locked apply performs strictly O(<= 500) PK checks.
+pub struct BulkAckPlan {
+    candidates: Vec<PlannedAckCandidate>,
+    truncated: bool,
+    has_judge_candidates: bool,
+    witness: BulkAckChangeWitness,
+    observer: Store,
+    observer_data_version: i64,
+}
+
+struct AckCandidate {
+    id: i64,
+    kind: LaneId,
+    work_key: String,
+    epoch: Option<u64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
 pub fn recovery_refusal(config_path: &Path, operation: i64, apply: Option<&str>) -> Result<Value> {
     let _configuration = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load_metadata(config_path)?;
@@ -124,6 +320,19 @@ pub(crate) fn doctor_repairs(config_path: &Path, apply: Option<&Value>) -> Resul
 pub(crate) fn skipped_doctor_repair(preview: &Value, reason: &str) -> Value {
     json!({"operation_id":preview["operation_id"],"kind":preview["kind"],
         "classification":preview["classification"],"eligible":false,"applied":false,"reason":reason})
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SimulationSelectionOverrides<'a> {
+    pub(crate) user_guidance: Option<&'a str>,
+    pub(crate) rubric: Option<&'a str>,
+    pub(crate) sharpen_guidance: Option<&'a str>,
+    pub(crate) select_guidance: Option<&'a str>,
+    pub(crate) default_rubric: Option<&'a str>,
+    pub(crate) default_rubric_unavailable: bool,
+    pub(crate) default_sharpen_guidance: Option<&'a str>,
+    pub(crate) default_sharpen_unavailable: bool,
+    pub(crate) require_submitted: bool,
 }
 
 impl Store {
@@ -267,6 +476,290 @@ impl Store {
         Ok(out)
     }
 
+    /// Select the canonical historical Answer operation for a given epoch (read-only),
+    /// aligning tier 0 with `HistoricalPayloadStatus::ConfirmedSubmitted` (including bound
+    /// `rejected`/`refused`/`expired` answers with captured payloads) and matching Rust
+    /// `str::trim()` non-blank validation so whitespace-only rows never mask a valid baseline.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn canonical_answer_operation_for_epoch(&self, epoch: u64) -> Result<Option<i64>> {
+        self.canonical_answer_operation_for_epoch_with_overrides(
+            epoch,
+            SimulationSelectionOverrides::default(),
+        )
+    }
+
+    /// Returns true if any answer operation in `start_epoch..=end_epoch` might reconstruct
+    /// via the non-AnswerLoop native path (needing configured/bundled rubric & sharpen fallbacks).
+    pub(crate) fn epoch_range_has_native_answer_candidate(
+        &self,
+        start_epoch: u64,
+        end_epoch: u64,
+    ) -> Result<bool> {
+        let start = i64::try_from(start_epoch).unwrap_or(i64::MAX);
+        let end = i64::try_from(end_epoch).unwrap_or(i64::MAX);
+        let strict_ep = sql_strict_solver_epoch_expr("o.request");
+        let has_al = self.has_table("answerloop_run")?;
+        let sql = if has_al {
+            format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM operations o
+                    WHERE o.kind='answer'
+                      AND {strict_ep} BETWEEN ?1 AND ?2
+                      AND NOT EXISTS(SELECT 1 FROM answerloop_run r WHERE r.operation_id=o.id)
+                 )"
+            )
+        } else {
+            format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM operations o
+                    WHERE o.kind='answer'
+                      AND {strict_ep} BETWEEN ?1 AND ?2
+                 )"
+            )
+        };
+        Ok(self.db.query_row(&sql, params![start, end], |r| r.get(0))?)
+    }
+
+    pub(crate) fn canonical_answer_operation_for_epoch_with_overrides(
+        &self,
+        epoch: u64,
+        overrides: SimulationSelectionOverrides<'_>,
+    ) -> Result<Option<i64>> {
+        let ep = i64::try_from(epoch).map_err(|_| {
+            anyhow::anyhow!("epoch {epoch} exceeds supported range (max {})", i64::MAX)
+        })?;
+        let strict_epoch = sql_strict_solver_epoch_expr("request");
+        let has_answerloop_tables =
+            self.has_table("answerloop_run")? && self.has_table("answerloop_material")?;
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT id
+             FROM operations
+             WHERE kind='answer'
+               AND {strict_epoch}=?1
+               AND json_type(CASE WHEN json_valid(request) THEN request ELSE '{{}}' END,'$.solver.words')='array'
+             ORDER BY id DESC"
+        ))?;
+        let mut best: Option<(u8, i64)> = None;
+        let mut rows = stmt.query([ep])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let Ok(Some(op)) = self.operation(id) else {
+                continue;
+            };
+            let submitted_answer = op
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("answer"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let has_usable_answer = submitted_answer.is_some();
+            let confirmed_submitted_state =
+                matches!(
+                    op.state.as_str(),
+                    "final" | "completed" | "confirmed" | "included_pending" | "queued"
+                ) || (matches!(op.state.as_str(), "rejected" | "refused" | "expired")
+                    && (op.job_id.is_some() || op.txid.is_some()));
+            if overrides.require_submitted && !(has_usable_answer && confirmed_submitted_state) {
+                continue;
+            }
+            let Ok(origin_id) = self.payload_origin_operation_id(id) else {
+                continue;
+            };
+            let origin_op = if origin_id == id {
+                None
+            } else {
+                let Ok(Some(origin)) = self.operation(origin_id) else {
+                    continue;
+                };
+                Some(origin)
+            };
+            let is_answerloop_origin = has_answerloop_tables
+                && Self::is_answerloop_operation_in(&self.db, origin_id).unwrap_or(false);
+            let effective_guidance: Option<(String, String, String, String)> =
+                if is_answerloop_origin {
+                    if !matches!(self.answerloop_run(origin_id), Ok(Some(_))) {
+                        continue;
+                    }
+                    let Ok(mats) = self.answerloop_materials_by_role(origin_id) else {
+                        continue;
+                    };
+                    let core = mats
+                        .get("guidance_core")
+                        .and_then(|v| v.as_deref())
+                        .filter(|s| !s.trim().is_empty());
+                    let role_ok = |role: &str, overridden: bool| {
+                        overridden || matches!(mats.get(role), Some(Some(_)))
+                    };
+                    let user = overrides
+                        .user_guidance
+                        .or_else(|| mats.get("guidance_user").and_then(|v| v.as_deref()));
+                    let rubric = overrides
+                        .rubric
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            mats.get("rubric")
+                                .and_then(|v| v.as_deref())
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    let sharpen = overrides
+                        .sharpen_guidance
+                        .or_else(|| mats.get("guidance_sharpen").and_then(|v| v.as_deref()));
+                    if let (Some(core), Some(user), Some(rubric), Some(sharpen)) =
+                        (core, user, rubric, sharpen)
+                        && role_ok("guidance_select", overrides.select_guidance.is_some())
+                    {
+                        Some((
+                            core.to_owned(),
+                            user.to_owned(),
+                            rubric.to_owned(),
+                            sharpen.to_owned(),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    let core = origin_op
+                        .as_ref()
+                        .and_then(|origin| {
+                            origin.request["solver"]
+                                .get("core_guidance")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            op.request["solver"]
+                                .get("core_guidance")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    let user = overrides.user_guidance.unwrap_or_else(|| {
+                        origin_op
+                            .as_ref()
+                            .and_then(|origin| {
+                                origin.request["solver"]
+                                    .get("guidance")
+                                    .and_then(Value::as_str)
+                            })
+                            .or_else(|| {
+                                op.request["solver"].get("guidance").and_then(Value::as_str)
+                            })
+                            .unwrap_or("")
+                    });
+                    if (overrides.rubric.is_none() && overrides.default_rubric_unavailable)
+                        || (overrides.sharpen_guidance.is_none()
+                            && overrides.default_sharpen_unavailable)
+                    {
+                        None
+                    } else {
+                        let rubric = overrides
+                            .rubric
+                            .or(overrides.default_rubric)
+                            .unwrap_or(crate::answerloop::BUNDLED_RUBRIC);
+                        let sharpen = overrides
+                            .sharpen_guidance
+                            .or(overrides.default_sharpen_guidance)
+                            .unwrap_or(crate::answerloop::BUNDLED_SHARPEN_GUIDANCE);
+                        core.map(|c| {
+                            (
+                                c.to_owned(),
+                                user.to_owned(),
+                                rubric.to_owned(),
+                                sharpen.to_owned(),
+                            )
+                        })
+                    }
+                };
+            let Some((
+                effective_core_guidance,
+                effective_user_guidance,
+                effective_rubric,
+                effective_sharpen_guidance,
+            )) = effective_guidance
+            else {
+                continue;
+            };
+            let solver_val = &op.request["solver"];
+            let words: Option<Vec<String>> = solver_val["words"]
+                .as_array()
+                .and_then(|arr| arr.iter().map(|v| v.as_str().map(str::to_owned)).collect());
+            let history: Option<Vec<String>> = match solver_val.get("history") {
+                None | Some(Value::Null) => Some(Vec::new()),
+                Some(Value::Array(arr)) => {
+                    arr.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+                }
+                Some(_) => None,
+            };
+            let (Some(min_chars), Some(max_chars), Some(words), Some(history)) = (
+                solver_val["min_chars"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok()),
+                solver_val["max_chars"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok()),
+                words,
+                history,
+            ) else {
+                continue;
+            };
+            let task_eligible = if overrides.require_submitted {
+                submitted_answer.is_some_and(|incumbent| {
+                    crate::solver::contract::SharpenTask::new(crate::solver::SharpenRequest {
+                        id: "x".repeat(256),
+                        epoch,
+                        words,
+                        min_chars,
+                        max_chars,
+                        history,
+                        incumbent_draft: incumbent.to_owned(),
+                        round: 1,
+                        rubric: effective_rubric,
+                        guidance: effective_user_guidance,
+                        core_guidance: effective_core_guidance,
+                        sharpen_guidance: effective_sharpen_guidance,
+                    })
+                    .is_ok()
+                })
+            } else {
+                crate::solver::contract::AnswerTask::new_answerloop_pitch(
+                    crate::solver::SolverRequest {
+                        id: "x".repeat(256),
+                        kind: LaneId::Answer,
+                        epoch,
+                        words,
+                        min_chars,
+                        max_chars,
+                        assignment: None,
+                        candidate: None,
+                        history,
+                        guidance: effective_user_guidance,
+                        core_guidance: effective_core_guidance,
+                        candidate_author: None,
+                        author_history: None,
+                    },
+                )
+                .is_ok()
+            };
+            if !task_eligible {
+                continue;
+            }
+            let tier = if has_usable_answer && confirmed_submitted_state {
+                0
+            } else if has_usable_answer {
+                1
+            } else {
+                2
+            };
+            if best.is_none_or(|(best_tier, _)| tier < best_tier) {
+                best = Some((tier, id));
+                if tier == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(best.map(|(_, id)| id))
+    }
+
+    #[cfg(test)]
     pub(crate) fn operations_list(
         &self,
         config: &Config,
@@ -275,7 +768,51 @@ impl Store {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Value> {
+        self.operations_list_filtered(config, kind, state, None, before, limit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn operations_list_filtered(
+        &self,
+        config: &Config,
+        kind: Option<LaneId>,
+        state: Option<&str>,
+        epoch: Option<u64>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        self.operations_list_query(
+            config,
+            OperationsFilter {
+                kind,
+                state,
+                epoch,
+                since: None,
+                unacknowledged: false,
+                before,
+                limit,
+            },
+        )
+    }
+
+    pub(crate) fn operations_list_query(
+        &self,
+        config: &Config,
+        filter: OperationsFilter<'_>,
+    ) -> Result<Value> {
+        let OperationsFilter {
+            kind,
+            state,
+            epoch,
+            since,
+            unacknowledged,
+            before,
+            limit,
+        } = filter;
         validate_page(before, limit)?;
+        if since.is_some_and(|ts| ts < 0) {
+            bail!("invalid --since timestamp; must be non-negative");
+        }
         if state.is_some_and(|state| {
             state.is_empty()
                 || state.len() > 64
@@ -294,16 +831,18 @@ impl Store {
         } else {
             ("NULL,0", "")
         };
-        let (evidence_columns, evidence_join, model_column) =
-            if self.has_table("operation_evidence")? {
-                (
-                    "e.blocked_since,e.model_deadline,e.http_deadline",
-                    "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
-                    "e.model_attempt",
-                )
-            } else {
-                ("NULL,NULL,NULL", "", "NULL")
-            };
+        let (evidence_columns, evidence_join, model_column, ack_expr) = if self
+            .has_table("operation_evidence")?
+        {
+            (
+                "e.blocked_since,e.model_deadline,e.http_deadline",
+                "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
+                "e.model_attempt",
+                "CASE WHEN e.policy IS NOT NULL AND json_valid(e.policy) AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END)='object' AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END) GROUP BY key HAVING COUNT(*)>1) AND (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END) WHERE key='operator_acknowledged_at')=1 AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at')='integer' AND typeof(json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at'))='integer' THEN json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at') ELSE NULL END",
+            )
+        } else {
+            ("NULL,NULL,NULL", "", "NULL", "NULL")
+        };
         let (timing_column, timing_join) = if self.has_table("operation_timing")? {
             (
                 "t.retry_not_before",
@@ -312,30 +851,58 @@ impl Store {
         } else {
             ("NULL", "")
         };
+        let epoch_i64 = match epoch {
+            Some(ep) => Some(i64::try_from(ep).map_err(|_| {
+                anyhow::anyhow!(
+                    "epoch filter {ep} exceeds supported range (max {})",
+                    i64::MAX
+                )
+            })?),
+            None => None,
+        };
+        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
         let mut statement = self.db.prepare(&format!(
             "SELECT o.id,o.kind,o.state,
-                CASE WHEN json_type(o.request,'$.solver.epoch')='integer'
-                     AND json_extract(o.request,'$.solver.epoch')>=0
-                     THEN json_extract(o.request,'$.solver.epoch') END,
+                {strict_epoch},
                 o.created_at,o.updated_at,o.next_at,o.generation,
-                o.job_id IS NOT NULL,o.txid IS NOT NULL,{link_columns},{evidence_columns},{timing_column},{model_column}
+                o.job_id IS NOT NULL,o.txid IS NOT NULL,{link_columns},{evidence_columns},{timing_column},{model_column},({ack_expr})
             FROM operations o {link_join} {evidence_join} {timing_join}
             WHERE (?1 IS NULL OR o.kind=?1) AND (?2 IS NULL OR o.state=?2)
-                AND (?3 IS NULL OR o.id<?3) ORDER BY o.id DESC LIMIT ?4",
+                AND (?3 IS NULL OR o.id<?3)
+                AND (?5 IS NULL OR {strict_epoch}=?5)
+                AND (?6 IS NULL OR o.created_at>=?6)
+                AND (?7 = 0 OR ({ack_expr}) IS NULL)
+            ORDER BY o.id DESC LIMIT ?4",
         ))?;
         let rows = statement.query_map(
-            params![kind.map(|k| k.as_str()),state,before,(limit+1) as i64],
-            |r| Ok((json!({
-                "operation_id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,
-                "state":r.get::<_,String>(2)?,"epoch":r.get::<_,Option<u64>>(3)?,
-                "created_at":r.get::<_,i64>(4)?,
-                "updated_at":r.get::<_,i64>(5)?,"next_at":r.get::<_,i64>(6)?,
-                "generation":r.get::<_,i64>(7)?,"has_job_id":r.get::<_,bool>(8)?,
-                "has_txid":r.get::<_,bool>(9)?,"retry_of":r.get::<_,Option<i64>>(10)?,
-                "payload_reused":r.get::<_,bool>(11)?,"blocked_since":r.get::<_,Option<i64>>(12)?,
-                "model_deadline":r.get::<_,Option<i64>>(13)?,"http_deadline":r.get::<_,Option<i64>>(14)?,
-                "retry_not_before":r.get::<_,Option<i64>>(15)?,
-            }),r.get::<_,Option<String>>(16)?)),
+            params![
+                kind.map(|k| k.as_str()),
+                state,
+                before,
+                (limit + 1) as i64,
+                epoch_i64,
+                since,
+                i64::from(unacknowledged),
+            ],
+            |r| {
+                let ack_at: Option<i64> = r.get(17)?;
+                Ok((
+                    json!({
+                        "operation_id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,
+                        "state":r.get::<_,String>(2)?,"epoch":r.get::<_,Option<u64>>(3)?,
+                        "created_at":r.get::<_,i64>(4)?,
+                        "updated_at":r.get::<_,i64>(5)?,"next_at":r.get::<_,i64>(6)?,
+                        "generation":r.get::<_,i64>(7)?,"has_job_id":r.get::<_,bool>(8)?,
+                        "has_txid":r.get::<_,bool>(9)?,"retry_of":r.get::<_,Option<i64>>(10)?,
+                        "payload_reused":r.get::<_,bool>(11)?,"blocked_since":r.get::<_,Option<i64>>(12)?,
+                        "model_deadline":r.get::<_,Option<i64>>(13)?,"http_deadline":r.get::<_,Option<i64>>(14)?,
+                        "retry_not_before":r.get::<_,Option<i64>>(15)?,
+                        "acknowledged": ack_at.is_some(),
+                        "operator_acknowledged_at": ack_at,
+                    }),
+                    r.get::<_, Option<String>>(16)?,
+                ))
+            },
         )?;
         let mut operations = Vec::with_capacity(limit);
         let mut more = false;
@@ -450,5 +1017,1323 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(json!({"grant_id":grant_id,"revoked":true,"revoked_at":revoked_at}))
+    }
+
+    /// Capture an O(1) change witness covering every journal input that can affect bulk-ack
+    /// eligibility (authority, control, routing, applied runtime policy, judge participation,
+    /// lane observations, and PK high-water marks on operations and events).
+    fn capture_bulk_ack_witness(&self) -> Result<BulkAckChangeWitness> {
+        let identity = self.journal_identity()?;
+        let (database_id, dispatch_sequence) = self.database_identity()?;
+        let journal_device = identity["device"].as_u64();
+        let journal_inode = identity["inode"].as_u64();
+        let control = self.control()?;
+        let max_operation_id: Option<i64> =
+            self.db
+                .query_row("SELECT MAX(id) FROM operations", [], |r| r.get(0))?;
+        let max_event_id: Option<i64> = if self.has_table("events")? {
+            self.db
+                .query_row("SELECT MAX(id) FROM events", [], |r| r.get(0))?
+        } else {
+            None
+        };
+        let routing_profile_digest = self.routing_profile()?.map(digest);
+        let runtime_policy_digest: Option<String> = if self.has_table("runtime_policy")? {
+            self.db
+                .query_row(
+                    "SELECT policy FROM runtime_policy WHERE singleton=1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .map(digest)
+        } else {
+            None
+        };
+        let lane_participation_raw: Option<String> = if self.has_table("runtime_state")? {
+            self.db
+                .query_row(
+                    "SELECT lane_participation FROM runtime_state WHERE singleton=1",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+        } else {
+            None
+        };
+        let judge_assessment = self.judge_assessment_snapshot()?;
+        let judge_observed_at = judge_assessment["observed_at"].as_i64();
+        let judge_valid_until = judge_assessment["valid_until"].as_i64();
+        let lane_participation_digest = lane_participation_raw.map(digest);
+        let lane_observations_digest = if self.has_table("lane_observations")? {
+            let mut stmt = self.db.prepare(
+                "SELECT lane, authority_epoch, generation, request_sequence, observed_at, epoch
+                 FROM lane_observations
+                 ORDER BY lane ASC",
+            )?;
+            let mut buf = String::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let lane: String = r.get(0)?;
+                let auth_ep: i64 = r.get(1)?;
+                let obs_gen: i64 = r.get(2)?;
+                let seq: i64 = r.get(3)?;
+                let obs: i64 = r.get(4)?;
+                let ep: i64 = r.get(5)?;
+                buf.push_str(&format!("{lane}:{auth_ep}:{obs_gen}:{seq}:{obs}:{ep};"));
+            }
+            digest(buf)
+        } else {
+            String::new()
+        };
+        Ok(BulkAckChangeWitness {
+            database_id,
+            journal_device,
+            journal_inode,
+            dispatch_sequence,
+            control_generation: control.generation,
+            paused: control.paused,
+            max_operation_id,
+            max_event_id,
+            routing_profile_digest,
+            runtime_policy_digest,
+            lane_participation_digest,
+            lane_observations_digest,
+            judge_observed_at,
+            judge_valid_until,
+        })
+    }
+
+    fn collect_historical_ack_candidates(
+        &self,
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+        at: i64,
+        count_all: bool,
+    ) -> Result<(Vec<AckCandidate>, Option<usize>, bool)> {
+        let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
+        let judge_assessment = self.judge_assessment_snapshot()?;
+        let effective_config = self.applied_policy_config(config)?;
+        let (policy_col, ev_join) = if self.has_table("operation_evidence")? {
+            (
+                "e.policy",
+                "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
+            )
+        } else {
+            ("NULL", "")
+        };
+        let min_age_i64 = older_than_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
+        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        let sql = format!(
+            "SELECT o.id, o.kind, o.work_key,
+                {strict_epoch},
+                o.created_at, o.updated_at, {policy_col}
+             FROM operations o {ev_join}
+             WHERE o.state='unknown' AND o.job_id IS NULL AND o.txid IS NULL
+               AND (?1 IS NULL OR o.kind=?1)
+             ORDER BY o.id ASC"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let mut selected = Vec::new();
+        let mut total_matching = 0usize;
+        let mut truncated = false;
+        // Memoize per-epoch Answer permanent-ineligibility checks during read-only scan so
+        // multiple candidates in the same epoch never repeat epoch-wide sibling aggregates.
+        let mut answer_epoch_ineligible: std::collections::HashMap<u64, bool> =
+            std::collections::HashMap::new();
+        let mut rows = stmt.query(params![lane.map(|l| l.as_str())])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let kind_raw: String = r.get(1)?;
+            let work_key: String = r.get(2)?;
+            let epoch: Option<u64> = r.get(3)?;
+            let created_at: i64 = r.get(4)?;
+            let updated_at: i64 = r.get(5)?;
+            let policy_raw: Option<String> = r.get(6)?;
+
+            // Cheap exclusions FIRST before any expensive retry/history checks.
+            let Some(kind) = parse_lane_id(&kind_raw) else {
+                continue;
+            };
+            if let Some(min_age) = min_age_i64
+                && at.saturating_sub(created_at) < min_age
+            {
+                continue;
+            }
+            // Fast-path skip ONLY cleanly valid, duplicate-free, already-acknowledged policies
+            // (duplicate keys, JSON null, strings, or malformed JSON fall through to fail closed).
+            if policy_raw.is_some()
+                && matches!(
+                    parse_policy_ack_timestamp(policy_raw.as_deref(), id),
+                    Ok((_, Some(_)))
+                )
+            {
+                continue;
+            }
+
+            let eligible = if kind == LaneId::Answer {
+                match (epoch, latest_epoch, effective_config.as_ref()) {
+                    (Some(op_ep), Some(latest_ep), Some(policy)) if latest_ep > op_ep => {
+                        if let Some(&cached) = answer_epoch_ineligible.get(&op_ep) {
+                            cached
+                        } else {
+                            let computed = self.is_historical_unbound_unknown_op(
+                                Some(policy),
+                                id,
+                                kind.as_str(),
+                                &work_key,
+                                epoch,
+                                updated_at,
+                                latest_epoch,
+                                &judge_assessment,
+                                at,
+                            )?;
+                            answer_epoch_ineligible.insert(op_ep, computed);
+                            computed
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                self.is_historical_unbound_unknown_op(
+                    effective_config.as_ref(),
+                    id,
+                    kind.as_str(),
+                    &work_key,
+                    epoch,
+                    updated_at,
+                    latest_epoch,
+                    &judge_assessment,
+                    at,
+                )?
+            };
+            if !eligible {
+                continue;
+            }
+
+            // Strictly validate policy JSON, unique top-level keys, & absent-vs-present ack
+            // timestamp on every eligible historical op (refuses malformed JSON, non-object,
+            // duplicate keys, JSON null, strings, floats, booleans, and oversized integers).
+            let (_, existing_ack) = parse_policy_ack_timestamp(policy_raw.as_deref(), id)?;
+            if existing_ack.is_some() {
+                continue;
+            }
+
+            total_matching = total_matching.saturating_add(1);
+            if selected.len() < MAX_BULK_ACK_BATCH {
+                selected.push(AckCandidate {
+                    id,
+                    kind,
+                    work_key,
+                    epoch,
+                    created_at,
+                    updated_at,
+                });
+            } else {
+                truncated = true;
+                if !count_all {
+                    break;
+                }
+            }
+        }
+        Ok((selected, count_all.then_some(total_matching), truncated))
+    }
+
+    fn format_batch_ack_response(
+        selected: &[AckCandidate],
+        total_matching: Option<usize>,
+        truncated: bool,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+        dry_run: bool,
+        ack_at: Option<i64>,
+    ) -> Value {
+        let operation_ids: Vec<i64> = selected.iter().map(|c| c.id).collect();
+        let items: Vec<Value> = selected
+            .iter()
+            .map(|c| {
+                json!({
+                    "operation_id": c.id,
+                    "kind": c.kind.as_str(),
+                    "epoch": c.epoch,
+                    "created_at": c.created_at,
+                })
+            })
+            .collect();
+        let matched_count = if truncated {
+            total_matching.map(Value::from).unwrap_or(Value::Null)
+        } else {
+            json!(selected.len())
+        };
+        json!({
+            "batch": true,
+            "bucket": "historical_unbound_unacknowledged",
+            "dry_run": dry_run,
+            "filters": {
+                "lane": lane.map(|l| l.as_str()),
+                "older_than_seconds": older_than_seconds,
+            },
+            "matched_count": matched_count,
+            "selected_count": selected.len(),
+            "applied": if dry_run { 0 } else { selected.len() },
+            "truncated": truncated,
+            "max_batch": MAX_BULK_ACK_BATCH,
+            "operation_ids": operation_ids,
+            "items": items,
+            "operator_acknowledged_at": ack_at,
+            "ledger_mutated": false,
+            "replay_authorized": false,
+        })
+    }
+
+    /// Enforce exact binding-witness parity between preview, preselection, and bounded apply
+    /// whenever an independent `.binding` exists for this account.
+    fn check_bulk_ack_binding_parity(&self, config: &Config) -> Result<()> {
+        if let Some(binding) = authority::read_binding(config)? {
+            let state_location = fs::canonicalize(&config.state_dir)?
+                .to_string_lossy()
+                .into_owned();
+            anyhow::ensure!(
+                binding.location == state_location && binding.identity == digest(identity(config)?),
+                "account binding does not match configured journal state; recover before acknowledging"
+            );
+            let (db_id, db_seq) = self.database_identity()?;
+            anyhow::ensure!(
+                db_id == binding.database_id && db_seq == binding.dispatch_sequence,
+                "journal dispatch witness changed; recover or rerun to reselect before acknowledging"
+            );
+        }
+        Ok(())
+    }
+
+    /// Read-only pre-selection of at most `MAX_BULK_ACK_BATCH` candidates bound to verified
+    /// journal file identity, a dedicated SQLite `PRAGMA data_version` change observer, and
+    /// an O(1) change witness covering every eligibility input. Executed OUTSIDE managed,
+    /// config-directory, admission, and writer locks so sparse or multi-epoch scans never
+    /// hold mutation locks.
+    pub(crate) fn preselect_historical_ack_plan_for_config(
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+    ) -> Result<BulkAckPlan> {
+        let observer = Self::read_only(config)?.context("journal not initialized")?;
+        let (candidates, truncated, has_judge_candidates, witness, observer_data_version) = {
+            let snapshot = observer.db.unchecked_transaction()?;
+            // Run read queries first to pin the exact WAL read snapshot before reading
+            // `PRAGMA data_version`, journal file identity, witness, and candidates.
+            observer.check_config_identity(config)?;
+            anyhow::ensure!(
+                observer.routing_matches_config(config)?,
+                "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
+            );
+            observer.check_bulk_ack_binding_parity(config)?;
+            let observer_data_version: i64 =
+                observer
+                    .db
+                    .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            let witness = observer.capture_bulk_ack_witness()?;
+            let at = now();
+            let (selected, _, truncated) = observer.collect_historical_ack_candidates(
+                config,
+                lane,
+                older_than_seconds,
+                at,
+                false,
+            )?;
+            snapshot.commit()?;
+            let has_judge_candidates = selected.iter().any(|c| c.kind == LaneId::Judge);
+            let candidates = selected
+                .into_iter()
+                .map(|c| PlannedAckCandidate {
+                    id: c.id,
+                    kind: c.kind,
+                    work_key: c.work_key,
+                    epoch: c.epoch,
+                    created_at: c.created_at,
+                    updated_at: c.updated_at,
+                })
+                .collect();
+            (
+                candidates,
+                truncated,
+                has_judge_candidates,
+                witness,
+                observer_data_version,
+            )
+        };
+        Ok(BulkAckPlan {
+            candidates,
+            truncated,
+            has_judge_candidates,
+            witness,
+            observer,
+            observer_data_version,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preselect_historical_ack_plan(
+        &self,
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+    ) -> Result<BulkAckPlan> {
+        Self::preselect_historical_ack_plan_for_config(config, lane, older_than_seconds)
+    }
+
+    /// Read-only preview of `recover ack --bucket historical_unbound_unacknowledged --dry-run`.
+    /// Validates account identity AND API routing match inside the read snapshot so preview
+    /// refuses whenever apply would.
+    pub(crate) fn preview_acknowledge_historical_batch(
+        &self,
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+    ) -> Result<Value> {
+        let snapshot = self.db.unchecked_transaction()?;
+        self.check_config_identity(config)?;
+        anyhow::ensure!(
+            self.routing_matches_config(config)?,
+            "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
+        );
+        self.check_bulk_ack_binding_parity(config)?;
+        let at = now();
+        let (selected, total_matching, truncated) =
+            self.collect_historical_ack_candidates(config, lane, older_than_seconds, at, true)?;
+        snapshot.commit()?;
+        Ok(Self::format_batch_ack_response(
+            &selected,
+            total_matching,
+            truncated,
+            lane,
+            older_than_seconds,
+            true,
+            None,
+        ))
+    }
+
+    /// Verify the preselected `BulkAckPlan` file identity, SQLite `PRAGMA data_version`
+    /// change observer, change witness, and time-sensitive Judge expiry, then point-check
+    /// strictly the frozen `<= MAX_BULK_ACK_BATCH` candidate PKs inside `BEGIN IMMEDIATE`
+    /// (strictly O(<= 500) PK rows examined under writer lock; zero epoch-wide sibling scans,
+    /// zero index backfills, and zero unbounded event-log pruning). Fails closed with zero
+    /// mutations on any database write, file replacement, expired Judge proof, malformed
+    /// policy, duplicate JSON keys, or non-`i64` ack fields.
+    pub(crate) fn acknowledge_historical_batch_with_plan(
+        &mut self,
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+        plan: BulkAckPlan,
+    ) -> Result<Value> {
+        let BulkAckPlan {
+            candidates: planned_candidates,
+            truncated,
+            has_judge_candidates,
+            witness: plan_witness,
+            observer,
+            observer_data_version,
+        } = plan;
+        anyhow::ensure!(
+            planned_candidates.len() <= MAX_BULK_ACK_BATCH,
+            "preselected candidate batch exceeds maximum size {MAX_BULK_ACK_BATCH}"
+        );
+        self.continuity()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        self.check_config_identity(config)?;
+        anyhow::ensure!(
+            self.routing_matches_config(config)?,
+            "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
+        );
+        let live_witness = self.capture_bulk_ack_witness()?;
+        anyhow::ensure!(
+            live_witness == plan_witness,
+            "journal state changed during bulk acknowledgement preselection; rerun to reselect"
+        );
+        // Verify that the preselection observer still points to the exact same un-moved
+        // file object AND that ZERO SQLite writes (including eventless in-place sibling
+        // updates such as `bound_job_expiry_conflict_revision`) committed since preselection.
+        let observer_identity = observer.journal_identity().with_context(
+            || "journal state changed during bulk acknowledgement preselection; rerun to reselect",
+        )?;
+        anyhow::ensure!(
+            observer_identity["database_id"].as_str() == Some(live_witness.database_id.as_str())
+                && observer_identity["device"].as_u64() == live_witness.journal_device
+                && observer_identity["inode"].as_u64() == live_witness.journal_inode,
+            "journal state changed during bulk acknowledgement preselection; rerun to reselect"
+        );
+        let live_data_version: i64 = observer
+            .db
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            live_data_version == observer_data_version,
+            "journal state changed during bulk acknowledgement preselection; rerun to reselect"
+        );
+        // Release the read-only observer connection before mutating or committing.
+        drop(observer);
+
+        let at = now();
+        if has_judge_candidates {
+            anyhow::ensure!(
+                live_witness
+                    .judge_valid_until
+                    .is_some_and(|until| until > at)
+                    && live_witness
+                        .judge_observed_at
+                        .is_some_and(|obs| obs >= 0 && obs <= at),
+                "judge inventory freshness expired during bulk acknowledgement preselection; rerun to reselect"
+            );
+        }
+        let min_age_i64 = older_than_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
+        let mut selected = Vec::with_capacity(planned_candidates.len());
+        if !planned_candidates.is_empty() {
+            let (policy_col, ev_join) = if self.has_table("operation_evidence")? {
+                (
+                    "e.policy",
+                    "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
+                )
+            } else {
+                ("NULL", "")
+            };
+            let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+            let mut sql = format!(
+                "SELECT o.id, o.kind, o.work_key,
+                        {strict_epoch},
+                        o.state, o.job_id IS NOT NULL, o.txid IS NOT NULL,
+                        o.created_at, o.updated_at, {policy_col}
+                 FROM operations o {ev_join}
+                 WHERE o.id IN ("
+            );
+            let mut bound_params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(planned_candidates.len());
+            for (idx, planned) in planned_candidates.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                bound_params.push(rusqlite::types::Value::Integer(planned.id));
+            }
+            sql.push_str(") ORDER BY o.id ASC");
+            struct LiveAckRow {
+                kind: String,
+                work_key: String,
+                epoch: Option<u64>,
+                state: String,
+                has_job: bool,
+                has_tx: bool,
+                created_at: i64,
+                updated_at: i64,
+                policy_raw: Option<String>,
+            }
+            let mut by_id: std::collections::HashMap<i64, LiveAckRow> =
+                std::collections::HashMap::with_capacity(planned_candidates.len());
+            {
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(bound_params.iter()))?;
+                while let Some(r) = rows.next()? {
+                    by_id.insert(
+                        r.get(0)?,
+                        LiveAckRow {
+                            kind: r.get(1)?,
+                            work_key: r.get(2)?,
+                            epoch: r.get(3)?,
+                            state: r.get(4)?,
+                            has_job: r.get(5)?,
+                            has_tx: r.get(6)?,
+                            created_at: r.get(7)?,
+                            updated_at: r.get(8)?,
+                            policy_raw: r.get(9)?,
+                        },
+                    );
+                }
+            }
+            for planned in &planned_candidates {
+                let Some(row) = by_id.get(&planned.id) else {
+                    bail!(
+                        "preselected operation #{} disappeared before acknowledgement; rerun to reselect",
+                        planned.id
+                    );
+                };
+                anyhow::ensure!(
+                    row.state == "unknown"
+                        && !row.has_job
+                        && !row.has_tx
+                        && row.kind == planned.kind.as_str()
+                        && row.work_key == planned.work_key
+                        && row.epoch == planned.epoch
+                        && lane.is_none_or(|l| l == planned.kind)
+                        && row.created_at == planned.created_at
+                        && row.updated_at == planned.updated_at,
+                    "preselected operation #{} changed before acknowledgement; rerun to reselect",
+                    planned.id
+                );
+                if let Some(min_age) = min_age_i64 {
+                    anyhow::ensure!(
+                        at.saturating_sub(row.created_at) >= min_age,
+                        "preselected operation #{} no longer satisfies --older-than; rerun to reselect",
+                        planned.id
+                    );
+                }
+                if planned.kind == LaneId::Judge {
+                    anyhow::ensure!(
+                        live_witness
+                            .judge_observed_at
+                            .is_some_and(|obs| obs > row.updated_at),
+                        "judge inventory no longer strictly postdates operation #{}; rerun to reselect",
+                        planned.id
+                    );
+                }
+                let (mut policy, existing_ack) =
+                    parse_policy_ack_timestamp(row.policy_raw.as_deref(), planned.id)?;
+                anyhow::ensure!(
+                    existing_ack.is_none(),
+                    "preselected operation #{} was acknowledged concurrently; rerun to reselect",
+                    planned.id
+                );
+                policy["operator_acknowledged_at"] = json!(at);
+                tx.execute(
+                    "INSERT INTO operation_evidence(operation_id,policy)
+                     VALUES (?1,?2)
+                     ON CONFLICT(operation_id) DO UPDATE SET policy=excluded.policy",
+                    params![planned.id, serde_json::to_string(&policy)?],
+                )?;
+                selected.push(AckCandidate {
+                    id: planned.id,
+                    kind: planned.kind,
+                    work_key: planned.work_key.clone(),
+                    epoch: planned.epoch,
+                    created_at: planned.created_at,
+                    updated_at: planned.updated_at,
+                });
+            }
+        }
+        let ack_at = if !selected.is_empty() {
+            // Bounded O(1) audit event append; omit unbounded event-log backlog pruning
+            // so the writer-locked ack transaction stays strictly bounded.
+            tx.execute(
+                "INSERT INTO events(at,code,kind,operation_id)
+                 VALUES (?1,'operator_uncertainty_acknowledged_batch',?2,NULL)",
+                params![at, lane.map(|l| l.as_str())],
+            )?;
+            Some(at)
+        } else {
+            None
+        };
+        Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+        tx.commit()?;
+        Ok(Self::format_batch_ack_response(
+            &selected,
+            None,
+            truncated,
+            lane,
+            older_than_seconds,
+            false,
+            ack_at,
+        ))
+    }
+
+    /// Convenience batch ack that pre-selects outside `BEGIN IMMEDIATE` and then applies
+    /// via O(1) file-identity + `PRAGMA data_version` + O(<= 500) PK-only verification under
+    /// `BEGIN IMMEDIATE`.
+    #[cfg(test)]
+    pub(crate) fn acknowledge_historical_batch(
+        &mut self,
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+    ) -> Result<Value> {
+        let plan = self.preselect_historical_ack_plan(config, lane, older_than_seconds)?;
+        self.acknowledge_historical_batch_with_plan(config, lane, older_than_seconds, plan)
+    }
+
+    /// Read-only aggregation of recent (24h window) `prelaunch_failed` rows grouped by
+    /// `(kind, reason)` when `attempts >= PRELAUNCH_STORM_MIN_ATTEMPTS`. Pre-filters in SQL
+    /// and verifies in Rust strictly by retained failure completion timestamp
+    /// (`cutoff <= failure_at <= checked_at`) using closed enum allowlists.
+    pub(crate) fn prelaunch_storms(&self) -> Result<Vec<Value>> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let checked_at = now();
+        let cutoff = checked_at.saturating_sub(PRELAUNCH_STORM_WINDOW_SECONDS);
+        if !self.has_table("operation_evidence")? {
+            snapshot.commit()?;
+            return Ok(Vec::new());
+        }
+        // Guarded SQL pre-filter on retained failure timestamp avoids deserializing historical
+        // rows outside the 24h window while never falling back to operation creation time.
+        let failure_ts_expr = "COALESCE(
+            CASE WHEN json_type(e.model_attempt,'$.completion.collected_at')='integer'
+                  AND typeof(json_extract(e.model_attempt,'$.completion.collected_at'))='integer'
+                 THEN json_extract(e.model_attempt,'$.completion.collected_at') END,
+            CASE WHEN json_type(e.model_attempt,'$.completion.preflight_started_at')='integer'
+                  AND typeof(json_extract(e.model_attempt,'$.completion.preflight_started_at'))='integer'
+                 THEN json_extract(e.model_attempt,'$.completion.preflight_started_at') END
+        )";
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT o.kind, e.model_attempt
+             FROM operations o
+             JOIN operation_evidence e ON e.operation_id=o.id
+             WHERE o.state='prelaunch_failed'
+               AND e.model_attempt IS NOT NULL
+               AND json_valid(e.model_attempt)
+               AND ({failure_ts_expr}) BETWEEN ?1 AND ?2",
+        ))?;
+        struct Group {
+            attempts: u64,
+            first_at: i64,
+            last_at: i64,
+        }
+        let mut groups = std::collections::BTreeMap::<(&'static str, &'static str), Group>::new();
+        let mut rows = stmt.query(params![cutoff, checked_at])?;
+        while let Some(r) = rows.next()? {
+            let kind_raw: String = r.get(0)?;
+            let model_raw: Option<String> = r.get(1)?;
+            let Some(model_json) = model_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            else {
+                continue;
+            };
+            let Some(failure_at) = model_json
+                .pointer("/completion/collected_at")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    model_json
+                        .pointer("/completion/preflight_started_at")
+                        .and_then(Value::as_i64)
+                })
+            else {
+                continue;
+            };
+            if failure_at < cutoff || failure_at > checked_at {
+                continue;
+            }
+            let kind = parse_lane_id(&kind_raw).map_or("unknown", LaneId::as_str);
+            let reason = model_json
+                .pointer("/completion/reason_code")
+                .and_then(safe_native_reason_code)
+                .unwrap_or("prelaunch_failed");
+            groups
+                .entry((kind, reason))
+                .and_modify(|g| {
+                    g.attempts = g.attempts.saturating_add(1);
+                    g.first_at = g.first_at.min(failure_at);
+                    g.last_at = g.last_at.max(failure_at);
+                })
+                .or_insert(Group {
+                    attempts: 1,
+                    first_at: failure_at,
+                    last_at: failure_at,
+                });
+        }
+        snapshot.commit()?;
+        let mut storms: Vec<((&'static str, &'static str), Group)> = groups
+            .into_iter()
+            .filter(|(_, g)| g.attempts >= PRELAUNCH_STORM_MIN_ATTEMPTS)
+            .collect();
+        storms.sort_by(|a, b| {
+            b.1.attempts
+                .cmp(&a.1.attempts)
+                .then_with(|| b.1.last_at.cmp(&a.1.last_at))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        storms.truncate(MAX_PRELAUNCH_STORMS);
+        Ok(storms
+            .into_iter()
+            .map(|((kind, reason), g)| {
+                json!({
+                    "kind": kind,
+                    "reason": reason,
+                    "attempts": g.attempts,
+                    "first_at": g.first_at,
+                    "last_at": g.last_at,
+                    "window_seconds": PRELAUNCH_STORM_WINDOW_SECONDS,
+                })
+            })
+            .collect())
+    }
+
+    /// Merge retained diagnostic observations chronologically by attributable observation
+    /// timestamp using strictly closed enum/static-label allowlists. Observations without an
+    /// attributable timestamp retain unknown timing (never synthesized from creation, update,
+    /// read-start, or cancellation timestamps) and cannot outrank dated observations.
+    fn build_triage_diagnostic_tail(
+        evidence_observed_at: Option<i64>,
+        evidence_raw: Option<&str>,
+        model_attempt_raw: Option<&str>,
+        reads: &[(Option<i64>, Option<u16>, Option<String>)],
+    ) -> (Option<u16>, Option<&'static str>, Vec<String>, Option<i64>) {
+        let mut dated: Vec<(i64, u8, Option<u16>, Option<&'static str>)> = Vec::new();
+        let mut undated: Vec<(u8, Option<u16>, Option<&'static str>)> = Vec::new();
+        if let Some(ev) = evidence_raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) {
+            let st = ev["status"].as_u64().and_then(|s| u16::try_from(s).ok());
+            let cat = ev["error_category"]
+                .as_str()
+                .or_else(|| ev["reason"].as_str())
+                .map(safe_operation_evidence_label);
+            if st.is_some() || cat.is_some() {
+                if let Some(ts) = evidence_observed_at {
+                    dated.push((ts, 0, st, cat));
+                } else {
+                    undated.push((0, st, cat));
+                }
+            }
+        }
+        for (fail_at, st, cat) in reads {
+            let mapped_cat = cat.as_deref().map(safe_read_category);
+            if st.is_some() || mapped_cat.is_some() {
+                if let Some(ts) = fail_at {
+                    dated.push((*ts, 1, *st, mapped_cat));
+                } else {
+                    undated.push((1, *st, mapped_cat));
+                }
+            }
+        }
+        if let Some(ma) = model_attempt_raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            && ma.pointer("/completion/outcome").and_then(Value::as_str) != Some("captured")
+        {
+            let ts = ma
+                .pointer("/completion/collected_at")
+                .and_then(Value::as_i64);
+            let rc = ma
+                .pointer("/completion/reason_code")
+                .map(|val| safe_native_reason_code(val).unwrap_or("unrecognized_reason"));
+            if rc.is_some() {
+                if let Some(ts) = ts {
+                    dated.push((ts, 2, None, rc));
+                } else {
+                    undated.push((2, None, rc));
+                }
+            }
+        }
+        dated.sort_by_key(|(ts, seq, _, _)| (*ts, *seq));
+        let last_observed_at = dated.last().map(|(ts, _, _, _)| *ts);
+
+        let mut last_status: Option<u16> = None;
+        let mut last_cat: Option<&'static str> = None;
+        let mut history: Vec<String> = Vec::new();
+        let ordered = undated
+            .into_iter()
+            .map(|(_, st, cat)| (st, cat))
+            .chain(dated.into_iter().map(|(_, _, st, cat)| (st, cat)));
+        for (status, clean_cat) in ordered {
+            if let Some(s) = status {
+                last_status = Some(s);
+            }
+            if let Some(c) = clean_cat {
+                last_cat = Some(c);
+            }
+            let token = match (status, clean_cat) {
+                (Some(s), Some(c)) => Some(format!("{s}:{c}")),
+                (Some(s), None) => Some(s.to_string()),
+                (None, Some(c)) => Some(c.to_owned()),
+                (None, None) => None,
+            };
+            if let Some(tok) = token
+                && history.last().map(String::as_str) != Some(tok.as_str())
+            {
+                history.push(tok);
+            }
+        }
+        if history.len() > 5 {
+            history.drain(..history.len() - 5);
+        }
+        (last_status, last_cat, history, last_observed_at)
+    }
+
+    /// Read-only uncertainty triage grouped by current vs. historical, bound vs. unbound,
+    /// acknowledgement status, per-lane counts, oldest age, and safe recovery path.
+    /// Strictly informational; never mutates the ledger or authorizes replay.
+    #[cfg(test)]
+    pub(crate) fn uncertainty_triage(&self, config: &Config) -> Result<Value> {
+        self.uncertainty_triage_filtered(config, TriageFilter::default())
+    }
+
+    pub(crate) fn uncertainty_triage_filtered(
+        &self,
+        config: &Config,
+        filter: TriageFilter,
+    ) -> Result<Value> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let at = now();
+        let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
+        let judge_assessment = self.judge_assessment_snapshot()?;
+        let effective_config = self.applied_policy_config(config)?;
+        let has_read_state = self.has_table("read_state")?;
+        let (ev_cols, ev_join) = if self.has_table("operation_evidence")? {
+            (
+                "e.policy, e.evidence, e.model_attempt, e.observed_at",
+                "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
+            )
+        } else {
+            ("NULL, NULL, NULL, NULL", "")
+        };
+        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT o.id, o.kind, o.work_key, o.state,
+                {strict_epoch},
+                o.created_at, o.updated_at, o.job_id IS NOT NULL, o.txid IS NOT NULL, {ev_cols}
+             FROM operations o {ev_join}
+             WHERE o.state IN ('unknown','model_unknown','superseded_model_unknown','queued','included_pending','dispatching','confirmed')
+             ORDER BY o.id DESC",
+        ))?;
+
+        struct SampleSeed {
+            id: i64,
+            kind: &'static str,
+            state: &'static str,
+            epoch: Option<u64>,
+            acknowledged: bool,
+            evidence_observed_at: Option<i64>,
+            evidence_raw: Option<String>,
+            model_attempt_raw: Option<String>,
+        }
+        #[derive(Default)]
+        struct Bucket {
+            count: u64,
+            acknowledged_count: u64,
+            by_lane: std::collections::BTreeMap<&'static str, u64>,
+            oldest_created_at: Option<i64>,
+            sample_ids: Vec<i64>,
+            sample_seeds: Vec<SampleSeed>,
+            ids_truncated: bool,
+        }
+        impl Bucket {
+            #[allow(clippy::too_many_arguments)]
+            fn push(
+                &mut self,
+                id: i64,
+                kind: &'static str,
+                state: &'static str,
+                epoch: Option<u64>,
+                created_at: i64,
+                _updated_at: i64,
+                acknowledged: bool,
+                evidence_observed_at: Option<i64>,
+                evidence_raw: Option<String>,
+                model_attempt_raw: Option<String>,
+            ) {
+                self.count = self.count.saturating_add(1);
+                if acknowledged {
+                    self.acknowledged_count = self.acknowledged_count.saturating_add(1);
+                }
+                *self.by_lane.entry(kind).or_insert(0) += 1;
+                self.oldest_created_at = Some(
+                    self.oldest_created_at
+                        .map_or(created_at, |prev| prev.min(created_at)),
+                );
+                if self.sample_ids.len() < 16 {
+                    self.sample_ids.push(id);
+                    self.sample_seeds.push(SampleSeed {
+                        id,
+                        kind,
+                        state,
+                        epoch,
+                        acknowledged,
+                        evidence_observed_at,
+                        evidence_raw,
+                        model_attempt_raw,
+                    });
+                } else {
+                    self.ids_truncated = true;
+                }
+            }
+            fn to_json(
+                &self,
+                db: &Connection,
+                has_read_state: bool,
+                at: i64,
+                reconcilable: bool,
+                recovery_path: &'static str,
+            ) -> Result<Value> {
+                let mut sample_items = Vec::with_capacity(self.sample_seeds.len());
+                for seed in &self.sample_seeds {
+                    let reads: Vec<(Option<i64>, Option<u16>, Option<String>)> = if has_read_state {
+                        let mut rstmt = db.prepare_cached(
+                            "SELECT last_http_success_at, status, failure_category
+                             FROM read_state
+                             WHERE operation_id = ?1
+                             ORDER BY purpose ASC",
+                        )?;
+                        let mut out = Vec::new();
+                        let mut rows = rstmt.query([seed.id])?;
+                        while let Some(r) = rows.next()? {
+                            let http_success_at: Option<i64> = r.get(0)?;
+                            let status: Option<u16> = r
+                                .get::<_, Option<i64>>(1)?
+                                .and_then(|s| u16::try_from(s).ok());
+                            let cat: Option<String> = r.get(2)?;
+                            // Match `health::api::project` provenance strictly: in `read_state`,
+                            // ONLY 2xx HTTP responses have an independent persisted timestamp
+                            // (`last_http_success_at`). Non-2xx HTTP status and `failure_category`
+                            // are updated across separate finish/evaluate transitions and never
+                            // inherit `last_failure_at`, eliminating misattribution under forward,
+                            // regressed, or same-second clocks.
+                            let is_2xx = status.is_some_and(|s| (200..300).contains(&s));
+                            if is_2xx {
+                                if cat.is_some() {
+                                    out.push((None, None, cat));
+                                }
+                                out.push((http_success_at, status, None));
+                            } else if status.is_some() || cat.is_some() {
+                                out.push((None, status, cat));
+                            }
+                        }
+                        out
+                    } else {
+                        Vec::new()
+                    };
+                    let (last_http_status, last_error_category, category_history, last_observed_at) =
+                        Store::build_triage_diagnostic_tail(
+                            seed.evidence_observed_at,
+                            seed.evidence_raw.as_deref(),
+                            seed.model_attempt_raw.as_deref(),
+                            &reads,
+                        );
+                    sample_items.push(json!({
+                        "operation_id": seed.id,
+                        "kind": seed.kind,
+                        "state": seed.state,
+                        "epoch": seed.epoch,
+                        "acknowledged": seed.acknowledged,
+                        "last_observed_at": last_observed_at,
+                        "last_http_status": last_http_status,
+                        "last_error_category": last_error_category,
+                        "category_history": category_history,
+                    }));
+                }
+                Ok(json!({
+                    "count": self.count,
+                    "acknowledged_count": self.acknowledged_count,
+                    "by_lane": self.by_lane,
+                    "oldest_age_seconds": self.oldest_created_at.map(|ts| at.saturating_sub(ts).max(0)),
+                    "sample_operation_ids": self.sample_ids,
+                    "sample_items": sample_items,
+                    "sample_truncated": self.ids_truncated,
+                    "reconcilable": reconcilable,
+                    "recovery_path": recovery_path,
+                }))
+            }
+        }
+
+        let mut current_bound = Bucket::default();
+        let mut current_unbound = Bucket::default();
+        let mut current_model_unknown = Bucket::default();
+        let mut superseded_model_unknown = Bucket::default();
+        let mut awaiting_checkpoint = Bucket::default();
+        let mut settlement_window_closed = Bucket::default();
+        let mut historical_bound = Bucket::default();
+        let mut historical_unbound_unack = Bucket::default();
+        let mut historical_unbound_ack = Bucket::default();
+        let mut historical_model_unknown = Bucket::default();
+        let mut total = 0u64;
+
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let kind_raw: String = r.get(1)?;
+            let work_key: String = r.get(2)?;
+            let state_raw: String = r.get(3)?;
+            let epoch: Option<u64> = r.get(4)?;
+            let created_at: i64 = r.get(5)?;
+            let updated_at: i64 = r.get(6)?;
+            let has_job: bool = r.get(7)?;
+            let has_tx: bool = r.get(8)?;
+            let policy_raw: Option<String> = r.get(9)?;
+            let evidence_raw: Option<String> = r.get(10)?;
+            let model_attempt_raw: Option<String> = r.get(11)?;
+            let evidence_observed_at: Option<i64> = r.get(12)?;
+            let safe_kind = parse_lane_id(&kind_raw).map_or("unknown", LaneId::as_str);
+            let safe_state =
+                OperationState::parse(&state_raw).map_or("unknown", OperationState::as_str);
+            if let Some(lane_filter) = filter.lane
+                && safe_kind != lane_filter.as_str()
+            {
+                continue;
+            }
+            if let Some(ep_filter) = filter.epoch
+                && epoch != Some(ep_filter)
+            {
+                continue;
+            }
+            let bound = has_job || has_tx;
+            let acknowledged = parse_policy_ack_timestamp(policy_raw.as_deref(), id)
+                .ok()
+                .and_then(|(_, ack)| ack)
+                .is_some();
+            if filter.unacknowledged && acknowledged {
+                continue;
+            }
+            let is_historical = if state_raw == "unknown" && !bound {
+                self.is_historical_unbound_unknown_op(
+                    effective_config.as_ref(),
+                    id,
+                    &kind_raw,
+                    &work_key,
+                    epoch,
+                    updated_at,
+                    latest_epoch,
+                    &judge_assessment,
+                    at,
+                )?
+            } else {
+                crate::store::is_strictly_historical_unbound_unknown(
+                    &kind_raw,
+                    &work_key,
+                    epoch,
+                    updated_at,
+                    latest_epoch,
+                    &judge_assessment,
+                    at,
+                )
+            };
+            total = total.saturating_add(1);
+            if state_raw == "confirmed" {
+                if has_tx
+                    && crate::store::confirmed_settlement_window_closed(
+                        epoch,
+                        latest_epoch,
+                        updated_at,
+                        at,
+                    )
+                {
+                    settlement_window_closed.push(
+                        id,
+                        safe_kind,
+                        safe_state,
+                        epoch,
+                        created_at,
+                        updated_at,
+                        false,
+                        evidence_observed_at,
+                        evidence_raw,
+                        model_attempt_raw,
+                    );
+                } else {
+                    awaiting_checkpoint.push(
+                        id,
+                        safe_kind,
+                        safe_state,
+                        epoch,
+                        created_at,
+                        updated_at,
+                        false,
+                        evidence_observed_at,
+                        evidence_raw,
+                        model_attempt_raw,
+                    );
+                }
+            } else if state_raw == "superseded_model_unknown" {
+                superseded_model_unknown.push(
+                    id,
+                    safe_kind,
+                    safe_state,
+                    epoch,
+                    created_at,
+                    updated_at,
+                    false,
+                    evidence_observed_at,
+                    evidence_raw,
+                    model_attempt_raw,
+                );
+            } else if state_raw == "model_unknown" {
+                if is_historical {
+                    historical_model_unknown.push(
+                        id,
+                        safe_kind,
+                        safe_state,
+                        epoch,
+                        created_at,
+                        updated_at,
+                        false,
+                        evidence_observed_at,
+                        evidence_raw,
+                        model_attempt_raw,
+                    );
+                } else {
+                    current_model_unknown.push(
+                        id,
+                        safe_kind,
+                        safe_state,
+                        epoch,
+                        created_at,
+                        updated_at,
+                        false,
+                        evidence_observed_at,
+                        evidence_raw,
+                        model_attempt_raw,
+                    );
+                }
+            } else if !is_historical {
+                if bound {
+                    current_bound.push(
+                        id,
+                        safe_kind,
+                        safe_state,
+                        epoch,
+                        created_at,
+                        updated_at,
+                        acknowledged,
+                        evidence_observed_at,
+                        evidence_raw,
+                        model_attempt_raw,
+                    );
+                } else {
+                    current_unbound.push(
+                        id,
+                        safe_kind,
+                        safe_state,
+                        epoch,
+                        created_at,
+                        updated_at,
+                        acknowledged,
+                        evidence_observed_at,
+                        evidence_raw,
+                        model_attempt_raw,
+                    );
+                }
+            } else if bound {
+                historical_bound.push(
+                    id,
+                    safe_kind,
+                    safe_state,
+                    epoch,
+                    created_at,
+                    updated_at,
+                    acknowledged,
+                    evidence_observed_at,
+                    evidence_raw,
+                    model_attempt_raw,
+                );
+            } else if state_raw != "unknown" {
+                // Only unbound `unknown` rows belong in the acknowledgement buckets; active
+                // unbound in-flight states (`dispatching`, etc.) remain current unresolved work.
+                current_unbound.push(
+                    id,
+                    safe_kind,
+                    safe_state,
+                    epoch,
+                    created_at,
+                    updated_at,
+                    false,
+                    evidence_observed_at,
+                    evidence_raw,
+                    model_attempt_raw,
+                );
+            } else if acknowledged {
+                historical_unbound_ack.push(
+                    id,
+                    safe_kind,
+                    safe_state,
+                    epoch,
+                    created_at,
+                    updated_at,
+                    true,
+                    evidence_observed_at,
+                    evidence_raw,
+                    model_attempt_raw,
+                );
+            } else {
+                historical_unbound_unack.push(
+                    id,
+                    safe_kind,
+                    safe_state,
+                    epoch,
+                    created_at,
+                    updated_at,
+                    false,
+                    evidence_observed_at,
+                    evidence_raw,
+                    model_attempt_raw,
+                );
+            }
+        }
+        let buckets = json!({
+            "current_bound": current_bound.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                true,
+                "Bound to a remote job_id/txid; controller polls automatically or inspect with `agmi recover resolve --operation <id>`."
+            )?,
+            "current_unbound": current_unbound.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                false,
+                "No remote job_id/txid captured; no safe automatic reconciliation exists. Inspect with `agmi recover inspect --operation <id>` and never replay."
+            )?,
+            "current_model_unknown": current_model_unknown.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                false,
+                "Local model execution outcome uncertain; inspect before considering stopped-writer `agmi recover-model`."
+            )?,
+            "superseded_model_unknown": superseded_model_unknown.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                false,
+                "Superseded uncertain local model execution retained for accounting; inspect with `agmi recover inspect --operation <id>`."
+            )?,
+            "awaiting_checkpoint": awaiting_checkpoint.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                true,
+                "Confirmed on-chain transaction awaiting checkpoint finality; controller polls receipts automatically."
+            )?,
+            "settlement_window_closed": settlement_window_closed.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                true,
+                "Historical confirmed transaction past the checkpoint settlement window; automatic receipt polling stopped while ledger state stays immutable 'confirmed'. Use `agmi recover resolve --operation <id>` for an explicit same-route receipt check (never replays)."
+            )?,
+            "historical_bound": historical_bound.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                true,
+                "Older epoch bound operation; background polling or `agmi recover resolve --operation <id>` can reconcile if upstream retains it."
+            )?,
+            "historical_unbound_unacknowledged": historical_unbound_unack.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                false,
+                "Older epoch without job_id/txid; no safe automatic reconciliation exists. Review with `agmi recover inspect --operation <id>`, or preview bulk acknowledgement with `agmi recover ack --bucket historical_unbound_unacknowledged --dry-run` (never replays or mutates ledger state)."
+            )?,
+            "historical_unbound_acknowledged": historical_unbound_ack.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                false,
+                "Already operator-acknowledged; remains immutable 'unknown' in the ledger and fenced from replay."
+            )?,
+            "historical_model_unknown": historical_model_unknown.to_json(
+                &self.db,
+                has_read_state,
+                at,
+                false,
+                "Older epoch uncertain model attempt retained as accounting history; does not block fresh epochs."
+            )?,
+        });
+        snapshot.commit()?;
+        Ok(json!({
+            "checked_at": at,
+            "latest_observed_epoch": latest_epoch,
+            "total_unresolved": total,
+            "replay_authorized": false,
+            "filters": {
+                "lane": filter.lane.map(|l| l.as_str()),
+                "epoch": filter.epoch,
+                "unacknowledged": filter.unacknowledged,
+            },
+            "buckets": buckets,
+            "note": "Read-only local triage. Unknown outcomes stay immutable in the ledger; triage never authorizes replay."
+        }))
     }
 }

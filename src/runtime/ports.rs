@@ -254,6 +254,10 @@ impl HostContext {
         let op = self.validate_binding(lane, &binding)?;
         anyhow::ensure!(intent.lane() == lane, "typed intent lane mismatch");
         anyhow::ensure!(
+            op.strict_epoch.is_some(),
+            "ready effect requires unambiguous strict solver.epoch"
+        );
+        anyhow::ensure!(
             self.config.lane_revision(lane)? == observation.stamp.lane_config_revision
                 && self
                     .store
@@ -330,6 +334,10 @@ impl HostContext {
     ) -> Result<bool> {
         let original = self.validate_binding(LaneId::Answer, binding)?;
         anyhow::ensure!(
+            original.strict_epoch.is_some() && original.payload.is_some(),
+            "captured retry origin lacks valid epoch or payload"
+        );
+        anyhow::ensure!(
             key == original.key,
             "captured retry key does not match canonical origin"
         );
@@ -381,9 +389,15 @@ impl HostContext {
             .to_string();
         AnswerTask::new(input.solver)
     }
-    pub(in crate::runtime) fn grade_task(&self, assignment: &Assignment) -> Result<GradeTask> {
-        GradeTask::new(SolverRequest {
-            id: self.request_id(LaneId::Judge, &assignment.id)?,
+    pub(in crate::runtime) fn grade_task(
+        &self,
+        assignment: &Assignment,
+    ) -> Result<Option<GradeTask>> {
+        // Propagate genuine control/store errors (`request_id`), while isolating invalid
+        // task-context refusal (`GradeTask::new`) to this single assignment.
+        let id = self.request_id(LaneId::Judge, &assignment.id)?;
+        Ok(GradeTask::new(SolverRequest {
+            id,
             kind: LaneId::Judge,
             epoch: assignment.epoch,
             words: assignment.words.clone(),
@@ -403,6 +417,7 @@ impl HostContext {
             author_history: Some(assignment.author_prior.clone()),
             candidate_author: assignment.author.clone(),
         })
+        .ok())
     }
     pub(in crate::runtime) fn assignment_excluded(&self, id: &str) -> bool {
         self.config.judging_assignment_excluded(id)
@@ -574,13 +589,11 @@ impl HostContext {
                     reasons.push("endpoint_restricted");
                 }
                 if let Some(permit) = &self.permit {
-                    valid_until = Some(
-                        ready.observation.admit_before_unix.min(
-                            permit
-                                .observed_at
-                                .saturating_add(self.config.identity.read_http_seconds as i64),
+                    valid_until = Some(ready.observation.admit_before_unix.min(
+                        permit.observed_at.saturating_add(
+                            self.config.identity.effective_permit_ttl_seconds() as i64,
                         ),
-                    );
+                    ));
                 }
             } else {
                 reasons.push("no_current_ready_work");

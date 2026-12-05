@@ -35,6 +35,193 @@ impl std::fmt::Display for LifecycleError {
 }
 impl std::error::Error for LifecycleError {}
 
+#[derive(Debug)]
+struct ActiveAnswerLoopDeferral {
+    operation_id: Option<i64>,
+    epoch: Option<u64>,
+    run_deadline_at: Option<i64>,
+    verified_current: bool,
+}
+impl std::fmt::Display for ActiveAnswerLoopDeferral {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.verified_current {
+            f.write_str("An AnswerLoop run is currently active. Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately.")
+        } else if self.operation_id.is_some() {
+            f.write_str("An AnswerLoop run was last observed active (latest journal probe was busy; current run state unverified). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately.")
+        } else {
+            f.write_str("Could not verify whether an AnswerLoop run is active (Answer admission gate busy). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to override.")
+        }
+    }
+}
+impl std::error::Error for ActiveAnswerLoopDeferral {}
+
+/// Sanitized numeric metadata attached to `update_deferred_active_answerloop` errors.
+pub fn update_deferral_details(error: &anyhow::Error) -> Option<Value> {
+    let deferral = error
+        .downcast_ref::<ActiveAnswerLoopDeferral>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ActiveAnswerLoopDeferral>())
+        })?;
+    if deferral.verified_current {
+        deferral.operation_id.map(|op_id| {
+            json!({
+                "active_operation_id": op_id,
+                "active_epoch": deferral.epoch,
+                "run_deadline_at": deferral.run_deadline_at,
+                "active_info_verified_current": true,
+            })
+        })
+    } else if let Some(op_id) = deferral.operation_id {
+        Some(json!({
+            "last_observed_operation_id": op_id,
+            "last_observed_epoch": deferral.epoch,
+            "last_observed_run_deadline_at": deferral.run_deadline_at,
+            "active_info_verified_current": false,
+        }))
+    } else {
+        Some(json!({
+            "active_info_verified_current": false,
+        }))
+    }
+}
+
+pub(crate) fn update_deferred_error(
+    active: Option<crate::store::answerloop::ActiveAnswerLoopSummary>,
+) -> anyhow::Error {
+    update_deferred_error_with_certainty(active, true)
+}
+
+pub(crate) fn update_deferred_error_with_certainty(
+    active: Option<crate::store::answerloop::ActiveAnswerLoopSummary>,
+    verified_current: bool,
+) -> anyhow::Error {
+    let inner = LifecycleError {
+        code: "update_deferred_active_answerloop",
+        message: if verified_current {
+            "An AnswerLoop run is currently active. Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately."
+        } else if active.is_some() {
+            "An AnswerLoop run was last observed active (latest journal probe was busy; current run state unverified). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately."
+        } else {
+            "Could not verify whether an AnswerLoop run is active (Answer admission gate busy). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to override."
+        },
+    };
+    if let Some(summary) = active {
+        anyhow::Error::new(inner).context(ActiveAnswerLoopDeferral {
+            operation_id: Some(summary.operation_id),
+            epoch: summary.epoch,
+            run_deadline_at: summary.run_deadline_at,
+            verified_current,
+        })
+    } else if !verified_current {
+        anyhow::Error::new(inner).context(ActiveAnswerLoopDeferral {
+            operation_id: None,
+            epoch: None,
+            run_deadline_at: None,
+            verified_current: false,
+        })
+    } else {
+        inner.into()
+    }
+}
+
+const UPDATE_DRAIN_LOCK: &str = ".update-drain.lock";
+
+/// Kernel-enforced shared-`flock` admission fence held by `agmi update` while draining
+/// active AnswerLoop runs and stopping the managed controller.
+///
+/// Using `LOCK_SH` gives exact multi-updater reference counting in the kernel:
+/// - Concurrent updaters acquire `LOCK_SH` independently; dropping them in **any** order
+///   keeps the fence active until the last live updater drops or exits.
+/// - A live updater never loses its fence to a TTL while waiting or stopping.
+/// - A killed updater releases its lock immediately on fd close (zero stale markers).
+///
+/// Checked inside `begin_answerloop_preparation_with_deadlines` (under `LaneAdmissionGuard`)
+/// via nonblocking exclusive `try_lock()`.
+pub(crate) struct UpdateDrainFence {
+    _file: fs::File,
+}
+
+pub(crate) fn acquire_update_drain_fence(state_dir: &Path) -> Result<Option<UpdateDrainFence>> {
+    if !state_dir.is_dir() {
+        return Ok(None);
+    }
+    let path = state_dir.join(UPDATE_DRAIN_LOCK);
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.nlink() == 1,
+            "update drain lock is not a private account-owned regular file"
+        );
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "update drain lock path must be a regular file"
+        );
+        file
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "could not acquire update drain shared lock within deadline: {err}"
+                ));
+            }
+        }
+    }
+    fs::File::open(state_dir)?.sync_all()?;
+    Ok(Some(UpdateDrainFence { _file: file }))
+}
+
+pub(crate) fn update_drain_active(state_dir: &Path) -> bool {
+    let path = state_dir.join(UPDATE_DRAIN_LOCK);
+    #[cfg(unix)]
+    let open_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+    };
+    #[cfg(not(unix))]
+    let open_res = fs::OpenOptions::new().read(true).open(&path);
+    let file = match open_res {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return true;
+    }
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(_) => true,
+    }
+}
+
 fn safe_lifecycle_error(
     error: anyhow::Error,
     code: &'static str,
@@ -1160,12 +1347,22 @@ pub(crate) fn installer_evidence(value: Option<&Value>) -> Value {
 /// Execute the incoming-release-owned native Rust installer.
 pub fn installer(arguments: &[String], dry_run: bool) -> Result<Value> {
     crate::installer::run(arguments, dry_run).map_err(|error| {
-        if error.downcast_ref::<InstallerError>().is_some() {
+        if error.downcast_ref::<InstallerError>().is_some()
+            || error.downcast_ref::<LifecycleError>().is_some()
+        {
             error
         } else {
             installer_preflight_error("preparation_failed")
         }
     })
+}
+
+pub fn releases_list() -> Result<Value> {
+    crate::installer::releases_list()
+}
+
+pub fn releases_prune(keep: usize, dry_run: bool) -> Result<Value> {
+    crate::installer::releases_prune(keep, dry_run)
 }
 
 /// Sanitized lifecycle evidence survives both a failed repair and a failed
@@ -1239,5 +1436,33 @@ mod repair_tests {
             "repair_report_invalid"
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_drain_active_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join(UPDATE_DRAIN_LOCK);
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let start = std::time::Instant::now();
+        assert!(
+            update_drain_active(dir.path()),
+            "B7: retained FIFO at update-drain.lock must fail closed as active"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "B7: update_drain_active must never block on a retained FIFO"
+        );
+        let acq_start = std::time::Instant::now();
+        assert!(
+            acquire_update_drain_fence(dir.path()).is_err(),
+            "M5: acquire_update_drain_fence must reject a FIFO without blocking"
+        );
+        assert!(
+            acq_start.elapsed() < std::time::Duration::from_millis(500),
+            "M5: acquire_update_drain_fence must compile with O_NONBLOCK and never block on a FIFO"
+        );
     }
 }

@@ -10,7 +10,9 @@ use crate::answerloop::{
     SlotOutcome, Stage, deterministic_presentation_order, layer_stage_guidance, next_directive,
 };
 use crate::capability::LaneId;
-use crate::config::{Config, Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, ModelConfig};
+use crate::config::{
+    Config, Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, MAX_GUIDANCE_BYTES, ModelConfig,
+};
 use crate::solver::contract::{
     AnswerTask, ModelSelection, NativeArtifact, NativeCompletion, NativeExecution, NativeOutcome,
     NativeReasonCode, NativeRequest, SelectTask, SharpenTask,
@@ -26,7 +28,62 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Hard ceiling on epochs simulated in one `agmi simulate answer --epochs` batch.
+pub const MAX_SIMULATE_BATCH_EPOCHS: usize = 20;
+
+/// Parse `--epochs` accepting either `START-END` (inclusive) or a single `EPOCH`,
+/// bounded to at most `MAX_SIMULATE_BATCH_EPOCHS` epochs.
+pub fn parse_epoch_range(raw: &str) -> Result<(u64, u64)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("invalid --epochs value; expected START-END (e.g. 150-160)");
+    }
+    let (start, end) = if let Some((a, b)) = trimmed.split_once('-') {
+        ensure!(
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit()),
+            "invalid --epochs range; expected non-negative integers START-END (e.g. 150-160)"
+        );
+        let start: u64 = a
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --epochs start value"))?;
+        let end: u64 = b
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --epochs end value"))?;
+        (start, end)
+    } else {
+        ensure!(
+            trimmed.bytes().all(|c| c.is_ascii_digit()),
+            "invalid --epochs value; expected START-END (e.g. 150-160)"
+        );
+        let ep: u64 = trimmed
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --epochs value"))?;
+        (ep, ep)
+    };
+    ensure!(
+        start <= end,
+        "invalid --epochs range: start ({start}) must be <= end ({end})"
+    );
+    ensure!(
+        end <= i64::MAX as u64,
+        "invalid --epochs range: end ({end}) exceeds supported range (max {})",
+        i64::MAX
+    );
+    let count = end
+        .checked_sub(start)
+        .and_then(|diff| diff.checked_add(1))
+        .ok_or_else(|| anyhow::anyhow!("invalid --epochs range: span overflow"))?;
+    ensure!(
+        count <= MAX_SIMULATE_BATCH_EPOCHS as u64,
+        "invalid --epochs range: {count} epochs exceeds maximum batch size of {MAX_SIMULATE_BATCH_EPOCHS}"
+    );
+    Ok((start, end))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartFrom {
@@ -60,6 +117,26 @@ pub struct SimulateAnswerOptions {
     pub pitch_model: Option<String>,
     pub sharpen_model: Option<String>,
     pub select_model: Option<String>,
+    pub user_guidance_file: Option<PathBuf>,
+    pub rubric_file: Option<PathBuf>,
+    pub sharpen_guidance_file: Option<PathBuf>,
+    pub select_guidance_file: Option<PathBuf>,
+    pub start_from: StartFrom,
+    pub output: Option<PathBuf>,
+    pub confirm: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SimulateAnswerBatchOptions {
+    pub start_epoch: u64,
+    pub end_epoch: u64,
+    pub pitch_count: Option<u32>,
+    pub max_sharpen_rounds: Option<u32>,
+    pub model: Option<String>,
+    pub pitch_model: Option<String>,
+    pub sharpen_model: Option<String>,
+    pub select_model: Option<String>,
+    pub user_guidance_file: Option<PathBuf>,
     pub rubric_file: Option<PathBuf>,
     pub sharpen_guidance_file: Option<PathBuf>,
     pub select_guidance_file: Option<PathBuf>,
@@ -162,6 +239,101 @@ fn reserved_target(config_path: &Path, config: &Config, target: &Path) -> bool {
     )
 }
 
+/// On Unix, open or create `dir` strictly pinned via `mkdirat`/`openat(..., O_NOFOLLOW)`
+/// starting from the deepest pre-existing non-private ancestor (stepping up across private
+/// user-owned directories left behind by any interrupted creation attempt) and unconditionally
+/// `sync_all()` each pinned parent FD across both new creation and `AlreadyExists` retries.
+#[cfg(unix)]
+fn open_or_create_private_dir_pinned(dir: &Path) -> Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let euid = unsafe { libc::geteuid() };
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = dir;
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                // Always step above `dir` itself (when it has a normal leaf name) AND above
+                // any private user-owned directory that an interrupted prior creation may have
+                // left unsynced in its parent, so the pinned parent receives `sync_all()`.
+                let step_above = cur == dir
+                    || (meta.is_dir() && meta.uid() == euid && (meta.mode() & 0o077) == 0);
+                if step_above && let Some(name) = cur.file_name() {
+                    let parent = match cur.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => p,
+                        _ => Path::new("."),
+                    };
+                    if cur != parent {
+                        components.push(name.to_os_string());
+                        cur = parent;
+                        if components.len() < 64 {
+                            // Step only above `dir` plus at most one private ancestor so we never
+                            // climb across unrelated user home directories.
+                            if cur != dir && components.len() >= 2 {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = cur.file_name().context(
+                    "cannot create private simulation directory without normal path component",
+                )?;
+                components.push(name.to_os_string());
+                cur = match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+            }
+            Err(err) => {
+                return Err(err).context("cannot inspect simulation parent directory");
+            }
+        }
+    }
+    components.reverse();
+    let mut base_opts = std::fs::OpenOptions::new();
+    base_opts.read(true);
+    base_opts.custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC);
+    let mut cur_fd = base_opts
+        .open(cur)
+        .context("cannot open simulation ancestor directory")?;
+    for comp in &components {
+        let cname = CString::new(comp.as_bytes())
+            .context("simulation directory path contains interior NUL byte")?;
+        let rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), cname.as_ptr(), 0o700) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err).context("cannot create private simulation directory");
+            }
+        }
+        // Unconditionally sync the pinned parent FD (even on AlreadyExists) so a retry or
+        // concurrent creator establishes directory-entry durability before publishing reports.
+        cur_fd
+            .sync_all()
+            .context("cannot sync parent directory for private simulation directory")?;
+        let raw = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("simulation directory must be a real non-symlink directory");
+        }
+        cur_fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    }
+    Ok(cur_fd)
+}
+
 fn open_private_dir(dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
     let open_checked = |path: &Path| -> std::io::Result<std::fs::File> {
         let mut opts = std::fs::OpenOptions::new();
@@ -173,20 +345,28 @@ fn open_private_dir(dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
         }
         opts.open(path)
     };
+    #[cfg(unix)]
+    let file = if create {
+        open_or_create_private_dir_pinned(dir)?
+    } else {
+        match open_checked(dir) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .context("simulation directory must be a real non-symlink directory");
+            }
+        }
+    };
+    #[cfg(not(unix))]
     let file = match open_checked(dir) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if !create {
                 return Ok(None);
             }
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
+            std::fs::DirBuilder::new()
+                .recursive(true)
                 .create(dir)
                 .context("cannot create private simulation directory")?;
             open_checked(dir).context("cannot open private simulation directory")?
@@ -209,15 +389,250 @@ fn open_private_dir(dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
             meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
             "simulation directory must be owned by this user and private (0700)"
         );
+        if create {
+            probe_pinned_dir_writable(&file)?;
+        }
     }
     Ok(Some(file))
 }
 
+/// Probe effective kernel write+search access on an already-pinned private directory FD
+/// BEFORE any model calls run, catching `0500` permissions, `EROFS`, ACLs, and immutable
+/// flags without racing pathname resolution.
+#[cfg(unix)]
+fn probe_pinned_dir_writable(dir_fd: &std::fs::File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = dir_fd
+        .metadata()
+        .context("cannot inspect simulation directory permissions")?;
+    ensure!(
+        meta.mode() & 0o700 == 0o700,
+        "simulation directory must be private and owner-writable (0700)"
+    );
+    let nonce = new_invocation_id()?;
+    let probe_name = format!(".agmi-sim-probe-{}-{}", std::process::id(), &nonce[..12]);
+    let c_name = std::ffi::CString::new(probe_name.as_bytes()).context("invalid probe filename")?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("simulation directory is not writable by this user");
+    }
+    unsafe {
+        libc::close(fd);
+    }
+    let unlink_rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+    if unlink_rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("cannot clean up simulation directory write probe");
+    }
+    Ok(())
+}
+
+/// Verify after FD-relative publication whether BOTH the pinned-directory entry AND
+/// `report_path` still resolve to the exact live kernel object held open by `published`
+/// (retaining the created file descriptor prevents unlink+inode reuse across the batch).
+/// Never republishes through a moved or replaced path.
+#[cfg(unix)]
+fn published_path_matches_file(
+    pinned_dir: &std::fs::File,
+    report_name: &std::ffi::OsStr,
+    report_path: &Path,
+    published: &crate::fs_util::PublishedFile,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(live_identity) = published.live_identity() else {
+        return false;
+    };
+    let Ok(c_name) = std::ffi::CString::new(report_name.as_bytes()) else {
+        return false;
+    };
+    let mut fd_stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            pinned_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut fd_stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 || (fd_stat.st_dev as u64, fd_stat.st_ino as u64) != live_identity {
+        return false;
+    }
+    let Ok(path_meta) = std::fs::symlink_metadata(report_path) else {
+        return false;
+    };
+    (path_meta.dev(), path_meta.ino()) == live_identity
+}
+
+#[cfg(unix)]
+fn pinned_dir_matches_path(pinned_dir: &std::fs::File, dir_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(fd_meta), Ok(path_meta)) = (pinned_dir.metadata(), std::fs::symlink_metadata(dir_path))
+    else {
+        return false;
+    };
+    (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino())
+}
+
+/// Open `<state_dir>/simulations` strictly relative to a pinned `state_dir` FD via
+/// `openat`/`mkdirat` with `O_NOFOLLOW`, closing any intermediate rename or symlink race.
+#[cfg(unix)]
+fn open_default_simulations_dir(state_dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let state_fd = open_private_dir(state_dir, false)?
+        .context("production state_dir must exist as a private directory (0700)")?;
+    if create {
+        let rc = unsafe { libc::mkdirat(state_fd.as_raw_fd(), c"simulations".as_ptr(), 0o700) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err).context("cannot create private simulation directory");
+            }
+        }
+        // Unconditionally sync pinned `state_fd` (even on `AlreadyExists`) so a retry after an
+        // interrupted directory creation still establishes parent-directory entry durability.
+        state_fd
+            .sync_all()
+            .context("cannot sync state_dir for private simulation directory")?;
+    }
+    let raw = unsafe {
+        libc::openat(
+            state_fd.as_raw_fd(),
+            c"simulations".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if !create && err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err)
+            .context("simulation directory must be a real non-symlink private directory");
+    }
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let meta = file
+        .metadata()
+        .context("cannot inspect simulation directory")?;
+    ensure!(
+        meta.is_dir(),
+        "simulation directory must be a real non-symlink directory"
+    );
+    ensure!(
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "simulation directory must be owned by this user and private (0700)"
+    );
+    if create {
+        probe_pinned_dir_writable(&file)?;
+    }
+    Ok(Some(file))
+}
+
+/// Walk an already-opened directory FD upward via `openat(fd, "..")` to verify by kernel
+/// `(dev, ino)` identity that the pinned directory is neither `state_dir` nor any descendant
+/// of `state_dir`, failing closed on any `state_dir` inspection error.
+#[cfg(unix)]
+fn verify_pinned_dir_outside_state_dir(dir_fd: &std::fs::File, state_dir: &Path) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let state_fd = open_private_dir(state_dir, false)?
+        .context("cannot inspect production state_dir to verify simulation output ancestry")?;
+    let state_meta = state_fd
+        .metadata()
+        .context("cannot inspect production state_dir metadata")?;
+    let state_id = (state_meta.dev(), state_meta.ino());
+    let mut cur_meta = dir_fd
+        .metadata()
+        .context("cannot inspect pinned simulation directory")?;
+    let mut cur_id = (cur_meta.dev(), cur_meta.ino());
+    if cur_id == state_id {
+        bail!("simulation --output parent cannot reside inside production state_dir");
+    }
+    let mut cur_owned: Option<OwnedFd> = None;
+    for _ in 0..128 {
+        let fd = cur_owned
+            .as_ref()
+            .map_or(dir_fd.as_raw_fd(), |owned| owned.as_raw_fd());
+        let parent_raw = unsafe {
+            libc::openat(
+                fd,
+                c"..".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if parent_raw < 0 {
+            bail!("cannot verify pinned simulation directory ancestry");
+        }
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(parent_raw) };
+        let parent_file = std::fs::File::from(parent_fd);
+        cur_meta = parent_file
+            .metadata()
+            .context("cannot inspect ancestor of pinned simulation directory")?;
+        let next_id = (cur_meta.dev(), cur_meta.ino());
+        if next_id == state_id {
+            bail!("simulation --output parent cannot reside inside production state_dir");
+        }
+        if next_id == cur_id {
+            return Ok(());
+        }
+        cur_id = next_id;
+        cur_owned = Some(OwnedFd::from(parent_file));
+    }
+    bail!("simulation --output directory ancestry exceeded verification depth");
+}
+
+#[cfg(unix)]
+fn verify_name_absent_in_dir(dir_fd: &std::fs::File, name: &std::ffi::OsStr) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_name = std::ffi::CString::new(name.as_bytes())
+        .context("simulation --output filename contains invalid NUL byte")?;
+    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut stat_buf,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        bail!(
+            "simulation --output already exists; refusing to replace an existing file or symlink"
+        );
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return Err(err).context("cannot verify simulation --output target absence");
+    }
+    Ok(())
+}
+
+fn validate_utf8_path<'a>(path: &'a Path, label: &str) -> Result<&'a str> {
+    path.to_str()
+        .with_context(|| format!("{label} path must be valid UTF-8"))
+}
+
 /// Validate simulation report destination BEFORE dry-run returns or any model calls run.
-/// Explicit `--output` may never target `config.toml`, `credential_file`, symlinks,
-/// directories, or any path inside `state_dir`.
-/// When `create_dir` is true, returns the pinned private parent directory FD so
-/// report publication cannot race intermediate directory renames.
+/// Explicit `--output` must be valid UTF-8, have a normal filename, and never target
+/// `config.toml`, `credential_file`, symlinks, existing files, or any path inside `state_dir`.
+/// When `create_dir` is true, returns the pinned private parent directory FD so report
+/// publication cannot race intermediate directory renames during model execution.
 fn validate_report_destination(
     config_path: &Path,
     config: &Config,
@@ -225,6 +640,25 @@ fn validate_report_destination(
     create_dir: bool,
 ) -> Result<Option<std::fs::File>> {
     if let Some(target) = output {
+        let target_str = validate_utf8_path(target, "simulation --output")?;
+        ensure!(
+            !target_str.is_empty()
+                && !target_str.ends_with('/')
+                && !target_str.ends_with(std::path::MAIN_SEPARATOR),
+            "simulation --output must be a regular report filename, not a directory path"
+        );
+        let raw_last = target_str
+            .rsplit(['/', std::path::MAIN_SEPARATOR])
+            .next()
+            .unwrap_or("");
+        ensure!(
+            !raw_last.is_empty() && raw_last != "." && raw_last != "..",
+            "simulation --output must end with a regular report filename"
+        );
+        let file_name = target
+            .file_name()
+            .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+            .context("simulation --output must include a regular report filename")?;
         ensure!(
             !reserved_target(config_path, config, target),
             "simulation --output cannot target configuration, credentials, or production state_dir"
@@ -242,10 +676,25 @@ fn validate_report_destination(
             !reserved_target(config_path, config, parent),
             "simulation --output parent cannot reside inside production state_dir"
         );
-        open_private_dir(parent, create_dir)
+        let pinned = open_private_dir(parent, create_dir)?;
+        #[cfg(unix)]
+        if let Some(dir_fd) = pinned.as_ref() {
+            verify_pinned_dir_outside_state_dir(dir_fd, &config.state_dir)?;
+            verify_name_absent_in_dir(dir_fd, file_name)?;
+        }
+        let _ = file_name;
+        Ok(pinned)
     } else {
         let dir = config.state_dir.join("simulations");
-        open_private_dir(&dir, create_dir)
+        let _ = validate_utf8_path(&dir, "simulation report directory")?;
+        #[cfg(unix)]
+        {
+            open_default_simulations_dir(&config.state_dir, create_dir)
+        }
+        #[cfg(not(unix))]
+        {
+            open_private_dir(&dir, create_dir)
+        }
     }
 }
 
@@ -254,18 +703,14 @@ fn read_cli_guidance_file(
     config: &Config,
     path: &Path,
     required_nonblank: bool,
+    max_bytes: usize,
 ) -> Result<String> {
     let reserved = crate::fs_util::ReservedContext {
         config_path,
         credential_file: &config.network.credential_file,
         state_dir: &config.state_dir,
     };
-    let bytes = crate::fs_util::read_bounded_regular_checked(
-        path,
-        MAX_ANSWERLOOP_GUIDANCE_BYTES,
-        false,
-        &reserved,
-    )
+    let bytes = crate::fs_util::read_bounded_regular_checked(path, max_bytes, false, &reserved)
     .map_err(|err| match err {
         crate::fs_util::RegularReadError::ReservedTarget => {
             anyhow::anyhow!(
@@ -359,10 +804,37 @@ fn route_summary(model: &ModelConfig) -> Value {
     summary
 }
 
+#[derive(Clone, Debug, Default)]
+struct PreloadedSimulationGuidance {
+    user_guidance: Option<String>,
+    rubric: Option<String>,
+    sharpen_guidance: Option<String>,
+    select_guidance: Option<String>,
+    default_rubric: Option<String>,
+    default_sharpen_guidance: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct BatchSelectionPin {
+    database_id: String,
+    epoch: u64,
+    preloaded: Option<PreloadedSimulationGuidance>,
+}
+
+#[cfg(test)]
 fn reconstruct_inputs(
     config_path: &Path,
     config: &Config,
     opts: &SimulateAnswerOptions,
+) -> Result<ReconstructedInputs> {
+    reconstruct_inputs_pinned(config_path, config, opts, None)
+}
+
+fn reconstruct_inputs_pinned(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerOptions,
+    pin: Option<&BatchSelectionPin>,
 ) -> Result<ReconstructedInputs> {
     if opts.start_from == StartFrom::Submitted {
         ensure!(
@@ -371,6 +843,13 @@ fn reconstruct_inputs(
         );
     }
     let store = Store::read_only(config)?.context("journal not initialized")?;
+    let database_id = store.database_identity()?.0;
+    if let Some(pin) = pin {
+        ensure!(
+            database_id == pin.database_id,
+            "journal database identity changed since batch selection; refusing child execution"
+        );
+    }
     let op = store
         .operation(opts.operation_id)?
         .context("historical operation not found")?;
@@ -378,12 +857,19 @@ fn reconstruct_inputs(
         op.kind == LaneId::Answer,
         "historical operation is not an answer operation"
     );
-    let database_id = store.database_identity()?.0;
 
     let solver_val = &op.request["solver"];
-    let epoch = solver_val["epoch"]
-        .as_u64()
-        .context("historical operation missing solver.epoch")?;
+    let epoch = op
+        .strict_epoch
+        .context("historical operation missing or ambiguous solver.epoch")?;
+    if let Some(pin) = pin {
+        ensure!(
+            epoch == pin.epoch,
+            "operation #{} epoch ({epoch}) changed since batch selection (expected {})",
+            opts.operation_id,
+            pin.epoch
+        );
+    }
     let min_chars = solver_val["min_chars"]
         .as_u64()
         .context("historical operation missing solver.min_chars")? as usize;
@@ -391,7 +877,9 @@ fn reconstruct_inputs(
         .as_u64()
         .context("historical operation missing solver.max_chars")? as usize;
     ensure!(
-        min_chars > 0 && min_chars <= max_chars && max_chars <= 10_000,
+        min_chars > 0
+            && min_chars <= max_chars
+            && max_chars <= crate::protocol::MAX_CHALLENGE_ANSWER_CHARS,
         "historical operation has invalid answer length bounds"
     );
     let words: Vec<String> = solver_val["words"]
@@ -405,19 +893,26 @@ fn reconstruct_inputs(
         })
         .collect::<Result<Vec<_>>>()?;
     ensure!(
-        !words.is_empty(),
-        "historical operation has empty challenge words"
+        crate::solver::valid_challenge_words(&words),
+        "historical operation has invalid challenge words (count, byte length, or control characters)"
     );
-    let history: Vec<String> = solver_val
-        .get("history")
-        .and_then(Value::as_array)
-        .map(|arr| {
+    let history: Vec<String> = match solver_val.get("history") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            ensure!(
+                arr.len() <= 100,
+                "historical operation exceeds solver history limit"
+            );
             arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .context("historical operation has non-string history item")
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        Some(_) => bail!("historical operation has non-array solver.history"),
+    };
     let submitted_answer = op
         .payload
         .as_ref()
@@ -450,6 +945,7 @@ fn reconstruct_inputs(
     let base_answer_model = &config.capabilities.answer.model;
     let configured_al = config.capabilities.answer.preparation.answer_loop.as_ref();
 
+    let preloaded = pin.and_then(|p| p.preloaded.as_ref());
     let (core_guidance, user_guidance, rubric, sharpen_guidance, select_guidance, provenance) =
         if historical_was_answerloop {
             let mats = store.answerloop_materials_by_role(origin_operation_id)?;
@@ -467,33 +963,71 @@ fn reconstruct_inputs(
                 !core.trim().is_empty(),
                 "historical AnswerLoop core_guidance is blank"
             );
-            let user = require_mat("guidance_user")?;
-            let (rubric, rubric_src) = if let Some(path) = &opts.rubric_file {
+            let (user, user_src) = if let Some(text) =
+                preloaded.and_then(|g| g.user_guidance.as_ref())
+            {
+                (text.clone(), "cli_override")
+            } else if let Some(path) = &opts.user_guidance_file {
                 (
-                    read_cli_guidance_file(config_path, config, path, true)?,
+                    read_cli_guidance_file(config_path, config, path, false, MAX_GUIDANCE_BYTES)?,
+                    "cli_override",
+                )
+            } else {
+                (require_mat("guidance_user")?, "historical_captured")
+            };
+            let (rubric, rubric_src) = if let Some(text) = preloaded.and_then(|g| g.rubric.as_ref())
+            {
+                (text.clone(), "cli_override")
+            } else if let Some(path) = &opts.rubric_file {
+                (
+                    read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        true,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?,
                     "cli_override",
                 )
             } else {
                 (require_mat("rubric")?, "historical_captured")
             };
-            let (sharpen, sharpen_src) = if let Some(path) = &opts.sharpen_guidance_file {
-                let user = read_cli_guidance_file(config_path, config, path, false)?;
-                (
-                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
-                    "cli_override",
-                )
-            } else {
-                (require_mat("guidance_sharpen")?, "historical_captured")
-            };
-            let (select, select_src) = if let Some(path) = &opts.select_guidance_file {
-                let user = read_cli_guidance_file(config_path, config, path, false)?;
-                (
-                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
-                    "cli_override",
-                )
-            } else {
-                (require_mat("guidance_select")?, "historical_captured")
-            };
+            let (sharpen, sharpen_src) =
+                if let Some(text) = preloaded.and_then(|g| g.sharpen_guidance.as_ref()) {
+                    (text.clone(), "cli_override")
+                } else if let Some(path) = &opts.sharpen_guidance_file {
+                    let user = read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        false,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
+                    (
+                        layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
+                        "cli_override",
+                    )
+                } else {
+                    (require_mat("guidance_sharpen")?, "historical_captured")
+                };
+            let (select, select_src) =
+                if let Some(text) = preloaded.and_then(|g| g.select_guidance.as_ref()) {
+                    (text.clone(), "cli_override")
+                } else if let Some(path) = &opts.select_guidance_file {
+                    let user = read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        false,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
+                    (
+                        layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
+                        "cli_override",
+                    )
+                } else {
+                    (require_mat("guidance_select")?, "historical_captured")
+                };
             (
                 core,
                 user,
@@ -505,7 +1039,7 @@ fn reconstruct_inputs(
                     "origin_operation_id": origin_operation_id,
                     "historical_payload_status": payload_status.as_str(),
                     "core_guidance": "historical_captured",
-                    "user_guidance": "historical_captured",
+                    "user_guidance": user_src,
                     "rubric": rubric_src,
                     "sharpen_guidance": sharpen_src,
                     "select_guidance": select_src,
@@ -524,15 +1058,38 @@ fn reconstruct_inputs(
                 })
                 .context("historical native operation missing non-empty solver.core_guidance")?
                 .to_owned();
-            let user = origin_solver_val
-                .get("guidance")
-                .and_then(Value::as_str)
-                .or_else(|| solver_val.get("guidance").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_owned();
-            let (rubric, rubric_src) = if let Some(path) = &opts.rubric_file {
+            let (user, user_src) = if let Some(text) =
+                preloaded.and_then(|g| g.user_guidance.as_ref())
+            {
+                (text.clone(), "cli_override")
+            } else if let Some(path) = &opts.user_guidance_file {
                 (
-                    read_cli_guidance_file(config_path, config, path, true)?,
+                    read_cli_guidance_file(config_path, config, path, false, MAX_GUIDANCE_BYTES)?,
+                    "cli_override",
+                )
+            } else {
+                (
+                    origin_solver_val
+                        .get("guidance")
+                        .and_then(Value::as_str)
+                        .or_else(|| solver_val.get("guidance").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .to_owned(),
+                    "historical_captured",
+                )
+            };
+            let (rubric, rubric_src) = if let Some(text) = preloaded.and_then(|g| g.rubric.as_ref())
+            {
+                (text.clone(), "cli_override")
+            } else if let Some(path) = &opts.rubric_file {
+                (
+                    read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        true,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?,
                     "cli_override",
                 )
             } else if let Some(al) = configured_al
@@ -542,67 +1099,109 @@ fn reconstruct_inputs(
             } else if let Some(al) = configured_al
                 && let Some(path) = &al.rubric_file
             {
-                (
-                    read_cli_guidance_file(config_path, config, path, true)?,
-                    "simulation_supplied_config",
-                )
+                let text = if let Some(cached) = preloaded.and_then(|g| g.default_rubric.as_ref()) {
+                    cached.clone()
+                } else {
+                    read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        true,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?
+                };
+                (text, "simulation_supplied_config")
             } else {
                 (BUNDLED_RUBRIC.to_owned(), "simulation_supplied_bundled")
             };
-            let (sharpen, sharpen_src) = if let Some(path) = &opts.sharpen_guidance_file {
-                let user = read_cli_guidance_file(config_path, config, path, false)?;
-                (
-                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
-                    "cli_override",
-                )
-            } else if let Some(al) = configured_al
-                && !al.sharpen_guidance.trim().is_empty()
-            {
-                (
-                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &al.sharpen_guidance),
-                    "simulation_supplied_config",
-                )
-            } else if let Some(al) = configured_al
-                && let Some(path) = &al.sharpen_guidance_file
-            {
-                let user = read_cli_guidance_file(config_path, config, path, false)?;
-                (
-                    layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
-                    "simulation_supplied_config",
-                )
-            } else {
-                (
-                    BUNDLED_SHARPEN_GUIDANCE.to_owned(),
-                    "simulation_supplied_bundled",
-                )
-            };
-            let (select, select_src) = if let Some(path) = &opts.select_guidance_file {
-                let user = read_cli_guidance_file(config_path, config, path, false)?;
-                (
-                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
-                    "cli_override",
-                )
-            } else if let Some(al) = configured_al
-                && !al.select_guidance.trim().is_empty()
-            {
-                (
-                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &al.select_guidance),
-                    "simulation_supplied_config",
-                )
-            } else if let Some(al) = configured_al
-                && let Some(path) = &al.select_guidance_file
-            {
-                let user = read_cli_guidance_file(config_path, config, path, false)?;
-                (
-                    layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
-                    "simulation_supplied_config",
-                )
-            } else {
-                (
-                    BUNDLED_SELECT_GUIDANCE.to_owned(),
-                    "simulation_supplied_bundled",
-                )
-            };
+            let (sharpen, sharpen_src) =
+                if let Some(text) = preloaded.and_then(|g| g.sharpen_guidance.as_ref()) {
+                    (text.clone(), "cli_override")
+                } else if let Some(path) = &opts.sharpen_guidance_file {
+                    let user = read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        false,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
+                    (
+                        layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user),
+                        "cli_override",
+                    )
+                } else if let Some(al) = configured_al
+                    && !al.sharpen_guidance.trim().is_empty()
+                {
+                    (
+                        layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &al.sharpen_guidance),
+                        "simulation_supplied_config",
+                    )
+                } else if let Some(al) = configured_al
+                    && let Some(path) = &al.sharpen_guidance_file
+                {
+                    let text = if let Some(cached) =
+                        preloaded.and_then(|g| g.default_sharpen_guidance.as_ref())
+                    {
+                        cached.clone()
+                    } else {
+                        let user = read_cli_guidance_file(
+                            config_path,
+                            config,
+                            path,
+                            false,
+                            MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                        )?;
+                        layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user)
+                    };
+                    (text, "simulation_supplied_config")
+                } else {
+                    (
+                        BUNDLED_SHARPEN_GUIDANCE.to_owned(),
+                        "simulation_supplied_bundled",
+                    )
+                };
+            let (select, select_src) =
+                if let Some(text) = preloaded.and_then(|g| g.select_guidance.as_ref()) {
+                    (text.clone(), "cli_override")
+                } else if let Some(path) = &opts.select_guidance_file {
+                    let user = read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        false,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
+                    (
+                        layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
+                        "cli_override",
+                    )
+                } else if let Some(al) = configured_al
+                    && !al.select_guidance.trim().is_empty()
+                {
+                    (
+                        layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &al.select_guidance),
+                        "simulation_supplied_config",
+                    )
+                } else if let Some(al) = configured_al
+                    && let Some(path) = &al.select_guidance_file
+                {
+                    let user = read_cli_guidance_file(
+                        config_path,
+                        config,
+                        path,
+                        false,
+                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    )?;
+                    (
+                        layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user),
+                        "simulation_supplied_config",
+                    )
+                } else {
+                    (
+                        BUNDLED_SELECT_GUIDANCE.to_owned(),
+                        "simulation_supplied_bundled",
+                    )
+                };
             (
                 core,
                 user,
@@ -614,7 +1213,7 @@ fn reconstruct_inputs(
                     "origin_operation_id": origin_operation_id,
                     "historical_payload_status": payload_status.as_str(),
                     "core_guidance": "historical_captured",
-                    "user_guidance": "historical_captured",
+                    "user_guidance": user_src,
                     "rubric": rubric_src,
                     "sharpen_guidance": sharpen_src,
                     "select_guidance": select_src,
@@ -802,6 +1401,37 @@ fn map_outcome(out: NativeOutcome) -> SlotOutcome {
     }
 }
 
+/// Typed publication-only error carrying the exact confirmed inference calls already spent
+/// so batch aggregation preserves known call spend rather than marking it unknown.
+#[derive(Debug)]
+struct ReportPublicationError {
+    calls_used: u64,
+    duration_seconds: u64,
+    detail: String,
+}
+impl std::fmt::Display for ReportPublicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+impl std::error::Error for ReportPublicationError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimulateRunDisposition {
+    /// Native execution ran and produced a valid candidate (comparison may be win/loss/tie/undecided).
+    Completed,
+    /// Native execution refused or aborted before producing a valid candidate or comparison verdict.
+    ExecutionRefused { failure_stage: &'static str },
+}
+
+struct SimulateSingleOutcome {
+    data: Value,
+    disposition: SimulateRunDisposition,
+    published_report_path: Option<PathBuf>,
+    #[cfg(unix)]
+    published_file: Option<crate::fs_util::PublishedFile>,
+}
+
 pub async fn simulate_answer(
     config_path: &Path,
     config: &Config,
@@ -814,14 +1444,73 @@ async fn simulate_answer_with_runner<F, Fut>(
     config_path: &Path,
     config: &Config,
     opts: &SimulateAnswerOptions,
-    mut runner: F,
+    runner: F,
 ) -> Result<Value>
 where
     F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
     Fut: Future<Output = Result<NativeCompletion>>,
 {
-    validate_report_destination(config_path, config, opts.output.as_deref(), false)?;
-    let inputs = reconstruct_inputs(config_path, config, opts)?;
+    Ok(
+        simulate_answer_with_runner_in_dir(config_path, config, opts, None, None, runner)
+            .await?
+            .data,
+    )
+}
+
+async fn simulate_answer_with_runner_in_dir<F, Fut>(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerOptions,
+    pinned_dir_override: Option<&std::fs::File>,
+    selection_pin: Option<&BatchSelectionPin>,
+    mut runner: F,
+) -> Result<SimulateSingleOutcome>
+where
+    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    Fut: Future<Output = Result<NativeCompletion>>,
+{
+    let owned_pinned_dir = if pinned_dir_override.is_some() {
+        None
+    } else {
+        validate_report_destination(config_path, config, opts.output.as_deref(), opts.confirm)?
+    };
+    let inputs = reconstruct_inputs_pinned(config_path, config, opts, selection_pin)?;
+    if opts.start_from == StartFrom::Fresh {
+        let _ = AnswerTask::new_answerloop_pitch(SolverRequest {
+            id: "x".repeat(256),
+            kind: LaneId::Answer,
+            epoch: inputs.epoch,
+            words: inputs.words.clone(),
+            min_chars: inputs.min_chars,
+            max_chars: inputs.max_chars,
+            assignment: None,
+            candidate: None,
+            history: inputs.history.clone(),
+            guidance: inputs.user_guidance.clone(),
+            core_guidance: inputs.core_guidance.clone(),
+            candidate_author: None,
+            author_history: None,
+        })?;
+    } else {
+        let incumbent = inputs
+            .submitted_answer
+            .as_deref()
+            .context("submitted simulation requires a confirmed historical submitted answer")?;
+        let _ = SharpenTask::new(SharpenRequest {
+            id: "x".repeat(256),
+            epoch: inputs.epoch,
+            words: inputs.words.clone(),
+            min_chars: inputs.min_chars,
+            max_chars: inputs.max_chars,
+            history: inputs.history.clone(),
+            incumbent_draft: incumbent.to_owned(),
+            round: 1,
+            rubric: inputs.rubric.clone(),
+            guidance: inputs.user_guidance.clone(),
+            core_guidance: inputs.core_guidance.clone(),
+            sharpen_guidance: inputs.sharpen_guidance.clone(),
+        })?;
+    }
     let comparison_planned =
         opts.start_from == StartFrom::Fresh && inputs.submitted_answer.is_some();
     let planned_total_calls = inputs
@@ -889,10 +1578,17 @@ where
         out["next_action"] = json!(
             "rerun with --confirm to execute local simulation model calls (never submits to MinePOA)"
         );
-        return Ok(out);
+        return Ok(SimulateSingleOutcome {
+            data: out,
+            disposition: SimulateRunDisposition::Completed,
+            published_report_path: None,
+            #[cfg(unix)]
+            published_file: None,
+        });
     }
 
     let started_at = now();
+    let started_instant = Instant::now();
     let nonce = new_invocation_id()?;
     let run_id = format!(
         "sim-{}-{}-{}",
@@ -994,7 +1690,7 @@ where
             } => {
                 let slot_id = next_slot_id;
                 next_slot_id += 1;
-                let req = NativeRequest::Answer(AnswerTask::new(SolverRequest {
+                let req = NativeRequest::Answer(AnswerTask::new_answerloop_pitch(SolverRequest {
                     id: format!("{run_id}-s{slot_index}"),
                     kind: LaneId::Answer,
                     epoch: inputs.epoch,
@@ -1318,12 +2014,27 @@ where
                     "rubric_verdict": grades,
                     "select_rationale": rationale,
                 }));
+                // In `--start-from submitted`, an invalid completed Select makes the run's
+                // refusal (`select_artifact_invalid`) irrevocable; stop immediately after
+                // recording and charging this terminal slot instead of spending doomed calls
+                // on subsequent rounds.
+                if opts.start_from == StartFrom::Submitted
+                    && exec == SlotExecution::Completed
+                    && outcome == SlotOutcome::Invalid
+                {
+                    break (
+                        crate::answerloop::derive_incumbent(&observed_slots),
+                        crate::answerloop::StopReason::Invalidated,
+                    );
+                }
             }
         }
     };
 
     let winner_answer = winner_slot_id.and_then(|id| drafts.get(&id).cloned());
     let mut simulated_local_comparison = Value::Null;
+    let mut comparison_native_execution: Option<NativeExecution> = None;
+    let mut comparison_artifact_failed = false;
     if opts.start_from == StartFrom::Fresh
         && let (Some(submitted), Some(sim_winner)) =
             (inputs.submitted_answer.as_deref(), winner_answer.as_deref())
@@ -1331,8 +2042,10 @@ where
         if submitted == sim_winner {
             simulated_local_comparison = json!({
                 "official_grade": false,
+                "eligibility_assessed": false,
                 "historical_payload_status": inputs.payload_status.as_str(),
                 "basis": "identical_to_historical_baseline",
+                "note": "identical text; semantic rule eligibility was not independently assessed",
                 "preferred": "tie",
                 "decision": "keep_incumbent",
                 "reason_code": "tie_equivalent",
@@ -1340,6 +2053,7 @@ where
         } else if now() >= run_deadline_at {
             simulated_local_comparison = json!({
                 "official_grade": false,
+                "eligibility_assessed": false,
                 "historical_payload_status": inputs.payload_status.as_str(),
                 "basis": "skipped_run_deadline_reached",
                 "preferred": "undecided",
@@ -1371,6 +2085,7 @@ where
             })?);
             let timeout = clamped_stage_timeout();
             let comp = runner(req, inputs.select_model.clone(), timeout).await?;
+            comparison_native_execution = Some(comp.evidence.execution);
             let exec = map_execution(comp.evidence.execution);
             if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                 calls_used = calls_used.saturating_add(1);
@@ -1405,8 +2120,10 @@ where
                     };
                     json!({
                         "official_grade": false,
+                        "eligibility_assessed": true,
                         "historical_payload_status": inputs.payload_status.as_str(),
                         "presentation_order": order.as_str(),
+                        "requested_route": route_summary(&inputs.select_model),
                         "observed_route": observed_route,
                         "preferred": preferred,
                         "decision": dec.as_str(),
@@ -1419,14 +2136,17 @@ where
                     })
                 }
                 _ => {
+                    comparison_artifact_failed = true;
                     let observed_route = crate::solver::contract::observed_route_value(
                         &comp.evidence.reported,
                         None,
                     );
                     json!({
                         "official_grade": false,
+                        "eligibility_assessed": false,
                         "historical_payload_status": inputs.payload_status.as_str(),
                         "presentation_order": order.as_str(),
+                        "requested_route": route_summary(&inputs.select_model),
                         "observed_route": observed_route,
                         "preferred": "undecided",
                         "execution": exec.as_str(),
@@ -1437,9 +2157,141 @@ where
         }
     }
 
-    let pinned_dir =
-        validate_report_destination(config_path, config, opts.output.as_deref(), true)?
-            .context("private simulation report directory descriptor unavailable")?;
+    // Inspect live native slots separately from any historical submitted seed (slot 0 in
+    // `--start-from submitted` mode) so retained baselines from zero live attempts,
+    // all-`NotStarted` refusals, unknown-only execution, invalid in-loop Select/Sharpen
+    // artifacts, or uncompared aborts NEVER report `Completed` or count as a simulated
+    // epoch, while preserving legitimate completed comparisons that chose to keep the
+    // incumbent (`Stage::Select` with `Completed` + `Captured`).
+    let live_slots = if opts.start_from == StartFrom::Submitted {
+        observed_slots.get(1..).unwrap_or(&[])
+    } else {
+        &observed_slots[..]
+    };
+    let all_live_not_started = !live_slots.is_empty()
+        && live_slots
+            .iter()
+            .all(|s| s.execution == SlotExecution::NotStarted);
+    let submitted_seed_no_live_attempt =
+        opts.start_from == StartFrom::Submitted && live_slots.is_empty();
+    let submitted_seed_no_completed_live = opts.start_from == StartFrom::Submitted
+        && !live_slots.is_empty()
+        && !live_slots
+            .iter()
+            .any(|s| s.execution == SlotExecution::Completed);
+    let submitted_seed_has_captured_select = live_slots.iter().any(|s| {
+        s.stage == Stage::Select
+            && s.execution == SlotExecution::Completed
+            && s.outcome == SlotOutcome::Captured
+    });
+    // For `--start-from submitted`, ANY live Select prelaunch refusal, live Unknown execution,
+    // or live Select invalid artifact across ANY round fails the simulation unconditionally
+    // (never bypassed because an earlier round captured a Select). Uncompared incumbent fallbacks
+    // (zero captured Select) additionally classify deadline exhaustion and invalid Sharpen.
+    let submitted_seed_failure: Option<&'static str> = if opts.start_from == StartFrom::Submitted {
+        if matches!(
+            stop_reason,
+            crate::answerloop::StopReason::PrelaunchStoppedSelect
+        ) || live_slots
+            .iter()
+            .any(|s| s.stage == Stage::Select && s.execution == SlotExecution::NotStarted)
+        {
+            Some("select_prelaunch_refused")
+        } else if matches!(
+            stop_reason,
+            crate::answerloop::StopReason::IncumbentKeptAfterSlotUnknown
+        ) || live_slots
+            .iter()
+            .any(|s| s.execution == SlotExecution::Unknown)
+        {
+            Some("native_execution_unknown")
+        } else if live_slots.iter().any(|s| {
+            s.stage == Stage::Select
+                && s.execution == SlotExecution::Completed
+                && s.outcome == SlotOutcome::Invalid
+        }) {
+            Some("select_artifact_invalid")
+        } else if winner_slot_id == Some(1) && !submitted_seed_has_captured_select {
+            if matches!(
+                stop_reason,
+                crate::answerloop::StopReason::DeadlineReachedWithIncumbent
+            ) {
+                Some("run_deadline_reached_before_comparison")
+            } else if live_slots.iter().any(|s| {
+                s.stage == Stage::Sharpen
+                    && s.execution == SlotExecution::Completed
+                    && s.outcome == SlotOutcome::Invalid
+            }) {
+                Some("sharpen_artifact_invalid")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut disposition = if submitted_seed_no_live_attempt {
+        let failure_stage = match stop_reason {
+            crate::answerloop::StopReason::BudgetHeadroomExhausted => {
+                "insufficient_budget_for_sharpen"
+            }
+            crate::answerloop::StopReason::DeadlineReachedWithIncumbent
+            | crate::answerloop::StopReason::AbortedDeadline => {
+                "run_deadline_reached_before_live_execution"
+            }
+            _ => "no_live_execution_attempted",
+        };
+        SimulateRunDisposition::ExecutionRefused { failure_stage }
+    } else if all_live_not_started {
+        SimulateRunDisposition::ExecutionRefused {
+            failure_stage: "native_prelaunch_refused",
+        }
+    } else if submitted_seed_no_completed_live {
+        SimulateRunDisposition::ExecutionRefused {
+            failure_stage: "native_execution_unknown",
+        }
+    } else if let Some(failure_stage) = submitted_seed_failure {
+        SimulateRunDisposition::ExecutionRefused { failure_stage }
+    } else if winner_slot_id.is_none() {
+        let failure_stage =
+            if matches!(stop_reason, crate::answerloop::StopReason::AbortedPrelaunch) {
+                "native_prelaunch_refused"
+            } else if matches!(stop_reason, crate::answerloop::StopReason::NoValidCandidate) {
+                "no_valid_candidate"
+            } else {
+                "native_execution_aborted"
+            };
+        SimulateRunDisposition::ExecutionRefused { failure_stage }
+    } else if matches!(
+        comparison_native_execution,
+        Some(NativeExecution::NotStarted)
+    ) {
+        SimulateRunDisposition::ExecutionRefused {
+            failure_stage: "comparison_prelaunch_refused",
+        }
+    } else if matches!(comparison_native_execution, Some(NativeExecution::Unknown)) {
+        SimulateRunDisposition::ExecutionRefused {
+            failure_stage: "comparison_execution_unknown",
+        }
+    } else if comparison_artifact_failed {
+        SimulateRunDisposition::ExecutionRefused {
+            failure_stage: "comparison_artifact_invalid",
+        }
+    } else {
+        SimulateRunDisposition::Completed
+    };
+    let (mut disposition_label, mut failure_stage_opt) = match disposition {
+        SimulateRunDisposition::Completed => ("completed", None),
+        SimulateRunDisposition::ExecutionRefused { failure_stage } => {
+            ("execution_refused", Some(failure_stage))
+        }
+    };
+
+    let pinned_dir = pinned_dir_override
+        .or(owned_pinned_dir.as_ref())
+        .context("private simulation report directory descriptor unavailable")?;
     let report_path = if let Some(path) = &opts.output {
         path.clone()
     } else {
@@ -1448,7 +2300,15 @@ where
             .join("simulations")
             .join(format!("{run_id}.json"))
     };
+    let report_path_str = validate_utf8_path(&report_path, "simulation report")?;
+    let report_name = report_path
+        .file_name()
+        .context("simulation report path missing filename")?;
+    let report_name_str = report_name
+        .to_str()
+        .context("simulation report filename must be valid UTF-8")?;
 
+    let duration_seconds = started_instant.elapsed().as_secs();
     let report = json!({
         "private": true,
         "run_id": run_id,
@@ -1462,8 +2322,11 @@ where
         "effective_limits": effective_limits,
         "budget_clamped": budget_clamped,
         "source_provenance": inputs.provenance,
+        "execution_disposition": disposition_label,
+        "failure_stage": failure_stage_opt,
         "stop_reason": stop_reason.as_str(),
         "calls_used": calls_used,
+        "duration_seconds": duration_seconds,
         "winner_slot_id": winner_slot_id,
         "winner_digest": winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
         "winner_answer": winner_answer,
@@ -1473,24 +2336,73 @@ where
     });
     let report_bytes = serde_json::to_vec_pretty(&report)?;
     #[cfg(unix)]
-    {
-        let report_name = report_path
-            .file_name()
-            .context("simulation report path missing filename")?;
-        crate::fs_util::atomic_write_new_in_dir(
-            &pinned_dir,
-            report_name,
-            &report_bytes,
-            "agmi-sim",
-        )
-        .context("cannot publish private simulation report without replacement")?;
-    }
+    let (published_file, report_durability_confirmed, publication_error): (
+        crate::fs_util::PublishedFile,
+        bool,
+        Option<String>,
+    ) = match crate::fs_util::atomic_write_new_in_dir(
+        pinned_dir,
+        report_name,
+        &report_bytes,
+        "agmi-sim",
+    ) {
+        Ok(file) => (file, true, None),
+        Err(crate::fs_util::AtomicWriteNewError::DirSyncFailed { published, source }) => (
+            published,
+            false,
+            Some(format!(
+                "private simulation report installed, but directory durability sync failed: {source}"
+            )),
+        ),
+        Err(crate::fs_util::AtomicWriteNewError::NotCreated(err)) => {
+            return Err(anyhow::Error::new(ReportPublicationError {
+                calls_used: u64::from(calls_used),
+                duration_seconds,
+                detail: format!(
+                    "cannot publish private simulation report without replacement: {err}"
+                ),
+            }));
+        }
+    };
     #[cfg(not(unix))]
-    {
+    let (report_durability_confirmed, publication_error): (bool, Option<String>) = {
         let _ = pinned_dir;
-        crate::fs_util::atomic_write_new(&report_path, &report_bytes, "agmi-sim")
-            .context("cannot publish private simulation report without replacement")?;
+        if let Err(err) = crate::fs_util::atomic_write_new(&report_path, &report_bytes, "agmi-sim")
+        {
+            return Err(anyhow::Error::new(ReportPublicationError {
+                calls_used: u64::from(calls_used),
+                duration_seconds,
+                detail: format!(
+                    "cannot publish private simulation report without replacement: {err}"
+                ),
+            }));
+        }
+        (true, None)
+    };
+    if !report_durability_confirmed && matches!(disposition, SimulateRunDisposition::Completed) {
+        disposition = SimulateRunDisposition::ExecutionRefused {
+            failure_stage: "report_durability_unconfirmed",
+        };
+        disposition_label = "execution_refused";
+        failure_stage_opt = Some("report_durability_unconfirmed");
     }
+    #[cfg(unix)]
+    let report_path_verified =
+        published_path_matches_file(pinned_dir, report_name, &report_path, &published_file);
+    #[cfg(not(unix))]
+    let report_path_verified = report_path.exists();
+    let advertised_report_path = if report_path_verified {
+        json!(report_path_str)
+    } else {
+        Value::Null
+    };
+    let report_locator_status = if !report_path_verified {
+        "directory_moved_during_execution"
+    } else if !report_durability_confirmed {
+        "durability_unconfirmed"
+    } else {
+        "verified"
+    };
 
     // Keep free-form model rationale prose strictly inside the private 0600 report file;
     // stdout carries only structured decisions, typed reason codes, and the report path.
@@ -1499,7 +2411,7 @@ where
         obj.remove("rationale");
     }
 
-    Ok(json!({
+    let mut outcome_data = json!({
         "private": true,
         "mode": "confirmed",
         "confirmed": true,
@@ -1507,18 +2419,745 @@ where
         "submits_to_minepoa": false,
         "mutates_production_journal": false,
         "run_id": run_id,
-        "report_path": report_path,
+        "report_path": advertised_report_path,
+        "report_path_verified": report_path_verified,
+        "report_locator_status": report_locator_status,
+        "report_published": true,
+        "report_durability_confirmed": report_durability_confirmed,
+        "published_filename": report_name_str,
         "operation_id": inputs.operation_id,
+        "epoch": inputs.epoch,
         "start_from": opts.start_from.as_str(),
         "historical_payload_status": inputs.payload_status.as_str(),
         "budget_clamped": budget_clamped,
         "source_provenance": inputs.provenance,
+        "execution_disposition": disposition_label,
+        "failure_stage": failure_stage_opt,
         "stop_reason": stop_reason.as_str(),
         "calls_used": calls_used,
+        "duration_seconds": duration_seconds,
         "winner_slot_id": winner_slot_id,
         "winner_digest": winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
+        "stage_routes": {
+            "pitch": if opts.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&inputs.pitch_model) },
+            "sharpen": route_summary(&inputs.sharpen_model),
+            "select": route_summary(&inputs.select_model),
+        },
         "simulated_local_comparison": stdout_comparison,
-    }))
+    });
+    if let Some(pub_err) = publication_error {
+        outcome_data["publication_error"] = json!(pub_err);
+    }
+
+    Ok(SimulateSingleOutcome {
+        data: outcome_data,
+        disposition,
+        published_report_path: Some(report_path),
+        #[cfg(unix)]
+        published_file: Some(published_file),
+    })
+}
+
+pub async fn simulate_answer_batch(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerBatchOptions,
+) -> Result<Value> {
+    simulate_answer_batch_with_runner(config_path, config, opts, execute_native_slot).await
+}
+
+async fn simulate_answer_batch_with_runner<F, Fut>(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerBatchOptions,
+    mut runner: F,
+) -> Result<Value>
+where
+    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    Fut: Future<Output = Result<NativeCompletion>>,
+{
+    ensure!(
+        opts.start_epoch <= opts.end_epoch,
+        "invalid --epochs range: start ({}) must be <= end ({})",
+        opts.start_epoch,
+        opts.end_epoch
+    );
+    let requested_count = opts
+        .end_epoch
+        .checked_sub(opts.start_epoch)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| anyhow::anyhow!("invalid --epochs range"))?;
+    ensure!(
+        requested_count <= MAX_SIMULATE_BATCH_EPOCHS as u64,
+        "invalid --epochs range: {requested_count} epochs exceeds maximum batch size of {MAX_SIMULATE_BATCH_EPOCHS}"
+    );
+    // Validate UTF-8 path representability AND pin BOTH child (`<state_dir>/simulations`)
+    // and aggregate (`--output` or `<state_dir>/simulations`) directory descriptors UPFRONT
+    // before any model calls run, retaining BOTH descriptors across all child epochs.
+    let child_report_dir = config.state_dir.join("simulations");
+    let child_report_dir_str =
+        validate_utf8_path(&child_report_dir, "simulation report directory")?.to_owned();
+    let aggregate_output_str = opts
+        .output
+        .as_deref()
+        .map(|p| validate_utf8_path(p, "simulation --output").map(str::to_owned))
+        .transpose()?;
+    if opts.output.is_some() {
+        let _ = validate_report_destination(config_path, config, opts.output.as_deref(), false)?;
+    }
+    let _ = validate_report_destination(config_path, config, None, false)?;
+    let pinned_aggregate_dir = if opts.output.is_some() {
+        validate_report_destination(config_path, config, opts.output.as_deref(), opts.confirm)?
+    } else {
+        None
+    };
+    let pinned_child_dir = validate_report_destination(config_path, config, None, opts.confirm)?;
+
+    let store = Store::read_only(config)?.context("journal not initialized")?;
+    let database_id = store.database_identity()?.0;
+    let mut matched: Vec<(u64, i64)> = Vec::new();
+    let mut skipped_epochs: Vec<u64> = Vec::new();
+    let resolved_user_override = opts
+        .user_guidance_file
+        .as_deref()
+        .map(|p| read_cli_guidance_file(config_path, config, p, false, MAX_GUIDANCE_BYTES))
+        .transpose()?;
+    let resolved_rubric_override = opts
+        .rubric_file
+        .as_deref()
+        .map(|p| {
+            read_cli_guidance_file(config_path, config, p, true, MAX_ANSWERLOOP_GUIDANCE_BYTES)
+        })
+        .transpose()?;
+    let resolved_sharpen_override = opts
+        .sharpen_guidance_file
+        .as_deref()
+        .map(|p| {
+            let user = read_cli_guidance_file(
+                config_path,
+                config,
+                p,
+                false,
+                MAX_ANSWERLOOP_GUIDANCE_BYTES,
+            )?;
+            Ok::<_, anyhow::Error>(layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user))
+        })
+        .transpose()?;
+    let resolved_select_override = opts
+        .select_guidance_file
+        .as_deref()
+        .map(|p| {
+            let user = read_cli_guidance_file(
+                config_path,
+                config,
+                p,
+                false,
+                MAX_ANSWERLOOP_GUIDANCE_BYTES,
+            )?;
+            Ok::<_, anyhow::Error>(layer_stage_guidance(BUNDLED_SELECT_GUIDANCE, &user))
+        })
+        .transpose()?;
+    let configured_al = config.capabilities.answer.preparation.answer_loop.as_ref();
+    let needs_native_fallback =
+        store.epoch_range_has_native_answer_candidate(opts.start_epoch, opts.end_epoch)?;
+    let (default_rubric, default_rubric_unavailable) =
+        if resolved_rubric_override.is_some() || !needs_native_fallback {
+            (None, false)
+        } else if let Some(al) = configured_al
+            && !al.rubric.trim().is_empty()
+        {
+            (Some(al.rubric.to_string()), false)
+        } else if let Some(al) = configured_al
+            && let Some(path) = &al.rubric_file
+        {
+            match read_cli_guidance_file(
+                config_path,
+                config,
+                path,
+                true,
+                MAX_ANSWERLOOP_GUIDANCE_BYTES,
+            ) {
+                Ok(text) => (Some(text), false),
+                Err(_) => (None, true),
+            }
+        } else {
+            (Some(BUNDLED_RUBRIC.to_owned()), false)
+        };
+    let (default_sharpen, default_sharpen_unavailable) =
+        if resolved_sharpen_override.is_some() || !needs_native_fallback {
+            (None, false)
+        } else if let Some(al) = configured_al
+            && !al.sharpen_guidance.trim().is_empty()
+        {
+            (
+                Some(layer_stage_guidance(
+                    BUNDLED_SHARPEN_GUIDANCE,
+                    &al.sharpen_guidance,
+                )),
+                false,
+            )
+        } else if let Some(al) = configured_al
+            && let Some(path) = &al.sharpen_guidance_file
+        {
+            match read_cli_guidance_file(
+                config_path,
+                config,
+                path,
+                false,
+                MAX_ANSWERLOOP_GUIDANCE_BYTES,
+            ) {
+                Ok(user) => (
+                    Some(layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user)),
+                    false,
+                ),
+                Err(_) => (None, true),
+            }
+        } else {
+            (Some(BUNDLED_SHARPEN_GUIDANCE.to_owned()), false)
+        };
+    let preloaded_guidance = PreloadedSimulationGuidance {
+        user_guidance: resolved_user_override.clone(),
+        rubric: resolved_rubric_override.clone(),
+        sharpen_guidance: resolved_sharpen_override.clone(),
+        select_guidance: resolved_select_override.clone(),
+        default_rubric: default_rubric.clone(),
+        default_sharpen_guidance: default_sharpen.clone(),
+    };
+    let selection_overrides = crate::store::SimulationSelectionOverrides {
+        user_guidance: resolved_user_override.as_deref(),
+        rubric: resolved_rubric_override.as_deref(),
+        sharpen_guidance: resolved_sharpen_override.as_deref(),
+        select_guidance: resolved_select_override.as_deref(),
+        default_rubric: default_rubric.as_deref(),
+        default_rubric_unavailable,
+        default_sharpen_guidance: default_sharpen.as_deref(),
+        default_sharpen_unavailable,
+        require_submitted: opts.start_from == StartFrom::Submitted,
+    };
+    for epoch in opts.start_epoch..=opts.end_epoch {
+        if let Some(op_id) =
+            store.canonical_answer_operation_for_epoch_with_overrides(epoch, selection_overrides)?
+        {
+            matched.push((epoch, op_id));
+        } else {
+            skipped_epochs.push(epoch);
+        }
+    }
+    drop(store);
+    ensure!(
+        !matched.is_empty(),
+        "no reconstructible historical answer operations found in epochs {}-{}",
+        opts.start_epoch,
+        opts.end_epoch
+    );
+
+    let make_op_opts = |operation_id: i64, confirm: bool| SimulateAnswerOptions {
+        operation_id,
+        pitch_count: opts.pitch_count,
+        max_sharpen_rounds: opts.max_sharpen_rounds,
+        model: opts.model.clone(),
+        pitch_model: opts.pitch_model.clone(),
+        sharpen_model: opts.sharpen_model.clone(),
+        select_model: opts.select_model.clone(),
+        user_guidance_file: opts.user_guidance_file.clone(),
+        rubric_file: opts.rubric_file.clone(),
+        sharpen_guidance_file: opts.sharpen_guidance_file.clone(),
+        select_guidance_file: opts.select_guidance_file.clone(),
+        start_from: opts.start_from,
+        output: None,
+        confirm,
+    };
+
+    if !opts.confirm {
+        let mut planned_total_calls = 0u64;
+        let mut stage_routes = Value::Null;
+        let mut previews = Vec::with_capacity(matched.len());
+        let mut errors = 0u64;
+        let mut first_error: Option<anyhow::Error> = None;
+        for (epoch, op_id) in &matched {
+            let op_opts = make_op_opts(*op_id, false);
+            let pin = BatchSelectionPin {
+                database_id: database_id.clone(),
+                epoch: *epoch,
+                preloaded: Some(preloaded_guidance.clone()),
+            };
+            match simulate_answer_with_runner_in_dir(
+                config_path,
+                config,
+                &op_opts,
+                pinned_child_dir.as_ref(),
+                Some(&pin),
+                &mut runner,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let preview = outcome.data;
+                    let calls = preview["planned_max_calls"].as_u64().unwrap_or(0);
+                    planned_total_calls = planned_total_calls.saturating_add(calls);
+                    if stage_routes.is_null() {
+                        stage_routes = preview["stage_routes"].clone();
+                    }
+                    previews.push(json!({
+                        "epoch": epoch,
+                        "operation_id": op_id,
+                        "status": "ready",
+                        "historical_payload_status": preview["historical_payload_status"],
+                        "planned_max_calls": calls,
+                        "budget_clamped": preview["budget_clamped"].is_object(),
+                    }));
+                }
+                Err(err) => {
+                    errors = errors.saturating_add(1);
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    previews.push(json!({
+                        "epoch": epoch,
+                        "operation_id": op_id,
+                        "status": "reconstruction_error",
+                        "planned_max_calls": 0,
+                    }));
+                }
+            }
+        }
+        if errors as usize == matched.len()
+            && let Some(err) = first_error
+        {
+            return Err(err);
+        }
+        return Ok(json!({
+            "batch": true,
+            "private": true,
+            "mode": "dry_run",
+            "confirmed": false,
+            "dry_run": true,
+            "submits_to_minepoa": false,
+            "mutates_production_journal": false,
+            "start_from": opts.start_from.as_str(),
+            "epoch_range": {"start": opts.start_epoch, "end": opts.end_epoch},
+            "epochs_requested": requested_count,
+            "epochs_matched": matched.len(),
+            "skipped_epochs": skipped_epochs,
+            "errors": errors,
+            "planned_total_calls": planned_total_calls,
+            "child_report_dir": child_report_dir_str,
+            "aggregate_output": aggregate_output_str,
+            "stage_routes": stage_routes,
+            "runs": previews,
+            "next_action": "rerun with --confirm to execute sequential local simulation calls across the matched epochs (never submits to MinePOA)",
+        }));
+    }
+
+    let child_dir_fd = pinned_child_dir
+        .as_ref()
+        .context("private simulation child directory descriptor unavailable")?;
+    let aggregate_dir_fd = if opts.output.is_some() {
+        pinned_aggregate_dir
+            .as_ref()
+            .context("private simulation aggregate directory descriptor unavailable")?
+    } else {
+        child_dir_fd
+    };
+    let started_at = now();
+    let batch_started = Instant::now();
+    let nonce = new_invocation_id()?;
+    let batch_run_id = format!(
+        "sim-batch-{}-{}-{}-{}",
+        opts.start_epoch,
+        opts.end_epoch,
+        started_at,
+        &sha256_hex(
+            format!(
+                "{}:{}:{}:{}:{}",
+                database_id, opts.start_epoch, opts.end_epoch, started_at, nonce,
+            )
+            .as_bytes()
+        )[..12]
+    );
+
+    let mut wins = 0u64;
+    let mut losses = 0u64;
+    let mut ties = 0u64;
+    let mut undecided = 0u64;
+    let mut errors = 0u64;
+    let mut total_calls_used_known = 0u64;
+    let mut total_calls_attempted = 0u64;
+    let mut epochs_with_unknown_calls_used = 0u64;
+    struct ChildReportRef {
+        run_index: usize,
+        report_path: PathBuf,
+        filename: String,
+        #[cfg(unix)]
+        published_file: crate::fs_util::PublishedFile,
+    }
+    let mut runs = Vec::with_capacity(matched.len());
+    let mut child_refs: Vec<ChildReportRef> = Vec::with_capacity(matched.len());
+    for (epoch, op_id) in &matched {
+        let op_opts = make_op_opts(*op_id, true);
+        let pin = BatchSelectionPin {
+            database_id: database_id.clone(),
+            epoch: *epoch,
+            preloaded: Some(preloaded_guidance.clone()),
+        };
+        let epoch_started = Instant::now();
+        let attempted_calls = std::sync::atomic::AtomicU64::new(0);
+        let res = simulate_answer_with_runner_in_dir(
+            config_path,
+            config,
+            &op_opts,
+            Some(child_dir_fd),
+            Some(&pin),
+            |req, model, timeout| {
+                attempted_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                runner(req, model, timeout)
+            },
+        )
+        .await;
+        let epoch_elapsed = epoch_started.elapsed().as_secs();
+        let observed_attempts = attempted_calls.load(std::sync::atomic::Ordering::Relaxed);
+        total_calls_attempted = total_calls_attempted.saturating_add(observed_attempts);
+        match res {
+            Ok(outcome) => {
+                let res = outcome.data;
+                let calls = res["calls_used"].as_u64().unwrap_or(0);
+                total_calls_used_known = total_calls_used_known.saturating_add(calls);
+                let run_index = runs.len();
+                #[cfg(unix)]
+                if let (Some(report_path), Some(filename), Some(published_file)) = (
+                    outcome.published_report_path,
+                    res["published_filename"].as_str(),
+                    outcome.published_file,
+                ) {
+                    child_refs.push(ChildReportRef {
+                        run_index,
+                        report_path,
+                        filename: filename.to_owned(),
+                        published_file,
+                    });
+                }
+                #[cfg(not(unix))]
+                if let (Some(report_path), Some(filename)) = (
+                    outcome.published_report_path,
+                    res["published_filename"].as_str(),
+                ) {
+                    child_refs.push(ChildReportRef {
+                        run_index,
+                        report_path,
+                        filename: filename.to_owned(),
+                    });
+                }
+                match outcome.disposition {
+                    SimulateRunDisposition::ExecutionRefused { failure_stage } => {
+                        errors = errors.saturating_add(1);
+                        let mut run_entry = json!({
+                            "epoch": epoch,
+                            "operation_id": op_id,
+                            "run_id": res["run_id"],
+                            "report_path": res["report_path"],
+                            "report_path_verified": res["report_path_verified"],
+                            "report_locator_status": res["report_locator_status"],
+                            "report_published": res["report_published"],
+                            "report_durability_confirmed": res["report_durability_confirmed"],
+                            "published_filename": res["published_filename"],
+                            "verdict": "error",
+                            "failure_stage": failure_stage,
+                            "stop_reason": res["stop_reason"],
+                            "calls_used": calls,
+                            "calls_attempted": observed_attempts,
+                            "duration_seconds": res["duration_seconds"],
+                        });
+                        if let Some(pub_err) = res.get("publication_error")
+                            && pub_err.is_string()
+                        {
+                            run_entry["publication_error"] = pub_err.clone();
+                        }
+                        runs.push(run_entry);
+                    }
+                    SimulateRunDisposition::Completed => {
+                        let preferred = res
+                            .pointer("/simulated_local_comparison/preferred")
+                            .and_then(Value::as_str);
+                        let verdict = match preferred {
+                            Some("simulated_winner") => {
+                                wins = wins.saturating_add(1);
+                                "win"
+                            }
+                            Some(
+                                "historical_submitted"
+                                | "historical_possibly_sent"
+                                | "historical_prepared",
+                            ) => {
+                                losses = losses.saturating_add(1);
+                                "loss"
+                            }
+                            Some("tie") => {
+                                ties = ties.saturating_add(1);
+                                "tie"
+                            }
+                            _ => {
+                                undecided = undecided.saturating_add(1);
+                                "undecided"
+                            }
+                        };
+                        let generation_requested_route = if res["stage_routes"]["pitch"].is_object()
+                        {
+                            res["stage_routes"]["pitch"].clone()
+                        } else {
+                            res["stage_routes"]["sharpen"].clone()
+                        };
+                        let comparison_requested_route = res
+                            .pointer("/simulated_local_comparison/requested_route")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let comparison_observed_route = res
+                            .pointer("/simulated_local_comparison/observed_route")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        runs.push(json!({
+                            "epoch": epoch,
+                            "operation_id": op_id,
+                            "run_id": res["run_id"],
+                            "report_path": res["report_path"],
+                            "report_path_verified": res["report_path_verified"],
+                            "report_locator_status": res["report_locator_status"],
+                            "published_filename": res["published_filename"],
+                            "verdict": verdict,
+                            "preferred": preferred,
+                            "stop_reason": res["stop_reason"],
+                            "calls_used": calls,
+                            "calls_attempted": observed_attempts,
+                            "duration_seconds": res["duration_seconds"],
+                            "winner_slot_id": res["winner_slot_id"],
+                            "generation_requested_route": generation_requested_route,
+                            "comparison_requested_route": comparison_requested_route,
+                            "comparison_observed_route": comparison_observed_route,
+                        }));
+                    }
+                }
+            }
+            Err(err) => {
+                errors = errors.saturating_add(1);
+                if let Some(pub_err) = err.downcast_ref::<ReportPublicationError>() {
+                    total_calls_used_known =
+                        total_calls_used_known.saturating_add(pub_err.calls_used);
+                    runs.push(json!({
+                        "epoch": epoch,
+                        "operation_id": op_id,
+                        "verdict": "error",
+                        "failure_stage": "report_publication_failed",
+                        "calls_used": pub_err.calls_used,
+                        "calls_attempted": observed_attempts,
+                        "duration_seconds": pub_err.duration_seconds,
+                    }));
+                } else {
+                    let failure_stage = if observed_attempts == 0 {
+                        "reconstruction_failed"
+                    } else {
+                        epochs_with_unknown_calls_used =
+                            epochs_with_unknown_calls_used.saturating_add(1);
+                        "execution_or_report_failed"
+                    };
+                    runs.push(json!({
+                        "epoch": epoch,
+                        "operation_id": op_id,
+                        "verdict": "error",
+                        "failure_stage": failure_stage,
+                        "calls_used": if observed_attempts == 0 { json!(0) } else { Value::Null },
+                        "calls_attempted": observed_attempts,
+                        "duration_seconds": epoch_elapsed,
+                    }));
+                }
+            }
+        }
+    }
+
+    let total_duration_seconds = batch_started.elapsed().as_secs();
+    let epochs_simulated = matched.len().saturating_sub(errors as usize);
+    let partial = errors > 0 && epochs_simulated > 0;
+    let all_failed = epochs_simulated == 0;
+    let report_path = if let Some(path) = &opts.output {
+        path.clone()
+    } else {
+        child_report_dir.join(format!("{batch_run_id}.json"))
+    };
+    let report_path_str = validate_utf8_path(&report_path, "simulation report")?;
+    let total_calls = if epochs_with_unknown_calls_used == 0 {
+        json!(total_calls_used_known)
+    } else {
+        Value::Null
+    };
+    let report_name = report_path
+        .file_name()
+        .context("simulation report path missing filename")?;
+    let report_name_str = report_name
+        .to_str()
+        .context("simulation report filename must be valid UTF-8")?;
+    #[cfg(unix)]
+    let child_dir_verified = pinned_dir_matches_path(child_dir_fd, &child_report_dir);
+    #[cfg(not(unix))]
+    let child_dir_verified = child_report_dir.exists();
+    let advertised_child_dir = if child_dir_verified {
+        json!(child_report_dir_str)
+    } else {
+        Value::Null
+    };
+    // Re-qualify every child report locator at aggregate finalization against its retained
+    // open `PublishedFile` descriptor (preventing unlink+inode reuse across the batch) so a
+    // directory move or replacement during a later epoch invalidates earlier child paths too.
+    for child in &child_refs {
+        #[cfg(unix)]
+        let still_verified = published_path_matches_file(
+            child_dir_fd,
+            std::ffi::OsStr::new(&child.filename),
+            &child.report_path,
+            &child.published_file,
+        );
+        #[cfg(not(unix))]
+        let still_verified = child.report_path.exists();
+        if !still_verified && let Some(run) = runs.get_mut(child.run_index) {
+            run["report_path"] = Value::Null;
+            run["report_path_verified"] = json!(false);
+            run["report_locator_status"] = json!("directory_moved_during_execution");
+        }
+    }
+    // Persist relative `published_filename` on disk without pre-claiming an unverified
+    // absolute self-locator; qualify `report_path` / `report_path_verified` /
+    // `aggregate_report_published` / `aggregate_durability_confirmed` on the returned
+    // runtime summary ONLY after publication.
+    let mut summary = json!({
+        "batch": true,
+        "private": true,
+        "mode": "confirmed",
+        "confirmed": true,
+        "dry_run": false,
+        "submits_to_minepoa": false,
+        "mutates_production_journal": false,
+        "run_id": batch_run_id,
+        "published_filename": report_name_str,
+        "child_report_dir": advertised_child_dir,
+        "child_report_dir_verified": child_dir_verified,
+        "start_from": opts.start_from.as_str(),
+        "epoch_range": {"start": opts.start_epoch, "end": opts.end_epoch},
+        "epochs_requested": requested_count,
+        "epochs_simulated": epochs_simulated,
+        "skipped_epochs": skipped_epochs,
+        "partial": partial,
+        "all_failed": all_failed,
+        "wins": wins,
+        "losses": losses,
+        "ties": ties,
+        "undecided": undecided,
+        "errors": errors,
+        "total_calls": total_calls,
+        "total_calls_used_known": total_calls_used_known,
+        "total_calls_attempted": total_calls_attempted,
+        "epochs_with_unknown_calls_used": epochs_with_unknown_calls_used,
+        "total_duration_seconds": total_duration_seconds,
+        "runs": runs,
+    });
+    let report_bytes = serde_json::to_vec_pretty(&summary)?;
+    #[cfg(unix)]
+    match crate::fs_util::atomic_write_new_in_dir(
+        aggregate_dir_fd,
+        report_name,
+        &report_bytes,
+        "agmi-sim-batch",
+    ) {
+        Ok(agg_published) => {
+            let verified = published_path_matches_file(
+                aggregate_dir_fd,
+                report_name,
+                &report_path,
+                &agg_published,
+            );
+            summary["aggregate_report_published"] = json!(true);
+            summary["aggregate_durability_confirmed"] = json!(true);
+            summary["report_path"] = if verified {
+                json!(report_path_str)
+            } else {
+                Value::Null
+            };
+            summary["report_path_verified"] = json!(verified);
+            summary["report_locator_status"] = json!(if verified {
+                "verified"
+            } else {
+                "directory_moved_during_execution"
+            });
+        }
+        Err(crate::fs_util::AtomicWriteNewError::DirSyncFailed { published, source }) => {
+            // File WAS renamed into place, only parent directory fsync failed:
+            // distinguish installed-but-durability-unconfirmed from NotCreated.
+            let verified = published_path_matches_file(
+                aggregate_dir_fd,
+                report_name,
+                &report_path,
+                &published,
+            );
+            summary["aggregate_report_published"] = json!(true);
+            summary["aggregate_durability_confirmed"] = json!(false);
+            summary["report_path"] = if verified {
+                json!(report_path_str)
+            } else {
+                Value::Null
+            };
+            summary["report_path_verified"] = json!(verified);
+            summary["report_locator_status"] = json!("durability_unconfirmed");
+            summary["failure_stage"] = json!("aggregate_report_durability_unconfirmed");
+            summary["publication_error"] = json!(format!(
+                "private simulation batch report installed but parent directory sync failed: {source}"
+            ));
+        }
+        Err(crate::fs_util::AtomicWriteNewError::NotCreated(err)) => {
+            // File was NOT created at destination: preserve all computed accounting while
+            // clearing `published_filename` so no uncreated filename is claimed as published.
+            summary["aggregate_report_published"] = json!(false);
+            summary["aggregate_durability_confirmed"] = json!(false);
+            summary["published_filename"] = Value::Null;
+            summary["report_path"] = Value::Null;
+            summary["report_path_verified"] = json!(false);
+            summary["report_locator_status"] = json!("aggregate_publication_failed");
+            summary["failure_stage"] = json!("aggregate_report_publication_failed");
+            summary["publication_error"] = json!(format!(
+                "cannot publish private simulation batch report without replacement: {err}"
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = aggregate_dir_fd;
+        match crate::fs_util::atomic_write_new(&report_path, &report_bytes, "agmi-sim-batch") {
+            Ok(()) => {
+                let verified = report_path.exists();
+                summary["aggregate_report_published"] = json!(true);
+                summary["aggregate_durability_confirmed"] = json!(true);
+                summary["report_path"] = if verified {
+                    json!(report_path_str)
+                } else {
+                    Value::Null
+                };
+                summary["report_path_verified"] = json!(verified);
+                summary["report_locator_status"] = json!(if verified {
+                    "verified"
+                } else {
+                    "directory_moved_during_execution"
+                });
+            }
+            Err(err) => {
+                summary["aggregate_report_published"] = json!(false);
+                summary["aggregate_durability_confirmed"] = json!(false);
+                summary["published_filename"] = Value::Null;
+                summary["report_path"] = Value::Null;
+                summary["report_path_verified"] = json!(false);
+                summary["report_locator_status"] = json!("aggregate_publication_failed");
+                summary["failure_stage"] = json!("aggregate_report_publication_failed");
+                summary["publication_error"] = json!(format!(
+                    "cannot publish private simulation batch report without replacement: {err}"
+                ));
+            }
+        }
+    }
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -1798,6 +3437,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -1838,6 +3478,7 @@ mod tests {
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
+                    user_guidance_file: None,
                     rubric_file: None,
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
@@ -1866,6 +3507,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -1946,6 +3588,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2012,6 +3655,7 @@ mod tests {
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
+                    user_guidance_file: None,
                     rubric_file: None,
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
@@ -2040,6 +3684,7 @@ mod tests {
                         pitch_model: None,
                         sharpen_model: None,
                         select_model: None,
+                        user_guidance_file: None,
                         rubric_file: None,
                         sharpen_guidance_file: None,
                         select_guidance_file: None,
@@ -2067,6 +3712,7 @@ mod tests {
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
+                    user_guidance_file: None,
                     rubric_file: Some(config.network.credential_file.clone()),
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
@@ -2107,6 +3753,7 @@ mod tests {
                 pitch_model: Some("omp:openrouter/model-a@high".into()),
                 sharpen_model: None,
                 select_model: Some("hermes:gpt-5@medium".into()),
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2154,6 +3801,7 @@ mod tests {
                         pitch_model: None,
                         sharpen_model: None,
                         select_model: None,
+                        user_guidance_file: None,
                         rubric_file: None,
                         sharpen_guidance_file: None,
                         select_guidance_file: None,
@@ -2201,6 +3849,7 @@ mod tests {
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
+                    user_guidance_file: None,
                     rubric_file: None,
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
@@ -2239,6 +3888,7 @@ mod tests {
                         pitch_model: None,
                         sharpen_model: None,
                         select_model: None,
+                        user_guidance_file: None,
                         rubric_file: None,
                         sharpen_guidance_file: None,
                         select_guidance_file: None,
@@ -2314,6 +3964,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2344,6 +3995,7 @@ mod tests {
                     pitch_model: None,
                     sharpen_model: None,
                     select_model: None,
+                    user_guidance_file: None,
                     rubric_file: None,
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
@@ -2386,6 +4038,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2444,6 +4097,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2488,6 +4142,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2513,6 +4168,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2544,6 +4200,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: Some("hermes:gpt-6.1-terra@medium".into()),
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2592,6 +4249,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2645,6 +4303,7 @@ mod tests {
                 pitch_model: None,
                 sharpen_model: None,
                 select_model: None,
+                user_guidance_file: None,
                 rubric_file: None,
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
@@ -2698,6 +4357,1301 @@ mod tests {
             summary["simulated_local_comparison"]["decision"],
             "no_decision"
         );
+        assert!(
+            summary["simulated_local_comparison"]["requested_route"].is_object(),
+            "simulated_local_comparison must include requested_route"
+        );
         assert!(report_path.exists());
+    }
+
+    #[tokio::test]
+    async fn simulate_answer_supports_user_guidance_file_override_and_comparison_route() {
+        let (dir, config, _al_id, native_id) = sim_fixture();
+        let config_path = dir.path().join("config.toml");
+        let override_path = dir.path().join("custom-user-guidance.md");
+        std::fs::write(&override_path, "Custom CLI user guidance override.").unwrap();
+        let reconstructed = reconstruct_inputs(
+            &config_path,
+            &config,
+            &SimulateAnswerOptions {
+                operation_id: native_id,
+                pitch_count: Some(1),
+                max_sharpen_rounds: Some(0),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                user_guidance_file: Some(override_path),
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                output: None,
+                confirm: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reconstructed.user_guidance,
+            "Custom CLI user guidance override."
+        );
+        assert_eq!(reconstructed.provenance["user_guidance"], "cli_override");
+
+        // User guidance supports up to 64 KiB (not capped at 16 KiB stage limit) and rejects 64 KiB + 1.
+        let path_20k = dir.path().join("user-guidance-20k.md");
+        std::fs::write(&path_20k, "a".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES + 1)).unwrap();
+        let path_64k = dir.path().join("user-guidance-64k.md");
+        std::fs::write(&path_64k, "b".repeat(MAX_GUIDANCE_BYTES)).unwrap();
+        let path_64k_plus = dir.path().join("user-guidance-64k-plus.md");
+        std::fs::write(&path_64k_plus, "c".repeat(MAX_GUIDANCE_BYTES + 1)).unwrap();
+        assert!(
+            read_cli_guidance_file(&config_path, &config, &path_20k, false, MAX_GUIDANCE_BYTES)
+                .is_ok()
+        );
+        assert!(
+            read_cli_guidance_file(&config_path, &config, &path_64k, false, MAX_GUIDANCE_BYTES)
+                .is_ok()
+        );
+        assert!(
+            read_cli_guidance_file(
+                &config_path,
+                &config,
+                &path_64k_plus,
+                false,
+                MAX_GUIDANCE_BYTES
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_epoch_range_validates_bounds() {
+        assert_eq!(parse_epoch_range("150").unwrap(), (150, 150));
+        assert_eq!(parse_epoch_range("150-169").unwrap(), (150, 169));
+        assert!(parse_epoch_range("").is_err());
+        assert!(parse_epoch_range("160-150").is_err());
+        assert!(
+            parse_epoch_range("100-120").is_err(),
+            "21 epochs exceeds cap of 20"
+        );
+        assert!(parse_epoch_range("-5-10").is_err());
+        assert!(parse_epoch_range("abc-def").is_err());
+    }
+
+    #[tokio::test]
+    async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_duration() {
+        let (dir, config, _al_id, native_id) = sim_fixture();
+        // Seed explicit epochs 52 and 54 (leaving epoch 53 missing -> skipped_epochs: [53]).
+        {
+            let conn = Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+            let req_52 = json!({
+                "epoch": 52,
+                "solver": {
+                    "id": "native-52",
+                    "kind": "answer",
+                    "epoch": 52,
+                    "min_chars": 10,
+                    "max_chars": 500,
+                    "words": ["state", "journal"],
+                    "history": [],
+                    "core_guidance": "Answer cleanly.",
+                    "guidance": "Keep it tight."
+                }
+            });
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer','52:native','final',?1,?2,?3,0,1,0,1700000050,1700000050)",
+                params![
+                    serde_json::to_string(&req_52).unwrap(),
+                    json!({"answer": "Older state journal baseline answer."}).to_string(),
+                    config.lane_revision(LaneId::Answer).unwrap(),
+                ],
+            )
+            .unwrap();
+            let req_54 = json!({
+                "epoch": 54,
+                "solver": {
+                    "id": "native-54",
+                    "kind": "answer",
+                    "epoch": 54,
+                    "min_chars": 10,
+                    "max_chars": 500,
+                    "words": ["clarity", "ledger"],
+                    "history": [],
+                    "core_guidance": "Answer cleanly.",
+                    "guidance": "Keep it tight."
+                }
+            });
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer','54:native','final',?1,?2,?3,0,1,0,1700000100,1700000100)",
+                params![
+                    serde_json::to_string(&req_54).unwrap(),
+                    json!({"answer": "Historical clarity ledger baseline answer."}).to_string(),
+                    config.lane_revision(LaneId::Answer).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+        let _ = native_id;
+        let config_path = dir.path().join("config.toml");
+        let report_dir = dir.path().join("sim-batch-out");
+        std::fs::create_dir(&report_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&report_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let batch_report_path = report_dir.join("batch-report.json");
+        let base_opts = SimulateAnswerBatchOptions {
+            start_epoch: 52,
+            end_epoch: 54,
+            pitch_count: Some(1),
+            max_sharpen_rounds: Some(0),
+            model: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            user_guidance_file: None,
+            rubric_file: None,
+            sharpen_guidance_file: None,
+            select_guidance_file: None,
+            start_from: StartFrom::Fresh,
+            output: Some(batch_report_path.clone()),
+            confirm: false,
+        };
+
+        // 1. Dry-run preview invokes zero model calls and reports skipped epoch 53.
+        let mut dry_calls = 0usize;
+        let preview = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &base_opts,
+            |_req, _model, _timeout| {
+                dry_calls += 1;
+                async { panic!("dry-run must never execute model calls") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry_calls, 0);
+        assert_eq!(preview["batch"], true);
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["epochs_requested"], 3);
+        assert_eq!(preview["epochs_matched"], 2);
+        assert_eq!(preview["skipped_epochs"], json!([53]));
+        assert!(!batch_report_path.exists());
+
+        // 2. Confirmed run executes epochs 52 & 54 sequentially, writes 0600 batch report,
+        //    tallies win + tie, and records duration_seconds.
+        let confirmed_opts = SimulateAnswerBatchOptions {
+            confirm: true,
+            ..base_opts
+        };
+        let summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &confirmed_opts,
+            |req, _model, _timeout| async move {
+                match req {
+                    NativeRequest::Answer(task) => {
+                        let ep = task.request().epoch;
+                        let answer = if ep == 54 {
+                            // Identical to historical baseline -> tie without extra select!
+                            "Historical clarity ledger baseline answer.".to_owned()
+                        } else {
+                            format!(
+                                "Simulated crisp winner including {} for epoch {}.",
+                                task.request().words.join(" and "),
+                                ep
+                            )
+                        };
+                        Ok(fake_ok_answer(&answer))
+                    }
+                    NativeRequest::Select(task) => {
+                        // Prefer whichever candidate starts with "Simulated" with consistent grades.
+                        let (choice, grade_a, grade_b) =
+                            if task.request().candidate_a.starts_with("Simulated") {
+                                (SelectChoice::A, 9, 7)
+                            } else {
+                                (SelectChoice::B, 7, 9)
+                            };
+                        Ok(NativeCompletion {
+                            result: Ok(NativeArtifact::Select(SelectArtifact {
+                                choice,
+                                reason_code: SelectReasonCode::StrongerMechanism,
+                                grade_a,
+                                grade_b,
+                                preserves_rules_a: true,
+                                preserves_rules_b: true,
+                                rationale: "simulated stronger".into(),
+                                provider: "test".into(),
+                                model: "openai/test".into(),
+                                run_id: "sim-sel".into(),
+                            })),
+                            evidence: NativeAttemptCompletion {
+                                phase: NativePhase::ArtifactValidation,
+                                execution: NativeExecution::Completed,
+                                outcome: NativeOutcome::Captured,
+                                reason_code: NativeReasonCode::Captured,
+                                grade_failure: None,
+                                process_failure: None,
+                                collected_at: Some(now()),
+                                preflight_started_at: Some(now()),
+                                inference_spawned_at: Some(now()),
+                                reported: Default::default(),
+                                cancellation: Default::default(),
+                            },
+                        })
+                    }
+                    _ => unreachable!("unexpected stage in 1-pitch 0-sharpen batch"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary["batch"], true);
+        assert_eq!(summary["confirmed"], true);
+        assert_eq!(summary["epochs_simulated"], 2);
+        assert_eq!(summary["skipped_epochs"], json!([53]));
+        assert_eq!(summary["wins"], 1);
+        assert_eq!(summary["ties"], 1);
+        assert_eq!(summary["losses"], 0);
+        assert_eq!(summary["errors"], 0);
+        assert!(summary["total_duration_seconds"].as_u64().is_some());
+        assert_eq!(summary["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(summary["partial"], false);
+        assert_eq!(summary["all_failed"], false);
+        assert!(summary["child_report_dir"].is_string());
+        assert!(summary["runs"][0]["generation_requested_route"].is_object());
+        assert!(summary["runs"][0]["comparison_requested_route"].is_object());
+        assert!(batch_report_path.exists());
+
+        // 3. Confirmed batch where every epoch fails with an outer Err after attempting a call sets
+        //    all_failed=true, keeps total_calls=null (never mixing used + attempted), and tracks
+        //    total_calls_used_known, total_calls_attempted, and epochs_with_unknown_calls_used.
+        let fail_report = report_dir.join("batch-all-failed.json");
+        let fail_opts = SimulateAnswerBatchOptions {
+            output: Some(fail_report.clone()),
+            ..confirmed_opts.clone()
+        };
+        let fail_summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &fail_opts,
+            |_req, _model, _timeout| async { anyhow::bail!("simulated provider transport error") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fail_summary["all_failed"], true);
+        assert_eq!(fail_summary["partial"], false);
+        assert_eq!(fail_summary["epochs_simulated"], 0);
+        assert_eq!(fail_summary["errors"], 2);
+        assert!(fail_summary["total_calls"].is_null());
+        assert_eq!(fail_summary["total_calls_used_known"], 0);
+        assert_eq!(fail_summary["total_calls_attempted"], 2);
+        assert_eq!(fail_summary["epochs_with_unknown_calls_used"], 2);
+        assert_eq!(
+            fail_summary["runs"][0]["failure_stage"],
+            "execution_or_report_failed"
+        );
+        assert!(fail_summary["runs"][0]["calls_used"].is_null());
+        assert_eq!(fail_summary["runs"][0]["calls_attempted"], 1);
+        assert!(fail_report.exists());
+
+        // 3b. Confirmed batch where EVERY matched epoch returns a REAL native preflight refusal
+        //     (`Ok(NativeCompletion { execution: NotStarted, ... })`) MUST classify as error /
+        //     `all_failed=true` (NEVER `undecided`!), with exact known calls_used=0 and attempted=2.
+        let not_started_report = report_dir.join("batch-native-not-started.json");
+        let not_started_opts = SimulateAnswerBatchOptions {
+            output: Some(not_started_report.clone()),
+            ..confirmed_opts.clone()
+        };
+        let ns_summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &not_started_opts,
+            |_req, _model, _timeout| async {
+                Ok(NativeCompletion {
+                    result: Err(NativeReasonCode::NativeAuthUnavailable),
+                    evidence: NativeAttemptCompletion {
+                        phase: NativePhase::Preflight,
+                        execution: NativeExecution::NotStarted,
+                        outcome: NativeOutcome::NotStarted,
+                        reason_code: NativeReasonCode::NativeAuthUnavailable,
+                        grade_failure: None,
+                        process_failure: None,
+                        collected_at: Some(now()),
+                        preflight_started_at: Some(now()),
+                        inference_spawned_at: None,
+                        reported: Default::default(),
+                        cancellation: Default::default(),
+                    },
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ns_summary["all_failed"], true);
+        assert_eq!(ns_summary["partial"], false);
+        assert_eq!(ns_summary["epochs_simulated"], 0);
+        assert_eq!(ns_summary["undecided"], 0);
+        assert_eq!(ns_summary["errors"], 2);
+        assert_eq!(ns_summary["total_calls"], 0);
+        assert_eq!(ns_summary["total_calls_used_known"], 0);
+        assert_eq!(ns_summary["total_calls_attempted"], 2);
+        assert_eq!(ns_summary["epochs_with_unknown_calls_used"], 0);
+        assert_eq!(ns_summary["runs"][0]["verdict"], "error");
+        assert_eq!(
+            ns_summary["runs"][0]["failure_stage"],
+            "native_prelaunch_refused"
+        );
+        assert_eq!(ns_summary["runs"][0]["calls_used"], 0);
+        assert_eq!(ns_summary["runs"][0]["calls_attempted"], 1);
+        assert!(not_started_report.exists());
+
+        // 3c. Unix retained child-directory FD proof + non-UTF-8 --output rejection without panic.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            // Non-UTF-8 `--output` path MUST return Err cleanly before spending any calls (no panic).
+            let mut non_utf8_bytes = report_dir.as_os_str().as_encoded_bytes().to_vec();
+            non_utf8_bytes.extend_from_slice(b"/bad-\xff.json");
+            let bad_output = PathBuf::from(OsString::from_vec(non_utf8_bytes));
+            let bad_opts = SimulateAnswerBatchOptions {
+                output: Some(bad_output),
+                confirm: false,
+                ..confirmed_opts.clone()
+            };
+            assert!(
+                simulate_answer_batch_with_runner(
+                    &config_path,
+                    &config,
+                    &bad_opts,
+                    |_req, _model, _timeout| async {
+                        panic!("non-UTF-8 output must fail before running any model calls")
+                    },
+                )
+                .await
+                .is_err(),
+                "non-UTF-8 --output must fail cleanly instead of panicking"
+            );
+
+            // Rename `<state_dir>/simulations` mid-batch during epoch 1: child reports for ALL
+            // epochs MUST still publish into the exact pre-validated original directory inode!
+            let sim_dir = config.state_dir.join("simulations");
+            let moved_dir = dir.path().join("simulations-moved-mid-batch");
+            let moved_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let moved_flag = moved_once.clone();
+            let sim_dir_cb = sim_dir.clone();
+            let moved_dir_cb = moved_dir.clone();
+            let fd_pin_report = report_dir.join("batch-fd-pinned.json");
+            let fd_pin_opts = SimulateAnswerBatchOptions {
+                output: Some(fd_pin_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let fd_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &fd_pin_opts,
+                move |req, _model, _timeout| {
+                    if !moved_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        std::fs::rename(&sim_dir_cb, &moved_dir_cb).unwrap();
+                    }
+                    async move {
+                        match req {
+                            NativeRequest::Answer(_) => {
+                                Ok(fake_ok_answer("Historical clarity ledger baseline answer."))
+                            }
+                            NativeRequest::Select(_) => Ok(NativeCompletion {
+                                result: Ok(NativeArtifact::Select(SelectArtifact {
+                                    choice: SelectChoice::Tie,
+                                    reason_code: SelectReasonCode::TieEquivalent,
+                                    grade_a: 8,
+                                    grade_b: 8,
+                                    preserves_rules_a: true,
+                                    preserves_rules_b: true,
+                                    rationale: "tie".into(),
+                                    provider: "test".into(),
+                                    model: "openai/test".into(),
+                                    run_id: "sim-sel-fd".into(),
+                                })),
+                                evidence: NativeAttemptCompletion {
+                                    phase: NativePhase::ArtifactValidation,
+                                    execution: NativeExecution::Completed,
+                                    outcome: NativeOutcome::Captured,
+                                    reason_code: NativeReasonCode::Captured,
+                                    grade_failure: None,
+                                    process_failure: None,
+                                    collected_at: Some(now()),
+                                    preflight_started_at: Some(now()),
+                                    inference_spawned_at: Some(now()),
+                                    reported: Default::default(),
+                                    cancellation: Default::default(),
+                                },
+                            }),
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(fd_summary["epochs_simulated"], 2);
+            assert!(
+                !sim_dir.exists(),
+                "child runs must use retained pinned FD and never recreate moved simulations path"
+            );
+            assert_eq!(
+                fd_summary["child_report_dir_verified"], false,
+                "moved child report directory must not be advertised as verified"
+            );
+            assert!(fd_summary["child_report_dir"].is_null());
+            for run in fd_summary["runs"].as_array().unwrap() {
+                let run_id = run["run_id"].as_str().unwrap();
+                assert!(
+                    moved_dir.join(format!("{run_id}.json")).exists(),
+                    "child report {run_id}.json must land in the original pinned directory inode"
+                );
+                assert!(
+                    run["report_path"].is_null(),
+                    "moved directory child report must qualify stale report_path as null"
+                );
+                assert_eq!(run["report_path_verified"], false);
+                assert_eq!(
+                    run["report_locator_status"],
+                    "directory_moved_during_execution"
+                );
+            }
+            // Restore directory so subsequent sub-checks see clean layout.
+            std::fs::rename(&moved_dir, &sim_dir).unwrap();
+
+            // Rename `<state_dir>/simulations` DURING EPOCH 2 (after epoch 1 was already
+            // published with a verified path!): BOTH epoch 1 AND epoch 2 MUST be re-qualified
+            // to `report_path: null` / `report_path_verified: false` in BOTH returned AND
+            // persisted aggregate JSON, and persisted aggregate JSON MUST NOT pre-claim an
+            // unverified absolute `report_path` or `report_path_verified: true`!
+            let moved_dir_ep2 = dir.path().join("simulations-moved-during-ep2");
+            let ep2_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ep2_calls_cb = ep2_calls.clone();
+            let sim_dir_cb2 = sim_dir.clone();
+            let moved_dir_cb2 = moved_dir_ep2.clone();
+            let ep2_move_report = report_dir.join("batch-ep2-move.json");
+            let ep2_move_opts = SimulateAnswerBatchOptions {
+                output: Some(ep2_move_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let ep2_move_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &ep2_move_opts,
+                move |req, _model, _timeout| {
+                    let n = ep2_calls_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    // Epoch 1 does Answer (n=0) + Select (n=1); Epoch 2 starts at n=2!
+                    if n == 2 {
+                        std::fs::rename(&sim_dir_cb2, &moved_dir_cb2).unwrap();
+                    }
+                    async move {
+                        match req {
+                            NativeRequest::Answer(_) => {
+                                Ok(fake_ok_answer("Historical clarity ledger baseline answer."))
+                            }
+                            NativeRequest::Select(_) => Ok(fake_ok_select(SelectChoice::Tie)),
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(ep2_move_summary["aggregate_report_published"], true);
+            assert_eq!(ep2_move_summary["report_path_verified"], true);
+            assert_eq!(ep2_move_summary["child_report_dir_verified"], false);
+            for (idx, run) in ep2_move_summary["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    run["report_path"].is_null(),
+                    "epoch {idx} child report_path must be invalidated when simulations dir moves during epoch 2"
+                );
+                assert_eq!(run["report_path_verified"], false);
+                assert_eq!(
+                    run["report_locator_status"],
+                    "directory_moved_during_execution"
+                );
+            }
+            let persisted_agg: Value =
+                serde_json::from_slice(&std::fs::read(&ep2_move_report).unwrap()).unwrap();
+            assert!(
+                persisted_agg.get("report_path").is_none()
+                    && persisted_agg.get("report_path_verified").is_none(),
+                "persisted aggregate JSON must store relative published_filename without pre-claiming verified self-locator"
+            );
+            assert_eq!(persisted_agg["published_filename"], "batch-ep2-move.json");
+            assert!(persisted_agg["runs"][0]["report_path"].is_null());
+            std::fs::rename(&moved_dir_ep2, &sim_dir).unwrap();
+
+            // Aggregate publication failure AFTER successful children (create a colliding file at
+            // `--output` during epoch 1 so `atomic_write_new_in_dir` fails with AlreadyExists):
+            // MUST return the complete batch accounting envelope with `aggregate_report_published=false`,
+            // `failure_stage="aggregate_report_publication_failed"`, and preserved child totals!
+            let agg_fail_path = report_dir.join("batch-agg-publish-conflict.json");
+            let agg_fail_cb = agg_fail_path.clone();
+            let conflict_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let conflict_cb = conflict_written.clone();
+            let agg_fail_opts = SimulateAnswerBatchOptions {
+                start_epoch: 52,
+                end_epoch: 52,
+                output: Some(agg_fail_path.clone()),
+                ..confirmed_opts.clone()
+            };
+            let agg_fail_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &agg_fail_opts,
+                move |req, _model, _timeout| {
+                    if !conflict_cb.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        std::fs::write(&agg_fail_cb, b"pre-existing collision").unwrap();
+                    }
+                    async move {
+                        match req {
+                            NativeRequest::Answer(_) => {
+                                Ok(fake_ok_answer("Fresh state journal aggregate fail test."))
+                            }
+                            NativeRequest::Select(_) => Ok(fake_ok_select(SelectChoice::Tie)),
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(agg_fail_summary["aggregate_report_published"], false);
+            assert_eq!(agg_fail_summary["aggregate_durability_confirmed"], false);
+            assert!(
+                agg_fail_summary["published_filename"].is_null(),
+                "uncreated aggregate report must NOT claim a published_filename"
+            );
+            assert!(agg_fail_summary["report_path"].is_null());
+            assert_eq!(agg_fail_summary["report_path_verified"], false);
+            assert_eq!(
+                agg_fail_summary["report_locator_status"],
+                "aggregate_publication_failed"
+            );
+            assert_eq!(
+                agg_fail_summary["failure_stage"],
+                "aggregate_report_publication_failed"
+            );
+            assert_eq!(agg_fail_summary["epochs_simulated"], 1);
+            assert_eq!(agg_fail_summary["total_calls"], 2);
+            assert_eq!(agg_fail_summary["total_calls_used_known"], 2);
+            assert_eq!(agg_fail_summary["runs"][0]["report_path_verified"], true);
+            let _ = std::fs::remove_file(&agg_fail_path);
+
+            // Read-only (0500) output parent directory MUST fail preflight BEFORE spending any calls.
+            let ro_dir = dir.path().join("sim-ro-0500");
+            std::fs::create_dir(&ro_dir).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            let ro_opts = SimulateAnswerBatchOptions {
+                output: Some(ro_dir.join("should-fail.json")),
+                confirm: true,
+                ..confirmed_opts.clone()
+            };
+            let ro_res = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &ro_opts,
+                |_req, _model, _timeout| async {
+                    panic!("read-only 0500 output dir must refuse BEFORE running model calls")
+                },
+            )
+            .await;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            assert!(
+                ro_res.is_err(),
+                "read-only 0500 output parent must fail preflight before spend"
+            );
+        }
+
+        // 3d. Submitted-seed batch (`start_from=submitted`, 1 sharpen round) where EVERY live
+        //     Sharpen slot returns native `NotStarted` MUST classify as `error` / `all_failed=true`
+        //     (NEVER `undecided` / exit 0!).
+        let sub_ns_report = report_dir.join("batch-submitted-not-started.json");
+        let sub_ns_opts = SimulateAnswerBatchOptions {
+            start_from: StartFrom::Submitted,
+            pitch_count: None,
+            max_sharpen_rounds: Some(1),
+            output: Some(sub_ns_report.clone()),
+            ..confirmed_opts.clone()
+        };
+        let sub_ns_summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &sub_ns_opts,
+            |_req, _model, _timeout| async {
+                Ok(NativeCompletion {
+                    result: Err(NativeReasonCode::NativeAuthUnavailable),
+                    evidence: NativeAttemptCompletion {
+                        phase: NativePhase::Preflight,
+                        execution: NativeExecution::NotStarted,
+                        outcome: NativeOutcome::NotStarted,
+                        reason_code: NativeReasonCode::NativeAuthUnavailable,
+                        grade_failure: None,
+                        process_failure: None,
+                        collected_at: Some(now()),
+                        preflight_started_at: Some(now()),
+                        inference_spawned_at: None,
+                        reported: Default::default(),
+                        cancellation: Default::default(),
+                    },
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sub_ns_summary["all_failed"], true);
+        assert_eq!(sub_ns_summary["epochs_simulated"], 0);
+        assert_eq!(sub_ns_summary["undecided"], 0);
+        assert_eq!(sub_ns_summary["errors"], 2);
+        assert_eq!(sub_ns_summary["total_calls"], 0);
+        assert_eq!(sub_ns_summary["total_calls_used_known"], 0);
+        assert_eq!(sub_ns_summary["total_calls_attempted"], 2);
+        assert_eq!(sub_ns_summary["runs"][0]["verdict"], "error");
+        assert_eq!(
+            sub_ns_summary["runs"][0]["failure_stage"],
+            "native_prelaunch_refused"
+        );
+        assert!(sub_ns_report.exists());
+
+        // 3e. Comparison `Select` returning `Completed/Invalid` MUST classify as
+        //     `execution_refused` / `comparison_artifact_invalid` (NOT `Completed`/`undecided`).
+        let inv_cmp_report = report_dir.join("batch-invalid-comparison.json");
+        let inv_cmp_opts = SimulateAnswerBatchOptions {
+            start_epoch: 52,
+            end_epoch: 52,
+            output: Some(inv_cmp_report.clone()),
+            ..confirmed_opts.clone()
+        };
+        let inv_cmp_summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &inv_cmp_opts,
+            |req, _model, _timeout| async move {
+                match req {
+                    NativeRequest::Answer(_) => {
+                        Ok(fake_ok_answer("Fresh simulated state journal draft."))
+                    }
+                    NativeRequest::Select(_) => Ok(NativeCompletion {
+                        result: Err(NativeReasonCode::NativeArtifactInvalid),
+                        evidence: NativeAttemptCompletion {
+                            phase: NativePhase::ArtifactValidation,
+                            execution: NativeExecution::Completed,
+                            outcome: NativeOutcome::Invalid,
+                            reason_code: NativeReasonCode::NativeArtifactInvalid,
+                            grade_failure: None,
+                            process_failure: None,
+                            collected_at: Some(now()),
+                            preflight_started_at: Some(now()),
+                            inference_spawned_at: Some(now()),
+                            reported: Default::default(),
+                            cancellation: Default::default(),
+                        },
+                    }),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inv_cmp_summary["all_failed"], true);
+        assert_eq!(inv_cmp_summary["undecided"], 0);
+        assert_eq!(inv_cmp_summary["errors"], 1);
+        assert_eq!(
+            inv_cmp_summary["runs"][0]["failure_stage"],
+            "comparison_artifact_invalid"
+        );
+        assert_eq!(inv_cmp_summary["total_calls"], 2);
+        assert_eq!(inv_cmp_summary["total_calls_used_known"], 2);
+
+        // 3f. Submitted-seed zero-attempt budget refusal (live AnswerLoop disabled,
+        //     max_attempts_per_work=1, NO CLI `--max-sharpen-rounds` override -> 0 runner calls),
+        //     submitted-seed first-Sharpen-`Unknown` refusal, AND legitimate submitted-seed
+        //     Sharpen+Select `KeepIncumbent` (`Completed`).
+        {
+            let mut capped_cfg = config.clone();
+            capped_cfg.capabilities.answer.preparation.answer_loop = None;
+            capped_cfg
+                .capabilities
+                .answer
+                .preparation
+                .max_attempts_per_work = crate::config::CountLimit::Bounded(1);
+            let zero_attempt_report = report_dir.join("batch-submitted-zero-attempt.json");
+            let zero_attempt_opts = SimulateAnswerBatchOptions {
+                start_epoch: 52,
+                end_epoch: 52,
+                start_from: StartFrom::Submitted,
+                pitch_count: None,
+                max_sharpen_rounds: None,
+                output: Some(zero_attempt_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let zero_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &capped_cfg,
+                &zero_attempt_opts,
+                |_req, _model, _timeout| async {
+                    panic!("zero-headroom budget cap must not invoke runner")
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(zero_summary["all_failed"], true);
+            assert_eq!(zero_summary["epochs_simulated"], 0);
+            assert_eq!(zero_summary["undecided"], 0);
+            assert_eq!(zero_summary["errors"], 1);
+            assert_eq!(zero_summary["total_calls_attempted"], 0);
+            assert_eq!(
+                zero_summary["runs"][0]["failure_stage"],
+                "insufficient_budget_for_sharpen"
+            );
+
+            // First live Sharpen returns `Unknown` -> seed remains incumbent, MUST classify as
+            // `ExecutionRefused` / `native_execution_unknown` (never `Completed`/`undecided`).
+            let unk_report = report_dir.join("batch-submitted-unknown.json");
+            let unk_opts = SimulateAnswerBatchOptions {
+                start_epoch: 52,
+                end_epoch: 52,
+                start_from: StartFrom::Submitted,
+                pitch_count: None,
+                max_sharpen_rounds: Some(1),
+                output: Some(unk_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let unk_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &unk_opts,
+                |_req, _model, _timeout| async {
+                    Ok(NativeCompletion {
+                        result: Err(NativeReasonCode::HermesTimeout),
+                        evidence: NativeAttemptCompletion {
+                            phase: NativePhase::Inference,
+                            execution: NativeExecution::Unknown,
+                            outcome: NativeOutcome::Unknown,
+                            reason_code: NativeReasonCode::HermesTimeout,
+                            grade_failure: None,
+                            process_failure: None,
+                            collected_at: Some(now()),
+                            preflight_started_at: Some(now()),
+                            inference_spawned_at: Some(now()),
+                            reported: Default::default(),
+                            cancellation: Default::default(),
+                        },
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(unk_summary["all_failed"], true);
+            assert_eq!(unk_summary["epochs_simulated"], 0);
+            assert_eq!(unk_summary["undecided"], 0);
+            assert_eq!(unk_summary["errors"], 1);
+            assert_eq!(unk_summary["total_calls"], 1);
+            assert_eq!(
+                unk_summary["runs"][0]["failure_stage"],
+                "native_execution_unknown"
+            );
+
+            // Legitimate submitted-seed Sharpen + Select `KeepIncumbent` (`Completed`!)
+            let kept_report = report_dir.join("batch-submitted-kept-incumbent.json");
+            let kept_opts = SimulateAnswerBatchOptions {
+                start_epoch: 52,
+                end_epoch: 52,
+                start_from: StartFrom::Submitted,
+                pitch_count: None,
+                max_sharpen_rounds: Some(1),
+                output: Some(kept_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let kept_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &kept_opts,
+                |req, _model, _timeout| async move {
+                    match req {
+                        NativeRequest::Sharpen(_) => {
+                            Ok(fake_ok_answer("Sharpened challenger state journal draft."))
+                        }
+                        NativeRequest::Select(_) => Ok(fake_ok_select(SelectChoice::Tie)),
+                        _ => unreachable!(),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(kept_summary["all_failed"], false);
+            assert_eq!(kept_summary["epochs_simulated"], 1);
+            assert_eq!(kept_summary["errors"], 0);
+            assert_eq!(kept_summary["total_calls"], 2);
+
+            // Submitted-seed valid Sharpen followed by invalid in-loop Select (`Completed/Invalid`)
+            // MUST classify as `ExecutionRefused` / `select_artifact_invalid` (NEVER `Completed` /
+            // `undecided`!), preserving the 2 used calls.
+            let invalid_sel_report = report_dir.join("batch-submitted-invalid-select.json");
+            let invalid_sel_opts = SimulateAnswerBatchOptions {
+                start_epoch: 52,
+                end_epoch: 52,
+                start_from: StartFrom::Submitted,
+                pitch_count: None,
+                max_sharpen_rounds: Some(1),
+                output: Some(invalid_sel_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let invalid_sel_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &invalid_sel_opts,
+                |req, _model, _timeout| async move {
+                    match req {
+                        NativeRequest::Sharpen(_) => {
+                            Ok(fake_ok_answer("Sharpened challenger state journal draft."))
+                        }
+                        NativeRequest::Select(_) => Ok(NativeCompletion {
+                            result: Err(NativeReasonCode::NativeArtifactInvalid),
+                            evidence: NativeAttemptCompletion {
+                                phase: NativePhase::ArtifactValidation,
+                                execution: NativeExecution::Completed,
+                                outcome: NativeOutcome::Invalid,
+                                reason_code: NativeReasonCode::NativeArtifactInvalid,
+                                grade_failure: None,
+                                process_failure: None,
+                                collected_at: Some(now()),
+                                preflight_started_at: Some(now()),
+                                inference_spawned_at: Some(now()),
+                                reported: Default::default(),
+                                cancellation: Default::default(),
+                            },
+                        }),
+                        _ => unreachable!(),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(invalid_sel_summary["all_failed"], true);
+            assert_eq!(invalid_sel_summary["epochs_simulated"], 0);
+            assert_eq!(invalid_sel_summary["undecided"], 0);
+            assert_eq!(invalid_sel_summary["errors"], 1);
+            assert_eq!(invalid_sel_summary["total_calls"], 2);
+            assert_eq!(
+                invalid_sel_summary["runs"][0]["failure_stage"],
+                "select_artifact_invalid"
+            );
+
+            // Multi-round submitted-seed: Round 1 captures valid `KeepIncumbent` (`Tie`), Round 2's
+            // Select returns `Completed/Invalid`. Earlier captured Select MUST NOT mask Round 2's
+            // invalid Select — MUST still classify as `select_artifact_invalid`, `epochs_simulated == 0`,
+            // `errors == 1`, `total_calls == 4`!
+            let multi_sel_report = report_dir.join("batch-submitted-round2-invalid-select.json");
+            let multi_sel_opts = SimulateAnswerBatchOptions {
+                start_epoch: 52,
+                end_epoch: 52,
+                start_from: StartFrom::Submitted,
+                pitch_count: None,
+                max_sharpen_rounds: Some(2),
+                output: Some(multi_sel_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let select_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let select_calls_ref = select_calls.clone();
+            let multi_sel_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &multi_sel_opts,
+                move |req, _model, _timeout| {
+                    let select_calls = select_calls_ref.clone();
+                    async move {
+                        match req {
+                            NativeRequest::Sharpen(_) => {
+                                Ok(fake_ok_answer("Sharpened challenger state journal draft."))
+                            }
+                            NativeRequest::Select(_) => {
+                                let n =
+                                    select_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if n == 0 {
+                                    Ok(fake_ok_select(SelectChoice::Tie))
+                                } else {
+                                    Ok(NativeCompletion {
+                                        result: Err(NativeReasonCode::NativeArtifactInvalid),
+                                        evidence: NativeAttemptCompletion {
+                                            phase: NativePhase::ArtifactValidation,
+                                            execution: NativeExecution::Completed,
+                                            outcome: NativeOutcome::Invalid,
+                                            reason_code: NativeReasonCode::NativeArtifactInvalid,
+                                            grade_failure: None,
+                                            process_failure: None,
+                                            collected_at: Some(now()),
+                                            preflight_started_at: Some(now()),
+                                            inference_spawned_at: Some(now()),
+                                            reported: Default::default(),
+                                            cancellation: Default::default(),
+                                        },
+                                    })
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(multi_sel_summary["all_failed"], true);
+            assert_eq!(multi_sel_summary["epochs_simulated"], 0);
+            assert_eq!(multi_sel_summary["undecided"], 0);
+            assert_eq!(multi_sel_summary["errors"], 1);
+            assert_eq!(multi_sel_summary["total_calls"], 4);
+            assert_eq!(
+                multi_sel_summary["runs"][0]["failure_stage"],
+                "select_artifact_invalid"
+            );
+
+            // Multi-round submitted-seed early halt: Round 1 of 2 returns invalid Select ->
+            // MUST halt immediately after recording & charging Round 1's terminal slot (2 calls,
+            // NEVER spending doomed Round 2 Sharpen/Select calls!).
+            let early_halt_report = report_dir.join("batch-submitted-round1-early-halt.json");
+            let early_halt_opts = SimulateAnswerBatchOptions {
+                start_epoch: 52,
+                end_epoch: 52,
+                start_from: StartFrom::Submitted,
+                pitch_count: None,
+                max_sharpen_rounds: Some(2),
+                output: Some(early_halt_report.clone()),
+                ..confirmed_opts.clone()
+            };
+            let early_halt_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let early_halt_calls_ref = early_halt_calls.clone();
+            let early_halt_summary = simulate_answer_batch_with_runner(
+                &config_path,
+                &config,
+                &early_halt_opts,
+                move |req, _model, _timeout| {
+                    let count = early_halt_calls_ref.clone();
+                    async move {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        match req {
+                            NativeRequest::Sharpen(_) => {
+                                Ok(fake_ok_answer("Sharpened challenger state journal draft."))
+                            }
+                            NativeRequest::Select(_) => Ok(NativeCompletion {
+                                result: Err(NativeReasonCode::NativeArtifactInvalid),
+                                evidence: NativeAttemptCompletion {
+                                    phase: NativePhase::ArtifactValidation,
+                                    execution: NativeExecution::Completed,
+                                    outcome: NativeOutcome::Invalid,
+                                    reason_code: NativeReasonCode::NativeArtifactInvalid,
+                                    grade_failure: None,
+                                    process_failure: None,
+                                    collected_at: Some(now()),
+                                    preflight_started_at: Some(now()),
+                                    inference_spawned_at: Some(now()),
+                                    reported: Default::default(),
+                                    cancellation: Default::default(),
+                                },
+                            }),
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(early_halt_summary["all_failed"], true);
+            assert_eq!(early_halt_summary["epochs_simulated"], 0);
+            assert_eq!(early_halt_summary["errors"], 1);
+            assert_eq!(
+                early_halt_summary["total_calls"], 2,
+                "invalid Round 1 Select in 2-round submitted simulation must halt immediately without spending Round 2 calls"
+            );
+            assert_eq!(
+                early_halt_calls.load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+            assert_eq!(
+                early_halt_summary["runs"][0]["failure_stage"],
+                "select_artifact_invalid"
+            );
+        }
+
+        // 4. Canonical epoch selector ranks a bound rejected op ahead of a newer prepared-only row
+        //    AND ignores a newer Unicode whitespace-only answer (matching Rust str::trim()).
+        {
+            let conn = Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+            let req_55 = json!({
+                "epoch": 55,
+                "solver": {
+                    "id": "native-55",
+                    "kind": "answer",
+                    "epoch": 55,
+                    "min_chars": 10,
+                    "max_chars": 500,
+                    "words": ["state", "journal"],
+                    "history": [],
+                    "core_guidance": "Answer cleanly.",
+                    "guidance": ""
+                }
+            });
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,job_id,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer','55:bound-rej','rejected',?1,?2,'job-55',?3,0,1,0,1700000100,1700000100)",
+                params![
+                    serde_json::to_string(&req_55).unwrap(),
+                    json!({"answer": "Bound rejected state journal answer."}).to_string(),
+                    config.lane_revision(LaneId::Answer).unwrap(),
+                ],
+            )
+            .unwrap();
+            let bound_rej_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer','55:newer-prep','prepared',?1,?2,?3,0,1,0,1700000200,1700000200)",
+                params![
+                    serde_json::to_string(&req_55).unwrap(),
+                    json!({"answer": "Newer prepared-only state journal answer."}).to_string(),
+                    config.lane_revision(LaneId::Answer).unwrap(),
+                ],
+            )
+            .unwrap();
+            // Newer final row with Unicode NBSP/tab/newline whitespace-only answer MUST NOT mask bound_rej_id!
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer','55:newer-nbsp','final',?1,?2,?3,0,1,0,1700000300,1700000300)",
+                params![
+                    serde_json::to_string(&req_55).unwrap(),
+                    json!({"answer": "\u{00A0}\t\n  "}).to_string(),
+                    config.lane_revision(LaneId::Answer).unwrap(),
+                ],
+            )
+            .unwrap();
+            // Newer final row with duplicate top-level `solver` key MUST be ignored by BOTH
+            // `canonical_answer_operation_for_epoch` AND `reconstruct_inputs`!
+            let dup_solver_req = r#"{"solver":{"kind":"answer","epoch":55,"min_chars":10,"max_chars":500,"words":["state","journal"],"history":[],"core_guidance":"Answer cleanly.","guidance":""},"solver":{"kind":"answer","epoch":99,"min_chars":10,"max_chars":500,"words":["state","journal"],"history":[],"core_guidance":"Answer cleanly.","guidance":""}}"#;
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer','55:dup-solver','final',?1,?2,?3,0,1,0,1700000400,1700000400)",
+                params![
+                    dup_solver_req,
+                    json!({"answer": "Duplicate solver key answer must be rejected."}).to_string(),
+                    config.lane_revision(LaneId::Answer).unwrap(),
+                ],
+            )
+            .unwrap();
+            let dup_solver_id = conn.last_insert_rowid();
+            let ro = Store::read_only(&config).unwrap().unwrap();
+            assert_eq!(
+                ro.canonical_answer_operation_for_epoch(55).unwrap(),
+                Some(bound_rej_id),
+                "bound rejected valid answer must outrank newer prepared-only, Unicode-whitespace-only, and duplicate-solver rows"
+            );
+            assert_eq!(
+                ro.canonical_answer_operation_for_epoch(99).unwrap(),
+                None,
+                "duplicate top-level solver key must never match epoch 99"
+            );
+            let dup_err = reconstruct_inputs(
+                &config_path,
+                &config,
+                &SimulateAnswerOptions {
+                    operation_id: dup_solver_id,
+                    pitch_count: None,
+                    max_sharpen_rounds: None,
+                    model: None,
+                    pitch_model: None,
+                    sharpen_model: None,
+                    select_model: None,
+                    user_guidance_file: None,
+                    rubric_file: None,
+                    sharpen_guidance_file: None,
+                    select_guidance_file: None,
+                    start_from: StartFrom::Fresh,
+                    output: None,
+                    confirm: false,
+                },
+            )
+            .err()
+            .expect("reconstruct_inputs must reject duplicate top-level solver key");
+            assert!(
+                format!("{dup_err:#}").contains("solver.epoch"),
+                "unexpected duplicate-solver reconstruct error: {dup_err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_skips_overridden_or_unused_defaults_and_does_not_reopen_overrides() {
+        let (tmp, mut config, _native_op_id, al_op_id) = sim_fixture();
+        let config_path = tmp.path().join("config.toml");
+        let missing_rubric = tmp.path().join("nonexistent-rubric.txt");
+        let missing_sharpen = tmp.path().join("nonexistent-sharpen.txt");
+        assert!(!missing_rubric.exists() && !missing_sharpen.exists());
+
+        config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+            enabled: false,
+            rubric: String::new().into(),
+            rubric_file: Some(missing_rubric),
+            sharpen_guidance: String::new().into(),
+            sharpen_guidance_file: Some(missing_sharpen),
+            ..AnswerLoopConfig::default()
+        });
+
+        let al_epoch = {
+            let ro = Store::read_only(&config).unwrap().unwrap();
+            ro.operation(al_op_id)
+                .unwrap()
+                .unwrap()
+                .strict_epoch
+                .unwrap()
+        };
+        let al_only_batch = SimulateAnswerBatchOptions {
+            start_epoch: al_epoch,
+            end_epoch: al_epoch,
+            pitch_count: None,
+            max_sharpen_rounds: None,
+            model: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            user_guidance_file: None,
+            rubric_file: None,
+            sharpen_guidance_file: None,
+            select_guidance_file: None,
+            start_from: StartFrom::Fresh,
+            output: None,
+            confirm: false,
+        };
+        let al_batch_out = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &al_only_batch,
+            |_, _, _| async { unreachable!("dry-run must never invoke runner") },
+        )
+        .await
+        .expect("batch on historical AnswerLoop epoch must skip unused nonexistent config fallback files");
+        assert_eq!(al_batch_out["runs"][0]["operation_id"], json!(al_op_id));
+
+        let conn = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        let t_now = now();
+        let ans_rev = config.lane_revision(LaneId::Answer).unwrap();
+        let control_gen: i64 = conn
+            .query_row(
+                "SELECT generation FROM control WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for ep in [61u64, 62u64] {
+            let req = json!({
+                "solver": {
+                    "id": format!("a{ep}-mc"),
+                    "kind": "answer",
+                    "epoch": ep,
+                    "words": ["burn"],
+                    "min_chars": 10,
+                    "max_chars": 500,
+                    "history": [],
+                    "core_guidance": "Answer cleanly.",
+                    "guidance": ""
+                }
+            });
+            let pay = json!({"answer": format!("burn historical answer epoch {ep}")}).to_string();
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,result,job_id,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('answer',?1,'final',?2,?3,'{}',?4,?5,?6,1,0,?7,?7)",
+                rusqlite::params![
+                    format!("{ep}:mc"),
+                    req.to_string(),
+                    pay,
+                    format!("job-{ep}-mc"),
+                    &ans_rev,
+                    control_gen,
+                    t_now
+                ],
+            )
+            .unwrap();
+        }
+        let cli_rubric = tmp.path().join("cli-rubric.txt");
+        let cli_sharpen = tmp.path().join("cli-sharpen.txt");
+        let ranked_rubric_text = "RANKED_RUBRIC_SENTINEL";
+        let ranked_sharpen_text = "RANKED_SHARPEN_SENTINEL";
+        std::fs::write(&cli_rubric, ranked_rubric_text).unwrap();
+        std::fs::write(&cli_sharpen, ranked_sharpen_text).unwrap();
+
+        let confirmed_opts = SimulateAnswerBatchOptions {
+            start_epoch: 61,
+            end_epoch: 62,
+            pitch_count: None,
+            max_sharpen_rounds: Some(1),
+            model: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            user_guidance_file: None,
+            rubric_file: Some(cli_rubric.clone()),
+            sharpen_guidance_file: Some(cli_sharpen.clone()),
+            select_guidance_file: None,
+            start_from: StartFrom::Submitted,
+            output: None,
+            confirm: true,
+        };
+        let seen_rubrics = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_rubrics_cb = std::sync::Arc::clone(&seen_rubrics);
+        let cli_rubric_cb = cli_rubric.clone();
+        let cli_sharpen_cb = cli_sharpen.clone();
+        let out = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &confirmed_opts,
+            move |req, _model, _timeout| {
+                let seen = std::sync::Arc::clone(&seen_rubrics_cb);
+                let r_path = cli_rubric_cb.clone();
+                let s_path = cli_sharpen_cb.clone();
+                async move {
+                    let _ = std::fs::remove_file(&r_path);
+                    let _ = std::fs::write(&s_path, "MUTATED_AFTER_RANKING");
+                    match req {
+                        NativeRequest::Sharpen(task) => {
+                            let sr = task.request();
+                            seen.lock().unwrap().push(sr.rubric.clone());
+                            assert!(sr.sharpen_guidance.contains(ranked_sharpen_text));
+                            Ok(fake_ok_answer("burn sharpened answer"))
+                        }
+                        NativeRequest::Select(task) => {
+                            seen.lock().unwrap().push(task.request().rubric.clone());
+                            Ok(fake_ok_select(SelectChoice::B))
+                        }
+                        NativeRequest::Answer(_) | NativeRequest::Grade(_) => {
+                            unreachable!("submitted mode runs sharpen/select only")
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .expect("batch with CLI overrides must skip nonexistent config fallbacks and use preloaded bytes");
+        assert_eq!(out["errors"], json!(0));
+        assert_eq!(out["epochs_simulated"], json!(2));
+        let rubrics = seen_rubrics.lock().unwrap();
+        assert!(rubrics.len() >= 2 && rubrics.iter().all(|r| r == ranked_rubric_text));
     }
 }

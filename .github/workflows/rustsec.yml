@@ -12,18 +12,63 @@ jobs:
   audit:
     name: Cargo.lock advisories
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Install audit tooling
+      - name: Install pinned Cargo and SHA-verified cargo-audit
+        # Stay outside the checkout so branch/PR-controlled Cargo/audit configuration
+        # cannot alter installation or suppress advisories. Never cache the advisory DB.
         working-directory: ${{ runner.temp }}
         run: |
+          set -euo pipefail
           rustup toolchain install 1.96.0 --profile minimal
-          cargo +1.96.0 install cargo-audit --version 0.22.2 --locked
+          cargo_bin="$(rustup which --toolchain 1.96.0 cargo)"
+          "$cargo_bin" -V
+          audit_dir="$(mktemp -d "$RUNNER_TEMP/agmi-cargo-audit.XXXXXXXX")"
+          chmod 0700 "$audit_dir"
+          audit_url="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz"
+          audit_sha="7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-filesize 52428800 --max-time 60 \
+            "$audit_url" --output "$audit_dir/cargo-audit.tgz"
+          printf '%s  %s\n' "$audit_sha" "$audit_dir/cargo-audit.tgz" | sha256sum --strict --check
+          tar -xzf "$audit_dir/cargo-audit.tgz" --strip-components=1 -C "$audit_dir" \
+            cargo-audit-x86_64-unknown-linux-musl-v0.22.2/cargo-audit
+          test -f "$audit_dir/cargo-audit" && test ! -L "$audit_dir/cargo-audit"
+          chmod 0755 "$audit_dir/cargo-audit"
+          test "$("$audit_dir/cargo-audit" --version)" = "cargo-audit 0.22.2"
+          printf 'AGMI_CARGO_BIN=%s\nAGMI_CARGO_AUDIT_BIN=%s\n' "$cargo_bin" "$audit_dir/cargo-audit" >> "$GITHUB_ENV"
       - name: Check RustSec advisories
-        # Stay outside the checkout so PR-controlled Cargo/audit configuration
-        # cannot alter installation or suppress advisories. Never generate a lockfile.
         working-directory: ${{ runner.temp }}
-        run: cargo +1.96.0 audit --file "$GITHUB_WORKSPACE/Cargo.lock" --deny warnings
+        run: |
+          set -euo pipefail
+          work_dir="$(mktemp -d "$RUNNER_TEMP/agmi-rustsec-run.XXXXXXXX")"
+          chmod 0700 "$work_dir"
+          export CARGO_HOME="$work_dir/cargo-home"
+          mkdir -p "$CARGO_HOME"
+          export CARGO="$AGMI_CARGO_BIN"
+          "$CARGO" -V
+          lock_src="$GITHUB_WORKSPACE/Cargo.lock"
+          test -f "$lock_src" && test ! -L "$lock_src"
+          cp "$lock_src" "$work_dir/Cargo.lock"
+          sha256sum "$work_dir/Cargo.lock"
+          audit_log="$work_dir/audit.log"
+          set +e
+          "$AGMI_CARGO_AUDIT_BIN" audit --color never --file "$work_dir/Cargo.lock" --deny warnings \
+            2>&1 | tee "$audit_log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if (( rc != 0 )); then
+            exit "$rc"
+          fi
+          # Fail closed if tame-index / yank-lookup diagnostics occurred without nonzero exit.
+          if grep -Eiq "(couldn't|failed to|error).*(index|yank|advisory)" "$audit_log"; then
+            echo "RustSec index or yank check reported incomplete diagnostics; failing closed." >&2
+            exit 1
+          fi

@@ -179,12 +179,15 @@ impl AnswerServices<'_> {
     pub(super) fn advance_answerloop(&mut self, slot: &mut AnswerLoopSlot) -> Result<()> {
         self.host.advance_answerloop(slot)
     }
-    pub(super) fn launch_pending_loop(
+    pub(super) fn launch_pending_loop(&mut self, slot: &mut AnswerLoopSlot) -> Result<()> {
+        self.host.launch_answerloop(slot)
+    }
+    pub(super) fn observe_answerloop_challenge(
         &mut self,
         slot: &mut AnswerLoopSlot,
-        matched: super::answer::AnswerLoopInputMatch,
+        challenge: &Challenge,
     ) -> Result<()> {
-        self.host.launch_answerloop(slot, matched)
+        self.host.observe_answerloop_challenge(slot, challenge)
     }
     pub(super) fn retire_pending_loop(
         &mut self,
@@ -314,7 +317,7 @@ impl GradeServices<'_> {
     ) -> Result<ReadyEffect> {
         self.host.grade_ready(intent, binding, observation)
     }
-    pub(super) fn task(&self, assignment: &Assignment) -> Result<GradeTask> {
+    pub(super) fn task(&self, assignment: &Assignment) -> Result<Option<GradeTask>> {
         self.host.grade_task(assignment)
     }
     pub(super) fn begin_model(

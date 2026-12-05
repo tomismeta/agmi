@@ -878,9 +878,16 @@ SCENARIOS = dict(rollover=rollover_scenario, retry=retry_scenario, fences=fences
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', type=pathlib.Path)
+    parser.add_argument('binary', nargs='?', type=pathlib.Path)
     parser.add_argument('--scenario', choices=['all', *SCENARIOS], default='all')
+    parser.add_argument('--list-scenarios', action='store_true')
     args = parser.parse_args()
+    if args.list_scenarios:
+        for name in SCENARIOS:
+            print(name)
+        return
+    if args.binary is None:
+        parser.error('the following arguments are required: binary')
     binary = args.binary.resolve()
     if not binary.is_file():
         parser.error('binary does not exist: ' + str(binary))

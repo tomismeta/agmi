@@ -180,6 +180,7 @@ fn candidate<'a>(op: &'a Operation, stamp: &'a AdmissionStampSnapshot) -> Effect
         stamp,
         observation_admit_before: Instant::now() + Duration::from_secs(30),
         observation_admit_before_unix: now() + 30,
+        identity_permit_admit_before: Instant::now() + Duration::from_secs(30),
         due_at: now(),
     }
 }

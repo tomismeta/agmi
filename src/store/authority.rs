@@ -303,8 +303,107 @@ pub(super) fn read_private_bytes(path: &Path, limit: u64) -> Result<Option<Vec<u
     Ok(Some(bytes))
 }
 
+/// Open a private regular file for reading with `O_NOFOLLOW`, classifying a verified
+/// concurrent atomic-rename unlinking (`nlink == 0` on the opened fd while the current
+/// path holds a valid private regular file at a different inode) as `LaneControlError::Continuity`
+/// so `binding_at()` can retry cleanly without weakening symlink, owner, mode, or hardlink checks.
+fn check_private_binding_metadata(meta: &fs::Metadata) -> Result<bool> {
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        bail!("state and lock files must be regular files");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.nlink() > 1
+        {
+            bail!("state and lock files must be private, owned by this user, and not hardlinked");
+        }
+        Ok(meta.nlink() == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(false)
+    }
+}
+
+fn check_binding_path_matches_opened(path: &Path, file: &File) -> Result<()> {
+    let fd_meta = file.metadata()?;
+    let fd_unlinked = check_private_binding_metadata(&fd_meta)?;
+    let path_meta = fs::symlink_metadata(path)?;
+    let path_unlinked = check_private_binding_metadata(&path_meta)?;
+    if fd_unlinked || path_unlinked || !same_journal_file(&path_meta, &fd_meta) {
+        return Err(LaneControlError::Continuity.into());
+    }
+    Ok(())
+}
+
+fn open_private_read_file_for_binding(path: &Path) -> Result<Option<File>> {
+    let parent = path.parent().context("private file parent missing")?;
+    match fs::symlink_metadata(parent) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(_) => validate_private_dir(parent)?,
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    check_binding_path_matches_opened(path, &file)?;
+    Ok(Some(file))
+}
+
+fn read_binding_bytes(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_private_read_file_for_binding(path)? else {
+        return Ok(None);
+    };
+    if file.metadata()?.len() > limit {
+        bail!("authority document exceeds its size limit");
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        bail!("authority document exceeds its size limit");
+    }
+    check_binding_path_matches_opened(path, &file)?;
+    Ok(Some(bytes))
+}
+
 pub(super) fn binding_at(path: &Path) -> Result<Option<Binding>> {
-    read_private_bytes(path, 4096)?
+    // `write_binding_bytes` atomically renames a fresh inode over `.binding` whenever
+    // the writer starts or advances `dispatch_sequence`. Retry boundedly ONLY on a
+    // verified concurrent atomic-rename inode swap (`LaneControlError::Continuity`),
+    // while still failing closed on symlinks, bad ownership/mode, hardlinks, malformed
+    // JSON, or sustained churn.
+    let mut attempts = 0u8;
+    let bytes = loop {
+        match read_binding_bytes(path, 4096) {
+            Ok(bytes) => break bytes,
+            Err(err)
+                if attempts < 3
+                    && matches!(
+                        err.downcast_ref::<LaneControlError>(),
+                        Some(LaneControlError::Continuity)
+                    ) =>
+            {
+                attempts += 1;
+                if attempts == 1 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(attempts - 1)));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    bytes
         .map(|bytes| {
             let binding: Binding =
                 serde_json::from_slice(&bytes).context("invalid account binding")?;
@@ -410,6 +509,26 @@ impl AccountLock {
         Self::acquire_with_migration(config, false)
     }
 
+    /// Acquire exclusive account ownership AND admission gate on an ALREADY-INITIALIZED
+    /// journal whose recorded API routing strictly matches `config`, using strictly
+    /// existing-only lock files (never creating `.admission`/`.writer` on absent accounts
+    /// and never calling `bind_routing()` or triggering routing-rebind side effects).
+    pub(crate) fn acquire_existing_matching_routing(
+        config: &Config,
+    ) -> Result<(Self, AccountAdmissionGuard, Store)> {
+        migration::ensure_no_pending(config)?;
+        let gate = AccountAdmissionGuard::acquire(config)?;
+        let mut file = lane_control::opened_file(&lock_path(config, "writer")?, true, false)
+            .context("writer authority missing or unsafe; authoritative recovery required")?;
+        file.try_lock()
+            .map_err(std::io::Error::from)
+            .context("another runtime already owns this account")?;
+        let store =
+            Self::open_bound_store_inner(&mut file, config, &gate, false, true, false, true)?
+                .context("journal not initialized")?;
+        Ok((Self(file), gate, store))
+    }
+
     #[cfg(test)]
     pub(crate) fn adopt(config: &Config) -> Result<(Self, Store)> {
         Self::acquire_with_migration(config, true)
@@ -425,7 +544,8 @@ impl AccountLock {
         file.try_lock()
             .map_err(std::io::Error::from)
             .context("another runtime already owns this account")?;
-        let store = Self::open_bound_store_inner(&mut file, config, &gate, true, true, true)?;
+        let store =
+            Self::open_bound_store_inner(&mut file, config, &gate, true, true, true, false)?;
         Ok(store.map(|store| (Self(file), store)))
     }
 
@@ -463,10 +583,11 @@ impl AccountLock {
         adopt: bool,
         stopped: bool,
     ) -> Result<Store> {
-        Self::open_bound_store_inner(file, config, gate, adopt, stopped, false)?
+        Self::open_bound_store_inner(file, config, gate, adopt, stopped, false, false)?
             .context("bound store missing")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_bound_store_inner(
         file: &mut File,
         config: &Config,
@@ -474,6 +595,7 @@ impl AccountLock {
         adopt: bool,
         stopped: bool,
         allow_format4_authority: bool,
+        require_existing_matching_routing: bool,
     ) -> Result<Option<Store>> {
         if config.network.address.is_empty()
             || config.network.credential_file.as_os_str().is_empty()
@@ -494,6 +616,9 @@ impl AccountLock {
         let mut binding = read_binding(config)?;
         let database_exists = config.state_dir.join("state.sqlite3").try_exists()?;
         let fresh = !database_exists && binding.is_none() && bytes.is_empty();
+        if require_existing_matching_routing && fresh {
+            bail!("journal not initialized");
+        }
         if fresh && (!stopped || adopt) {
             bail!("initialization requires exclusive writer ownership");
         }
@@ -549,11 +674,16 @@ impl AccountLock {
                 admission_inode: None,
             });
             candidate.validate()?;
-            if adopt && existing.routing_status(config)?["matches_config"] != true {
+            if adopt && !existing.routing_matches_config(config)? {
                 bail!("adoption requires matching existing routing evidence");
             }
-            if !stopped && existing.routing_status(config)?["matches_config"] != true {
+            if !stopped && !existing.routing_matches_config(config)? {
                 bail!("stop the runtime before changing API routing");
+            }
+            if require_existing_matching_routing && !existing.routing_matches_config(config)? {
+                bail!(
+                    "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
+                );
             }
         }
         if !fresh && adopt {
@@ -590,7 +720,7 @@ impl AccountLock {
                 (writer_path.clone(), writer_metadata),
             )
         });
-        let mut store = Store::open_inner(config, authority)?;
+        let mut store = Store::open_inner(config, authority, !require_existing_matching_routing)?;
         if fresh {
             lane_control::check_opened_path(&admission_path, &gate.0)?;
             lane_control::check_opened_path(&writer_path, file)?;
@@ -616,10 +746,28 @@ impl AccountLock {
         }
         gate.validate(config)?;
         store.continuity()?;
-        store.bind_routing(config)?;
-        if !adopt {
-            // A journal-ahead gap remains uncertain; advancing its witness never replays it.
-            store.publish_dispatch_witness()?;
+        if require_existing_matching_routing {
+            anyhow::ensure!(
+                store.routing_matches_config(config)?,
+                "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
+            );
+            // Bounded existing-only opens (bulk ack) must NEVER advance independent `.binding`
+            // authority before the caller verifies its preselected plan; refuse any ahead
+            // dispatch_sequence gap cleanly without mutating `.binding`.
+            if let Some((_, ref expected_binding)) = store.binding {
+                let (db_id, db_seq) = store.database_identity()?;
+                anyhow::ensure!(
+                    db_id == expected_binding.database_id
+                        && db_seq == expected_binding.dispatch_sequence,
+                    "journal dispatch witness changed; recover or rerun to reselect before acknowledging"
+                );
+            }
+        } else {
+            store.bind_routing(config)?;
+            if !adopt {
+                // A journal-ahead gap remains uncertain; advancing its witness never replays it.
+                store.publish_dispatch_witness()?;
+            }
         }
         store.continuity()?;
         gate.validate(config)?;

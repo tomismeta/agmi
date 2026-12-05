@@ -451,23 +451,39 @@ impl Installation {
             );
             self.transaction.as_mut().unwrap().payload["pause_pending"] = json!(true);
             self.persist_transaction()?;
-            let record = self.transaction.as_ref().unwrap();
-            let release = self.root.join(&record.header.source);
-            validate_release_metadata(&release, &record.header.source, true)?;
-            let mut command = Command::new(release.join("agmi"));
-            command
-                .arg("--config")
-                .arg(&self.config)
-                .args(["--json", "pause"]);
-            self.lock
-                .as_ref()
-                .context("missing update lease")?
-                .inherit(&mut command, &record.header.nonce)?;
-            let output = capture(&mut command, true)?;
-            ensure!(
-                output.status.success(),
-                "retained runtime could not persist pause"
-            );
+            if inspection.kind == UpgradeKind::MarkerOnly
+                && inspection.journal_format == Some(crate::journal::CURRENT_JOURNAL_FORMAT)
+            {
+                // Older current-format runtimes reject retired `schema_version` in ordinary
+                // `pause` metadata loading. Because services are already stopped and the journal
+                // is already `CURRENT_JOURNAL_FORMAT`, persist the pause directly using the
+                // unversioned `Config` verified by `inspect_upgrade_with_config_timeout`.
+                let (_, cfg) = migration::inspect_upgrade_with_config_timeout(
+                    &self.config,
+                    Duration::from_secs(5),
+                )?;
+                let (_lock, mut store) = crate::store::AccountLock::acquire(&cfg)?;
+                let gate = crate::store::AccountAdmissionGuard::acquire(&cfg)?;
+                store.set_paused(true, &gate)?;
+            } else {
+                let record = self.transaction.as_ref().unwrap();
+                let release = self.root.join(&record.header.source);
+                validate_release_metadata(&release, &record.header.source, true)?;
+                let mut command = Command::new(release.join("agmi"));
+                command
+                    .arg("--config")
+                    .arg(&self.config)
+                    .args(["--json", "pause"]);
+                self.lock
+                    .as_ref()
+                    .context("missing update lease")?
+                    .inherit(&mut command, &record.header.nonce)?;
+                let output = capture(&mut command, true)?;
+                ensure!(
+                    output.status.success(),
+                    "retained runtime could not persist pause"
+                );
+            }
             let after = migration::inspect_upgrade(&self.config)?;
             ensure!(
                 after.paused == Some(true)
@@ -817,10 +833,13 @@ impl Installation {
             serde_json::to_value(&current.database_id)? == record.payload["database_id"],
             "cancelled update database identity changed"
         );
+        let source = record.header.source.clone();
+        let target = record.header.target.clone();
         let nonce = record.header.nonce.clone();
         self.stop_on_failure = false;
         self.observed_restoration("cancelled", false);
         self.transaction_phase("complete")?;
+        record_previous_release(&self.root, &source, &target)?;
         update_state::remove(&self.root, &nonce)?;
         self.activation = "loaded_verified";
         self.phase = "complete";
@@ -966,6 +985,7 @@ impl Installation {
         } else {
             "previous_intent_restored"
         };
+        record_previous_release(&self.root, &record.header.source, &record.header.target)?;
         update_state::remove(&self.root, &record.header.nonce)?;
         self.phase = "complete";
         self.output.push_str(if record.payload["explicit_maintenance"] == true {
@@ -974,6 +994,117 @@ impl Installation {
             "Activated the pinned target and restored the recorded independent runtime, timer, boot and pause intent.\n"
         });
         Ok(())
+    }
+
+    /// Final fail-closed exclusion barrier owned uniformly at every service-stop boundary
+    /// (`managed_update`, `activate`, and `repair_runtime`).
+    ///
+    /// When not `--force`, inspects the configured journal under a single shared deadline,
+    /// acquires the Answer lane admission gate (`LaneAdmissionGuard`), rechecks that no
+    /// AnswerLoop run is active, and retains that gate until `stop_units` + stop verification
+    /// complete. Unreadable config, corrupt journal, or active AnswerLoop runs always fail closed
+    /// without stopping services.
+    pub(super) fn acquire_stop_exclusion(
+        &self,
+    ) -> Result<Option<crate::store::LaneAdmissionGuard>> {
+        if self.force_drain {
+            return Ok(None);
+        }
+        let exists = match self.config.try_exists() {
+            Ok(exists) => exists,
+            Err(_) => {
+                return Err(crate::lifecycle::LifecycleError {
+                    code: "update_drain_check_unavailable",
+                    message: "Could not inspect configuration path before stopping the service. Inspect host state or pass --force to override.",
+                }
+                .into());
+            }
+        };
+        if !exists {
+            return Ok(None);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let remaining = || -> Result<Duration> {
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    crate::lifecycle::LifecycleError {
+                        code: "update_drain_check_unavailable",
+                        message: "Timed out verifying whether an AnswerLoop run is active before stopping the service. Inspect host state or pass --force to override.",
+                    }
+                    .into()
+                })
+        };
+        let (inspected, config) = match crate::store::migration::inspect_upgrade_with_config_timeout(
+            &self.config,
+            remaining()?,
+        ) {
+            Ok(result) => result,
+            Err(_) => {
+                return Err(crate::lifecycle::LifecycleError {
+                    code: "update_drain_check_unavailable",
+                    message: "Could not verify whether an AnswerLoop run is active before stopping the service. Inspect host state or pass --force to override.",
+                }
+                .into());
+            }
+        };
+        let Some(format) = inspected.journal_format else {
+            return Ok(None);
+        };
+        if format < crate::journal::CURRENT_JOURNAL_FORMAT {
+            return Ok(None);
+        }
+        let gate = match crate::store::LaneAdmissionGuard::try_acquire_with_timeout(
+            &config,
+            crate::capability::LaneId::Answer,
+            remaining()?.min(Duration::from_millis(250)),
+        ) {
+            Ok(gate) => gate,
+            Err(err)
+                if err.chain().any(|cause| {
+                    matches!(
+                        cause.downcast_ref::<crate::store::LaneControlError>(),
+                        Some(crate::store::LaneControlError::Busy)
+                    )
+                }) =>
+            {
+                return Err(crate::lifecycle::update_deferred_error_with_certainty(
+                    None, false,
+                ));
+            }
+            // Once inspect_upgrade positively confirmed a current-format journal, missing or
+            // unreadable lane control / binding means evidence disappeared mid-check: fail closed.
+            Err(_) => {
+                return Err(crate::lifecycle::LifecycleError {
+                    code: "update_drain_check_unavailable",
+                    message: "Could not synchronize with the Answer admission gate before stopping the service. Inspect host state or pass --force to override.",
+                }
+                .into());
+            }
+        };
+        let Some(store) = crate::store::Store::read_only_with_timeout(&config, remaining()?)
+            .map_err(|_| crate::lifecycle::LifecycleError {
+                code: "update_drain_check_unavailable",
+                message: "Could not verify whether an AnswerLoop run is active before stopping the service. Inspect host state or pass --force to override.",
+            })?
+        else {
+            return Err(crate::lifecycle::LifecycleError {
+                code: "update_drain_check_unavailable",
+                message: "Journal disappeared during stop-exclusion verification. Inspect host state or pass --force to override.",
+            }
+            .into());
+        };
+        if let Some(active) = store
+            .active_answerloop_operation_summary()
+            .map_err(|_| crate::lifecycle::LifecycleError {
+                code: "update_drain_check_unavailable",
+                message: "Could not query active AnswerLoop runs before stopping the service. Inspect host state or pass --force to override.",
+            })?
+        {
+            return Err(crate::lifecycle::update_deferred_error(Some(active)));
+        }
+        Ok(Some(gate))
     }
 
     pub(super) fn managed_update(&mut self, id: &str, request: &Request<'_>) -> Result<()> {
@@ -1074,6 +1205,7 @@ impl Installation {
             {
                 self.migration["participation_resumed"] = json!(true);
             }
+            record_previous_release(&self.root, &record.header.source, &record.header.target)?;
             update_state::remove(&self.root, &record.header.nonce)?;
             self.service = if maintenance {
                 "stopped"
@@ -1113,6 +1245,7 @@ impl Installation {
             if record.payload["pause_pending"] != true {
                 self.verify_transaction_inputs()?;
             }
+            let _stop_exclusion = self.acquire_stop_exclusion()?;
             self.transaction_phase("quiescing")?;
             self.stop_on_failure = true;
             if self.migrate || record.payload["explicit_maintenance"] == true {
@@ -1120,6 +1253,7 @@ impl Installation {
             }
             self.stop_units(true)?;
             self.verify_upgrade_stopped()?;
+            drop(_stop_exclusion);
             self.service = "stopped";
             if self.migrate {
                 self.pause_transaction()?;

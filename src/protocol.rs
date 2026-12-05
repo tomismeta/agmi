@@ -29,6 +29,8 @@ pub(crate) use transport::{
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 16384;
+pub(crate) const MAX_CHALLENGE_ANSWER_CHARS: usize = 10_000;
+pub(crate) const MAX_CHALLENGE_WORD_BYTES: usize = 128;
 
 /// Role-specific validation tokens; canonical payload ownership remains in the journal.
 pub(crate) struct AnswerIntent(());
@@ -39,11 +41,44 @@ impl AnswerIntent {
         validate_payload(LaneId::Answer, payload)?;
         Ok(Self(()))
     }
+
+    /// Validate an Answer payload AND verify the actual outgoing answer satisfies the live
+    /// challenge's UTF-16 length bounds and required seed words (`None` on mismatch).
+    pub(crate) fn new_for_challenge(
+        payload: &Value,
+        challenge: &Challenge,
+    ) -> Result<Option<Self>> {
+        validate_payload(LaneId::Answer, payload)?;
+        let Some(answer) = payload.get("answer").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let length = answer.encode_utf16().count();
+        if length < challenge.min_chars
+            || length > challenge.max_chars
+            || !has_required_words(answer, &challenge.words)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self(())))
+    }
 }
 impl GradeIntent {
-    pub(crate) fn new(payload: &Value) -> Result<Self> {
+    /// Validate a Grade payload AND verify its canonical target assignment matches the
+    /// observed assignment that authorized readiness (`None` when targeting a different ID).
+    pub(crate) fn new_for_assignment(
+        payload: &Value,
+        expected_assignment: &str,
+    ) -> Result<Option<Self>> {
         validate_payload(LaneId::Judge, payload)?;
-        Ok(Self(()))
+        let expected = canonical_txid(expected_assignment)?;
+        let payload_assignment = payload
+            .get("assignment")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("grade payload assignment missing"))?;
+        if canonical_txid(payload_assignment)? != expected {
+            return Ok(None);
+        }
+        Ok(Some(Self(())))
     }
 }
 pub(crate) enum EffectIntent {
@@ -397,13 +432,19 @@ impl Protocol {
         existing_client: Option<Client>,
     ) -> Result<Self> {
         static NEXT_CREDENTIAL_INSTANCE: AtomicU64 = AtomicU64::new(1);
-        // No client total/connect caps: the owning request bounds all phases.
+        // Bounded TCP connect/keepalive + idle pool eviction prevent half-open NAT sockets
+        // from hanging for minutes; no client-wide total timeout so per-request deadlines own total duration.
         let client = match existing_client {
             Some(client) => client,
             None => Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .no_proxy()
+                .connect_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Duration::from_secs(30))
+                .tcp_keepalive_interval(Duration::from_secs(10))
+                .tcp_keepalive_retries(3)
+                .pool_idle_timeout(Duration::from_secs(45))
                 .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map_err(|_| anyhow::anyhow!("HTTP client initialization failed"))?,
@@ -531,12 +572,51 @@ impl Protocol {
         let request = request
             .build()
             .map_err(|_| anyhow::anyhow!("invalid hosted request"))?;
+        let retryable_stale_pool =
+            !endpoint.is_effect() && endpoint.method() == reqwest::Method::GET;
         Ok(Self::complete_request(
             self.client.clone(),
             request,
             self.key.clone(),
             context,
+            deadline,
+            retryable_stale_pool,
         ))
+    }
+
+    fn is_stale_pooled_connection_error(error: &reqwest::Error) -> bool {
+        if error.is_connect()
+            || error.is_timeout()
+            || error.is_builder()
+            || error.is_redirect()
+            || error.is_decode()
+        {
+            return false;
+        }
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(err) = source {
+            if let Some(io) = err.downcast_ref::<std::io::Error>()
+                && matches!(
+                    io.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionAborted
+                )
+            {
+                return true;
+            }
+            let text = err.to_string();
+            if text.contains("connection closed before message completed")
+                || text.contains("channel closed")
+                || text.contains("broken pipe")
+                || text.contains("connection reset")
+            {
+                return true;
+            }
+            source = err.source();
+        }
+        false
     }
 
     async fn complete_request(
@@ -544,12 +624,29 @@ impl Protocol {
         request: reqwest::Request,
         key: Option<HeaderValue>,
         context: RequestContext,
+        deadline: Duration,
+        retryable_stale_pool: bool,
     ) -> Result<HostedResponse> {
+        let started = std::time::Instant::now();
+        let retry_request = retryable_stale_pool.then(|| request.try_clone()).flatten();
         // Never propagate reqwest errors: they can contain a bearer job URL.
-        let mut response = client
-            .execute(request)
-            .await
-            .map_err(|error| anyhow::Error::new(request_failure(&error)))?;
+        let mut response = match client.execute(request).await {
+            Ok(response) => response,
+            Err(error)
+                if retryable_stale_pool
+                    && Self::is_stale_pooled_connection_error(&error)
+                    && let Some(mut cloned) = retry_request
+                    && let Some(remaining) = deadline.checked_sub(started.elapsed())
+                    && !remaining.is_zero() =>
+            {
+                *cloned.timeout_mut() = Some(remaining);
+                client
+                    .execute(cloned)
+                    .await
+                    .map_err(|retry_err| anyhow::Error::new(request_failure(&retry_err)))?
+            }
+            Err(error) => return Err(anyhow::Error::new(request_failure(&error))),
+        };
         let status = response.status().as_u16();
         let observed_at = context.monotonic_observed_at();
         let header_delay = response
@@ -1589,7 +1686,7 @@ pub(crate) fn parse_challenge(response: &Response) -> Result<Challenge> {
     let min_chars = challenge_limit(body, "min_chars", 120)?;
     let max_chars = challenge_limit(body, "max_chars", 600)?;
     ensure!(
-        min_chars > 0 && min_chars <= max_chars && max_chars <= MAX_TEXT_CHARS,
+        min_chars > 0 && min_chars <= max_chars && max_chars <= MAX_CHALLENGE_ANSWER_CHARS,
         "invalid challenge length limits"
     );
     let fingerprint = format!(
@@ -1636,7 +1733,7 @@ fn parse_words(value: &Value) -> Result<Vec<String>> {
             .ok_or_else(|| anyhow::anyhow!("word must be a string"))?;
         ensure!(
             !word.trim().is_empty()
-                && word.chars().count() <= 128
+                && word.len() <= MAX_CHALLENGE_WORD_BYTES
                 && !word.chars().any(char::is_control),
             "invalid required word"
         );
@@ -1677,7 +1774,7 @@ fn assignment_id(row: &Value) -> Result<&str> {
 }
 /// Bounded row-local evidence only. `Supplied` means this provided list, never
 /// exhaustive lifetime history; an explicit [] differs from a missing field.
-fn parse_author_history(row: &Value) -> Result<AuthorHistory> {
+fn parse_author_history(row: &Value, max_history_bytes: usize) -> Result<AuthorHistory> {
     let Some(value) = row.get("author_prior") else {
         return Ok(AuthorHistory::default());
     };
@@ -1697,6 +1794,10 @@ fn parse_author_history(row: &Value) -> Result<AuthorHistory> {
         .and_then(Value::as_u64)
         .filter(|epoch| *epoch <= i64::MAX as u64)
         .ok_or_else(|| anyhow::anyhow!("author history has no target epoch"))?;
+    // Bound cumulative serialized author-history bytes against the remaining serialized
+    // GradeTask capacity (capped at 32 KiB) so even a maximally JSON-escaped 16,384-scalar
+    // candidate + words + envelope never breaches solver's 128 KiB MAX_TASK_INPUT ceiling.
+    let byte_budget = max_history_bytes.min(32 * 1024);
     let mut history = AuthorHistory {
         entries: Vec::with_capacity(values.len().min(16)),
         coverage: if values.len() > 16 {
@@ -1706,6 +1807,7 @@ fn parse_author_history(row: &Value) -> Result<AuthorHistory> {
         },
     };
     let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
     for value in values.iter().take(16) {
         let parsed = (|| -> Result<AuthorPrior> {
             let epoch = value
@@ -1748,6 +1850,14 @@ fn parse_author_history(row: &Value) -> Result<AuthorHistory> {
         })();
         match parsed {
             Ok(entry) if seen.insert(entry.answer_txid.clone()) => {
+                let entry_bytes = serde_json::to_string(&entry)
+                    .map(|s| s.len().saturating_add(1))
+                    .unwrap_or(usize::MAX);
+                if total_bytes.saturating_add(entry_bytes) > byte_budget {
+                    history.coverage = EvidenceCoverage::Truncated;
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(entry_bytes);
                 if entry.text_truncated {
                     history.coverage = EvidenceCoverage::Truncated;
                 }
@@ -1782,6 +1892,25 @@ fn parse_assignment(row: &Value) -> Result<Assignment> {
         .map(parse_words)
         .transpose()?
         .unwrap_or_default();
+    let candidate_json_bytes = serde_json::to_string(answer)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    let words_json_bytes = serde_json::to_string(&words)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    let author_bytes = row
+        .get("from")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::to_string(s).ok())
+        .map(|s| s.len())
+        .unwrap_or(0);
+    // Reserve 4 KiB for GradeTask JSON keys, request id, assignment txid, epoch, and
+    // AuthorHistory wrapper fields so the complete serialized task fits within MAX_TASK_INPUT.
+    let remaining_for_history = crate::solver::MAX_TASK_INPUT
+        .saturating_sub(4 * 1024)
+        .saturating_sub(candidate_json_bytes)
+        .saturating_sub(words_json_bytes)
+        .saturating_sub(author_bytes);
     Ok(Assignment {
         id: canonical_txid(id)?,
         epoch,
@@ -1804,7 +1933,7 @@ fn parse_assignment(row: &Value) -> Result<Assignment> {
                     .ok_or_else(|| anyhow::anyhow!("invalid candidate author"))
             })
             .transpose()?,
-        author_prior: parse_author_history(row)?,
+        author_prior: parse_author_history(row, remaining_for_history)?,
     })
 }
 /// IDs on the current page, without requiring target epochs or explorer reads.

@@ -338,7 +338,8 @@ fn initialized_health_fixture() -> (tempfile::TempDir, Config, rusqlite::Connect
         "stamp":{"account_generation":generation,"lane_control_revision":revision,
             "authority_epoch":1,"lane_config_revision":"fixture"},
         "assessment":{"source":"runtime","observed_at":at,"valid_until":at+3600,
-            "completeness":"complete","locally_judgeable":false,"observed_opportunities":0}
+            "completeness":"complete","negative_proof":"single_page_request_start",
+            "locally_judgeable":false,"observed_opportunities":0}
     }});
     db.execute(
         "INSERT OR REPLACE INTO runtime_state
@@ -2164,12 +2165,13 @@ fn judge_model_failure_is_historical_only_with_current_complete_assignment_evide
         .unwrap();
     let base: Value = serde_json::from_str(&base).unwrap();
     let empty = json!({"source":"validated_assignment_inventory","observed_at":at,"valid_until":at+300,
-        "completeness":"complete","observed_opportunities":0,"eligible_candidates":0,
+        "completeness":"complete","negative_proof":"single_page_request_start","observed_opportunities":0,"eligible_candidates":0,
         "locally_judgeable":false,"exclusions":{},"excluded_work":[],"excluded_work_truncated":false});
     for case in [
         "empty",
         "current",
         "partial",
+        "legacy_no_discriminator",
         "expired",
         "wrong_stamp",
         "missing_words",
@@ -2185,6 +2187,9 @@ fn judge_model_failure_is_historical_only_with_current_complete_assignment_evide
                     json!([{"work_key":"timed-out-assignment","reason":"model_budget_exhausted"}]);
             }
             "partial" => observed["completeness"] = json!("bounded_partial"),
+            "legacy_no_discriminator" => {
+                observed.as_object_mut().unwrap().remove("negative_proof");
+            }
             "expired" => observed["valid_until"] = json!(at),
             "wrong_stamp" => state["judge"]["stamp"]["authority_epoch"] = json!(2),
             "missing_words" => {
@@ -2262,6 +2267,31 @@ fn judge_model_failure_is_historical_only_with_current_complete_assignment_evide
         )
         .unwrap();
     assert_eq!(retained, model_attempt);
+
+    // Legacy complete-negative Judge assessment WITHOUT `"negative_proof"` MUST fail health and
+    // refuse to claim Judge idle even when unpaused with ZERO model_unknown operations!
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute("DELETE FROM operation_evidence WHERE operation_id=1", [])
+        .unwrap();
+    db.execute("DELETE FROM operations WHERE id=1", []).unwrap();
+    let mut legacy_state = base;
+    let mut legacy_obs = empty;
+    legacy_obs.as_object_mut().unwrap().remove("negative_proof");
+    legacy_state["judge"]["assessment"] = legacy_obs;
+    db.execute(
+        "UPDATE runtime_state SET lane_participation=?1",
+        [legacy_state.to_string()],
+    )
+    .unwrap();
+    let legacy_report = diagnostic_health(&config);
+    assert_eq!(
+        legacy_report["healthy"], false,
+        "legacy Judge assessment lacking negative_proof must fail health even with no model_unknown: {legacy_report}"
+    );
+    assert_ne!(
+        legacy_report["work"]["judge"]["progress"], "idle",
+        "legacy Judge assessment lacking negative_proof must not claim Judge idle: {legacy_report}"
+    );
 }
 
 #[test]

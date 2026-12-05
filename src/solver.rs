@@ -33,7 +33,7 @@ pub(crate) use launch::{
 };
 pub(crate) use launch::{ReceivedInference, new_invocation_id};
 
-const MAX_TASK_INPUT: usize = 128 * 1024;
+pub(crate) const MAX_TASK_INPUT: usize = 128 * 1024;
 // Keep the existing task budget plus worst-case JSON escaping of both guidance layers.
 const MAX_INPUT: usize = MAX_TASK_INPUT + 12 * MAX_GUIDANCE_BYTES;
 // The prompt's serialized request is escaped once more in the bridge JSON.
@@ -391,6 +391,17 @@ fn encode_request(request: &SolverRequest) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(crate) fn valid_challenge_words<S: AsRef<str>>(words: &[S]) -> bool {
+    !words.is_empty()
+        && words.len() <= 32
+        && words.iter().all(|word| {
+            let word = word.as_ref();
+            !word.is_empty()
+                && word.len() <= crate::protocol::MAX_CHALLENGE_WORD_BYTES
+                && !word.chars().any(char::is_control)
+        })
+}
+
 fn validate_request(request: &SolverRequest) -> Result<()> {
     ensure!(
         request.guidance.len() <= MAX_GUIDANCE_BYTES
@@ -407,7 +418,7 @@ fn validate_request(request: &SolverRequest) -> Result<()> {
     );
     ensure!(
         request.words.iter().all(|word| !word.is_empty()
-            && word.len() <= 128
+            && word.len() <= crate::protocol::MAX_CHALLENGE_WORD_BYTES
             && !word.chars().any(char::is_control)),
         "invalid challenge words"
     );
@@ -416,7 +427,7 @@ fn validate_request(request: &SolverRequest) -> Result<()> {
             ensure!(
                 request.min_chars > 0
                     && request.min_chars <= request.max_chars
-                    && request.max_chars <= 10_000,
+                    && request.max_chars <= crate::protocol::MAX_CHALLENGE_ANSWER_CHARS,
                 "invalid answer length bounds"
             );
             ensure!(
@@ -649,16 +660,36 @@ fn validate_answer_fields(
 }
 
 fn validate_artifact(output: &str, request: &SolverRequest) -> Result<Artifact> {
+    validate_artifact_with_prose_policy(output, request, false)
+}
+
+fn validate_answer_artifact(
+    output: &str,
+    request: &SolverRequest,
+    allow_prose_invalid: bool,
+) -> Result<Artifact> {
+    ensure!(request.kind == LaneId::Answer, "answer artifact expected");
+    validate_artifact_with_prose_policy(output, request, allow_prose_invalid)
+}
+
+fn validate_artifact_with_prose_policy(
+    output: &str,
+    request: &SolverRequest,
+    allow_prose_invalid: bool,
+) -> Result<Artifact> {
     // Stock single-shot Answer and Judge preserve exact artifact_json_invalid
     // (Unknown) classification for non-JSON output so default-off spend parity
     // never triggers an automatic paid retry under retry_uncertain=false.
-    let artifact: Artifact = parse_json_artifact(output, false, |candidate, object| {
-        if request.kind == LaneId::Judge {
-            invalid_grade(invalid_grade_shape(candidate, object))
-        } else {
-            NativeFailure("protocol_output_invalid").into()
-        }
-    })?;
+    // AnswerLoop Pitch slots opt into `allow_prose_invalid = true` (matching Sharpen)
+    // so complete plain-text prose classifies as Completed/Invalid instead of aborting the loop.
+    let artifact: Artifact =
+        parse_json_artifact(output, allow_prose_invalid, |candidate, object| {
+            if request.kind == LaneId::Judge {
+                invalid_grade(invalid_grade_shape(candidate, object))
+            } else {
+                NativeFailure("protocol_output_invalid").into()
+            }
+        })?;
     match request.kind {
         LaneId::Answer => {
             validate_answer_fields(
@@ -725,14 +756,14 @@ fn validate_sharpen_request(request: &SharpenRequest) -> Result<()> {
     );
     ensure!(
         request.words.iter().all(|word| !word.is_empty()
-            && word.len() <= 128
+            && word.len() <= crate::protocol::MAX_CHALLENGE_WORD_BYTES
             && !word.chars().any(char::is_control)),
         "invalid challenge words"
     );
     ensure!(
         request.min_chars > 0
             && request.min_chars <= request.max_chars
-            && request.max_chars <= 10_000,
+            && request.max_chars <= crate::protocol::MAX_CHALLENGE_ANSWER_CHARS,
         "invalid sharpen length bounds"
     );
     ensure!(
@@ -762,14 +793,14 @@ fn validate_select_request(request: &SelectRequest) -> Result<()> {
     );
     ensure!(
         request.words.iter().all(|word| !word.is_empty()
-            && word.len() <= 128
+            && word.len() <= crate::protocol::MAX_CHALLENGE_WORD_BYTES
             && !word.chars().any(char::is_control)),
         "invalid challenge words"
     );
     ensure!(
         request.min_chars > 0
             && request.min_chars <= request.max_chars
-            && request.max_chars <= 10_000,
+            && request.max_chars <= crate::protocol::MAX_CHALLENGE_ANSWER_CHARS,
         "invalid select length bounds"
     );
     ensure!(
@@ -2498,7 +2529,7 @@ invocation=${invocation%%\"*}
         let with_prose = "Sure!\n```json\n{\"answer\":\"A bridge bond scales linearly with keys.\",\"score\":null,\"reasoning\":null}\n```";
         assert!(validate_artifact(with_prose, &req).is_err());
 
-        // Single-shot / stock validate_artifact preserves v0.3.2 spend parity: plain-text
+        // Single-shot / stock validate_artifact preserves single-shot spend parity: plain-text
         // prose without JSON stays artifact_json_invalid (Unknown, not auto-retried when
         // retry_uncertain=false). AnswerLoop Sharpen classifies complete plain prose as
         // completed_artifact_invalid so Sharpen can advance cleanly, while truncated JSON
@@ -2529,6 +2560,21 @@ invocation=${invocation%%\"*}
                 .unwrap();
         assert!(completed_artifact_invalid(&sharpen_prose_err));
         assert_eq!(failure_code(&sharpen_prose_err), "protocol_output_invalid");
+
+        // C1: AnswerLoop Pitch opts into prose-invalid classification (matching Sharpen)
+        // while truncated JSON still stays artifact_json_invalid (Unknown).
+        let pitch_prose_err =
+            validate_answer_artifact("A bridge bond scales linearly with keys.", &req, true)
+                .err()
+                .unwrap();
+        assert!(completed_artifact_invalid(&pitch_prose_err));
+        assert_eq!(failure_code(&pitch_prose_err), "protocol_output_invalid");
+
+        let pitch_truncated_err = validate_answer_artifact("{\"answer\":\"A bridge", &req, true)
+            .err()
+            .unwrap();
+        assert!(!completed_artifact_invalid(&pitch_truncated_err));
+        assert_eq!(failure_code(&pitch_truncated_err), "artifact_json_invalid");
 
         // Truncated JSON fragments, unclosed fences, and tool markup stay Unknown (never completed_artifact_invalid).
         for uncertain in [

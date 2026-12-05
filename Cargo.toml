@@ -1,6 +1,6 @@
 [package]
 name = "agmi"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.96"
 description = "Run and supervise MinePOA agents with durable scheduling, submission, and recovery"
@@ -50,12 +50,14 @@ default-target = "x86_64-unknown-linux-gnu"
 targets = []
 
 [dependencies]
+anstyle = "1"
 anyhow = "1"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
 clap_complete = "4"
 dirs = "6"
 flate2 = "1"
 httpdate = "1"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }

@@ -16,38 +16,31 @@ impl AnswerInputMatch {
     }
 }
 
-pub(super) struct AnswerLoopInputMatch {
-    pending_key: PendingLoopKey,
-    observation: Observation,
-    matched_lane_config_revision: String,
-}
-impl AnswerLoopInputMatch {
-    pub(super) fn into_parts(self) -> (PendingLoopKey, Observation, String) {
-        (
-            self.pending_key,
-            self.observation,
-            self.matched_lane_config_revision,
-        )
-    }
-}
-
 enum Target {
-    Prepared(Operation),
+    Prepared(Box<Operation>),
     Pending(PendingWorkKey),
-    PendingLoop(PendingLoopKey),
 }
 struct ChallengeRead {
     flight: ReadFlight,
     target: Option<Target>,
 }
-struct ObservedChallenge {
+/// Retained challenge hint for discovery and single-shot preflight revalidation.
+/// Deliberately type-distinct from `FreshSubmissionProof` so cached observations
+/// can never satisfy final submission (`Target::Prepared`).
+struct CachedChallengeHint {
+    challenge: Challenge,
+    observation: Observation,
+}
+/// Fresh `/challenge` proof obtained exclusively from a dedicated `Target::Prepared`
+/// fetch immediately before emitting a dispatchable `ReadyEffect`.
+struct FreshSubmissionProof {
     challenge: Challenge,
     observation: Observation,
 }
 #[derive(Default)]
 pub(super) struct AnswerLane {
     read: Option<ChallengeRead>,
-    observed: Option<ObservedChallenge>,
+    observed: Option<CachedChallengeHint>,
     model: AnswerModelSlot,
     answerloop: AnswerLoopSlot,
     pub(super) ready: Option<ReadyEffect>,
@@ -100,54 +93,90 @@ impl AnswerLane {
             "assessment_creates_model_work":false,"outcome":"unobserved"}))?;
         match read.target {
             Some(Target::Prepared(op)) => {
-                let binding = services.binding(&op)?;
-                if !services.draft_current(&binding)? {
-                    return Ok(());
-                }
-                let input: Input = serde::Deserialize::deserialize(&op.request)?;
-                if challenge_matches(
-                    &challenge,
-                    &input.solver,
-                    input.challenge_fingerprint.as_deref(),
-                    true,
-                ) {
-                    let intent = crate::protocol::AnswerIntent::new(
-                        op.payload.as_ref().context("answer payload missing")?,
-                    )?;
-                    self.ready = Some(services.emit_ready(intent, binding, observation)?);
+                // M1: Always refresh or invalidate the cached preparation hint on every
+                // accepted targeted response so an epoch rollover or `answered=true`
+                // cannot leave a stale `self.observed` that restarts obsolete work.
+                if challenge.answered {
+                    self.observed = None;
+                } else if services.observation_current(&observation)? {
+                    self.observed = Some(CachedChallengeHint {
+                        challenge: challenge.clone(),
+                        observation: observation.clone(),
+                    });
                 } else {
-                    services.retire_unsent(&binding, "request_no_longer_current")?;
+                    self.observed = None;
                 }
+                if self.answerloop.occupied() {
+                    services.observe_answerloop_challenge(&mut self.answerloop, &challenge)?;
+                }
+                let proof = FreshSubmissionProof {
+                    challenge,
+                    observation,
+                };
+                self.emit_ready_from_proof(services, &op, proof)?;
             }
             Some(Target::Pending(key)) => {
                 self.revalidate_pending(services, &challenge, observation.clone(), Some(&key))?;
-                if self.model.pending_work().is_some() {
-                    self.observed = Some(ObservedChallenge {
-                        challenge,
-                        observation,
-                    });
-                }
-            }
-            Some(Target::PendingLoop(key)) => {
-                self.revalidate_pending_loop(
-                    services,
-                    &challenge,
-                    observation.clone(),
-                    Some(&key),
-                )?;
-                if self.answerloop.pending_slot().is_some() {
-                    self.observed = Some(ObservedChallenge {
+                if services.observation_current(&observation)? {
+                    self.observed = Some(CachedChallengeHint {
                         challenge,
                         observation,
                     });
                 }
             }
             None => {
-                self.observed = Some(ObservedChallenge {
+                if self.answerloop.occupied() {
+                    services.observe_answerloop_challenge(&mut self.answerloop, &challenge)?;
+                }
+                self.observed = Some(CachedChallengeHint {
                     challenge,
                     observation,
-                })
+                });
             }
+        }
+        Ok(())
+    }
+
+    fn emit_ready_from_proof(
+        &mut self,
+        services: &mut AnswerServices<'_>,
+        op: &Operation,
+        proof: FreshSubmissionProof,
+    ) -> Result<()> {
+        let binding = services.binding(op)?;
+        if !services.draft_current(&binding)? {
+            return Ok(());
+        }
+        let expected_prefix = format!("{}:", proof.challenge.epoch);
+        let current = if op.strict_epoch == Some(proof.challenge.epoch)
+            && op.key.starts_with(&expected_prefix)
+        {
+            serde::Deserialize::deserialize(&op.request)
+                .ok()
+                .is_some_and(|input: Input| {
+                    challenge_matches(
+                        &proof.challenge,
+                        &input.solver,
+                        input.challenge_fingerprint.as_deref(),
+                        true,
+                    )
+                })
+        } else {
+            false
+        };
+        let matching_intent = if current {
+            op.payload.as_ref().and_then(|payload| {
+                crate::protocol::AnswerIntent::new_for_challenge(payload, &proof.challenge)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if let Some(intent) = matching_intent {
+            self.ready = Some(services.emit_ready(intent, binding, proof.observation)?);
+        } else {
+            services.retire_unsent(&binding, "request_no_longer_current")?;
         }
         Ok(())
     }
@@ -186,39 +215,6 @@ impl AnswerLane {
         }
     }
 
-    fn revalidate_pending_loop(
-        &mut self,
-        services: &mut AnswerServices<'_>,
-        challenge: &Challenge,
-        observation: Observation,
-        expected: Option<&PendingLoopKey>,
-    ) -> Result<()> {
-        let Some(pending) = self.answerloop.pending_slot() else {
-            return Ok(());
-        };
-        if expected.is_some_and(|key| key != &pending.key) {
-            return Ok(());
-        }
-        let key = pending.key.clone();
-        let current = services.observation_current(&observation)?;
-        let decision = match_pending_loop(
-            challenge,
-            pending,
-            observation,
-            &services.lane_revision()?,
-            current,
-        );
-        match decision {
-            PendingInputDecision::Unchanged(matched) => {
-                services.launch_pending_loop(&mut self.answerloop, matched)
-            }
-            PendingInputDecision::Retire(reason) => {
-                services.retire_pending_loop(&mut self.answerloop, &key, reason.code(), true)
-            }
-            PendingInputDecision::Wait(_reason) => Ok(()),
-        }
-    }
-
     pub(super) fn plan(&mut self, services: &mut AnswerServices<'_>) -> Result<()> {
         services.poll_reconciliation()?;
         if let Some(ready) = self.ready.as_ref()
@@ -227,13 +223,8 @@ impl AnswerLane {
             self.ready = None;
         }
         if self.answerloop.occupied() {
-            if self.answerloop.pending_slot().is_some() {
+            if let Some(key) = self.answerloop.pending_slot() {
                 if services.config().mode == Mode::Off || !services.answerloop_enabled() {
-                    let key = self
-                        .answerloop
-                        .pending_slot()
-                        .expect("pending answerloop slot")
-                        .key;
                     services.retire_pending_loop(
                         &mut self.answerloop,
                         &key,
@@ -241,54 +232,13 @@ impl AnswerLane {
                         true,
                     )?;
                 } else if services.active()? {
-                    if let Some(observed) = self.observed.take()
-                        && services.observation_current(&observed.observation)?
-                    {
-                        self.revalidate_pending_loop(
-                            services,
-                            &observed.challenge,
-                            observed.observation.clone(),
-                            None,
-                        )?;
-                        if self.answerloop.pending_slot().is_some() {
-                            self.observed = Some(observed);
-                        }
-                    }
-                    if self.read.is_none()
-                        && self.observed.is_none()
-                        && let Some(pending) = self.answerloop.pending_slot()
-                    {
-                        let key = pending.key;
-                        if services
-                            .can_fresh(key.slot_id, crate::runtime::host::FreshTarget::PendingSlot)
-                        {
-                            if let Some(flight) = services.begin_discovery()? {
-                                services.consume_fresh(
-                                    key.slot_id,
-                                    crate::runtime::host::FreshTarget::PendingSlot,
-                                );
-                                self.read = Some(ChallengeRead {
-                                    flight,
-                                    target: Some(Target::PendingLoop(key)),
-                                });
-                                services.start_identity()?;
-                            }
-                        } else {
-                            // Freshness budget for this pending slot is exhausted (e.g. a
-                            // failed revalidation read in --once mode). Retire this slot as
-                            // NotStarted and immediately advance so any valid incumbent is
-                            // committed cleanly rather than aborting the whole run.
-                            services.retire_pending_loop(
-                                &mut self.answerloop,
-                                &key,
-                                "model_preflight_no_longer_current",
-                                false,
-                            )?;
-                            services.advance_answerloop(&mut self.answerloop)?;
-                        }
-                    }
+                    services.launch_pending_loop(&mut self.answerloop)?;
                 }
-            } else {
+            }
+            if self.answerloop.occupied()
+                && self.answerloop.pending_slot().is_none()
+                && !self.answerloop.busy()
+            {
                 services.advance_answerloop(&mut self.answerloop)?;
             }
         }
@@ -297,17 +247,13 @@ impl AnswerLane {
                 let key = self.model.pending_work().expect("pending answer").key;
                 services.retire_pending(&mut self.model, &key, "model_lane_off")?;
             } else if services.active()? {
-                if let Some(observed) = self.observed.take()
-                    && services.observation_current(&observed.observation)?
-                {
-                    self.revalidate_pending(
-                        services,
-                        &observed.challenge,
-                        observed.observation.clone(),
-                        None,
-                    )?;
-                    if self.model.pending_work().is_some() {
-                        self.observed = Some(observed);
+                if let Some(observed) = self.observed.as_ref() {
+                    if services.observation_current(&observed.observation)? {
+                        let challenge = observed.challenge.clone();
+                        let observation = observed.observation.clone();
+                        self.revalidate_pending(services, &challenge, observation, None)?;
+                    } else {
+                        self.observed = None;
                     }
                 }
                 if self.read.is_none()
@@ -347,7 +293,7 @@ impl AnswerLane {
             services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
             self.read = Some(ChallengeRead {
                 flight,
-                target: Some(Target::Prepared(op)),
+                target: Some(Target::Prepared(Box::new(op))),
             });
             services.start_identity()?;
         }
@@ -389,7 +335,27 @@ impl AnswerLane {
         } else {
             None
         };
-        let begun = if let Some(original) = retry.as_ref().filter(|op| op.key == key)
+        let reusable_for_live = |op: &Operation| -> bool {
+            op.key == key
+                && op.strict_epoch == Some(challenge.epoch)
+                && <Input as serde::Deserialize>::deserialize(&op.request)
+                    .ok()
+                    .is_some_and(|input| {
+                        challenge_matches(
+                            challenge,
+                            &input.solver,
+                            input.challenge_fingerprint.as_deref(),
+                            true,
+                        )
+                    })
+                && op.payload.as_ref().is_some_and(|payload| {
+                    crate::protocol::AnswerIntent::new_for_challenge(payload, challenge)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                })
+        };
+        let begun = if let Some(original) = retry.as_ref().filter(|op| reusable_for_live(op))
             && services.can_reuse_answer_payload(original.id)?
         {
             let binding = services.binding(original)?;
@@ -413,7 +379,9 @@ impl AnswerLane {
                 &observed.observation,
             )?
         };
-        if begun {
+        // M1: Preserve exact single-shot launch parity by consuming the cached hint once
+        // single-shot preparation starts; AnswerLoop retains `self.observed` across outages.
+        if begun && !services.answerloop_enabled() {
             self.observed = None;
         }
         Ok(())
@@ -471,33 +439,6 @@ fn match_pending(
         return PendingInputDecision::Retire(PendingRetirementReason::InputChanged);
     }
     PendingInputDecision::Unchanged(AnswerInputMatch {
-        pending_key: pending.key,
-        observation,
-        matched_lane_config_revision: revision.to_owned(),
-    })
-}
-fn match_pending_loop(
-    challenge: &Challenge,
-    pending: PendingLoopRef<'_>,
-    observation: Observation,
-    revision: &str,
-    current: bool,
-) -> PendingInputDecision<AnswerLoopInputMatch> {
-    if revision != pending.lane_config_revision {
-        return PendingInputDecision::Retire(PendingRetirementReason::ConfigChanged);
-    }
-    if !current {
-        return PendingInputDecision::Wait(PendingWaitReason::ObservationStale);
-    }
-    if !challenge_matches(
-        challenge,
-        pending.request,
-        Some(pending.challenge_fingerprint),
-        true,
-    ) {
-        return PendingInputDecision::Retire(PendingRetirementReason::InputChanged);
-    }
-    PendingInputDecision::Unchanged(AnswerLoopInputMatch {
         pending_key: pending.key,
         observation,
         matched_lane_config_revision: revision.to_owned(),

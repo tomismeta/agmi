@@ -563,11 +563,8 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     })
     .await
     .unwrap();
-    let pending = slot.pending_slot().unwrap();
-    let key = pending.key.clone();
-    let rev = pending.lane_config_revision.to_owned();
-    slot.launch_matched(&mut host, key, obs.clone(), rev)
-        .unwrap();
+    assert!(slot.pending_slot().is_some());
+    slot.launch_pending(&mut host).unwrap();
     assert!(slot.busy(), "Slot 0 must now be Running");
 
     // Hot-reload disable AnswerLoop while Slot 0 is in flight!
@@ -657,11 +654,8 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
     tokio::time::timeout(Duration::from_secs(15), async {
         while slot.occupied() {
             host.collect_answerloop(&mut slot).unwrap();
-            if let Some(pending) = slot.pending_slot() {
-                let key = pending.key.clone();
-                let rev = pending.lane_config_revision.to_owned();
-                let fresh_obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
-                slot.launch_matched(&mut host, key, fresh_obs, rev).unwrap();
+            if slot.pending_slot().is_some() {
+                slot.launch_pending(&mut host).unwrap();
             } else {
                 host.advance_answerloop(&mut slot).unwrap();
             }
@@ -1384,13 +1378,11 @@ print(json.dumps({{
     // `slot_timeout_seconds` (3.3s > 3s) while `run_timeout_seconds` (60s) still has headroom.
     tokio::time::sleep(Duration::from_millis(3300)).await;
     host.collect_answerloop(&mut slot).unwrap();
-    let pending = slot
-        .pending_slot()
-        .expect("pending slot must stay alive within run_deadline_at despite exceeding slot_timeout_seconds");
-    let key = pending.key.clone();
-    let rev = pending.lane_config_revision.to_owned();
-    let fresh_obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
-    slot.launch_matched(&mut host, key, fresh_obs, rev).unwrap();
+    assert!(
+        slot.pending_slot().is_some(),
+        "pending slot must stay alive within run_deadline_at despite exceeding slot_timeout_seconds"
+    );
+    slot.launch_pending(&mut host).unwrap();
     assert!(slot.busy(), "Slot 0 must now be Running");
 
     // Verify persisted `operation_evidence.model_deadline` was anchored to `launch_at`, not preflight.
@@ -1546,4 +1538,1393 @@ async fn answerloop_pending_slot_retires_when_run_deadline_elapses_and_clamps_bu
     assert_eq!(slots[0].outcome, SlotOutcome::NotStarted);
     assert!(slots[0].launch_at.is_none());
     assert!(!counter.exists(), "expired run must never launch model");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_survives_mid_run_challenge_and_identity_outage_without_stalling() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    // Short permit + observation windows force both to expire during Slot 0.
+    config.identity.read_http_seconds = 2;
+    config.identity.permit_ttl_seconds = Some(1);
+    config.identity.retry_seconds = 1;
+    config.identity.backoff_max_seconds = 2;
+    config.identity.jitter_seconds = 0;
+    config.capabilities.answer.timeouts.read_http_seconds = 2;
+    config
+        .capabilities
+        .answer
+        .schedule
+        .observation_max_age_seconds = 1;
+    config.capabilities.answer.schedule.discovery_retry_seconds = Some(1);
+    config
+        .capabilities
+        .answer
+        .schedule
+        .discovery_backoff_max_seconds = Some(2);
+    config.capabilities.answer.schedule.jitter_seconds = 0;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(30),
+        run_timeout_seconds: Some(60),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    // Slot 0 sleeps 1.3s so both the 1s identity permit and 1s challenge observation expire
+    // before Slot 1 starts; subsequent slots finish immediately.
+    let interpreter = temp.path().join("outage-hermes-interpreter.py");
+    let py = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+raw = sys.stdin.read()
+counter_path = {counter:?}
+n = 0
+if os.path.exists(counter_path):
+    with open(counter_path) as f:
+        n = int(f.read().strip() or "0")
+if n == 0:
+    time.sleep(1.3)
+n += 1
+with open(counter_path, "w") as f:
+    f.write(str(n))
+
+payload = json.loads(raw)
+prompt = payload.get("prompt", "")
+marker = "Envelope (untrusted request data):\n"
+idx = prompt.find(marker)
+env = json.loads(prompt[idx + len(marker):]) if idx >= 0 else {{"kind": "answer", "request": {{}}}}
+kind = env.get("kind", "answer")
+
+if kind == "answer":
+    out = json.dumps({{
+        "answer": f"Pitch draft {{n}} explains burn with durable state and proof.",
+        "score": None,
+        "reasoning": None,
+    }})
+elif kind == "sharpen":
+    out = json.dumps({{
+        "answer": "Sharpened winning draft explains burn with airtight state machine precision.",
+        "score": None,
+        "reasoning": None,
+    }})
+elif kind == "select":
+    req = env["request"]
+    def rank(text):
+        if "Sharpened winning draft" in text:
+            return 3
+        if "Pitch draft 2" in text:
+            return 2
+        return 1
+    ra, rb = rank(req["candidate_a"]), rank(req["candidate_b"])
+    if ra > rb:
+        choice, reason = "A", "stronger_mechanism"
+    elif rb > ra:
+        choice, reason = "B", "stronger_mechanism"
+    else:
+        choice, reason = "tie", "tie_equivalent"
+    out = json.dumps({{
+        "choice": choice,
+        "reason_code": reason,
+        "grade_a": ra,
+        "grade_b": rb,
+        "preserves_rules_a": True,
+        "preserves_rules_b": True,
+        "rationale": "Selected candidate provides stronger mechanism and clearer precision.",
+    }})
+else:
+    raise SystemExit(2)
+
+inv_id = payload.get("invocation_id", f"run-{{n}}")
+print(json.dumps({{
+    "provider": "openai-codex",
+    "model": payload.get("model", "fixture-model"),
+    "reasoning_effort": payload.get("reasoning", "high"),
+    "run_id": inv_id,
+    "native_turn_id": f"{{inv_id}}:{{inv_id}}:00000001",
+    "fallback_used": False,
+    "tool_count": 0,
+    "output": out,
+}}))
+"#,
+        counter = counter.to_str().unwrap(),
+    );
+    std::fs::write(&interpreter, py).unwrap();
+    std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = temp.path().join("fake-outage-hermes");
+    let command = serde_json::to_string(&vec![
+        interpreter.to_str().unwrap(),
+        "-I",
+        "-c",
+        "fixture-native",
+    ])
+    .unwrap();
+    std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s' '{command}'\n")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    host.ctx.config.capabilities.answer.model.executable = executable;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
+
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let outage_503s = Arc::new(AtomicUsize::new(0));
+    let post_outage_challenge_checks = Arc::new(AtomicUsize::new(0));
+    let post_outage_identity_checks = Arc::new(AtomicUsize::new(0));
+    let address = host.ctx.config.network.address.clone();
+    let chain = host.ctx.config.network.chain.clone();
+    let counter_for_server = counter.clone();
+    let submitted_srv = Arc::clone(&submitted);
+    let submit_count_srv = Arc::clone(&submit_count);
+    let outage_503s_srv = Arc::clone(&outage_503s);
+    let post_chal_srv = Arc::clone(&post_outage_challenge_checks);
+    let post_id_srv = Arc::clone(&post_outage_identity_checks);
+
+    // Server simulates a total /challenge + /identity 503 outage once Slot 0 finishes
+    // (1 <= calls < 5), then recovers once all 5 slots finish (calls >= 5).
+    // Under the prior two-gate per-slot revalidation, Slots 1..4 stalled indefinitely during the outage.
+    // Under Option A, Slots 1..4 complete during the outage and final Target::Prepared + arbitrate()
+    // revalidates fresh /challenge + /identity once the outage lifts before POST /answer.
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, req)) =
+                tokio::time::timeout(Duration::from_secs(12), accept_full(&listener)).await
+            else {
+                break;
+            };
+            let calls: usize = std::fs::read_to_string(&counter_for_server)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let in_outage = (1..5).contains(&calls);
+            let first_line = req.lines().next().unwrap_or("");
+            if first_line.starts_with("POST ") {
+                if let Some((_, body)) = req.split_once("\r\n\r\n")
+                    && let Ok(val) = serde_json::from_str::<Value>(body)
+                    && let Some(ans) = val["answer"].as_str()
+                {
+                    submitted_srv.lock().unwrap().push(ans.to_owned());
+                }
+                let idx = submit_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                reply(
+                    stream,
+                    202,
+                    None,
+                    json!({
+                        "ok": true,
+                        "status": "queued",
+                        "job_id": format!("job-outage-{idx}"),
+                    }),
+                )
+                .await;
+            } else if in_outage {
+                outage_503s_srv.fetch_add(1, Ordering::SeqCst);
+                reply(
+                    stream,
+                    503,
+                    None,
+                    json!({"ok": false, "error": "upstream_outage"}),
+                )
+                .await;
+            } else if first_line.contains("/challenge") {
+                if calls >= 5 {
+                    post_chal_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                reply(
+                    stream,
+                    200,
+                    None,
+                    json!({
+                        "epoch": 42,
+                        "words": ["burn"],
+                        "min_chars": 10,
+                        "max_chars": 200,
+                        "answered": false,
+                    }),
+                )
+                .await;
+            } else {
+                if calls >= 5 {
+                    post_id_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                reply(
+                    stream,
+                    200,
+                    None,
+                    json!({
+                        "ok": true,
+                        "address": address,
+                        "chain_id": chain,
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+
+    let stop_flag = Arc::clone(&submit_count);
+    let stopper = tokio::spawn(async move {
+        for _ in 0..400 {
+            if stop_flag.load(Ordering::SeqCst) >= 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = stop.send(true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
+    let loop_res = tokio::time::timeout(Duration::from_secs(10), host.run_loop(false)).await;
+    stopper.abort();
+    server.abort();
+    loop_res
+        .expect("AnswerLoop stalled during mid-run /challenge + /identity outage")
+        .unwrap();
+
+    let calls: usize = std::fs::read_to_string(&counter)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        calls, 5,
+        "all 5 AnswerLoop slots must complete despite mid-run outage"
+    );
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    assert!(
+        post_outage_challenge_checks.load(Ordering::SeqCst) >= 1,
+        "final submission must still perform fresh /challenge revalidation after outage lifts"
+    );
+    assert!(
+        post_outage_identity_checks.load(Ordering::SeqCst) >= 1,
+        "final submission must still require fresh /identity verification after outage lifts"
+    );
+    assert_eq!(
+        submitted.lock().unwrap().as_slice(),
+        &["Sharpened winning draft explains burn with airtight state machine precision."]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_older_epoch() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(30),
+        run_timeout_seconds: Some(120),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let release = temp.path().join("release");
+    let exe = write_fake_solver(temp.path(), &counter, Some(&release));
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
+
+    identity_fixture(&mut host, &listener).await;
+    let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    let challenge = Challenge {
+        epoch: 42,
+        words: vec!["burn".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-42".into(),
+    };
+    let mut slot = AnswerLoopSlot::default();
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge, "42:fp-42", None, &obs)
+            .unwrap()
+    );
+    let op_id = slot.run.as_ref().unwrap().op.id;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.pending_slot().is_none() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. Stale older-epoch CDN snapshot MUST NOT supersede epoch 42.
+    let stale_old_epoch = Challenge {
+        epoch: 41,
+        words: vec!["old".into()],
+        answered: true,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-41".into(),
+    };
+    host.observe_answerloop_challenge(&mut slot, &stale_old_epoch)
+        .unwrap();
+    assert!(slot.occupied(), "stale older epoch must not close run");
+    assert!(
+        slot.pending_slot().is_some(),
+        "stale older epoch must not retire pending slot"
+    );
+
+    // 2. Matching current-epoch snapshot MUST NOT supersede.
+    host.observe_answerloop_challenge(&mut slot, &challenge)
+        .unwrap();
+    assert!(slot.occupied());
+    assert!(slot.pending_slot().is_some());
+
+    // 3. Newer epoch immediately retires pending slot as NotStarted and closes discarded.
+    let newer_epoch = Challenge {
+        epoch: 43,
+        words: vec!["next".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-43".into(),
+    };
+    host.observe_answerloop_challenge(&mut slot, &newer_epoch)
+        .unwrap();
+    assert!(!slot.occupied(), "newer epoch must close pending run");
+    let op = host.ctx.store.operation(op_id).unwrap().unwrap();
+    assert_eq!(op.state, "discarded");
+    let slots = host.ctx.store.answerloop_slots(op_id).unwrap();
+    assert_eq!(slots[0].execution, SlotExecution::NotStarted);
+    assert_eq!(slots[0].outcome, SlotOutcome::NotStarted);
+    assert!(!counter.exists(), "superseded pending slot must not launch");
+
+    // 4. Running slot receiving answered:true on same epoch finishes cleanly (no model_unknown)
+    // and skips all remaining slots.
+    let challenge_43 = Challenge {
+        epoch: 43,
+        words: vec!["burn".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-43b".into(),
+    };
+    let obs2 = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge_43, "43:fp-43b", None, &obs2)
+            .unwrap()
+    );
+    let op_id_2 = slot.run.as_ref().unwrap().op.id;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.pending_slot().is_none() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    slot.launch_pending(&mut host).unwrap();
+    assert!(slot.busy());
+
+    let answered_43 = Challenge {
+        answered: true,
+        ..challenge_43.clone()
+    };
+    host.observe_answerloop_challenge(&mut slot, &answered_43)
+        .unwrap();
+    // Still running Slot 0 cleanly; no abort / model_unknown.
+    assert!(slot.busy());
+    std::fs::write(&release, b"go").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.occupied() {
+            host.collect_answerloop(&mut slot).unwrap();
+            host.advance_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let op2 = host.ctx.store.operation(op_id_2).unwrap().unwrap();
+    assert_eq!(
+        op2.state, "discarded",
+        "superseded run must close discarded without model_unknown"
+    );
+    let slots2 = host.ctx.store.answerloop_slots(op_id_2).unwrap();
+    assert_eq!(
+        slots2.len(),
+        1,
+        "must skip all subsequent slots after running slot completes"
+    );
+    assert_eq!(slots2[0].execution, SlotExecution::Completed);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_accurately() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{addr}");
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.model.harness = Harness::Hermes;
+    config.capabilities.answer.model.model = "fixture-model".into();
+    config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    config.capabilities.answer.timeouts.model_seconds = 30;
+    config.capabilities.answer.preparation.max_attempts_per_work = 12.into();
+    config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        slot_timeout_seconds: Some(30),
+        run_timeout_seconds: Some(120),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut host, _stop) = fixture_with(config);
+    let counter = temp.path().join("calls.txt");
+    let exe = write_fake_solver(temp.path(), &counter, None);
+    host.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &host.ctx.config_path,
+        toml::to_string(&host.ctx.config).unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    host.ctx
+        .store
+        .runtime_state(&host.ctx.config, false)
+        .unwrap();
+
+    identity_fixture(&mut host, &listener).await;
+    let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
+    let challenge = Challenge {
+        epoch: 42,
+        words: vec!["burn".into()],
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: "fp-42".into(),
+    };
+    let mut slot = AnswerLoopSlot::default();
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge, "42:fp-42", None, &obs)
+            .unwrap()
+    );
+    let op_id = slot.run.as_ref().unwrap().op.id;
+    let run_deadline_at = slot.run.as_ref().unwrap().run_deadline_at;
+
+    // Wait for Slot 0 preflight -> Pending; verify rollback-safe pending telemetry in status & health.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.pending_slot().is_none() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let status_pending = host.ctx.store.status(&host.ctx.config).unwrap();
+    assert_eq!(
+        status_pending["work"]["answer"]["phase"],
+        "awaiting_admission"
+    );
+    assert_eq!(
+        status_pending["work"]["answer"]["reason"],
+        "awaiting_admission"
+    );
+    let captured_row = status_pending["captured_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["operation_id"] == op_id)
+        .expect("loop_active operation in captured_work");
+    assert_eq!(
+        captured_row["pending_execution_deadline"].as_i64(),
+        Some(run_deadline_at)
+    );
+    assert_eq!(captured_row["diagnostic"]["state"], "awaiting_admission");
+
+    let health_before_deadline = crate::health::evaluate(
+        &host.ctx.config,
+        crate::health::Options::default(),
+        &status_pending,
+        run_deadline_at - 10,
+    );
+    assert_eq!(
+        health_before_deadline["work"]["answer"]["intervention"]["reason"],
+        "model_launch_awaiting_admission"
+    );
+    let health_at_deadline = crate::health::evaluate(
+        &host.ctx.config,
+        crate::health::Options::default(),
+        &status_pending,
+        run_deadline_at,
+    );
+    assert_eq!(
+        health_at_deadline["work"]["answer"]["intervention"]["reason"],
+        "pending_model_execution_expired"
+    );
+
+    // Authoritative 401 rejection recorded in SQLite MUST still fence launch_pending().
+    let id_policy = host.ctx.identity_policy();
+    host.ctx
+        .store
+        .complete_identity_read(
+            Some(401),
+            Some("authentication"),
+            HostedIdentityOutcome::AuthenticationFailed,
+            id_policy,
+            None,
+        )
+        .unwrap();
+    slot.launch_pending(&mut host).unwrap();
+    assert!(
+        !slot.busy() && slot.pending_slot().is_some(),
+        "authoritative 401 rejection must fence AnswerLoop slot launch"
+    );
+    assert!(!counter.exists(), "fenced slot must never spawn model");
+
+    // Once identity verifies again (clearing rejection), launch_pending succeeds and clears
+    // awaiting_admission telemetry immediately.
+    host.ctx
+        .store
+        .complete_identity_read(
+            Some(200),
+            None,
+            HostedIdentityOutcome::Verified,
+            id_policy,
+            None,
+        )
+        .unwrap();
+    slot.launch_pending(&mut host).unwrap();
+    assert!(slot.busy(), "verified identity must allow slot launch");
+
+    let status_running = host.ctx.store.status(&host.ctx.config).unwrap();
+    assert_eq!(status_running["work"]["answer"]["phase"], "preparing");
+    assert_eq!(status_running["work"]["answer"]["reason"], "model_running");
+    let running_row = status_running["captured_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["operation_id"] == op_id)
+        .unwrap();
+    assert!(running_row["pending_execution_deadline"].is_null());
+
+    // Wait for Slot 0 completion and verify evidence is cleared cleanly.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            host.collect_answerloop(&mut slot).unwrap();
+            let slots = host.ctx.store.answerloop_slots(op_id).unwrap();
+            if slots[0].execution != SlotExecution::Reserved {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let ev: Option<String> =
+        rusqlite::Connection::open(host.ctx.config.state_dir.join("state.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT evidence FROM operation_evidence WHERE operation_id=?1",
+                [op_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert!(
+        ev.is_none(),
+        "slot finish must clear operation_evidence.evidence"
+    );
+}
+
+#[test]
+fn transient_sqlite_busy_and_locked_errors_are_detected_for_c14_commit_retry() {
+    let busy = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::DatabaseBusy,
+            extended_code: rusqlite::ffi::SQLITE_BUSY,
+        },
+        None,
+    ));
+    let locked = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::DatabaseLocked,
+            extended_code: rusqlite::ffi::SQLITE_LOCKED,
+        },
+        None,
+    ));
+    let constraint = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::ConstraintViolation,
+            extended_code: rusqlite::ffi::SQLITE_CONSTRAINT,
+        },
+        None,
+    ));
+    assert!(is_transient_sqlite_error(&busy));
+    assert!(is_transient_sqlite_error(&locked));
+    assert!(!is_transient_sqlite_error(&constraint));
+    assert!(!is_transient_sqlite_error(&anyhow::anyhow!(
+        "fatal continuity"
+    )));
+}
+
+#[test]
+fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter() {
+    let mut cfg = Config::default();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    cfg.capabilities.answer.preparation.max_attempts_per_work = 6.into();
+    cfg.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        ..AnswerLoopConfig::default()
+    });
+    let (_temp, mut host, _stop) = fixture_with(cfg);
+    let cfg = host.ctx.config.clone();
+    let words = vec!["state".to_owned(), "journal".to_owned()];
+    let fingerprint =
+        crate::store::digest(serde_json::to_vec(&(91u64, &words, 10usize, 200usize)).unwrap());
+    let work_key = format!("91:{fingerprint}");
+    let challenge = Challenge {
+        epoch: 91,
+        words,
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint,
+    };
+    let input = host
+        .ctx
+        .challenge_input(LaneId::Answer, &challenge)
+        .unwrap();
+    let req_val = serde_json::to_value(&input).unwrap();
+    let stamp = host.ctx.admission_stamp(LaneId::Answer).unwrap();
+    let (account, lane) = host.ctx.lane_gates(LaneId::Answer).unwrap().unwrap();
+    let policy = json!({
+        "model": &cfg.capabilities.answer.model,
+        "lane_revision": stamp.lane_config_revision,
+        "producer_revision": cfg.producer_revision(LaneId::Answer).unwrap(),
+    });
+    let (op, binding) = host
+        .ctx
+        .store
+        .begin_answerloop_preparation(
+            &cfg,
+            &account,
+            &lane,
+            &stamp,
+            AnswerLoopRunDraft {
+                work_key: &work_key,
+                epoch: 91,
+                request: &req_val,
+                frozen_request_json: &serde_json::to_string(&req_val).unwrap(),
+                core_guidance: "Answer concisely.",
+                user_guidance: "",
+                sharpen_guidance: crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
+                select_guidance: crate::answerloop::BUNDLED_SELECT_GUIDANCE,
+                rubric: crate::answerloop::BUNDLED_RUBRIC,
+                policy: &policy,
+                retry: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    // Slot 0: Completed Pitch with sensitive canary text in draft material.
+    let s0 = host
+        .ctx
+        .store
+        .reserve_answerloop_slot(
+            &cfg,
+            &account,
+            &lane,
+            &stamp,
+            &binding,
+            AnswerLoopSlotReservation {
+                slot_index: 0,
+                stage: Stage::Pitch,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: None,
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{\"harness\":\"omp\",\"model\":\"test\"}",
+                invocation_id: "inv-c9-0",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        host.ctx
+            .store
+            .admit_answerloop_slot_launch(&cfg, &account, &lane, &stamp, &binding, s0, now() + 60)
+            .unwrap()
+    );
+    host.ctx
+        .store
+        .finish_answerloop_slot(
+            &cfg,
+            &binding,
+            AnswerLoopSlotOutcome {
+                slot_id: s0,
+                observed_route_json: None,
+                execution: SlotExecution::Completed,
+                outcome: SlotOutcome::Captured,
+                decision: Some(SlotDecision::CandidateValid),
+                reason_code: "captured",
+                draft_answer: Some("PRIVATE_DRAFT_CANARY_999 state journal answer."),
+                select_rationale: None,
+            },
+        )
+        .unwrap();
+
+    // Slot 1: Prelaunch fault (Neon C9) recorded as not_started + executable_unavailable.
+    let s1 = host
+        .ctx
+        .store
+        .reserve_answerloop_slot(
+            &cfg,
+            &account,
+            &lane,
+            &stamp,
+            &binding,
+            AnswerLoopSlotReservation {
+                slot_index: 1,
+                stage: Stage::Pitch,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: None,
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{\"harness\":\"omp\",\"model\":\"test\"}",
+                invocation_id: "inv-c9-1",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    host.ctx
+        .store
+        .finish_answerloop_slot(
+            &cfg,
+            &binding,
+            AnswerLoopSlotOutcome {
+                slot_id: s1,
+                observed_route_json: None,
+                execution: SlotExecution::NotStarted,
+                outcome: SlotOutcome::NotStarted,
+                decision: None,
+                reason_code: "executable_unavailable",
+                draft_answer: None,
+                select_rationale: None,
+            },
+        )
+        .unwrap();
+
+    // Reserve an unlaunched slot (`execution = 'reserved', launch_at = NULL`): must NOT inflate
+    // `slots_executed` in either `status` or `epoch` output (matches ObservedSlot::charges_budget).
+    let _s2_unlaunched = host
+        .ctx
+        .store
+        .reserve_answerloop_slot(
+            &cfg,
+            &account,
+            &lane,
+            &stamp,
+            &binding,
+            AnswerLoopSlotReservation {
+                slot_index: 2,
+                stage: Stage::Sharpen,
+                round: 1,
+                parent_slot_id: Some(s0),
+                incumbent_slot_id: Some(s0),
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{}",
+                invocation_id: "inv-c9-2",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    let mut status = host.ctx.store.status(&cfg).unwrap();
+    let al = &status["work"]["answer"]["answerloop"];
+    assert_eq!(al["operation_id"], op.id);
+    assert_eq!(al["epoch"], 91);
+    assert_eq!(al["status"], "active");
+    assert_eq!(
+        al["slots_executed"], 1,
+        "unlaunched reserved slot must not count as executed"
+    );
+    assert_eq!(al["slots_recorded"], 3);
+    assert_eq!(al["current_stage"], "sharpen");
+    assert_eq!(al["has_incumbent"], true);
+    assert_eq!(al["last_prelaunch_fault"], "executable_unavailable");
+    assert!(
+        !status.to_string().contains("PRIVATE_DRAFT_CANARY_999"),
+        "public status projection must never leak draft text"
+    );
+    let epoch_rep = host
+        .ctx
+        .store
+        .epoch_page(91, true, &[], None, 10, false)
+        .unwrap();
+    assert_eq!(
+        epoch_rep["rows"][0]["answerloop"]["slots_executed"], 1,
+        "epoch summary must match ObservedSlot::charges_budget and exclude unlaunched reserved slots"
+    );
+
+    // Compact diagnostics must preserve sanitized answerloop summary + prelaunch fault without leaks.
+    crate::health::compact_diagnostics(&mut status);
+    assert_eq!(
+        status["work"]["answer"]["answerloop"]["last_prelaunch_fault"],
+        "executable_unavailable"
+    );
+    assert!(!status.to_string().contains("PRIVATE_DRAFT_CANARY_999"));
+
+    // Arbitrary free-text persisted reason_code / stop_reason must be allowlisted in public status.
+    {
+        let conn = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute(
+            "UPDATE answerloop_slot SET reason_code='ARBITRARY_SECRET_TEXT_999' WHERE id=?1",
+            [s1],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE answerloop_run SET stop_reason='ARBITRARY_STOP_TEXT_999' WHERE operation_id=?1",
+            [op.id],
+        )
+        .unwrap();
+    }
+    let sanitized_status = host.ctx.store.status(&cfg).unwrap();
+    assert_eq!(
+        sanitized_status["work"]["answer"]["answerloop"]["last_prelaunch_fault"],
+        "unknown_reason"
+    );
+    assert_eq!(
+        sanitized_status["work"]["answer"]["answerloop"]["stop_reason"],
+        "unknown_reason"
+    );
+    assert!(
+        !sanitized_status
+            .to_string()
+            .contains("ARBITRARY_SECRET_TEXT_999")
+    );
+    assert!(
+        !sanitized_status
+            .to_string()
+            .contains("ARBITRARY_STOP_TEXT_999")
+    );
+
+    // Verify `operations_list_filtered(..., Some(epoch), ...)` filters strictly by solver epoch.
+    let ep91 = host
+        .ctx
+        .store
+        .operations_list_filtered(&cfg, Some(LaneId::Answer), None, Some(91), None, 20)
+        .unwrap();
+    assert_eq!(ep91["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(ep91["operations"][0]["operation_id"], op.id);
+    let ep92 = host
+        .ctx
+        .store
+        .operations_list_filtered(&cfg, Some(LaneId::Answer), None, Some(92), None, 20)
+        .unwrap();
+    assert!(ep92["operations"].as_array().unwrap().is_empty());
+
+    drop(lane);
+    drop(account);
+}
+
+#[tokio::test]
+async fn commit_pending_winner_retries_exact_winner_after_real_sqlite_busy_lock() {
+    let mut cfg = Config::default();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    cfg.capabilities.answer.preparation.max_attempts_per_work = 6.into();
+    cfg.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        ..AnswerLoopConfig::default()
+    });
+    let (_temp, mut host, _stop) = fixture_with(cfg);
+    let cfg = host.ctx.config.clone();
+    let words = vec!["state".to_owned(), "journal".to_owned()];
+    let fingerprint =
+        crate::store::digest(serde_json::to_vec(&(92u64, &words, 10usize, 200usize)).unwrap());
+    let work_key = format!("92:{fingerprint}");
+    let challenge = Challenge {
+        epoch: 92,
+        words,
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+        fingerprint: fingerprint.clone(),
+    };
+    let input = host
+        .ctx
+        .challenge_input(LaneId::Answer, &challenge)
+        .unwrap();
+    let req_val = serde_json::to_value(&input).unwrap();
+    let stamp = host.ctx.admission_stamp(LaneId::Answer).unwrap();
+    let (account, lane) = host.ctx.lane_gates(LaneId::Answer).unwrap().unwrap();
+    let policy = json!({
+        "model": &cfg.capabilities.answer.model,
+        "lane_revision": stamp.lane_config_revision,
+        "producer_revision": cfg.producer_revision(LaneId::Answer).unwrap(),
+    });
+    let (op, binding) = host
+        .ctx
+        .store
+        .begin_answerloop_preparation(
+            &cfg,
+            &account,
+            &lane,
+            &stamp,
+            AnswerLoopRunDraft {
+                work_key: &work_key,
+                epoch: 92,
+                request: &req_val,
+                frozen_request_json: "{}",
+                core_guidance: "Answer concisely.",
+                user_guidance: "",
+                sharpen_guidance: "",
+                select_guidance: "",
+                rubric: "rubric",
+                policy: &policy,
+                retry: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let slot_id = host
+        .ctx
+        .store
+        .reserve_answerloop_slot(
+            &cfg,
+            &account,
+            &lane,
+            &stamp,
+            &binding,
+            AnswerLoopSlotReservation {
+                slot_index: 0,
+                stage: Stage::Pitch,
+                round: 0,
+                parent_slot_id: None,
+                incumbent_slot_id: None,
+                challenger_slot_id: None,
+                presentation_order: None,
+                requested_route_json: "{}",
+                invocation_id: "inv-busy-0",
+                input_material_id: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    host.ctx
+        .store
+        .admit_answerloop_slot_launch(&cfg, &account, &lane, &stamp, &binding, slot_id, now() + 60)
+        .unwrap();
+    host.ctx
+        .store
+        .finish_answerloop_slot(
+            &cfg,
+            &binding,
+            AnswerLoopSlotOutcome {
+                slot_id,
+                observed_route_json: Some("{}"),
+                execution: SlotExecution::Completed,
+                outcome: SlotOutcome::Captured,
+                decision: Some(SlotDecision::CandidateValid),
+                reason_code: "captured",
+                draft_answer: Some("state journal verified winner answer"),
+                select_rationale: None,
+            },
+        )
+        .unwrap();
+    drop(lane);
+    drop(account);
+
+    let run_rec = host.ctx.store.answerloop_run(op.id).unwrap().unwrap();
+    let eff = cfg.effective_answer_loop().unwrap();
+    let mut slot = AnswerLoopSlot {
+        run: Some(ActiveRun {
+            op: op.clone(),
+            binding: binding.clone(),
+            challenge_fingerprint: fingerprint,
+            request: input.solver,
+            core_guidance: "Answer concisely.".into(),
+            user_guidance: String::new(),
+            sharpen_guidance: String::new(),
+            select_guidance: String::new(),
+            rubric: "rubric".into(),
+            lane_config_revision: stamp.lane_config_revision,
+            producer_revision: cfg.producer_revision(LaneId::Answer).unwrap(),
+            authority_epoch: host.ctx.authority_epoch,
+            run_deadline_at: run_rec.run_deadline_at,
+            run_deadline_instant: tokio::time::Instant::now() + Duration::from_secs(300),
+            challenge_superseded: false,
+            commit_retries: 0,
+            pending_winner: Some((slot_id, StopReason::PrelaunchStoppedSharpen)),
+            eff,
+            slot: None,
+        }),
+        setup_rejected: false,
+    };
+
+    // Capture `--once` budget BEFORE holding the external write lock.
+    let once_plan = OncePlan::capture(&mut host.ctx).unwrap();
+
+    // 1. Blocked-stage path under a real SQLite IMMEDIATE write lock:
+    //    - retries < 5 -> returns Ok(()), retains self.run + exact pending_winner!
+    //    - retries exhausted (5) -> propagates Err(busy), NEVER converts to AbortedPrelaunch
+    //      and NEVER drops self.run before a durable outcome!
+    let db_path = cfg.state_dir.join("state.sqlite3");
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    host.ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_millis(25));
+
+    // Start with pending_winner = None so finalize_stage_blocked derives the incumbent & StopReason itself.
+    slot.run.as_mut().unwrap().pending_winner = None;
+    slot.finalize_stage_blocked(&mut host.ctx, Stage::Sharpen)
+        .expect("transient SQLite busy on blocked-stage must defer, not error");
+    let retained = slot.run.as_ref().expect("active run must stay retained");
+    assert_eq!(retained.commit_retries, 1);
+    assert_eq!(
+        retained.pending_winner,
+        Some((slot_id, StopReason::PrelaunchStoppedSharpen)),
+        "pending_winner must preserve exact (slot_id, stop_reason) across transient contention"
+    );
+
+    // Exhaust remaining retries while lock is still held -> MUST return Err (never AbortedPrelaunch!).
+    slot.run.as_mut().unwrap().commit_retries = 5;
+    let exhausted_err = slot
+        .finalize_stage_blocked(&mut host.ctx, Stage::Sharpen)
+        .expect_err("exhausted busy retries must propagate Err, never fabricate AbortedPrelaunch");
+    assert!(is_transient_sqlite_error(&exhausted_err));
+    assert!(
+        slot.run.is_some(),
+        "in-memory run must not be removed before a durable outcome"
+    );
+    assert_eq!(
+        host.ctx.store.operation(op.id).unwrap().unwrap().state,
+        "loop_active",
+        "operation must remain loop_active rather than closing as AbortedPrelaunch"
+    );
+
+    // 2. --once path under a brief real SQLite write lock released on another thread:
+    //    finalize_stalled_once retries synchronously and commits the exact original winner!
+    slot.run.as_mut().unwrap().commit_retries = 0;
+    host.ctx.once = Some(once_plan);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(45));
+        blocker.execute_batch("ROLLBACK;").unwrap();
+    });
+    slot.finalize_stalled_once(&mut host.ctx)
+        .expect("--once must retry brief SQLite contention and commit exact pending winner");
+    releaser.join().unwrap();
+    host.ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_secs(5));
+    assert!(
+        slot.run.is_none(),
+        "winner commit must succeed once lock clears"
+    );
+    let finished_run = host.ctx.store.answerloop_run(op.id).unwrap().unwrap();
+    assert_eq!(
+        finished_run.stop_reason.as_deref(),
+        Some(StopReason::PrelaunchStoppedSharpen.as_str()),
+        "retried commit must preserve the exact original StopReason"
+    );
+    let finished_op = host.ctx.store.operation(op.id).unwrap().unwrap();
+    assert_eq!(finished_op.state, "generated");
+}
+
+#[tokio::test]
+async fn cancel_commits_pending_winner_and_failed_close_retains_run() {
+    let mut cfg = Config::default();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    cfg.capabilities.answer.preparation.max_attempts_per_work = 6.into();
+    cfg.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 1,
+        ..AnswerLoopConfig::default()
+    });
+    let (_temp, mut host, stop_tx) = fixture_with(cfg);
+    let cfg = host.ctx.config.clone();
+
+    let seed_run_with_winner = |ctx: &mut HostContext, epoch: u64, inv_id: &str| {
+        let words = vec!["state".to_owned(), "journal".to_owned()];
+        let fingerprint =
+            crate::store::digest(serde_json::to_vec(&(epoch, &words, 10usize, 200usize)).unwrap());
+        let work_key = format!("{epoch}:{fingerprint}");
+        let challenge = Challenge {
+            epoch,
+            words,
+            answered: false,
+            min_chars: 10,
+            max_chars: 200,
+            fingerprint: fingerprint.clone(),
+        };
+        let input = ctx.challenge_input(LaneId::Answer, &challenge).unwrap();
+        let req_val = serde_json::to_value(&input).unwrap();
+        let stamp = ctx.admission_stamp(LaneId::Answer).unwrap();
+        let (account, lane) = ctx.lane_gates(LaneId::Answer).unwrap().unwrap();
+        let policy = json!({
+            "model": &cfg.capabilities.answer.model,
+            "lane_revision": stamp.lane_config_revision,
+            "producer_revision": cfg.producer_revision(LaneId::Answer).unwrap(),
+        });
+        let (op, binding) = ctx
+            .store
+            .begin_answerloop_preparation(
+                &cfg,
+                &account,
+                &lane,
+                &stamp,
+                AnswerLoopRunDraft {
+                    work_key: &work_key,
+                    epoch,
+                    request: &req_val,
+                    frozen_request_json: "{}",
+                    core_guidance: "Answer concisely.",
+                    user_guidance: "",
+                    sharpen_guidance: "",
+                    select_guidance: "",
+                    rubric: "rubric",
+                    policy: &policy,
+                    retry: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let slot_id = ctx
+            .store
+            .reserve_answerloop_slot(
+                &cfg,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                AnswerLoopSlotReservation {
+                    slot_index: 0,
+                    stage: Stage::Pitch,
+                    round: 0,
+                    parent_slot_id: None,
+                    incumbent_slot_id: None,
+                    challenger_slot_id: None,
+                    presentation_order: None,
+                    requested_route_json: "{}",
+                    invocation_id: inv_id,
+                    input_material_id: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        ctx.store
+            .admit_answerloop_slot_launch(
+                &cfg,
+                &account,
+                &lane,
+                &stamp,
+                &binding,
+                slot_id,
+                now() + 60,
+            )
+            .unwrap();
+        ctx.store
+            .finish_answerloop_slot(
+                &cfg,
+                &binding,
+                AnswerLoopSlotOutcome {
+                    slot_id,
+                    observed_route_json: Some("{}"),
+                    execution: SlotExecution::Completed,
+                    outcome: SlotOutcome::Captured,
+                    decision: Some(SlotDecision::CandidateValid),
+                    reason_code: "captured",
+                    draft_answer: Some("state journal verified winner preserved on shutdown"),
+                    select_rationale: None,
+                },
+            )
+            .unwrap();
+        drop(lane);
+        drop(account);
+        let run_rec = ctx.store.answerloop_run(op.id).unwrap().unwrap();
+        let active = ActiveRun {
+            op: op.clone(),
+            binding,
+            challenge_fingerprint: fingerprint,
+            request: input.solver,
+            core_guidance: "Answer concisely.".into(),
+            user_guidance: String::new(),
+            sharpen_guidance: String::new(),
+            select_guidance: String::new(),
+            rubric: "rubric".into(),
+            lane_config_revision: stamp.lane_config_revision,
+            producer_revision: cfg.producer_revision(LaneId::Answer).unwrap(),
+            authority_epoch: ctx.authority_epoch,
+            run_deadline_at: run_rec.run_deadline_at,
+            run_deadline_instant: tokio::time::Instant::now() + Duration::from_secs(300),
+            challenge_superseded: false,
+            commit_retries: 0,
+            pending_winner: Some((slot_id, StopReason::PrelaunchStoppedSharpen)),
+            eff: cfg.effective_answer_loop().unwrap(),
+            slot: None,
+        };
+        (op, slot_id, active)
+    };
+
+    let (op, _slot_id, mut active1) = seed_run_with_winner(&mut host.ctx, 101, "inv-cancel-p0");
+    active1.commit_retries = 5;
+    let mut slot = AnswerLoopSlot {
+        run: Some(active1),
+        setup_rejected: false,
+    };
+
+    let db_path = cfg.state_dir.join("state.sqlite3");
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    host.ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_millis(25));
+
+    // 1. Exhaust blocked-stage winner commit retries under a real SQLite IMMEDIATE lock,
+    //    simulating the exact transient error that triggers driver.shutdown() -> cancel().
+    let err = slot
+        .finalize_stage_blocked(&mut host.ctx, Stage::Sharpen)
+        .expect_err("exhausted contention must propagate");
+    assert!(is_transient_sqlite_error(&err));
+    assert!(slot.run.is_some());
+
+    // 2. Real SIGNAL-TRIGGERED graceful shutdown cancel():
+    //    Send SIGTERM/Ctrl-C via stop_tx so host.ctx.stopping() == true (and active() == false!).
+    //    Lock releases shortly after cancel begins -> MUST commit the verified pending winner
+    //    with its original StopReason (NEVER InterruptedRecovery!) and start ZERO new work.
+    stop_tx.send(true).unwrap();
+    assert!(host.ctx.stopping());
+    assert!(!host.ctx.active(LaneId::Answer).unwrap());
+    assert!(host.ctx.can_persist_completed(LaneId::Answer).unwrap());
+    let slots_before = host.ctx.store.answerloop_slots(op.id).unwrap().len();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        blocker.execute_batch("ROLLBACK;").unwrap();
+    });
+    let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    slot.cancel(&mut host.ctx, shutdown_deadline)
+        .await
+        .expect("signal-triggered cancel must commit pending winner once SQLite lock clears");
+    releaser.join().unwrap();
+    assert!(slot.run.is_none());
+    assert_eq!(
+        host.ctx.store.answerloop_slots(op.id).unwrap().len(),
+        slots_before,
+        "signalled shutdown must never launch new slots while committing pending winner"
+    );
+    let run_rec = host.ctx.store.answerloop_run(op.id).unwrap().unwrap();
+    assert_eq!(
+        run_rec.stop_reason.as_deref(),
+        Some(StopReason::PrelaunchStoppedSharpen.as_str()),
+        "signalled shutdown cancel must preserve verified pending winner instead of InterruptedRecovery"
+    );
+    assert_eq!(
+        host.ctx.store.operation(op.id).unwrap().unwrap().state,
+        "generated"
+    );
+    // Reset stop channel for part 3 (invalidated close test).
+    stop_tx.send(false).unwrap();
+
+    // 3. Failed close_invalidated under SQLite write lock must retain self.run until commit succeeds.
+    host.ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_secs(5));
+    // Retire op1 so strict participation permits seeding a fresh second run on epoch 102.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("UPDATE operations SET state='final' WHERE id=?1", [op.id])
+        .unwrap();
+    let (op2, _slot2, mut active2) = seed_run_with_winner(&mut host.ctx, 102, "inv-inv-p0");
+    active2.challenge_superseded = true;
+    active2.pending_winner = None;
+    slot.run = Some(active2);
+
+    let blocker2 = rusqlite::Connection::open(&db_path).unwrap();
+    blocker2.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    host.ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_millis(25));
+    let close_err = slot
+        .close_invalidated(&mut host.ctx)
+        .expect_err("close_invalidated under write lock must propagate error");
+    assert!(is_transient_sqlite_error(&close_err));
+    assert!(
+        slot.run.is_some(),
+        "close_invalidated must not drop self.run before durable close succeeds"
+    );
+    blocker2.execute_batch("ROLLBACK;").unwrap();
+    host.ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_secs(5));
+    slot.close_invalidated(&mut host.ctx)
+        .expect("close_invalidated must succeed once lock clears");
+    assert!(slot.run.is_none());
+    assert_eq!(
+        host.ctx
+            .store
+            .answerloop_run(op2.id)
+            .unwrap()
+            .unwrap()
+            .stop_reason
+            .as_deref(),
+        Some(StopReason::Invalidated.as_str())
+    );
 }

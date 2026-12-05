@@ -28,8 +28,11 @@ use authority::{
     write_binding_bytes, writer_marker,
 };
 pub(crate) use events::{EventCursorError, JournalEvent};
-pub use recovery::recovery_refusal;
-pub(crate) use recovery::{doctor_repairs, skipped_doctor_repair};
+pub use recovery::{
+    BulkAckPlan, MAX_BULK_ACK_BATCH, OperationsFilter, TriageFilter, parse_human_duration_seconds,
+    parse_since_timestamp, parse_since_timestamp_now, recovery_refusal,
+};
+pub(crate) use recovery::{SimulationSelectionOverrides, doctor_repairs, skipped_doctor_repair};
 mod admission;
 pub(crate) mod answerloop;
 mod lane_control;
@@ -169,6 +172,10 @@ pub(crate) struct Operation {
     pub key: String,
     pub state: String,
     pub request: Value,
+    /// Canonical `solver.epoch` decoded from the raw stored `operations.request` TEXT via
+    /// `parse_strict_solver_epoch` (preserving duplicate-key and `-0` rejection before
+    /// `serde_json::Value` deserialization collapses object keys).
+    pub(crate) strict_epoch: Option<u64>,
     pub result: Option<Value>,
     pub payload: Option<Value>,
     pub job_id: Option<String>,
@@ -315,8 +322,11 @@ const HISTORICAL_EXAMPLE_LIMIT: usize = 20;
 // Operations and direct retry linkage remain authoritative; this query never
 // resolves an original or treats age/same-epoch similarity as acceptance.
 // Drive from operation_links so SQLite does not scan every finalized answer.
-const HISTORICAL_ANSWERS: &str = "
-    SELECT original.id AS operation_id,MIN(accepted.id) AS accepted_answer_id
+pub(super) fn historical_answers_sql() -> String {
+    let orig_ep = sql_strict_solver_epoch_expr("original.request");
+    let acc_ep = sql_strict_solver_epoch_expr("accepted.request");
+    format!(
+        "SELECT original.id AS operation_id,MIN(accepted.id) AS accepted_answer_id
     FROM operation_links link
     CROSS JOIN operations original ON original.id=link.retry_of
     CROSS JOIN operation_evidence evidence ON evidence.operation_id=original.id
@@ -326,9 +336,121 @@ const HISTORICAL_ANSWERS: &str = "
     AND evidence.dispatch_sequence IS NOT NULL
     AND accepted.id>original.id AND accepted.kind='answer' AND accepted.txid IS NOT NULL
     AND accepted.state IN ('included_pending','confirmed','final')
-    AND json_extract(original.request,'$.solver.epoch')=
-        json_extract(accepted.request,'$.solver.epoch')
-    GROUP BY original.id";
+    AND {orig_ep}={acc_ep}
+    GROUP BY original.id"
+    )
+}
+
+fn sql_strict_solver_epoch_with_extra(req_col: &str, extra: Option<&str>) -> String {
+    let safe = format!("CASE WHEN json_valid({req_col}) THEN {req_col} ELSE '{{}}' END");
+    let extra_sql = extra.map(|pred| format!(" AND {pred}")).unwrap_or_default();
+    format!(
+        "(CASE WHEN json_valid({req_col}) \
+         AND json_type({safe})='object' \
+         AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({req_col}) AND json_type({safe})='object' THEN {safe} ELSE '{{}}' END) GROUP BY key HAVING COUNT(*)>1) \
+         AND json_type({safe},'$.solver')='object' \
+         AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({req_col}) AND json_type({safe})='object' AND json_type({safe},'$.solver')='object' THEN json_extract({safe},'$.solver') ELSE '{{}}' END) GROUP BY key HAVING COUNT(*)>1) \
+         AND json_type({safe},'$.solver.epoch')='integer' \
+         AND typeof(json_extract({safe},'$.solver.epoch'))='integer' \
+         AND NOT (({safe} -> '$.solver.epoch') LIKE '-%') \
+         AND json_extract({safe},'$.solver.epoch')>=0{extra_sql} \
+         THEN json_extract({safe},'$.solver.epoch') END)"
+    )
+}
+
+/// Canonical SQLite expression extracting a strict, unambiguous `solver.epoch` (`0..=i64::MAX`)
+/// from an operation's raw JSON `request` column. Returns `NULL` for malformed JSON, non-object
+/// roots or `solver` payloads, duplicate keys at either top level or inside `solver`,
+/// non-integer / negative epochs, or oversized integers that SQLite widens to `real`.
+pub(super) fn sql_strict_solver_epoch_expr(req_col: &str) -> String {
+    sql_strict_solver_epoch_with_extra(req_col, None)
+}
+
+/// Variant of `sql_strict_solver_epoch_expr` that also requires `solver.kind` to equal `kind_col`.
+pub(super) fn sql_strict_solver_epoch_for_kind_expr(req_col: &str, kind_col: &str) -> String {
+    let safe = format!("CASE WHEN json_valid({req_col}) THEN {req_col} ELSE '{{}}' END");
+    sql_strict_solver_epoch_with_extra(
+        req_col,
+        Some(&format!("json_extract({safe},'$.solver.kind')={kind_col}")),
+    )
+}
+
+/// Strictly decode `solver.epoch` from a raw JSON `operations.request` string, matching
+/// `sql_strict_solver_epoch_expr` identically: requires a valid JSON object root with unique
+/// top-level keys, a JSON object `solver` with unique keys, and an exact non-negative `i64`
+/// `epoch` (`0..=i64::MAX`).
+pub(crate) fn parse_strict_solver_epoch(raw: &str) -> Option<u64> {
+    struct UniqueObject(serde_json::Map<String, Value>);
+    impl<'de> serde::Deserialize<'de> for UniqueObject {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = UniqueObject;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object without duplicate keys")
+                }
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut out = serde_json::Map::new();
+                    while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                        if out.insert(k, v).is_some() {
+                            return Err(serde::de::Error::custom("duplicate key in JSON object"));
+                        }
+                    }
+                    Ok(UniqueObject(out))
+                }
+            }
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
+    struct StrictRequestRoot {
+        solver: Option<UniqueObject>,
+    }
+    impl<'de> serde::Deserialize<'de> for StrictRequestRoot {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = StrictRequestRoot;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object root without duplicate keys")
+                }
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut solver = None;
+                    while let Some(k) = map.next_key::<String>()? {
+                        if !seen.insert(k.clone()) {
+                            return Err(serde::de::Error::custom("duplicate top-level key"));
+                        }
+                        if k == "solver" {
+                            solver = Some(map.next_value::<UniqueObject>()?);
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(StrictRequestRoot { solver })
+                }
+            }
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
+    let parsed: StrictRequestRoot = serde_json::from_str(raw).ok()?;
+    let solver = parsed.solver?.0;
+    let epoch = solver.get("epoch")?.as_i64()?;
+    u64::try_from(epoch).ok()
+}
 
 #[derive(Clone, Default)]
 struct UncertaintyAccounting {
@@ -639,16 +761,24 @@ impl Store {
         Ok(())
     }
     pub(crate) fn read_only(config: &Config) -> Result<Option<Self>> {
-        Ok(Self::read_only_with_version_policy(config, false)?.map(|(store, _)| store))
+        Self::read_only_with_timeout(config, std::time::Duration::from_secs(5))
+    }
+
+    pub(crate) fn read_only_with_timeout(
+        config: &Config,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Self>> {
+        Ok(Self::read_only_with_version_policy(config, false, timeout)?.map(|(store, _)| store))
     }
 
     pub(super) fn read_only_for_adoption(config: &Config) -> Result<Option<(Self, i64)>> {
-        Self::read_only_with_version_policy(config, true)
+        Self::read_only_with_version_policy(config, true, std::time::Duration::from_secs(5))
     }
 
     fn read_only_with_version_policy(
         config: &Config,
         allow_format4_authority: bool,
+        timeout: std::time::Duration,
     ) -> Result<Option<(Self, i64)>> {
         let path = config.state_dir.join("state.sqlite3");
         if !path.exists() {
@@ -685,7 +815,9 @@ impl Store {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?
         };
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let clamped_timeout = timeout.max(std::time::Duration::from_millis(50));
+        db.busy_timeout(clamped_timeout)?;
+        let version_deadline = std::time::Instant::now() + clamped_timeout;
         let version: i64 = {
             let mut attempt = 0_u8;
             loop {
@@ -695,6 +827,7 @@ impl Store {
                     Ok(version) => break version,
                     Err(rusqlite::Error::SqliteFailure(err, _))
                         if attempt < 20
+                            && std::time::Instant::now() < version_deadline
                             && (err.extended_code == rusqlite::ffi::SQLITE_READONLY_RECOVERY
                                 || matches!(
                                     err.code,
@@ -703,7 +836,10 @@ impl Store {
                                 )) =>
                     {
                         attempt += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        let step = version_deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(std::time::Duration::from_millis(25));
+                        std::thread::sleep(step);
                     }
                     Err(err) => return Err(err.into()),
                 }
@@ -742,12 +878,13 @@ impl Store {
     /// Unbound construction is only a unit-fixture convenience, not lifetime authority.
     #[cfg(test)]
     pub(crate) fn open(config: &Config) -> Result<Self> {
-        Self::open_inner(config, None)
+        Self::open_inner(config, None, true)
     }
 
     fn open_inner(
         config: &Config,
         authority: Option<((PathBuf, Binding), (PathBuf, fs::Metadata))>,
+        ensure_query_indexes: bool,
     ) -> Result<Self> {
         migration::ensure_no_pending(config)?;
         // Existing journals are inspected before WAL, DDL, normalization or any write.
@@ -845,7 +982,7 @@ impl Store {
             database_file: Some((path, metadata)),
         };
         store.continuity()?;
-        if !fresh && !schema::query_indexes_present(&store.db)? {
+        if !fresh && ensure_query_indexes && !schema::query_indexes_present(&store.db)? {
             let tx = store
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -871,17 +1008,349 @@ impl Store {
             )
             .optional()?)
     }
+}
 
-    fn routing_busy(&self, config: &Config) -> Result<bool> {
-        // Retained unresolved native work stays busy independent of eligibility.
-        let unresolved: bool = self.db.query_row(
+/// Minimum epoch lag and wall-clock grace past confirmation before a `confirmed`
+/// operation stops indefinite receipt polling and projects as `settlement_window_closed`
+/// (ledger state stays immutable `'confirmed'`, never fabricated `'final'`).
+pub(crate) const SETTLEMENT_WINDOW_EPOCH_LAG: u64 = 4;
+pub(crate) const SETTLEMENT_WINDOW_GRACE_SECONDS: i64 = 6 * 3600;
+/// Age threshold separating historical closed-epoch nonblocking `unknown`s from active ones.
+pub(crate) const HISTORICAL_UNCERTAINTY_AGE_SECONDS: i64 = 24 * 3600;
+
+pub(crate) fn confirmed_settlement_window_closed(
+    op_epoch: Option<u64>,
+    latest_observed_epoch: Option<u64>,
+    updated_at: i64,
+    at: i64,
+) -> bool {
+    let (Some(op_ep), Some(latest_ep)) = (op_epoch, latest_observed_epoch) else {
+        return false;
+    };
+    latest_ep >= op_ep.saturating_add(SETTLEMENT_WINDOW_EPOCH_LAG)
+        && at.saturating_sub(updated_at) >= SETTLEMENT_WINDOW_GRACE_SECONDS
+}
+
+/// Returns true only when an unbound `unknown` operation is positively proven
+/// historical and no longer active for its lane.
+///
+/// For Answer/Mine, epoch `E` is the work window (`latest > op_epoch`).
+/// For Judge, `answer_epoch` is not assignment expiry; require positive
+/// assignment-specific absence from a complete, valid Judge inventory.
+pub(crate) fn is_strictly_historical_unbound_unknown(
+    kind: &str,
+    work_key: &str,
+    op_epoch: Option<u64>,
+    op_updated_at: i64,
+    latest_observed_epoch: Option<u64>,
+    judge_assessment: &Value,
+    at: i64,
+) -> bool {
+    let Some(lane) = recovery::parse_lane_id(kind) else {
+        return false;
+    };
+    let (Some(op_ep), Some(latest_ep)) = (op_epoch, latest_observed_epoch) else {
+        return false;
+    };
+    match lane {
+        LaneId::Judge => {
+            if latest_ep < op_ep.saturating_add(2) {
+                return false;
+            }
+            let postdates_op = judge_assessment["observed_at"]
+                .as_i64()
+                .is_some_and(|obs| obs > op_updated_at);
+            postdates_op
+                && projection::judging_assignment_proven_absent(judge_assessment, work_key, at)
+        }
+        LaneId::Answer | LaneId::Mine => latest_ep > op_ep,
+    }
+}
+
+/// Strictly decode `operation_evidence.policy` and any existing `operator_acknowledged_at`.
+/// Returns `Ok((policy_obj, None))` ONLY when the key is ABSENT; `Ok((policy_obj, Some(ts)))`
+/// when it is an exact representable `i64`; and `Err` on malformed JSON, non-object policy,
+/// duplicate top-level JSON object keys (preventing SQLite first-match vs serde last-match
+/// divergence), or ANY present non-`i64` `operator_acknowledged_at` (including JSON `null`,
+/// strings, booleans, floats, or oversized integers).
+pub(super) fn parse_policy_ack_timestamp(
+    policy_raw: Option<&str>,
+    op_id: i64,
+) -> Result<(Value, Option<i64>)> {
+    struct UniqueTopLevelObject(serde_json::Map<String, Value>);
+    impl<'de> serde::Deserialize<'de> for UniqueTopLevelObject {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = UniqueTopLevelObject;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object without duplicate keys")
+                }
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut out = serde_json::Map::new();
+                    while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                        if out.insert(k, v).is_some() {
+                            return Err(serde::de::Error::custom(
+                                "duplicate top-level key in JSON object",
+                            ));
+                        }
+                    }
+                    Ok(UniqueTopLevelObject(out))
+                }
+            }
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
+    let policy = match policy_raw {
+        Some(raw) => {
+            let parsed: UniqueTopLevelObject = serde_json::from_str(raw).with_context(|| {
+                format!(
+                    "existing operation_evidence.policy for operation #{op_id} is malformed, non-object, or has duplicate keys; refusing to overwrite"
+                )
+            })?;
+            Value::Object(parsed.0)
+        }
+        None => json!({}),
+    };
+    let existing_ack = match policy.get("operator_acknowledged_at") {
+        None => None,
+        Some(Value::Number(n)) if n.as_i64().is_some() => n.as_i64(),
+        Some(_) => {
+            bail!(
+                "existing operation_evidence.policy.operator_acknowledged_at for operation #{op_id} has invalid type; refusing to overwrite"
+            );
+        }
+    };
+    Ok((policy, existing_ack))
+}
+
+impl Store {
+    #[cfg(test)]
+    pub(crate) fn db_for_test_busy_timeout(&self, timeout: std::time::Duration) {
+        let _ = self.db.busy_timeout(timeout);
+    }
+
+    /// Single authoritative read-time classification for unbound `unknown` operations shared
+    /// by `routing_busy`, `status` projection, `uncertainty_triage`, and bulk acknowledgement.
+    ///
+    /// Returns `Ok(false)` (not permanently historical / still potentially live) whenever:
+    /// - lane kind is unrecognized,
+    /// - Judge lacks >=2 epoch lag, strictly post-operation complete single-page inventory (`observed_at > updated_at`),
+    ///   or positive assignment-specific absence evidence,
+    /// - Answer/Mine is not strictly behind `latest_observed_epoch`, or
+    /// - an Answer unbound `unknown` lacks applied policy (`config.is_none()`) or is NOT
+    ///   permanently ineligible for retry (temporary global pause, timers, and server floors
+    ///   never count as permanent ineligibility).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn is_historical_unbound_unknown_op(
+        &self,
+        config: Option<&Config>,
+        op_id: i64,
+        kind: &str,
+        work_key: &str,
+        op_epoch: Option<u64>,
+        op_updated_at: i64,
+        latest_observed_epoch: Option<u64>,
+        judge_assessment: &Value,
+        at: i64,
+    ) -> Result<bool> {
+        if !is_strictly_historical_unbound_unknown(
+            kind,
+            work_key,
+            op_epoch,
+            op_updated_at,
+            latest_observed_epoch,
+            judge_assessment,
+            at,
+        ) {
+            return Ok(false);
+        }
+        if kind == "answer" {
+            let (Some(policy), Some(op_ep)) = (config, op_epoch) else {
+                return Ok(false);
+            };
+            let _ = op_id;
+            return Ok(
+                Self::answer_retry_permanent_policy_blocker(&self.db, policy, op_ep, None)?
+                    .is_some(),
+            );
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn latest_observed_epoch_in(db: &Connection) -> Result<Option<u64>> {
+        let max_epoch: Option<i64> = db
+            .query_row("SELECT MAX(epoch) FROM lane_observations", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(max_epoch.and_then(|epoch| u64::try_from(epoch).ok()))
+    }
+
+    pub(crate) fn operation_settlement_window_closed(&self, id: i64, at: i64) -> Result<bool> {
+        let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
+        let strict_epoch = sql_strict_solver_epoch_expr("request");
+        let row: Option<(String, bool, i64, Option<u64>)> = self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT state, txid IS NOT NULL, updated_at, {strict_epoch}
+                     FROM operations WHERE id=?1"
+                ),
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((state, has_txid, updated_at, op_epoch)) = row else {
+            return Ok(false);
+        };
+        if state != "confirmed" || !has_txid {
+            return Ok(false);
+        }
+        Ok(confirmed_settlement_window_closed(
+            op_epoch,
+            latest_epoch,
+            updated_at,
+            at,
+        ))
+    }
+
+    pub(crate) fn acknowledge_uncertain_operation(&mut self, id: i64) -> Result<Value> {
+        self.continuity()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT kind,state,work_key FROM operations WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((kind, state, work_key)) = row else {
+            bail!("operation #{id} not found");
+        };
+        anyhow::ensure!(
+            state == "unknown",
+            "operation #{id} is in state '{state}', not 'unknown'; only uncertain operations can be acknowledged"
+        );
+        let existing_policy: Option<String> = tx
+            .query_row(
+                "SELECT policy FROM operation_evidence WHERE operation_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let (mut policy, existing_ack) =
+            parse_policy_ack_timestamp(existing_policy.as_deref(), id)?;
+        let at = now();
+        let (ack_at, already_acknowledged) = if let Some(prev) = existing_ack {
+            (prev, true)
+        } else {
+            policy["operator_acknowledged_at"] = json!(at);
+            // Preserve existing network evidence clock (`observed_at`); acknowledgement is
+            // operator metadata, never a fresh server observation.
+            tx.execute(
+                "INSERT INTO operation_evidence(operation_id,policy)
+                 VALUES (?1,?2)
+                 ON CONFLICT(operation_id) DO UPDATE SET policy=excluded.policy",
+                params![id, serde_json::to_string(&policy)?],
+            )?;
+            tx.execute(
+                "INSERT INTO events(at,code,kind,operation_id)
+                 VALUES (?1,'operator_uncertainty_acknowledged',?2,?3)",
+                params![at, kind, id],
+            )?;
+            Self::capture_and_trim_transition_events(&tx)?;
+            (at, false)
+        };
+        Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+        tx.commit()?;
+        Ok(json!({
+            "operation_id": id,
+            "kind": kind,
+            "work_key": work_key,
+            "state": "unknown",
+            "ledger_mutated": false,
+            "replay_authorized": false,
+            "operator_acknowledged_at": ack_at,
+            "already_acknowledged": already_acknowledged,
+        }))
+    }
+}
+
+impl Store {
+    pub(crate) fn routing_busy(&self, config: &Config) -> Result<bool> {
+        let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
+        // Active in-flight, local, queued, included, and bound confirmed states always keep
+        // routing busy until authoritative terminal evidence (rebind clears lane_observations,
+        // so bound confirmed ops must stay fenced to their original receipt route).
+        let active_unresolved: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM operations WHERE state IN
-            ('loop_active','generating','model_unknown','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed'))",
+            ('loop_active','generating','model_unknown','generated','prepared','retry','dispatching','queued','included_pending','confirmed'))",
             [],
             |row| row.get(0),
         )?;
-        if unresolved {
+        if active_unresolved {
             return Ok(true);
+        }
+        // Bound unknowns (with job_id or txid) still poll configured endpoints.
+        let bound_unknown: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE state='unknown'
+             AND (job_id IS NOT NULL OR txid IS NOT NULL))",
+            [],
+            |row| row.get(0),
+        )?;
+        if bound_unknown {
+            return Ok(true);
+        }
+        // Unbound unknowns (C11): current-epoch, unverified Judge assignments, unobserved-epoch,
+        // or eligible uncertain answer retries always keep routing busy regardless of operator
+        // acknowledgement (acknowledgement is a note, never a live-routing waiver).
+        {
+            let judge_assessment = self.judge_assessment_snapshot()?;
+            let effective_config = self.applied_policy_config(config)?;
+            let check_at = now();
+            let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+            let mut stmt = self.db.prepare(&format!(
+                "SELECT o.id, o.kind, o.work_key, {strict_epoch}, o.updated_at
+                 FROM operations o
+                 WHERE o.state='unknown' AND o.job_id IS NULL AND o.txid IS NULL"
+            ))?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<u64>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (op_id, kind, work_key, op_epoch, updated_at) = row?;
+                if !self.is_historical_unbound_unknown_op(
+                    effective_config.as_ref(),
+                    op_id,
+                    &kind,
+                    &work_key,
+                    op_epoch,
+                    updated_at,
+                    latest_epoch,
+                    &judge_assessment,
+                    check_at,
+                )? {
+                    return Ok(true);
+                }
+            }
         }
         // Reusable payloadless attempts use the canonical model retry assessment.
         let mut statement = self.db.prepare(
@@ -967,13 +1436,20 @@ impl Store {
         self.continuity()
     }
 
-    fn routing_status(&self, config: &Config) -> Result<Value> {
+    /// O(1) routing equality check comparing only the recorded routing profile against
+    /// `config.network.api` without running `routing_busy` or enumerating operations.
+    pub(crate) fn routing_matches_config(&self, config: &Config) -> Result<bool> {
         let profile = self.routing_profile()?;
         let configured = serde_json::to_string(&config.network.api)?;
-        let matches = profile.as_deref().map_or(
+        Ok(profile.as_deref().map_or(
             digest(&configured) == crate::endpoints::LEGACY_API_FINGERPRINT,
             |profile| profile == configured,
-        );
+        ))
+    }
+
+    pub(crate) fn routing_status(&self, config: &Config) -> Result<Value> {
+        let profile = self.routing_profile()?;
+        let matches = self.routing_matches_config(config)?;
         Ok(json!({
             "matches_config":matches,
             "change_allowed_when_stopped":matches || !self.routing_busy(config)?,
@@ -1498,11 +1974,12 @@ impl Store {
                         )?;
                     } else if decision.accounting.exempt > 0 {
                         // Legacy bounded admissions retain their original representation.
+                        let historical_answers = historical_answers_sql();
                         tx.execute(
                             &format!(
                                 "INSERT INTO risk_historical_answers
                              SELECT (SELECT dispatch_sequence FROM authority WHERE singleton=1),
-                                operation_id,accepted_answer_id FROM ({HISTORICAL_ANSWERS})
+                                operation_id,accepted_answer_id FROM ({historical_answers})
                              WHERE operation_id!=?1 ORDER BY operation_id LIMIT ?2"
                             ),
                             params![op.id, decision.accounting.exempt],
@@ -1656,6 +2133,19 @@ impl Store {
         Ok(())
     }
 
+    /// Extract `solver.epoch` from the raw stored `operations.request` TEXT using the canonical
+    /// strict decoder (matching all SQLite queries identically on duplicate/invalid keys).
+    #[cfg(test)]
+    pub(crate) fn operation_strict_solver_epoch(&self, id: i64) -> Result<Option<u64>> {
+        let raw: Option<String> = self
+            .db
+            .query_row("SELECT request FROM operations WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(raw.as_deref().and_then(parse_strict_solver_epoch))
+    }
+
     pub(crate) fn operation(&self, id: i64) -> Result<Option<Operation>> {
         let row = self
             .db
@@ -1682,6 +2172,7 @@ impl Store {
             )
             .optional()?;
         row.map(|r| {
+            let strict_epoch = parse_strict_solver_epoch(&r.4);
             Ok(Operation {
                 id: r.0,
                 kind: match r.1.as_str() {
@@ -1697,6 +2188,7 @@ impl Store {
                 persisted_binding_revision: std::cell::Cell::new(r.11),
                 state: r.3,
                 request: serde_json::from_str(&r.4)?,
+                strict_epoch,
                 result: r.5.map(|s| serde_json::from_str(&s)).transpose()?,
                 payload: r.6.map(|s| serde_json::from_str(&s)).transpose()?,
                 job_id: r.7,
@@ -1752,8 +2244,9 @@ impl Store {
     /// Append only changed direct witnesses. A NULL witness revokes eligibility.
     /// Called inside the dispatch transaction; captured revisions are immutable.
     fn capture_historical_revision(db: &Connection) -> Result<i64> {
+        let historical_answers = historical_answers_sql();
         db.execute(&format!(
-            "WITH eligible AS MATERIALIZED ({HISTORICAL_ANSWERS}),
+            "WITH eligible AS MATERIALIZED ({historical_answers}),
              latest AS MATERIALIZED (
                 SELECT e.* FROM historical_answer_accounting_events e
                 WHERE NOT EXISTS(SELECT 1 FROM historical_answer_accounting_events newer
@@ -1954,6 +2447,53 @@ impl Store {
         Ok(self.answer_retry_blocker(config, original)?.is_none())
     }
 
+    fn answer_retry_permanent_policy_blocker(
+        db: &Connection,
+        config: &Config,
+        epoch: u64,
+        reusing: Option<i64>,
+    ) -> Result<Option<&'static str>> {
+        if config.participation(LaneId::Answer).mode == ParticipationMode::Strict {
+            return Ok(Some("account_uncertainty"));
+        }
+        if !config
+            .capabilities
+            .answer
+            .participation
+            .retry_uncertain_answers
+        {
+            return Ok(Some("uncertain_retry_disabled"));
+        }
+        if config.mode(LaneId::Answer) != Mode::Active {
+            return Ok(Some("capability_not_active"));
+        }
+        if Self::answer_job_expiry_conflict_in(db, epoch)? {
+            return Ok(Some(crate::protocol::BOUND_JOB_EXPIRY_CONFLICT));
+        }
+        let (attempts, accepted): (u32, bool) = db.query_row(
+            "SELECT COUNT(CASE WHEN o.id!=COALESCE(?2,-1) THEN 1 END),
+            COALESCE(MAX(o.txid IS NOT NULL OR o.state IN ('included_pending','confirmed','final')),0)
+            FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
+            WHERE o.kind='answer' AND o.work_key>=?1 AND o.work_key<?3
+            AND (e.dispatch_sequence IS NOT NULL OR o.job_id IS NOT NULL OR o.state IN ('dispatching','queued','unknown','included_pending','confirmed','final','refused'))",
+            params![format!("{epoch}:"), reusing, format!("{epoch};")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if accepted {
+            return Ok(Some("answer_already_accepted"));
+        }
+        if attempts
+            >= config
+                .capabilities
+                .answer
+                .participation
+                .max_answer_attempts_per_epoch
+        {
+            return Ok(Some("answer_attempt_budget_exhausted"));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn answer_retry_allowed_at(
         &self,
         config: &Config,
@@ -1979,9 +2519,7 @@ impl Store {
         original: &Operation,
         cutoff: AdmissionCutoff,
     ) -> Result<Option<(&'static str, Option<i64>)>> {
-        let epoch = original.request["solver"]["epoch"]
-            .as_u64()
-            .context("answer epoch missing")?;
+        let epoch = original.strict_epoch.context("answer epoch missing")?;
         if let Some(blocker) = Self::answer_retry_policy_blocker(&self.db, config, epoch, None)? {
             return Ok(Some((blocker, None)));
         }
@@ -2019,33 +2557,7 @@ impl Store {
         })? {
             return Ok(Some("admission_paused"));
         }
-        if config.mode(LaneId::Answer) != Mode::Active {
-            return Ok(Some("capability_not_active"));
-        }
-        if Self::answer_job_expiry_conflict_in(db, epoch)? {
-            return Ok(Some(crate::protocol::BOUND_JOB_EXPIRY_CONFLICT));
-        }
-        let (attempts,accepted): (u32,bool) = db.query_row(
-            "SELECT COUNT(CASE WHEN o.id!=COALESCE(?2,-1) THEN 1 END),
-            COALESCE(MAX(o.txid IS NOT NULL OR o.state IN ('included_pending','confirmed','final')),0)
-            FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
-            WHERE o.kind='answer' AND o.work_key>=?1 AND o.work_key<?3
-            AND (e.dispatch_sequence IS NOT NULL OR o.job_id IS NOT NULL OR o.state IN ('dispatching','queued','unknown','included_pending','confirmed','final','refused'))",
-            params![format!("{epoch}:"),reusing,format!("{epoch};")], |r| Ok((r.get(0)?,r.get(1)?)),
-        )?;
-        if accepted {
-            return Ok(Some("answer_already_accepted"));
-        }
-        if attempts
-            >= config
-                .capabilities
-                .answer
-                .participation
-                .max_answer_attempts_per_epoch
-        {
-            return Ok(Some("answer_attempt_budget_exhausted"));
-        }
-        Ok(None)
+        Self::answer_retry_permanent_policy_blocker(db, config, epoch, reusing)
     }
 
     #[cfg(test)]
@@ -2503,6 +3015,7 @@ impl Store {
             &json!({
             "source":"validated_assignment_inventory","observed_at":now(),"valid_until":now()+60,
             "completeness":if inventory_complete{"complete"}else{"bounded_partial"},
+            "negative_proof":if inventory_complete && !eligible { json!("single_page_request_start") } else { Value::Null },
             "observed_opportunities":observed_count,"eligible_candidates":u64::from(eligible),
             "locally_judgeable":eligible,"assessment_reason":null,
             "assessment_creates_model_work":false,"outcome":"unobserved"}),

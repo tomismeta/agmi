@@ -46,6 +46,7 @@ impl HostAccess {
                 reconciliation_pass: Default::default(),
                 identity: None,
                 permit: None,
+                challenge_auth_denied: false,
                 effect: None,
                 once: None,
                 identity_nonblocking: false,
@@ -64,13 +65,19 @@ impl HostContext {
         *self.stop.borrow()
     }
 
-    pub(in crate::runtime) fn active(&self, kind: LaneId) -> Result<bool> {
+    /// True when the controller owns live participation authority for `kind`, even while a
+    /// graceful stop signal is draining already-completed work. Use `active()` before
+    /// starting any new work or model/effect dispatch.
+    pub(in crate::runtime) fn can_persist_completed(&self, kind: LaneId) -> Result<bool> {
         Ok(self.controller
-            && !self.stopping()
             && !self.reload_blocked
             && self.config.mode(kind) == Mode::Active
             && !self.store.control()?.paused
             && !self.store.lane_control(kind)?.paused)
+    }
+
+    pub(in crate::runtime) fn active(&self, kind: LaneId) -> Result<bool> {
+        Ok(!self.stopping() && self.can_persist_completed(kind)?)
     }
 
     pub(in crate::runtime) fn heartbeat(&self) -> Result<()> {
@@ -642,7 +649,6 @@ impl HostAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::runtime) enum FreshTarget {
     Pending,
-    PendingSlot,
     Prepared,
 }
 

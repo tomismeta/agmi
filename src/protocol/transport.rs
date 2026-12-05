@@ -824,4 +824,134 @@ mod authority_tests {
             Outcome::Completed
         );
     }
+
+    #[tokio::test]
+    async fn idempotent_get_retries_once_on_stale_pooled_socket_but_mine_never_retries() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let mut protocol = Protocol::new(&config).unwrap();
+        protocol.key = Some(reqwest::header::HeaderValue::from_static("pk_fixture"));
+        protocol.address = "configured-account".into();
+
+        // 1. Prime keep-alive pool with one successful GET /challenge, then drop the pooled
+        //    connection immediately when the second GET arrives (simulating idle NAT/CDN close)
+        //    and answer the transparent retry on a fresh socket.
+        let challenge_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&challenge_hits);
+        let server = tokio::spawn(async move {
+            // Connection 1: serve request 1 (keep-alive), then close abruptly on request 2.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            receive_headers(&mut s1).await;
+            hits.fetch_add(1, Ordering::SeqCst);
+            let body =
+                r#"{"epoch":1,"words":["burn"],"min_chars":4,"max_chars":100,"answered":false}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // Read request 2 on the same socket and drop without replying (stale keep-alive EOF).
+            receive_headers(&mut s1).await;
+            hits.fetch_add(1, Ordering::SeqCst);
+            drop(s1);
+
+            // Connection 2 (retry): succeed.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            receive_headers(&mut s2).await;
+            hits.fetch_add(1, Ordering::SeqCst);
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // Connection 3 (Endpoint::Mine effectful GET): drop abruptly; MUST NOT retry.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            receive_headers(&mut s3).await;
+            hits.fetch_add(1, Ordering::SeqCst);
+            drop(s3);
+
+            // Confirm no retry connection arrives for Mine.
+            let extra = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+            assert!(
+                extra.is_err(),
+                "effectful GET /mine must never auto-retry on socket drop"
+            );
+        });
+
+        let meta = |id: &str| RequestMeta {
+            request_id: id.into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Answer),
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+        let r1 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                meta("c1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.response.status, 200);
+
+        let r2 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                meta("c2"),
+            )
+            .await
+            .expect(
+                "idempotent GET /challenge should transparently retry once on stale socket drop",
+            );
+        assert_eq!(r2.response.status, 200);
+        assert_eq!(challenge_hits.load(Ordering::SeqCst), 3);
+
+        // Now test Endpoint::Mine (effectful GET): must fail immediately with zero retry.
+        let mine_meta = RequestMeta {
+            request_id: "m1".into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Mine),
+            operation_id: Some("mine-1".into()),
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: Some(1),
+        };
+        let mine_res = protocol
+            .prepare_submission(
+                LaneId::Mine,
+                &serde_json::json!({}),
+                EffectDeadline::seconds(3).unwrap(),
+                mine_meta,
+            )
+            .unwrap()
+            .await;
+        assert!(
+            mine_res.is_err(),
+            "dropped Mine socket must error without retry"
+        );
+        server.await.unwrap();
+        assert_eq!(challenge_hits.load(Ordering::SeqCst), 4);
+    }
 }

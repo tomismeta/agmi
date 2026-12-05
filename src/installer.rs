@@ -182,16 +182,20 @@ pub(crate) fn with_advisory_owner<T>(work: impl FnOnce() -> Result<T>) -> Result
     }
 }
 
-pub(crate) fn pending_update_target(config_path: &Path) -> Result<Option<String>> {
+pub(crate) fn pending_update_state(config_path: &Path) -> Result<Option<(String, bool)>> {
     #[cfg(unix)]
     {
-        native::pending_update_target(config_path)
+        native::pending_update_state(config_path)
     }
     #[cfg(not(unix))]
     {
         let _ = config_path;
         Ok(None)
     }
+}
+
+pub(crate) fn pending_update_target(config_path: &Path) -> Result<Option<String>> {
+    Ok(pending_update_state(config_path)?.map(|(target, _)| target))
 }
 
 #[cfg(unix)]
@@ -315,6 +319,27 @@ pub(crate) fn run(arguments: &[String], dry_run: bool) -> Result<Value> {
     }
     #[cfg(not(unix))]
     Err(installer_preflight_error("unsupported_platform"))
+}
+
+pub(crate) fn releases_list() -> Result<Value> {
+    #[cfg(unix)]
+    {
+        native::releases_list()
+    }
+    #[cfg(not(unix))]
+    Err(installer_preflight_error("unsupported_platform"))
+}
+
+pub(crate) fn releases_prune(keep: usize, dry_run: bool) -> Result<Value> {
+    #[cfg(unix)]
+    {
+        native::releases_prune(keep, dry_run)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (keep, dry_run);
+        Err(installer_preflight_error("unsupported_platform"))
+    }
 }
 
 #[cfg(unix)]

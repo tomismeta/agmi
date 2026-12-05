@@ -32,7 +32,7 @@ mod io;
 mod model;
 #[path = "ports.rs"]
 mod ports;
-pub(super) use answerloop::{AnswerLoopSlot, PendingLoopKey, PendingLoopRef};
+pub(super) use answerloop::{AnswerLoopSlot, PendingLoopKey};
 pub(super) use coordinator::ReadyEffect;
 use coordinator::{EffectInFlight, IdentityPermit, IdentityRead};
 pub(super) use driver::FreshTarget;
@@ -68,6 +68,71 @@ pub fn recovery_authorize(config: &Config, epoch: u64, kind: LaneId) -> Result<V
     store.authorize(config, epoch, kind)
 }
 
+pub fn recovery_ack(config: &Config, operation: i64) -> Result<Value> {
+    // Acquire exclusive ownership + admission gate via existing-only lock files and
+    // verifying matching recorded routing without ever calling `bind_routing()`.
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_matching_routing(config)?;
+    store.acknowledge_uncertain_operation(operation)
+}
+
+pub fn preselect_recovery_ack_batch(
+    config: &Config,
+    lane: Option<LaneId>,
+    older_than_seconds: Option<u64>,
+) -> Result<crate::store::BulkAckPlan> {
+    Store::preselect_historical_ack_plan_for_config(config, lane, older_than_seconds)
+}
+
+pub fn apply_recovery_ack_batch(
+    config: &Config,
+    lane: Option<LaneId>,
+    older_than_seconds: Option<u64>,
+    plan: crate::store::BulkAckPlan,
+) -> Result<Value> {
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_matching_routing(config)?;
+    store.acknowledge_historical_batch_with_plan(config, lane, older_than_seconds, plan)
+}
+
+pub fn recovery_ack_batch(
+    config: &Config,
+    lane: Option<LaneId>,
+    older_than_seconds: Option<u64>,
+    dry_run: bool,
+) -> Result<Value> {
+    if dry_run {
+        let existing = Store::read_only(config)?.context("journal not initialized")?;
+        return existing.preview_acknowledge_historical_batch(config, lane, older_than_seconds);
+    }
+    let plan = preselect_recovery_ack_batch(config, lane, older_than_seconds)?;
+    apply_recovery_ack_batch(config, lane, older_than_seconds, plan)
+}
+
+pub fn recovery_triage(config: &Config) -> Result<Value> {
+    recovery_triage_filtered(config, crate::store::TriageFilter::default())
+}
+
+pub fn recovery_triage_filtered(
+    config: &Config,
+    filter: crate::store::TriageFilter,
+) -> Result<Value> {
+    match Store::read_only(config)? {
+        Some(store) => store.uncertainty_triage_filtered(config, filter),
+        None => Ok(json!({
+            "checked_at": now(),
+            "latest_observed_epoch": null,
+            "total_unresolved": 0,
+            "replay_authorized": false,
+            "filters": {
+                "lane": filter.lane.map(|l| l.as_str()),
+                "epoch": filter.epoch,
+                "unacknowledged": filter.unacknowledged,
+            },
+            "buckets": {},
+            "note": "Journal not initialized."
+        })),
+    }
+}
+
 pub async fn recovery_resolve(
     config_path: &Path,
     operation: i64,
@@ -85,7 +150,11 @@ pub async fn recovery_resolve(
         store.recover()?;
     }
     let op = store.operation(operation)?.context("operation not found")?;
-    if !matches!(op.state.as_str(), "unknown" | "queued" | "included_pending") {
+    let initial_state = op.state.clone();
+    if !matches!(
+        op.state.as_str(),
+        "unknown" | "queued" | "included_pending" | "confirmed"
+    ) {
         bail!("operation has no unresolved wallet effect");
     }
     if let Some(candidate) = job_id {
@@ -198,7 +267,7 @@ pub async fn recovery_resolve(
     let resolved = !matches!(
         op.state.as_str(),
         "unknown" | "queued" | "included_pending" | "dispatching"
-    );
+    ) && (initial_state != "confirmed" || op.state != "confirmed");
     Ok(
         json!({"operation_id":op.id,"state":op.state,"resolved":resolved,
         "network_requests_reset":false,"evidence":"authenticated_bound_request","finality":"node_reported_only"}),
@@ -240,9 +309,38 @@ pub fn operations_list(
     before: Option<i64>,
     limit: usize,
 ) -> Result<Value> {
-    crate::store::validate_page(before, limit)?;
+    operations_list_filtered(config, kind, state, None, before, limit)
+}
+
+pub fn operations_list_filtered(
+    config: &Config,
+    kind: Option<LaneId>,
+    state: Option<&str>,
+    epoch: Option<u64>,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<Value> {
+    operations_list_query(
+        config,
+        crate::store::OperationsFilter {
+            kind,
+            state,
+            epoch,
+            since: None,
+            unacknowledged: false,
+            before,
+            limit,
+        },
+    )
+}
+
+pub fn operations_list_query(
+    config: &Config,
+    filter: crate::store::OperationsFilter<'_>,
+) -> Result<Value> {
+    crate::store::validate_page(filter.before, filter.limit)?;
     match Store::read_only(config)? {
-        Some(store) => store.operations_list(config, kind, state, before, limit),
+        Some(store) => store.operations_list_query(config, filter),
         None => Ok(json!({"operations":[],"next_before":null})),
     }
 }
@@ -391,6 +489,7 @@ pub(super) struct HostContext {
     reconciliation_pass: crate::store::ReconciliationPass,
     identity: Option<IdentityRead>,
     permit: Option<IdentityPermit>,
+    challenge_auth_denied: bool,
     effect: Option<EffectInFlight>,
     once: Option<OncePlan>,
     identity_nonblocking: bool,

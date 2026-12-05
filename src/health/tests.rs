@@ -77,7 +77,7 @@ pub(super) fn fixture() -> (Config, Options, Value) {
     }
     status["work"]["answer"]["phase"] = json!("answered");
     status["work"]["judge"]["assessment"] = json!({"observed_at":10000,"valid_until":10060,
-        "observed_opportunities":0,"completeness":"complete","locally_judgeable":false});
+        "observed_opportunities":0,"completeness":"complete","negative_proof":"single_page_request_start","locally_judgeable":false});
     status["work"]["mine"]["phase"] = json!("completed");
     status["work"]["mine"]["operation_epoch"] = json!(7);
     (config, Options::default(), status)

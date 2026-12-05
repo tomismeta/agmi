@@ -21,13 +21,14 @@ mod mine;
 mod registry;
 mod services;
 use host::{
-    AnswerLoopSlot, AnswerModelSlot, GradeModelSlot, PendingLoopKey, PendingLoopRef, ReadFlight,
-    ReadyEffect,
+    AnswerLoopSlot, AnswerModelSlot, GradeModelSlot, PendingLoopKey, ReadFlight, ReadyEffect,
 };
 pub use host::{
-    build_info, events, operations_list, pause, reads, recover_model, recovery_adopt,
-    recovery_authorize, recovery_grants, recovery_inspect, recovery_resolve, recovery_revoke,
-    resume, run, status,
+    apply_recovery_ack_batch, build_info, events, operations_list, operations_list_filtered,
+    operations_list_query, pause, preselect_recovery_ack_batch, reads, recover_model, recovery_ack,
+    recovery_ack_batch, recovery_adopt, recovery_authorize, recovery_grants, recovery_inspect,
+    recovery_resolve, recovery_revoke, recovery_triage, recovery_triage_filtered, resume, run,
+    status,
 };
 pub(crate) use host::{restore_update_pause, status_evidence};
 use registry::NativeLanes;

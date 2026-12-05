@@ -1371,3 +1371,106 @@ fn contradictory_identifiers_remain_private_untrusted_leads() {
     ));
     assert!(malformed.job_id.is_none() && malformed.transaction_ids.is_empty());
 }
+
+#[test]
+fn parse_challenge_enforces_shared_answer_max_chars_ceiling() {
+    let ok_body = json!({
+        "epoch": 42,
+        "words": ["burn"],
+        "answered": false,
+        "min_chars": 10,
+        "max_chars": MAX_CHALLENGE_ANSWER_CHARS,
+    });
+    let parsed = parse_challenge(&response(200, ok_body)).expect("10_000 max_chars must succeed");
+    assert_eq!(parsed.max_chars, MAX_CHALLENGE_ANSWER_CHARS);
+
+    let too_large = json!({
+        "epoch": 42,
+        "words": ["burn"],
+        "answered": false,
+        "min_chars": 10,
+        "max_chars": MAX_CHALLENGE_ANSWER_CHARS + 1,
+    });
+    assert!(
+        parse_challenge(&response(200, too_large)).is_err(),
+        "max_chars above MAX_CHALLENGE_ANSWER_CHARS (10_000) must fail closed at challenge validation"
+    );
+
+    // B6: Wire word length ceiling matches solver's UTF-8 byte ceiling (128 bytes):
+    // 64 × 'é' (128 UTF-8 bytes) passes; 65 × 'é' (130 UTF-8 bytes) fails closed!
+    let ok_utf8_word = "é".repeat(64);
+    assert_eq!(ok_utf8_word.len(), MAX_CHALLENGE_WORD_BYTES);
+    let ok_word_body = json!({
+        "epoch": 42,
+        "words": [ok_utf8_word],
+        "answered": false,
+        "min_chars": 10,
+        "max_chars": 600,
+    });
+    assert!(parse_challenge(&response(200, ok_word_body)).is_ok());
+    let too_many_bytes_word = "é".repeat(65);
+    assert!(too_many_bytes_word.len() > MAX_CHALLENGE_WORD_BYTES);
+    let bad_word_body = json!({
+        "epoch": 42,
+        "words": [too_many_bytes_word],
+        "answered": false,
+        "min_chars": 10,
+        "max_chars": 600,
+    });
+    assert!(
+        parse_challenge(&response(200, bad_word_body)).is_err(),
+        "B6: word exceeding MAX_CHALLENGE_WORD_BYTES (128 UTF-8 bytes) must fail closed at wire validation"
+    );
+
+    // B2 / M4: A 16,384-scalar maximally JSON-escaped candidate (`\u0001` -> 6 bytes each =
+    // 98,304 bytes!) + 16 × 2,048 4-byte emoji priors MUST be budgeted against remaining
+    // GradeTask capacity so constructing an actual `GradeTask::new(...)` SUCCEEDS within 128 KiB!
+    let escaped_candidate = format!("a{}", "\u{0001}".repeat(16_383));
+    assert_eq!(escaped_candidate.chars().count(), 16_384);
+    assert!(serde_json::to_string(&escaped_candidate).unwrap().len() >= 98_000);
+    let huge_emoji_answer = "😀".repeat(2_048);
+    assert_eq!(huge_emoji_answer.len(), 8_192);
+    let priors: Vec<Value> = (1..=16_u64)
+        .map(|i| {
+            json!({
+                "answer_txid": format!("{:064x}", 0xe000 + i),
+                "epoch": i,
+                "from": "poa1author",
+                "answer_text": huge_emoji_answer,
+                "seed_words": ["burn"],
+            })
+        })
+        .collect();
+    let assign_row = json!({
+        "answer_txid": txid(),
+        "answer_epoch": 50,
+        "from": "poa1author",
+        "answer": escaped_candidate,
+        "words": ["burn", "state", "journal"],
+        "author_prior": priors,
+    });
+    let parsed_assign =
+        parse_assignment(&assign_row).expect("B2: huge escaped candidate + priors must parse");
+    assert_eq!(
+        parsed_assign.author_prior.coverage,
+        EvidenceCoverage::Truncated,
+        "B2: remaining-capacity-budgeted author_prior must mark coverage Truncated"
+    );
+    let grade_task = crate::solver::contract::GradeTask::new(crate::solver::SolverRequest {
+        id: "grade-b2-max-escape".into(),
+        kind: LaneId::Judge,
+        epoch: parsed_assign.epoch,
+        words: parsed_assign.words.clone(),
+        min_chars: 0,
+        max_chars: 0,
+        assignment: Some(parsed_assign.id.clone()),
+        candidate: Some(parsed_assign.answer.clone()),
+        history: Vec::new(),
+        guidance: String::new(),
+        core_guidance: "Grade strictly.".into(),
+        author_history: Some(parsed_assign.author_prior.clone()),
+        candidate_author: parsed_assign.author.clone(),
+    })
+    .expect("B2: constructed GradeTask MUST fit within solver's 128 KiB MAX_TASK_INPUT ceiling");
+    assert_eq!(grade_task.request().epoch, 50);
+}

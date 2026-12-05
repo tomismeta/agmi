@@ -295,9 +295,28 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
         | "identity_verification_backoff"
         | "identity_verification_unavailable" => &["init", "--help"],
         "invalid_release_digest" => &["install", "--help"],
+        "releases_update_in_progress"
+        | "releases_installer_busy"
+        | "releases_references_unverifiable"
+        | "releases_process_scan_unavailable" => &["releases", "list"],
+        "update_deferred_active_answerloop" => &["status"],
         _ => &["health"],
     };
-    let mut value = json!({"code":code,"message":message,"details":{},"next_actions":[action(config, command, false)]});
+    let action_config = if matches!(
+        code,
+        "releases_update_in_progress"
+            | "releases_installer_busy"
+            | "releases_references_unverifiable"
+            | "releases_process_scan_unavailable"
+    ) {
+        None
+    } else {
+        config
+    };
+    let mut value = json!({"code":code,"message":message,"details":{},"next_actions":[action(action_config, command, false)]});
+    if let Some(details) = agmi::lifecycle::update_deferral_details(error) {
+        value["details"] = details;
+    }
     if let Some(details) = agmi::admin::revision_conflict_details(error) {
         if details["refresh"] == "guidance"
             && let (Some(kind @ ("answer" | "judge")), Some(layer @ ("core" | "user"))) =
@@ -514,6 +533,9 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
             "api_routing_mismatch" => Some("Restore the bound network.api profile shown by status. Routing changes require a stopped controller and no unresolved or reusable work; never erase evidence to bypass this boundary."),
             "model_execution_unresolved" => Some("Retained model uncertainty is risk evidence, not necessarily a current blocker. Inspect the affected lane before considering stopped-writer recover-model; never reset an unresolved network request."),
             "background_remote_work_retained" => Some("Retained remote outcomes remain risk and reconciliation evidence, not a current participation dependency. Background follow-up does not authorize replay, clear uncertainty or require increasing budgets."),
+            "historical_outcome_uncertain" => Some("Historical uncertain operations from older closed epochs remain immutable in the ledger. Review with `agmi recover inspect --operation <id>` and acknowledge with `agmi recover ack --operation <id>` if triaged; acknowledgement never mutates state or permits replay."),
+            "acknowledged_historical_uncertainty" => Some("Operator-acknowledged historical uncertain operations remain immutable in the ledger without permitting replay."),
+            "settlement_window_closed" => Some("Confirmed transactions from closed epochs past the checkpoint settlement window stop indefinite receipt polling while remaining honestly recorded as 'confirmed' (never fabricated as 'final')."),
             "no_active_capabilities" => Some("Review model authentication, routes, guidance and desired capability modes before explicitly changing configuration."),
             _ => None,
         };
@@ -872,7 +894,10 @@ pub(crate) fn release_actions(data: &Value) -> Value {
 }
 
 mod human;
-pub(crate) use human::{human, human_error};
+pub(crate) mod ui;
+pub(crate) use human::{
+    format_verbose_human, human, human_error, render_human, sanitize_for_human,
+};
 
 #[cfg(test)]
 mod tests;

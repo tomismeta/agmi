@@ -40,8 +40,9 @@ shutdown_seconds = 30
 # Shared account identity reads, not another lane's discovery policy.
 [identity]
 read_http_seconds = 120
-retry_seconds = 180
-backoff_max_seconds = 900
+# permit_ttl_seconds = 300 # Optional in-memory verified identity permit TTL (defaults to 300s).
+retry_seconds = 30
+backoff_max_seconds = 120
 jitter_seconds = 30
 
 # Each lane owns its mode and policy. Off stops new participation, not safety

@@ -411,7 +411,118 @@ fn verify_active_candidate_slot_in(
     Ok(stage)
 }
 
+fn clear_pending_evidence_in(
+    tx: &Connection,
+    operation_id: i64,
+    model_deadline: Option<i64>,
+    evidence_json: Option<&str>,
+    at: i64,
+) -> Result<()> {
+    let policy_raw: Option<String> = tx
+        .query_row(
+            "SELECT policy FROM operation_evidence WHERE operation_id=?1",
+            [operation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let updated_policy = match policy_raw {
+        Some(raw) => {
+            let mut policy: Value = serde_json::from_str(&raw)?;
+            if let Some(obj) = policy.as_object_mut() {
+                obj.remove("pending_execution_deadline");
+            }
+            Some(serde_json::to_string(&policy)?)
+        }
+        None => None,
+    };
+    match (model_deadline, updated_policy) {
+        (Some(deadline), Some(policy)) => {
+            tx.execute(
+                "UPDATE operation_evidence SET model_deadline=?2,evidence=?3,observed_at=?4,policy=?5
+                 WHERE operation_id=?1",
+                params![operation_id, deadline, evidence_json, at, policy],
+            )?;
+        }
+        (None, Some(policy)) => {
+            tx.execute(
+                "UPDATE operation_evidence SET evidence=?2,observed_at=?3,policy=?4
+                 WHERE operation_id=?1",
+                params![operation_id, evidence_json, at, policy],
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveAnswerLoopSummary {
+    pub operation_id: i64,
+    pub epoch: Option<u64>,
+    pub run_deadline_at: Option<i64>,
+}
+
 impl Store {
+    /// Return strictly numeric metadata for the active `loop_active` AnswerLoop operation,
+    /// if any. Read-only and payload-free.
+    pub(crate) fn active_answerloop_operation_summary(
+        &self,
+    ) -> Result<Option<ActiveAnswerLoopSummary>> {
+        let has_run_table = self.has_table("answerloop_run")?;
+        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        if has_run_table {
+            Ok(self
+                .db
+                .query_row(
+                    &format!(
+                        "SELECT o.id,
+                                COALESCE(r.epoch, {strict_epoch}),
+                                r.run_deadline_at
+                         FROM operations o
+                         LEFT JOIN answerloop_run r ON r.operation_id = o.id
+                         WHERE o.state = 'loop_active'
+                         ORDER BY o.id DESC
+                         LIMIT 1"
+                    ),
+                    [],
+                    |row| {
+                        let id: i64 = row.get(0)?;
+                        let epoch: Option<i64> = row.get(1)?;
+                        let deadline: Option<i64> = row.get(2)?;
+                        Ok(ActiveAnswerLoopSummary {
+                            operation_id: id,
+                            epoch: epoch.and_then(|e| u64::try_from(e).ok()),
+                            run_deadline_at: deadline,
+                        })
+                    },
+                )
+                .optional()?)
+        } else {
+            Ok(self
+                .db
+                .query_row(
+                    &format!(
+                        "SELECT o.id, {strict_epoch}
+                         FROM operations o
+                         WHERE o.state = 'loop_active'
+                         ORDER BY o.id DESC
+                         LIMIT 1"
+                    ),
+                    [],
+                    |row| {
+                        let id: i64 = row.get(0)?;
+                        let epoch: Option<i64> = row.get(1)?;
+                        Ok(ActiveAnswerLoopSummary {
+                            operation_id: id,
+                            epoch: epoch.and_then(|e| u64::try_from(e).ok()),
+                            run_deadline_at: None,
+                        })
+                    },
+                )
+                .optional()?)
+        }
+    }
+
     pub(crate) fn is_answerloop_operation_in(db: &Connection, operation_id: i64) -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM answerloop_run WHERE operation_id=?1)",
@@ -617,6 +728,7 @@ impl Store {
         Self::verify_answerloop_origin_in(&self.db, config, original_id, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_answerloop_preparation(
         &mut self,
         config: &Config,
@@ -624,6 +736,23 @@ impl Store {
         lane_guard: &LaneAdmissionGuard,
         stamp: &AdmissionStampSnapshot,
         draft: AnswerLoopRunDraft<'_>,
+    ) -> Result<Option<(Operation, OperationBinding)>> {
+        let horizon = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        self.begin_answerloop_preparation_with_deadlines(
+            config, account, lane_guard, stamp, draft, horizon, horizon,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_answerloop_preparation_with_deadlines(
+        &mut self,
+        config: &Config,
+        account: &AccountAdmissionGuard,
+        lane_guard: &LaneAdmissionGuard,
+        stamp: &AdmissionStampSnapshot,
+        draft: AnswerLoopRunDraft<'_>,
+        permit_admit_before: std::time::Instant,
+        observation_admit_before: std::time::Instant,
     ) -> Result<Option<(Operation, OperationBinding)>> {
         self.continuity()?;
         ensure!(
@@ -636,6 +765,10 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let enter_now = std::time::Instant::now();
+        if enter_now >= permit_admit_before || enter_now >= observation_admit_before {
+            return Ok(None);
+        }
         if !Self::validate_admission_in(&tx, config, account, lane_guard, stamp, None)? {
             return Ok(None);
         }
@@ -738,6 +871,13 @@ impl Store {
             insert_material_in(&tx, id, role, content, at, expires_at)?;
         }
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+        let commit_now = std::time::Instant::now();
+        if commit_now >= permit_admit_before
+            || commit_now >= observation_admit_before
+            || crate::lifecycle::update_drain_active(&config.state_dir)
+        {
+            return Ok(None);
+        }
         tx.commit()?;
         let op = self
             .operation(id)?
@@ -864,6 +1004,72 @@ impl Store {
         Ok(Some(slot_id))
     }
 
+    /// Record preflight completion (`awaiting_admission`) for a reserved AnswerLoop
+    /// slot so `status` and `health` distinguish pending launch admission from active
+    /// inference without a schema change.
+    pub(crate) fn capture_answerloop_slot_pending(
+        &mut self,
+        binding: &OperationBinding,
+        slot_id: i64,
+        pending_deadline_unix: i64,
+    ) -> Result<bool> {
+        self.continuity()?;
+        ensure!(
+            binding.lane_id == LaneId::Answer,
+            "answerloop pending capture requires answer lane"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::validate_operation_binding_in(&tx, binding)? {
+            return Ok(false);
+        }
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT o.state,e.policy FROM operations o
+                 JOIN operation_evidence e ON e.operation_id=o.id WHERE o.id=?1",
+                [binding.operation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((state, policy_raw)) = row else {
+            return Ok(false);
+        };
+        if state != "loop_active" {
+            return Ok(false);
+        }
+        let slot_row: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT execution,launch_at FROM answerloop_slot WHERE id=?1 AND operation_id=?2",
+                params![slot_id, binding.operation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if !matches!(slot_row, Some((ref exec, None)) if exec == "reserved") {
+            return Ok(false);
+        }
+        let mut policy: Value = serde_json::from_str(&policy_raw)?;
+        policy["pending_execution_deadline"] = json!(pending_deadline_unix);
+        let evidence = json!({
+            "stage": "model_preflight",
+            "execution": "not_started",
+            "state": "awaiting_admission",
+            "slot_id": slot_id,
+        });
+        tx.execute(
+            "UPDATE operation_evidence SET evidence=?2,observed_at=?3,policy=?4 WHERE operation_id=?1",
+            params![
+                binding.operation_id,
+                serde_json::to_string(&evidence)?,
+                now(),
+                serde_json::to_string(&policy)?,
+            ],
+        )?;
+        Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Guard-held launch admission mirroring `Store::admit_model_launch`.
     /// Callers MUST keep `account` and `lane_guard` held across this commit AND
     /// synchronous child process spawn.
@@ -961,9 +1167,12 @@ impl Store {
         if updated != 1 {
             return Ok(false);
         }
-        tx.execute(
-            "UPDATE operation_evidence SET model_deadline=?2,observed_at=?3 WHERE operation_id=?1",
-            params![binding.operation_id, effective_deadline, at],
+        clear_pending_evidence_in(
+            &tx,
+            binding.operation_id,
+            Some(effective_deadline),
+            Some("{\"stage\":\"model\",\"execution\":\"launch_admitted\"}"),
+            at,
         )?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
@@ -1222,12 +1431,10 @@ impl Store {
             ],
         )?;
 
-        // Restore inter-slot deadline to run_deadline_at so an expired slot
-        // deadline never triggers spurious model_work_overdue between slots.
-        tx.execute(
-            "UPDATE operation_evidence SET model_deadline=?2,observed_at=?3 WHERE operation_id=?1",
-            params![binding.operation_id, run_deadline_at, at],
-        )?;
+        // Restore inter-slot deadline to run_deadline_at and clear any pending
+        // preflight evidence so an expired slot deadline never triggers spurious
+        // model_work_overdue or stale awaiting_admission between slots.
+        clear_pending_evidence_in(&tx, binding.operation_id, Some(run_deadline_at), None, at)?;
 
         if retired_at.is_some() {
             // Late completion after hot-reload retirement: close the operation cleanly.
@@ -1461,6 +1668,7 @@ impl Store {
             op_updated == 1,
             "answerloop operation update affected unexpected row count"
         );
+        clear_pending_evidence_in(&tx, binding.operation_id, None, None, at)?;
         tx.execute(
             "INSERT INTO operation_timing(operation_id,retry_not_before,model_captured_at)
              VALUES (?1,0,?2)
@@ -1542,6 +1750,7 @@ impl Store {
              WHERE id=?1 AND state='loop_active'",
             params![binding.operation_id, target_state, next_at, at],
         )?;
+        clear_pending_evidence_in(&tx, binding.operation_id, None, None, at)?;
         tx.execute(
             "INSERT INTO events(at,code,kind,operation_id)
              VALUES (?1,'answerloop_closed_no_winner','answer',?2)",

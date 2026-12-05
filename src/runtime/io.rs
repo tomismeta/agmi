@@ -372,6 +372,21 @@ impl HostContext {
                         Some(hosted.response.status),
                         category,
                     )?;
+                    // M6: An explicit HTTP 401 credential denial on `/challenge` invalidates
+                    // the cached identity permit and suspends new mid-run AnswerLoop spend
+                    // until `/identity` re-verifies (distinct from 503/network outages).
+                    if hosted.response.status == 401
+                        && matches!(
+                            flight.key,
+                            ReadKey::Discovery {
+                                lane: LaneId::Answer | LaneId::Mine,
+                                ..
+                            }
+                        )
+                    {
+                        self.permit = None;
+                        self.challenge_auth_denied = true;
+                    }
                 }
                 Ok(Some(hosted.response))
             }
@@ -492,11 +507,11 @@ impl HostContext {
         if !self.observation_current(flight)? {
             return Ok(None);
         }
-        self.evaluate_read(&flight.key, parsed.is_some())?;
         let Some(challenge) = parsed else {
+            self.evaluate_read(&flight.key, false)?;
             return Ok(None);
         };
-        if !self.store.observe_lane(
+        let applied = self.store.observe_lane(
             kind,
             LaneObservationStamp {
                 authority_epoch: flight.authority_epoch,
@@ -515,7 +530,11 @@ impl HostContext {
                 .lane_stamp
                 .as_ref()
                 .context("lane observation admission stamp missing")?,
-        )? {
+        )?;
+        // M2: Valid JSON with a regressed epoch is NOT usable; apply conservative read
+        // backoff instead of resetting local backoff and spinning tight targeted GETs.
+        self.evaluate_read(&flight.key, applied)?;
+        if !applied {
             return Ok(None);
         }
         Ok(Some(challenge))

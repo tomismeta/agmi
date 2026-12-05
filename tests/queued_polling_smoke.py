@@ -581,9 +581,16 @@ SCENARIOS = {'fast_polling': fast_polling, 'retained_floor': retained_floor,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', type=pathlib.Path)
+    parser.add_argument('binary', nargs='?', type=pathlib.Path)
     parser.add_argument('--scenario', choices=['all', *SCENARIOS], default='all')
+    parser.add_argument('--list-scenarios', action='store_true')
     args = parser.parse_args()
+    if args.list_scenarios:
+        for name in SCENARIOS:
+            print(name)
+        return
+    if args.binary is None:
+        parser.error('the following arguments are required: binary')
     scenarios = SCENARIOS if args.scenario == 'all' else {args.scenario: SCENARIOS[args.scenario]}
     for name, scenario in scenarios.items():
         with tempfile.TemporaryDirectory(prefix='agmi-queued-polling-') as directory:

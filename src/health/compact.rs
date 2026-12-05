@@ -334,6 +334,7 @@ pub fn compact_diagnostics(data: &mut Value) {
             "attention_required",
             "initialized",
             "paused",
+            "reload_blocked",
             "controller_stopped",
             "hosted_identity_verified",
             "heartbeat_age_seconds",
@@ -504,6 +505,41 @@ pub fn compact_diagnostics(data: &mut Value) {
                 &mut truncated,
             );
         }
+    }
+    if source["linger"].is_object() {
+        out["linger"] = fields(
+            &source["linger"],
+            &["checked", "enabled", "note"],
+            &mut truncated,
+        );
+    }
+    if let Some(storms) = source["prelaunch_storms"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+    {
+        if storms.len() > 10 {
+            truncated = true;
+        }
+        out["prelaunch_storms"] = Value::Array(
+            storms
+                .iter()
+                .take(10)
+                .map(|row| {
+                    fields(
+                        row,
+                        &[
+                            "kind",
+                            "reason",
+                            "attempts",
+                            "first_at",
+                            "last_at",
+                            "window_seconds",
+                        ],
+                        &mut truncated,
+                    )
+                })
+                .collect(),
+        );
     }
     for name in [
         "pending_work",
@@ -693,6 +729,27 @@ pub fn compact_diagnostics(data: &mut Value) {
             ],
             &mut truncated,
         );
+        if source["work"][lane]["answerloop"].is_object() {
+            out["work"][lane]["answerloop"] = fields(
+                &source["work"][lane]["answerloop"],
+                &[
+                    "operation_id",
+                    "epoch",
+                    "status",
+                    "stop_reason",
+                    "slots_executed",
+                    "max_calls_per_run",
+                    "pitch_count",
+                    "max_sharpen_rounds",
+                    "current_stage",
+                    "current_slot_index",
+                    "has_incumbent",
+                    "run_deadline_at",
+                    "last_prelaunch_fault",
+                ],
+                &mut truncated,
+            );
+        }
         out["work"][lane]["retry"] = fields(
             &source["work"][lane]["retry"],
             &[
@@ -1013,12 +1070,22 @@ pub fn compact_diagnostics(data: &mut Value) {
         truncated = true;
         fits = within_budget(&out);
     }
-    for name in ["selected_image", "last_reported_build", "hosted_identity"] {
+    for name in [
+        "selected_image",
+        "last_reported_build",
+        "hosted_identity",
+        "prelaunch_storms",
+    ] {
         if fits {
             break;
         }
         if out[name].is_object() {
             out[name] = json!({});
+            omitted.push(name);
+            truncated = true;
+            fits = within_budget(&out);
+        } else if name == "prelaunch_storms" && out[name].is_array() {
+            out[name] = json!([]);
             omitted.push(name);
             truncated = true;
             fits = within_budget(&out);

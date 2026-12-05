@@ -167,7 +167,8 @@ fn validated_result(
     );
     match request {
         NativeRequest::Answer(task) => {
-            let artifact = validate_artifact(&output, task.request())?;
+            let artifact =
+                validate_answer_artifact(&output, task.request(), task.allow_prose_invalid())?;
             Ok(NativeArtifact::validated(
                 request,
                 SolverResult {

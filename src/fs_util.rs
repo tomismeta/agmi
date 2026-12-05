@@ -426,24 +426,81 @@ pub(crate) fn atomic_write_in_dir(
     Ok(())
 }
 
+/// Live handle to a newly published private file, retaining its open descriptor so the
+/// kernel cannot recycle its `(dev, ino)` across subsequent operations in the same batch.
+#[cfg(unix)]
+pub(crate) struct PublishedFile {
+    file: File,
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+impl PublishedFile {
+    /// Query the live kernel `(dev, ino)` directly from the retained open descriptor and
+    /// confirm it still matches creation identity.
+    pub(crate) fn live_identity(&self) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = self.file.metadata()?;
+        let live = (meta.dev(), meta.ino());
+        if live != self.identity {
+            return Err(io::Error::other("retained published file identity changed"));
+        }
+        Ok(live)
+    }
+}
+
+/// Typed outcome of `atomic_write_new_in_dir`, distinguishing failure before/during atomic
+/// rename (`NotCreated` — destination entry was NOT created) from a post-rename parent
+/// directory `fsync` error (`DirSyncFailed` — file IS installed, durability unconfirmed).
+#[cfg(unix)]
+pub(crate) enum AtomicWriteNewError {
+    NotCreated(io::Error),
+    DirSyncFailed {
+        published: PublishedFile,
+        source: io::Error,
+    },
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for AtomicWriteNewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCreated(err) => write!(f, "{err}"),
+            Self::DirSyncFailed { source, .. } => {
+                write!(
+                    f,
+                    "file installed but parent directory sync failed: {source}"
+                )
+            }
+        }
+    }
+}
+
 /// Atomically publish a new private 0600 file inside an already-pinned parent
 /// directory descriptor WITHOUT replacing any existing entry and WITHOUT creating
 /// a `nlink == 2` hardlink crash window (`renameat2(RENAME_NOREPLACE)` on Linux,
-/// `renameatx_np(RENAME_EXCL)` on macOS).
+/// `renameatx_np(RENAME_EXCL)` on macOS). Retains and returns the created file
+/// descriptor (`PublishedFile`) so callers can verify exact kernel object identity
+/// without any unlink+inode-reuse window.
 #[cfg(unix)]
 pub(crate) fn atomic_write_new_in_dir(
     dir_file: &File,
     file_name: &std::ffi::OsStr,
     bytes: &[u8],
     prefix: &str,
-) -> io::Result<()> {
+) -> Result<PublishedFile, AtomicWriteNewError> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
 
     let dir_fd = dir_file.as_raw_fd();
-    let target_c = CString::new(file_name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid filename"))?;
+    let target_c = CString::new(file_name.as_bytes()).map_err(|_| {
+        AtomicWriteNewError::NotCreated(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid filename",
+        ))
+    })?;
     let (tmp_c, mut file) = loop {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{prefix}-{}-{serial}.tmp", std::process::id());
@@ -463,7 +520,7 @@ pub(crate) fn atomic_write_new_in_dir(
         if err.kind() == io::ErrorKind::AlreadyExists {
             continue;
         }
-        return Err(err);
+        return Err(AtomicWriteNewError::NotCreated(err));
     };
     struct UnlinkAt<'a> {
         dir_fd: libc::c_int,
@@ -484,9 +541,11 @@ pub(crate) fn atomic_write_new_in_dir(
         name: &tmp_c,
         armed: true,
     };
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
+    file.write_all(bytes)
+        .map_err(AtomicWriteNewError::NotCreated)?;
+    file.sync_all().map_err(AtomicWriteNewError::NotCreated)?;
+    let created_meta = file.metadata().map_err(AtomicWriteNewError::NotCreated)?;
+    let created_identity = (created_meta.dev(), created_meta.ino());
     #[cfg(target_os = "linux")]
     let rc = unsafe {
         libc::syscall(
@@ -517,11 +576,17 @@ pub(crate) fn atomic_write_new_in_dir(
         linked as libc::c_long
     };
     if rc != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(AtomicWriteNewError::NotCreated(io::Error::last_os_error()));
     }
     guard.armed = false;
-    dir_file.sync_all()?;
-    Ok(())
+    let published = PublishedFile {
+        file,
+        identity: created_identity,
+    };
+    if let Err(source) = dir_file.sync_all() {
+        return Err(AtomicWriteNewError::DirSyncFailed { published, source });
+    }
+    Ok(published)
 }
 
 /// Atomically publish a new private 0600 file WITHOUT replacing any existing file.
@@ -542,7 +607,11 @@ pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8], prefix: &str) -> io::R
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(parent)?;
-        atomic_write_new_in_dir(&dir_file, file_name, bytes, prefix)
+        atomic_write_new_in_dir(&dir_file, file_name, bytes, prefix).map_err(|err| match err {
+            AtomicWriteNewError::NotCreated(e) => e,
+            AtomicWriteNewError::DirSyncFailed { source, .. } => source,
+        })?;
+        Ok(())
     }
     #[cfg(not(unix))]
     {

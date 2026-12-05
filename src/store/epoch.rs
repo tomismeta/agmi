@@ -1,6 +1,28 @@
 use super::*;
 use crate::protocol::reports::ReportInterest;
 
+pub(super) fn sanitize_public_stop_reason(raw: Option<&str>) -> Option<&'static str> {
+    let value = raw.filter(|s| !s.is_empty())?;
+    Some(match value {
+        "plan_completed" => "plan_completed",
+        "incumbent_kept_after_slot_unknown" => "incumbent_kept_after_slot_unknown",
+        "deadline_reached_with_incumbent" => "deadline_reached_with_incumbent",
+        "prelaunch_stopped_select" => "prelaunch_stopped_select",
+        "prelaunch_stopped_additional_pitches" => "prelaunch_stopped_additional_pitches",
+        "prelaunch_stopped_sharpen" => "prelaunch_stopped_sharpen",
+        "budget_headroom_exhausted" => "budget_headroom_exhausted",
+        "aborted_unknown" => "aborted_unknown",
+        "aborted_deadline" => "aborted_deadline",
+        "aborted_prelaunch" => "aborted_prelaunch",
+        "aborted_budget" => "aborted_budget",
+        "no_valid_candidate" => "no_valid_candidate",
+        "retired" => "retired",
+        "invalidated" => "invalidated",
+        "interrupted_recovery" => "interrupted_recovery",
+        _ => "unknown_reason",
+    })
+}
+
 impl Store {
     /// Bounded transaction interest; no account lock or transaction survives this call.
     pub(crate) fn epoch_interest(&self, account: &str) -> Result<ReportInterest> {
@@ -41,19 +63,21 @@ impl Store {
         private: bool,
     ) -> Result<Value> {
         let matches = serde_json::to_string(matches)?;
-        let mut statement = self.db.prepare("SELECT o.id,o.kind,o.state,o.txid,o.job_id,
-            CASE WHEN json_type(o.request,'$.solver.epoch')='integer' AND json_extract(o.request,'$.solver.epoch')>=0
-            THEN json_extract(o.request,'$.solver.epoch') ELSE NULL END,json_extract(o.request,'$.solver.kind'),
-            json_extract(o.request,'$.solver.assignment'),e.evidence,
+        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        let mut statement = self.db.prepare(&format!(
+            "SELECT o.id,o.kind,o.state,o.txid,o.job_id,
+            {strict_epoch},json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind'),
+            json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.assignment'),e.evidence,
             CASE WHEN ?6 THEN json_object('answer',json_extract(o.payload,'$.answer'),
-            'history',json_extract(o.request,'$.solver.history'),'author_history',json_extract(o.request,'$.solver.author_history'),
+            'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history'),
+            'author_history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.author_history'),
             'provider',json_extract(o.result,'$.provider'),'model',json_extract(o.result,'$.model')) ELSE NULL END
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
-            WHERE (?1 IS NULL OR o.id<?1) AND ((json_type(o.request,'$.solver.epoch')='integer'
-              AND json_extract(o.request,'$.solver.epoch')=?2 AND json_extract(o.request,'$.solver.kind')=o.kind)
+            WHERE (?1 IS NULL OR o.id<?1) AND (({strict_epoch}=?2 AND json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind')=o.kind)
               OR (?3=0 AND (lower(o.txid) IN (SELECT value FROM json_each(?4))
-                OR lower(json_extract(o.request,'$.solver.assignment')) IN (SELECT value FROM json_each(?4)))))
-            ORDER BY o.id DESC LIMIT ?5")?;
+                OR lower(json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.assignment')) IN (SELECT value FROM json_each(?4)))))
+            ORDER BY o.id DESC LIMIT ?5"
+        ))?;
         let mut rows = statement.query(params![
             before,
             i64::try_from(work).ok(),
@@ -67,6 +91,8 @@ impl Store {
         let mut has_more = false;
         let mut byte_truncated = false;
         let mut next = None;
+        let has_answerloop =
+            self.has_table("answerloop_run")? && self.has_table("answerloop_slot")?;
         while let Some(row) = rows.next()? {
             if output.len() == limit {
                 has_more = true;
@@ -99,6 +125,12 @@ impl Store {
                 "settlement":{"status":"unknown"},"jury":null,
                 "_tx":tx.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok()),
                 "_candidate":candidate.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok())});
+            if has_answerloop
+                && kind == "answer"
+                && let Some(summary) = self.answerloop_epoch_summary(id)?
+            {
+                value["answerloop"] = summary;
+            }
             if private {
                 let material: Option<String> = row.get(9)?;
                 let mut history = material
@@ -134,6 +166,110 @@ impl Store {
             "next_before": if has_more { next } else { None },
             "truncated": has_more || byte_truncated,
         }))
+    }
+
+    /// Sanitized per-operation AnswerLoop telemetry for `agmi epoch` rows: slot counts
+    /// by stage, stop reason, duration, and bounded validation rejection counts.
+    /// Allowlists public stop/rejection codes so damaged or imported journals can never
+    /// leak arbitrary persisted text into non-`--private` output.
+    fn answerloop_epoch_summary(&self, operation_id: i64) -> Result<Option<Value>> {
+        fn sanitize_public_rejection_code(raw: &str) -> &'static str {
+            match raw {
+                "answer_too_short" => "answer_too_short",
+                "answer_too_long" => "answer_too_long",
+                "answer_missing_required_word" => "answer_missing_required_word",
+                "answer_duplicate_history" => "answer_duplicate_history",
+                "invalid_answer_output" => "invalid_answer_output",
+                "invalid_select_verdict" => "invalid_select_verdict",
+                "candidate_invalid" => "candidate_invalid",
+                "rule_violation" => "rule_violation",
+                "empty_output" => "empty_output",
+                "truncated_output" => "truncated_output",
+                "ambiguous_output" => "ambiguous_output",
+                "invalid_json" => "invalid_json",
+                "schema_mismatch" => "schema_mismatch",
+                _ => "unknown_reason",
+            }
+        }
+        let run: Option<(String, Option<String>, String, i64, i64)> = self
+            .db
+            .query_row(
+                "SELECT status, stop_reason, plan_json, created_at, updated_at
+                 FROM answerloop_run WHERE operation_id=?1",
+                [operation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((status, stop_reason, plan_json, created_at, updated_at)) = run else {
+            return Ok(None);
+        };
+        let plan: Value = serde_json::from_str(&plan_json).unwrap_or_else(|_| json!({}));
+        let mut stmt = self.db.prepare(
+            "SELECT stage, execution, outcome, decision, reason_code, launch_at, completed_at
+             FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
+        )?;
+        let mut recorded_slots = 0u64;
+        let mut executed_slots = 0u64;
+        let mut pitch_slots = 0u64;
+        let mut sharpen_slots = 0u64;
+        let mut select_slots = 0u64;
+        let mut first_launch: Option<i64> = None;
+        let mut last_finish: Option<i64> = None;
+        let mut rejections = std::collections::BTreeMap::<&'static str, u64>::new();
+        let mut slot_rows = stmt.query([operation_id])?;
+        while let Some(r) = slot_rows.next()? {
+            recorded_slots = recorded_slots.saturating_add(1);
+            let stage: String = r.get(0)?;
+            let execution: String = r.get(1)?;
+            let outcome: String = r.get(2)?;
+            let decision: Option<String> = r.get(3)?;
+            let reason_code: Option<String> = r.get(4)?;
+            let launch_at: Option<i64> = r.get(5)?;
+            let completed_at: Option<i64> = r.get(6)?;
+            let was_executed = matches!(execution.as_str(), "completed" | "unknown")
+                || (execution == "reserved" && launch_at.is_some());
+            if was_executed {
+                executed_slots = executed_slots.saturating_add(1);
+                match stage.as_str() {
+                    "pitch" => pitch_slots = pitch_slots.saturating_add(1),
+                    "sharpen" => sharpen_slots = sharpen_slots.saturating_add(1),
+                    "select" => select_slots = select_slots.saturating_add(1),
+                    _ => {}
+                }
+            }
+            if let Some(ts) = launch_at {
+                first_launch = Some(first_launch.map_or(ts, |prev| prev.min(ts)));
+            }
+            if let Some(ts) = completed_at {
+                last_finish = Some(last_finish.map_or(ts, |prev| prev.max(ts)));
+            }
+            if (outcome == "invalid" || decision.as_deref() == Some("candidate_invalid"))
+                && let Some(rc) = reason_code.as_deref().filter(|s| !s.is_empty())
+            {
+                *rejections
+                    .entry(sanitize_public_rejection_code(rc))
+                    .or_insert(0) += 1;
+            }
+        }
+        let duration_seconds = match (first_launch, last_finish) {
+            (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+            _ if updated_at >= created_at => Some((updated_at - created_at) as u64),
+            _ => None,
+        };
+        Ok(Some(json!({
+            "status": status,
+            "stop_reason": sanitize_public_stop_reason(stop_reason.as_deref()),
+            "slots_executed": executed_slots,
+            "slots_recorded": recorded_slots,
+            "max_calls_per_run": plan["max_calls_per_run"].as_u64(),
+            "stages": {
+                "pitch": pitch_slots,
+                "sharpen": sharpen_slots,
+                "select": select_slots,
+            },
+            "duration_seconds": duration_seconds,
+            "validation_rejections": rejections,
+        })))
     }
 }
 
@@ -292,5 +428,236 @@ mod tests {
             store.epoch_page(4, true, &[], None, 50, false).unwrap()["rows"][1]["mining"]["status"],
             "not_recorded"
         );
+    }
+
+    #[test]
+    fn epoch_page_projects_sanitized_answerloop_summary_and_validation_rejections() {
+        let (_dir, store) = fixture();
+        seed(
+            &store,
+            7,
+            "12:hash",
+            json!(12),
+            "answer",
+            None,
+            Some("PRIVATE_ANSWER_CANARY"),
+        );
+        store.db.execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES (7,'db1','12:hash',12,'rev','pdig','rdig','{\"max_calls_per_run\":11}',2000,'completed_winner','plan_completed',1000,1900)",
+            [],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (1,7,0,'pitch',0,'{}','inv0',1010,1110,'completed','invalid','candidate_invalid','answer_duplicate_history',1010,1110),
+                    (2,7,1,'pitch',0,'{}','inv1',1115,1215,'completed','captured','candidate_valid','captured',1115,1215),
+                    (3,7,2,'sharpen',1,'{}','inv2',1220,1320,'completed','captured','candidate_valid','captured',1220,1320),
+                    (4,7,3,'select',1,'{}','inv3',1325,1370,'completed','captured','promote_challenger','stronger_mechanism',1325,1370),
+                    (5,7,4,'sharpen',2,'{}','inv4',NULL,1375,'not_started','invalid','candidate_invalid','SECRET_REASON_CANARY',1371,1375)",
+            [],
+        ).unwrap();
+
+        let page = store.epoch_page(12, true, &[], None, 50, false).unwrap();
+        let row = &page["rows"][0];
+        let al = &row["answerloop"];
+        assert_eq!(al["slots_executed"], 4);
+        assert_eq!(al["slots_recorded"], 5);
+        assert_eq!(al["max_calls_per_run"], 11);
+        assert_eq!(al["stages"]["pitch"], 2);
+        assert_eq!(al["stages"]["sharpen"], 1);
+        assert_eq!(al["stages"]["select"], 1);
+        assert_eq!(al["stop_reason"], "plan_completed");
+        assert_eq!(al["duration_seconds"], 365);
+        assert_eq!(al["validation_rejections"]["answer_duplicate_history"], 1);
+        assert_eq!(al["validation_rejections"]["unknown_reason"], 1);
+        assert!(!page.to_string().contains("PRIVATE_ANSWER_CANARY"));
+        assert!(!page.to_string().contains("SECRET_REASON_CANARY"));
+    }
+
+    #[test]
+    fn uncertainty_triage_groups_current_historical_bound_unbound_and_acknowledged() {
+        let (_dir, mut store) = fixture();
+        let cfg = Config::default();
+        store.db.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,1,1,5000,5000,161,5000,0,'fp','{}')",
+            [],
+        ).unwrap();
+        // Current bound (queued with job_id)
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,created_at,updated_at,generation,revision)
+             VALUES (1,'answer','161:a','queued','job-1','{\"solver\":{\"epoch\":161}}',4990,4995,1,'r')",
+            [],
+        ).unwrap();
+        // Current unbound unknown
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+             VALUES (2,'mine','161:m','unknown','{\"solver\":{\"epoch\":161}}',4980,4980,1,'r')",
+            [],
+        ).unwrap();
+        // Historical bound unknown (Answer epoch 155 < latest 161)
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,txid,request,created_at,updated_at,generation,revision)
+             VALUES (3,'answer','155:a','unknown','0x1111111111111111111111111111111111111111111111111111111111111111','{\"solver\":{\"epoch\":155}}',1000,1000,1,'r')",
+            [],
+        ).unwrap();
+        // Unassessed Judge unknown without inventory proof must stay current_unbound (never guess E+2)
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+             VALUES (8,'judge','155:j','unknown','{\"solver\":{\"epoch\":155}}',1000,1000,1,'r')",
+            [],
+        ).unwrap();
+        // Historical unbound unacknowledged
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+             VALUES (4,'mine','155:m','unknown','{\"solver\":{\"epoch\":155}}',1000,1000,1,'r')",
+            [],
+        ).unwrap();
+        // Historical unbound acknowledged
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+             VALUES (5,'mine','154:m','unknown','{\"solver\":{\"epoch\":154}}',900,900,1,'r')",
+            [],
+        ).unwrap();
+        store.acknowledge_uncertain_operation(5).unwrap();
+        // Open-window confirmed awaiting checkpoint
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,txid,request,created_at,updated_at,generation,revision)
+             VALUES (6,'answer','160:c','confirmed','0x2222222222222222222222222222222222222222222222222222222222222222','{\"solver\":{\"epoch\":160}}',4900,4950,1,'r')",
+            [],
+        ).unwrap();
+        // Superseded model unknown
+        store.db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+             VALUES (7,'answer','159:s','superseded_model_unknown','{\"solver\":{\"epoch\":159}}',4800,4800,1,'r')",
+            [],
+        ).unwrap();
+
+        let triage = store.uncertainty_triage(&cfg).unwrap();
+        assert_eq!(triage["total_unresolved"], 8);
+        assert_eq!(triage["replay_authorized"], false);
+        assert_eq!(triage["buckets"]["current_bound"]["count"], 1);
+        assert_eq!(triage["buckets"]["current_bound"]["reconcilable"], true);
+        assert_eq!(triage["buckets"]["current_unbound"]["count"], 2);
+        assert_eq!(triage["buckets"]["current_unbound"]["reconcilable"], false);
+        assert_eq!(triage["buckets"]["awaiting_checkpoint"]["count"], 1);
+        assert_eq!(triage["buckets"]["superseded_model_unknown"]["count"], 1);
+        assert_eq!(triage["buckets"]["historical_bound"]["count"], 1);
+        assert_eq!(
+            triage["buckets"]["historical_unbound_unacknowledged"]["count"],
+            1
+        );
+        assert_eq!(
+            triage["buckets"]["historical_unbound_acknowledged"]["count"],
+            1
+        );
+    }
+
+    #[test]
+    fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
+        let (_dir, store) = fixture();
+        let mut strict_cfg = Config::default();
+        strict_cfg.network.chain = "base-sepolia".to_owned();
+        strict_cfg.network.address = format!("poa1{}", "1".repeat(32));
+        strict_cfg.network.base_url = "https://api.example.invalid".to_owned();
+        strict_cfg.capabilities.answer.mode = Mode::Active;
+        strict_cfg.capabilities.answer.participation.mode = ParticipationMode::Strict;
+        strict_cfg
+            .capabilities
+            .answer
+            .participation
+            .retry_uncertain_answers = false;
+
+        let mut permissive_cfg = strict_cfg.clone();
+        permissive_cfg.capabilities.answer.participation.mode =
+            ParticipationMode::ParticipationFirst;
+        permissive_cfg
+            .capabilities
+            .answer
+            .participation
+            .retry_uncertain_answers = true;
+        permissive_cfg
+            .capabilities
+            .answer
+            .participation
+            .max_unresolved_operations = crate::config::CountLimit::Bounded(5);
+
+        // Ensure control identity matches strict_cfg / permissive_cfg and admission is unpaused.
+        let identity = json!({
+            "chain": strict_cfg.network.chain,
+            "address": strict_cfg.network.address,
+            "base_url": strict_cfg.network.base_url,
+        });
+        store
+            .db
+            .execute(
+                "UPDATE control SET identity=?1, paused=0 WHERE singleton=1",
+                [identity.to_string()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+                 VALUES ('answer',1,1,1,5000,5000,161,5000,0,'fp','{}')",
+                [],
+            )
+            .unwrap();
+        // Older unbound Answer unknown (epoch 155 < latest 161).
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+                 VALUES (10,'answer','155:a','unknown','{\"solver\":{\"epoch\":155}}',1000,1000,1,'r')",
+                [],
+            )
+            .unwrap();
+
+        let status_hist = |cfg: &Config| -> bool {
+            let st = store.status(cfg).unwrap();
+            st["pending_work"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operation_id"] == 10)
+                .unwrap()["historical_unbound_unknown"]
+                .as_bool()
+                .unwrap()
+        };
+
+        // 1. No applied runtime_policy captured yet + strict on-disk config:
+        //    status, uncertainty_triage, AND routing_busy MUST all fail closed (not historical).
+        assert!(!status_hist(&strict_cfg));
+        let triage_none = store.uncertainty_triage(&strict_cfg).unwrap();
+        assert_eq!(triage_none["buckets"]["current_unbound"]["count"], 1);
+        assert_eq!(
+            triage_none["buckets"]["historical_unbound_unacknowledged"]["count"],
+            0
+        );
+        assert!(store.routing_busy(&strict_cfg).unwrap());
+
+        // 2. Permissive runtime_policy captured + strict unapplied on-disk config:
+        //    all three must use the captured applied policy and keep the Answer retry-eligible!
+        store.runtime_state(&permissive_cfg, false).unwrap();
+        assert!(!status_hist(&strict_cfg));
+        let triage_perm = store.uncertainty_triage(&strict_cfg).unwrap();
+        assert_eq!(triage_perm["buckets"]["current_unbound"]["count"], 1);
+        assert_eq!(
+            triage_perm["buckets"]["historical_unbound_unacknowledged"]["count"],
+            0
+        );
+        assert!(store.routing_busy(&strict_cfg).unwrap());
+
+        // 3. Strict runtime_policy actually applied:
+        //    all three agree that the older unbound Answer is historical and non-blocking.
+        store.runtime_state(&strict_cfg, false).unwrap();
+        assert!(status_hist(&strict_cfg));
+        let triage_strict = store.uncertainty_triage(&strict_cfg).unwrap();
+        assert_eq!(triage_strict["buckets"]["current_unbound"]["count"], 0);
+        assert_eq!(
+            triage_strict["buckets"]["historical_unbound_unacknowledged"]["count"],
+            1
+        );
+        assert!(!store.routing_busy(&strict_cfg).unwrap());
     }
 }

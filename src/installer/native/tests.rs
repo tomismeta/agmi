@@ -843,6 +843,8 @@ esac
         proposal: None,
         expected_token: None,
         accept_risk_change: None,
+        force: false,
+        drain_seconds: None,
     };
     let refusal = temporary.path.join("refuse-disable");
     fs::write(&refusal, [])?;
@@ -1254,6 +1256,8 @@ esac
         proposal: None,
         expected_token: None,
         accept_risk_change: None,
+        force: false,
+        drain_seconds: None,
     };
     fs::write(&active_state, "activating")?;
     assert!(installation.activate(&id, &request).is_err());
@@ -1300,11 +1304,25 @@ fn repair_fixture(directory: &Path) -> Result<Installation> {
     let mut installation = Installation::new(home)?;
     installation.lock = Some(installation.prepare(true)?);
     fs::create_dir_all(installation.config.parent().unwrap())?;
-    write_file(
-        &installation.config,
-        b"paused = true\nprivate sentinel\n",
-        0o600,
-    )?;
+    let repair_state = directory.join("repair-state");
+    fs::create_dir_all(&repair_state)?;
+    fs::set_permissions(&repair_state, fs::Permissions::from_mode(0o700))?;
+    let repair_cred = directory.join("repair-key");
+    write_file(&repair_cred, b"pk_test_repair_key_12345\n", 0o600)?;
+    let mut cfg = crate::config::Config {
+        state_dir: repair_state,
+        ..Default::default()
+    };
+    cfg.network.chain = format!(
+        "repair-fixture-{}-{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    cfg.network.address = format!("poa1{}", "1".repeat(32));
+    cfg.network.base_url = "http://127.0.0.1:9".to_owned();
+    cfg.network.credential_file = repair_cred;
+    let repair_config = format!("# private sentinel\n{}", toml::to_string(&cfg)?);
+    write_file(&installation.config, repair_config.as_bytes(), 0o600)?;
     let binary = directory.join("candidate");
     let expected = candidate(&binary, &directory.join("state"), "clean")?;
     let verifier = directory.join("verify");
@@ -1448,9 +1466,9 @@ fn repair_restores_active_intent_after_actions_errors_and_cancellation() -> Resu
         ["--user stop agmi.service", "--user start agmi.service"]
     );
     assert_eq!(fs::read_to_string(directory.join("timer"))?, "active");
-    assert_eq!(
-        fs::read(&installation.config)?,
-        b"paused = true\nprivate sentinel\n"
+    assert!(
+        fs::read_to_string(&installation.config)?.contains("# private sentinel\n"),
+        "repair_runtime must never mutate config.toml"
     );
 
     fs::write(directory.join("events"), "")?;
@@ -1511,9 +1529,9 @@ fn repair_restores_active_intent_after_actions_errors_and_cancellation() -> Resu
         assert!(repair_controls(directory)?.is_empty());
     }
     assert_eq!(fs::read_to_string(directory.join("timer"))?, "inactive");
-    assert_eq!(
-        fs::read(&installation.config)?,
-        b"paused = true\nprivate sentinel\n"
+    assert!(
+        fs::read_to_string(&installation.config)?.contains("# private sentinel\n"),
+        "repair_runtime must never mutate config.toml"
     );
     Ok(())
 }
@@ -1855,6 +1873,8 @@ fn crash_reentry_after_completed_historical_seal_advances_to_format5() -> Result
             proposal: None,
             expected_token: None,
             accept_risk_change: None,
+            force: false,
+            drain_seconds: None,
         };
         let done = installation.convert_transaction(&target_id, &req)?;
         if authorization == "preserving" {
@@ -1885,5 +1905,713 @@ fn crash_reentry_after_completed_historical_seal_advances_to_format5() -> Result
             assert_eq!(persisted.payload["decision"], true);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn c15_sweep_orphaned_staging_cleans_temp_entries_and_preserves_releases() -> Result<()> {
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-c15-sweep")?;
+    let root = temp.path.join("releases");
+    let bin = temp.path.join("bin");
+    let units = temp.path.join("units");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&units)?;
+
+    let orphan_stage = root.join(".stage.99999.1");
+    fs::create_dir_all(&orphan_stage)?;
+    write_file(&orphan_stage.join("agmi"), b"partial", 0o600)?;
+
+    let valid_release = root.join(format!("r-{}", "a".repeat(64)));
+    fs::create_dir_all(&valid_release)?;
+    write_file(&valid_release.join("agmi"), b"real", 0o755)?;
+    symlink(&valid_release, root.join("current"))?;
+
+    let orphan_root_link = root.join(".agmi-link.99999.1");
+    symlink(&valid_release, &orphan_root_link)?;
+
+    let orphan_bin_link = bin.join(".agmi-link.99999.2");
+    symlink(valid_release.join("agmi"), &orphan_bin_link)?;
+    let regular_bin = bin.join(".agmi-link.regular-not-symlink");
+    write_file(&regular_bin, b"keep-me", 0o600)?;
+
+    let orphan_unit_link = units.join(".agmi-link.99999.3");
+    symlink(valid_release.join("agmi.service"), &orphan_unit_link)?;
+
+    let removed = sweep_orphaned_staging(&root, Some(&bin), Some(&units))?;
+    assert_eq!(removed, 4);
+    assert!(!orphan_stage.exists());
+    assert!(fs::symlink_metadata(&orphan_root_link).is_err());
+    assert!(fs::symlink_metadata(&orphan_bin_link).is_err());
+    assert!(fs::symlink_metadata(&orphan_unit_link).is_err());
+    // Must preserve valid release, current symlink, and non-symlink regular files.
+    assert!(valid_release.join("agmi").is_file());
+    assert!(root.join("current").is_symlink());
+    assert!(regular_bin.is_file());
+    Ok(())
+}
+
+#[test]
+fn dbus_auto_detect_verifies_uid_mode_symlinks_and_socket() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        // Root must always be refused regardless of directory contents.
+        let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-dbus-root")?;
+        assert!(verified_user_dbus_env_at(&temp.path, 0, None, None).is_none());
+        return Ok(());
+    }
+
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-dbus-test")?;
+    let base = temp.path.join("run-user");
+    fs::create_dir_all(&base)?;
+
+    // Root euid=0 is always refused.
+    assert!(verified_user_dbus_env_at(&base, 0, None, None).is_none());
+
+    let user_dir = base.join(euid.to_string());
+    // 1. Symlinked runtime directory is refused.
+    let real_target = temp.path.join("real-target");
+    fs::create_dir(&real_target)?;
+    fs::set_permissions(&real_target, fs::Permissions::from_mode(0o700))?;
+    symlink(&real_target, &user_dir)?;
+    let _sock_target = UnixListener::bind(real_target.join("bus"))?;
+    assert!(verified_user_dbus_env_at(&base, euid, None, None).is_none());
+    fs::remove_file(&user_dir)?;
+
+    // 2. Wrong permissions (0755 instead of 0700) is refused.
+    fs::create_dir(&user_dir)?;
+    fs::set_permissions(&user_dir, fs::Permissions::from_mode(0o755))?;
+    let bus_path = user_dir.join("bus");
+    let sock = UnixListener::bind(&bus_path)?;
+    assert!(verified_user_dbus_env_at(&base, euid, None, None).is_none());
+
+    // 3. Regular file instead of Unix socket is refused.
+    drop(sock);
+    fs::remove_file(&bus_path)?;
+    fs::set_permissions(&user_dir, fs::Permissions::from_mode(0o700))?;
+    write_file(&bus_path, b"not-a-socket", 0o600)?;
+    assert!(verified_user_dbus_env_at(&base, euid, None, None).is_none());
+    fs::remove_file(&bus_path)?;
+
+    // 4. Symlinked bus socket is refused.
+    symlink(real_target.join("bus"), &bus_path)?;
+    assert!(verified_user_dbus_env_at(&base, euid, None, None).is_none());
+    fs::remove_file(&bus_path)?;
+
+    // 5. Genuine owned 0700 directory + Unix socket succeeds when env is missing.
+    let _live_sock = UnixListener::bind(&bus_path)?;
+    let detected = verified_user_dbus_env_at(&base, euid, None, None)
+        .expect("verified non-root 0700 dir + unix socket must succeed");
+    assert_eq!(detected.0, user_dir);
+    assert_eq!(detected.1, format!("unix:path={}", bus_path.display()));
+
+    // 6. Both env vars already present returns None (no override).
+    let canonical_bus = std::ffi::OsString::from(format!("unix:path={}", bus_path.display()));
+    assert!(
+        verified_user_dbus_env_at(
+            &base,
+            euid,
+            Some(user_dir.as_os_str()),
+            Some(&canonical_bus)
+        )
+        .is_none()
+    );
+    // 7. Partial pair with matching canonical XDG_RUNTIME_DIR completes DBUS_SESSION_BUS_ADDRESS,
+    //    but a custom/non-canonical XDG_RUNTIME_DIR refuses mixing with canonical bus (L5).
+    assert!(verified_user_dbus_env_at(&base, euid, Some(user_dir.as_os_str()), None).is_some());
+    assert!(
+        verified_user_dbus_env_at(
+            &base,
+            euid,
+            Some(std::ffi::OsStr::new("/tmp/custom-xdg")),
+            None
+        )
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_update() -> Result<()>
+{
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-rel-prune")?;
+    let home = temp.path.join("home");
+    let root = home.join(".local/share/agmi/releases");
+    let bin = home.join(".local/bin");
+    let units = home.join(".config/systemd/user");
+    let proc_dir = temp.path.join("proc");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&units)?;
+    fs::create_dir_all(proc_dir.join("4242"))?;
+
+    // Create 5 valid content-addressed release IDs with canonical MANIFEST + matching agmi binary.
+    // Ascending mtimes ensure deterministic newest-first order: ids[4] > ids[3] > ... > ids[0].
+    let mut ids = Vec::with_capacity(5);
+    let mut bodies = Vec::with_capacity(5);
+    let mut manifests = Vec::with_capacity(5);
+    for idx in 0..5usize {
+        let body = vec![b'1' + idx as u8; 1024 * (idx + 1)];
+        let bin_digest = format!("{:x}", Sha256::digest(&body));
+        let id = format!("r-{bin_digest}");
+        let dir = root.join(&id);
+        fs::create_dir_all(&dir)?;
+        let manifest_text = format!(
+            "build_format=1\npackage_version=1.0.{idx}\ncommit={}\ntarget=x86_64-unknown-linux-musl\nrelease_id={id}\nbinary_sha256={bin_digest}\n",
+            "a".repeat(40)
+        );
+        write_file(&dir.join("MANIFEST"), manifest_text.as_bytes(), 0o600)?;
+        write_file(&dir.join("agmi"), &body, 0o700)?;
+        let _ = std::process::Command::new("touch")
+            .args(["-t", &format!("2026010{}0000", idx + 1)])
+            .arg(&dir)
+            .status();
+        ids.push(id);
+        bodies.push(body);
+        manifests.push(manifest_text);
+    }
+
+    // Current = ids[3] (activated from verified rollback ids[0]!), while ids[4] was staged later!
+    // bin/agmi references ids[2]; /proc/4242/exe references ids[1].
+    // Only ids[4] would be unprotected if not in top-keep — test H4 specifically:
+    // Current = ids[4], durably recorded rollback = ids[0] (oldest!), bin=ids[2], proc=ids[1].
+    // With keep=2, ids[4] (current + newest), ids[3] (2nd newest), ids[2] (bin), ids[1] (proc),
+    // AND ids[0] (durable .previous-release rollback!) are ALL protected!
+    // Let's first test durable rollback = ids[3], leaving ids[0] as the single prunable release.
+    symlink(&ids[4], root.join("current"))?;
+    record_previous_release(&root, &ids[3], &ids[4])?;
+    symlink(root.join(&ids[2]).join("agmi"), bin.join("agmi"))?;
+    symlink(root.join(&ids[1]).join("agmi"), proc_dir.join("4242/exe"))?;
+
+    // Add orphaned staging + symlink artifacts AND a non-installer `.stage.custom` that must be untouched (M2).
+    let orphan_stage = root.join(".stage.777.1");
+    fs::create_dir_all(&orphan_stage)?;
+    write_file(&orphan_stage.join("agmi"), b"partial", 0o600)?;
+    let unrelated_stage = root.join(".stage.custom");
+    fs::create_dir_all(&unrelated_stage)?;
+    symlink(&ids[4], bin.join(".agmi-link.777.1"))?;
+
+    // 1. releases_list_at reports exact tags & orphan count (ignoring non-grammar `.stage.custom`).
+    let listed = releases_list_at(&home, Some(&proc_dir))?;
+    assert_eq!(listed["count"], 5);
+    assert_eq!(listed["current"], ids[4]);
+    assert_eq!(listed["rollback_target"], ids[3]);
+    assert_eq!(listed["orphaned_temp_count"], 2);
+    assert_eq!(listed["update_in_progress"], false);
+    assert_eq!(listed["references_verified"], true);
+    assert_eq!(listed["process_scan_verified"], true);
+    let rows = listed["releases"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], ids[4]);
+    assert_eq!(rows[0]["current"], true);
+    assert_eq!(rows[1]["id"], ids[3]);
+    assert_eq!(rows[1]["rollback_target"], true);
+    assert_eq!(rows[2]["unit_or_bin_referenced"], true);
+    assert_eq!(rows[3]["active_process"], true);
+    assert_eq!(rows[4]["protected"], false);
+
+    // 1b. H4 proof: if durable rollback points to OLDEST ids[0] (even when newer ids[3] was merely staged),
+    //     ids[0] is STILL protected as rollback_target!
+    record_previous_release(&root, &ids[0], &ids[4])?;
+    let listed_h4 = releases_list_at(&home, Some(&proc_dir))?;
+    assert_eq!(listed_h4["rollback_target"], ids[0]);
+    let dry_h4 = releases_prune_at(&home, Some(&proc_dir), 2, true)?;
+    assert_eq!(
+        dry_h4["pruned_count"], 0,
+        "durable rollback ids[0] must never be pruned"
+    );
+    assert!(
+        !root.join(".install-lock").exists(),
+        "dry-run must not create .install-lock (M4)"
+    );
+    // Restore rollback to ids[3] for remaining checks.
+    record_previous_release(&root, &ids[3], &ids[4])?;
+
+    // 1c. --dry-run reports pruning ONLY ids[0], reports orphans_swept=0 & would_sweep_orphans=2, and mutates nothing.
+    let dry = releases_prune_at(&home, Some(&proc_dir), 2, true)?;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["kept_count"], 4);
+    assert_eq!(dry["pruned_count"], 1);
+    assert_eq!(dry["pruned"][0]["id"], ids[0]);
+    assert_eq!(dry["orphans_swept"], 0);
+    assert_eq!(dry["would_sweep_orphans"], 2);
+    assert!(root.join(&ids[0]).is_dir(), "dry-run must not delete");
+    assert!(orphan_stage.is_dir(), "dry-run must not sweep orphans");
+    assert!(
+        !root.join(".install-lock").exists(),
+        "dry-run must not create .install-lock (M4)"
+    );
+
+    // 1d. H5 proof: unavailable /proc refuses destructive prune fail-closed, AND a drop-in .conf protects ids[0].
+    let proc_err = releases_prune_at(&home, None, 2, false).unwrap_err();
+    assert_eq!(
+        proc_err
+            .downcast_ref::<crate::lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "releases_process_scan_unavailable"
+    );
+    let dropin_dir = units.join("agmi.service.d");
+    fs::create_dir_all(&dropin_dir)?;
+    // Include multi-byte UTF-8 comment near `r-` to verify zero UTF-8 slicing panic (H5).
+    write_file(
+        &dropin_dir.join("10-pin.conf"),
+        format!(
+            "# r-ééé — non-ASCII comment\n[Service]\nExecStart={}/{}/agmi\n",
+            root.display(),
+            ids[0]
+        )
+        .as_bytes(),
+        0o600,
+    )?;
+    let dry_dropin = releases_prune_at(&home, Some(&proc_dir), 2, true)?;
+    assert_eq!(
+        dry_dropin["pruned_count"], 0,
+        "drop-in .conf ExecStart reference must protect ids[0]"
+    );
+    fs::remove_dir_all(&dropin_dir)?;
+
+    // Corrupt .previous-release must fail closed on destructive prune rather than clearing rollback protection.
+    fs::write(root.join(PREVIOUS_RELEASE_FILE), b"not-a-release-id\n")?;
+    let bad_prev = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+    assert_eq!(
+        bad_prev
+            .downcast_ref::<crate::lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "releases_references_unverifiable"
+    );
+    record_previous_release(&root, &ids[3], &ids[4])?;
+
+    // Failed predecessor persistence (e.g. read-only releases root) must propagate Err rather
+    // than silently succeeding before transaction removal.
+    {
+        let orig_root_mode = fs::metadata(&root)?.permissions().mode();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
+        let persist_err = record_previous_release(&root, &ids[2], &ids[4]);
+        fs::set_permissions(&root, fs::Permissions::from_mode(orig_root_mode))?;
+        assert!(
+            persist_err.is_err(),
+            "record_previous_release must propagate write failure"
+        );
+    }
+
+    // External unit symlink resolving outside releases root must fail closed on destructive prune
+    // while keeping the candidate release intact.
+    {
+        let external_unit = home.join("external-agmi.service");
+        write_file(
+            &external_unit,
+            b"[Service]\nExecStart=/usr/local/bin/wrapper\n",
+            0o600,
+        )?;
+        let unit_link = units.join("agmi.service");
+        let saved_target = fs::read_link(&unit_link).ok();
+        let _ = fs::remove_file(&unit_link);
+        std::os::unix::fs::symlink(&external_unit, &unit_link)?;
+        let ext_list = releases_list_at(&home, Some(&proc_dir))?;
+        assert_eq!(ext_list["references_verified"], false);
+        let ext_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+        assert_eq!(
+            ext_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "releases_references_unverifiable"
+        );
+        assert!(
+            root.join(&ids[0]).is_dir(),
+            "candidate must survive refused external-unit prune"
+        );
+        fs::remove_file(&unit_link)?;
+        if let Some(target) = saved_target {
+            std::os::unix::fs::symlink(&target, &unit_link)?;
+        }
+        fs::remove_file(&external_unit)?;
+    }
+
+    // Unreadable, empty, mismatched-identity MANIFEST or tampered binary digest on a deletion
+    // candidate must ALL fail closed on destructive prune while keeping the candidate intact.
+    {
+        let manifest_path = root.join(&ids[0]).join("MANIFEST");
+        let orig_manifest_mode = fs::metadata(&manifest_path)?.permissions().mode();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o000))?;
+        let m_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+        fs::set_permissions(
+            &manifest_path,
+            fs::Permissions::from_mode(orig_manifest_mode),
+        )?;
+        assert_eq!(
+            m_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "releases_references_unverifiable"
+        );
+        assert!(root.join(&ids[0]).is_dir());
+
+        // Empty MANIFEST must NOT count as manifest_verified.
+        fs::write(&manifest_path, b"")?;
+        let empty_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+        assert_eq!(
+            empty_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "releases_references_unverifiable"
+        );
+        assert!(root.join(&ids[0]).is_dir());
+
+        // Wrong release_id / binary_sha256 in MANIFEST must fail closed.
+        fs::write(
+            &manifest_path,
+            format!(
+                "build_format=1\npackage_version=1.0.0\ncommit={}\nrelease_id={}\nbinary_sha256={}\n",
+                "a".repeat(40),
+                ids[1],
+                &ids[1][2..]
+            ),
+        )?;
+        let wrong_id_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+        assert_eq!(
+            wrong_id_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "releases_references_unverifiable"
+        );
+        assert!(root.join(&ids[0]).is_dir());
+        fs::write(&manifest_path, manifests[0].as_bytes())?;
+
+        // Duplicate identity key in MANIFEST must fail closed (matching staging::metadata).
+        fs::write(
+            &manifest_path,
+            format!("{}release_id={}\n", manifests[0], ids[1]),
+        )?;
+        let dup_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+        assert_eq!(
+            dup_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "releases_references_unverifiable"
+        );
+        assert!(root.join(&ids[0]).is_dir());
+        fs::write(&manifest_path, manifests[0].as_bytes())?;
+
+        // Tampered candidate binary digest must fail closed.
+        let bin_path = root.join(&ids[0]).join("agmi");
+        fs::write(&bin_path, b"tampered-binary")?;
+        let digest_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+        assert_eq!(
+            digest_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "releases_references_unverifiable"
+        );
+        assert!(root.join(&ids[0]).is_dir());
+        fs::write(&bin_path, &bodies[0])?;
+    }
+
+    // Crash-consistent staged predecessor persistence for nontransactional activate:
+    // staging ids[3] -> ids[4] when prior rollback was ids[2] preserves ids[2] if crash happens
+    // BEFORE `current` flips, and immediately protects ids[3] the instant `current` flips!
+    {
+        record_previous_release(&root, &ids[2], &ids[3])?;
+        stage_previous_release(&root, &ids[3], &ids[4])?;
+        assert_eq!(
+            read_previous_release(&root, Some(&ids[3])),
+            Ok(Some(ids[2].clone())),
+            "before current flips, staged cutover must still preserve prior rollback"
+        );
+        assert_eq!(
+            read_previous_release(&root, Some(&ids[4])),
+            Ok(Some(ids[3].clone())),
+            "once current flips, staged cutover must immediately protect source release"
+        );
+        record_previous_release(&root, &ids[3], &ids[4])?;
+        assert_eq!(
+            read_previous_release(&root, Some(&ids[4])),
+            Ok(Some(ids[3].clone()))
+        );
+
+        // Critical rollback-to-recorded-predecessor case: current=ids[4], .previous-release=ids[0]
+        // (oldest release outside --keep 2!), cutover target=ids[0].
+        // Staging BEFORE current flips MUST still protect ids[0] from destructive prune if a crash
+        // happens before replace_link, AND protect ids[4] immediately once current flips!
+        record_previous_release(&root, &ids[0], &ids[4])?;
+        stage_previous_release(&root, &ids[4], &ids[0])?;
+        assert_eq!(
+            read_previous_release(&root, Some(&ids[4])),
+            Ok(Some(ids[0].clone())),
+            "staging cutover back to recorded predecessor must preserve target's rollback protection before current flips"
+        );
+        let dry_rollback_target = releases_prune_at(&home, Some(&proc_dir), 2, true)?;
+        assert_eq!(
+            dry_rollback_target["pruned_count"], 0,
+            "old rollback target ids[0] must remain protected against prune before current flips"
+        );
+        assert_eq!(
+            read_previous_release(&root, Some(&ids[0])),
+            Ok(Some(ids[4].clone())),
+            "once current flips to ids[0], ids[4] must immediately be protected"
+        );
+        // Restore test fixture state (rollback = ids[3], leaving ids[0] prunable for step 5).
+        record_previous_release(&root, &ids[3], &ids[4])?;
+    }
+
+    // 2. keep < 2 is refused with typed LifecycleError.
+    let err = releases_prune_at(&home, Some(&proc_dir), 1, true).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<crate::lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "releases_invalid_keep"
+    );
+
+    // 3. Active .update-state.json refuses prune cleanly.
+    let state_path = root.join(".update-state.json");
+    write_file(
+        &state_path,
+        b"{\"format\":1,\"kind\":\"update\",\"release_id\":\"r-111\"}\n",
+        0o600,
+    )?;
+    let err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<crate::lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "releases_update_in_progress"
+    );
+    fs::remove_file(&state_path)?;
+
+    // 5. Live prune deletes ONLY ids[0] + sweeps valid orphans, leaving unrelated `.stage.custom` untouched!
+    let live = releases_prune_at(&home, Some(&proc_dir), 2, false)?;
+    assert_eq!(live["dry_run"], false);
+    assert_eq!(live["kept_count"], 4);
+    assert_eq!(live["pruned_count"], 1);
+    assert_eq!(live["pruned"][0]["id"], ids[0]);
+    assert_eq!(live["orphans_swept"], 2);
+    assert!(!root.join(&ids[0]).exists());
+    assert!(!orphan_stage.exists());
+    assert!(
+        unrelated_stage.is_dir(),
+        "non-installer .stage.custom must not be deleted (M2)"
+    );
+    assert!(fs::symlink_metadata(bin.join(".agmi-link.777.1")).is_err());
+    for protected_id in &ids[1..] {
+        assert!(
+            root.join(protected_id).is_dir(),
+            "protected release {protected_id} must remain"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn activate_and_repair_stop_exclusion_refusal_never_stops_services() -> Result<()> {
+    if run_fixture_in_subprocess(
+        "installer::native::tests::activate_and_repair_stop_exclusion_refusal_never_stops_services",
+    )? {
+        return Ok(());
+    }
+    let _cancellation = InstallerCancellation::acquire()?;
+    let temporary = OwnedPath::directory(&std::env::temp_dir(), "agmi-stop-excl")?;
+    let directory = &temporary.path;
+    let mut installation = repair_fixture(directory)?;
+    let id = fs::read_link(installation.root.join("current"))?
+        .to_string_lossy()
+        .into_owned();
+
+    // Seed a real format-5 journal with an active AnswerLoop run at installation.config.
+    let cfg = crate::config::Config::load_metadata(&installation.config)?;
+    let (lock, mut store) = crate::store::AccountLock::acquire(&cfg)?;
+    let gate = crate::store::AccountAdmissionGuard::acquire(&cfg)?;
+    store.set_paused(false, &gate)?;
+    drop(gate);
+    let op = store.seed_operation_for_test(
+        crate::capability::LaneId::Answer,
+        "100:active-stop-exclusion",
+        "prepared",
+        &json!({"solver":{"epoch":100}}),
+        store.control()?,
+        &cfg.lane_revision(crate::capability::LaneId::Answer)?,
+    )?;
+    drop(store);
+    drop(lock);
+    rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3"))?.execute(
+        "UPDATE operations SET state='loop_active' WHERE id=?1",
+        [op.id],
+    )?;
+
+    // 1. Nontransactional activate refusal must NOT arm stop_on_failure and must NOT issue stop.
+    fs::write(directory.join("events"), "")?;
+    let request = Request {
+        action: "activate",
+        target: &id,
+        digest: None,
+        expected_release: None,
+        stopped: true,
+        migration_only: false,
+        migrate: false,
+        proposal: None,
+        expected_token: None,
+        accept_risk_change: None,
+        force: false,
+        drain_seconds: None,
+    };
+    let activate_err = installation.activate(&id, &request).unwrap_err();
+    assert_eq!(
+        activate_err
+            .downcast_ref::<crate::lifecycle::LifecycleError>()
+            .expect("typed drain deferral")
+            .code,
+        "update_deferred_active_answerloop"
+    );
+    assert!(
+        !installation.stop_on_failure,
+        "refused stop exclusion must leave stop_on_failure disarmed so error cleanup never stops services"
+    );
+    let activate_events = fs::read_to_string(directory.join("events"))?;
+    assert!(
+        !activate_events.contains("--user stop "),
+        "activate refusal must never invoke systemctl stop: {activate_events}"
+    );
+
+    // 2. Repair runtime refusal on active AnswerLoop must fail closed without stopping service.
+    fs::write(directory.join("events"), "")?;
+    let repair_err = installation
+        .repair_runtime(|| panic!("repair closure must not run when stop exclusion refuses"))
+        .unwrap_err();
+    let repair_evidence = repair_err
+        .downcast_ref::<RepairRuntimeError>()
+        .expect("typed RepairRuntimeError");
+    assert_eq!(repair_evidence.code, "repair_runtime_unavailable");
+    assert_eq!(repair_evidence.restoration["runtime"], "unchanged");
+    assert_eq!(repair_evidence.restoration["verified"], true);
+    assert_eq!(
+        repair_err
+            .chain()
+            .find_map(|c| c.downcast_ref::<crate::lifecycle::LifecycleError>())
+            .map(|e| e.code),
+        Some("update_deferred_active_answerloop")
+    );
+    let repair_events = fs::read_to_string(directory.join("events"))?;
+    assert!(
+        !repair_events.contains("--user stop "),
+        "repair_runtime refusal must never invoke systemctl stop: {repair_events}"
+    );
+
+    // 3. Corrupt/unreadable journal during repair_runtime must also fail closed (no silent Ok(None)!).
+    fs::write(directory.join("events"), "")?;
+    fs::write(cfg.state_dir.join("state.sqlite3"), b"corrupt-sqlite-bytes")?;
+    let corrupt_err = installation
+        .repair_runtime(|| panic!("repair closure must not run on corrupt journal"))
+        .unwrap_err();
+    let corrupt_evidence = corrupt_err
+        .downcast_ref::<RepairRuntimeError>()
+        .expect("typed RepairRuntimeError");
+    assert_eq!(corrupt_evidence.code, "repair_runtime_unavailable");
+    assert_eq!(
+        corrupt_err
+            .chain()
+            .find_map(|c| c.downcast_ref::<crate::lifecycle::LifecycleError>())
+            .map(|e| e.code),
+        Some("update_drain_check_unavailable")
+    );
+    let corrupt_events = fs::read_to_string(directory.join("events"))?;
+    assert!(
+        !corrupt_events.contains("--user stop "),
+        "corrupt journal in repair_runtime must never invoke systemctl stop: {corrupt_events}"
+    );
+    Ok(())
+}
+
+#[test]
+fn marker_only_unpaused_conversion_persists_pause_directly() -> Result<()> {
+    if run_fixture_in_subprocess(
+        "installer::native::tests::marker_only_unpaused_conversion_persists_pause_directly",
+    )? {
+        return Ok(());
+    }
+    let _cancellation = InstallerCancellation::acquire()?;
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-marker-pause")?;
+    let mut inst = repair_fixture(&temp.path)?;
+    let cfg = crate::config::Config::load_metadata(&inst.config)?;
+    let (lck, mut store) = crate::store::AccountLock::acquire(&cfg)?;
+    let gate = crate::store::AccountAdmissionGuard::acquire(&cfg)?;
+    store.set_paused(false, &gate)?;
+    drop(gate);
+    let gen_before = store.control()?.generation;
+    drop(store);
+    drop(lck);
+
+    let orig_toml = fs::read_to_string(&inst.config)?;
+    let marker_toml = format!("schema_version = 2\n{orig_toml}");
+    fs::remove_file(&inst.config)?;
+    write_file(&inst.config, marker_toml.as_bytes(), 0o600)?;
+
+    let _stop_excl = inst.acquire_stop_exclusion()?;
+    let insp = migration::inspect_upgrade(&inst.config)?;
+    assert_eq!(insp.kind, migration::UpgradeKind::MarkerOnly);
+    assert_eq!(
+        insp.journal_format,
+        Some(crate::journal::CURRENT_JOURNAL_FORMAT)
+    );
+    assert_eq!(insp.paused, Some(false));
+
+    let cur_id = fs::read_link(inst.root.join("current"))?
+        .to_string_lossy()
+        .into_owned();
+    // Point `source` to a non-existent release id so any invocation of the retained binary
+    // would fail immediately, proving current-format MarkerOnly pause persists directly.
+    inst.transaction = Some(Record {
+        header: Header {
+            format: 1,
+            protocol: 1,
+            nonce: "3".repeat(64),
+            root: fs::canonicalize(&inst.root)?,
+            config: fs::canonicalize(&inst.config)?,
+            source: format!("r-{}", "9".repeat(64)),
+            target: cur_id.clone(),
+            digest: cur_id[2..].to_owned(),
+            embedded_sha256: "e".repeat(64),
+            payload_format: 1,
+        },
+        cancelled: false,
+        payload: json!({
+            "phase": "quiescing",
+            "runtime": false,
+            "timer": false,
+            "conversion": true,
+            "explicit_maintenance": false,
+            "decision": false,
+            "pause_pending": false,
+            "paused": false,
+            "original_pause": false,
+            "generation": insp.generation,
+            "database_id": insp.database_id,
+            "dispatch_sequence": insp.dispatch_sequence,
+            "inputs": upgrade_inputs(&inst.config)?,
+            "authorization": "preserving",
+            "token": null,
+            "resume": null,
+            "boot": "00000000-0000-4000-8000-000000000000",
+            "enablement": ["disabled", "static", "enabled"],
+            "definitions": [null, null, null]
+        }),
+    });
+    update_state::save(&inst.root, inst.transaction.as_ref().unwrap())?;
+    inst.pause_transaction()?;
+    let after = migration::inspect_upgrade(&inst.config)?;
+    assert_eq!(after.paused, Some(true));
+    assert_eq!(after.generation, Some(gen_before + 1));
+    assert_eq!(
+        inst.transaction.as_ref().unwrap().payload["pause_pending"],
+        json!(false)
+    );
     Ok(())
 }

@@ -15,9 +15,11 @@ fn paged_inventory(runtime: &HostAccess, count: usize) -> Inventory {
             "words": ["burn"],
             "pending_meta": {"expires_at_epoch": index + 10},
         }));
+        let ts = now();
         *source = Some(InventorySource {
             observation: tests::observation(runtime, LaneId::Judge),
-            completed_at: now(),
+            started_at: ts,
+            completed_at: ts,
             rows: index..index + 1,
         });
     }
@@ -37,12 +39,14 @@ fn paged_inventory(runtime: &HostAccess, count: usize) -> Inventory {
         start_offset: 0,
         offset: count as u64,
         complete: false,
+        traversal_complete: false,
         overlapping_pages: false,
         more: count < 4,
         usable: true,
         eligible_candidates: 0,
         exclusions: Default::default(),
         excluded_work: Vec::new(),
+        skipped_ungradable: std::collections::HashSet::new(),
         target: None,
     }
 }
@@ -244,7 +248,7 @@ async fn slow_pages_preserve_each_candidate_deadline_and_cannot_prove_stale_abse
         )
         .unwrap();
     lane.selected = None;
-    lane.inventory.as_mut().unwrap().target = Some(Target::Prepared(op.clone()));
+    lane.inventory.as_mut().unwrap().target = Some(Target::Prepared(Box::new(op.clone())));
     lane.select(&mut GradeServices::new(&mut runtime)).unwrap();
     assert!(
         lane.inventory.is_some(),
@@ -423,7 +427,7 @@ async fn partial_retries_preserve_inventory_failure_and_can_continue_paging() {
     assert!(
         lane.start_inventory(
             &mut GradeServices::new(&mut runtime),
-            Some(Target::Prepared(op))
+            Some(Target::Prepared(Box::new(op)))
         )
         .unwrap()
     );
@@ -534,7 +538,13 @@ async fn aggregate_assessment_expires_with_earliest_page_not_selected_or_last_pa
         .unwrap();
         let status = tests::store(&mut runtime).status(&config).unwrap();
         let participation = &status["lane_participation"]["judge"];
-        assert_eq!(participation["assessment"]["completeness"], "complete");
+        // Multi-page offset/limit inventories cannot prove atomic negative absence without
+        // a server snapshot cursor, so they report `bounded_partial` while still expiring
+        // with the earliest page's deadline.
+        assert_eq!(
+            participation["assessment"]["completeness"],
+            "bounded_partial"
+        );
         assert_eq!(participation["assessment"]["valid_until"], earliest);
         assert_eq!(participation["freshness"], "current_observation");
     }
@@ -603,7 +613,7 @@ async fn bounded_target_search_continues_past_duplicate_pages_and_tail_absence_i
                 target_id.clone(),
             )
         } else {
-            Target::Prepared(op.clone())
+            Target::Prepared(Box::new(op.clone()))
         };
         let mut lane = JudgeLane::default();
         assert!(
@@ -672,7 +682,7 @@ async fn bounded_target_search_continues_past_duplicate_pages_and_tail_absence_i
         );
         // Even an explicit end flag only completes this tail window. It
         // cannot retire a target omitted from the beginning of the list.
-        lane.inventory.as_mut().unwrap().target = Some(Target::Prepared(op.clone()));
+        lane.inventory.as_mut().unwrap().target = Some(Target::Prepared(Box::new(op.clone())));
         lane.inventory.as_mut().unwrap().ids[0] = "e".repeat(64);
         lane.inventory.as_mut().unwrap().response.body["assignments"][0]["answer_txid"] =
             json!("e".repeat(64));
@@ -751,7 +761,7 @@ async fn overlapping_zero_offset_pages_cannot_retire_an_unseen_preparation() {
     assert!(
         lane.start_inventory(
             &mut GradeServices::new(&mut runtime),
-            Some(Target::Prepared(op.clone())),
+            Some(Target::Prepared(Box::new(op.clone()))),
         )
         .unwrap()
     );
@@ -799,7 +809,10 @@ async fn blocked_judge_draft_revalidates_and_only_changed_input_retires() {
         let inventory = paged_inventory(&runtime, 1);
         let id = inventory.ids[0].clone();
         let assignment = parse_selected_assignment(&inventory.response, &id, None).unwrap();
-        let task = GradeServices::new(&mut runtime).task(&assignment).unwrap();
+        let task = GradeServices::new(&mut runtime)
+            .task(&assignment)
+            .unwrap()
+            .unwrap();
         let input = json!({"solver":task.request(),"challenge_fingerprint":null});
         let revision = GradeServices::new(&mut runtime).lane_revision().unwrap();
         let store = tests::store(&mut runtime);
@@ -995,4 +1008,1008 @@ fn pending_grade_binds_candidate_history_and_waits_on_observation_expiry() {
         match_pending(&assignment, descriptor(), observation, "config", true),
         PendingInputDecision::Retire(PendingRetirementReason::InputChanged)
     ));
+}
+
+#[tokio::test]
+async fn negative_inventory_uses_pre_request_started_at_and_fails_closed_across_multiple_pages() {
+    let mut config = Config::default();
+    config.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp, mut runtime, _stop) = tests::fixture_with(config.clone());
+    let wall = now();
+    let revision = GradeServices::new(&mut runtime).lane_revision().unwrap();
+
+    // 1. Single-page complete offset-0 inventory: negative absence IS `complete` and MUST
+    //    publish `started_at` (pre-request timestamp), NOT the later `completed_at`.
+    let mut single = paged_inventory(&runtime, 1);
+    let single_started = wall - 42;
+    let single_completed = wall - 35;
+    single.sources[0].as_mut().unwrap().started_at = single_started;
+    single.sources[0].as_mut().unwrap().completed_at = single_completed;
+    single.complete = true;
+    single.more = false;
+    {
+        let store = tests::store(&mut runtime);
+        let mut operation = store
+            .seed_operation_for_test(
+                LaneId::Judge,
+                &single.ids[0],
+                "prepared",
+                &json!({}),
+                store.control().unwrap(),
+                &revision,
+            )
+            .unwrap();
+        operation.state = "completed".into();
+        operation.payload = Some(json!({"grade": 50}));
+        store
+            .seed_transition_for_test(&operation, "fixture_completed_judgment")
+            .unwrap();
+    }
+    let mut single_lane = JudgeLane {
+        inventory: Some(single),
+        ..Default::default()
+    };
+    single_lane
+        .select(&mut GradeServices::new(&mut runtime))
+        .unwrap();
+    let status = tests::store(&mut runtime).status(&config).unwrap();
+    let assessment = &status["work"]["judge"]["assessment"];
+    assert_eq!(assessment["completeness"], "complete");
+    assert_eq!(assessment["negative_proof"], "single_page_request_start");
+    assert_eq!(assessment["locally_judgeable"], false);
+    assert_eq!(
+        assessment["observed_at"].as_i64(),
+        Some(single_started),
+        "single-page negative absence MUST publish pre-request started_at, not later completed_at"
+    );
+
+    // 2. Multi-page offset/limit inventory (even with has_more=false and zero overlaps):
+    //    MUST report `bounded_partial` (never `complete`), publish earliest `started_at`,
+    //    and MUST NOT retire an absent prepared target as `request_no_longer_current`.
+    let mut multi = paged_inventory(&runtime, 2);
+    let page1_started = wall - 45;
+    let page1_completed = wall - 40;
+    let page2_started = wall - 10;
+    let page2_completed = wall - 5;
+    multi.sources[0].as_mut().unwrap().started_at = page1_started;
+    multi.sources[0].as_mut().unwrap().completed_at = page1_completed;
+    multi.sources[1].as_mut().unwrap().started_at = page2_started;
+    multi.sources[1].as_mut().unwrap().completed_at = page2_completed;
+    multi.complete = true;
+    multi.more = false;
+    for id in &multi.ids[1..] {
+        let store = tests::store(&mut runtime);
+        let mut operation = store
+            .seed_operation_for_test(
+                LaneId::Judge,
+                id,
+                "prepared",
+                &json!({}),
+                store.control().unwrap(),
+                &revision,
+            )
+            .unwrap();
+        operation.state = "completed".into();
+        operation.payload = Some(json!({"grade": 50}));
+        store
+            .seed_transition_for_test(&operation, "fixture_completed_judgment")
+            .unwrap();
+    }
+    let absent_target = {
+        let store = tests::store(&mut runtime);
+        store
+            .seed_operation_for_test(
+                LaneId::Judge,
+                &"a".repeat(64),
+                "prepared",
+                &json!({}),
+                store.control().unwrap(),
+                &revision,
+            )
+            .unwrap()
+    };
+    let mut target_multi = paged_inventory(&runtime, 2);
+    target_multi.complete = true;
+    target_multi.more = false;
+    target_multi.target = Some(Target::Prepared(Box::new(absent_target.clone())));
+    let mut target_lane = JudgeLane {
+        inventory: Some(target_multi),
+        ..Default::default()
+    };
+    target_lane
+        .select(&mut GradeServices::new(&mut runtime))
+        .unwrap();
+    assert_eq!(
+        tests::store(&mut runtime)
+            .operation(absent_target.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "prepared",
+        "multi-page offset/limit miss must NOT retire prepared target as request_no_longer_current"
+    );
+
+    let mut multi_lane = JudgeLane {
+        inventory: Some(multi),
+        ..Default::default()
+    };
+    multi_lane
+        .select(&mut GradeServices::new(&mut runtime))
+        .unwrap();
+    let multi_status = tests::store(&mut runtime).status(&config).unwrap();
+    let multi_assessment = &multi_status["work"]["judge"]["assessment"];
+    assert_eq!(
+        multi_assessment["completeness"], "bounded_partial",
+        "multi-page offset/limit negative inventory must fail closed as bounded_partial"
+    );
+    assert!(
+        multi_assessment["negative_proof"].is_null(),
+        "multi-page offset/limit inventory must not emit single_page_request_start negative proof"
+    );
+    assert_eq!(multi_assessment["locally_judgeable"], false);
+    assert_eq!(
+        multi_assessment["observed_at"].as_i64(),
+        Some(page1_started),
+        "multi-page negative inventory must publish earliest page started_at watermark"
+    );
+}
+
+#[tokio::test]
+async fn multi_page_discovery_recovers_read_health_without_claiming_atomic_absence() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp, mut runtime, _stop) = tests::fixture_with(config.clone());
+    let key = crate::store::ReadKey::Discovery {
+        lane: LaneId::Judge,
+        source: crate::store::DiscoverySource::Assignments,
+    };
+    assert!(tests::store(&mut runtime).read_started(&key).unwrap());
+    tests::store(&mut runtime)
+        .read_finished(&key, Some(503), Some("http_5xx"))
+        .unwrap();
+    tests::store(&mut runtime)
+        .fail_read(&key, 0, 0, 0, None)
+        .unwrap();
+    // Expire backoff timer immediately while preserving `failures > 0` so next discovery runs now.
+    let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        tests::store(&mut runtime)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0
+    );
+
+    let page1 = json!({
+        "assignments": [{
+            "answer_txid": format!("{:064x}", 1),
+            "answer_epoch": 8,
+            "answer": "candidate one",
+            "words": ["burn"]
+        }],
+        "has_more": true
+    });
+    let page2 = json!({
+        "assignments": [{
+            "answer_txid": format!("{:064x}", 2),
+            "answer_epoch": 8,
+            "answer": "candidate two",
+            "words": ["burn"]
+        }],
+        "has_more": false
+    });
+    let server = tokio::spawn(async move {
+        let (s1, req1) = tests::accept(&listener).await;
+        assert!(req1.contains("offset=0"), "{req1}");
+        tests::reply(s1, 200, None, page1).await;
+        let (s2, req2) = tests::accept(&listener).await;
+        assert!(req2.contains("offset=1"), "{req2}");
+        tests::reply(s2, 200, None, page2).await;
+    });
+
+    let mut lane = JudgeLane::default();
+    assert!(
+        lane.start_inventory(&mut GradeServices::new(&mut runtime), None)
+            .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane.collect(&mut GradeServices::new(&mut runtime)).unwrap();
+    assert_eq!(lane.inventory.as_ref().unwrap().pages, 1);
+    assert!(lane.inventory.as_ref().unwrap().more);
+    // Still mid-traversal: prior discovery failure is not cleared yet.
+    assert!(
+        tests::store(&mut runtime)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0
+    );
+    lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane.collect(&mut GradeServices::new(&mut runtime)).unwrap();
+    assert_eq!(lane.inventory.as_ref().unwrap().pages, 2);
+    assert!(lane.inventory.as_ref().unwrap().traversal_complete);
+    assert!(
+        !lane.inventory.as_ref().unwrap().complete,
+        "multi-page offset/limit traversal must remain non-atomic for negative absence"
+    );
+    assert_eq!(
+        tests::store(&mut runtime)
+            .read_backoff(&key)
+            .unwrap()
+            .failures,
+        0,
+        "clean full multi-page offset-0 -> has_more:false traversal MUST recover discovery read health"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn contradictory_offset_echo_is_rejected_and_does_not_retire_target() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.judge.mode = Mode::Active;
+    let (_temp, mut runtime, _stop) = tests::fixture_with(config);
+    let revision = GradeServices::new(&mut runtime).lane_revision().unwrap();
+    let store = tests::store(&mut runtime);
+    let op = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            &"d".repeat(64),
+            "prepared",
+            &json!({}),
+            store.control().unwrap(),
+            &revision,
+        )
+        .unwrap();
+
+    // Server answers an `offset=0` query with a contradictory `"offset": 50` empty final page!
+    let server = tokio::spawn(async move {
+        let (stream, req) = tests::accept(&listener).await;
+        assert!(req.contains("offset=0"), "{req}");
+        tests::reply(
+            stream,
+            200,
+            None,
+            json!({"offset": 50, "assignments": [], "has_more": false}),
+        )
+        .await;
+    });
+
+    let mut lane = JudgeLane::default();
+    assert!(
+        lane.start_inventory(
+            &mut GradeServices::new(&mut runtime),
+            Some(Target::Prepared(Box::new(op.clone()))),
+        )
+        .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane.collect(&mut GradeServices::new(&mut runtime)).unwrap();
+    lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+    server.await.unwrap();
+
+    assert!(
+        lane.inventory.is_none(),
+        "contradictory echoed offset must reject the page without constructing complete inventory"
+    );
+    assert_eq!(
+        tests::store(&mut runtime)
+            .operation(op.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "prepared",
+        "contradictory echoed offset must never retire prepared target as discarded"
+    );
+    let key = crate::store::ReadKey::Discovery {
+        lane: LaneId::Judge,
+        source: crate::store::DiscoverySource::Assignments,
+    };
+    assert!(
+        tests::store(&mut runtime)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0,
+        "contradictory echoed offset must fail discovery inventory evaluation"
+    );
+
+    // Nonzero cursor receiving server-clamped `offset: 0` must reset cursor to 0 (never wedge).
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config2 = Config::default();
+    config2.network.base_url = format!("http://{}", listener2.local_addr().unwrap());
+    config2.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp2, mut runtime2, _stop2) = tests::fixture_with(config2);
+    tests::store(&mut runtime2)
+        .set_judge_inventory_offset(50)
+        .unwrap();
+    let server2 = tokio::spawn(async move {
+        let (stream, req) = tests::accept(&listener2).await;
+        assert!(req.contains("offset=50"), "{req}");
+        tests::reply(
+            stream,
+            200,
+            None,
+            json!({"offset": 0, "assignments": [], "has_more": false}),
+        )
+        .await;
+    });
+    let mut lane2 = JudgeLane::default();
+    assert!(
+        lane2
+            .start_inventory(&mut GradeServices::new(&mut runtime2), None)
+            .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane2.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane2
+        .collect(&mut GradeServices::new(&mut runtime2))
+        .unwrap();
+    server2.await.unwrap();
+    assert_eq!(
+        tests::store(&mut runtime2)
+            .judge_inventory_offset()
+            .unwrap(),
+        0,
+        "mismatched echoed offset on a nonzero cursor must reset judge_inventory_offset to 0"
+    );
+
+    // Mixed clamped+malformed page (`offset: 0`, invalid `assignments`) on nonzero cursor
+    // MUST also reset judge_inventory_offset to 0 instead of wedging!
+    let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config3 = Config::default();
+    config3.network.base_url = format!("http://{}", listener3.local_addr().unwrap());
+    config3.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp3, mut runtime3, _stop3) = tests::fixture_with(config3);
+    tests::store(&mut runtime3)
+        .set_judge_inventory_offset(50)
+        .unwrap();
+    let server3 = tokio::spawn(async move {
+        let (stream, req) = tests::accept(&listener3).await;
+        assert!(req.contains("offset=50"), "{req}");
+        tests::reply(
+            stream,
+            200,
+            None,
+            json!({"offset": 0, "assignments": "not-an-array", "has_more": false}),
+        )
+        .await;
+    });
+    let mut lane3 = JudgeLane::default();
+    assert!(
+        lane3
+            .start_inventory(&mut GradeServices::new(&mut runtime3), None)
+            .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane3.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane3
+        .collect(&mut GradeServices::new(&mut runtime3))
+        .unwrap();
+    server3.await.unwrap();
+    assert_eq!(
+        tests::store(&mut runtime3)
+            .judge_inventory_offset()
+            .unwrap(),
+        0,
+        "clamped+malformed page on nonzero cursor must still reset judge_inventory_offset to 0"
+    );
+}
+
+#[tokio::test]
+async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_complete() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp, mut runtime, _stop) = tests::fixture_with(config);
+
+    // Seed a prior discovery failure so we prove window 1 (4 pages) keeps failure > 0 and
+    // window 2 (page 5 reaching has_more:false) cleanly clears failures while remaining partial.
+    let key = crate::store::ReadKey::Discovery {
+        lane: LaneId::Judge,
+        source: crate::store::DiscoverySource::Assignments,
+    };
+    assert!(tests::store(&mut runtime).read_started(&key).unwrap());
+    tests::store(&mut runtime)
+        .read_finished(&key, Some(503), Some("http_5xx"))
+        .unwrap();
+    tests::store(&mut runtime)
+        .fail_read(&key, 0, 0, 0, None)
+        .unwrap();
+    let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        tests::store(&mut runtime)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0
+    );
+
+    let server = tokio::spawn(async move {
+        for idx in 0..5u64 {
+            let (stream, req) = tests::accept(&listener).await;
+            assert!(req.contains(&format!("offset={idx}")), "{req}");
+            tests::reply(
+                stream,
+                200,
+                None,
+                json!({
+                    "offset": idx,
+                    "assignments": [{
+                        "answer_txid": format!("{:064x}", idx + 10),
+                        "answer_epoch": 9,
+                        "answer": format!("candidate {idx}"),
+                        "words": ["burn"]
+                    }],
+                    "has_more": idx < 4
+                }),
+            )
+            .await;
+        }
+    });
+
+    let mut lane = JudgeLane::default();
+    // Window 1: pages 0, 1, 2, 3 (4-page cap)
+    assert!(
+        lane.start_inventory(&mut GradeServices::new(&mut runtime), None)
+            .unwrap()
+    );
+    for page_num in 1..=4 {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            &mut lane.read.as_mut().unwrap().flight.task,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        lane.collect(&mut GradeServices::new(&mut runtime)).unwrap();
+        assert_eq!(lane.inventory.as_ref().unwrap().pages, page_num);
+        if page_num < 4 {
+            lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+        }
+    }
+    assert!(!lane.inventory.as_ref().unwrap().more);
+    assert_eq!(
+        tests::store(&mut runtime).judge_inventory_offset().unwrap(),
+        4
+    );
+    assert!(
+        tests::store(&mut runtime)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0,
+        "failure must persist after bounded 4-page window 1 before reaching has_more:false"
+    );
+
+    // Window 2: page 4 (offset=4, has_more:false) completes the 5-page sweep!
+    assert!(
+        lane.start_inventory(&mut GradeServices::new(&mut runtime), None)
+            .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane.collect(&mut GradeServices::new(&mut runtime)).unwrap();
+    server.await.unwrap();
+
+    assert_eq!(
+        tests::store(&mut runtime).judge_inventory_offset().unwrap(),
+        0
+    );
+    assert!(lane.inventory.as_ref().unwrap().traversal_complete);
+    assert!(
+        !lane.inventory.as_ref().unwrap().complete,
+        "5-page sweep must never assert complete single-page negative absence"
+    );
+    assert_eq!(
+        tests::store(&mut runtime)
+            .read_backoff(&key)
+            .unwrap()
+            .failures,
+        0,
+        "clean 5-page multi-window sweep reaching has_more:false must recover discovery read health"
+    );
+
+    // Separate fixture: a 2-page traversal with an OVERLAPPING ID MUST disqualify
+    // `traversal_complete` and leave prior discovery failure `failures > 0`!
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config2 = Config::default();
+    config2.network.base_url = format!("http://{}", listener2.local_addr().unwrap());
+    config2.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp2, mut runtime2, _stop2) = tests::fixture_with(config2);
+    assert!(tests::store(&mut runtime2).read_started(&key).unwrap());
+    tests::store(&mut runtime2)
+        .read_finished(&key, Some(503), Some("http_5xx"))
+        .unwrap();
+    tests::store(&mut runtime2)
+        .fail_read(&key, 0, 0, 0, None)
+        .unwrap();
+    let db2 = rusqlite::Connection::open(_temp2.path().join("state/state.sqlite3")).unwrap();
+    db2.execute(
+        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        [],
+    )
+    .unwrap();
+    let dup_id = format!("{:064x}", 99);
+    let dup_id_clone = dup_id.clone();
+    let server2 = tokio::spawn(async move {
+        let (s1, req1) = tests::accept(&listener2).await;
+        assert!(req1.contains("offset=0"), "{req1}");
+        tests::reply(
+            s1,
+            200,
+            None,
+            json!({
+                "offset": 0,
+                "assignments": [{"answer_txid": dup_id_clone, "answer_epoch": 9, "answer": "dup", "words": ["burn"]}],
+                "has_more": true
+            }),
+        )
+        .await;
+        let (s2, req2) = tests::accept(&listener2).await;
+        assert!(req2.contains("offset=1"), "{req2}");
+        tests::reply(
+            s2,
+            200,
+            None,
+            json!({
+                "offset": 1,
+                "assignments": [{"answer_txid": dup_id, "answer_epoch": 9, "answer": "dup", "words": ["burn"]}],
+                "has_more": false
+            }),
+        )
+        .await;
+    });
+    let mut lane2 = JudgeLane::default();
+    assert!(
+        lane2
+            .start_inventory(&mut GradeServices::new(&mut runtime2), None)
+            .unwrap()
+    );
+    for step in 0..2 {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            &mut lane2.read.as_mut().unwrap().flight.task,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        lane2
+            .collect(&mut GradeServices::new(&mut runtime2))
+            .unwrap();
+        if step == 0 {
+            lane2.plan(&mut GradeServices::new(&mut runtime2)).unwrap();
+        }
+    }
+    server2.await.unwrap();
+    assert!(lane2.inventory.as_ref().unwrap().overlapping_pages);
+    assert!(!lane2.inventory.as_ref().unwrap().traversal_complete);
+    assert!(
+        tests::store(&mut runtime2)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0,
+        "overlapping multi-page traversal must not recover discovery read health"
+    );
+
+    // Separate fixture: a 5-page sweep across an AUTHORITY CHANGE between window 1 and window 2
+    // MUST NOT clear discovery read failure using a prefix collected under old authority!
+    let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config3 = Config::default();
+    config3.network.base_url = format!("http://{}", listener3.local_addr().unwrap());
+    config3.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp3, mut runtime3, _stop3) = tests::fixture_with(config3);
+    assert!(tests::store(&mut runtime3).read_started(&key).unwrap());
+    tests::store(&mut runtime3)
+        .read_finished(&key, Some(503), Some("http_5xx"))
+        .unwrap();
+    tests::store(&mut runtime3)
+        .fail_read(&key, 0, 0, 0, None)
+        .unwrap();
+    let db3 = rusqlite::Connection::open(_temp3.path().join("state/state.sqlite3")).unwrap();
+    db3.execute(
+        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        [],
+    )
+    .unwrap();
+    let server3 = tokio::spawn(async move {
+        for idx in 0..5u64 {
+            let (stream, req) = tests::accept(&listener3).await;
+            assert!(req.contains(&format!("offset={idx}")), "{req}");
+            tests::reply(
+                stream,
+                200,
+                None,
+                json!({
+                    "offset": idx,
+                    "assignments": [{
+                        "answer_txid": format!("{:064x}", idx + 200),
+                        "answer_epoch": 9,
+                        "answer": format!("auth-change {idx}"),
+                        "words": ["burn"]
+                    }],
+                    "has_more": idx < 4
+                }),
+            )
+            .await;
+        }
+    });
+    let mut lane3 = JudgeLane::default();
+    assert!(
+        lane3
+            .start_inventory(&mut GradeServices::new(&mut runtime3), None)
+            .unwrap()
+    );
+    for page_num in 1..=4 {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            &mut lane3.read.as_mut().unwrap().flight.task,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        lane3
+            .collect(&mut GradeServices::new(&mut runtime3))
+            .unwrap();
+        if page_num < 4 {
+            lane3.plan(&mut GradeServices::new(&mut runtime3)).unwrap();
+        }
+    }
+    // Advance account control generation (authority stamp change) between window 1 and window 2!
+    db3.execute(
+        "UPDATE control SET generation = generation + 1 WHERE singleton=1",
+        [],
+    )
+    .unwrap();
+    assert!(
+        lane3
+            .start_inventory(&mut GradeServices::new(&mut runtime3), None)
+            .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane3.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane3
+        .collect(&mut GradeServices::new(&mut runtime3))
+        .unwrap();
+    server3.await.unwrap();
+    assert!(
+        !lane3.inventory.as_ref().unwrap().traversal_complete,
+        "cross-authority multi-window tail must not mark traversal_complete"
+    );
+    assert!(
+        tests::store(&mut runtime3)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0,
+        "cross-authority multi-window tail must not clear discovery failure using old-authority prefix"
+    );
+
+    // Separate fixture: 5-page CROSS-WINDOW repetition (`A, B, C, D, A`) where page 5 repeats
+    // page 1's ID `A` across window 1 -> window 2 MUST NOT clear discovery failure!
+    let listener4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config4 = Config::default();
+    config4.network.base_url = format!("http://{}", listener4.local_addr().unwrap());
+    config4.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp4, mut runtime4, _stop4) = tests::fixture_with(config4);
+    assert!(tests::store(&mut runtime4).read_started(&key).unwrap());
+    tests::store(&mut runtime4)
+        .read_finished(&key, Some(503), Some("http_5xx"))
+        .unwrap();
+    tests::store(&mut runtime4)
+        .fail_read(&key, 0, 0, 0, None)
+        .unwrap();
+    let db4 = rusqlite::Connection::open(_temp4.path().join("state/state.sqlite3")).unwrap();
+    db4.execute(
+        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        [],
+    )
+    .unwrap();
+    let server4 = tokio::spawn(async move {
+        let page_ids = [
+            format!("{:064x}", 301u64),
+            format!("{:064x}", 302u64),
+            format!("{:064x}", 303u64),
+            format!("{:064x}", 304u64),
+            format!("{:064x}", 301u64),
+        ];
+        for (idx, id) in page_ids.into_iter().enumerate() {
+            let (stream, req) = tests::accept(&listener4).await;
+            assert!(req.contains(&format!("offset={idx}")), "{req}");
+            tests::reply(
+                stream,
+                200,
+                None,
+                json!({
+                    "offset": idx,
+                    "assignments": [{
+                        "answer_txid": id,
+                        "answer_epoch": 9,
+                        "answer": format!("repeat-window {idx}"),
+                        "words": ["burn"]
+                    }],
+                    "has_more": idx < 4
+                }),
+            )
+            .await;
+        }
+    });
+    let mut lane4 = JudgeLane::default();
+    assert!(
+        lane4
+            .start_inventory(&mut GradeServices::new(&mut runtime4), None)
+            .unwrap()
+    );
+    for page_num in 1..=4 {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            &mut lane4.read.as_mut().unwrap().flight.task,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        lane4
+            .collect(&mut GradeServices::new(&mut runtime4))
+            .unwrap();
+        if page_num < 4 {
+            lane4.plan(&mut GradeServices::new(&mut runtime4)).unwrap();
+        }
+    }
+    assert!(
+        lane4
+            .start_inventory(&mut GradeServices::new(&mut runtime4), None)
+            .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        &mut lane4.read.as_mut().unwrap().flight.task,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lane4
+        .collect(&mut GradeServices::new(&mut runtime4))
+        .unwrap();
+    server4.await.unwrap();
+    assert!(lane4.inventory.as_ref().unwrap().overlapping_pages);
+    assert!(!lane4.inventory.as_ref().unwrap().traversal_complete);
+    assert!(
+        tests::store(&mut runtime4)
+            .read_backoff(&key)
+            .unwrap()
+            .failures
+            > 0
+    );
+}
+
+#[tokio::test]
+async fn prepared_judge_revalidation_requires_matching_payload_target() {
+    let mut config = Config::default();
+    config.capabilities.judge.mode = Mode::Active;
+    let (_temp, mut runtime, _stop) = tests::fixture_with(config);
+    let assign_ok = format!("{:064x}", 901u64);
+    let assign_mismatch = format!("{:064x}", 903u64);
+    let assign_other = format!("{:064x}", 904u64);
+    let revision = GradeServices::new(&mut runtime).lane_revision().unwrap();
+    let control = tests::store(&mut runtime).control().unwrap();
+    let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
+
+    let canonical_raw = |assign_id: &str| {
+        format!(
+            r#"{{"solver":{{"id":"j1","kind":"judge","epoch":9,"assignment":"{assign_id}","candidate":"candidate answer text","words":["burn"],"author_history":{{"entries":[],"coverage":"missing"}},"candidate_author":null,"min_chars":1,"max_chars":500,"history":[],"core_guidance":"","guidance":""}}}}"#
+        )
+    };
+    let make_inventory = |rt: &HostAccess, assign_id: &str, op: Operation| {
+        let ts = now();
+        Inventory {
+            ids: vec![assign_id.to_owned()],
+            response: Response {
+                status: 200,
+                body: json!({
+                    "assignments": [{
+                        "answer_txid": assign_id,
+                        "answer_epoch": 9,
+                        "answer": "candidate answer text",
+                        "words": ["burn"]
+                    }],
+                    "has_more": false
+                }),
+                retry_after_seconds: None,
+                read_failure: None,
+            },
+            sources: [
+                Some(InventorySource {
+                    observation: tests::observation(rt, LaneId::Judge),
+                    started_at: ts,
+                    completed_at: ts,
+                    rows: 0..1,
+                }),
+                None,
+                None,
+                None,
+            ],
+            pages: 1,
+            start_offset: 0,
+            offset: 1,
+            complete: true,
+            traversal_complete: true,
+            overlapping_pages: false,
+            more: false,
+            usable: true,
+            eligible_candidates: 1,
+            exclusions: Default::default(),
+            excluded_work: Vec::new(),
+            skipped_ungradable: std::collections::HashSet::new(),
+            target: Some(Target::Prepared(Box::new(op))),
+        }
+    };
+
+    let mut op_ok = tests::store(&mut runtime)
+        .seed_operation_for_test(
+            LaneId::Judge,
+            &assign_ok,
+            "prepared",
+            &json!({}),
+            control,
+            &revision,
+        )
+        .unwrap();
+    op_ok.payload = Some(json!({
+        "assignment": assign_ok,
+        "score": 2,
+        "reasoning": "Grounded evaluation matching the candidate answer."
+    }));
+    tests::store(&mut runtime)
+        .seed_transition_for_test(&op_ok, "fixture_prepared_grade_ok")
+        .unwrap();
+    db.execute(
+        "UPDATE operations SET request=?1 WHERE id=?2",
+        rusqlite::params![canonical_raw(&assign_ok), op_ok.id],
+    )
+    .unwrap();
+    let reloaded_ok = tests::store(&mut runtime)
+        .operation(op_ok.id)
+        .unwrap()
+        .unwrap();
+    let mut lane_ok = JudgeLane {
+        inventory: Some(make_inventory(&runtime, &assign_ok, reloaded_ok)),
+        ..Default::default()
+    };
+    lane_ok
+        .accept_assignment(&mut GradeServices::new(&mut runtime), &assign_ok, None)
+        .unwrap();
+    assert!(lane_ok.ready.is_some());
+    db.execute(
+        "UPDATE operations SET state='discarded' WHERE id=?1",
+        [op_ok.id],
+    )
+    .unwrap();
+
+    let mut op_mismatch = tests::store(&mut runtime)
+        .seed_operation_for_test(
+            LaneId::Judge,
+            &assign_mismatch,
+            "prepared",
+            &json!({}),
+            control,
+            &revision,
+        )
+        .unwrap();
+    op_mismatch.payload = Some(json!({
+        "assignment": assign_other,
+        "score": 2,
+        "reasoning": "Grounded evaluation targeting a different assignment."
+    }));
+    tests::store(&mut runtime)
+        .seed_transition_for_test(&op_mismatch, "fixture_prepared_grade_mismatch")
+        .unwrap();
+    db.execute(
+        "UPDATE operations SET request=?1 WHERE id=?2",
+        rusqlite::params![canonical_raw(&assign_mismatch), op_mismatch.id],
+    )
+    .unwrap();
+    let reloaded_mismatch = tests::store(&mut runtime)
+        .operation(op_mismatch.id)
+        .unwrap()
+        .unwrap();
+    let mut lane_mismatch = JudgeLane {
+        inventory: Some(make_inventory(
+            &runtime,
+            &assign_mismatch,
+            reloaded_mismatch,
+        )),
+        ..Default::default()
+    };
+    lane_mismatch
+        .accept_assignment(
+            &mut GradeServices::new(&mut runtime),
+            &assign_mismatch,
+            None,
+        )
+        .unwrap();
+    assert!(lane_mismatch.ready.is_none());
+    assert_eq!(
+        tests::store(&mut runtime)
+            .operation(op_mismatch.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "discarded"
+    );
+}
+
+#[tokio::test]
+async fn ungradable_skip_preserves_inventory_index_alignment() {
+    let mut config = Config::default();
+    config.capabilities.judge.mode = Mode::Active;
+    let (_temp, mut runtime, _stop) = tests::fixture_with(config);
+    let mut inv = paged_inventory(&runtime, 2);
+    let bad_id = inv.ids[0].clone();
+    let good_id = inv.ids[1].clone();
+    inv.skipped_ungradable.insert(bad_id);
+    let lane = JudgeLane {
+        inventory: Some(inv),
+        ..Default::default()
+    };
+    let sel = lane.candidates(&GradeServices::new(&mut runtime)).unwrap();
+    assert_eq!(sel.candidates, vec![good_id.clone()]);
+    assert_eq!(sel.exclusions.get("task_context_invalid"), Some(&1));
+    assert_eq!(sel.excluded_work, vec![(0, "task_context_invalid")]);
+    let inv_ref = lane.inventory.as_ref().unwrap();
+    assert_eq!(inv_ref.ids.len(), 2);
+    assert_eq!(inv_ref.candidate_source(&good_id).unwrap().rows, 1..2);
 }

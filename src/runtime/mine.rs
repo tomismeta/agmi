@@ -48,13 +48,24 @@ impl MineLane {
             if !services.draft_current(&binding)? {
                 return Ok(());
             }
-            let input: Input = serde::Deserialize::deserialize(&op.request)?;
-            if challenge_matches(
-                &challenge,
-                &input.solver,
-                input.challenge_fingerprint.as_deref(),
-                false,
-            ) {
+            let expected_prefix = format!("{}:", challenge.epoch);
+            let current = if op.strict_epoch == Some(challenge.epoch)
+                && op.key.starts_with(&expected_prefix)
+            {
+                serde::Deserialize::deserialize(&op.request)
+                    .ok()
+                    .is_some_and(|input: Input| {
+                        challenge_matches(
+                            &challenge,
+                            &input.solver,
+                            input.challenge_fingerprint.as_deref(),
+                            false,
+                        )
+                    })
+            } else {
+                false
+            };
+            if current {
                 self.ready =
                     Some(services.emit_ready(crate::protocol::MineIntent, binding, observation)?);
             } else {

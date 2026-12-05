@@ -584,6 +584,7 @@ fn defaults() -> Value {
         value["capabilities"][lane]["preparation"]["max_uncertain_replacements_per_work"] =
             json!(1);
     }
+    value["identity"]["permit_ttl_seconds"] = Value::Null;
     value["capabilities"]["answer"]["preparation"]["answer_loop"] = Value::Null;
     value
 }
@@ -660,7 +661,8 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         }
         Value::Null
             if path.ends_with(".schedule.discovery_retry_seconds")
-                || path.ends_with(".schedule.discovery_backoff_max_seconds") =>
+                || path.ends_with(".schedule.discovery_backoff_max_seconds")
+                || path == "identity.permit_ttl_seconds" =>
         {
             "integer|null"
         }
@@ -703,6 +705,12 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
     if path.ends_with(".max_uncertain_replacements_per_work") {
         setting["minimum"] = json!(0);
         setting["maximum"] = json!(8);
+    }
+    if path == "identity.permit_ttl_seconds" {
+        setting["minimum"] = json!(1);
+        setting["description"] = json!(
+            "Maximum age in seconds of an in-memory verified identity permit (defaults to 300 when omitted), independent of identity.read_http_seconds HTTP read timeout."
+        );
     }
     if path.ends_with(".schedule.observation_max_age_seconds") {
         setting["minimum"] = json!(1);

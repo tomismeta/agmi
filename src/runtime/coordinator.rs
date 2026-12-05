@@ -45,16 +45,28 @@ impl HostContext {
         Ok(())
     }
 
+    pub(in crate::runtime) fn permit_admit_before(&self) -> Result<Option<std::time::Instant>> {
+        if self.reload_blocked {
+            return Ok(None);
+        }
+        let Some(permit) = self.permit.as_ref() else {
+            return Ok(None);
+        };
+        if permit.authority_epoch != self.authority_epoch {
+            return Ok(None);
+        }
+        let control = self.store.control()?;
+        if control != permit.control {
+            return Ok(None);
+        }
+        let ttl = Duration::from_secs(self.config.identity.effective_permit_ttl_seconds());
+        Ok(Some(permit.completed_at + ttl))
+    }
+
     pub(in crate::runtime) fn permit_current(&self) -> Result<bool> {
-        Ok(self.permit.as_ref().is_some_and(|permit| {
-            permit.authority_epoch == self.authority_epoch
-                && permit.completed_at.elapsed()
-                    <= Duration::from_secs(self.config.identity.read_http_seconds)
-                && self
-                    .store
-                    .control()
-                    .is_ok_and(|control| control == permit.control)
-        }) && !self.reload_blocked)
+        Ok(self
+            .permit_admit_before()?
+            .is_some_and(|admit_before| std::time::Instant::now() < admit_before))
     }
 
     pub(in crate::runtime) fn start_identity(&mut self, kind: LaneId) -> Result<()> {
@@ -100,8 +112,9 @@ impl HostContext {
             let completed_at = read.flight.completed()?;
             if outcome == HostedIdentityOutcome::Verified
                 && completed_at.elapsed()
-                    <= Duration::from_secs(self.config.identity.read_http_seconds)
+                    <= Duration::from_secs(self.config.identity.effective_permit_ttl_seconds())
             {
+                self.challenge_auth_denied = false;
                 self.permit = Some(IdentityPermit {
                     authority_epoch: self.authority_epoch,
                     control: read.flight.control,
@@ -147,13 +160,14 @@ impl HostContext {
     ) -> Result<()> {
         let mut gates = Vec::with_capacity(LaneId::COUNT);
         let mut candidates = Vec::with_capacity(LaneId::COUNT);
+        let permit_admit_before = self.permit_admit_before()?;
         for id in LaneId::ALL {
             let Some(ready) = lanes.ready(id) else {
                 continue;
             };
             let mut coordinator_exclusion = if !self.ready_current(ready)? {
                 Some("ready_not_current")
-            } else if !self.admission_allowed(&ready.op)? {
+            } else if permit_admit_before.is_none() || !self.admission_allowed(&ready.op)? {
                 Some("coordinator_admission_closed")
             } else if self
                 .store
@@ -179,6 +193,8 @@ impl HostContext {
                 stamp: &ready.observation.stamp,
                 observation_admit_before: ready.observation.admit_before,
                 observation_admit_before_unix: ready.observation.admit_before_unix,
+                identity_permit_admit_before: permit_admit_before
+                    .unwrap_or_else(std::time::Instant::now),
                 due_at: ready.due_at,
             });
         }

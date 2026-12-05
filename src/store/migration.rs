@@ -102,6 +102,13 @@ fn table_exists(db: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 fn open_existing(state: &Path, writable: bool) -> Result<Option<Connection>> {
+    open_existing_with_timeout(state, writable, std::time::Duration::from_secs(5))
+}
+fn open_existing_with_timeout(
+    state: &Path,
+    writable: bool,
+    timeout: std::time::Duration,
+) -> Result<Option<Connection>> {
     let path = state.join("state.sqlite3");
     let metadata = match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -129,7 +136,7 @@ fn open_existing(state: &Path, writable: bool) -> Result<Option<Connection>> {
             .map_err(|_| anyhow::anyhow!("database opening lock poisoned"))?;
         Connection::open_with_flags(&path, flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?
     };
-    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.busy_timeout(timeout)?;
     let reopened = fs::symlink_metadata(&path)?;
     ensure!(
         same_journal_file(&metadata, &reopened),
@@ -512,8 +519,78 @@ pub(crate) struct UpgradeInspection {
     pub pending: Option<Value>,
 }
 
+/// Timeout-bounded config resolution for pinned recovery drain probes: inspects
+/// `control.version` first so non-current (older `< CURRENT_JOURNAL_FORMAT` or newer
+/// `> CURRENT_JOURNAL_FORMAT`, even with future TOML keys) journals skip local draining
+/// before `Config::parse_bytes`, while `MarkerOnly` current-format configs parse cleanly.
+pub(crate) fn inspect_current_format_config_for_handoff_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<Option<Config>> {
+    if matches!(
+        fs::symlink_metadata(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(None);
+    }
+    let abs_path = absolute(path)?;
+    let source = bytes(&abs_path)?;
+    let text = std::str::from_utf8(&source)?;
+    let parsed: toml::Value = toml::from_str(text)?;
+    let root = abs_path
+        .parent()
+        .context("config has no parent directory")?;
+    let raw_state_dir = parsed
+        .get("state_dir")
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Config::default().state_dir);
+    let state_dir = crate::config::resolve_path(root, &raw_state_dir);
+    let Some(db) = open_existing_with_timeout(&state_dir, false, timeout)? else {
+        return Ok(None);
+    };
+    let version: i64 = db.query_row("SELECT version FROM control WHERE singleton=1", [], |r| {
+        r.get(0)
+    })?;
+    drop(db);
+    if version != CURRENT_JOURNAL_FORMAT {
+        return Ok(None);
+    }
+    let global = global_shape(&parsed)?;
+    let marked = parsed.get("schema_version").is_some();
+    let config = if global {
+        let legacy = legacy::Legacy::parse(&source)?;
+        let baseline = legacy.candidate(Some(&json!({"answer":1,"judge":1,"mine":1})))?;
+        Config::parse_bytes(&abs_path, baseline.as_bytes(), false)?
+    } else if marked {
+        Config::parse_bytes(&abs_path, unversioned(text)?.as_bytes(), false)?
+    } else {
+        Config::parse_bytes(&abs_path, &source, false)?
+    };
+    Ok(Some(config))
+}
+
 /// Classify an installed source without provisioning locks, policy or authority.
 pub(crate) fn inspect_upgrade(path: &Path) -> Result<UpgradeInspection> {
+    inspect_upgrade_with_timeout(path, std::time::Duration::from_secs(5))
+}
+
+/// Classify an installed source with an explicit SQLite busy-wait ceiling so callers
+/// (such as drain probes and stop-exclusion barriers) share one end-to-end deadline.
+pub(crate) fn inspect_upgrade_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<UpgradeInspection> {
+    Ok(inspect_upgrade_with_config_timeout(path, timeout)?.0)
+}
+
+/// Same as `inspect_upgrade_with_timeout`, also returning the parsed `Config` (already
+/// handling `Legacy` and `MarkerOnly` `schema_version` configs without re-parsing via
+/// strict `Config::load_metadata`).
+pub(crate) fn inspect_upgrade_with_config_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<(UpgradeInspection, Config)> {
     let path = absolute(path)?;
     let source = bytes(&path)?;
     let text = std::str::from_utf8(&source)?;
@@ -547,12 +624,12 @@ pub(crate) fn inspect_upgrade(path: &Path) -> Result<UpgradeInspection> {
         dispatch_sequence: None,
         pending: None,
     };
-    let Some(db) = open_existing(&config.state_dir, false)? else {
+    let Some(db) = open_existing_with_timeout(&config.state_dir, false, timeout)? else {
         ensure!(
             read_binding(&config)?.is_none() && marker(&config)?.is_empty(),
             "bound journal missing; not an uninitialized configuration"
         );
-        return Ok(result);
+        return Ok((result, config));
     };
     let tx = db.unchecked_transaction()?;
     let (version, paused, generation): (i64, bool, i64) = tx.query_row(
@@ -585,7 +662,7 @@ pub(crate) fn inspect_upgrade(path: &Path) -> Result<UpgradeInspection> {
                 .context(MigrationError::Conflict)?;
             result.kind = UpgradeKind::Pending;
             result.pending = Some(status_value(&tx)?);
-            return Ok(result);
+            return Ok((result, config));
         }
     } else {
         ensure!(
@@ -605,7 +682,7 @@ pub(crate) fn inspect_upgrade(path: &Path) -> Result<UpgradeInspection> {
     if version != CURRENT_JOURNAL_FORMAT {
         result.kind = UpgradeKind::Conversion;
     }
-    Ok(result)
+    Ok((result, config))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

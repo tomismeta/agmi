@@ -415,7 +415,9 @@ fn qualify_catalog_model(
         return Err(not_started(API_UNSUPPORTED));
     }
     if reasoning != "off" {
+        let dialect_unverified = entry["thinking"]["dialectUnverified"].as_bool() == Some(true);
         let supported = entry["reasoning"].as_bool() == Some(true)
+            && !dialect_unverified
             && entry["thinking"]["efforts"]
                 .as_array()
                 .is_some_and(|list| list.iter().any(|e| e.as_str() == Some(reasoning)));
@@ -489,7 +491,11 @@ pub(super) async fn preflight(
                     "tools": [],
                 },
                 "options": {
-                    "disableReasoning": reasoning_off,
+                    // Use `forceReasoningOff` without `disableReasoning` to avoid
+                    // multi-request off-switch thinking probes on custom
+                    // openai-completions endpoints while requesting best-effort
+                    // reasoning suppression on the adapter.
+                    "disableReasoning": false,
                     "forceReasoningOff": reasoning_off,
                     "toolChoice": "none",
                     "maxHttpAttempts": 1,
@@ -1073,5 +1079,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure_code(&err), "native_output_limit");
         assert_eq!(flag.load(Ordering::Acquire), STDERR_OUTPUT_LIMIT);
+    }
+
+    #[test]
+    fn unverified_thinking_dialect_is_refused_when_reasoning_enabled_and_allowed_when_off() {
+        let models = vec![json!({
+            "provider": "custom-openai",
+            "id": "unverified-r",
+            "api": "openai-completions",
+            "reasoning": true,
+            "maxTokens": 1024,
+            "thinking": {
+                "mode": "effort",
+                "efforts": ["low", "medium", "high"],
+                "dialectUnverified": true
+            }
+        })];
+        let err =
+            qualify_catalog_model(&models, "custom-openai", "unverified-r", "high").unwrap_err();
+        assert_eq!(failure_code(&err), API_UNSUPPORTED);
+        assert!(qualify_catalog_model(&models, "custom-openai", "unverified-r", "off").is_ok());
     }
 }

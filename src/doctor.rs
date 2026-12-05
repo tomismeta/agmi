@@ -223,9 +223,17 @@ pub fn check(path: &Path, repair: bool) -> Value {
     };
     // Refresh after repair/restoration. A changed or invalid configuration is not
     // silently diagnosed using the old account's state.
+    let mut prelaunch_storms = Vec::new();
     let mut report = match Config::load_metadata(path) {
-        Ok(current) => health::check(path, &current, health::Options::default())
-            .unwrap_or_else(|_| unknown_report("local_evidence_unavailable")),
+        Ok(current) => {
+            if let Ok(Some(store)) = store::Store::read_only(&current)
+                && let Ok(storms) = store.prelaunch_storms()
+            {
+                prelaunch_storms = storms;
+            }
+            health::check(path, &current, health::Options::default())
+                .unwrap_or_else(|_| unknown_report("local_evidence_unavailable"))
+        }
         Err(_) => unknown_report("config_changed_during_doctor"),
     };
     report["repair_requested"] = json!(repair);
@@ -254,7 +262,165 @@ pub fn check(path: &Path, repair: bool) -> Value {
             .as_str().is_some_and(|action| action != "none")});
     health::qualify_doctor(&mut report, &repairs);
     report["repairs"] = repairs;
+    if !prelaunch_storms.is_empty() {
+        report["prelaunch_storms"] = Value::Array(prelaunch_storms);
+    }
+    if let Some(linger) = check_systemd_linger() {
+        report["linger"] = linger;
+    }
     report
+}
+
+/// Thread-free, nonblocking `poll(2)`-bounded stdout capture with capped buffer and
+/// bounded kill/reap so neither a wedged child nor an inherited stdout pipe held open
+/// by a grandchild can ever block the caller past `timeout` or leak a reader thread.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn capture_command_stdout_bounded(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.process_group(0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let child_pid = child.id() as libc::pid_t;
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            let _ = libc::kill(-child_pid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.try_wait();
+            return None;
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut eof = false;
+    let mut status = None;
+
+    let bounded_kill_reap = |child: &mut std::process::Child| {
+        if child_pid > 0 {
+            unsafe {
+                let _ = libc::kill(-child_pid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let reap_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < reap_deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    loop {
+        if !eof {
+            loop {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                match stdout.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if buf.len() < max_bytes {
+                            let take = (max_bytes - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => status = Some(st),
+                Ok(None) => {}
+                Err(_) => {
+                    bounded_kill_reap(&mut child);
+                    return None;
+                }
+            }
+        }
+        if eof && let Some(st) = status {
+            return st.success().then_some(buf);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            // Kill the entire process group (including any inherited grandchild holding stdout)
+            // and drop our fd immediately with zero lingering reader threads.
+            bounded_kill_reap(&mut child);
+            return None;
+        }
+        let slice_ms = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(25))
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        if !eof {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let _ = unsafe { libc::poll(&mut pfd, 1, slice_ms) };
+        } else {
+            std::thread::sleep(Duration::from_millis(slice_ms as u64));
+        }
+    }
+}
+
+fn check_systemd_linger() -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        use std::time::Duration;
+
+        let uid = unsafe { libc::geteuid() };
+        let mut cmd = Command::new("loginctl");
+        cmd.args(["show-user", &uid.to_string(), "-p", "Linger", "--value"]);
+        let buf = capture_command_stdout_bounded(cmd, Duration::from_secs(3), 16 * 1024)?;
+        let text = String::from_utf8_lossy(&buf).trim().to_ascii_lowercase();
+        let enabled = match text.as_str() {
+            "yes" => true,
+            "no" => false,
+            _ => return None,
+        };
+        Some(json!({
+            "checked": true,
+            "enabled": enabled,
+            "note": if enabled {
+                "systemd user linger enabled"
+            } else {
+                "systemd user linger disabled; background agmi.service may stop on logout (run `loginctl enable-linger`)"
+            },
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -355,5 +521,53 @@ mod tests {
         assert_eq!(repairs["counts"]["applied"], 0);
         assert_eq!(repairs["details_truncated"], true);
         assert!(REPAIR_ARRAYS.iter().all(|key| repairs[*key].is_null()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_command_stdout_bounded_handles_cap_and_inherited_idle_pipe() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        // 1. Normal fast command.
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf 'yes\\n'"]);
+        let out = capture_command_stdout_bounded(ok_cmd, Duration::from_secs(2), 1024).unwrap();
+        assert_eq!(out, b"yes\n");
+
+        // 2. Output larger than capture cap is truncated cleanly without blocking.
+        let mut big_cmd = Command::new("sh");
+        big_cmd.args(["-c", "head -c 65536 /dev/zero | tr '\\0' 'A'"]);
+        let big = capture_command_stdout_bounded(big_cmd, Duration::from_secs(2), 1024).unwrap();
+        assert_eq!(big.len(), 1024);
+        assert!(big.iter().all(|&b| b == b'A'));
+
+        // 3. Inherited idle stdout pipe held open by a grandchild after parent exits must
+        //    return None cleanly right at the deadline without hanging or leaking a reader thread.
+        let mut leak_cmd = Command::new("sh");
+        leak_cmd.args(["-c", "printf 'yes\\n'; sleep 30 & exit 0"]);
+        let started = Instant::now();
+        let leaked = capture_command_stdout_bounded(leak_cmd, Duration::from_millis(200), 1024);
+        assert!(leaked.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "inherited idle pipe must not block past bounded deadline (elapsed={:?})",
+            started.elapsed()
+        );
+        // 4. Continuous infinite stdout producer must still respect the deadline even after
+        //    the capture buffer is full (inner read loop must be time-bounded).
+        let mut flood_cmd = Command::new("sh");
+        flood_cmd.args([
+            "-c",
+            "while true; do printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; done",
+        ]);
+        let started_flood = Instant::now();
+        let flooded = capture_command_stdout_bounded(flood_cmd, Duration::from_millis(200), 1024);
+        assert!(flooded.is_none());
+        assert!(
+            started_flood.elapsed() < Duration::from_secs(2),
+            "continuous stdout flood must not postpone bounded deadline (elapsed={:?})",
+            started_flood.elapsed()
+        );
     }
 }

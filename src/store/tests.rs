@@ -4806,3 +4806,2485 @@ fn unchanged_observation_retains_transition_age_and_private_candidates() {
             .contains("private-job-canary")
     );
 }
+
+#[test]
+fn c11_c12_c3_read_time_projections_and_operator_ack_preserve_immutable_ledger() {
+    let (_temp, config, mut store) = participation_fixture();
+    store.set_authority_epoch(1).unwrap();
+    let stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: store.lane_control(LaneId::Answer).unwrap().control_revision,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Answer).unwrap(),
+    };
+    // Observe epoch 100 on Answer lane.
+    assert!(
+        store
+            .seed_lane_observation_for_test(
+                LaneId::Answer,
+                LaneObservationStamp {
+                    authority_epoch: 1,
+                    generation: stamp.account_generation,
+                    request_sequence: 1,
+                    started_at: now(),
+                    completed_at: now(),
+                },
+                LaneObservation {
+                    epoch: 100,
+                    answered: false,
+                    fingerprint: "fp-100",
+                    challenge: &json!({"epoch": 100, "answered": false}),
+                },
+            )
+            .unwrap()
+    );
+
+    // 1. C11: Ancient unbound Judge 'unknown' from epoch 80 does NOT keep routing_busy wedged.
+    let ancient_judge = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "assign-old",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["burn"],"min_chars":4,"max_chars":100}}),
+            store.control().unwrap(),
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    // Backdate updated_at by 48h so it is also strictly aged historical uncertainty.
+    let old_ts = now() - 48 * 3600;
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![ancient_judge.id, old_ts],
+        )
+        .unwrap();
+    // 1a. Without assignment-specific Judge inventory proof, even an answer_epoch=80 Judge
+    //     unbound unknown keeps routing_busy = true (answer_epoch is NOT assignment expiry!).
+    assert!(
+        store.routing_busy(&config).unwrap(),
+        "Judge unbound unknown without positive assignment absence proof must keep routing_busy = true"
+    );
+    // 1b. Record a fresh, complete, stamp-matched Judge inventory proving `assign-old` absent.
+    store.runtime_state(&config, false).unwrap();
+    let judge_stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: store.lane_control(LaneId::Judge).unwrap().control_revision,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
+    };
+    let judge_at = now();
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &judge_stamp,
+            &json!({
+                "source": "assignments",
+                "observed_at": judge_at,
+                "valid_until": judge_at + 300,
+                "completeness": "complete",
+                "negative_proof": "single_page_request_start",
+                "observed_opportunities": 0,
+                "eligible_candidates": 0,
+                "exclusions": {},
+                "locally_judgeable": false,
+                "excluded_work": [],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+    assert!(
+        !store.routing_busy(&config).unwrap(),
+        "C11: historical unbound Judge unknown proven absent by complete inventory must not wedge routing changes"
+    );
+
+    // 2. C12: Audited operator ack keeps ledger state='unknown' immutable, emits audit event,
+    //    clears pending_outcome_uncertain warning & risk_attention without permitting replay.
+    let status_before = store.status(&config).unwrap();
+    let health_before = crate::health::evaluate(
+        &config,
+        crate::health::Options::default(),
+        &status_before,
+        now(),
+    );
+    assert!(
+        health_before["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "historical_outcome_uncertain" || w == "pending_outcome_uncertain")
+    );
+    let ack = store
+        .acknowledge_uncertain_operation(ancient_judge.id)
+        .unwrap();
+    assert_eq!(ack["state"], "unknown");
+    assert_eq!(ack["ledger_mutated"], false);
+    assert_eq!(ack["replay_authorized"], false);
+    assert_eq!(ack["already_acknowledged"], false);
+    assert_eq!(
+        store.operation(ancient_judge.id).unwrap().unwrap().state,
+        "unknown",
+        "ledger state must remain strictly immutable 'unknown'"
+    );
+    // Idempotent second ack preserves original timestamp.
+    let ack2 = store
+        .acknowledge_uncertain_operation(ancient_judge.id)
+        .unwrap();
+    assert_eq!(ack2["already_acknowledged"], true);
+    assert_eq!(
+        ack2["operator_acknowledged_at"],
+        ack["operator_acknowledged_at"]
+    );
+    let status_after = store.status(&config).unwrap();
+    let health_after = crate::health::evaluate(
+        &config,
+        crate::health::Options::default(),
+        &status_after,
+        now(),
+    );
+    assert!(
+        !health_after["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "pending_outcome_uncertain" || w == "historical_outcome_uncertain"),
+        "acknowledged unknown should no longer trigger pending/historical_outcome_uncertain"
+    );
+    assert!(
+        health_after["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "acknowledged_historical_uncertainty")
+    );
+
+    // 2b. Verify ack preserves prior operation_evidence.observed_at and refuses malformed policy.
+    let prior_observed = now() - 7200;
+    let ack_obs_op = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "assign-old-obs",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["burn"],"min_chars":4,"max_chars":100}}),
+            store.control().unwrap(),
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![ack_obs_op.id, old_ts],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id, policy, observed_at) VALUES (?1, ?2, ?3)",
+            params![
+                ack_obs_op.id,
+                r#"{"retry_after_seconds":60}"#,
+                prior_observed
+            ],
+        )
+        .unwrap();
+    store
+        .acknowledge_uncertain_operation(ack_obs_op.id)
+        .unwrap();
+    let obs_after: Option<i64> = store
+        .db
+        .query_row(
+            "SELECT observed_at FROM operation_evidence WHERE operation_id=?1",
+            [ack_obs_op.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        obs_after,
+        Some(prior_observed),
+        "recover ack must never overwrite operation_evidence.observed_at"
+    );
+    // Malformed existing policy fails closed rather than silently overwriting.
+    let bad_policy_op = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "assign-bad-policy",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["burn"],"min_chars":4,"max_chars":100}}),
+            store.control().unwrap(),
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![bad_policy_op.id, old_ts],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id, policy) VALUES (?1, 'not-json')",
+            [bad_policy_op.id],
+        )
+        .unwrap();
+    assert!(
+        store
+            .acknowledge_uncertain_operation(bad_policy_op.id)
+            .is_err(),
+        "malformed existing operation_evidence.policy must fail closed on ack"
+    );
+    store
+        .db
+        .execute(
+            "DELETE FROM operation_evidence WHERE operation_id=?1",
+            [bad_policy_op.id],
+        )
+        .unwrap();
+
+    // 2c. Judge assignment STILL present in current inventory (or unverified without inventory)
+    //     MUST keep routing_busy = true even if unbound and acknowledged (ack is a note, never a
+    //     live-routing waiver).
+    let live_judge_e_minus_1 = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "assign-live-e-1",
+            "prepared",
+            &json!({"solver":{"epoch":99,"words":["burn"],"min_chars":4,"max_chars":100}}),
+            store.control().unwrap(),
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown' WHERE id=?1",
+            [live_judge_e_minus_1.id],
+        )
+        .unwrap();
+    // Update Judge inventory so `assign-live-e-1` is actively present in excluded_work!
+    let judge_at_live = now();
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &judge_stamp,
+            &json!({
+                "source": "assignments",
+                "observed_at": judge_at_live,
+                "valid_until": judge_at_live + 300,
+                "completeness": "complete",
+                "negative_proof": "single_page_request_start",
+                "observed_opportunities": 1,
+                "eligible_candidates": 0,
+                "exclusions": {"already_attempted": 1},
+                "locally_judgeable": false,
+                "excluded_work": [{"work_key": "assign-live-e-1", "reason": "already_attempted"}],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+    assert!(
+        store.routing_busy(&config).unwrap(),
+        "Judge unbound unknown present in current inventory must block routing changes"
+    );
+    store
+        .acknowledge_uncertain_operation(live_judge_e_minus_1.id)
+        .unwrap();
+    assert!(
+        store.routing_busy(&config).unwrap(),
+        "acknowledging a live Judge unknown must NEVER waive routing_busy"
+    );
+    let status_live_ack = store.status(&config).unwrap();
+    let health_live_ack = crate::health::evaluate(
+        &config,
+        crate::health::Options::default(),
+        &status_live_ack,
+        now(),
+    );
+    assert!(
+        health_live_ack["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "pending_outcome_uncertain"),
+        "acknowledging a live unknown must keep pending_outcome_uncertain visible"
+    );
+    // Retire live_judge_e_minus_1 back to final and restore idle Judge inventory for C3 checks.
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='final' WHERE id=?1",
+            [live_judge_e_minus_1.id],
+        )
+        .unwrap();
+    let judge_at_idle = now();
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &judge_stamp,
+            &json!({
+                "source": "assignments",
+                "observed_at": judge_at_idle,
+                "valid_until": judge_at_idle + 300,
+                "completeness": "complete",
+                "negative_proof": "single_page_request_start",
+                "observed_opportunities": 0,
+                "eligible_candidates": 0,
+                "exclusions": {},
+                "locally_judgeable": false,
+                "excluded_work": [],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+
+    // 3. C3: Confirmed op >= 4 epochs behind & >= 6h old stops indefinite receipt polling
+    //    and projects settlement_window_closed without fabricating 'final', while STILL
+    //    keeping routing_busy = true so rebind cannot clear lane_observations and poll on a new route.
+    let mut old_confirmed = store
+        .seed_operation_for_test(
+            LaneId::Answer,
+            "90:fp-90",
+            "prepared",
+            &json!({"solver":{"epoch":90,"words":["burn"],"min_chars":4,"max_chars":100}}),
+            store.control().unwrap(),
+            &config.lane_revision(LaneId::Answer).unwrap(),
+        )
+        .unwrap();
+    old_confirmed.txid = Some("0xdeadbeef01".into());
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='confirmed', txid=?2, created_at=?3, updated_at=?3, next_at=0 WHERE id=?1",
+            params![old_confirmed.id, "0xdeadbeef01", now() - 8 * 3600],
+        )
+        .unwrap();
+    assert!(
+        store.routing_busy(&config).unwrap(),
+        "C3/H1: bound confirmed op must stay a routing blocker until authoritative terminal evidence"
+    );
+    let mut pass = ReconciliationPass::default();
+    let batch = store
+        .reconciliation_batch(&config, LaneId::Answer, &mut pass)
+        .unwrap();
+    assert!(
+        !batch.iter().any(|op| op.id == old_confirmed.id),
+        "C3: closed-window confirmed op must stop indefinite receipt polling"
+    );
+    let status_c3 = store.status(&config).unwrap();
+    let row_c3 = status_c3["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["operation_id"] == old_confirmed.id)
+        .unwrap();
+    assert_eq!(row_c3["state"], "confirmed", "never fabricate 'final'");
+    assert_eq!(row_c3["settlement_status"], "settlement_window_closed");
+    let health_c3 = crate::health::evaluate(
+        &config,
+        crate::health::Options::default(),
+        &status_c3,
+        now(),
+    );
+    assert!(
+        health_c3["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "settlement_window_closed")
+    );
+
+    // 4. Non-unknown operations are refused by acknowledge_uncertain_operation.
+    assert!(
+        store
+            .acknowledge_uncertain_operation(old_confirmed.id)
+            .is_err()
+    );
+
+    // 4a. Authoritative late 'final' receipt on the original route unlocks routing_busy
+    //     ONLY AFTER the receipt transitions `confirmed -> final`.
+    assert!(
+        store.routing_busy(&config).unwrap(),
+        "routing must remain blocked while old_confirmed is still confirmed"
+    );
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='final' WHERE id=?1",
+            [old_confirmed.id],
+        )
+        .unwrap();
+    assert!(
+        !store.routing_busy(&config).unwrap(),
+        "routing must open once authoritative late final receipt settles old_confirmed"
+    );
+
+    // 4b. Out-of-range operations list --epoch fails closed rather than dropping the filter.
+    assert!(
+        store
+            .operations_list_filtered(&config, None, None, Some(u64::MAX), None, 20)
+            .is_err()
+    );
+
+    // 5. Bound 'unknown' (with job_id) STILL keeps routing_busy = true!
+    let bound_unknown = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "assign-bound",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["burn"],"min_chars":4,"max_chars":100}}),
+            store.control().unwrap(),
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', job_id='job-123' WHERE id=?1",
+            [bound_unknown.id],
+        )
+        .unwrap();
+    assert!(
+        store.routing_busy(&config).unwrap(),
+        "bound unknown with job_id must always remain routing_busy"
+    );
+}
+
+#[test]
+fn parse_human_duration_and_since_validate_strictly() {
+    assert_eq!(parse_human_duration_seconds("30s").unwrap(), 30);
+    assert_eq!(parse_human_duration_seconds("90").unwrap(), 90);
+    assert_eq!(parse_human_duration_seconds("15m").unwrap(), 900);
+    assert_eq!(parse_human_duration_seconds("6h").unwrap(), 21_600);
+    assert_eq!(parse_human_duration_seconds("7d").unwrap(), 604_800);
+    assert_eq!(parse_human_duration_seconds("2H").unwrap(), 7_200);
+    for bad in [
+        "",
+        "0",
+        "0s",
+        "-5m",
+        "+5m",
+        "10w",
+        "abc",
+        "4000d",
+        "9999999999999999999999s",
+    ] {
+        assert!(
+            parse_human_duration_seconds(bad).is_err(),
+            "expected duration '{bad}' to fail"
+        );
+    }
+    assert_eq!(
+        parse_since_timestamp("1700000000", 1_700_050_000).unwrap(),
+        1_700_000_000
+    );
+    assert_eq!(
+        parse_since_timestamp("6h", 1_700_050_000).unwrap(),
+        1_700_028_400
+    );
+    assert!(parse_since_timestamp("-10", 1_700_050_000).is_err());
+    assert!(parse_since_timestamp("0h", 1_700_050_000).is_err());
+}
+
+#[test]
+fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
+    let (_temp, config, mut store) = participation_fixture();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&config, false).unwrap();
+
+    // Seed observed epoch = 100 and a fresh complete judge inventory proving old judge assignments absent.
+    let stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: store.lane_control(LaneId::Answer).unwrap().control_revision,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Answer).unwrap(),
+    };
+    assert!(
+        store
+            .seed_lane_observation_for_test(
+                LaneId::Answer,
+                LaneObservationStamp {
+                    authority_epoch: 1,
+                    generation: stamp.account_generation,
+                    request_sequence: 1,
+                    started_at: now(),
+                    completed_at: now(),
+                },
+                LaneObservation {
+                    epoch: 100,
+                    answered: false,
+                    fingerprint: "fp-100",
+                    challenge: &json!({"epoch": 100, "answered": false}),
+                },
+            )
+            .unwrap()
+    );
+    let judge_stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: store.lane_control(LaneId::Judge).unwrap().control_revision,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
+    };
+    let judge_at = now();
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &judge_stamp,
+            &json!({
+                "source": "assignments",
+                "observed_at": judge_at,
+                "valid_until": judge_at + 3600,
+                "completeness": "complete",
+                "negative_proof": "single_page_request_start",
+                "observed_opportunities": 0,
+                "eligible_candidates": 0,
+                "exclusions": {},
+                "locally_judgeable": false,
+                "excluded_work": [],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+
+    let t_now = now();
+    let old_ts = t_now - 7_200; // 2 hours old
+    let recent_ts = t_now - 60; // 1 minute old
+    let control = store.control().unwrap();
+
+    // 1. Historical unbound unknown (judge, old) with existing observed_at that must be preserved.
+    let hist_judge_old = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "absent-assign-old",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["a"],"min_chars":1,"max_chars":10}}),
+            control,
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![hist_judge_old.id, old_ts],
+        )
+        .unwrap();
+    let preserved_obs_at = old_ts + 5;
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id, policy, observed_at, evidence)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                hist_judge_old.id,
+                json!({"lane_revision": "rev-1"}).to_string(),
+                preserved_obs_at,
+                json!({"status": 404, "error_category": "not_found", "reason": "not_found"})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+    // Add a later 503 read_state row with a real observation timestamp postdating evidence,
+    // plus an earlier failure vs newer success check (service_unavailable closed label).
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,failures,status,failure_category,last_failure_at)
+             VALUES ('judge','job','res-old',?1,1,1,503,'service_unavailable',?2)",
+            params![hist_judge_old.id, old_ts + 30],
+        )
+        .unwrap();
+
+    // 2. Historical unbound unknown (mine, recent — excluded by --older-than 1h, included without it).
+    let hist_mine_recent = store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "mine-old-ep",
+            "prepared",
+            &json!({"solver":{"epoch":85}}),
+            control,
+            &config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![hist_mine_recent.id, recent_ts],
+        )
+        .unwrap();
+
+    // 3. Current unbound unknown (epoch 100 — MUST NEVER be touched by bulk ack!).
+    let current_unbound = store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "mine-cur-ep",
+            "prepared",
+            &json!({"solver":{"epoch":100}}),
+            control,
+            &config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![current_unbound.id, old_ts],
+        )
+        .unwrap();
+
+    // 4. Historical bound unknown (has job_id — MUST NEVER be touched by bulk ack!).
+    let hist_bound = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "absent-assign-bound",
+            "prepared",
+            &json!({"solver":{"epoch":80}}),
+            control,
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', job_id='job-99', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![hist_bound.id, old_ts],
+        )
+        .unwrap();
+
+    // Triage filtering + category_history: undated non-2xx read_state (`503:service_unavailable`)
+    // is retained in `category_history` without outranking dated `operation_evidence` (`404:not_found`).
+    let triage_judge = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Judge),
+                epoch: Some(80),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(triage_judge["total_unresolved"], 2);
+    assert_eq!(
+        triage_judge["buckets"]["historical_unbound_unacknowledged"]["count"],
+        1
+    );
+    let sample_item =
+        &triage_judge["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+    assert_eq!(sample_item["operation_id"], hist_judge_old.id);
+    assert_eq!(sample_item["last_http_status"], 404);
+    assert_eq!(sample_item["last_error_category"], "not_found");
+    assert_eq!(
+        sample_item["category_history"],
+        json!(["503:service_unavailable", "404:not_found"])
+    );
+
+    // 4a. Unacknowledged row with a NON-NULL `e.policy` (lacking `operator_acknowledged_at`)
+    //     MUST survive `operations list --unacknowledged` across a page boundary!
+    let page1 = store
+        .operations_list_query(
+            &config,
+            OperationsFilter {
+                unacknowledged: true,
+                limit: 2,
+                ..OperationsFilter::default()
+            },
+        )
+        .unwrap();
+    let page1_ops = page1["operations"].as_array().unwrap();
+    assert_eq!(page1_ops.len(), 2);
+    let next_before = page1["next_before"].as_i64().unwrap();
+    let page2 = store
+        .operations_list_query(
+            &config,
+            OperationsFilter {
+                unacknowledged: true,
+                before: Some(next_before),
+                limit: 2,
+                ..OperationsFilter::default()
+            },
+        )
+        .unwrap();
+    let mut all_paged_unack: Vec<i64> = page1_ops
+        .iter()
+        .chain(page2["operations"].as_array().unwrap().iter())
+        .filter_map(|row| row["operation_id"].as_i64())
+        .collect();
+    all_paged_unack.sort();
+    assert!(
+        all_paged_unack.contains(&hist_judge_old.id),
+        "non-null policy without operator_acknowledged_at must not be dropped by --unacknowledged: {all_paged_unack:?}"
+    );
+
+    // 4b. Judge op at lag=1 (epoch 99 vs latest 100) and Judge op whose updated_at > inventory
+    //     observed_at MUST be excluded from strict bulk ack!
+    let judge_lag1 = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "absent-assign-lag1",
+            "prepared",
+            &json!({"solver":{"epoch":99,"words":["a"],"min_chars":1,"max_chars":10}}),
+            control,
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![judge_lag1.id, old_ts],
+        )
+        .unwrap();
+    // Same-second Judge inventory (`observed_at == updated_at`) MUST NOT prove historical absence!
+    let judge_same_sec = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "absent-assign-same-second",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["a"],"min_chars":1,"max_chars":10}}),
+            control,
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?3 WHERE id=?1",
+            params![judge_same_sec.id, old_ts, judge_at],
+        )
+        .unwrap();
+    let judge_newer_update = store
+        .seed_operation_for_test(
+            LaneId::Judge,
+            "absent-assign-newer",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["a"],"min_chars":1,"max_chars":10}}),
+            control,
+            &config.lane_revision(LaneId::Judge).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?3 WHERE id=?1",
+            params![judge_newer_update.id, old_ts, judge_at + 10],
+        )
+        .unwrap();
+
+    // Legacy un-discriminated Judge assessment (`completeness="complete"` WITHOUT
+    // `negative_proof="single_page_request_start"`) MUST be rejected as inconclusive for
+    // historical Judge absence and bulk ack!
+    let legacy_judge_assessment = json!({
+        "source": "assignments",
+        "observed_at": judge_at,
+        "valid_until": judge_at + 3600,
+        "completeness": "complete",
+        "observed_opportunities": 0,
+        "eligible_candidates": 0,
+        "exclusions": {},
+        "locally_judgeable": false,
+        "excluded_work": [],
+        "excluded_work_truncated": false
+    });
+    assert!(
+        !crate::store::is_strictly_historical_unbound_unknown(
+            "judge",
+            "absent-assign-1",
+            Some(80),
+            old_ts,
+            Some(100),
+            &legacy_judge_assessment,
+            judge_at,
+        ),
+        "retained pre-discriminator Judge assessment without negative_proof must be inconclusive"
+    );
+
+    // `judging_model_scope` must require `assessment.observed_at > op.updated_at` before
+    // classifying a Judge `model_unknown` operation as `historical_assignment`.
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES ('judge','model-unk-after-inv','model_unknown',?1,?2,1,1,0,?3,?4)",
+            params![
+                json!({"solver":{"epoch":80,"words":["a"],"min_chars":1,"max_chars":10}}).to_string(),
+                config.lane_revision(LaneId::Judge).unwrap(),
+                old_ts,
+                judge_at,
+            ],
+        )
+        .unwrap();
+    let model_unk_newer_id = store.db.last_insert_rowid();
+    let status_model_unk = store.status(&config).unwrap();
+    assert_ne!(
+        status_model_unk["work"]["judge"]["model"]["scope"], "historical_assignment",
+        "Judge model_unknown updated at/after inventory observed_at must stay unassessed"
+    );
+    store
+        .db
+        .execute("DELETE FROM operations WHERE id=?1", [model_unk_newer_id])
+        .unwrap();
+
+    // 4c. Dry-run preview refuses BOTH identity mismatch and API routing mismatch just like live apply!
+    let mut mismatched_identity = config.clone();
+    mismatched_identity.network.base_url = "https://other-host.example".into();
+    assert!(
+        store
+            .preview_acknowledge_historical_batch(&mismatched_identity, None, None)
+            .is_err(),
+        "bulk ack dry-run must refuse mismatched account identity"
+    );
+    let mut mismatched_route = config.clone();
+    mismatched_route.network.api.chain_path = "/v9-mismatch".into();
+    assert!(
+        store
+            .preview_acknowledge_historical_batch(&mismatched_route, None, None)
+            .is_err(),
+        "bulk ack dry-run must refuse mismatched API routing"
+    );
+
+    // Bulk ack dry-run preview with --older-than 1h matches ONLY hist_judge_old, zero mutations.
+    let preview = store
+        .preview_acknowledge_historical_batch(&config, None, Some(3_600))
+        .unwrap();
+    assert_eq!(preview["batch"], true);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["applied"], 0);
+    assert_eq!(preview["operation_ids"], json!([hist_judge_old.id]));
+    assert_eq!(preview["ledger_mutated"], false);
+    assert_eq!(preview["replay_authorized"], false);
+
+    // Bulk ack live with --lane judge acknowledges hist_judge_old only, preserves observed_at,
+    // emits audited batch event, and leaves hist_mine_recent, current_unbound, hist_bound untouched.
+    let live = store
+        .acknowledge_historical_batch(&config, Some(LaneId::Judge), None)
+        .unwrap();
+    assert_eq!(live["dry_run"], false);
+    assert_eq!(live["applied"], 1);
+    assert_eq!(live["operation_ids"], json!([hist_judge_old.id]));
+    assert!(live["operator_acknowledged_at"].as_i64().is_some());
+    let (obs_after, pol_after): (Option<i64>, Option<String>) = store
+        .db
+        .query_row(
+            "SELECT observed_at, policy FROM operation_evidence WHERE operation_id=?1",
+            [hist_judge_old.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        obs_after,
+        Some(preserved_obs_at),
+        "observed_at must not be clobbered"
+    );
+    let pol_json: Value = serde_json::from_str(pol_after.as_deref().unwrap()).unwrap();
+    assert_eq!(pol_json["lane_revision"], "rev-1");
+    assert!(pol_json["operator_acknowledged_at"].as_i64().is_some());
+    let batch_events: i64 = store
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE code='operator_uncertainty_acknowledged_batch'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(batch_events, 1);
+
+    // Bulk ack without filters now picks up ONLY hist_mine_recent (never current_unbound or hist_bound).
+    let live_rest = store
+        .acknowledge_historical_batch(&config, None, None)
+        .unwrap();
+    assert_eq!(live_rest["applied"], 1);
+    assert_eq!(live_rest["operation_ids"], json!([hist_mine_recent.id]));
+
+    // operations list --since and --unacknowledged filter BEFORE LIMIT and expose additive fields.
+    let list_all = store
+        .operations_list_query(
+            &config,
+            OperationsFilter {
+                limit: 100,
+                ..OperationsFilter::default()
+            },
+        )
+        .unwrap();
+    let ops_all = list_all["operations"].as_array().unwrap();
+    let row_acked = ops_all
+        .iter()
+        .find(|row| row["operation_id"] == hist_judge_old.id)
+        .unwrap();
+    assert_eq!(row_acked["acknowledged"], true);
+    assert!(row_acked["operator_acknowledged_at"].as_i64().is_some());
+    let row_unacked = ops_all
+        .iter()
+        .find(|row| row["operation_id"] == current_unbound.id)
+        .unwrap();
+    assert_eq!(row_unacked["acknowledged"], false);
+    assert!(row_unacked["operator_acknowledged_at"].is_null());
+
+    let list_unack = store
+        .operations_list_query(
+            &config,
+            OperationsFilter {
+                unacknowledged: true,
+                limit: 100,
+                ..OperationsFilter::default()
+            },
+        )
+        .unwrap();
+    let unack_ids: Vec<i64> = list_unack["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["operation_id"].as_i64())
+        .collect();
+    assert!(!unack_ids.contains(&hist_judge_old.id));
+    assert!(!unack_ids.contains(&hist_mine_recent.id));
+    assert!(unack_ids.contains(&current_unbound.id));
+    assert!(unack_ids.contains(&hist_bound.id));
+
+    let list_since = store
+        .operations_list_query(
+            &config,
+            OperationsFilter {
+                since: Some(t_now - 300),
+                limit: 100,
+                ..OperationsFilter::default()
+            },
+        )
+        .unwrap();
+    let since_ids: Vec<i64> = list_since["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["operation_id"].as_i64())
+        .collect();
+    assert_eq!(since_ids, vec![hist_mine_recent.id]);
+
+    // Malformed policy JSON on a historical candidate fails closed!
+    let bad_hist = store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "mine-bad-pol",
+            "prepared",
+            &json!({"solver":{"epoch":70}}),
+            control,
+            &config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2 WHERE id=?1",
+            params![bad_hist.id, old_ts],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id, policy) VALUES (?1, '{not-json')",
+            [bad_hist.id],
+        )
+        .unwrap();
+    assert!(
+        store
+            .preview_acknowledge_historical_batch(&config, Some(LaneId::Mine), None)
+            .is_err()
+    );
+    assert!(
+        store
+            .acknowledge_historical_batch(&config, Some(LaneId::Mine), None)
+            .is_err()
+    );
+
+    // Malformed policy JSON must NEVER crash `operations_list_query` (guarded reconciliation extract)
+    // OR `status` projection!
+    let malformed_list = store
+        .operations_list_query(
+            &config,
+            OperationsFilter {
+                kind: Some(LaneId::Mine),
+                limit: 20,
+                ..OperationsFilter::default()
+            },
+        )
+        .expect("malformed operation_evidence.policy must not crash operations_list_query");
+    assert!(
+        malformed_list["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["operation_id"] == bad_hist.id && r["acknowledged"] == false)
+    );
+    let _ = store
+        .status(&config)
+        .expect("malformed operation_evidence.policy must not crash status");
+
+    // Wrong-typed, present JSON null, oversized-integer, and duplicate-key policies (including
+    // duplicate UNRELATED keys) MUST agree across ALL operator surfaces: operations_list,
+    // status, uncertainty_triage, single-op ack, and bulk ack!
+    for (label, bad_policy) in [
+        (
+            "string",
+            json!({"operator_acknowledged_at": "not-an-integer"}).to_string(),
+        ),
+        (
+            "json_null",
+            json!({"operator_acknowledged_at": null}).to_string(),
+        ),
+        (
+            "oversized_int",
+            r#"{"operator_acknowledged_at":99999999999999999999}"#.to_owned(),
+        ),
+        (
+            "duplicate_int_then_null",
+            r#"{"operator_acknowledged_at":1700000000,"operator_acknowledged_at":null}"#.to_owned(),
+        ),
+        (
+            "duplicate_null_then_int",
+            r#"{"operator_acknowledged_at":null,"operator_acknowledged_at":1700000000}"#.to_owned(),
+        ),
+        (
+            "duplicate_unrelated_key",
+            r#"{"other":1,"other":2,"operator_acknowledged_at":1700000000}"#.to_owned(),
+        ),
+    ] {
+        store
+            .db
+            .execute(
+                "UPDATE operation_evidence SET policy=?2 WHERE operation_id=?1",
+                params![bad_hist.id, bad_policy],
+            )
+            .unwrap();
+        assert!(
+            store.acknowledge_uncertain_operation(bad_hist.id).is_err(),
+            "single-op ack must refuse {label} operator_acknowledged_at"
+        );
+        assert!(
+            store
+                .preview_acknowledge_historical_batch(&config, Some(LaneId::Mine), None)
+                .is_err(),
+            "bulk ack preview must refuse {label} operator_acknowledged_at"
+        );
+        assert!(
+            store
+                .acknowledge_historical_batch(&config, Some(LaneId::Mine), None)
+                .is_err(),
+            "bulk ack apply must refuse {label} operator_acknowledged_at"
+        );
+        if matches!(
+            label,
+            "oversized_int"
+                | "duplicate_int_then_null"
+                | "duplicate_null_then_int"
+                | "duplicate_unrelated_key"
+        ) {
+            let unack_list = store
+                .operations_list_query(
+                    &config,
+                    OperationsFilter {
+                        kind: Some(LaneId::Mine),
+                        epoch: Some(70),
+                        unacknowledged: true,
+                        limit: 10,
+                        ..OperationsFilter::default()
+                    },
+                )
+                .unwrap();
+            let row = unack_list["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["operation_id"] == bad_hist.id)
+                .unwrap_or_else(|| {
+                    panic!("{label} ack must appear unacknowledged in SQLite operations_list_query")
+                });
+            assert_eq!(row["acknowledged"], false);
+            assert!(row["operator_acknowledged_at"].is_null());
+
+            let status_view = store.status(&config).unwrap();
+            let status_entry = status_view["captured_work"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(status_view["pending_work"].as_array().into_iter().flatten())
+                .find(|e| e["operation_id"] == bad_hist.id);
+            if let Some(entry) = status_entry {
+                assert!(
+                    entry["operator_acknowledged_at"].is_null(),
+                    "status must reject {label} policy and never report acknowledged"
+                );
+            }
+            let triage_view = store
+                .uncertainty_triage_filtered(
+                    &config,
+                    TriageFilter {
+                        lane: Some(LaneId::Mine),
+                        epoch: Some(70),
+                        unacknowledged: true,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                triage_view["buckets"]["historical_unbound_unacknowledged"]["count"], 1,
+                "triage must treat {label} policy as unacknowledged"
+            );
+        }
+    }
+
+    // Valid JSON object policy with numeric `reconciliation` (`{"reconciliation": 42}`) must NOT
+    // crash `operations_list_query` / `operation_inspection` via SQLite INTEGER->String failure!
+    store
+        .db
+        .execute(
+            "UPDATE operation_evidence SET policy='{\"reconciliation\":42}' WHERE operation_id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    let num_recon_list = store
+        .operations_list_query(
+            &config,
+            OperationsFilter {
+                kind: Some(LaneId::Mine),
+                limit: 20,
+                ..OperationsFilter::default()
+            },
+        )
+        .expect("numeric policy.reconciliation must not crash operations_list_query");
+    assert!(
+        num_recon_list["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["operation_id"] == bad_hist.id)
+    );
+
+    // Oversized JSON solver.epoch (`2^63` = `i64::MAX + 1`, plus `> u64::MAX`, plus `-0`, plus
+    // duplicate `solver.epoch` keys AND duplicate top-level `solver` keys) MUST agree identically
+    // (null epoch) across parse_strict_solver_epoch, operations_list_query, Operation.strict_epoch,
+    // routing_busy (in an ISOLATED fixture with zero other blocking ops!), and status!
+    let (_iso_dir, iso_config, iso_store) = {
+        let (dir, cfg, st) = participation_fixture();
+        st.set_authority_epoch(1).unwrap();
+        st.runtime_state(&cfg, false).unwrap();
+        let now_ts = now();
+        st.db
+            .execute(
+                "INSERT INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+                 VALUES ('mine',1,1,1,?1,?1,100,?1,0,'fp-iso','{}')",
+                [now_ts],
+            )
+            .unwrap();
+        (dir, cfg, st)
+    };
+    assert!(
+        !iso_store.routing_busy(&iso_config).unwrap(),
+        "isolated routing fixture must start with routing_busy=false before ambiguous inserts"
+    );
+    for (label, raw_req) in [
+        (
+            "above_u64_max",
+            r#"{"solver":{"kind":"mine","epoch":99999999999999999999}}"#,
+        ),
+        (
+            "i64_max_plus_one",
+            r#"{"solver":{"kind":"mine","epoch":9223372036854775808}}"#,
+        ),
+        (
+            "negative_zero_epoch",
+            r#"{"solver":{"kind":"mine","epoch":-0}}"#,
+        ),
+        (
+            "duplicate_solver_epoch",
+            r#"{"solver":{"kind":"mine","epoch":70,"epoch":100}}"#,
+        ),
+        (
+            "duplicate_top_level_solver",
+            r#"{"solver":{"kind":"mine","epoch":70},"solver":{"kind":"mine","epoch":100}}"#,
+        ),
+    ] {
+        assert_eq!(
+            parse_strict_solver_epoch(raw_req),
+            None,
+            "{label} must fail strict Rust solver.epoch decode"
+        );
+        // Verify in isolated store that ONLY this unbound unknown row flips routing_busy true!
+        iso_store
+            .db
+            .execute(
+                "INSERT INTO operations(kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('mine',?1,'unknown',?2,?3,1,1,0,?4,?4)",
+                params![
+                    format!("iso-edge-{label}"),
+                    raw_req,
+                    iso_config.lane_revision(LaneId::Mine).unwrap(),
+                    old_ts
+                ],
+            )
+            .unwrap();
+        let iso_id = iso_store.db.last_insert_rowid();
+        assert_eq!(
+            iso_store.operation(iso_id).unwrap().unwrap().strict_epoch,
+            None,
+            "{label} Operation.strict_epoch must be None"
+        );
+        assert!(
+            iso_store.routing_busy(&iso_config).unwrap(),
+            "{label} unbound unknown alone must keep routing_busy=true in isolated fixture"
+        );
+        iso_store
+            .db
+            .execute("DELETE FROM operations WHERE id=?1", [iso_id])
+            .unwrap();
+        assert!(
+            !iso_store.routing_busy(&iso_config).unwrap(),
+            "deleting {label} row must return isolated fixture to routing_busy=false"
+        );
+
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('mine',?1,'unknown',?2,?3,1,1,0,?4,?4)",
+                params![
+                    format!("edge-ep-{label}"),
+                    raw_req,
+                    config.lane_revision(LaneId::Mine).unwrap(),
+                    old_ts
+                ],
+            )
+            .unwrap();
+        let edge_ep_id = store.db.last_insert_rowid();
+        assert_eq!(
+            store.operation_strict_solver_epoch(edge_ep_id).unwrap(),
+            None,
+            "{label} must project null in operation_strict_solver_epoch"
+        );
+        let edge_page = store
+            .operations_list_query(
+                &config,
+                OperationsFilter {
+                    kind: Some(LaneId::Mine),
+                    limit: 20,
+                    ..OperationsFilter::default()
+                },
+            )
+            .unwrap();
+        let edge_row = edge_page["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation_id"] == edge_ep_id)
+            .unwrap_or_else(|| panic!("{label} row must be returned cleanly without failing page"));
+        assert!(
+            edge_row["epoch"].is_null(),
+            "{label} must project null epoch in operations_list_query"
+        );
+        let st = store
+            .status(&config)
+            .expect("edge solver.epoch must not crash status work selection");
+        if st["work"]["mine"]["operation_id"] == edge_ep_id {
+            assert!(
+                st["work"]["mine"]["operation_epoch"].is_null(),
+                "{label} must project null operation_epoch in status"
+            );
+        }
+        store
+            .db
+            .execute("DELETE FROM operations WHERE id=?1", [edge_ep_id])
+            .unwrap();
+    }
+
+    // Unbound `dispatching` (in-flight active state) MUST stay in `current_unbound` and NEVER
+    // appear in `historical_unbound_unacknowledged` (which recommends bulk ack)!
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES ('mine','65:inflight-disp','dispatching','{\"solver\":{\"epoch\":65}}',?1,1,1,0,?2,?2)",
+            params![config.lane_revision(LaneId::Mine).unwrap(), old_ts],
+        )
+        .unwrap();
+    let disp_id = store.db.last_insert_rowid();
+    let triage_disp = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(65),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(triage_disp["buckets"]["current_unbound"]["count"], 1);
+    assert_eq!(
+        triage_disp["buckets"]["historical_unbound_unacknowledged"]["count"], 0,
+        "unbound dispatching must never enter historical_unbound_unacknowledged"
+    );
+    store
+        .db
+        .execute("DELETE FROM operations WHERE id=?1", [disp_id])
+        .unwrap();
+
+    // Closed allowlist + chronology check:
+    // - Unrecognized strings in evidence/read_state/model_attempt NEVER leak raw.
+    // - A newer read `started_at`/`finished_at` without a newer `last_failure_at` NEVER outranks
+    //   newer attributable evidence.
+    store
+        .db
+        .execute(
+            "UPDATE operation_evidence SET policy='{}', evidence=?2, observed_at=?3 WHERE operation_id=?1",
+            params![
+                bad_hist.id,
+                json!({"status": 500, "error_category": "secret_private_id_999"}).to_string(),
+                old_ts + 80
+            ],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,status,failure_category,last_failure_at,started_at,finished_at)
+             VALUES ('mine','job','res-bad',?1,1,502,'leaked_token_label',?2,?3,?4)",
+            params![bad_hist.id, old_ts + 40, old_ts + 200, old_ts + 210],
+        )
+        .unwrap();
+    let triage_closed = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(70),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    let triage_dump = triage_closed.to_string();
+    assert!(!triage_dump.contains("secret_private_id_999"));
+    assert!(!triage_dump.contains("leaked_token_label"));
+    assert!(triage_dump.contains("unrecognized_reason"));
+    assert!(triage_dump.contains("unusable_response"));
+    let closed_item =
+        &triage_closed["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+    assert_eq!(
+        closed_item["last_observed_at"],
+        old_ts + 80,
+        "read started_at/finished_at must not outrank attributable evidence observed_at"
+    );
+    assert_eq!(
+        closed_item["last_http_status"], 500,
+        "older read failure must not outrank newer 500 evidence even with newer started_at/finished_at"
+    );
+    // Real producer sequence: `read_started` -> `read_finished(503)` -> `read_failed` ->
+    // `read_finished(200)` (intermediate state BEFORE `reset_read`) -> `reset_read` -> regressed clock.
+    store
+        .db
+        .execute(
+            "DELETE FROM read_state WHERE operation_id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET job_id='job-read-test', binding_revision=1 WHERE id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    let op_read_key = ReadKey::Operation {
+        operation_id: bad_hist.id,
+        binding_revision: 1,
+        phase: crate::store::reads::ReadPhase::Job,
+    };
+    assert!(store.read_started(&op_read_key).unwrap());
+    store
+        .read_finished(&op_read_key, Some(503), Some("http_5xx"))
+        .unwrap();
+    store.fail_read(&op_read_key, 10, 60, 0, None).unwrap();
+    // Backdate the recorded failure and clear backoff so the subsequent live 200 starts immediately.
+    let prior_fail_at = now() - 600;
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET last_failure_at=?2, finished_at=?2, local_next_at=0 WHERE operation_id=?1",
+            params![bad_hist.id, prior_fail_at],
+        )
+        .unwrap();
+    // Drop job_id back to NULL so bad_hist stays in `historical_unbound_unacknowledged` while
+    // testing the `read_state` attribution query.
+    // Intermediate state: `read_finished(200)` committed, `reset_read` NOT YET committed!
+    assert!(store.read_started(&op_read_key).unwrap());
+    store.read_finished(&op_read_key, Some(200), None).unwrap();
+    let http_200_at: i64 = store
+        .db
+        .query_row(
+            "SELECT last_http_success_at FROM read_state WHERE operation_id=?1",
+            [bad_hist.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET job_id=NULL WHERE id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    let triage_intermediate = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(70),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    let mid_item =
+        &triage_intermediate["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+    assert_eq!(mid_item["last_http_status"], 200);
+    assert_eq!(
+        mid_item["last_observed_at"].as_i64(),
+        Some(http_200_at),
+        "intermediate 200 before reset_read must carry last_http_success_at, NEVER prior last_failure_at"
+    );
+    assert!(
+        !mid_item["category_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "200:http_5xx"),
+        "intermediate 200 must never be conflated into 200:http_5xx"
+    );
+
+    // Complete producer reset via actual `reset_read`, force an exact same-second tie
+    // (`last_failure_at == last_http_success_at == last_success_at`), verify clean 200 without
+    // stale failure category, then verify regressed wall clock (`last_failure_at > last_success_at`),
+    // missing `last_http_success_at`, and the reverse transition (`read_finished(503)` BEFORE `fail_read`)!
+    store
+        .db
+        .execute(
+            "UPDATE operations SET job_id='job-read-test' WHERE id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    store.reset_read(&op_read_key).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET last_failure_at=?2, last_success_at=?2, last_http_success_at=?2 WHERE operation_id=?1",
+            params![bad_hist.id, http_200_at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET job_id=NULL WHERE id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    let triage_after_reset = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(70),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    let reset_item =
+        &triage_after_reset["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+    assert_eq!(reset_item["last_http_status"], 200);
+    assert_eq!(reset_item["last_observed_at"].as_i64(), Some(http_200_at));
+
+    // Wall-clock regression after reset (`last_failure_at` newer than `last_success_at` and
+    // `last_http_success_at`, yet `failures=0` and `failure_category IS NULL`): MUST NEVER pick
+    // `last_failure_at`!
+    let regressed_fail_at = http_200_at + 500;
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET last_failure_at=?2 WHERE operation_id=?1",
+            params![bad_hist.id, regressed_fail_at],
+        )
+        .unwrap();
+    let triage_regressed = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(70),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    let regressed_item =
+        &triage_regressed["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+    assert_eq!(regressed_item["last_http_status"], 200);
+    assert_eq!(
+        regressed_item["last_observed_at"].as_i64(),
+        Some(http_200_at),
+        "cleared read_state must never fall back to last_failure_at even on wall-clock regression"
+    );
+
+    // Reverse transition: `read_finished(503, Some("http_5xx"))` commits BEFORE `fail_read`
+    // (while `failures=0` and `last_success_at` / old `last_failure_at` still reflect earlier
+    // reads): triage MUST NOT misdate the new 503 to the old `last_failure_at` or `last_success_at`!
+    store
+        .db
+        .execute(
+            "UPDATE operation_evidence SET observed_at=NULL WHERE operation_id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET job_id='job-read-test' WHERE id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    assert!(store.read_started(&op_read_key).unwrap());
+    store
+        .read_finished(&op_read_key, Some(503), Some("http_5xx"))
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET job_id=NULL WHERE id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    let triage_reverse = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(70),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    let rev_item =
+        &triage_reverse["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+    assert_eq!(rev_item["last_http_status"], 503);
+    assert!(
+        rev_item["last_observed_at"].is_null(),
+        "read_finished(503) before fail_read must leave clock unknown instead of attaching old failure/success clock"
+    );
+
+    // Non-2xx HTTP status and `failure_category` in `read_state` have NO independent per-attempt
+    // persisted timestamp (matching `health::api::project`), so an unevaluated `read_finished(503)`
+    // before `fail_read` MUST NEVER inherit `last_failure_at` under forward, regressed, OR exact
+    // same-second (`finished_at == last_failure_at`) clocks!
+    store
+        .db
+        .execute(
+            "UPDATE operations SET job_id='job-read-test' WHERE id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    store.fail_read(&op_read_key, 10, 60, 0, None).unwrap();
+    let prior_fail_at: i64 = store
+        .db
+        .query_row(
+            "SELECT last_failure_at FROM read_state WHERE operation_id=?1",
+            [bad_hist.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for (case, forced_fail_at) in [
+        ("regressed_clock", prior_fail_at + 600),
+        ("same_second_tie", now()),
+    ] {
+        store
+            .db
+            .execute(
+                "UPDATE operations SET job_id='job-read-test' WHERE id=?1",
+                [bad_hist.id],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE read_state SET last_failure_at=?2, finished_at=?2, local_next_at=0 WHERE operation_id=?1",
+                params![bad_hist.id, forced_fail_at],
+            )
+            .unwrap();
+        assert!(store.read_started(&op_read_key).unwrap());
+        store
+            .read_finished(&op_read_key, Some(503), Some("service_unavailable"))
+            .unwrap();
+        if case == "same_second_tie" {
+            // Pin exact `last_failure_at == finished_at` tie on the unevaluated 503 row.
+            store
+                .db
+                .execute(
+                    "UPDATE read_state SET last_failure_at=finished_at WHERE operation_id=?1",
+                    [bad_hist.id],
+                )
+                .unwrap();
+        }
+        store
+            .db
+            .execute(
+                "UPDATE operations SET job_id=NULL WHERE id=?1",
+                [bad_hist.id],
+            )
+            .unwrap();
+        let triage_case = store
+            .uncertainty_triage_filtered(
+                &config,
+                TriageFilter {
+                    lane: Some(LaneId::Mine),
+                    epoch: Some(70),
+                    unacknowledged: true,
+                },
+            )
+            .unwrap();
+        let item = &triage_case["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+        assert_eq!(item["last_http_status"], 503, "{case}");
+        assert!(
+            item["last_observed_at"].is_null(),
+            "{case}: non-2xx read_state status must never inherit last_failure_at"
+        );
+    }
+
+    // Missing `last_http_success_at` on a 2xx row must NOT fabricate `last_success_at` as HTTP clock!
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET status=200, failures=0, failure_category=NULL, last_http_success_at=NULL, last_success_at=?2 WHERE operation_id=?1",
+            params![bad_hist.id, http_200_at],
+        )
+        .unwrap();
+    let triage_missing_http_ts = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(70),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    let missing_ts_item =
+        &triage_missing_http_ts["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0];
+    assert_eq!(missing_ts_item["last_http_status"], 200);
+    assert!(
+        missing_ts_item["last_observed_at"].is_null(),
+        "2xx status without last_http_success_at must keep HTTP timestamp unknown"
+    );
+
+    // Undated evidence preserves unknown timing (`last_observed_at: null`) instead of inventing created_at.
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET last_failure_at=NULL, last_success_at=NULL, last_http_success_at=NULL WHERE operation_id=?1",
+            [bad_hist.id],
+        )
+        .unwrap();
+    let triage_undated = store
+        .uncertainty_triage_filtered(
+            &config,
+            TriageFilter {
+                lane: Some(LaneId::Mine),
+                epoch: Some(70),
+                unacknowledged: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        triage_undated["buckets"]["historical_unbound_unacknowledged"]["sample_items"][0]
+            ["last_observed_at"]
+            .is_null(),
+        "missing observation timestamps must remain null instead of synthesizing created_at/updated_at"
+    );
+
+    // prelaunch_storms groups >= 5 recent (last 24h) repeated failures by closed (kind, reason)
+    // using retained failure timestamps (`cutoff <= failure_at <= checked_at`), excluding >24h
+    // old rows, future-dated rows, rows missing retained failure timestamps, and < 5 counts.
+    for i in 0..6 {
+        let op = store
+            .seed_operation_for_test(
+                LaneId::Judge,
+                &format!("storm-j-{i}"),
+                "prepared",
+                &json!({"solver":{"epoch":90}}),
+                control,
+                &config.lane_revision(LaneId::Judge).unwrap(),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE operations SET state='prelaunch_failed', created_at=?2 WHERE id=?1",
+                params![op.id, old_ts - 10_000],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id, model_attempt) VALUES (?1, ?2)",
+                params![
+                    op.id,
+                    json!({
+                        "completion": {
+                            "reason_code": "native_api_unsupported",
+                            "collected_at": old_ts + i
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+    }
+    // Ancient (> 24h ago), future-dated (> checked_at), and missing-timestamp rows must NOT count.
+    let ancient_ts = t_now - 3 * 86_400;
+    for i in 0..6 {
+        let op = store
+            .seed_operation_for_test(
+                LaneId::Answer,
+                &format!("ancient-storm-a-{i}"),
+                "prepared",
+                &json!({"solver":{"epoch":40}}),
+                control,
+                &config.lane_revision(LaneId::Answer).unwrap(),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE operations SET state='prelaunch_failed', created_at=?2 WHERE id=?1",
+                params![op.id, t_now - 60],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id, model_attempt) VALUES (?1, ?2)",
+                params![
+                    op.id,
+                    json!({
+                        "completion": {
+                            "reason_code": "leaked_unrecognized_code",
+                            "collected_at": ancient_ts + i
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+    }
+    for i in 0..6 {
+        let op = store
+            .seed_operation_for_test(
+                LaneId::Mine,
+                &format!("future-storm-m-{i}"),
+                "prepared",
+                &json!({"solver":{"epoch":95}}),
+                control,
+                &config.lane_revision(LaneId::Mine).unwrap(),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE operations SET state='prelaunch_failed', created_at=?2 WHERE id=?1",
+                params![op.id, t_now - 60],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id, model_attempt) VALUES (?1, ?2)",
+                params![
+                    op.id,
+                    json!({
+                        "completion": {
+                            "reason_code": "native_auth_unavailable",
+                            "collected_at": t_now + 600 + i
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+    }
+    for i in 0..6 {
+        let op = store
+            .seed_operation_for_test(
+                LaneId::Answer,
+                &format!("missing-ts-storm-a-{i}"),
+                "prepared",
+                &json!({"solver":{"epoch":91}}),
+                control,
+                &config.lane_revision(LaneId::Answer).unwrap(),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE operations SET state='prelaunch_failed', created_at=?2 WHERE id=?1",
+                params![op.id, t_now - 60],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id, model_attempt) VALUES (?1, ?2)",
+                params![
+                    op.id,
+                    json!({"completion": {"reason_code": "native_auth_unavailable"}}).to_string()
+                ],
+            )
+            .unwrap();
+    }
+    let storms = store.prelaunch_storms().unwrap();
+    assert_eq!(storms.len(), 1);
+    assert_eq!(storms[0]["kind"], "judge");
+    assert_eq!(storms[0]["reason"], "native_api_unsupported");
+    assert_eq!(storms[0]["attempts"], 6);
+    assert_eq!(storms[0]["first_at"], old_ts);
+    assert_eq!(storms[0]["last_at"], old_ts + 5);
+    assert_eq!(storms[0]["window_seconds"], 86_400);
+}
+
+#[test]
+fn non_rebinding_ack_opener_refuses_routing_mismatch_without_side_effects() {
+    let (_temp, config, _path) = doctor_fixture();
+    // Fresh/uninitialized account must be refused WITHOUT creating state.sqlite3 OR any
+    // authority lock files (.admission, .writer, .binding).
+    let admission_path = lock_path(&config, "admission").unwrap();
+    let writer_path = lock_path(&config, "writer").unwrap();
+    let binding_path = lock_path(&config, "binding").unwrap();
+    assert!(!admission_path.exists());
+    assert!(!writer_path.exists());
+    assert!(!binding_path.exists());
+    assert!(
+        AccountLock::acquire_existing_matching_routing(&config).is_err(),
+        "non-rebinding opener must refuse uninitialized journal"
+    );
+    assert!(
+        !config.state_dir.join("state.sqlite3").exists(),
+        "refused uninitialized open must not create state.sqlite3"
+    );
+    assert!(
+        !admission_path.exists() && !writer_path.exists() && !binding_path.exists(),
+        "refused uninitialized ack opener must never create .admission, .writer, or .binding"
+    );
+
+    let (account, store) = AccountLock::acquire(&config).unwrap();
+    observe(&store, 42, false).unwrap();
+    let gen_before = store.control().unwrap().generation;
+    let routing_before = store.routing_status(&config).unwrap();
+    let obs_before = store.lane_observation(LaneId::Answer).unwrap();
+    assert!(obs_before.is_some());
+    drop(store);
+    drop(account);
+
+    let mut mismatched = config.clone();
+    mismatched.network.api.chain_path = "/v9-mismatch".into();
+    let err = match AccountLock::acquire_existing_matching_routing(&mismatched) {
+        Ok(_) => panic!("non-rebinding opener must refuse mismatched API routing"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("configured API routing does not match"),
+        "unexpected routing mismatch error: {err:#}"
+    );
+
+    let verify_store = Store::read_only(&config).unwrap().unwrap();
+    assert_eq!(
+        verify_store.control().unwrap().generation,
+        gen_before,
+        "refused routing match must never advance generation"
+    );
+    assert_eq!(
+        verify_store.routing_status(&config).unwrap(),
+        routing_before,
+        "refused routing match must never rebind routing_profile"
+    );
+    assert_eq!(
+        verify_store.lane_observation(LaneId::Answer).unwrap(),
+        obs_before,
+        "refused routing match must never clear lane_observations"
+    );
+    drop(verify_store);
+
+    // Matching routing succeeds cleanly without changing generation or observations.
+    let (_account, _gate, matched_store) =
+        AccountLock::acquire_existing_matching_routing(&config).unwrap();
+    assert_eq!(matched_store.control().unwrap().generation, gen_before);
+    assert_eq!(
+        matched_store.lane_observation(LaneId::Answer).unwrap(),
+        obs_before
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn binding_at_handles_absent_parent_retries_atomic_rename_and_fails_closed_on_hardlink() {
+    // 1. Pristine absent parent directory (first-use OS account without `.agmi-account-locks`)
+    //    must cleanly return Ok(None) WITHOUT creating the parent directory!
+    let pristine = tempfile::tempdir().unwrap();
+    let absent_parent = pristine.path().join("absent-locks");
+    let absent_binding = absent_parent.join("acct.binding");
+    assert!(
+        binding_at(&absent_binding).unwrap().is_none(),
+        "missing lock parent must cleanly report no binding on first use"
+    );
+    assert!(
+        !absent_parent.exists(),
+        "read-only binding probe must never create missing lock parent directory"
+    );
+    // Unsafe existing parent (0755) MUST still fail closed (never suppressed as NotFound).
+    fs::create_dir(&absent_parent).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&absent_parent, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(
+        binding_at(&absent_binding).is_err(),
+        "world/group-readable lock parent must still fail closed"
+    );
+
+    // 2. Concurrent atomic renames (`write_binding`) against concurrent readers (`binding_at`)
+    //    with RAII StopOnDrop so any writer panic immediately wakes the reader instead of hanging.
+    let (_temp, config, _path) = doctor_fixture();
+    let (account, store) = AccountLock::acquire(&config).unwrap();
+    drop(store);
+    drop(account);
+
+    let binding_path = lock_path(&config, "binding").unwrap();
+    let initial = binding_at(&binding_path)
+        .unwrap()
+        .expect("bound account must have binding");
+
+    struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let writer_barrier = start_barrier.clone();
+    let first_rename_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_first_done = first_rename_done.clone();
+    let reader_in_window = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_reader_in_window = reader_in_window.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stop = stop.clone();
+    let writer_path = binding_path.clone();
+    let writer_binding = initial.clone();
+    let writer = std::thread::spawn(move || {
+        let _guard = StopOnDrop(writer_stop);
+        writer_barrier.wait();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for seq in 1..=200 {
+            let mut next = writer_binding.clone();
+            next.dispatch_sequence = writer_binding.dispatch_sequence + seq;
+            write_binding(&writer_path, &next).unwrap();
+            // Two-way overlap handshake: signal rename #1 completion, then require the reader to
+            // complete at least one `binding_at()` AFTER rename #1 BEFORE running renames 2..=200.
+            if seq == 1 {
+                writer_first_done.store(true, std::sync::atomic::Ordering::Release);
+                while !writer_reader_in_window.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < wait_deadline
+                {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    writer_reader_in_window.load(std::sync::atomic::Ordering::Acquire),
+                    "reader failed to acknowledge active rename window between rename #1 and #2..=200"
+                );
+            }
+        }
+    });
+    start_barrier.wait();
+    let mut ok_reads = 0usize;
+    let mut continuity_exhaustions = 0usize;
+    let mut window_reads = 0usize;
+    let mut iterations = 0usize;
+    let concurrent_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Bound concurrent observation phase independently of `ok_reads` so a persistent
+    // Continuity regression always reaches `writer.join()` and fails the quiescent check
+    // instead of hanging!
+    while !stop.load(std::sync::atomic::Ordering::Acquire)
+        && iterations < 50_000
+        && std::time::Instant::now() < concurrent_deadline
+    {
+        let after_first_rename = first_rename_done.load(std::sync::atomic::Ordering::Acquire);
+        match binding_at(&binding_path) {
+            Ok(Some(observed)) => {
+                assert_eq!(observed.database_id, initial.database_id);
+                ok_reads += 1;
+            }
+            Ok(None) => panic!("atomic rename must never observe missing binding"),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<LaneControlError>(),
+                    Some(LaneControlError::Continuity)
+                ) =>
+            {
+                // Bounded 4-read fail-closed ceiling may trigger under unrestricted tight-loop
+                // churn; never allow non-Continuity/privacy errors.
+                continuity_exhaustions += 1;
+            }
+            Err(err) => panic!("unexpected non-Continuity error during atomic rename: {err:#}"),
+        }
+        if after_first_rename {
+            window_reads += 1;
+            reader_in_window.store(true, std::sync::atomic::Ordering::Release);
+        }
+        iterations += 1;
+    }
+    writer.join().unwrap();
+    assert!(
+        ok_reads + continuity_exhaustions > 0,
+        "reader must observe at least one concurrent read during writer burst"
+    );
+    assert!(
+        window_reads > 0,
+        "reader must observe at least one read strictly between rename #1 and rename #200"
+    );
+    // Mandatory quiescent reads after churn MUST succeed with final dispatch_sequence and
+    // zero Continuity errors!
+    for _ in 0..20 {
+        let final_observed = binding_at(&binding_path)
+            .expect("quiescent read after atomic rename burst must succeed")
+            .expect("binding must remain present");
+        assert_eq!(
+            final_observed.dispatch_sequence,
+            initial.dispatch_sequence + 200
+        );
+    }
+
+    // 3. Hardlinked `.binding` MUST still fail closed (never treated as benign rename).
+    let hardlink = binding_path.with_extension("hardlink-test");
+    fs::hard_link(&binding_path, &hardlink).unwrap();
+    let hardlink_res = binding_at(&binding_path);
+    let _ = fs::remove_file(&hardlink);
+    assert!(
+        hardlink_res.is_err(),
+        "hardlinked binding file must fail closed"
+    );
+}
+
+#[test]
+fn bulk_ack_triage_and_routing_agree_under_global_pause_and_sparse_history() {
+    let (_temp, mut config, _path) = doctor_fixture();
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .answer
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_answer_attempts_per_epoch = 3;
+    let (account, mut store) = AccountLock::acquire(&config).unwrap();
+    let gate = AccountAdmissionGuard::acquire(&config).unwrap();
+    store.set_paused(false, &gate).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&config, false).unwrap();
+    let stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: store.lane_control(LaneId::Answer).unwrap().control_revision,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Answer).unwrap(),
+    };
+    assert!(
+        store
+            .seed_lane_observation_for_test(
+                LaneId::Answer,
+                LaneObservationStamp {
+                    authority_epoch: 1,
+                    generation: stamp.account_generation,
+                    request_sequence: 1,
+                    started_at: now(),
+                    completed_at: now(),
+                },
+                LaneObservation {
+                    epoch: 100,
+                    answered: false,
+                    fingerprint: "fp-100",
+                    challenge: &json!({"epoch": 100, "answered": false}),
+                },
+            )
+            .unwrap()
+    );
+    let old_answer = store
+        .seed_operation_for_test(
+            LaneId::Answer,
+            "80:fp-old",
+            "prepared",
+            &json!({"solver":{"epoch":80,"words":["a"],"min_chars":1,"max_chars":10}}),
+            store.control().unwrap(),
+            &config.lane_revision(LaneId::Answer).unwrap(),
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='unknown', created_at=?2, updated_at=?2 WHERE id=?1",
+            params![old_answer.id, now() - 7200],
+        )
+        .unwrap();
+
+    // 1. Pause globally (temporary blocker `admission_paused`): bulk ack, triage, AND routing_busy
+    //    MUST all agree that a temporarily-paused retryable Answer is NOT permanently historical!
+    store.set_paused(true, &gate).unwrap();
+    let preview_paused = store
+        .preview_acknowledge_historical_batch(&config, Some(LaneId::Answer), None)
+        .unwrap();
+    assert_eq!(preview_paused["selected_count"], 0);
+    let triage_paused = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(
+        triage_paused["buckets"]["historical_unbound_unacknowledged"]["count"],
+        0
+    );
+    assert_eq!(triage_paused["buckets"]["current_unbound"]["count"], 1);
+    assert!(store.routing_busy(&config).unwrap());
+
+    // 2. Global pause must NOT mask a genuine permanent blocker (`answer_already_accepted`):
+    //    insert an accepted sibling answer for epoch 80 while STILL globally paused!
+    let ts_old = now() - 7200;
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,txid,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES ('answer','80:fp-accepted','final','0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?1,?2,1,1,0,?3,?3)",
+            params![
+                json!({"solver":{"epoch":80,"words":["a"],"min_chars":1,"max_chars":10}}).to_string(),
+                config.lane_revision(LaneId::Answer).unwrap(),
+                ts_old,
+            ],
+        )
+        .unwrap();
+    let preview_accepted_while_paused = store
+        .preview_acknowledge_historical_batch(&config, Some(LaneId::Answer), None)
+        .unwrap();
+    assert_eq!(
+        preview_accepted_while_paused["operation_ids"],
+        json!([old_answer.id]),
+        "global pause must not mask permanent answer_already_accepted ineligibility"
+    );
+    let triage_accepted = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(
+        triage_accepted["buckets"]["historical_unbound_unacknowledged"]["count"],
+        1
+    );
+    assert!(!store.routing_busy(&config).unwrap());
+
+    // 3. Sparse live bulk ack: add 40 current-epoch non-matching unknown rows + 1 eligible
+    //    historical Mine row, preselect outside writer lock, and revalidate strictly the
+    //    bounded candidate set under BEGIN IMMEDIATE!
+    let mine_rev = config.lane_revision(LaneId::Mine).unwrap();
+    let ts_recent = now() - 60;
+    for i in 0..40 {
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES ('mine',?1,'unknown',?2,?3,1,1,0,?4,?4)",
+                params![
+                    format!("100:cur-{i}"),
+                    json!({"solver":{"epoch":100}}).to_string(),
+                    mine_rev,
+                    ts_recent,
+                ],
+            )
+            .unwrap();
+    }
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES ('mine','75:old-mine','unknown',?1,?2,1,1,0,?3,?3)",
+            params![json!({"solver":{"epoch":75}}).to_string(), mine_rev, ts_old],
+        )
+        .unwrap();
+    let old_mine_id = store.db.last_insert_rowid();
+    // 3a. Eventless in-place write to a SEPARATE BOUND SIBLING outside the frozen candidate
+    //     PK set (`state='unknown', job_id='job-sib-81', txid=NULL`) in epoch 81 where NO
+    //     accepted sibling exists: initially `unbound_ep81` is NOT eligible; mutating ONLY the
+    //     bound sibling's `bound_job_expiry_conflict_revision` with ZERO `events` row inserted
+    //     changes epoch 81 Answer eligibility and MUST be caught by `PRAGMA data_version`!
+    let ans_rev = config.lane_revision(LaneId::Answer).unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES ('answer','81:fp-unbound','unknown',?1,?2,1,1,0,?3,?3)",
+            params![
+                json!({"solver":{"epoch":81,"words":["a"],"min_chars":1,"max_chars":10}}).to_string(),
+                ans_rev,
+                ts_old,
+            ],
+        )
+        .unwrap();
+    let unbound_ep81_id = store.db.last_insert_rowid();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,job_id,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES ('answer','81:fp-bound-sib','unknown','job-sib-81',?1,?2,1,1,0,?3,?3)",
+            params![
+                json!({"solver":{"epoch":81,"words":["a"],"min_chars":1,"max_chars":10}}).to_string(),
+                ans_rev,
+                ts_old,
+            ],
+        )
+        .unwrap();
+    let bound_sib_ep81_id = store.db.last_insert_rowid();
+    // Pre-seed an existing `operation_evidence` row BEFORE preselection so the post-preselection
+    // write exercises an in-place `UPDATE` (not an `INSERT`) outside the frozen PK set!
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id,policy) VALUES (?1,'{\"lane_revision\":\"rev-1\"}')",
+            [bound_sib_ep81_id],
+        )
+        .unwrap();
+    // Before conflict, `unbound_ep81_id` is NOT eligible (only `old_answer` and `old_mine_id`).
+    let eventless_plan = store
+        .preselect_historical_ack_plan(&config, None, None)
+        .unwrap();
+    // Mutate ONLY the separate bound sibling via in-place UPDATE (NOT in frozen PK set, ZERO events)!
+    store
+        .db
+        .execute(
+            "UPDATE operation_evidence
+             SET policy=json_set(COALESCE(policy,'{}'), '$.bound_job_expiry_conflict_revision', 1)
+             WHERE operation_id=?1",
+            [bound_sib_ep81_id],
+        )
+        .unwrap();
+    let eventless_err = store
+        .acknowledge_historical_batch_with_plan(&config, None, None, eventless_plan)
+        .expect_err("eventless in-place bound-sibling evidence write outside frozen PK set must fail closed");
+    assert!(
+        format!("{eventless_err:#}").contains("journal state changed"),
+        "unexpected eventless sibling drift error: {eventless_err:#}"
+    );
+    // Clean up epoch-81 sibling fixture before event drift and file-replacement checks.
+    store
+        .db
+        .execute(
+            "DELETE FROM operation_evidence WHERE operation_id IN (?1,?2)",
+            params![unbound_ep81_id, bound_sib_ep81_id],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "DELETE FROM operations WHERE id IN (?1,?2)",
+            params![unbound_ep81_id, bound_sib_ep81_id],
+        )
+        .unwrap();
+
+    // 3b. Event insertion drift MUST also fail closed with zero mutations!
+    let event_drift_plan = store
+        .preselect_historical_ack_plan(&config, None, None)
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,'test_drift','mine',NULL)",
+            [now()],
+        )
+        .unwrap();
+    let drift_err = store
+        .acknowledge_historical_batch_with_plan(&config, None, None, event_drift_plan)
+        .expect_err("journal drift between preselect and apply must refuse cleanly");
+    assert!(
+        format!("{drift_err:#}").contains("journal state changed"),
+        "unexpected drift error: {drift_err:#}"
+    );
+
+    // 3c. Same-`database_id` cloned file replacement (INCLUDING an ahead `dispatch_sequence`)
+    //     MUST fail closed with ZERO mutation to independent `.binding` authority AND zero
+    //     ack mutations!
+    #[cfg(unix)]
+    {
+        let db_path = config.state_dir.join("state.sqlite3");
+        let clone_tmp = config.state_dir.join("state.sqlite3.clone");
+        let backup_orig = config.state_dir.join("state.sqlite3.orig");
+        let binding_path = lock_path(&config, "binding").unwrap();
+        let binding_bytes_before = fs::read(&binding_path).unwrap();
+        let _ = store.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        drop(store);
+        drop(gate);
+        drop(account);
+        let cloned_plan_ahead =
+            Store::preselect_historical_ack_plan_for_config(&config, None, None).unwrap();
+        // Backup original, create clone with same `database_id` AND higher `dispatch_sequence`,
+        // replace `state.sqlite3`!
+        fs::copy(&db_path, &backup_orig).unwrap();
+        fs::copy(&db_path, &clone_tmp).unwrap();
+        {
+            let clone_conn = Connection::open(&clone_tmp).unwrap();
+            clone_conn
+                .execute(
+                    "UPDATE authority SET dispatch_sequence = dispatch_sequence + 5 WHERE singleton=1",
+                    [],
+                )
+                .unwrap();
+        }
+        fs::rename(&clone_tmp, &db_path).unwrap();
+        // Preview, preselect, AND bounded apply must all agree and refuse the ahead-witness clone.
+        let ahead_preview_err = Store::read_only(&config)
+            .unwrap()
+            .unwrap()
+            .preview_acknowledge_historical_batch(&config, None, None)
+            .expect_err("ahead dispatch_sequence clone must refuse preview");
+        assert!(
+            format!("{ahead_preview_err:#}").contains("dispatch witness changed"),
+            "unexpected ahead-sequence preview error: {ahead_preview_err:#}"
+        );
+        let ahead_preselect_err =
+            Store::preselect_historical_ack_plan_for_config(&config, None, None)
+                .err()
+                .expect("ahead dispatch_sequence clone must refuse preselection");
+        assert!(
+            format!("{ahead_preselect_err:#}").contains("dispatch witness changed"),
+            "unexpected ahead-sequence preselect error: {ahead_preselect_err:#}"
+        );
+        let ahead_open_err = AccountLock::acquire_existing_matching_routing(&config)
+            .err()
+            .expect("ahead dispatch_sequence replacement must refuse before mutating .binding");
+        assert!(
+            format!("{ahead_open_err:#}").contains("dispatch witness changed"),
+            "unexpected ahead-sequence error: {ahead_open_err:#}"
+        );
+        drop(cloned_plan_ahead);
+        assert_eq!(
+            fs::read(&binding_path).unwrap(),
+            binding_bytes_before,
+            "refused bulk ack must NEVER advance or modify independent .binding file!"
+        );
+        // Directly inspect the refused clone BEFORE restoring original: zero acks, zero batch events!
+        {
+            let clone_inspect = Connection::open(&db_path).unwrap();
+            let ack_policies: i64 = clone_inspect
+                .query_row(
+                    "SELECT COUNT(*) FROM operation_evidence WHERE policy LIKE '%operator_acknowledged_at%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let batch_events: i64 = clone_inspect
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE code='operator_uncertainty_acknowledged_batch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                ack_policies, 0,
+                "refused ahead clone must contain zero ack policies"
+            );
+            assert_eq!(
+                batch_events, 0,
+                "refused ahead clone must contain zero batch ack events"
+            );
+        }
+        // Restore original journal so the equal-sequence same-ID clone replacement test runs next.
+        fs::rename(&backup_orig, &db_path).unwrap();
+
+        let cloned_plan =
+            Store::preselect_historical_ack_plan_for_config(&config, None, None).unwrap();
+        fs::copy(&db_path, &clone_tmp).unwrap();
+        fs::rename(&clone_tmp, &db_path).unwrap();
+        let (_a, _g, mut reopened) =
+            AccountLock::acquire_existing_matching_routing(&config).unwrap();
+        let clone_err = reopened
+            .acknowledge_historical_batch_with_plan(&config, None, None, cloned_plan)
+            .expect_err("same-database_id cloned file replacement must fail closed");
+        assert!(
+            format!("{clone_err:#}").contains("journal state changed"),
+            "unexpected clone replacement error: {clone_err:#}"
+        );
+        assert_eq!(
+            fs::read(&binding_path).unwrap(),
+            binding_bytes_before,
+            "refused same-ID clone ack must leave .binding untouched"
+        );
+        // 3d. Bounded existing-only opener MUST NOT rebuild dropped query indexes under lock,
+        //     and bounded ack MUST NOT prune unrelated pre-existing event rows under lock.
+        reopened
+            .db
+            .execute_batch("DROP INDEX IF EXISTS operations_reconciliation;")
+            .unwrap();
+        assert!(!schema::query_indexes_present(&reopened.db).unwrap());
+        {
+            let tx = reopened.db.unchecked_transaction().unwrap();
+            for i in 0..1_050i64 {
+                tx.execute(
+                    "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,'test_backlog','mine',NULL)",
+                    [ts_old + i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let events_before_ack: i64 = reopened
+            .db
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        drop(reopened);
+        drop(_a);
+        drop(_g);
+        let fresh_plan =
+            Store::preselect_historical_ack_plan_for_config(&config, None, None).unwrap();
+        let (_a2, _g2, mut bounded_store) =
+            AccountLock::acquire_existing_matching_routing(&config).unwrap();
+        assert!(
+            !schema::query_indexes_present(&bounded_store.db).unwrap(),
+            "acquire_existing_matching_routing must not rebuild missing query indexes under lock"
+        );
+        let applied = bounded_store
+            .acknowledge_historical_batch_with_plan(&config, None, None, fresh_plan)
+            .unwrap();
+        assert_eq!(applied["applied"], 2);
+        assert_eq!(
+            applied["operation_ids"],
+            json!([old_answer.id, old_mine_id])
+        );
+        let events_after_ack: i64 = bounded_store
+            .db
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            events_after_ack,
+            events_before_ack + 1,
+            "bounded ack must append exactly one audit event without pruning pre-existing event backlog"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let fresh_plan = store
+            .preselect_historical_ack_plan(&config, None, None)
+            .unwrap();
+        let applied = store
+            .acknowledge_historical_batch_with_plan(&config, None, None, fresh_plan)
+            .unwrap();
+        assert_eq!(applied["applied"], 2);
+        assert_eq!(
+            applied["operation_ids"],
+            json!([old_answer.id, old_mine_id])
+        );
+    }
+}

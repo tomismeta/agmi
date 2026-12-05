@@ -3,7 +3,43 @@ use super::*;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub(crate) struct AnswerTask(Arc<SolverRequest>);
+pub(crate) struct AnswerTask {
+    request: Arc<SolverRequest>,
+    allow_prose_invalid: bool,
+}
+impl AnswerTask {
+    fn build(request: SolverRequest, allow_prose_invalid: bool) -> Result<Self> {
+        ensure!(request.kind == LaneId::Answer, "task role mismatch");
+        ensure!(
+            safe_identifier(&request.id),
+            SolverNotStarted("invalid_solver_setup")
+        );
+        validate_request(&request)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        ensure!(
+            !request.core_guidance.trim().is_empty(),
+            SolverNotStarted("core_guidance_missing")
+        );
+        encode_request(&request)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        Ok(Self {
+            request: Arc::new(request),
+            allow_prose_invalid,
+        })
+    }
+    pub fn new(request: SolverRequest) -> Result<Self> {
+        Self::build(request, false)
+    }
+    pub fn new_answerloop_pitch(request: SolverRequest) -> Result<Self> {
+        Self::build(request, true)
+    }
+    pub fn request(&self) -> &SolverRequest {
+        &self.request
+    }
+    pub fn allow_prose_invalid(&self) -> bool {
+        self.allow_prose_invalid
+    }
+}
 #[derive(Clone, Debug)]
 pub(crate) struct GradeTask(Arc<SolverRequest>);
 macro_rules! task {
@@ -31,7 +67,6 @@ macro_rules! task {
         }
     };
 }
-task!(AnswerTask, Answer);
 task!(GradeTask, Judge);
 
 #[derive(Clone, Debug)]
@@ -561,7 +596,7 @@ impl NativeReasonCode {
             Self::InvalidSolverSetup => "invalid_solver_setup",
             Self::ExecutableUnavailable => "executable_unavailable",
             Self::UnsupportedHarnessVersion => "unsupported_harness_version",
-            // Historical v0.3.x reason codes retained for SQLite journal backward compatibility.
+            // Legacy retired reason codes retained for SQLite journal backward compatibility.
             Self::NativeQualificationUnavailable => "native_qualification_unavailable",
             Self::NativeQualificationFailed => "native_qualification_failed",
             Self::ModelDeadlineExceeded => "model_deadline_exceeded",
@@ -666,11 +701,34 @@ impl Default for CancellationEvidence {
         }
     }
 }
+fn deserialize_reason_code_forward_compat<'de, D>(
+    deserializer: D,
+) -> std::result::Result<NativeReasonCode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if let Ok(known) = serde_json::from_value::<NativeReasonCode>(Value::String(raw.clone())) {
+        return Ok(known);
+    }
+    if !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        Ok(NativeReasonCode::NativeFailure)
+    } else {
+        Err(serde::de::Error::custom("invalid native reason code"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeAttemptCompletion {
     pub phase: NativePhase,
     pub execution: NativeExecution,
     pub outcome: NativeOutcome,
+    #[serde(deserialize_with = "deserialize_reason_code_forward_compat")]
     pub reason_code: NativeReasonCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade_failure: Option<GradeFailure>,
@@ -1187,5 +1245,49 @@ mod tests {
         assert_eq!(omp_val["sources"]["winner_model"], "native_envelope");
         assert_eq!(omp_val["sources"]["reasoning_effort"], "adapter_contract");
         assert_eq!(omp_val["sources"]["run_id"], "native_envelope");
+    }
+
+    #[test]
+    fn c13_completion_reason_code_deserializes_future_snake_case_without_relaxing_writes() {
+        let future_json = json!({
+            "phase": "inference",
+            "execution": "unknown",
+            "outcome": "unknown",
+            "reason_code": "future_provider_quota_exceeded",
+            "collected_at": 100,
+            "preflight_started_at": 90,
+            "inference_spawned_at": 95,
+            "reported": {},
+            "cancellation": {
+                "requested_at": null,
+                "local_process_stop": "not_requested",
+                "remote_run_stop": "not_requested"
+            }
+        });
+        let parsed: NativeAttemptCompletion = serde_json::from_value(future_json).unwrap();
+        assert_eq!(parsed.reason_code, NativeReasonCode::NativeFailure);
+
+        // Standalone NativeReasonCode deserialization remains strict.
+        assert!(
+            serde_json::from_str::<NativeReasonCode>("\"future_provider_quota_exceeded\"").is_err()
+        );
+
+        // Malformed / control-character reason codes are still rejected.
+        let malformed = json!({
+            "phase": "inference",
+            "execution": "unknown",
+            "outcome": "unknown",
+            "reason_code": "Bad Code!\n",
+            "collected_at": 100,
+            "preflight_started_at": 90,
+            "inference_spawned_at": 95,
+            "reported": {},
+            "cancellation": {
+                "requested_at": null,
+                "local_process_stop": "not_requested",
+                "remote_run_stop": "not_requested"
+            }
+        });
+        assert!(serde_json::from_value::<NativeAttemptCompletion>(malformed).is_err());
     }
 }

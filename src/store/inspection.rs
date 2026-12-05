@@ -20,6 +20,7 @@ struct InspectionOperation {
     binding_revision: i64,
     epoch: Option<u64>,
     created_at: i64,
+    updated_at: i64,
 }
 
 impl InspectionOperation {
@@ -73,7 +74,11 @@ impl Store {
         revision: i64,
     ) -> Result<Option<ReconciliationProvenance>> {
         let raw: Option<String> = self.db.query_row(
-            "SELECT json_extract(policy,'$.reconciliation') FROM operation_evidence WHERE operation_id=?1",
+            "SELECT CASE WHEN policy IS NOT NULL AND json_valid(policy)
+                          AND json_type(CASE WHEN json_valid(policy) THEN policy ELSE '{}' END)='object'
+                          AND json_type(CASE WHEN json_valid(policy) THEN policy ELSE '{}' END,'$.reconciliation')='object'
+                     THEN json_extract(CASE WHEN json_valid(policy) THEN policy ELSE '{}' END,'$.reconciliation') END
+             FROM operation_evidence WHERE operation_id=?1",
             [id], |r| r.get(0)).optional()?.flatten();
         Ok(raw
             .and_then(|raw| serde_json::from_str::<ReconciliationProvenance>(&raw).ok())
@@ -143,17 +148,22 @@ impl Store {
         if !context.has_decay_provenance() {
             return Ok(false);
         }
-        let (state, epoch, key, job, tx): (String, Option<u64>, String, bool, bool) = self.db.query_row(
-            "SELECT state,CASE WHEN json_type(request,'$.solver.epoch')='integer'
-             AND json_extract(request,'$.solver.epoch')>=0 AND json_extract(request,'$.solver.kind')=kind
-             THEN json_extract(request,'$.solver.epoch') END,work_key,job_id IS NOT NULL,txid IS NOT NULL FROM operations WHERE id=?1",
-            [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("request", "kind");
+        let (state, epoch, key, job, tx, updated_at): (String, Option<u64>, String, bool, bool, i64) =
+            self.db.query_row(
+                &format!(
+                    "SELECT state,{strict_epoch},work_key,job_id IS NOT NULL,txid IS NOT NULL,updated_at
+                     FROM operations WHERE id=?1"
+                ),
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?;
         Ok(
             OperationState::parse(&state).is_some_and(OperationState::is_decay_candidate)
                 && job
                 && !tx
                 && context.nonblocking(&state, epoch, &key) == Some(true)
-                && context.historical(epoch, &key),
+                && context.historical(epoch, &key, updated_at),
         )
     }
 
@@ -225,18 +235,19 @@ impl Store {
     }
 
     fn inspection_operation(&self, id: i64) -> Result<Option<InspectionOperation>> {
+        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("request", "kind");
         Ok(self.db.query_row(
-            "SELECT kind,work_key,state,job_id,txid,next_at,binding_revision,
-             CASE WHEN json_type(request,'$.solver.epoch')='integer'
-             AND json_extract(request,'$.solver.epoch')>=0 AND json_extract(request,'$.solver.kind')=kind
-             THEN json_extract(request,'$.solver.epoch') END,created_at FROM operations WHERE id=?1",
+            &format!(
+                "SELECT kind,work_key,state,job_id,txid,next_at,binding_revision,{strict_epoch},created_at,updated_at
+                 FROM operations WHERE id=?1"
+            ),
             [id], |r| {
                 let kind = r.get_ref(0)?.as_str()?;
                 Ok(InspectionOperation {
                     kind: LaneId::ALL.into_iter().find(|lane| lane.as_str() == kind)
                         .ok_or(rusqlite::Error::InvalidQuery)?,
                     key:r.get(1)?,state:r.get(2)?,job_id:r.get(3)?,txid:r.get(4)?,next_at:r.get(5)?,
-                    binding_revision:r.get(6)?,epoch:r.get(7)?,created_at:r.get(8)?,
+                    binding_revision:r.get(6)?,epoch:r.get(7)?,created_at:r.get(8)?,updated_at:r.get(9)?,
                 })
             },
         ).optional()?)
@@ -462,19 +473,20 @@ impl Store {
             (InspectionOperation, Option<String>, Option<String>),
         > = std::collections::HashMap::with_capacity(ids.len());
         {
-            let mut stmt = self.db.prepare(
+            let strict_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+            let mut stmt = self.db.prepare(&format!(
                 "SELECT o.id,o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
-                 CASE WHEN json_type(o.request,'$.solver.epoch')='integer'
-                  AND json_extract(o.request,'$.solver.epoch')>=0
-                  AND json_extract(o.request,'$.solver.kind')=o.kind
-                  THEN json_extract(o.request,'$.solver.epoch') END,
-                 o.created_at,
-                 json_extract(e.policy,'$.reconciliation'),
+                 {strict_epoch},
+                 o.created_at,o.updated_at,
+                 CASE WHEN e.policy IS NOT NULL AND json_valid(e.policy)
+                       AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END)='object'
+                       AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.reconciliation')='object'
+                      THEN json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.reconciliation') END,
                  e.evidence
                  FROM json_each(?1) j
                  JOIN operations o ON o.id=j.value
-                 LEFT JOIN operation_evidence e ON e.operation_id=o.id",
-            )?;
+                 LEFT JOIN operation_evidence e ON e.operation_id=o.id"
+            ))?;
             let mut rows = stmt.query([&ids_json])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
@@ -493,8 +505,9 @@ impl Store {
                     binding_revision: r.get(7)?,
                     epoch: r.get(8)?,
                     created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
                 };
-                ops_by_id.insert(id, (op, r.get(10)?, r.get(11)?));
+                ops_by_id.insert(id, (op, r.get(11)?, r.get(12)?));
             }
         }
         let mut reads_by_key: std::collections::HashMap<(i64, i64, String, String, String), Value> =
@@ -597,7 +610,8 @@ impl Store {
             }
             let context = contexts[index].as_ref();
             let epoch = op.epoch;
-            let historical = context.is_some_and(|context| context.historical(epoch, &op.key));
+            let historical =
+                context.is_some_and(|context| context.historical(epoch, &op.key, op.updated_at));
             let scope = if historical {
                 "historical"
             } else if context

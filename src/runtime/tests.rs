@@ -523,3 +523,168 @@ pub(super) fn task_request(runtime: &HostAccess, kind: LaneId) -> SolverRequest 
     }
     request
 }
+
+#[tokio::test]
+async fn recovery_resolve_advances_aged_confirmed_via_bound_receipt_and_opens_routing_only_after() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cred = dir.path().join("cred.txt");
+    std::fs::write(&cred, "pk_test_recovery_resolve_key\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let account_address = format!("poa1{}", "1".repeat(32));
+    let chain = format!(
+        "test-resolve-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    let state_dir = dir.path().join("state");
+    let cfg_path = dir.path().join("config.toml");
+    let cfg_toml = format!(
+        r#"state_dir = {state_dir:?}
+
+[network]
+base_url = "http://{addr}"
+chain = "{chain}"
+address = "{account_address}"
+credential_file = {cred:?}
+
+[capabilities.answer]
+mode = "active"
+
+[capabilities.judge]
+mode = "off"
+
+[capabilities.mine]
+mode = "off"
+"#
+    );
+    std::fs::write(&cfg_path, cfg_toml).unwrap();
+    let cfg = Config::load_metadata(&cfg_path).unwrap();
+    let txid = "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0001";
+    let op_id = {
+        let (_lock, mut store) = AccountLock::acquire(&cfg).unwrap();
+        let gate = crate::store::AccountAdmissionGuard::acquire(&cfg).unwrap();
+        store.set_paused(false, &gate).unwrap();
+        drop(gate);
+        let control = store.control().unwrap();
+        let op = store
+            .seed_operation_for_test(
+                LaneId::Answer,
+                "90:fp-resolve",
+                "prepared",
+                &json!({"solver":{"epoch":90,"words":["proof"],"min_chars":4,"max_chars":100}}),
+                control,
+                &cfg.lane_revision(LaneId::Answer).unwrap(),
+            )
+            .unwrap();
+        let old_ts = now() - 8 * 3600;
+        let conn = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,0,1,?1,?1,100,?1,0,'fp-100','{}')",
+            [now()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE operations SET state='confirmed', txid=?2, created_at=?3, updated_at=?3, next_at=0 WHERE id=?1",
+            rusqlite::params![op.id, txid, old_ts],
+        )
+        .unwrap();
+        assert!(
+            store.routing_busy(&cfg).unwrap(),
+            "aged confirmed op must block routing before authoritative final receipt"
+        );
+        let mut pass = crate::store::ReconciliationPass::default();
+        assert!(
+            !store
+                .reconciliation_batch(&cfg, LaneId::Answer, &mut pass)
+                .unwrap()
+                .iter()
+                .any(|item| item.id == op.id),
+            "aged confirmed op past settlement window must stop automatic polling"
+        );
+        op.id
+    };
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let post_count_srv = Arc::clone(&post_count);
+    let get_count_srv = Arc::clone(&get_count);
+    let srv_addr = account_address.clone();
+    let srv_chain = chain.clone();
+    let srv_txid = txid.to_owned();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = stream.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            let first_line = req_text.lines().next().unwrap_or("");
+            if first_line.starts_with("POST ") {
+                post_count_srv.fetch_add(1, Ordering::SeqCst);
+            } else if first_line.starts_with("GET ") {
+                get_count_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            let body = if first_line.contains(&srv_txid) {
+                json!({
+                    "txid": srv_txid,
+                    "from": srv_addr,
+                    "status": "included",
+                    "checkpoint_covered": true,
+                    "next_nonce": 4
+                })
+            } else {
+                json!({
+                    "address": srv_addr,
+                    "chain_id": srv_chain
+                })
+            };
+            let body_bytes = serde_json::to_vec(&body).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(&body_bytes).await.unwrap();
+        }
+    });
+
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(5),
+        recovery_resolve(&cfg_path, op_id, None, None),
+    )
+    .await
+    .expect("recovery_resolve must not hang")
+    .unwrap();
+    server.abort();
+    assert_eq!(receipt["operation_id"], op_id);
+    assert_eq!(receipt["state"], "final");
+    assert_eq!(receipt["resolved"], true);
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        0,
+        "recovery_resolve must never send any POST/effect request"
+    );
+    assert_eq!(
+        get_count.load(Ordering::SeqCst),
+        2,
+        "recovery_resolve must perform only identity + bound receipt GETs"
+    );
+
+    let (_lock, store) = AccountLock::acquire(&cfg).unwrap();
+    assert!(
+        !store.routing_busy(&cfg).unwrap(),
+        "routing must open ONLY AFTER authoritative final receipt settles the confirmed op"
+    );
+}

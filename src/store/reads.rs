@@ -111,8 +111,12 @@ struct ReconciliationLane {
 }
 
 const RECONCILIATION_PAGE_SIZE: usize = 64;
-const RECONCILIATION_SELECT: &str = "WITH page AS MATERIALIZED (
-    SELECT id,binding_revision,txid,job_id,next_at
+fn reconciliation_select_sql() -> String {
+    let strict_epoch = sql_strict_solver_epoch_expr("request");
+    format!(
+        "WITH page AS MATERIALIZED (
+    SELECT id,binding_revision,txid,job_id,next_at,state,updated_at,
+        CASE WHEN state='confirmed' AND txid IS NOT NULL THEN {strict_epoch} END AS strict_epoch
     FROM operations INDEXED BY operations_reconciliation
     WHERE kind=?1 AND id<=?3
     AND state IN ('queued','unknown','included_pending','confirmed')
@@ -130,11 +134,16 @@ const RECONCILIATION_SELECT: &str = "WITH page AS MATERIALIZED (
             WHERE rr.authority=?4 AND rr.origin=?5 AND rr.scope='resource'
             AND rr.target=CASE WHEN o.txid IS NOT NULL
                 THEN 'receipt:'||o.txid ELSE 'job:'||o.job_id END
-            AND rr.read_class=1 AND rr.not_before>?2)
+            AND rr.read_class=1 AND rr.not_before>?2),
+        o.state='confirmed' AND o.txid IS NOT NULL,
+        o.updated_at,
+        o.strict_epoch
     FROM page o LEFT JOIN read_state r
     ON r.operation_id=o.id AND r.binding_revision=o.binding_revision AND r.retired=0
     AND r.purpose=CASE WHEN o.txid IS NOT NULL THEN 'receipt' ELSE 'job' END
-    ORDER BY o.id DESC";
+    ORDER BY o.id DESC"
+    )
+}
 
 impl Store {
     pub(crate) fn operation_read_key(op: &Operation) -> Option<ReadKey> {
@@ -757,7 +766,7 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM read_state
-             WHERE retired=1 AND COALESCE(finished_at, started_at, 0) < ?1",
+             WHERE retired=1 AND MAX(COALESCE(finished_at, 0), COALESCE(started_at, 0)) < ?1",
             [at.saturating_sub(RETIRED_READ_RETENTION_SECONDS)],
         )?;
         tx.execute(
@@ -766,7 +775,7 @@ impl Store {
                AND operation_id IS NULL
                AND local_next_at <= ?1 AND server_not_before <= ?1
                AND retained_conservative_floor <= ?1
-               AND COALESCE(finished_at, started_at, 0) < ?2",
+               AND MAX(COALESCE(finished_at, 0), COALESCE(started_at, 0)) < ?2",
             params![
                 at,
                 at.saturating_sub(IDLE_ASSIGNMENT_READ_RETENTION_SECONDS)
@@ -1354,10 +1363,12 @@ impl Store {
         )?
         .origin()
         .ascii_serialization();
+        let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
         // LIMIT belongs to the base ID page, before any eligibility predicate.
         // Every walk advances past ineligible rows, independently of whether a
         // request starts. A page with no match must not turn into a history scan.
-        let mut stmt = self.db.prepare(RECONCILIATION_SELECT)?;
+        let reconciliation_sql = reconciliation_select_sql();
+        let mut stmt = self.db.prepare(&reconciliation_sql)?;
         let mut select = |cursor: i64, exclude: i64, missing_only: bool| -> Result<_> {
             let mut page = |ceiling| -> Result<(Option<i64>, i64)> {
                 let rows = stmt.query_map(
@@ -1374,17 +1385,28 @@ impl Store {
                             row.get::<_, i64>(0)?,
                             row.get::<_, bool>(1)?,
                             row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, Option<u64>>(5)?,
                         ))
                     },
                 )?;
                 let mut candidate = None;
                 let mut last = 0;
                 for row in rows {
-                    let (id, missing, eligible) = row?;
+                    let (id, missing, eligible, is_bound_confirmed, updated_at, op_epoch) = row?;
                     last = id;
+                    let window_closed = is_bound_confirmed
+                        && crate::store::confirmed_settlement_window_closed(
+                            op_epoch,
+                            latest_epoch,
+                            updated_at,
+                            at,
+                        );
                     if id != exclude
                         && missing == missing_only
                         && eligible
+                        && !window_closed
                         && !self.reconciliation_delayed(config, lane, id, at, pass)?
                     {
                         candidate = Some(id);

@@ -202,6 +202,276 @@ fn managed_health_wait_bounds_transient_upstream_outages_and_rejects_sustained_o
             );
         }
     }
+
+    // Exercise BOTH positive and negative paths of Judge assignment hydration `candidate_wait`
+    // using the REAL producer shape (`work.judge.read_key` + `work.judge.assessment.candidate_wait`
+    // + `reads`, no invented `candidate_wait.read_key`!).
+    for (label, last_success_at, expected_exit_3) in [
+        ("fresh_assignment_read", Some(at - 30), true),
+        ("never_succeeded_assignment_read", None, false),
+        ("stale_assignment_read", Some(at - 5_000), false),
+    ] {
+        let (config, options, mut status) = super::tests::fixture();
+        status["work"]["judge"]["read_key"] = json!({
+            "owner": "judge",
+            "purpose": "assignment",
+            "resource": "assign-hydration"
+        });
+        status["work"]["judge"]["assessment"] = json!({
+            "completeness": "complete",
+            "negative_proof": "single_page_request_start",
+            "eligible_candidates": 0,
+            "locally_judgeable": false,
+            "observed_at": at - 5,
+            "observed_opportunities": 1,
+            "valid_until": at + 180,
+            "candidate_wait": {
+                "target": "discovery",
+                "dependency": "public_assignment_read",
+                "reason": "read_backoff",
+                "not_before": at + 30,
+                "operation_id": null
+            }
+        });
+        status["reads"].as_array_mut().unwrap().push(json!({
+            "owner": "judge",
+            "purpose": "assignment",
+            "resource": "assign-hydration",
+            "state": "degraded",
+            "failures": 3,
+            "status": 503,
+            "failure_category": "transport",
+            "last_success_at": last_success_at,
+            "last_failure_at": at - 5,
+            "next_at": at + 30
+        }));
+        let report = evaluate(&config, options, &status, at);
+        assert_eq!(
+            managed_health_wait(&report),
+            expected_exit_3,
+            "{label}: expected managed_health_wait={expected_exit_3}, got report={report}"
+        );
+    }
+
+    // summary_report preserves unknown/null on unreadable state, intentionally_inactive when paused,
+    // read_only when all enabled lanes are read_only, and exact reload_blocked even with expect_participation=false.
+    {
+        let unknown_report = json!({
+            "healthy": false,
+            "attention_required": true,
+            "checked_at": at,
+            "components": {"controller": {"state": "unknown"}},
+            "risk": {"unresolved_effects": null, "unresolved_model_attempts": null, "background_remote_work": null, "attention_required": null},
+            "issues": ["journal_unreadable"],
+            "warnings": []
+        });
+        let summary = summary_report(&unknown_report);
+        assert_eq!(summary["historical_reconciliation"]["status"], "unknown");
+        assert!(summary["historical_reconciliation"]["unresolved_effects"].is_null());
+        assert_eq!(summary["participation"]["status"], "unknown");
+        assert!(summary["controller"]["reload_blocked"].is_null());
+
+        let (config, mut options, mut status) = super::tests::fixture();
+        status["paused"] = json!(true);
+        options.expect_participation = false;
+        let paused_report = evaluate(&config, options, &status, at);
+        let paused_summary = summary_report(&paused_report);
+        assert_eq!(
+            paused_summary["participation"]["status"],
+            "intentionally_inactive"
+        );
+
+        let (config_ro, mut options_ro, mut status_ro) = super::tests::fixture();
+        for lane in ["answer", "judge", "mine"] {
+            status_ro["effective_runtime"]["policy"]["capabilities"][lane]["mode"] =
+                json!("read_only");
+        }
+        status_ro["effective_runtime"]["reload_blocked"] = json!(true);
+        options_ro.expect_participation = false;
+        let ro_report = evaluate(&config_ro, options_ro, &status_ro, at);
+        let ro_summary = summary_report(&ro_report);
+        assert_eq!(ro_summary["participation"]["status"], "read_only");
+        assert_eq!(ro_summary["controller"]["reload_blocked"], true);
+
+        // Active healthy host with expect_participation=false AND reload_blocked=true must NOT say operational!
+        let (config_rb, mut options_rb, mut status_rb) = super::tests::fixture();
+        status_rb["effective_runtime"]["reload_blocked"] = json!(true);
+        options_rb.expect_participation = false;
+        let rb_report = evaluate(&config_rb, options_rb, &status_rb, at);
+        let rb_summary = summary_report(&rb_report);
+        assert_eq!(rb_summary["participation"]["status"], "degraded");
+        assert_eq!(rb_summary["controller"]["reload_blocked"], true);
+    }
+
+    // Ordinary in-flight discovery reads ("challenge" on Answer, "assignments" on Judge) after
+    // a transient failure must match the shared discovery-dependency vocabulary and exit 3!
+    for (lane, purpose, dep_label) in [
+        ("answer", "discovery", "challenge"),
+        ("judge", "discovery", "assignments"),
+    ] {
+        let (config, options, mut status) = super::tests::fixture();
+        status["work"][lane]["phase"] = json!("observing");
+        status["work"][lane]["reason"] = json!("read_in_flight");
+        status["work"][lane]["next_at"] = json!(null);
+        if lane == "judge" {
+            status["work"]["judge"]["assessment"]["observed_at"] = json!(at - 30);
+            status["work"]["judge"]["assessment"]["valid_until"] = json!(at - 1);
+        } else {
+            status["observations"]["answer"]["observed_at"] = json!(at - 30);
+            status["observations"]["answer"]["answered"] = json!(false);
+        }
+        let idx = status["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| r["owner"] == lane && r["purpose"] == purpose)
+            .unwrap();
+        status["reads"][idx]["state"] = json!("in_flight");
+        status["reads"][idx]["started_at"] = json!(at - 2);
+        status["reads"][idx]["last_success_at"] = json!(at - 30);
+        status["reads"][idx]["last_failure_at"] = json!(at - 10);
+        status["reads"][idx]["failures"] = json!(1);
+        status["reads"][idx]["status"] = json!(503);
+        status["reads"][idx]["failure_category"] = json!("transport");
+        let report = evaluate(&config, options, &status, at);
+        assert_eq!(
+            report["healthy"], false,
+            "{lane}: transient read failure should fail healthy"
+        );
+        assert_eq!(
+            report["work"][lane]["intervention"]["read_dependency"], dep_label,
+            "expected read_dependency={dep_label} on {lane} in-flight discovery: {report}"
+        );
+        assert!(
+            managed_health_wait(&report),
+            "{lane} in-flight discovery read ({dep_label}) must classify as managed wait (exit 3): {report}"
+        );
+    }
+}
+
+#[test]
+fn two_judge_assignments_select_one_canonical_witness_through_store_status_and_health() {
+    use crate::capability::LaneId;
+    use crate::config::{Config, Mode};
+    use crate::store::{AccountAdmissionGuard, AccountLock, AdmissionStampSnapshot};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cred = dir.path().join("cred.txt");
+    std::fs::write(&cred, "pk_test_judge_witness\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.network.chain = format!(
+        "test-judge-witness-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    cfg.network.address = format!("poa1{}", "7".repeat(32));
+    cfg.network.credential_file = cred;
+    cfg.capabilities.answer.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.judge.model.core_guidance = "Judge fairly.".into();
+
+    let (_lock, mut store) = AccountLock::acquire(&cfg).unwrap();
+    let gate = AccountAdmissionGuard::acquire(&cfg).unwrap();
+    store.set_paused(false, &gate).unwrap();
+    drop(gate);
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+
+    let now_ts = crate::store::now();
+    let stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: store.lane_control(LaneId::Judge).unwrap().control_revision,
+        authority_epoch: 1,
+        lane_config_revision: cfg.lane_revision(LaneId::Judge).unwrap(),
+    };
+    let assign_a = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let assign_b = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    // Assignment A has an ELAPSED backoff and never succeeded; Assignment B has a FUTURE backoff
+    // and a recent success. Store::status must select B for BOTH work.judge.read_key AND
+    // assessment.candidate_wait (never pairing B's deadline with A's failed history!).
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &stamp,
+            &json!({
+                "source": "assignments",
+                "observed_at": now_ts - 5,
+                "valid_until": now_ts + 180,
+                "completeness": "complete",
+                "negative_proof": "single_page_request_start",
+                "observed_opportunities": 2,
+                "eligible_candidates": 0,
+                "exclusions": {"assignment_read_backoff": 2},
+                "locally_judgeable": false,
+                "excluded_work": [
+                    {"work_key": assign_a, "reason": "assignment_read_backoff"},
+                    {"work_key": assign_b, "reason": "assignment_read_backoff"}
+                ],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO hosted_identity_evidence(singleton,status,observed_at,last_verified_at,rejection,legacy_failure)
+         VALUES (1,'verified',?1,?1,NULL,0)",
+        [now_ts - 5],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO read_state(owner,purpose,resource,remote_resource,in_flight,failures,status,failure_category,last_success_at,last_failure_at,local_next_at,server_not_before,retained_conservative_floor,retired)
+         VALUES ('judge','discovery','assignments',NULL,0,0,200,NULL,?1,NULL,0,0,0,0)",
+        [now_ts - 5],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO read_state(owner,purpose,resource,remote_resource,in_flight,failures,status,failure_category,last_success_at,last_failure_at,local_next_at,server_not_before,retained_conservative_floor,retired)
+         VALUES ('judge','assignment',?1,?1,0,5,503,'transport',NULL,?2,?3,0,0,0)",
+        rusqlite::params![assign_a, now_ts - 40, now_ts - 10],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO read_state(owner,purpose,resource,remote_resource,in_flight,failures,status,failure_category,last_success_at,last_failure_at,local_next_at,server_not_before,retained_conservative_floor,retired)
+         VALUES ('judge','assignment',?1,?1,0,2,503,'transport',?2,?3,?4,0,0,0)",
+        rusqlite::params![assign_b, now_ts - 20, now_ts - 5, now_ts + 30],
+    )
+    .unwrap();
+
+    let status_b_fresh = store.status(&cfg).unwrap();
+    assert_eq!(
+        status_b_fresh["work"]["judge"]["read_key"]["resource"], assign_b,
+        "Store::status must pick future wait B, not elapsed wait A"
+    );
+    let report_b_fresh = evaluate(&cfg, Options::default(), &status_b_fresh, now_ts);
+    assert!(
+        managed_health_wait(&report_b_fresh),
+        "fresh assignment B through real Store::status -> health::evaluate must exit 3: {report_b_fresh}"
+    );
+
+    // Now clear B's last_success_at -> must immediately flip to exit 1 (false).
+    conn.execute(
+        "UPDATE read_state SET last_success_at=NULL WHERE owner='judge' AND purpose='assignment' AND resource=?1",
+        [assign_b],
+    )
+    .unwrap();
+    let status_b_never = store.status(&cfg).unwrap();
+    let report_b_never = evaluate(&cfg, Options::default(), &status_b_never, now_ts);
+    assert!(
+        !managed_health_wait(&report_b_never),
+        "never-succeeded assignment B through real Store::status -> health::evaluate must exit 1: {report_b_never}"
+    );
 }
 
 #[test]

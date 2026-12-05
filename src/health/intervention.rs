@@ -142,6 +142,12 @@ fn request_floor_kind(basis: &Value) -> &'static str {
     }
 }
 
+/// Shared discovery-dependency vocabulary emitted in `read_dependency` and consumed
+/// by `managed_health_wait`. Excludes bound operation (`job`/`receipt`) and `identity` reads.
+pub(super) fn is_discovery_dependency(dep: &str) -> bool {
+    matches!(dep, "challenge" | "assignments" | "assignment")
+}
+
 /// Label the wait selected from the persisted admission deadlines.
 pub(super) fn floor_kind(reason: &str, basis: &Value) -> Option<&'static str> {
     match reason {
@@ -797,7 +803,7 @@ fn lane<'a>(
         let wait = &work["assessment"]["candidate_wait"];
         let preparation = wait["target"] == "preparation";
         if work["admission"]["allowed"] == true {
-            return Finding::automatic(
+            let mut finding = Finding::automatic(
                 if preparation {
                     "model_retry_backoff"
                 } else {
@@ -811,6 +817,15 @@ fn lane<'a>(
                 Some(next),
             )
             .with("candidate_wait", wait.clone());
+            if !preparation {
+                let row = super::api::keyed(status, &work["read_key"])
+                    .filter(|row| row["purpose"] == "assignment");
+                finding = finding.with("read_dependency", json!("assignment")).with(
+                    "read_last_success_at",
+                    json!(row.and_then(|row| timestamp(&row["last_success_at"]))),
+                );
+            }
+            return finding;
         }
         if preparation && super::lane_policy(status, name)["preparation"]["while_blocked"] == true {
             return blocker(status, name, work, &work["admission"], at, stale, timing)
@@ -1004,7 +1019,10 @@ fn lane<'a>(
                         "await_challenge"
                     },
                     next_at: None,
-                    detail: json!({}),
+                    detail: json!({
+                        "read_dependency": dependency,
+                        "read_last_success_at": timestamp(&row["last_success_at"]),
+                    }),
                 };
             }
             if timestamp(&row["next_at"]).is_some_and(|time| time > at) && read_failed(row) {
@@ -1017,7 +1035,12 @@ fn lane<'a>(
                     },
                     timestamp(&row["next_at"]),
                 )
-                .with_all(read_retry_evidence(row, at));
+                .with_all(read_retry_evidence(row, at))
+                .with("read_dependency", json!(dependency))
+                .with(
+                    "read_last_success_at",
+                    json!(timestamp(&row["last_success_at"])),
+                );
             }
         }
     }
@@ -1235,6 +1258,110 @@ pub(super) fn project(status: &Value, options: Options, at: i64) -> (Value, Valu
     (work, root)
 }
 
+/// Single authoritative operational-replacement mapping shared by `qualify_operational`
+/// and `lane_intervention_uses_synthetic_checked_at` (zero duplicated match tables).
+fn operational_replacement_finding<'a>(
+    state: &str,
+    reason: &'a str,
+    existing_status: Option<&str>,
+    existing_reason: Option<&str>,
+) -> Option<Finding<'a>> {
+    match reason {
+        "model_work_overdue" | "dispatch_outcome_uncertain" => Some(Finding {
+            progress: "blocked",
+            status: "undetermined",
+            reason: "in_flight_outcome_overdue",
+            action: "inspect_operations",
+            next_at: None,
+            detail: json!({}),
+        }),
+        "pending_model_execution_expired" => Some(Finding::unknown(reason)),
+        "pending_work_overdue" => Some(Finding {
+            progress: "blocked",
+            status: "undetermined",
+            reason,
+            action: "inspect_operations",
+            next_at: None,
+            detail: json!({}),
+        }),
+        "model_attempt_budget_exhausted"
+        | "model_uncertain_retry_disabled"
+        | "model_uncertain_replacement_exhausted" => {
+            Some(Finding::blocked(reason, "inspect_model_attempts"))
+        }
+        "current_work_outcome_unresolved"
+            if existing_status != Some("operator_required")
+                && existing_status != Some("automatic_recovery") =>
+        {
+            Some(Finding::blocked(reason, "inspect_operations"))
+        }
+        "work_evidence_unavailable"
+            if matches!(
+                existing_reason,
+                Some("completion_evidence_stale" | "judge_cap_coverage_unproven")
+            ) =>
+        {
+            None
+        }
+        _ if state == "unknown"
+            && matches!(
+                reason,
+                "work_evidence_unavailable"
+                    | "admission_evidence_unavailable"
+                    | "model_deadline_unavailable"
+                    | "clock_regressed"
+            )
+            && existing_status != Some("operator_required") =>
+        {
+            Some(Finding::unknown(reason))
+        }
+        _ => None,
+    }
+}
+
+/// Single source of truth shared with `status --watch` transition deduplication:
+/// returns `true` ONLY when `qualify_operational` actually synthesized `lane_intervention`
+/// with `observed_at = checked_at` (and `evidence_fresh = null`) from `component`'s primary
+/// operational reason — never matching durable heartbeat clocks on non-replaced findings.
+pub fn lane_intervention_uses_synthetic_checked_at(
+    component: &Value,
+    lane_intervention: &Value,
+    checked_at: i64,
+) -> bool {
+    if lane_intervention.get("observed_at").and_then(Value::as_i64) != Some(checked_at) {
+        return false;
+    }
+    // `qualify_operational` always passes `None` to `Finding::value`, setting `evidence_fresh`
+    // to `null` (whereas `project()` populates `Some(bool)` when a durable heartbeat is present).
+    if lane_intervention
+        .get("evidence_fresh")
+        .is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    let Some(comp_obj) = component.as_object() else {
+        return false;
+    };
+    let comp_state = comp_obj
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let comp_reason = comp_obj
+        .get("reasons")
+        .and_then(|r| r.get(0))
+        .and_then(Value::as_str)
+        .unwrap_or("work_evidence_unavailable");
+    let Some(expected) = operational_replacement_finding(comp_state, comp_reason, None, None)
+    else {
+        return false;
+    };
+    lane_intervention["reason"].as_str() == Some(expected.reason)
+        && lane_intervention["status"].as_str() == Some(expected.status)
+        && lane_intervention["next_action"]
+            .as_str()
+            .is_none_or(|a| a == expected.action)
+}
+
 /// Reconcile action guidance with the shared readiness result. Background
 /// recovery stays visible separately and never wins the primary recommendation.
 pub(super) fn qualify_operational(report: &mut Value, status: &Value) {
@@ -1246,57 +1373,12 @@ pub(super) fn qualify_operational(report: &mut Value, status: &Value) {
             .as_str()
             .unwrap_or("work_evidence_unavailable");
         let existing = &report["work"][name]["intervention"];
-        let replacement = match reason {
-            "model_work_overdue" | "dispatch_outcome_uncertain" => Some(Finding {
-                progress: "blocked",
-                status: "undetermined",
-                reason: "in_flight_outcome_overdue",
-                action: "inspect_operations",
-                next_at: None,
-                detail: json!({}),
-            }),
-            "pending_model_execution_expired" => Some(Finding::unknown(reason)),
-            "pending_work_overdue" => Some(Finding {
-                progress: "blocked",
-                status: "undetermined",
-                reason,
-                action: "inspect_operations",
-                next_at: None,
-                detail: json!({}),
-            }),
-            "model_attempt_budget_exhausted"
-            | "model_uncertain_retry_disabled"
-            | "model_uncertain_replacement_exhausted" => {
-                Some(Finding::blocked(reason, "inspect_model_attempts"))
-            }
-            "current_work_outcome_unresolved"
-                if existing["status"] != "operator_required"
-                    && existing["status"] != "automatic_recovery" =>
-            {
-                Some(Finding::blocked(reason, "inspect_operations"))
-            }
-            "work_evidence_unavailable"
-                if matches!(
-                    existing["reason"].as_str(),
-                    Some("completion_evidence_stale" | "judge_cap_coverage_unproven")
-                ) =>
-            {
-                None
-            }
-            _ if state == "unknown"
-                && matches!(
-                    reason,
-                    "work_evidence_unavailable"
-                        | "admission_evidence_unavailable"
-                        | "model_deadline_unavailable"
-                        | "clock_regressed"
-                )
-                && existing["status"] != "operator_required" =>
-            {
-                Some(Finding::unknown(reason))
-            }
-            _ => None,
-        };
+        let replacement = operational_replacement_finding(
+            state,
+            reason,
+            existing["status"].as_str(),
+            existing["reason"].as_str(),
+        );
         let override_observation = matches!(
             reason,
             "model_work_overdue"
@@ -1312,7 +1394,12 @@ pub(super) fn qualify_operational(report: &mut Value, status: &Value) {
             let intervention = report["work"][name]["intervention"]
                 .as_object_mut()
                 .expect("projected intervention");
-            for key in ["candidate_wait", "independent_preparation"] {
+            for key in [
+                "candidate_wait",
+                "independent_preparation",
+                "read_dependency",
+                "read_last_success_at",
+            ] {
                 intervention.remove(key);
             }
             if override_observation {
