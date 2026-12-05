@@ -540,7 +540,9 @@ fn render_answerloop_strip(out: &mut String, al: &Value, ui: &Ui) {
         ui.bold("AnswerLoop:"),
         ui.status_badge(status)
     );
-    if let Some(deadline) = al["run_deadline_at"].as_i64() {
+    let is_active =
+        al["stop_reason"].is_null() && matches!(status, "active" | "running" | "pending");
+    if is_active && let Some(deadline) = al["run_deadline_at"].as_i64() {
         let _ = write!(out, " · deadline {}", ui.format_ts(deadline));
     }
     if let Some(stop) = al["stop_reason"].as_str() {
@@ -1713,7 +1715,13 @@ fn render_simulate_answer(out: &mut String, data: &Value, ui: &Ui) {
         }
         let stage_part = data["failure_stage"]
             .as_str()
-            .map_or_else(String::new, |s| format!(" · stage={s}"));
+            .map_or_else(String::new, |s| {
+                if let Some(detail) = data["select_failure"].as_str() {
+                    format!(" · stage={s} ({detail})")
+                } else {
+                    format!(" · stage={s}")
+                }
+            });
         let dur_part = data["duration_seconds"]
             .as_u64()
             .map_or_else(String::new, |s| {
@@ -1730,7 +1738,11 @@ fn render_simulate_answer(out: &mut String, data: &Value, ui: &Ui) {
             let cmp = &data["simulated_local_comparison"];
             let pref = cmp["preferred"].as_str().unwrap_or("undecided");
             let dec = cmp["decision"].as_str().unwrap_or("-");
-            let rc = cmp["reason_code"].as_str().unwrap_or("-");
+            let rc = match (cmp["reason_code"].as_str(), cmp["select_failure"].as_str()) {
+                (Some(code), Some(detail)) => format!("{code} ({detail})"),
+                (Some(code), None) => code.to_owned(),
+                _ => "-".to_owned(),
+            };
             let route = format_route_short(&cmp["requested_route"]);
             if cmp["eligibility_assessed"] == false
                 && cmp["basis"] == "identical_to_historical_baseline"

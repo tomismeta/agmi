@@ -1484,4 +1484,48 @@ fn dirty_state_operator_ux_contracts() {
         json!(["agmi", "--help"])
     );
     assert!(!parsed_bogus.to_string().contains("evil-injected-token"));
+
+    // 6. Completed AnswerLoop strip omits active-looking `deadline` once `stop_reason` is set,
+    //    and refused simulate summary renders `select_failure` inline alongside `failure_stage`.
+    let mut completed_al = wait_summary.clone();
+    completed_al["answerloop"] = json!({
+        "operation_id": 2257,
+        "epoch": 166,
+        "status": "completed_winner",
+        "slots_executed": 11,
+        "max_calls_per_run": 11,
+        "current_stage": "select",
+        "has_incumbent": true,
+        "run_deadline_at": 1_700_000_500,
+        "stop_reason": "plan_completed"
+    });
+    let rendered_completed_al = render_human("health_summary", &completed_al, &skewed_ui);
+    let al_line = rendered_completed_al
+        .lines()
+        .find(|l| l.starts_with("AnswerLoop:"))
+        .expect("AnswerLoop line present");
+    assert!(al_line.contains("op #2257 · epoch 166 · completed_winner"));
+    assert!(al_line.contains("stop=plan_completed"));
+    assert!(
+        !al_line.contains("deadline"),
+        "completed AnswerLoop must not print a deadline countdown: {al_line}"
+    );
+
+    let sim_select_refused = json!({
+        "confirmed": true,
+        "operation_id": 2257,
+        "start_from": "submitted",
+        "execution_disposition": "execution_refused",
+        "failure_stage": "select_artifact_invalid",
+        "select_failure": "rationale_too_long",
+        "stop_reason": "invalidated",
+        "calls_used": 2,
+        "duration_seconds": 90,
+        "winner_slot_id": 1
+    });
+    let rendered_sim_refused = render_human("simulate_answer", &sim_select_refused, &skewed_ui);
+    assert!(
+        rendered_sim_refused.contains("stage=select_artifact_invalid (rationale_too_long)"),
+        "{rendered_sim_refused}"
+    );
 }

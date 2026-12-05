@@ -27,8 +27,8 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def run_cmd(argv, timeout=60):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+def run_cmd(argv, timeout=60, env=None):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, check=False)
 
 
 def parse_json_envelope(proc, label):
@@ -62,11 +62,15 @@ def sample_worker_pids():
 
 def sample_daemon_state():
     """Read-only systemd + /proc sample of the live agmi.service daemon (if present)."""
+    env = dict(os.environ)
+    if sys.platform.startswith("linux") and hasattr(os, "getuid"):
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:
         proc = run_cmd(
             ["systemctl", "--user", "show", "agmi.service",
              "-p", "ActiveState,MainPID,NRestarts,MemoryCurrent"],
             timeout=10,
+            env=env,
         )
     except FileNotFoundError:
         return None

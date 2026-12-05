@@ -192,6 +192,11 @@ impl Store {
                 "answer_too_long" => "answer_too_long",
                 "answer_missing_required_word" => "answer_missing_required_word",
                 "answer_duplicate_history" => "answer_duplicate_history",
+                "artifact_select_invalid" => "artifact_select_invalid",
+                "artifact_json_invalid" => "artifact_json_invalid",
+                "protocol_output_invalid" => "protocol_output_invalid",
+                "sharpen_identical_to_incumbent" => "sharpen_identical_to_incumbent",
+                "native_artifact_invalid" => "native_artifact_invalid",
                 "invalid_answer_output" => "invalid_answer_output",
                 "invalid_select_verdict" => "invalid_select_verdict",
                 "candidate_invalid" => "candidate_invalid",
@@ -476,22 +481,24 @@ mod tests {
                     (2,7,1,'pitch',0,'{}','inv1',1115,1215,'completed','captured','candidate_valid','captured',1115,1215),
                     (3,7,2,'sharpen',1,'{}','inv2',1220,1320,'completed','captured','candidate_valid','captured',1220,1320),
                     (4,7,3,'select',1,'{}','inv3',1325,1370,'completed','captured','promote_challenger','stronger_mechanism',1325,1370),
-                    (5,7,4,'sharpen',2,'{}','inv4',NULL,1375,'not_started','invalid','candidate_invalid','SECRET_REASON_CANARY',1371,1375)",
+                    (5,7,4,'sharpen',2,'{}','inv4',NULL,1375,'not_started','invalid','candidate_invalid','SECRET_REASON_CANARY',1371,1375),
+                    (6,7,5,'select',2,'{}','inv5',1376,1380,'completed','invalid','keep_incumbent','artifact_select_invalid',1376,1380)",
             [],
         ).unwrap();
 
         let page = store.epoch_page(12, true, &[], None, 50, false).unwrap();
         let row = &page["rows"][0];
         let al = &row["answerloop"];
-        assert_eq!(al["slots_executed"], 4);
-        assert_eq!(al["slots_recorded"], 5);
+        assert_eq!(al["slots_executed"], 5);
+        assert_eq!(al["slots_recorded"], 6);
         assert_eq!(al["max_calls_per_run"], 11);
         assert_eq!(al["stages"]["pitch"], 2);
         assert_eq!(al["stages"]["sharpen"], 1);
-        assert_eq!(al["stages"]["select"], 1);
+        assert_eq!(al["stages"]["select"], 2);
         assert_eq!(al["stop_reason"], "plan_completed");
-        assert_eq!(al["duration_seconds"], 365);
+        assert_eq!(al["duration_seconds"], 370);
         assert_eq!(al["validation_rejections"]["answer_duplicate_history"], 1);
+        assert_eq!(al["validation_rejections"]["artifact_select_invalid"], 1);
         assert_eq!(al["validation_rejections"]["unknown_reason"], 1);
         assert!(!page.to_string().contains("PRIVATE_ANSWER_CANARY"));
         assert!(!page.to_string().contains("SECRET_REASON_CANARY"));

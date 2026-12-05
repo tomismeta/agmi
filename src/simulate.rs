@@ -2434,6 +2434,17 @@ where
         obj.remove("rationale");
     }
 
+    let select_failure_detail: Option<String> = slot_reports
+        .iter()
+        .rev()
+        .find_map(|s| s.get("select_failure").and_then(Value::as_str))
+        .or_else(|| {
+            stdout_comparison
+                .get("select_failure")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+
     let mut outcome_data = json!({
         "private": true,
         "mode": "confirmed",
@@ -2468,6 +2479,9 @@ where
         },
         "simulated_local_comparison": stdout_comparison,
     });
+    if let Some(detail) = select_failure_detail {
+        outcome_data["select_failure"] = json!(detail);
+    }
     if let Some(pub_err) = publication_error {
         outcome_data["publication_error"] = json!(pub_err);
     }

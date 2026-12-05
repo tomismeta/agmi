@@ -997,6 +997,7 @@ print(json.dumps({'provider': 'openai-codex', 'model': payload['model'],
     sim_sub = json.loads(sim_sub_res.stdout)['data']
     assert sim_sub['execution_disposition'] == 'execution_refused', sim_sub
     assert sim_sub['failure_stage'] == 'select_artifact_invalid', sim_sub
+    assert sim_sub['select_failure'] == 'non_json_prose', sim_sub
     sub_report = json.loads(pathlib.Path(sim_sub['report_path']).read_text())
     select_slots = [s for s in sub_report['slots'] if s['stage'] == 'select']
     assert len(select_slots) == 1 and select_slots[0]['select_failure'] == 'non_json_prose', select_slots
