@@ -2166,23 +2166,61 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .db
         .execute(
             "INSERT OR REPLACE INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
-             VALUES ('mine','job','op:1:job',1,1,0,2,1,?1,?1,404,0,0,0)",
+             VALUES ('mine','job','1:1',1,1,0,2,1,?1,?1,404,0,0,0)",
             [at - 60],
         )
         .unwrap();
 
-    // A transient 502 must preserve consecutive_404 = 2 (not reset to 0).
+    // A transient 502 must preserve consecutive_404 = 2 AND keep the decay floor active.
     assert!(
         store
             .finish_reconciliation_read(&key, (1, 10), Some(502), Some("server_error"), true, &[])
             .unwrap()
     );
+    let check_at = now().max(at);
     let after_502 = store.reconciliation_provenance(1, 1).unwrap().unwrap();
     assert_eq!(after_502.consecutive_404, 2);
     assert_eq!(after_502.last_status, Some(502));
+    assert_eq!(
+        store
+            .reconciliation_decay_binding_at(1, check_at)
+            .unwrap()
+            .expect("decay floor must survive transient 502")
+            .1,
+        86_400
+    );
 
-    // A subsequent 404 immediately restores 404 decay status without needing two new 404s.
-    let mut p2 = after_502;
+    // A transient timeout (status=None) must also preserve consecutive_404 = 2 and the decay floor.
+    let mut p_to = after_502;
+    p_to.active_request_sequence = Some(105);
+    store.save_reconciliation_provenance(1, &p_to).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET in_flight=1, started_at=?1 WHERE operation_id=1 AND purpose='job'",
+            [at - 30],
+        )
+        .unwrap();
+    assert!(
+        store
+            .finish_reconciliation_read(&key, (1, 105), None, Some("timeout"), false, &[])
+            .unwrap()
+    );
+    let check_at = now().max(check_at);
+    let after_timeout = store.reconciliation_provenance(1, 1).unwrap().unwrap();
+    assert_eq!(after_timeout.consecutive_404, 2);
+    assert_eq!(after_timeout.last_status, None);
+    assert_eq!(
+        store
+            .reconciliation_decay_binding_at(1, check_at)
+            .unwrap()
+            .expect("decay floor must survive transient timeout")
+            .1,
+        86_400
+    );
+
+    // A subsequent 404 keeps consecutive_404 = 2 and restores HTTP 404 status.
+    let mut p2 = after_timeout;
     p2.active_request_sequence = Some(11);
     store.save_reconciliation_provenance(1, &p2).unwrap();
     store

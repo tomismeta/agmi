@@ -603,4 +603,77 @@ fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_id
     assert!(!managed_health_wait(&evaluate(
         &config2, options2, &id_status, at
     )));
+
+    // 3. Real `health::evaluate` end-to-end: in-flight `/identity` refresh (retry_at=null,
+    //    stale previous identity read, recent last_verified_at) exits 3; auth rejection or
+    //    never-verified still exits 1.
+    let (config3, options3, mut id_inflight_status) = super::tests::fixture();
+    id_inflight_status["hosted_identity"] = json!({
+        "status": "unavailable",
+        "observed_at": at - 5,
+        "last_verified_at": at - 3_600,
+        "rejection": null,
+        "legacy_failure": false
+    });
+    id_inflight_status["reads"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "owner": "account",
+            "purpose": "identity",
+            "resource": "identity",
+            "state": "in_flight",
+            "started_at": at - 5,
+            "last_success_at": at - 3_600,
+            "failures": 0,
+            "status": 200
+        }));
+    let id_inflight_report = evaluate(&config3, options3, &id_inflight_status, at);
+    assert!(
+        managed_health_wait(&id_inflight_report),
+        "in-flight real-evaluate hosted_identity_unavailable must exit 3: {id_inflight_report}"
+    );
+    let mut id_inflight_rejected = id_inflight_status.clone();
+    id_inflight_rejected["hosted_identity"]["rejection"] = json!("authentication_failed");
+    assert!(
+        !managed_health_wait(&evaluate(&config3, options3, &id_inflight_rejected, at)),
+        "auth rejection must never be masked by in-flight identity refresh"
+    );
+
+    // 4. Real `health::evaluate` end-to-end: mine observation just expired while discovery
+    //    refresh is actively in_flight (`component.state == "unknown"`, `read_in_flight`)
+    //    exits 3 when recently succeeded, and exits 1 when never succeeded / sustained outage.
+    let (config4, options4, mut mine_inflight_status) = super::tests::fixture();
+    let mine_stale = options4.stale_seconds as i64;
+    mine_inflight_status["observations"]["mine"]["observed_at"] = json!(at - mine_stale - 5);
+    if let Some(reads) = mine_inflight_status["reads"].as_array_mut() {
+        for r in reads.iter_mut() {
+            if r["owner"] == "mine" && r["purpose"] == "discovery" {
+                r["state"] = json!("in_flight");
+                r["started_at"] = json!(at - 3);
+                r["last_success_at"] = json!(at - mine_stale - 5);
+            }
+        }
+    }
+    let mine_inflight_report = evaluate(&config4, options4, &mine_inflight_status, at);
+    assert_eq!(
+        mine_inflight_report["components"]["mine"]["state"], "unknown",
+        "{mine_inflight_report}"
+    );
+    assert!(
+        managed_health_wait(&mine_inflight_report),
+        "fresh in-flight mine discovery refresh with state=unknown must exit 3: {mine_inflight_report}"
+    );
+    mine_inflight_status["observations"]["mine"]["observed_at"] = json!(at - mine_stale * 4);
+    if let Some(reads) = mine_inflight_status["reads"].as_array_mut() {
+        for r in reads.iter_mut() {
+            if r["owner"] == "mine" && r["purpose"] == "discovery" {
+                r["last_success_at"] = json!(at - mine_stale * 4);
+            }
+        }
+    }
+    assert!(
+        !managed_health_wait(&evaluate(&config4, options4, &mine_inflight_status, at)),
+        "sustained stale mine discovery must exit 1 even if in_flight"
+    );
 }

@@ -201,16 +201,19 @@ impl Store {
                 .is_none_or(|result| result < 0 || result > at)
             || authority.is_none()
             || p.observer_authority_epoch != authority
-            || p.last_status != Some(404)
+            || !matches!(p.last_status, Some(404) | None | Some(500..))
         {
             return Ok(None);
         }
         let read: Option<(Option<i64>, Option<u16>, bool)> = self.db.query_row(
             "SELECT started_at,status,in_flight FROM read_state WHERE operation_id=?1 AND binding_revision=?2 AND purpose='job' AND retired=0",
             params![id, revision], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let Some((Some(started), Some(404), false)) = read else {
+        let Some((Some(started), status, false)) = read else {
             return Ok(None);
         };
+        if !matches!(status, Some(404) | None | Some(500..)) {
+            return Ok(None);
+        }
         if started < 0 || started > at {
             return Ok(None);
         }

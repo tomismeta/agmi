@@ -871,13 +871,18 @@ pub fn managed_health_wait(report: &Value) -> bool {
         .unwrap_or(Options::default().stale_seconds as i64);
     let identity_api = &report["components"]["api"]["identity"];
     let identity_retry = identity_api["retry_at"].as_i64().filter(|&next| next > at);
+    let identity_in_flight = report["intervention"]["next_observation"]["owner"] == "account"
+        && report["intervention"]["next_observation"]["purpose"] == "identity"
+        && report["intervention"]["next_observation"]["status"] == "in_flight"
+        && matches!(identity_api["state"].as_str(), Some("degraded" | "unknown"));
     let transient_identity_wait = report["hosted_identity"]["status"] == "unavailable"
         && report["hosted_identity"]["rejection"].is_null()
         && report["hosted_identity"]["last_verified_at"]
             .as_i64()
             .is_some_and(|ts| ts <= at && at.saturating_sub(ts) <= 86_400)
-        && identity_api["state"] == "degraded"
-        && identity_retry.is_some_and(|next| next.saturating_sub(at) <= stale_limit.max(60));
+        && ((identity_api["state"] == "degraded"
+            && identity_retry.is_some_and(|next| next.saturating_sub(at) <= stale_limit.max(60)))
+            || identity_in_flight);
     let ctrl_only_identity_unavailable = report["components"]["controller"]["state"] == "unknown"
         && report["components"]["controller"]["reasons"]
             .as_array()
@@ -1049,7 +1054,7 @@ pub fn managed_health_wait(report: &Value) -> bool {
                     Some("observe_challenge" | "observe_assignments" | "await_retry_eligibility")
                 )))
             && (matches!(component["state"].as_str(), Some("degraded" | "blocked"))
-                || (is_judge_pending && component["state"] == "unknown"))
+                || ((is_judge_pending || in_flight_discovery) && component["state"] == "unknown"))
             && reasons.iter().all(|reason| {
                 matches!(
                     reason.as_str(),

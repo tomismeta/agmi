@@ -1298,7 +1298,9 @@ fn operational_replacement_finding<'a>(
         "work_evidence_unavailable"
             if matches!(
                 existing_reason,
-                Some("completion_evidence_stale" | "judge_cap_coverage_unproven")
+                Some(
+                    "completion_evidence_stale" | "judge_cap_coverage_unproven" | "read_in_flight"
+                )
             ) =>
         {
             None
