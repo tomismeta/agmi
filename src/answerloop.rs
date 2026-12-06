@@ -266,6 +266,250 @@ pub(crate) fn decode_select_rule_disqualifications(
     Some(order.rule_disqualifications(preserves_a, preserves_b))
 }
 
+pub(crate) const MAX_SHARPEN_CRITIQUE_FORMAT_BYTES: usize = 2400;
+
+/// Pure-`std` naturalness and repetition diagnostic for Answer drafts.
+/// Used strictly as Sharpen critique feedback and additive telemetry (never a slot gate).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct AnswerNaturalnessReport {
+    pub one_word_sentence_triplet: bool,
+    pub crammed_all_words_single_sentence: bool,
+    pub high_history_overlap: bool,
+    pub max_history_trigram_overlap_pct: u8,
+}
+
+impl AnswerNaturalnessReport {
+    #[cfg(test)]
+    pub(crate) const fn has_flags(&self) -> bool {
+        self.one_word_sentence_triplet
+            || self.crammed_all_words_single_sentence
+            || self.high_history_overlap
+    }
+
+    pub(crate) fn hints(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.one_word_sentence_triplet {
+            out.push(
+                "Avoid consecutive one-required-word-per-sentence checklist patterns; weave required words naturally across coherent causal clauses.".to_owned(),
+            );
+        }
+        if self.crammed_all_words_single_sentence {
+            out.push(
+                "Avoid cramming every required word into one sentence while leaving other sentences unrelated; distribute required concepts naturally across the explanation.".to_owned(),
+            );
+        }
+        if self.high_history_overlap {
+            out.push(format!(
+                "Draft shares {}% of its 3-word phrases with a recent history answer; use fresh sentence structure and phrasing.",
+                self.max_history_trigram_overlap_pct
+            ));
+        }
+        out
+    }
+}
+
+pub(crate) fn analyze_answer_naturalness(
+    draft: &str,
+    words: &[String],
+    history: &[String],
+) -> AnswerNaturalnessReport {
+    let mut unique_words = Vec::new();
+    for w in words {
+        let low = w.trim().to_lowercase();
+        if !low.is_empty() && !unique_words.contains(&low) {
+            unique_words.push(low);
+        }
+    }
+    let sentences: Vec<String> = draft
+        .split(['.', '!', '?', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let per_sentence: Vec<Vec<usize>> = sentences
+        .iter()
+        .map(|s| {
+            unique_words
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, w)| s.contains(w.as_str()).then_some(idx))
+                .collect()
+        })
+        .collect();
+
+    let one_word_sentence_triplet = unique_words.len() >= 3
+        && per_sentence.windows(3).any(|win| {
+            win.iter().all(|m| m.len() == 1)
+                && win[0][0] != win[1][0]
+                && win[1][0] != win[2][0]
+                && win[0][0] != win[2][0]
+        });
+
+    let crammed_all_words_single_sentence = unique_words.len() >= 3
+        && sentences.len() >= 2
+        && per_sentence.iter().enumerate().any(|(i, m)| {
+            m.len() == unique_words.len()
+                && per_sentence
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| i == j || other.is_empty())
+        });
+
+    let tokenize = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let draft_tokens = tokenize(draft);
+    let mut max_overlap_pct = 0u8;
+    if draft_tokens.len() >= 7 {
+        let draft_trigrams: std::collections::HashSet<(&str, &str, &str)> = draft_tokens
+            .windows(3)
+            .map(|w| (w[0].as_str(), w[1].as_str(), w[2].as_str()))
+            .collect();
+        if draft_trigrams.len() >= 5 {
+            for prev in history {
+                let prev_tokens = tokenize(prev);
+                if prev_tokens.len() < 3 {
+                    continue;
+                }
+                let prev_trigrams: std::collections::HashSet<(&str, &str, &str)> = prev_tokens
+                    .windows(3)
+                    .map(|w| (w[0].as_str(), w[1].as_str(), w[2].as_str()))
+                    .collect();
+                let shared = draft_trigrams
+                    .iter()
+                    .filter(|t| prev_trigrams.contains(*t))
+                    .count();
+                let pct = ((shared * 100) / draft_trigrams.len()).min(100) as u8;
+                if pct > max_overlap_pct {
+                    max_overlap_pct = pct;
+                }
+            }
+        }
+    }
+
+    AnswerNaturalnessReport {
+        one_word_sentence_triplet,
+        crammed_all_words_single_sentence,
+        high_history_overlap: max_overlap_pct >= 25,
+        max_history_trigram_overlap_pct: max_overlap_pct,
+    }
+}
+
+/// Resolved pairwise `Select` critique mapped onto the target draft being sharpened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectCritiqueSnapshot {
+    pub incumbent_was_a: bool,
+    pub own_grade: u8,
+    pub other_grade: u8,
+    pub reason_code: SelectReasonCode,
+    pub rationale: String,
+}
+
+fn sanitize_critique_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl SelectCritiqueSnapshot {
+    pub(crate) fn from_verdict(
+        verdict: SelectVerdict,
+        rationale: &str,
+        order: PresentationOrder,
+        target_is_incumbent: bool,
+    ) -> Self {
+        let incumbent_was_a = matches!(
+            (order, target_is_incumbent),
+            (PresentationOrder::IncumbentFirst, true) | (PresentationOrder::ChallengerFirst, false)
+        );
+        let (own_grade, other_grade) = if incumbent_was_a {
+            (verdict.grade_a, verdict.grade_b)
+        } else {
+            (verdict.grade_b, verdict.grade_a)
+        };
+        Self {
+            incumbent_was_a,
+            own_grade,
+            other_grade,
+            reason_code: verdict.reason_code,
+            rationale: sanitize_critique_text(rationale),
+        }
+    }
+}
+
+/// Decode a persisted `select_rationale` JSON payload into a `SelectCritiqueSnapshot`
+/// with `A`/`B` resolved onto the target draft via `order` and `target_is_incumbent`.
+pub(crate) fn decode_select_critique_for_slot(
+    raw: &str,
+    order: PresentationOrder,
+    target_is_incumbent: bool,
+) -> Option<SelectCritiqueSnapshot> {
+    let decoded = decode_select_evidence_typed(raw)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let rationale = parsed.get("rationale")?.as_str()?;
+    Some(SelectCritiqueSnapshot::from_verdict(
+        decoded.verdict,
+        rationale,
+        order,
+        target_is_incumbent,
+    ))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let suffix = "...";
+    let cap = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > cap {
+            break;
+        }
+        end = next;
+    }
+    format!("{}{suffix}", &s[..end])
+}
+
+/// Build bounded untrusted diagnostic context for `SharpenRequest.critique_context`
+/// combining the latest resolved pairwise `Select` critique and deterministic naturalness hints.
+pub(crate) fn format_sharpen_critique(
+    select: Option<&SelectCritiqueSnapshot>,
+    lint: &AnswerNaturalnessReport,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = select {
+        let label = if s.incumbent_was_a {
+            "Candidate A"
+        } else {
+            "Candidate B"
+        };
+        if !s.rationale.is_empty() {
+            parts.push(format!(
+                "Latest pairwise select note (this incumbent_draft was {label}; grade {}/3 vs opponent {}/3; reason={}): {}",
+                s.own_grade,
+                s.other_grade,
+                s.reason_code.as_str(),
+                s.rationale
+            ));
+        }
+    }
+    let hints = lint.hints();
+    if !hints.is_empty() {
+        parts.push(format!("Naturalness lint notes: {}", hints.join(" ")));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    truncate_utf8_bytes(&parts.join("\n"), MAX_SHARPEN_CRITIQUE_FORMAT_BYTES)
+}
+
 impl PresentationOrder {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -1611,5 +1855,89 @@ mod tests {
             assert!(!vetoed.contains("digest-good-b"));
             assert_eq!(derive_incumbent(&history), Some(2));
         }
+    }
+
+    #[test]
+    fn naturalness_lint_catches_triplets_cramming_and_history_overlap() {
+        let words = vec!["oasis".into(), "prism".into(), "yarrow".into()];
+        let triplet = analyze_answer_naturalness(
+            "An oasis forecast opens one. A prism fit opens one. A yarrow label opens one.",
+            &words,
+            &[],
+        );
+        assert!(triplet.one_word_sentence_triplet);
+        assert!(!triplet.crammed_all_words_single_sentence);
+        assert!(triplet.has_flags());
+
+        let crammed = analyze_answer_naturalness(
+            "An oasis prism yarrow index logs daily entries. Operators inspect receipts every morning.",
+            &words,
+            &[],
+        );
+        assert!(crammed.crammed_all_words_single_sentence);
+        assert!(!crammed.one_word_sentence_triplet);
+
+        let clean = analyze_answer_naturalness(
+            "Operators publish oasis climate summaries through a prism audit log before release. Downstream analysts verify each yarrow batch against the oasis log.",
+            &words,
+            &[
+                "Unrelated prior response describing queue thresholds and signature rotation."
+                    .into(),
+            ],
+        );
+        assert!(!clean.has_flags());
+        assert_eq!(clean.max_history_trigram_overlap_pct, 0);
+
+        let recycled = analyze_answer_naturalness(
+            "Operators publish oasis climate summaries through a prism audit log before release. Downstream analysts verify each yarrow batch.",
+            &words,
+            &["Operators publish oasis climate summaries through a prism audit log before release every Tuesday.".into()],
+        );
+        assert!(recycled.high_history_overlap);
+        assert!(recycled.max_history_trigram_overlap_pct >= 25);
+    }
+
+    #[test]
+    fn select_critique_resolves_ab_mapping_sanitizes_and_bounds() {
+        let verdict = SelectVerdict {
+            choice: SelectChoice::B,
+            reason_code: SelectReasonCode::ClearerPrecision,
+            grade_a: 2,
+            grade_b: 3,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        };
+        let encoded = encode_select_evidence(
+            "inv-crit-1",
+            verdict,
+            "Candidate B explains\tthe mechanism\x07 clearly,\nwhile Candidate A hedges.",
+        );
+        // ChallengerFirst + target_is_incumbent=true => target was Candidate B (grade 3 vs 2).
+        let snap_b =
+            decode_select_critique_for_slot(&encoded, PresentationOrder::ChallengerFirst, true)
+                .unwrap();
+        assert!(!snap_b.incumbent_was_a);
+        assert_eq!((snap_b.own_grade, snap_b.other_grade), (3, 2));
+        assert!(!snap_b.rationale.contains('\x07'));
+
+        // ChallengerFirst + target_is_incumbent=false => target was Candidate A (grade 2 vs 3).
+        let snap_a =
+            decode_select_critique_for_slot(&encoded, PresentationOrder::ChallengerFirst, false)
+                .unwrap();
+        assert!(snap_a.incumbent_was_a);
+        assert_eq!((snap_a.own_grade, snap_a.other_grade), (2, 3));
+
+        let long_snap = SelectCritiqueSnapshot {
+            rationale: "é".repeat(2000),
+            ..snap_b
+        };
+        let lint = AnswerNaturalnessReport {
+            one_word_sentence_triplet: true,
+            ..Default::default()
+        };
+        let formatted = format_sharpen_critique(Some(&long_snap), &lint);
+        assert!(formatted.len() <= MAX_SHARPEN_CRITIQUE_FORMAT_BYTES);
+        assert!(formatted.contains("Candidate B"));
+        assert!(formatted.ends_with("..."));
     }
 }

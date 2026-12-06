@@ -982,6 +982,7 @@ mod tests {
             guidance: "user-canary concise voice".into(),
             core_guidance: "core-canary answer the task".into(),
             sharpen_guidance: "sharpen-canary fix one weakness".into(),
+            critique_context: "critique-canary fix triplet wording".into(),
         };
         let sharpen_task = SharpenTask::new(sharpen_req.clone()).unwrap();
         let sharpen_dbg = format!("{sharpen_task:?}");
@@ -991,6 +992,7 @@ mod tests {
             "user-canary",
             "core-canary",
             "sharpen-canary",
+            "critique-canary",
         ] {
             assert!(!sharpen_dbg.contains(secret), "leaked {secret}");
         }

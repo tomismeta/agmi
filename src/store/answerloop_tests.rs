@@ -2502,6 +2502,18 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
         .unwrap();
 
     // Restoring exact policy-bound fields, verdict binding, and plan allows clean winner commit of A.
+    // Also verify `answerloop_latest_select_critique` resolves the latest captured Select critique
+    // onto `slot_a` and degrades cleanly to `None` if material text is redacted.
+    let crit = store
+        .answerloop_latest_select_critique(op.id, slot_a)
+        .unwrap()
+        .expect("latest Select critique must resolve for slot_a");
+    assert_eq!(
+        crit.incumbent_was_a,
+        ord4 == PresentationOrder::IncumbentFirst
+    );
+    assert!(!crit.rationale.is_empty());
+
     store
         .commit_answerloop_winner(
             &config,
@@ -2511,4 +2523,19 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
             &json!({}),
         )
         .unwrap();
+
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_material SET content_text=NULL WHERE operation_id=?1 AND role='select_rationale'",
+            [op.id],
+        )
+        .unwrap();
+    assert!(
+        store
+            .answerloop_latest_select_critique(op.id, slot_a)
+            .unwrap()
+            .is_none(),
+        "redacted select_rationale must return None without failing"
+    );
 }

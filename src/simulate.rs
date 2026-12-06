@@ -1509,6 +1509,7 @@ where
             guidance: inputs.user_guidance.clone(),
             core_guidance: inputs.core_guidance.clone(),
             sharpen_guidance: inputs.sharpen_guidance.clone(),
+            critique_context: String::new(),
         })?;
     }
     let comparison_planned =
@@ -1633,6 +1634,8 @@ where
 
     let mut observed_slots: Vec<ObservedSlot> = Vec::new();
     let mut drafts: HashMap<i64, String> = HashMap::new();
+    let mut select_critiques: HashMap<i64, crate::answerloop::SelectCritiqueSnapshot> =
+        HashMap::new();
     let mut slot_reports: Vec<Value> = Vec::new();
     let mut next_slot_id: i64 = 1;
     let mut calls_used: u32 = 0;
@@ -1762,6 +1765,9 @@ where
                     incumbent_disqualified: false,
                     challenger_disqualified: false,
                 });
+                let draft_naturalness = draft_text.as_deref().map(|t| {
+                    crate::answerloop::analyze_answer_naturalness(t, &inputs.words, &inputs.history)
+                });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
                     "slot_index": slot_index,
@@ -1775,6 +1781,7 @@ where
                     "reason_code": reason,
                     "draft_digest": draft_text.as_deref().map(|s| sha256_hex(s.as_bytes())),
                     "draft_answer": draft_text,
+                    "naturalness": draft_naturalness,
                 }));
             }
             LoopDirective::RunSharpen {
@@ -1788,6 +1795,15 @@ where
                     .get(&parent_slot_id)
                     .context("missing incumbent draft for sharpen")?
                     .clone();
+                let incumbent_lint = crate::answerloop::analyze_answer_naturalness(
+                    &incumbent_draft,
+                    &inputs.words,
+                    &inputs.history,
+                );
+                let critique_context = crate::answerloop::format_sharpen_critique(
+                    select_critiques.get(&parent_slot_id),
+                    &incumbent_lint,
+                );
                 let req = NativeRequest::Sharpen(SharpenTask::new(SharpenRequest {
                     id: format!("{run_id}-s{slot_index}"),
                     epoch: inputs.epoch,
@@ -1801,6 +1817,7 @@ where
                     guidance: inputs.user_guidance.clone(),
                     core_guidance: inputs.core_guidance.clone(),
                     sharpen_guidance: inputs.sharpen_guidance.clone(),
+                    critique_context,
                 })?);
                 let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.sharpen_model.clone(), timeout).await?;
@@ -1857,6 +1874,9 @@ where
                     incumbent_disqualified: false,
                     challenger_disqualified: false,
                 });
+                let draft_naturalness = draft_text.as_deref().map(|t| {
+                    crate::answerloop::analyze_answer_naturalness(t, &inputs.words, &inputs.history)
+                });
                 slot_reports.push(json!({
                     "slot_id": slot_id,
                     "slot_index": slot_index,
@@ -1871,6 +1891,7 @@ where
                     "reason_code": reason,
                     "draft_digest": draft_text.as_deref().map(|s| sha256_hex(s.as_bytes())),
                     "draft_answer": draft_text,
+                    "naturalness": draft_naturalness,
                 }));
             }
             LoopDirective::RunSelect {
@@ -1922,19 +1943,36 @@ where
                 let (decision, reason, rationale, grades, inc_disq, chal_disq) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
                         fallback_run_id = Some(sel.run_id);
-                        let (dec, rsn) = presentation_order.resolve_verdict(
-                            SelectVerdict {
-                                choice: sel.choice,
-                                reason_code: sel.reason_code,
-                                grade_a: sel.grade_a,
-                                grade_b: sel.grade_b,
-                                preserves_rules_a: sel.preserves_rules_a,
-                                preserves_rules_b: sel.preserves_rules_b,
-                            },
-                            require_strict_upgrade,
-                        );
+                        let verdict = SelectVerdict {
+                            choice: sel.choice,
+                            reason_code: sel.reason_code,
+                            grade_a: sel.grade_a,
+                            grade_b: sel.grade_b,
+                            preserves_rules_a: sel.preserves_rules_a,
+                            preserves_rules_b: sel.preserves_rules_b,
+                        };
+                        let (dec, rsn) =
+                            presentation_order.resolve_verdict(verdict, require_strict_upgrade);
                         let (inc_disq, chal_disq) = presentation_order
                             .rule_disqualifications(sel.preserves_rules_a, sel.preserves_rules_b);
+                        select_critiques.insert(
+                            incumbent_slot_id,
+                            crate::answerloop::SelectCritiqueSnapshot::from_verdict(
+                                verdict,
+                                &sel.rationale,
+                                presentation_order,
+                                true,
+                            ),
+                        );
+                        select_critiques.insert(
+                            challenger_slot_id,
+                            crate::answerloop::SelectCritiqueSnapshot::from_verdict(
+                                verdict,
+                                &sel.rationale,
+                                presentation_order,
+                                false,
+                            ),
+                        );
                         (
                             Some(dec),
                             rsn.to_owned(),
@@ -2332,6 +2370,9 @@ where
         .context("simulation report filename must be valid UTF-8")?;
 
     let duration_seconds = started_instant.elapsed().as_secs();
+    let winner_naturalness = winner_answer
+        .as_deref()
+        .map(|t| crate::answerloop::analyze_answer_naturalness(t, &inputs.words, &inputs.history));
     let report = json!({
         "private": true,
         "run_id": run_id,
@@ -2353,6 +2394,7 @@ where
         "winner_slot_id": winner_slot_id,
         "winner_digest": winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
         "winner_answer": winner_answer,
+        "winner_naturalness": winner_naturalness,
         "historical_submitted_digest": inputs.submitted_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
         "simulated_local_comparison": simulated_local_comparison,
         "slots": slot_reports,
@@ -2472,6 +2514,7 @@ where
         "duration_seconds": duration_seconds,
         "winner_slot_id": winner_slot_id,
         "winner_digest": winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
+        "winner_naturalness": winner_naturalness,
         "stage_routes": {
             "pitch": if opts.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&inputs.pitch_model) },
             "sharpen": route_summary(&inputs.sharpen_model),
@@ -2818,6 +2861,9 @@ where
     let mut ties = 0u64;
     let mut undecided = 0u64;
     let mut errors = 0u64;
+    let mut nat_triplets = 0u64;
+    let mut nat_crammed = 0u64;
+    let mut nat_overlap = 0u64;
     let mut total_calls_used_known = 0u64;
     let mut total_calls_attempted = 0u64;
     let mut epochs_with_unknown_calls_used = 0u64;
@@ -2951,6 +2997,16 @@ where
                             .pointer("/simulated_local_comparison/observed_route")
                             .cloned()
                             .unwrap_or(Value::Null);
+                        let wn = &res["winner_naturalness"];
+                        if wn["one_word_sentence_triplet"] == true {
+                            nat_triplets = nat_triplets.saturating_add(1);
+                        }
+                        if wn["crammed_all_words_single_sentence"] == true {
+                            nat_crammed = nat_crammed.saturating_add(1);
+                        }
+                        if wn["high_history_overlap"] == true {
+                            nat_overlap = nat_overlap.saturating_add(1);
+                        }
                         runs.push(json!({
                             "epoch": epoch,
                             "operation_id": op_id,
@@ -2966,6 +3022,7 @@ where
                             "calls_attempted": observed_attempts,
                             "duration_seconds": res["duration_seconds"],
                             "winner_slot_id": res["winner_slot_id"],
+                            "winner_naturalness": wn,
                             "generation_requested_route": generation_requested_route,
                             "comparison_requested_route": comparison_requested_route,
                             "comparison_observed_route": comparison_observed_route,
@@ -3086,6 +3143,11 @@ where
         "ties": ties,
         "undecided": undecided,
         "errors": errors,
+        "naturalness_flags": {
+            "one_word_sentence_triplet": nat_triplets,
+            "crammed_all_words_single_sentence": nat_crammed,
+            "high_history_overlap": nat_overlap,
+        },
         "total_calls": total_calls,
         "total_calls_used_known": total_calls_used_known,
         "total_calls_attempted": total_calls_attempted,
@@ -5657,5 +5719,95 @@ mod tests {
         assert_eq!(out["epochs_simulated"], json!(2));
         let rubrics = seen_rubrics.lock().unwrap();
         assert!(rubrics.len() >= 2 && rubrics.iter().all(|r| r == ranked_rubric_text));
+    }
+
+    #[tokio::test]
+    async fn simulate_delivers_select_critique_and_naturalness_lint_to_sharpen() {
+        let (tmp, config, _native_op_id, al_op_id) = sim_fixture();
+        let config_path = tmp.path().join("config.toml");
+        // Update fixture operation words to 3 distinct words so triplet lint exercises cleanly.
+        {
+            let conn = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT request FROM operations WHERE id=?1",
+                    [al_op_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut req: Value = serde_json::from_str(&raw).unwrap();
+            req["solver"]["words"] = json!(["oasis", "prism", "yarrow"]);
+            conn.execute(
+                "UPDATE operations SET request=?2 WHERE id=?1",
+                params![al_op_id, serde_json::to_string(&req).unwrap()],
+            )
+            .unwrap();
+        }
+        let opts = SimulateAnswerOptions {
+            operation_id: al_op_id,
+            pitch_count: Some(2),
+            max_sharpen_rounds: Some(1),
+            model: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            user_guidance_file: None,
+            rubric_file: None,
+            sharpen_guidance_file: None,
+            select_guidance_file: None,
+            start_from: StartFrom::Fresh,
+            output: None,
+            confirm: true,
+        };
+        let seen_critique = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_cb = std::sync::Arc::clone(&seen_critique);
+        let pitch_n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pitch_cb = std::sync::Arc::clone(&pitch_n);
+        let res = simulate_answer_with_runner(
+            &config_path,
+            &config,
+            &opts,
+            move |req, _model, _timeout| {
+                let seen = std::sync::Arc::clone(&seen_cb);
+                let pn = std::sync::Arc::clone(&pitch_cb);
+                async move {
+                    match req {
+                        NativeRequest::Answer(_) => {
+                            let idx = pn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx == 0 {
+                                Ok(fake_ok_answer(
+                                    "An oasis log opens one. A prism check opens one. A yarrow entry opens one.",
+                                ))
+                            } else {
+                                Ok(fake_ok_answer(
+                                    "Operators record oasis relays using prism checks and yarrow audits daily.",
+                                ))
+                            }
+                        }
+                        NativeRequest::Sharpen(task) => {
+                            seen.lock()
+                                .unwrap()
+                                .push(task.request().critique_context.clone());
+                            Ok(fake_ok_answer(
+                                "Operators reconcile oasis relays and prism logs against each yarrow audit.",
+                            ))
+                        }
+                        NativeRequest::Select(_) => Ok(fake_ok_select(SelectChoice::A)),
+                        NativeRequest::Grade(_) => unreachable!(),
+                    }
+                }
+            },
+        )
+        .await
+        .expect("simulate must complete with critique_context wired into Sharpen");
+        assert_eq!(res["execution_disposition"], json!("completed"));
+        assert!(res["winner_naturalness"].is_object());
+        let crits = seen_critique.lock().unwrap();
+        assert_eq!(crits.len(), 1);
+        assert!(
+            crits[0].contains("Latest pairwise select note"),
+            "Sharpen must receive resolved Select critique: {}",
+            crits[0]
+        );
     }
 }

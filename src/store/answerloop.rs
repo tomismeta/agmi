@@ -2240,6 +2240,46 @@ impl Store {
             .flatten())
     }
 
+    /// Return the latest captured pairwise `Select` critique involving `target_slot_id`
+    /// with `A`/`B` resolved onto `target_slot_id`. Returns `Ok(None)` if no prior Select
+    /// compared this draft or if the private `select_rationale` material was redacted.
+    pub(crate) fn answerloop_latest_select_critique(
+        &self,
+        operation_id: i64,
+        target_slot_id: i64,
+    ) -> Result<Option<crate::answerloop::SelectCritiqueSnapshot>> {
+        let row: Option<(Option<i64>, Option<String>, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT s.incumbent_slot_id, s.presentation_order, m.content_text
+                 FROM answerloop_slot s
+                 JOIN answerloop_material m
+                   ON m.operation_id = s.operation_id AND m.id = s.output_material_id
+                 WHERE s.operation_id=?1
+                   AND s.stage='select'
+                   AND s.execution='completed'
+                   AND s.outcome='captured'
+                   AND (s.incumbent_slot_id=?2 OR s.challenger_slot_id=?2)
+                   AND m.role='select_rationale'
+                 ORDER BY s.slot_index DESC
+                 LIMIT 1",
+                params![operation_id, target_slot_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((inc_id, Some(order_raw), Some(raw_text))) = row else {
+            return Ok(None);
+        };
+        let Some(order) = PresentationOrder::parse(&order_raw) else {
+            return Ok(None);
+        };
+        Ok(crate::answerloop::decode_select_critique_for_slot(
+            &raw_text,
+            order,
+            inc_id == Some(target_slot_id),
+        ))
+    }
+
     /// Read-only lookup of per-role frozen material texts for an AnswerLoop run.
     /// `Some(Some(text))` = intact text; `Some(None)` = redacted/expired; absent = never recorded.
     pub(crate) fn answerloop_materials_by_role(

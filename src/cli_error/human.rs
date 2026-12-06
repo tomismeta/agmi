@@ -660,6 +660,25 @@ fn render_commands(out: &mut String, data: &Value, ui: &Ui) {
     );
 }
 
+fn format_naturalness_flags(val: &Value) -> Option<String> {
+    let obj = val.as_object()?;
+    let mut flags = Vec::new();
+    if obj.get("one_word_sentence_triplet") == Some(&Value::Bool(true)) {
+        flags.push("triplet".to_owned());
+    }
+    if obj.get("crammed_all_words_single_sentence") == Some(&Value::Bool(true)) {
+        flags.push("crammed".to_owned());
+    }
+    if obj.get("high_history_overlap") == Some(&Value::Bool(true)) {
+        let pct = obj
+            .get("max_history_trigram_overlap_pct")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        flags.push(format!("overlap={pct}%"));
+    }
+    (!flags.is_empty()).then(|| flags.join(","))
+}
+
 fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let _ = writeln!(
         out,
@@ -740,6 +759,9 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     txid.to_owned()
                 };
                 let _ = write!(out, " · tx={short}");
+            }
+            if let Some(flags) = format_naturalness_flags(&row["naturalness"]) {
+                let _ = write!(out, " · {}", ui.warn(&format!("lint=[{flags}]")));
             }
             let _ = writeln!(out);
             if let Some(al) = row["answerloop"].as_object() {
@@ -1734,6 +1756,11 @@ fn render_simulate_answer(out: &mut String, data: &Value, ui: &Ui) {
             fmt_json(&data["calls_used"]),
             fmt_json(&data["winner_slot_id"])
         );
+        if data["winner_naturalness"].is_object() {
+            let nat_label = format_naturalness_flags(&data["winner_naturalness"])
+                .map_or_else(|| ui.ok("clean"), |f| ui.warn(&f));
+            let _ = writeln!(out, "  Naturalness: {nat_label}");
+        }
         if data["simulated_local_comparison"].is_object() {
             let cmp = &data["simulated_local_comparison"];
             let pref = cmp["preferred"].as_str().unwrap_or("undecided");

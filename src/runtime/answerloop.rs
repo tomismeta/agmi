@@ -1042,6 +1042,16 @@ impl AnswerLoopSlot {
                     .store
                     .answerloop_slot_draft(run.op.id, parent_id)?
                     .context("sharpen parent draft missing")?;
+                let prior_select = host
+                    .store
+                    .answerloop_latest_select_critique(run.op.id, parent_id)?;
+                let lint = crate::answerloop::analyze_answer_naturalness(
+                    &incumbent_draft,
+                    &run.request.words,
+                    &run.request.history,
+                );
+                let critique_context =
+                    crate::answerloop::format_sharpen_critique(prior_select.as_ref(), &lint);
                 let task = SharpenTask::new(SharpenRequest {
                     id: req_id,
                     epoch: run.request.epoch,
@@ -1055,6 +1065,7 @@ impl AnswerLoopSlot {
                     core_guidance: run.core_guidance.clone(),
                     guidance: run.user_guidance.clone(),
                     sharpen_guidance: run.sharpen_guidance.clone(),
+                    critique_context,
                 })?;
                 Ok((NativeRequest::Sharpen(task), &run.eff.sharpen_model))
             }

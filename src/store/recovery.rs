@@ -716,6 +716,7 @@ impl Store {
                         guidance: effective_user_guidance,
                         core_guidance: effective_core_guidance,
                         sharpen_guidance: effective_sharpen_guidance,
+                        critique_context: String::new(),
                     })
                     .is_ok()
                 })

@@ -84,7 +84,12 @@ impl Store {
             CASE WHEN ?6 THEN json_object('answer',json_extract(o.payload,'$.answer'),
             'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history'),
             'author_history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.author_history'),
-            'provider',json_extract(o.result,'$.provider'),'model',json_extract(o.result,'$.model')) ELSE NULL END
+            'provider',json_extract(o.result,'$.provider'),'model',json_extract(o.result,'$.model')) ELSE NULL END,
+            CASE WHEN o.kind='answer' THEN json_object(
+                'answer',json_extract(CASE WHEN json_valid(o.payload) THEN o.payload ELSE '{{}}' END,'$.answer'),
+                'words',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.words'),
+                'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history')
+            ) ELSE NULL END
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             WHERE (?1 IS NULL OR o.id<?1) AND (({strict_epoch}=?2 AND json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind')=o.kind)
               OR (?3=0 AND (lower(o.txid) IN (SELECT value FROM json_each(?4))
@@ -143,6 +148,28 @@ impl Store {
                 && let Some(summary) = self.answerloop_epoch_summary(id)?
             {
                 value["answerloop"] = summary;
+            }
+            if kind == "answer"
+                && let Some(raw_ctx) = row.get::<_, Option<String>>(10)?
+                && let Ok(ctx) = serde_json::from_str::<Value>(&raw_ctx)
+                && let Some(ans) = ctx["answer"].as_str().filter(|s| !s.trim().is_empty())
+                && let Some(words_arr) = ctx["words"].as_array()
+            {
+                let words: Vec<String> = words_arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let history: Vec<String> = ctx["history"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                if !words.is_empty() {
+                    let report =
+                        crate::answerloop::analyze_answer_naturalness(ans, &words, &history);
+                    value["naturalness"] = serde_json::to_value(&report)?;
+                }
             }
             if private {
                 let material: Option<String> = row.get(9)?;
