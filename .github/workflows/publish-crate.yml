@@ -1,0 +1,270 @@
+name: Publish crate to crates.io
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published release tag to upload (for example v0.4.1)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Verify release assets and dry-run package without minting an OIDC token or uploading'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: publish-crate-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish qualified crate via Trusted Publishing
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate release tag input
+        id: validate
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RAW_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag format (expected vX.Y.Z): $RAW_TAG" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/${{ steps.validate.outputs.tag }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify GitHub Release assets, tag commit, and crates.io status
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.validate.outputs.tag }}
+          CRATE_VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          actual_tag="$(git describe --tags --exact-match --match 'v[0-9]*')"
+          test "$actual_tag" = "$RELEASE_TAG"
+          head_commit="$(git rev-parse HEAD)"
+
+          assets_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$assets_dir"
+          crate="agmi-${CRATE_VERSION}.crate"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "BUILD-INFO.txt" \
+            --pattern "SHA256SUMS" \
+            --pattern "$crate" \
+            --dir "$assets_dir"
+
+          python3 -B - "$assets_dir" "$CRATE_VERSION" "$head_commit" <<'PY'
+          import hashlib, pathlib, sys, urllib.error, urllib.request, json
+
+          assets = pathlib.Path(sys.argv[1])
+          version = sys.argv[2]
+          head_commit = sys.argv[3]
+          crate_name = f"agmi-{version}.crate"
+
+          sums = {}
+          for raw in (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              if not raw.strip():
+                  continue
+              parts = raw.split("  ", 1)
+              if len(parts) != 2 or len(parts[0]) != 64:
+                  raise SystemExit(f"Malformed SHA256SUMS line: {raw!r}")
+              sums[parts[1]] = parts[0]
+
+          for required in ("BUILD-INFO.txt", crate_name):
+              if required not in sums:
+                  raise SystemExit(f"Missing {required} in SHA256SUMS")
+              actual = hashlib.sha256((assets / required).read_bytes()).hexdigest()
+              if actual != sums[required]:
+                  raise SystemExit(f"SHA256 mismatch for {required}: {actual} != {sums[required]}")
+
+          bi = dict(
+              line.split("=", 1)
+              for line in (assets / "BUILD-INFO.txt").read_text(encoding="utf-8").splitlines()
+              if "=" in line
+          )
+          if bi.get("commit") != head_commit:
+              raise SystemExit(f"BUILD-INFO commit {bi.get('commit')!r} != tag HEAD {head_commit!r}")
+          if bi.get("package_version") != version:
+              raise SystemExit(f"BUILD-INFO package_version {bi.get('package_version')!r} != {version!r}")
+          if bi.get("source_dirty") != "clean":
+              raise SystemExit(f"BUILD-INFO source_dirty is not clean: {bi.get('source_dirty')!r}")
+
+          crate_sha = sums[crate_name]
+          url = f"https://crates.io/api/v1/crates/agmi/{version}"
+          req = urllib.request.Request(url, headers={"User-Agent": "agmi-trusted-publish"})
+          already = False
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  payload = json.loads(resp.read().decode("utf-8"))
+                  ver = payload.get("version", {})
+                  if ver.get("checksum") != crate_sha:
+                      raise SystemExit(
+                          f"crates.io already has agmi {version} with different checksum "
+                          f"{ver.get('checksum')!r} != {crate_sha!r}"
+                      )
+                  if ver.get("yanked") is True:
+                      raise SystemExit(f"crates.io agmi {version} is yanked")
+                  already = True
+          except urllib.error.HTTPError as err:
+              if err.code != 404:
+                  raise SystemExit(f"Unexpected crates.io status for {url}: HTTP {err.code}")
+
+          print(f"Verified release assets: commit={head_commit} crate_sha256={crate_sha} already_published={already}")
+          with open(pathlib.Path(sys.argv[1]).parent / "verified.json", "w", encoding="utf-8") as fh:
+              json.dump({"commit": head_commit, "crate_sha256": crate_sha, "already_published": already}, fh)
+          PY
+
+          crate_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["crate_sha256"])' "$RUNNER_TEMP/verified.json")"
+          already="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["already_published"]).lower())' "$RUNNER_TEMP/verified.json")"
+          channel="$(python3 -c 'import tomllib; print(tomllib.loads(open("rust-toolchain.toml").read())["toolchain"]["channel"])')"
+          echo "commit=$head_commit" >> "$GITHUB_OUTPUT"
+          echo "crate_sha256=$crate_sha" >> "$GITHUB_OUTPUT"
+          echo "already_published=$already" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          echo "assets_dir=$assets_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        env:
+          TOOLCHAIN: ${{ steps.verify.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          cargo +"$TOOLCHAIN" --version
+
+      - name: Rehearse credential-free dry run and compare .crate byte-for-byte
+        env:
+          TOOLCHAIN: ${{ steps.verify.outputs.toolchain }}
+          CRATE_VERSION: ${{ steps.validate.outputs.version }}
+          ASSETS_DIR: ${{ steps.verify.outputs.assets_dir }}
+        run: |
+          set -euo pipefail
+          dry_run_root="$(mktemp -d)"
+          trap 'rm -rf -- "$dry_run_root"' EXIT
+          unset AGMI_CRATES_IO_TOKEN CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN
+          CARGO_HOME="$dry_run_root/cargo-home" \
+            cargo +"$TOOLCHAIN" publish --locked --registry crates-io --dry-run --no-verify \
+              --target-dir "$dry_run_root/target"
+          crate="agmi-${CRATE_VERSION}.crate"
+          dry_crate="$(find "$dry_run_root/target/package" -name "$crate" -type f | head -n 1)"
+          test -n "$dry_crate"
+          cmp -- "$dry_crate" "$ASSETS_DIR/$crate"
+          echo "Credential-free dry-run archive matches qualified GitHub Release .crate byte-for-byte."
+
+      - name: Exchange GitHub OIDC for short-lived crates.io token
+        id: crates-auth
+        if: ${{ !inputs.dry_run && steps.verify.outputs.already_published != 'true' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish via checksum-bound tools/publish-crate.py
+        if: ${{ !inputs.dry_run && steps.verify.outputs.already_published != 'true' }}
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.verify.outputs.toolchain }}
+          AGMI_CRATE_VERSION: ${{ steps.validate.outputs.version }}
+          AGMI_CRATE_SHA256: ${{ steps.verify.outputs.crate_sha256 }}
+          AGMI_CRATES_IO_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          python3 -B ./tools/publish-crate.py --publish
+
+      - name: Verify published crate checksum, owner, and clean cargo install
+        if: ${{ !inputs.dry_run }}
+        env:
+          TOOLCHAIN: ${{ steps.verify.outputs.toolchain }}
+          CRATE_VERSION: ${{ steps.validate.outputs.version }}
+          EXPECTED_COMMIT: ${{ steps.verify.outputs.commit }}
+          EXPECTED_SHA256: ${{ steps.verify.outputs.crate_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -B - "$CRATE_VERSION" "$EXPECTED_SHA256" <<'PY'
+          import hashlib, json, sys, time, urllib.error, urllib.request
+
+          version, expected_sha = sys.argv[1], sys.argv[2]
+          api_url = f"https://crates.io/api/v1/crates/agmi/{version}"
+          owners_url = "https://crates.io/api/v1/crates/agmi/owners"
+          dl_url = f"https://crates.io/api/v1/crates/agmi/{version}/download"
+          idx_url = "https://index.crates.io/ag/mi/agmi"
+          headers = {"User-Agent": "agmi-trusted-publish-verify"}
+
+          deadline = time.time() + 120
+          ver = None
+          idx_ready = False
+          while time.time() < deadline:
+              if ver is None:
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(api_url, headers=headers), timeout=15) as r:
+                          ver = json.loads(r.read().decode("utf-8"))["version"]
+                  except urllib.error.HTTPError:
+                      pass
+              if ver is not None and not idx_ready:
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(idx_url, headers=headers), timeout=15) as r:
+                          for line in r.read().decode("utf-8").splitlines():
+                              if line.strip() and json.loads(line).get("vers") == version:
+                                  idx_ready = True
+                                  break
+                  except Exception:
+                      pass
+              if ver is not None and idx_ready:
+                  break
+              time.sleep(5)
+
+          if ver is None or not idx_ready:
+              raise SystemExit(f"Timed out waiting for crates.io API/sparse index for agmi {version}")
+          if ver.get("yanked") is not False:
+              raise SystemExit(f"Expected non-yanked agmi {version}, got yanked={ver.get('yanked')!r}")
+          if ver.get("checksum") != expected_sha:
+              raise SystemExit(f"API checksum mismatch: {ver.get('checksum')!r} != {expected_sha!r}")
+
+          with urllib.request.urlopen(urllib.request.Request(owners_url, headers=headers), timeout=15) as r:
+              owners = [u.get("login") for u in json.loads(r.read().decode("utf-8")).get("users", [])]
+          if "tomismeta" not in owners:
+              raise SystemExit(f"Expected owner tomismeta, got {owners!r}")
+
+          with urllib.request.urlopen(urllib.request.Request(dl_url, headers=headers), timeout=30) as r:
+              dl_sha = hashlib.sha256(r.read()).hexdigest()
+          if dl_sha != expected_sha:
+              raise SystemExit(f"Downloaded .crate SHA-256 mismatch: {dl_sha} != {expected_sha}")
+
+          print(f"Verified crates.io public agmi {version}: owners={owners} sha256={dl_sha}")
+          PY
+
+          verify_root="$(mktemp -d)"
+          trap 'rm -rf -- "$verify_root"' EXIT
+          unset AGMI_CRATES_IO_TOKEN CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN
+          (
+            cd "$verify_root"
+            CARGO_HOME="$verify_root/cargo-home" \
+              cargo +"$TOOLCHAIN" install agmi --version "$CRATE_VERSION" --locked --root "$verify_root/root"
+          )
+          bin="$verify_root/root/bin/agmi"
+          "$bin" --version
+          manifest="$("$bin" build-info --manifest)"
+          printf '%s\n' "$manifest"
+          printf '%s\n' "$manifest" | grep -Fx "package_version=$CRATE_VERSION"
+          printf '%s\n' "$manifest" | grep -Fx "commit=$EXPECTED_COMMIT"
+          printf '%s\n' "$manifest" | grep -Fx "source_dirty=clean"
+          "$bin" --help >/dev/null
+          echo "Clean crates.io install verified OK."
