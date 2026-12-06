@@ -2045,7 +2045,7 @@ impl Store {
     }
 
     /// Extract `solver.epoch` from the raw stored `operations.request` TEXT using the canonical
-    /// strict decoder (matching all SQLite queries identically on duplicate/invalid keys).
+    /// decoder (matching SQLite `sql_strict_solver_epoch_expr` identically).
     #[cfg(test)]
     pub(crate) fn operation_strict_solver_epoch(&self, id: i64) -> Result<Option<u64>> {
         let raw: Option<String> = self

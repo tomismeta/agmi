@@ -8,7 +8,7 @@ description: Turnkey release workflow for agmi (isolated ovnfs checkout, bounded
 Follow these exact phases in order. Never skip `ovnfs snap` checkpoints, never exceed 2 Astra audit rounds per wave without explicit user approval, and never run autonomous review loops after 10:00 PM MT.
 
 ## Phase 0 — Isolation & Baseline
-1. Create an isolated `ovnfs` checkout on branch `feat/vXYZ` from `origin/main` (leave the clean checkout untouched; **no GitHub PRs**).
+1. Create an isolated `ovnfs` checkout on branch `feat/vX.Y.Z` from `origin/main` (leave the clean checkout untouched; **no GitHub PRs**).
 2. Snapshot baseline: `ovnfs snap <checkout> -m "pre-wave0-clean" --wait`.
 3. Capture baseline repo metrics and run the **frozen 10-dimension baseline scorecard** using [review/rubric.md](review/rubric.md) + [review/threat-model.md](review/threat-model.md) (verify echoed `rubric_version` and `rubric_sha256`).
 
@@ -29,7 +29,7 @@ For each code wave:
 ## Phase 3 — Code Freeze, Shadow Reads & Linux CI
 1. Run **Opus code-freeze deletion/simplicity review** + **Astra frozen 10-dimension Code-Freeze scorecard** (same `rubric_sha256` as baseline).
 2. Run **read-only shadow reads (`query_only`)** using the candidate binary against read-only **copies** of live fleet SQLite DBs & configs across `health --summary`, `status`, `reads`, `epoch`, `recover triage`, and `logs`.
-3. Run full local gates (`tools/local-gates.sh`), push `feat/vXYZ` (**no PR**), and qualify all 22 Linux CI jobs (`workflow_dispatch` with `full_qualification=true`).
+3. Run full local gates (`tools/local-gates.sh`), push `feat/vX.Y.Z` (**no PR**), and qualify all 22 Linux CI jobs (`workflow_dispatch` with `full_qualification=true`).
 
 ## Phase 4 — Canary Soak & Human Hold
 1. Follow [review/canary-signoff.md](review/canary-signoff.md) and [docs/CANARY-QUALIFICATION.md](../../../docs/CANARY-QUALIFICATION.md).

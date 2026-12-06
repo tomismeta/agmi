@@ -173,6 +173,7 @@ pub(crate) struct SelectVerdict {
 pub(crate) struct DecodedSelectEvidence {
     pub(crate) invocation_id: Option<String>,
     pub(crate) verdict: SelectVerdict,
+    pub(crate) rationale: String,
 }
 
 const SELECT_VERDICT_SCHEMA: &str = "agmi.select_verdict.v1";
@@ -220,7 +221,7 @@ pub(crate) fn decode_select_evidence_typed(raw: &str) -> Option<DecodedSelectEvi
     let grade_b = u8::try_from(obj.get("grade_b")?.as_u64().filter(|g| *g <= 3)?).ok()?;
     let preserves_rules_a = obj.get("preserves_rules_a")?.as_bool()?;
     let preserves_rules_b = obj.get("preserves_rules_b")?.as_bool()?;
-    let _rationale = obj.get("rationale")?.as_str()?;
+    let rationale = obj.get("rationale")?.as_str()?.to_owned();
     Some(DecodedSelectEvidence {
         invocation_id,
         verdict: SelectVerdict {
@@ -231,6 +232,7 @@ pub(crate) fn decode_select_evidence_typed(raw: &str) -> Option<DecodedSelectEvi
             preserves_rules_a,
             preserves_rules_b,
         },
+        rationale,
     })
 }
 
@@ -356,12 +358,17 @@ pub(crate) fn analyze_answer_naturalness(
         })
         .collect();
 
+    let sentence_word_counts: Vec<usize> = sentences
+        .iter()
+        .map(|s| s.split_whitespace().count())
+        .collect();
     let one_word_sentence_triplet = unique_words.len() >= 3
-        && per_sentence.windows(3).any(|win| {
+        && per_sentence.windows(3).enumerate().any(|(i, win)| {
             win.iter().all(|m| m.len() == 1)
                 && win[0][0] != win[1][0]
                 && win[1][0] != win[2][0]
                 && win[0][0] != win[2][0]
+                && sentence_word_counts[i..i + 3].iter().all(|&n| n <= 10)
         });
 
     let crammed_all_words_single_sentence = unique_words.len() >= 3
@@ -476,11 +483,9 @@ pub(crate) fn decode_select_critique_for_slot(
     target_is_incumbent: bool,
 ) -> Option<SelectCritiqueSnapshot> {
     let decoded = decode_select_evidence_typed(raw)?;
-    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let rationale = parsed.get("rationale")?.as_str()?;
     Some(SelectCritiqueSnapshot::from_verdict(
         decoded.verdict,
-        rationale,
+        &decoded.rationale,
         order,
         target_is_incumbent,
     ))
@@ -1914,6 +1919,16 @@ mod tests {
         );
         assert!(!clean.has_flags());
         assert_eq!(clean.max_history_trigram_overlap_pct, 0);
+
+        let clean_three_sentences = analyze_answer_naturalness(
+            "Admission to a fable illustration market requires a daily ID-bound hash with fifty leading zero bits. An unpredictable beacon pulse seeds each day's puzzles cleanly. The publisher verifies one hash and rejects any ledge sketch bid without valid proof.",
+            &["pulse".into(), "ledge".into(), "fable".into()],
+            &[],
+        );
+        assert!(
+            !clean_three_sentences.one_word_sentence_triplet,
+            "normal substantive three-sentence prose must not trigger choppy triplet lint"
+        );
 
         let decimal = analyze_answer_naturalness(
             "Voltage and current determine power at 2.5 volts.",
