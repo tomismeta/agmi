@@ -10,10 +10,14 @@ import shutil
 import sys
 import tarfile
 import tomllib
+from urllib.error import URLError
 from urllib.request import urlopen
 
 NOTICE = re.compile(r'(?:licen[cs]es?|notices?|copying|copyright|unlicense|authors)(?:[.\-_].*)?$', re.I)
-MUSL = 'https://www.musl-libc.org/releases/musl-1.2.5.tar.gz'
+MUSL_URLS = (
+    'https://www.musl-libc.org/releases/musl-1.2.5.tar.gz',
+    'https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz',
+)
 MUSL_SHA = 'a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4'
 RSQLITE = ('https://raw.githubusercontent.com/Spxg/sqlite-wasm-rs/'
            '3d8318430bacd7d6a1aafdf5b5e54fb0fee8d451/LICENSE')
@@ -24,12 +28,23 @@ RUST_LICENSES = {
 }
 
 
-def fetch(url, digest):
-    with urlopen(url, timeout=30) as response:
+def fetch(url, digest, timeout=30):
+    with urlopen(url, timeout=timeout) as response:
         data = response.read(2 * 1024 * 1024)
     if hashlib.sha256(data).hexdigest() != digest:
         raise SystemExit(f'Unexpected upstream notice source: {url}')
     return data
+
+
+def fetch_any(urls, digest, timeout=15):
+    last_error = None
+    for url in urls:
+        try:
+            return fetch(url, digest, timeout=timeout)
+        except (URLError, TimeoutError, OSError) as err:
+            last_error = err
+            print(f'Notice source unavailable ({url}): {err}', file=sys.stderr)
+    raise SystemExit(f'All upstream notice sources unavailable: {last_error}')
 
 
 def rust_toolchain_channel():
@@ -45,7 +60,7 @@ def main(source, rust_notice, version):
         url = f'https://raw.githubusercontent.com/rust-lang/rust/{channel}/{name}'
         (notices / f'rust-{name}').write_bytes(fetch(url, digest))
     (notices / 'rust-COPYRIGHT-library.html').write_bytes(rust_notice.read_bytes())
-    with tarfile.open(fileobj=io.BytesIO(fetch(MUSL, MUSL_SHA)), mode='r:gz') as bundle:
+    with tarfile.open(fileobj=io.BytesIO(fetch_any(MUSL_URLS, MUSL_SHA)), mode='r:gz') as bundle:
         (notices / 'musl-COPYRIGHT').write_bytes(bundle.extractfile('musl-1.2.5/COPYRIGHT').read())
 
     packages = tomllib.loads((source / 'Cargo.lock').read_text())['package']
