@@ -172,9 +172,8 @@ pub(crate) struct Operation {
     pub key: String,
     pub state: String,
     pub request: Value,
-    /// Canonical `solver.epoch` decoded from the raw stored `operations.request` TEXT via
-    /// `parse_strict_solver_epoch` (preserving duplicate-key and `-0` rejection before
-    /// `serde_json::Value` deserialization collapses object keys).
+    /// Canonical `solver.epoch` decoded from `operations.request` (`0..=i64::MAX`),
+    /// matching SQLite `sql_strict_solver_epoch_expr` identically.
     pub(crate) strict_epoch: Option<u64>,
     pub result: Option<Value>,
     pub payload: Option<Value>,
@@ -347,21 +346,18 @@ fn sql_strict_solver_epoch_with_extra(req_col: &str, extra: Option<&str>) -> Str
     format!(
         "(CASE WHEN json_valid({req_col}) \
          AND json_type({safe})='object' \
-         AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({req_col}) AND json_type({safe})='object' THEN {safe} ELSE '{{}}' END) GROUP BY key HAVING COUNT(*)>1) \
          AND json_type({safe},'$.solver')='object' \
-         AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({req_col}) AND json_type({safe})='object' AND json_type({safe},'$.solver')='object' THEN json_extract({safe},'$.solver') ELSE '{{}}' END) GROUP BY key HAVING COUNT(*)>1) \
          AND json_type({safe},'$.solver.epoch')='integer' \
          AND typeof(json_extract({safe},'$.solver.epoch'))='integer' \
-         AND NOT (({safe} -> '$.solver.epoch') LIKE '-%') \
          AND json_extract({safe},'$.solver.epoch')>=0{extra_sql} \
          THEN json_extract({safe},'$.solver.epoch') END)"
     )
 }
 
-/// Canonical SQLite expression extracting a strict, unambiguous `solver.epoch` (`0..=i64::MAX`)
-/// from an operation's raw JSON `request` column. Returns `NULL` for malformed JSON, non-object
-/// roots or `solver` payloads, duplicate keys at either top level or inside `solver`,
-/// non-integer / negative epochs, or oversized integers that SQLite widens to `real`.
+/// Canonical SQLite expression extracting a strict `solver.epoch` (`0..=i64::MAX`)
+/// from an operation's raw JSON `request` column. Returns `NULL` for malformed JSON,
+/// non-object roots or `solver` payloads, non-integer / negative epochs, or oversized
+/// integers that SQLite widens to `real`.
 pub(super) fn sql_strict_solver_epoch_expr(req_col: &str) -> String {
     sql_strict_solver_epoch_with_extra(req_col, None)
 }
@@ -375,81 +371,23 @@ pub(super) fn sql_strict_solver_epoch_for_kind_expr(req_col: &str, kind_col: &st
     )
 }
 
-/// Strictly decode `solver.epoch` from a raw JSON `operations.request` string, matching
-/// `sql_strict_solver_epoch_expr` identically: requires a valid JSON object root with unique
-/// top-level keys, a JSON object `solver` with unique keys, and an exact non-negative `i64`
-/// `epoch` (`0..=i64::MAX`).
-pub(crate) fn parse_strict_solver_epoch(raw: &str) -> Option<u64> {
-    struct UniqueObject(serde_json::Map<String, Value>);
-    impl<'de> serde::Deserialize<'de> for UniqueObject {
-        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = UniqueObject;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a JSON object without duplicate keys")
-                }
-                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-                where
-                    A: serde::de::MapAccess<'de>,
-                {
-                    let mut out = serde_json::Map::new();
-                    while let Some((k, v)) = map.next_entry::<String, Value>()? {
-                        if out.insert(k, v).is_some() {
-                            return Err(serde::de::Error::custom("duplicate key in JSON object"));
-                        }
-                    }
-                    Ok(UniqueObject(out))
-                }
-            }
-            deserializer.deserialize_map(Visitor)
-        }
-    }
-
-    struct StrictRequestRoot {
-        solver: Option<UniqueObject>,
-    }
-    impl<'de> serde::Deserialize<'de> for StrictRequestRoot {
-        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = StrictRequestRoot;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a JSON object root without duplicate keys")
-                }
-                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-                where
-                    A: serde::de::MapAccess<'de>,
-                {
-                    let mut seen = std::collections::HashSet::new();
-                    let mut solver = None;
-                    while let Some(k) = map.next_key::<String>()? {
-                        if !seen.insert(k.clone()) {
-                            return Err(serde::de::Error::custom("duplicate top-level key"));
-                        }
-                        if k == "solver" {
-                            solver = Some(map.next_value::<UniqueObject>()?);
-                        } else {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                    Ok(StrictRequestRoot { solver })
-                }
-            }
-            deserializer.deserialize_map(Visitor)
-        }
-    }
-
-    let parsed: StrictRequestRoot = serde_json::from_str(raw).ok()?;
-    let solver = parsed.solver?.0;
-    let epoch = solver.get("epoch")?.as_i64()?;
+/// Extract a strict non-negative `i64` `solver.epoch` (`0..=i64::MAX`) from a parsed
+/// `operations.request` JSON value, matching `sql_strict_solver_epoch_expr` identically.
+pub(crate) fn parse_strict_solver_epoch_value(request: &Value) -> Option<u64> {
+    let epoch = request
+        .as_object()?
+        .get("solver")?
+        .as_object()?
+        .get("epoch")?
+        .as_i64()?;
     u64::try_from(epoch).ok()
+}
+
+/// Extract `solver.epoch` (`0..=i64::MAX`) from a raw JSON `operations.request` string.
+#[cfg(test)]
+pub(crate) fn parse_strict_solver_epoch(raw: &str) -> Option<u64> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    parse_strict_solver_epoch_value(&value)
 }
 
 #[derive(Clone, Default)]
@@ -1067,55 +1005,28 @@ pub(crate) fn is_strictly_historical_unbound_unknown(
     }
 }
 
-/// Strictly decode `operation_evidence.policy` and any existing `operator_acknowledged_at`.
+/// Decode `operation_evidence.policy` and any existing `operator_acknowledged_at`.
 /// Returns `Ok((policy_obj, None))` ONLY when the key is ABSENT; `Ok((policy_obj, Some(ts)))`
 /// when it is an exact representable `i64`; and `Err` on malformed JSON, non-object policy,
-/// duplicate top-level JSON object keys (preventing SQLite first-match vs serde last-match
-/// divergence), or ANY present non-`i64` `operator_acknowledged_at` (including JSON `null`,
-/// strings, booleans, floats, or oversized integers).
+/// or ANY present non-`i64` `operator_acknowledged_at` (including JSON `null`, strings,
+/// booleans, floats, or oversized integers).
 pub(super) fn parse_policy_ack_timestamp(
     policy_raw: Option<&str>,
     op_id: i64,
 ) -> Result<(Value, Option<i64>)> {
-    struct UniqueTopLevelObject(serde_json::Map<String, Value>);
-    impl<'de> serde::Deserialize<'de> for UniqueTopLevelObject {
-        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = UniqueTopLevelObject;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a JSON object without duplicate keys")
-                }
-                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-                where
-                    A: serde::de::MapAccess<'de>,
-                {
-                    let mut out = serde_json::Map::new();
-                    while let Some((k, v)) = map.next_entry::<String, Value>()? {
-                        if out.insert(k, v).is_some() {
-                            return Err(serde::de::Error::custom(
-                                "duplicate top-level key in JSON object",
-                            ));
-                        }
-                    }
-                    Ok(UniqueTopLevelObject(out))
-                }
-            }
-            deserializer.deserialize_map(Visitor)
-        }
-    }
-
     let policy = match policy_raw {
         Some(raw) => {
-            let parsed: UniqueTopLevelObject = serde_json::from_str(raw).with_context(|| {
+            let parsed: Value = serde_json::from_str(raw).with_context(|| {
                 format!(
-                    "existing operation_evidence.policy for operation #{op_id} is malformed, non-object, or has duplicate keys; refusing to overwrite"
+                    "existing operation_evidence.policy for operation #{op_id} is malformed JSON; refusing to overwrite"
                 )
             })?;
-            Value::Object(parsed.0)
+            if !parsed.is_object() {
+                bail!(
+                    "existing operation_evidence.policy for operation #{op_id} is not a JSON object; refusing to overwrite"
+                );
+            }
+            parsed
         }
         None => json!({}),
     };
@@ -2172,7 +2083,8 @@ impl Store {
             )
             .optional()?;
         row.map(|r| {
-            let strict_epoch = parse_strict_solver_epoch(&r.4);
+            let request: Value = serde_json::from_str(&r.4)?;
+            let strict_epoch = parse_strict_solver_epoch_value(&request);
             Ok(Operation {
                 id: r.0,
                 kind: match r.1.as_str() {
@@ -2187,7 +2099,7 @@ impl Store {
                 binding_revision: r.11,
                 persisted_binding_revision: std::cell::Cell::new(r.11),
                 state: r.3,
-                request: serde_json::from_str(&r.4)?,
+                request,
                 strict_epoch,
                 result: r.5.map(|s| serde_json::from_str(&s)).transpose()?,
                 payload: r.6.map(|s| serde_json::from_str(&s)).transpose()?,

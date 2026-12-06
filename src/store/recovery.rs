@@ -838,7 +838,7 @@ impl Store {
                 "e.blocked_since,e.model_deadline,e.http_deadline",
                 "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
                 "e.model_attempt",
-                "CASE WHEN e.policy IS NOT NULL AND json_valid(e.policy) AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END)='object' AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END) GROUP BY key HAVING COUNT(*)>1) AND (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END) WHERE key='operator_acknowledged_at')=1 AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at')='integer' AND typeof(json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at'))='integer' THEN json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at') ELSE NULL END",
+                "CASE WHEN e.policy IS NOT NULL AND json_valid(e.policy) AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END)='object' AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at')='integer' AND typeof(json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at'))='integer' THEN json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at') ELSE NULL END",
             )
         } else {
             ("NULL,NULL,NULL", "", "NULL", "NULL")
@@ -1163,7 +1163,7 @@ impl Store {
                 continue;
             }
             // Fast-path skip ONLY cleanly valid, duplicate-free, already-acknowledged policies
-            // (duplicate keys, JSON null, strings, or malformed JSON fall through to fail closed).
+            // (JSON null, strings, floats, booleans, oversized integers, or malformed JSON fail closed).
             if policy_raw.is_some()
                 && matches!(
                     parse_policy_ack_timestamp(policy_raw.as_deref(), id),
@@ -1215,7 +1215,7 @@ impl Store {
 
             // Strictly validate policy JSON, unique top-level keys, & absent-vs-present ack
             // timestamp on every eligible historical op (refuses malformed JSON, non-object,
-            // duplicate keys, JSON null, strings, floats, booleans, and oversized integers).
+            // JSON null, strings, floats, booleans, and oversized integers).
             let (_, existing_ack) = parse_policy_ack_timestamp(policy_raw.as_deref(), id)?;
             if existing_ack.is_some() {
                 continue;
@@ -1420,7 +1420,7 @@ impl Store {
     /// (strictly O(<= 500) PK rows examined under writer lock; zero epoch-wide sibling scans,
     /// zero index backfills, and zero unbounded event-log pruning). Fails closed with zero
     /// mutations on any database write, file replacement, expired Judge proof, malformed
-    /// policy, duplicate JSON keys, or non-`i64` ack fields.
+    /// policy or non-`i64` ack fields.
     pub(crate) fn acknowledge_historical_batch_with_plan(
         &mut self,
         config: &Config,

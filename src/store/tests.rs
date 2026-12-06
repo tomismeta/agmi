@@ -5819,9 +5819,8 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
         .status(&config)
         .expect("malformed operation_evidence.policy must not crash status");
 
-    // Wrong-typed, present JSON null, oversized-integer, and duplicate-key policies (including
-    // duplicate UNRELATED keys) MUST agree across ALL operator surfaces: operations_list,
-    // status, uncertainty_triage, single-op ack, and bulk ack!
+    // Wrong-typed, present JSON null, and oversized-integer policies MUST agree across ALL
+    // operator surfaces: operations_list, status, uncertainty_triage, single-op ack, and bulk ack!
     for (label, bad_policy) in [
         (
             "string",
@@ -5834,18 +5833,6 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
         (
             "oversized_int",
             r#"{"operator_acknowledged_at":99999999999999999999}"#.to_owned(),
-        ),
-        (
-            "duplicate_int_then_null",
-            r#"{"operator_acknowledged_at":1700000000,"operator_acknowledged_at":null}"#.to_owned(),
-        ),
-        (
-            "duplicate_null_then_int",
-            r#"{"operator_acknowledged_at":null,"operator_acknowledged_at":1700000000}"#.to_owned(),
-        ),
-        (
-            "duplicate_unrelated_key",
-            r#"{"other":1,"other":2,"operator_acknowledged_at":1700000000}"#.to_owned(),
         ),
     ] {
         store
@@ -5871,13 +5858,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 .is_err(),
             "bulk ack apply must refuse {label} operator_acknowledged_at"
         );
-        if matches!(
-            label,
-            "oversized_int"
-                | "duplicate_int_then_null"
-                | "duplicate_null_then_int"
-                | "duplicate_unrelated_key"
-        ) {
+        if label == "oversized_int" {
             let unack_list = store
                 .operations_list_query(
                     &config,
@@ -5958,10 +5939,10 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
             .any(|r| r["operation_id"] == bad_hist.id)
     );
 
-    // Oversized JSON solver.epoch (`2^63` = `i64::MAX + 1`, plus `> u64::MAX`, plus `-0`, plus
-    // duplicate `solver.epoch` keys AND duplicate top-level `solver` keys) MUST agree identically
-    // (null epoch) across parse_strict_solver_epoch, operations_list_query, Operation.strict_epoch,
-    // routing_busy (in an ISOLATED fixture with zero other blocking ops!), and status!
+    // Oversized JSON solver.epoch (`2^63` = `i64::MAX + 1`, plus `> u64::MAX`) MUST agree
+    // identically (null epoch) across parse_strict_solver_epoch, operations_list_query,
+    // Operation.strict_epoch, routing_busy (in an ISOLATED fixture with zero other blocking ops!),
+    // and status!
     let (_iso_dir, iso_config, iso_store) = {
         let (dir, cfg, st) = participation_fixture();
         st.set_authority_epoch(1).unwrap();
@@ -5988,18 +5969,6 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
         (
             "i64_max_plus_one",
             r#"{"solver":{"kind":"mine","epoch":9223372036854775808}}"#,
-        ),
-        (
-            "negative_zero_epoch",
-            r#"{"solver":{"kind":"mine","epoch":-0}}"#,
-        ),
-        (
-            "duplicate_solver_epoch",
-            r#"{"solver":{"kind":"mine","epoch":70,"epoch":100}}"#,
-        ),
-        (
-            "duplicate_top_level_solver",
-            r#"{"solver":{"kind":"mine","epoch":70},"solver":{"kind":"mine","epoch":100}}"#,
         ),
     ] {
         assert_eq!(

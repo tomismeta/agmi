@@ -5493,56 +5493,11 @@ mod tests {
                 ],
             )
             .unwrap();
-            // Newer final row with duplicate top-level `solver` key MUST be ignored by BOTH
-            // `canonical_answer_operation_for_epoch` AND `reconstruct_inputs`!
-            let dup_solver_req = r#"{"solver":{"kind":"answer","epoch":55,"min_chars":10,"max_chars":500,"words":["state","journal"],"history":[],"core_guidance":"Answer cleanly.","guidance":""},"solver":{"kind":"answer","epoch":99,"min_chars":10,"max_chars":500,"words":["state","journal"],"history":[],"core_guidance":"Answer cleanly.","guidance":""}}"#;
-            conn.execute(
-                "INSERT INTO operations(kind,work_key,state,request,payload,revision,generation,binding_revision,next_at,created_at,updated_at)
-                 VALUES ('answer','55:dup-solver','final',?1,?2,?3,0,1,0,1700000400,1700000400)",
-                params![
-                    dup_solver_req,
-                    json!({"answer": "Duplicate solver key answer must be rejected."}).to_string(),
-                    config.lane_revision(LaneId::Answer).unwrap(),
-                ],
-            )
-            .unwrap();
-            let dup_solver_id = conn.last_insert_rowid();
             let ro = Store::read_only(&config).unwrap().unwrap();
             assert_eq!(
                 ro.canonical_answer_operation_for_epoch(55).unwrap(),
                 Some(bound_rej_id),
-                "bound rejected valid answer must outrank newer prepared-only, Unicode-whitespace-only, and duplicate-solver rows"
-            );
-            assert_eq!(
-                ro.canonical_answer_operation_for_epoch(99).unwrap(),
-                None,
-                "duplicate top-level solver key must never match epoch 99"
-            );
-            let dup_err = reconstruct_inputs(
-                &config_path,
-                &config,
-                &SimulateAnswerOptions {
-                    operation_id: dup_solver_id,
-                    pitch_count: None,
-                    max_sharpen_rounds: None,
-                    model: None,
-                    pitch_model: None,
-                    sharpen_model: None,
-                    select_model: None,
-                    user_guidance_file: None,
-                    rubric_file: None,
-                    sharpen_guidance_file: None,
-                    select_guidance_file: None,
-                    start_from: StartFrom::Fresh,
-                    output: None,
-                    confirm: false,
-                },
-            )
-            .err()
-            .expect("reconstruct_inputs must reject duplicate top-level solver key");
-            assert!(
-                format!("{dup_err:#}").contains("solver.epoch"),
-                "unexpected duplicate-solver reconstruct error: {dup_err:#}"
+                "bound rejected valid answer must outrank newer prepared-only and Unicode-whitespace-only rows"
             );
         }
     }
