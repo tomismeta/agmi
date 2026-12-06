@@ -508,3 +508,81 @@ fn health_intervention_vocabulary_matches_shared_updater_allowlist() {
         }
     }
 }
+
+#[test]
+fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_identity() {
+    let at = 20_000_i64;
+    // 1. Fresh judge `assessment_pending` hydration exits 3 (managed wait); expired exits 1.
+    let mut judge_pending = json!({
+        "checked_at": at,
+        "healthy": false,
+        "hosted_identity_verified": true,
+        "issues": ["work_evidence_unavailable"],
+        "thresholds": {"stale_seconds": 180, "lanes": {"judge": {"stale_seconds": 180}}},
+        "intervention": {"unattended": true, "controller": {"ready": true}},
+        "components": {
+            "controller": {"state": "ok"},
+            "answer": {"state": "ok", "mode": "active"},
+            "mine": {"state": "disabled", "mode": "off"},
+            "judge": {"state": "unknown", "mode": "active", "reasons": ["work_evidence_unavailable"]}
+        },
+        "work": {
+            "judge": {
+                "assessment": {
+                    "assessment_reason": "assessment_pending",
+                    "observed_at": at - 25,
+                    "valid_until": at + 90
+                },
+                "intervention": {
+                    "status": "undetermined",
+                    "reason": "work_evidence_unavailable",
+                    "next_at": null
+                }
+            }
+        }
+    });
+    assert!(managed_health_wait(&judge_pending));
+    let summary_pending = summary_report(&judge_pending);
+    assert_eq!(
+        summary_pending["participation"]["status"],
+        "degraded_waiting_automatically"
+    );
+    judge_pending["work"]["judge"]["assessment"]["valid_until"] = json!(at - 1);
+    assert!(
+        !managed_health_wait(&judge_pending),
+        "expired assessment_pending must exit 1"
+    );
+
+    // 2. Transient `hosted_identity_unavailable` (no rejection, recent last_verified_at, retry scheduled)
+    //    aligns managed_health_wait and summary_report; rejection or stale verification exits 1.
+    let mut id_wait = json!({
+        "checked_at": at,
+        "healthy": false,
+        "hosted_identity_verified": null,
+        "hosted_identity": {
+            "status": "unavailable",
+            "rejection": null,
+            "last_verified_at": at - 600
+        },
+        "issues": ["hosted_identity_unavailable"],
+        "thresholds": {"stale_seconds": 180},
+        "intervention": {"unattended": true, "controller": {"ready": true}, "next_at": at + 60},
+        "components": {
+            "controller": {"state": "ok"},
+            "api": {"identity": {"state": "degraded", "retry_at": at + 60}},
+            "answer": {"state": "ok", "mode": "active"},
+            "judge": {"state": "disabled", "mode": "off"},
+            "mine": {"state": "disabled", "mode": "off"}
+        }
+    });
+    assert!(managed_health_wait(&id_wait));
+    assert_eq!(
+        summary_report(&id_wait)["participation"]["status"],
+        "degraded_waiting_automatically"
+    );
+    let mut id_rejected = id_wait.clone();
+    id_rejected["hosted_identity"]["rejection"] = json!("authentication_failed");
+    assert!(!managed_health_wait(&id_rejected));
+    id_wait["hosted_identity"]["last_verified_at"] = json!(at - 90_000);
+    assert!(!managed_health_wait(&id_wait));
+}

@@ -777,7 +777,9 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         }),
         &ui,
     );
-    assert!(rendered_triage.contains("Uncertainty triage: total_unresolved=1 · latest_epoch=161"));
+    assert!(rendered_triage.contains(
+        "Uncertainty triage: actionable=1 · retained=0 · total_unresolved=1 · latest_epoch=161"
+    ));
     assert!(rendered_triage.contains(
         "Historical · unbound & unacknowledged count=1 (mine=1) · oldest=2h · ids=[#1351]"
     ));
@@ -1527,5 +1529,79 @@ fn dirty_state_operator_ux_contracts() {
     assert!(
         rendered_sim_refused.contains("stage=select_artifact_invalid (rationale_too_long)"),
         "{rendered_sim_refused}"
+    );
+
+    // 7. Wave 2 OX: compact human `reads` (with `--all` override), `epoch` mode + hint,
+    //    `logs` inline `#<op_id>`, and `recover triage` actionable vs retained headline.
+    let wave2_ui = ui::Ui::fixed(1_700_000_000);
+    let reads_data = json!({
+        "reads_truncated": false,
+        "reads": [
+            {"owner": "account", "purpose": "identity", "state": "idle", "status": 200, "failures": 0, "last_success_at": 1_699_999_990},
+            {"owner": "answer", "purpose": "job", "operation_id": 101, "state": "idle", "status": 404, "failures": 800, "next_at": 1_700_050_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 102, "state": "idle", "status": 404, "failures": 120, "next_at": 1_700_040_000},
+            {"owner": "mine", "purpose": "job", "operation_id": 103, "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_060_000},
+            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "state": "idle", "status": 502, "failures": 3, "failure_category": "server_error", "next_at": 1_700_000_900}
+        ]
+    });
+    let compact_reads = render_human("reads", &reads_data, &wave2_ui);
+    assert!(
+        compact_reads.contains("Background operation reads:"),
+        "{compact_reads}"
+    );
+    assert!(
+        compact_reads.contains("agmi reads --all"),
+        "{compact_reads}"
+    );
+    assert!(
+        compact_reads.contains("op #104"),
+        "non-404 failing row stays visible:\n{compact_reads}"
+    );
+    let expanded_reads = render_human("reads_all", &reads_data, &wave2_ui);
+    assert!(
+        expanded_reads.contains("op #101") && expanded_reads.contains("op #103"),
+        "{expanded_reads}"
+    );
+
+    let epoch_data = json!({
+        "work_epoch": 169,
+        "close_epoch": null,
+        "summary": {"graded": 0, "passed": 0, "failed": 0, "expired": 0, "pending_as_of_close": 0, "unknown_answer_outcomes": 1},
+        "account_close_reward": {"status": "unknown"},
+        "rows": [
+            {"operation_id": 1936, "kind": "answer", "work_epoch": 169, "local_effect": "final", "settlement": {"status": "unknown"}, "mining": {"status": "not_recorded"}, "answerloop": {"slots_executed": 11, "max_calls_per_run": 11, "stages": {"pitch": 3, "sharpen": 3, "select": 5}, "stop_reason": "plan_completed"}},
+            {"operation_id": 1937, "kind": "answer", "work_epoch": 169, "local_effect": "final", "settlement": {"status": "unknown"}, "mining": {"status": "not_recorded"}}
+        ]
+    });
+    let rendered_ep = render_human("epoch", &epoch_data, &wave2_ui);
+    assert!(
+        rendered_ep.contains("mode=answerloop") && rendered_ep.contains("mode=single-shot"),
+        "{rendered_ep}"
+    );
+    assert!(
+        rendered_ep.contains("--close-epoch 169 --refresh"),
+        "{rendered_ep}"
+    );
+
+    let logs_data = json!([
+        {"at": 1_700_000_000, "kind": "answer", "operation_id": 1936, "event": "final"}
+    ]);
+    let rendered_logs = render_human("logs", &logs_data, &wave2_ui);
+    assert!(rendered_logs.contains("#1936"), "{rendered_logs}");
+
+    let triage_data = json!({
+        "total_unresolved": 5,
+        "latest_observed_epoch": 169,
+        "filters": {},
+        "buckets": {
+            "current_bound": {"count": 1},
+            "historical_bound": {"count": 2},
+            "historical_unbound_acknowledged": {"count": 2}
+        }
+    });
+    let rendered_triage = render_human("recovery_triage", &triage_data, &wave2_ui);
+    assert!(
+        rendered_triage.contains("actionable=1 · retained=4 · total_unresolved=5"),
+        "{rendered_triage}"
     );
 }

@@ -220,7 +220,11 @@ enum Command {
         verbose: bool,
     },
     /// Inspect sanitized read progress, failures and retry deadlines without network access.
-    Reads,
+    Reads {
+        /// Show every background historical job/receipt read instead of grouping them.
+        #[arg(long)]
+        all: bool,
+    },
     /// Inspect sanitized durable operations without exposing bearer IDs or payloads.
     Operations {
         #[command(subcommand)]
@@ -228,7 +232,7 @@ enum Command {
     },
     /// Inspect local epoch evidence (defaults to latest local work epoch); fetch public reports only with --refresh.
     Epoch {
-        #[arg(long)]
+        #[arg(long, alias = "epoch")]
         work_epoch: Option<u64>,
         #[arg(long)]
         close_epoch: Option<u64>,
@@ -1932,7 +1936,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         },
         Command::Status { .. } => Ok(("status", runtime::status(&path, &config)?)),
         Command::Doctor { repair, .. } => Ok(("doctor", doctor::check(&path, *repair))),
-        Command::Reads => Ok(("reads", runtime::reads(&config)?)),
+        Command::Reads { .. } => Ok(("reads", runtime::reads(&config)?)),
         Command::Health {
             stale_seconds,
             work_seconds,
@@ -2767,6 +2771,8 @@ async fn main() {
             } else {
                 let human_kind = if health_summary && kind == "health" {
                     "health_summary"
+                } else if matches!(cli.command, Command::Reads { all: true }) && kind == "reads" {
+                    "reads_all"
                 } else {
                     kind
                 };

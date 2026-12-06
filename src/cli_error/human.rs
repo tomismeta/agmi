@@ -36,7 +36,8 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         }
         "epoch" => render_epoch(&mut out, data, ui),
         "commands" => render_commands(&mut out, data, ui),
-        "reads" => render_reads(&mut out, data, ui),
+        "reads" => render_reads(&mut out, data, ui, false),
+        "reads_all" => render_reads(&mut out, data, ui, true),
         "operations_list" => render_operations_list(&mut out, data, ui),
         "logs" => render_logs(&mut out, data, ui),
         "agents" => render_agents(&mut out, data, ui),
@@ -748,6 +749,14 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                 ui.status_badge(local),
                 ui.status_badge(settlement)
             );
+            if kind == "answer" {
+                let mode = if row["answerloop"].is_object() {
+                    "answerloop"
+                } else {
+                    "single-shot"
+                };
+                let _ = write!(out, " · mode={mode}");
+            }
             if let Some(attested) = row["mining"]["attested"].as_u64() {
                 let _ = write!(out, " · attested={attested}");
             }
@@ -817,13 +826,56 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     if let Some(next_before) = data["next_before"].as_i64() {
         let _ = writeln!(out, "Next page: --before {next_before}");
     }
+    if data["close_epoch"].is_null()
+        && let Some(work_ep) = data["work_epoch"].as_u64()
+    {
+        let _ = writeln!(
+            out,
+            "Hint: run 'agmi epoch --close-epoch {work_ep} --refresh' to check public close-report settlement."
+        );
+    }
     let _ = writeln!(
         out,
         "Absence remains unknown; reports never authorize replay."
     );
 }
 
-fn render_reads(out: &mut String, data: &Value, ui: &Ui) {
+fn render_read_row(out: &mut String, row: &Value, ui: &Ui) {
+    let owner = row["owner"].as_str().unwrap_or("unknown");
+    let purpose = row["purpose"].as_str().unwrap_or("unknown");
+    let state = row["state"].as_str().unwrap_or("unknown");
+    let failures = row["failures"].as_u64().unwrap_or(0);
+    let op_part = row["operation_id"]
+        .as_i64()
+        .map_or_else(String::new, |id| format!(" op #{id}"));
+    let _ = write!(
+        out,
+        "  {owner}/{purpose}{op_part} · {}",
+        ui.status_badge(state)
+    );
+    if let Some(status) = row["status"].as_u64() {
+        let _ = write!(out, " · HTTP {status}");
+    }
+    if failures > 0 {
+        let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
+    }
+    if let Some(cat) = row["failure_category"].as_str() {
+        let _ = write!(out, " ({})", ui.err(cat));
+    }
+    if let Some(next_at) = row["next_at"].as_i64() {
+        if next_at > ui.now_unix {
+            let _ = write!(out, " · next {}", ui.format_ts(next_at));
+        } else if next_at > 0 {
+            let _ = write!(out, " · due now");
+        }
+    }
+    if let Some(last_ok) = row["last_success_at"].as_i64() {
+        let _ = write!(out, " · last_ok {}", ui.format_relative(last_ok));
+    }
+    let _ = writeln!(out);
+}
+
+fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     let rows = data["reads"].as_array().map_or(&[][..], Vec::as_slice);
     let truncated = if data["reads_truncated"] == true {
         " (truncated)"
@@ -840,40 +892,68 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui) {
         let _ = writeln!(out, "  none recorded");
         return;
     }
+    let mut primary = Vec::new();
+    let mut bg = Vec::new();
     for row in rows {
-        let owner = row["owner"].as_str().unwrap_or("unknown");
-        let purpose = row["purpose"].as_str().unwrap_or("unknown");
-        let state = row["state"].as_str().unwrap_or("unknown");
-        let failures = row["failures"].as_u64().unwrap_or(0);
-        let op_part = row["operation_id"]
-            .as_i64()
-            .map_or_else(String::new, |id| format!(" op #{id}"));
-        let _ = write!(
-            out,
-            "  {owner}/{purpose}{op_part} · {}",
-            ui.status_badge(state)
-        );
-        if let Some(status) = row["status"].as_u64() {
-            let _ = write!(out, " · HTTP {status}");
+        let is_bg = row["operation_id"].is_i64()
+            && row["state"].as_str() != Some("in_flight")
+            && matches!(row["purpose"].as_str(), Some("job" | "receipt"));
+        if is_bg {
+            bg.push(row);
+        } else {
+            primary.push(row);
         }
-        if failures > 0 {
-            let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
-        }
-        if let Some(cat) = row["failure_category"].as_str() {
-            let _ = write!(out, " ({})", ui.err(cat));
-        }
-        if let Some(next_at) = row["next_at"].as_i64() {
-            if next_at > ui.now_unix {
-                let _ = write!(out, " · next {}", ui.format_ts(next_at));
-            } else if next_at > 0 {
-                let _ = write!(out, " · due now");
-            }
-        }
-        if let Some(last_ok) = row["last_success_at"].as_i64() {
-            let _ = write!(out, " · last_ok {}", ui.format_relative(last_ok));
-        }
-        let _ = writeln!(out);
     }
+    if show_all || bg.len() <= 3 {
+        for row in rows {
+            render_read_row(out, row, ui);
+        }
+        return;
+    }
+    for row in primary {
+        render_read_row(out, row, ui);
+    }
+    let jobs = bg.iter().filter(|r| r["purpose"] == "job").count();
+    let receipts = bg.len().saturating_sub(jobs);
+    let http_404 = bg.iter().filter(|r| r["status"] == 404).count();
+    let earliest_next = bg
+        .iter()
+        .filter_map(|r| r["next_at"].as_i64())
+        .filter(|&ts| ts > ui.now_unix)
+        .min();
+    let worst = bg
+        .iter()
+        .filter_map(|r| Some((r["failures"].as_u64()?, r["operation_id"].as_i64()?)))
+        .filter(|(f, _)| *f > 0)
+        .max_by_key(|(f, _)| *f);
+    let mut summary = format!(
+        "  {} ({} idle: {jobs} job, {receipts} receipt · {http_404} HTTP 404",
+        ui.bold("Background operation reads:"),
+        bg.len()
+    );
+    if let Some((f, op)) = worst {
+        let _ = write!(summary, " · max_failures={f} on op #{op}");
+    }
+    if let Some(ts) = earliest_next {
+        let _ = write!(summary, " · next {}", ui.format_ts(ts));
+    }
+    let _ = writeln!(out, "{summary})");
+    let non_404_failing: Vec<&Value> = bg
+        .iter()
+        .copied()
+        .filter(|r| r["failures"].as_u64().unwrap_or(0) > 0 && r["status"] != 404)
+        .collect();
+    for row in non_404_failing.iter().take(3) {
+        render_read_row(out, row, ui);
+    }
+    let _ = writeln!(
+        out,
+        "  {}",
+        ui.dim(&format!(
+            "Run 'agmi reads --all' to list all {} background operation reads.",
+            bg.len()
+        ))
+    );
 }
 
 fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
@@ -946,10 +1026,18 @@ fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
             .as_i64()
             .map_or_else(|| "unknown".to_owned(), |t| ui.format_datetime(t));
         let event = row["event"].as_str().unwrap_or("unknown");
-        if let Some(kind) = row["kind"].as_str() {
-            let _ = writeln!(out, "{}  {:<6}  {}", ui.dim(&ts), kind, event);
+        let kind = row["kind"].as_str().unwrap_or("-");
+        if let Some(op_id) = row["operation_id"].as_i64() {
+            let _ = writeln!(
+                out,
+                "{}  {:<6}  #{:<6}  {}",
+                ui.dim(&ts),
+                kind,
+                op_id,
+                event
+            );
         } else {
-            let _ = writeln!(out, "{}  {:<6}  {}", ui.dim(&ts), "-", event);
+            let _ = writeln!(out, "{}  {:<6}  {}", ui.dim(&ts), kind, event);
         }
     }
 }
@@ -1310,6 +1398,17 @@ fn render_recovery_ack(out: &mut String, data: &Value, ui: &Ui) {
 
 fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     let total = data["total_unresolved"].as_u64().unwrap_or(0);
+    let actionable: u64 = [
+        "current_bound",
+        "current_unbound",
+        "current_model_unknown",
+        "historical_unbound_unacknowledged",
+        "historical_model_unknown",
+    ]
+    .iter()
+    .map(|k| data["buckets"][*k]["count"].as_u64().unwrap_or(0))
+    .sum();
+    let retained = total.saturating_sub(actionable);
     let ep_part = data["latest_observed_epoch"]
         .as_u64()
         .map_or_else(String::new, |ep| format!(" · latest_epoch={ep}"));
@@ -1330,7 +1429,7 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     };
     let _ = writeln!(
         out,
-        "{} total_unresolved={total}{ep_part}{filter_part} {}",
+        "{} actionable={actionable} · retained={retained} · total_unresolved={total}{ep_part}{filter_part} {}",
         ui.bold("Uncertainty triage:"),
         ui.dim("(read-only · replay_authorized=false)")
     );

@@ -2144,3 +2144,114 @@ fn decay_pass_external_commit_is_not_blessed_by_cursor_writes() {
     );
     assert_eq!(remote_context_constructions(), baseline);
 }
+
+#[test]
+fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin_2xx() {
+    let (_dir, _config, store, key, at) = mine_relevance_fixture();
+    let since = at - 15 * 86_400;
+    store.set_authority_epoch(1).unwrap();
+    // Seed 2 consecutive 404s bound 15 days ago.
+    let prov = ReconciliationProvenance {
+        binding_revision: 1,
+        bound_since: Some(since),
+        first_observed_at: since,
+        consecutive_404: 2,
+        last_result_at: Some(at - 60),
+        last_status: Some(404),
+        observer_authority_epoch: Some(1),
+        active_request_sequence: Some(10),
+    };
+    store.save_reconciliation_provenance(1, &prov).unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('mine','job','op:1:job',1,1,0,2,1,?1,?1,404,0,0,0)",
+            [at - 60],
+        )
+        .unwrap();
+
+    // A transient 502 must preserve consecutive_404 = 2 (not reset to 0).
+    assert!(
+        store
+            .finish_reconciliation_read(&key, (1, 10), Some(502), Some("server_error"), true, &[])
+            .unwrap()
+    );
+    let after_502 = store.reconciliation_provenance(1, 1).unwrap().unwrap();
+    assert_eq!(after_502.consecutive_404, 2);
+    assert_eq!(after_502.last_status, Some(502));
+
+    // A subsequent 404 immediately restores 404 decay status without needing two new 404s.
+    let mut p2 = after_502;
+    p2.active_request_sequence = Some(11);
+    store.save_reconciliation_provenance(1, &p2).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET in_flight=1, started_at=?1 WHERE operation_id=1 AND purpose='job'",
+            [at - 10],
+        )
+        .unwrap();
+    assert!(
+        store
+            .finish_reconciliation_read(&key, (1, 11), Some(404), Some("not_found"), true, &[])
+            .unwrap()
+    );
+    let after_404 = store.reconciliation_provenance(1, 1).unwrap().unwrap();
+    assert_eq!(after_404.consecutive_404, 2);
+    assert_eq!(after_404.last_status, Some(404));
+
+    // Without a recent same-origin 2xx read, >= 14d falls back to 24h (86_400s).
+    store
+        .db
+        .execute(
+            "DELETE FROM read_state WHERE (owner='account' AND purpose='identity') OR purpose='discovery'",
+            [],
+        )
+        .unwrap();
+    let (_, cadence_no_2xx) = store
+        .reconciliation_decay_binding_at(1, at)
+        .unwrap()
+        .expect("decay binding expected");
+    assert_eq!(cadence_no_2xx, 86_400);
+
+    // With a recent same-origin 2xx identity read within 24h, >= 14d engages 7d (604_800s).
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,200,0,0,0)",
+            [at - 30],
+        )
+        .unwrap();
+    let (_, cadence_with_2xx) = store
+        .reconciliation_decay_binding_at(1, at)
+        .unwrap()
+        .expect("7d decay binding expected");
+    assert_eq!(cadence_with_2xx, 7 * 86_400);
+
+    // An authoritative non-404 2xx response resets consecutive_404 to 0.
+    let mut p3 = store.reconciliation_provenance(1, 1).unwrap().unwrap();
+    p3.active_request_sequence = Some(12);
+    store.save_reconciliation_provenance(1, &p3).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET in_flight=1 WHERE operation_id=1 AND purpose='job'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        store
+            .finish_reconciliation_read(&key, (1, 12), Some(200), None, true, &[])
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .reconciliation_provenance(1, 1)
+            .unwrap()
+            .unwrap()
+            .consecutive_404,
+        0
+    );
+}

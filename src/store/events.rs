@@ -7,6 +7,8 @@ pub(crate) struct JournalEvent {
     pub at: i64,
     pub event: String,
     pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -133,7 +135,7 @@ impl Store {
         };
         let events = {
             let mut statement = snapshot.prepare(
-                "SELECT id,at,code,kind FROM events
+                "SELECT id,at,code,kind,operation_id FROM events
                  WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3",
             )?;
             statement
@@ -143,6 +145,7 @@ impl Store {
                         at: row.get(1)?,
                         event: row.get(2)?,
                         kind: row.get(3)?,
+                        operation_id: row.get(4)?,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?
@@ -180,10 +183,20 @@ impl Store {
     pub(crate) fn events(&self, limit: usize) -> Result<Value> {
         let mut stmt = self
             .db
-            .prepare("SELECT at,code,kind FROM events ORDER BY id DESC LIMIT ?1")?;
-        let rows = stmt.query_map([limit.min(1000) as i64], |r| {
-            Ok(json!({"at":r.get::<_,i64>(0)?,"event":r.get::<_,String>(1)?,"kind":r.get::<_,Option<String>>(2)?}))
-        })?.collect::<std::result::Result<Vec<_>,_>>()?;
+            .prepare("SELECT at,code,kind,operation_id FROM events ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt
+            .query_map([limit.min(1000) as i64], |r| {
+                let mut obj = json!({
+                    "at": r.get::<_, i64>(0)?,
+                    "event": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, Option<String>>(2)?,
+                });
+                if let Some(op_id) = r.get::<_, Option<i64>>(3)? {
+                    obj["operation_id"] = json!(op_id);
+                }
+                Ok(obj)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(json!(rows))
     }
 }

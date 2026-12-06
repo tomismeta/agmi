@@ -214,7 +214,25 @@ impl Store {
         if started < 0 || started > at {
             return Ok(None);
         }
-        let cadence = if at.saturating_sub(since) >= 7 * 86_400 {
+        let age = at.saturating_sub(since);
+        let has_recent_origin_2xx = age >= 14 * 86_400
+            && self.db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM read_state
+                    WHERE retired=0
+                      AND ((owner='account' AND purpose='identity')
+                           OR (owner IN ('answer','judge','mine') AND purpose='discovery'))
+                      AND status BETWEEN 200 AND 299
+                      AND last_success_at IS NOT NULL
+                      AND last_success_at <= ?1
+                      AND (?1 - last_success_at) <= 86400
+                )",
+                [at],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let cadence = if has_recent_origin_2xx {
+            7 * 86_400
+        } else if age >= 7 * 86_400 {
             86_400
         } else {
             21_600

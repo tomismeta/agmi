@@ -504,6 +504,10 @@ impl Store {
                 && matches!(category, None | Some("not_found"))
             {
                 p.consecutive_404.saturating_add(1).min(2)
+            } else if p.consecutive_404 >= 2
+                && (cancel || status.is_none() || status.is_some_and(|code| code >= 500))
+            {
+                p.consecutive_404
             } else {
                 0
             };

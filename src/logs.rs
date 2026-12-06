@@ -53,14 +53,23 @@ fn write_event(output: &mut impl Write, event: &JournalEvent, json: bool) -> io:
             io::Error::new(error.io_error_kind().unwrap_or(io::ErrorKind::Other), error)
         })?;
         writeln!(output)
-    } else if let Some(kind) = &event.kind {
-        writeln!(
-            output,
-            "{} #{} {} {}",
-            event.at, event.id, event.event, kind
-        )
     } else {
-        writeln!(output, "{} #{} {}", event.at, event.id, event.event)
+        let op_part = event
+            .operation_id
+            .map_or_else(String::new, |op| format!(" op#{op}"));
+        if let Some(kind) = &event.kind {
+            writeln!(
+                output,
+                "{} #{} {} {}{op_part}",
+                event.at, event.id, event.event, kind
+            )
+        } else {
+            writeln!(
+                output,
+                "{} #{} {}{op_part}",
+                event.at, event.id, event.event
+            )
+        }
     }
 }
 
@@ -164,6 +173,7 @@ mod tests {
             at: 100,
             event: "model_result_captured".into(),
             kind: Some("answer".into()),
+            operation_id: Some(77),
         }
     }
 
