@@ -72,7 +72,7 @@ task!(GradeTask, Judge);
 #[derive(Clone, Debug)]
 pub(crate) struct SharpenTask(Arc<SharpenRequest>);
 impl SharpenTask {
-    pub fn new(request: SharpenRequest) -> Result<Self> {
+    pub fn new(mut request: SharpenRequest) -> Result<Self> {
         ensure!(
             safe_identifier(&request.id),
             SolverNotStarted("invalid_solver_setup")
@@ -83,8 +83,15 @@ impl SharpenTask {
             !request.core_guidance.trim().is_empty(),
             SolverNotStarted("core_guidance_missing")
         );
-        encode_tagged_request("sharpen", &request)
-            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        if encode_tagged_request("sharpen", &request).is_err() {
+            if !request.critique_context.is_empty() {
+                request.critique_context.clear();
+                encode_tagged_request("sharpen", &request)
+                    .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+            } else {
+                bail!(SolverNotStarted("invalid_solver_setup"));
+            }
+        }
         Ok(Self(Arc::new(request)))
     }
     pub fn request(&self) -> &SharpenRequest {
@@ -1006,6 +1013,27 @@ mod tests {
                 < sharpen_env.find("\"output_requirement\":").unwrap(),
             "output_requirement must serialize after request"
         );
+
+        // Optional critique_context that pushes a valid near-budget request over MAX_INPUT
+        // is dropped cleanly rather than failing SharpenTask::new.
+        let mut tight_req = sharpen_req.clone();
+        tight_req.critique_context.clear();
+        tight_req.history.clear();
+        let empty_len = encode_tagged_request("sharpen", &tight_req)
+            .expect("empty-history sharpen request must fit")
+            .len();
+        let pad_len = MAX_INPUT.saturating_sub(empty_len).saturating_sub(260);
+        tight_req.history.push("a".repeat(pad_len));
+        let tight_base_len = encode_tagged_request("sharpen", &tight_req)
+            .expect("adjusted near-budget sharpen request must fit")
+            .len();
+        assert!(MAX_INPUT - tight_base_len < 512);
+        assert!(SharpenTask::new(tight_req.clone()).is_ok());
+        tight_req.critique_context = "x".repeat(1000);
+        assert!(encode_tagged_request("sharpen", &tight_req).is_err());
+        let fitted =
+            SharpenTask::new(tight_req).expect("optional critique overflow must drop cleanly");
+        assert!(fitted.request().critique_context.is_empty());
 
         // Rejects identical-to-incumbent as Completed/Invalid (`sharpen_identical_to_incumbent`).
         let identical_out = json!({

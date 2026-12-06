@@ -308,6 +308,30 @@ impl AnswerNaturalnessReport {
     }
 }
 
+fn split_sentences(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let is_decimal = ch == '.'
+            && idx > 0
+            && bytes[idx - 1].is_ascii_digit()
+            && bytes.get(idx + 1).is_some_and(u8::is_ascii_digit);
+        if matches!(ch, '.' | '!' | '?' | '\n') && !is_decimal {
+            let seg = text[start..idx].trim();
+            if !seg.is_empty() {
+                out.push(seg.to_lowercase());
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_lowercase());
+    }
+    out
+}
+
 pub(crate) fn analyze_answer_naturalness(
     draft: &str,
     words: &[String],
@@ -320,12 +344,7 @@ pub(crate) fn analyze_answer_naturalness(
             unique_words.push(low);
         }
     }
-    let sentences: Vec<String> = draft
-        .split(['.', '!', '?', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect();
+    let sentences = split_sentences(draft);
     let per_sentence: Vec<Vec<usize>> = sentences
         .iter()
         .map(|s| {
@@ -402,6 +421,7 @@ pub(crate) fn analyze_answer_naturalness(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectCritiqueSnapshot {
     pub incumbent_was_a: bool,
+    pub preferred: &'static str,
     pub own_grade: u8,
     pub other_grade: u8,
     pub reason_code: SelectReasonCode,
@@ -427,6 +447,11 @@ impl SelectCritiqueSnapshot {
             (order, target_is_incumbent),
             (PresentationOrder::IncumbentFirst, true) | (PresentationOrder::ChallengerFirst, false)
         );
+        let preferred = match (verdict.choice, incumbent_was_a) {
+            (SelectChoice::A, true) | (SelectChoice::B, false) => "this_draft",
+            (SelectChoice::A, false) | (SelectChoice::B, true) => "opponent",
+            (SelectChoice::Tie, _) => "tie",
+        };
         let (own_grade, other_grade) = if incumbent_was_a {
             (verdict.grade_a, verdict.grade_b)
         } else {
@@ -434,6 +459,7 @@ impl SelectCritiqueSnapshot {
         };
         Self {
             incumbent_was_a,
+            preferred,
             own_grade,
             other_grade,
             reason_code: verdict.reason_code,
@@ -484,6 +510,10 @@ pub(crate) fn format_sharpen_critique(
     lint: &AnswerNaturalnessReport,
 ) -> String {
     let mut parts = Vec::new();
+    let hints = lint.hints();
+    if !hints.is_empty() {
+        parts.push(format!("Naturalness lint notes: {}", hints.join(" ")));
+    }
     if let Some(s) = select {
         let label = if s.incumbent_was_a {
             "Candidate A"
@@ -492,17 +522,14 @@ pub(crate) fn format_sharpen_critique(
         };
         if !s.rationale.is_empty() {
             parts.push(format!(
-                "Latest pairwise select note (this incumbent_draft was {label}; grade {}/3 vs opponent {}/3; reason={}): {}",
+                "Latest pairwise select note (this incumbent_draft was {label}; preferred={}; grade {}/3 vs opponent {}/3; reason={}): {}",
+                s.preferred,
                 s.own_grade,
                 s.other_grade,
                 s.reason_code.as_str(),
                 s.rationale
             ));
         }
-    }
-    let hints = lint.hints();
-    if !hints.is_empty() {
-        parts.push(format!("Naturalness lint notes: {}", hints.join(" ")));
     }
     if parts.is_empty() {
         return String::new();
@@ -1888,6 +1915,14 @@ mod tests {
         assert!(!clean.has_flags());
         assert_eq!(clean.max_history_trigram_overlap_pct, 0);
 
+        let decimal = analyze_answer_naturalness(
+            "Voltage and current determine power at 2.5 volts.",
+            &["voltage".into(), "current".into(), "power".into()],
+            &[],
+        );
+        assert!(!decimal.crammed_all_words_single_sentence);
+        assert!(!decimal.has_flags());
+
         let recycled = analyze_answer_naturalness(
             "Operators publish oasis climate summaries through a prism audit log before release. Downstream analysts verify each yarrow batch.",
             &words,
@@ -1912,23 +1947,57 @@ mod tests {
             verdict,
             "Candidate B explains\tthe mechanism\x07 clearly,\nwhile Candidate A hedges.",
         );
-        // ChallengerFirst + target_is_incumbent=true => target was Candidate B (grade 3 vs 2).
+        // ChallengerFirst + target_is_incumbent=true => target was Candidate B (preferred=this_draft, grade 3 vs 2).
         let snap_b =
             decode_select_critique_for_slot(&encoded, PresentationOrder::ChallengerFirst, true)
                 .unwrap();
         assert!(!snap_b.incumbent_was_a);
+        assert_eq!(snap_b.preferred, "this_draft");
         assert_eq!((snap_b.own_grade, snap_b.other_grade), (3, 2));
         assert!(!snap_b.rationale.contains('\x07'));
 
-        // ChallengerFirst + target_is_incumbent=false => target was Candidate A (grade 2 vs 3).
+        // ChallengerFirst + target_is_incumbent=false => target was Candidate A (preferred=opponent, grade 2 vs 3).
         let snap_a =
             decode_select_critique_for_slot(&encoded, PresentationOrder::ChallengerFirst, false)
                 .unwrap();
         assert!(snap_a.incumbent_was_a);
+        assert_eq!(snap_a.preferred, "opponent");
         assert_eq!((snap_a.own_grade, snap_a.other_grade), (2, 3));
 
+        // Equal-grade 2/2 where choice flips A vs B must produce distinct preferred labels.
+        let eq_a = SelectCritiqueSnapshot::from_verdict(
+            SelectVerdict {
+                choice: SelectChoice::A,
+                reason_code: SelectReasonCode::ClearerPrecision,
+                grade_a: 2,
+                grade_b: 2,
+                preserves_rules_a: true,
+                preserves_rules_b: true,
+            },
+            "Preferred draft is sharper.",
+            PresentationOrder::IncumbentFirst,
+            true,
+        );
+        let eq_b = SelectCritiqueSnapshot::from_verdict(
+            SelectVerdict {
+                choice: SelectChoice::B,
+                reason_code: SelectReasonCode::ClearerPrecision,
+                grade_a: 2,
+                grade_b: 2,
+                preserves_rules_a: true,
+                preserves_rules_b: true,
+            },
+            "Preferred draft is sharper.",
+            PresentationOrder::IncumbentFirst,
+            true,
+        );
+        assert_ne!(
+            format_sharpen_critique(Some(&eq_a), &AnswerNaturalnessReport::default()),
+            format_sharpen_critique(Some(&eq_b), &AnswerNaturalnessReport::default())
+        );
+
         let long_snap = SelectCritiqueSnapshot {
-            rationale: "é".repeat(2000),
+            rationale: "改".repeat(1200),
             ..snap_b
         };
         let lint = AnswerNaturalnessReport {
@@ -1937,6 +2006,7 @@ mod tests {
         };
         let formatted = format_sharpen_critique(Some(&long_snap), &lint);
         assert!(formatted.len() <= MAX_SHARPEN_CRITIQUE_FORMAT_BYTES);
+        assert!(formatted.contains("Naturalness lint notes:"));
         assert!(formatted.contains("Candidate B"));
         assert!(formatted.ends_with("..."));
     }
