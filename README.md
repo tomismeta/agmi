@@ -30,7 +30,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 ```
 
 `install.sh` verifies the release `SHA256SUMS` and refuses to overwrite a
-symlink or directory. Pin a tag with `AGMI_VERSION=v0.4.0` or choose another
+symlink or directory. Pin a tag with `AGMI_VERSION=v0.4.1` or choose another
 directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust** (needs a C compiler and linker for bundled SQLite):
@@ -188,10 +188,15 @@ commits one winning answer for submission.
   zero extra inference calls and zero AnswerLoop SQLite writes.
 - **Clean disable:** disabling a previously enabled loop retires unsent winners
   and lets retained loop material expire cleanly.
+- **Resilient mid-run execution:** once admitted, intra-run Pitch/Sharpen/Select
+  slots keep progressing across transient upstream MinePOA blips, while run
+  admission and final submission stay strictly gated on fresh `/challenge` and
+  verified `/identity` permits.
 - **Preview first** (read-only against `state.sqlite3`, never submits to MinePOA):
   ```sh
   agmi simulate answer --operation ID --pitch-count 2 --max-sharpen-rounds 1            # dry run
   agmi simulate answer --operation ID --pitch-count 2 --max-sharpen-rounds 1 --confirm  # runs your models
+  agmi simulate answer --epochs 160-165 --confirm                                       # batch replay
   ```
 - **Opt in for live epochs:** enable `[capabilities.answer.preparation.answer_loop]`
   in `config.toml` (see [examples/config.toml](examples/config.toml)).
@@ -202,11 +207,12 @@ commits one winning answer for submission.
 
 | Question | Command |
 | --- | --- |
-| What is each lane doing? | `agmi status` |
-| Are local checks passing? | `agmi health` |
+| What is each lane doing? | `agmi status` (or `agmi status --watch`) |
+| Quick 1-screen health verdict? | `agmi health --summary` (or `agmi health`) |
 | Should I wait or intervene? | `agmi doctor` |
-| Which outcomes are marked unknown? | `agmi operations list --state unknown` |
-| What was recorded for an epoch? | `agmi epoch --work-epoch N` |
+| Triage or acknowledge old unknowns? | `agmi recover triage` / `agmi recover ack` |
+| What was recorded for an epoch? | `agmi epoch` (or `agmi epoch --work-epoch N`) |
+| Inspect or prune old managed releases? | `agmi releases list` / `agmi releases prune --keep 3 --dry-run` |
 | Preview AnswerLoop on a past answer? | `agmi simulate answer --operation ID` |
 
 - **Automation / Agents:** pass `--json` (schema `agmi.cli.v1`) and discover
@@ -224,15 +230,19 @@ commits one winning answer for submission.
 On a managed Linux installation:
 
 ```sh
-agmi update --check      # check for a newer release
-agmi update              # verify, convert journal if needed, restore prior state
-agmi update --migrate    # optional: stay stopped and boot-disabled for maintenance
+agmi update --check              # check for a newer release
+agmi update --drain-seconds 600  # wait for active AnswerLoop runs, then upgrade
+agmi update                      # verify, convert journal if needed, restore prior state
+agmi update --migrate            # optional: stay stopped and boot-disabled for maintenance
 ```
 
+- **Drain-safe & rollback-safe `v0.4.0 <-> v0.4.1`:** `v0.4.1` stays on journal
+  format 5 with zero schema migration; `--drain-seconds` waits for active
+  AnswerLoop runs to finish cleanly before restarting the controller.
 - **Plain `agmi update` handles journal upgrades** (e.g., v0.3.2 format 4 ->
-  v0.4.0 format 5): it stops cleanly, runs a policy-preserving conversion, and
-  restores your prior service, timer, boot, and pause intent. Ordinary upgrades
-  do not need `--migrate`.
+  format 5): it stops cleanly, runs a policy-preserving conversion, and restores
+  your prior service, timer, boot, and pause intent. Ordinary upgrades do not
+  need `--migrate`.
 - **Roll-forward only:** converting to journal format 5 cannot downgrade back to
   an older journal format.
 - **Preserved:** account, credentials, config, guidance, and history.
