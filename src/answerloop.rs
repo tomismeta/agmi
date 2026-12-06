@@ -297,7 +297,7 @@ impl AnswerNaturalnessReport {
         }
         if self.crammed_all_words_single_sentence {
             out.push(
-                "Avoid cramming every required word into one sentence while leaving other sentences unrelated; distribute required concepts naturally across the explanation.".to_owned(),
+                "All required words sit in one sentence; keep them together only if they are genuine features of one domain (not an unrelated list), otherwise weave them smoothly across the explanation.".to_owned(),
             );
         }
         if self.high_history_overlap {
