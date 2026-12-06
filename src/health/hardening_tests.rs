@@ -511,78 +511,96 @@ fn health_intervention_vocabulary_matches_shared_updater_allowlist() {
 
 #[test]
 fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_identity() {
-    let at = 20_000_i64;
-    // 1. Fresh judge `assessment_pending` hydration exits 3 (managed wait); expired exits 1.
-    let mut judge_pending = json!({
-        "checked_at": at,
-        "healthy": false,
-        "hosted_identity_verified": true,
-        "issues": ["work_evidence_unavailable"],
-        "thresholds": {"stale_seconds": 180, "lanes": {"judge": {"stale_seconds": 180}}},
-        "intervention": {"unattended": true, "controller": {"ready": true}},
-        "components": {
-            "controller": {"state": "ok"},
-            "answer": {"state": "ok", "mode": "active"},
-            "mine": {"state": "disabled", "mode": "off"},
-            "judge": {"state": "unknown", "mode": "active", "reasons": ["work_evidence_unavailable"]}
-        },
-        "work": {
-            "judge": {
-                "assessment": {
-                    "assessment_reason": "assessment_pending",
-                    "observed_at": at - 25,
-                    "valid_until": at + 90
-                },
-                "intervention": {
-                    "status": "undetermined",
-                    "reason": "work_evidence_unavailable",
-                    "next_at": null
-                }
-            }
-        }
+    let at = 10_000_i64;
+    // 1. Real `health::evaluate` end-to-end: fresh judge `assessment_pending` exits 3
+    //    (even though `intervention.unattended` reduces to null); expired `valid_until` exits 1.
+    let (config, options, mut status) = super::tests::fixture();
+    status["work"]["judge"]["assessment"] = json!({
+        "observed_at": at - 25,
+        "valid_until": at + 90,
+        "observed_opportunities": 1,
+        "completeness": "complete",
+        "locally_judgeable": null,
+        "assessment_reason": "assessment_pending"
     });
-    assert!(managed_health_wait(&judge_pending));
-    let summary_pending = summary_report(&judge_pending);
+    let report = evaluate(&config, options, &status, at);
+    assert_eq!(report["healthy"], false, "{report}");
     assert_eq!(
-        summary_pending["participation"]["status"],
+        report["intervention"]["unattended"],
+        Value::Null,
+        "{report}"
+    );
+    assert!(
+        managed_health_wait(&report),
+        "fresh real-evaluate judge assessment_pending must exit 3: {report}"
+    );
+    assert_eq!(
+        summary_report(&report)["participation"]["status"],
         "degraded_waiting_automatically"
     );
-    judge_pending["work"]["judge"]["assessment"]["valid_until"] = json!(at - 1);
+    status["work"]["judge"]["assessment"]["valid_until"] = json!(at - 1);
+    let expired = evaluate(&config, options, &status, at);
     assert!(
-        !managed_health_wait(&judge_pending),
-        "expired assessment_pending must exit 1"
+        !managed_health_wait(&expired),
+        "expired assessment_pending must exit 1: {expired}"
     );
 
-    // 2. Transient `hosted_identity_unavailable` (no rejection, recent last_verified_at, retry scheduled)
-    //    aligns managed_health_wait and summary_report; rejection or stale verification exits 1.
-    let mut id_wait = json!({
-        "checked_at": at,
-        "healthy": false,
-        "hosted_identity_verified": null,
-        "hosted_identity": {
-            "status": "unavailable",
-            "rejection": null,
-            "last_verified_at": at - 600
-        },
-        "issues": ["hosted_identity_unavailable"],
-        "thresholds": {"stale_seconds": 180},
-        "intervention": {"unattended": true, "controller": {"ready": true}, "next_at": at + 60},
-        "components": {
-            "controller": {"state": "ok"},
-            "api": {"identity": {"state": "degraded", "retry_at": at + 60}},
-            "answer": {"state": "ok", "mode": "active"},
-            "judge": {"state": "disabled", "mode": "off"},
-            "mine": {"state": "disabled", "mode": "off"}
-        }
+    // 2. Real `health::evaluate` end-to-end: transient 503 on `/identity` (no rejection,
+    //    recent last_verified_at, bounded identity read retry_at) exits 3 and projects
+    //    `degraded_waiting_automatically`; rejection, stale verification, or stale controller exits 1.
+    let (config2, options2, mut id_status) = super::tests::fixture();
+    id_status["hosted_identity"] = json!({
+        "status": "unavailable",
+        "observed_at": at - 5,
+        "last_verified_at": at - 600,
+        "rejection": null,
+        "legacy_failure": false
     });
-    assert!(managed_health_wait(&id_wait));
+    id_status["reads"].as_array_mut().unwrap().push(json!({
+        "owner": "account",
+        "purpose": "identity",
+        "resource": "identity",
+        "state": "idle",
+        "last_success_at": at - 600,
+        "last_failure_at": at - 5,
+        "failures": 2,
+        "failure_category": "server_error",
+        "status": 503,
+        "next_at": at + 60
+    }));
+    let id_report = evaluate(&config2, options2, &id_status, at);
+    assert_eq!(id_report["healthy"], false, "{id_report}");
     assert_eq!(
-        summary_report(&id_wait)["participation"]["status"],
+        id_report["components"]["controller"]["state"], "unknown",
+        "{id_report}"
+    );
+    assert!(
+        managed_health_wait(&id_report),
+        "transient real-evaluate hosted_identity_unavailable must exit 3: {id_report}"
+    );
+    assert_eq!(
+        summary_report(&id_report)["participation"]["status"],
         "degraded_waiting_automatically"
     );
-    let mut id_rejected = id_wait.clone();
+
+    let mut id_rejected = id_status.clone();
     id_rejected["hosted_identity"]["rejection"] = json!("authentication_failed");
-    assert!(!managed_health_wait(&id_rejected));
-    id_wait["hosted_identity"]["last_verified_at"] = json!(at - 90_000);
-    assert!(!managed_health_wait(&id_wait));
+    assert!(!managed_health_wait(&evaluate(
+        &config2,
+        options2,
+        &id_rejected,
+        at
+    )));
+
+    let mut id_stale_ctrl = id_status.clone();
+    id_stale_ctrl["effective_runtime"]["observed_at"] = json!(at - 5_000);
+    assert!(
+        !managed_health_wait(&evaluate(&config2, options2, &id_stale_ctrl, at)),
+        "stale controller must never be masked by transient identity wait"
+    );
+
+    id_status["hosted_identity"]["last_verified_at"] = json!(at - 90_000);
+    assert!(!managed_health_wait(&evaluate(
+        &config2, options2, &id_status, at
+    )));
 }

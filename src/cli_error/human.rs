@@ -271,7 +271,9 @@ fn is_automatic_upstream_wait(data: &Value) -> bool {
         .as_str()
         .unwrap_or("unknown");
     let ctrl_state = data["controller"]["state"].as_str().unwrap_or("unknown");
-    ctrl_comp == "ok"
+    let ctrl_ok = ctrl_comp == "ok"
+        || (ctrl_comp == "unknown" && data["participation"]["hosted_identity"] == "unavailable");
+    ctrl_ok
         && ctrl_state != "stopped"
         && data["controller"]["reload_blocked"] != true
         && data["participation"]["status"] == "degraded_waiting_automatically"
@@ -321,12 +323,7 @@ fn summary_binding_axis(data: &Value, ui: &Ui) -> String {
             .as_str()
             .unwrap_or("unknown");
         let ctrl_state = data["controller"]["state"].as_str().unwrap_or("unknown");
-        if ctrl_comp != "ok"
-            || ctrl_state == "stopped"
-            || data["controller"]["reload_blocked"] == true
-        {
-            "Local fault · operator action required".to_owned()
-        } else if is_automatic_upstream_wait(data) {
+        if is_automatic_upstream_wait(data) {
             match summary_wait_deadline(data, ui) {
                 Some(ts) => format!(
                     "Upstream wait · next {} · no operator action",
@@ -334,6 +331,11 @@ fn summary_binding_axis(data: &Value, ui: &Ui) -> String {
                 ),
                 None => "Upstream wait · automatic recovery · no operator action".to_owned(),
             }
+        } else if ctrl_comp != "ok"
+            || ctrl_state == "stopped"
+            || data["controller"]["reload_blocked"] == true
+        {
+            "Local fault · operator action required".to_owned()
         } else {
             "Local/lane blocker · operator action required".to_owned()
         }
@@ -826,12 +828,10 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     if let Some(next_before) = data["next_before"].as_i64() {
         let _ = writeln!(out, "Next page: --before {next_before}");
     }
-    if data["close_epoch"].is_null()
-        && let Some(work_ep) = data["work_epoch"].as_u64()
-    {
+    if data["close_epoch"].is_null() && data["work_epoch"].as_u64().is_some() {
         let _ = writeln!(
             out,
-            "Hint: run 'agmi epoch --close-epoch {work_ep} --refresh' to check public close-report settlement."
+            "Hint: re-run with --close-epoch <published-close> --refresh to check public close-report settlement."
         );
     }
     let _ = writeln!(
@@ -916,6 +916,10 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     let jobs = bg.iter().filter(|r| r["purpose"] == "job").count();
     let receipts = bg.len().saturating_sub(jobs);
     let http_404 = bg.iter().filter(|r| r["status"] == 404).count();
+    let any_due_now = bg
+        .iter()
+        .filter_map(|r| r["next_at"].as_i64())
+        .any(|ts| ts > 0 && ts <= ui.now_unix);
     let earliest_next = bg
         .iter()
         .filter_map(|r| r["next_at"].as_i64())
@@ -934,7 +938,9 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     if let Some((f, op)) = worst {
         let _ = write!(summary, " · max_failures={f} on op #{op}");
     }
-    if let Some(ts) = earliest_next {
+    if any_due_now {
+        let _ = write!(summary, " · next due now");
+    } else if let Some(ts) = earliest_next {
         let _ = write!(summary, " · next {}", ui.format_ts(ts));
     }
     let _ = writeln!(out, "{summary})");
@@ -950,7 +956,7 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
         out,
         "  {}",
         ui.dim(&format!(
-            "Run 'agmi reads --all' to list all {} background operation reads.",
+            "Re-run with --all to list all {} background operation reads.",
             bg.len()
         ))
     );
@@ -1403,7 +1409,6 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         "current_unbound",
         "current_model_unknown",
         "historical_unbound_unacknowledged",
-        "historical_model_unknown",
     ]
     .iter()
     .map(|k| data["buckets"][*k]["count"].as_u64().unwrap_or(0))

@@ -2215,13 +2215,14 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .expect("decay binding expected");
     assert_eq!(cadence_no_2xx, 86_400);
 
-    // With a recent same-origin 2xx identity read within 24h, >= 14d engages 7d (604_800s).
+    // With a recent same-origin 2xx (`last_http_success_at` within 24h, even if a later read got 503),
+    // >= 14d engages 7d (604_800s).
     store
         .db
         .execute(
-            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
-             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,200,0,0,0)",
-            [at - 30],
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,1,0,?1,?1,?2,?2,503,0,0,0)",
+            params![at - 10, at - 30],
         )
         .unwrap();
     let (_, cadence_with_2xx) = store

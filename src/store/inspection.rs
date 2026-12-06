@@ -222,10 +222,9 @@ impl Store {
                     WHERE retired=0
                       AND ((owner='account' AND purpose='identity')
                            OR (owner IN ('answer','judge','mine') AND purpose='discovery'))
-                      AND status BETWEEN 200 AND 299
-                      AND last_success_at IS NOT NULL
-                      AND last_success_at <= ?1
-                      AND (?1 - last_success_at) <= 86400
+                      AND last_http_success_at IS NOT NULL
+                      AND last_http_success_at <= ?1
+                      AND (?1 - last_http_success_at) <= 86400
                 )",
                 [at],
                 |r| r.get::<_, bool>(0),

@@ -870,10 +870,7 @@ pub fn managed_health_wait(report: &Value) -> bool {
         .filter(|&s| s > 0)
         .unwrap_or(Options::default().stale_seconds as i64);
     let identity_api = &report["components"]["api"]["identity"];
-    let identity_retry = identity_api["retry_at"]
-        .as_i64()
-        .or_else(|| report["intervention"]["next_at"].as_i64())
-        .filter(|&next| next > at);
+    let identity_retry = identity_api["retry_at"].as_i64().filter(|&next| next > at);
     let transient_identity_wait = report["hosted_identity"]["status"] == "unavailable"
         && report["hosted_identity"]["rejection"].is_null()
         && report["hosted_identity"]["last_verified_at"]
@@ -881,9 +878,52 @@ pub fn managed_health_wait(report: &Value) -> bool {
             .is_some_and(|ts| ts <= at && at.saturating_sub(ts) <= 86_400)
         && identity_api["state"] == "degraded"
         && identity_retry.is_some_and(|next| next.saturating_sub(at) <= stale_limit.max(60));
-    if report["intervention"]["unattended"] != true
+    let ctrl_only_identity_unavailable = report["components"]["controller"]["state"] == "unknown"
+        && report["components"]["controller"]["reasons"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty() && r.iter().all(|c| c == "hosted_identity_unavailable"));
+    let controller_ok_for_wait = report["components"]["controller"]["state"] == "ok"
+        || (transient_identity_wait && ctrl_only_identity_unavailable);
+
+    let judge_stale_limit = report["thresholds"]["lanes"]["judge"]["stale_seconds"]
+        .as_i64()
+        .or_else(|| report["thresholds"]["stale_seconds"].as_i64())
+        .filter(|&s| s > 0)
+        .unwrap_or(Options::default().stale_seconds as i64);
+    let judge_comp = &report["components"]["judge"];
+    let judge_int = &report["work"]["judge"]["intervention"];
+    let judge_assessment = &report["work"]["judge"]["assessment"];
+    let in_flight_judge_assessment =
+        matches!(judge_comp["mode"].as_str(), Some("active" | "read_only"))
+            && judge_assessment["assessment_reason"] == "assessment_pending"
+            && judge_assessment["observed_at"]
+                .as_i64()
+                .is_some_and(|ts| ts <= at && at.saturating_sub(ts) <= judge_stale_limit.max(60))
+            && judge_assessment["valid_until"]
+                .as_i64()
+                .is_some_and(|until| until > at)
+            && judge_int["status"] == "undetermined"
+            && judge_int["reason"] == "work_evidence_unavailable"
+            && judge_comp["reasons"].as_array().is_some_and(|r| {
+                !r.is_empty() && r.iter().all(|c| c == "work_evidence_unavailable")
+            });
+    let judge_pending_unattended = in_flight_judge_assessment
+        && report["paused"] == false
+        && report["intervention"]["unattended"].is_null()
+        && report["intervention"]["owner"] == "judge"
+        && report["intervention"]["status"] == "undetermined";
+
+    let identity_pending_unattended = transient_identity_wait
+        && report["paused"] == false
+        && report["intervention"]["unattended"].is_null()
+        && report["intervention"]["status"] == "undetermined"
+        && report["intervention"]["reason"] == "hosted_identity_unavailable";
+
+    if (report["intervention"]["unattended"] != true
+        && !judge_pending_unattended
+        && !identity_pending_unattended)
         || report["intervention"]["controller"]["ready"] != true
-        || report["components"]["controller"]["state"] != "ok"
+        || !controller_ok_for_wait
         || (report["hosted_identity_verified"] != true && !transient_identity_wait)
     {
         return false;
@@ -918,6 +958,17 @@ pub fn managed_health_wait(report: &Value) -> bool {
         if reasons.is_empty() {
             return false;
         }
+        if transient_identity_wait
+            && !lane_blocked
+            && reasons.iter().all(|r| r == "hosted_identity_unavailable")
+            && intervention["reason"] == "hosted_identity_unavailable"
+            && matches!(
+                intervention["status"].as_str(),
+                Some("automatic_recovery" | "undetermined")
+            )
+        {
+            continue;
+        }
         // Use the failing lane's own stale threshold rather than the controller-wide max.
         let lane_stale_limit = report["thresholds"]["lanes"][lane]["stale_seconds"]
             .as_i64()
@@ -936,23 +987,12 @@ pub fn managed_health_wait(report: &Value) -> bool {
                 .is_none_or(intervention::is_discovery_dependency);
         let in_flight_next_obs = intervention["status"] == "automatic_recovery"
             && intervention["next_observation"]["status"] == "in_flight";
-        let judge_assessment = &report["work"]["judge"]["assessment"];
-        let in_flight_judge_assessment = lane == "judge"
-            && judge_assessment["assessment_reason"] == "assessment_pending"
-            && judge_assessment["observed_at"]
-                .as_i64()
-                .is_some_and(|ts| ts <= at && at.saturating_sub(ts) <= lane_stale_limit.max(60))
-            && judge_assessment["valid_until"]
-                .as_i64()
-                .is_some_and(|until| until > at)
-            && intervention["status"] == "undetermined"
-            && intervention["reason"] == "work_evidence_unavailable"
-            && reasons.iter().all(|r| r == "work_evidence_unavailable");
+        let is_judge_pending = lane == "judge" && in_flight_judge_assessment;
         if !matches!(component["mode"].as_str(), Some("active" | "read_only")) {
             return false;
         }
         if !in_flight_discovery
-            && !in_flight_judge_assessment
+            && !is_judge_pending
             && (intervention["status"] != "automatic_recovery"
                 || (next.is_none() && !in_flight_next_obs))
         {
@@ -991,17 +1031,16 @@ pub fn managed_health_wait(report: &Value) -> bool {
                     && at.saturating_sub(ts) as u64
                         <= (lane_stale_limit.max(60) as u64).saturating_mul(2)
             });
-        let within_next_window =
-            if in_flight_discovery || in_flight_next_obs || in_flight_judge_assessment {
-                true
-            } else {
-                next.is_some_and(|next_at| next_at.saturating_sub(at) <= lane_stale_limit.max(60))
-            };
+        let within_next_window = if in_flight_discovery || in_flight_next_obs || is_judge_pending {
+            true
+        } else {
+            next.is_some_and(|next_at| next_at.saturating_sub(at) <= lane_stale_limit.max(60))
+        };
         let is_transient_upstream_wait = !is_strict_blocked_wait
             && bounded_outage_age
             && within_next_window
             && (in_flight_discovery
-                || in_flight_judge_assessment
+                || is_judge_pending
                 || (matches!(
                     intervention["reason"].as_str(),
                     Some("read_backoff" | "shared_server_restriction")
@@ -1010,7 +1049,7 @@ pub fn managed_health_wait(report: &Value) -> bool {
                     Some("observe_challenge" | "observe_assignments" | "await_retry_eligibility")
                 )))
             && (matches!(component["state"].as_str(), Some("degraded" | "blocked"))
-                || (in_flight_judge_assessment && component["state"] == "unknown"))
+                || (is_judge_pending && component["state"] == "unknown"))
             && reasons.iter().all(|reason| {
                 matches!(
                     reason.as_str(),

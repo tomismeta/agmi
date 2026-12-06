@@ -1550,12 +1550,19 @@ fn dirty_state_operator_ux_contracts() {
         "{compact_reads}"
     );
     assert!(
-        compact_reads.contains("agmi reads --all"),
+        compact_reads.contains("Re-run with --all"),
         "{compact_reads}"
     );
     assert!(
         compact_reads.contains("op #104"),
         "non-404 failing row stays visible:\n{compact_reads}"
+    );
+    let mut due_reads_data = reads_data.clone();
+    due_reads_data["reads"][1]["next_at"] = json!(1_699_999_900);
+    let due_compact_reads = render_human("reads", &due_reads_data, &wave2_ui);
+    assert!(
+        due_compact_reads.contains("next due now"),
+        "expired positive floor must report due now:\n{due_compact_reads}"
     );
     let expanded_reads = render_human("reads_all", &reads_data, &wave2_ui);
     assert!(
@@ -1579,7 +1586,7 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_ep}"
     );
     assert!(
-        rendered_ep.contains("--close-epoch 169 --refresh"),
+        rendered_ep.contains("--close-epoch <published-close> --refresh"),
         "{rendered_ep}"
     );
 
@@ -1590,18 +1597,19 @@ fn dirty_state_operator_ux_contracts() {
     assert!(rendered_logs.contains("#1936"), "{rendered_logs}");
 
     let triage_data = json!({
-        "total_unresolved": 5,
+        "total_unresolved": 6,
         "latest_observed_epoch": 169,
         "filters": {},
         "buckets": {
             "current_bound": {"count": 1},
             "historical_bound": {"count": 2},
-            "historical_unbound_acknowledged": {"count": 2}
+            "historical_unbound_acknowledged": {"count": 2},
+            "historical_model_unknown": {"count": 1}
         }
     });
     let rendered_triage = render_human("recovery_triage", &triage_data, &wave2_ui);
     assert!(
-        rendered_triage.contains("actionable=1 · retained=4 · total_unresolved=5"),
+        rendered_triage.contains("actionable=1 · retained=5 · total_unresolved=6"),
         "{rendered_triage}"
     );
 }
