@@ -41,19 +41,20 @@ agmi --json guidance set --kind answer \
 
 Guidance commands read/write private UTF-8 content, not model instructions in argv. An unconfigured route can create its conventional guidance file; `missing` is a create-only revision token. Guidance updates reload without restarting. Do not forward private guidance or `recover inspect` output. Operation and grant lists expose sanitized, bounded pages; use `next_before` as the next `--before` cursor. No administration command above calls a model or submits MinePOA work.
 
-`reads` reports current identity, lane discovery, assignment and operation-binding read state without making requests. The view is bounded to 256 rows with `reads_truncated`; identity/discovery are prioritized, and retired binding history remains durable but is not presented as current. Local retry clocks, same-resource minima and `shared_not_before` remain distinct. `status.data.work` explains each lane's phase, canonical admission decision and next action; a deadline is not permission or a recovery promise. Heartbeat, useful progress and current-epoch answer evidence remain separate.
+`reads` reports current identity, lane discovery, assignment and operation-binding read state without making requests. The view is bounded to 256 rows with `reads_truncated`; identity/discovery are prioritized, and retired binding history remains durable but is not presented as current. Human output groups idle historical job/receipt reads by default (`--all` lists every row; `--json` always emits the complete bounded array). Local retry clocks, same-resource minima and `shared_not_before` remain distinct. `status.data.work` explains each lane's phase, canonical admission decision and next action; a deadline is not permission or a recovery promise. Heartbeat, useful progress and current-epoch answer evidence remain separate. `logs` prints operation-scoped events with `#<operation_id>` inline and preserves additive `operation_id` in JSON.
 
 For interrupted identity creation, inspect `identity status`. A complete retained success can provide `identity resume --confirm`, which validates and publishes only local files without the original registration options or network profile. Omit `--confirm` to inspect the plan. Missing/incomplete capture remains uncertain; resume never requests proof work or another registration.
 
 ## Epoch evidence
 
 ```sh
-agmi --json epoch --work-epoch "$WORK_EPOCH"
+agmi epoch
+agmi --json epoch --work-epoch "$WORK_EPOCH" # --epoch aliases --work-epoch
 agmi --json epoch --close-epoch "$CLOSE_EPOCH" --refresh
 agmi --json epoch --work-epoch "$WORK_EPOCH" --close-epoch "$CLOSE_EPOCH" --refresh --raw
 ```
 
-At least one selector is required; both are useful when older work settles at a later close. The default is local-only, with 50 rows; `--limit 1..100` and `next_before`/`--before` paginate selected operation history. Counts describe that page and its coverage, not an inferred complete account history. Passed, failed, expired, pending-as-of-close and unknown remain distinct; jury alignment is not proof a local grade transaction settled.
+Bare `agmi epoch` defaults to the latest local work epoch; passing both `--work-epoch` (or `--epoch`) and `--close-epoch` is useful when older work settles at a later close. The default is local-only, with 50 rows; `--limit 1..100` and `next_before`/`--before` paginate selected operation history. Counts describe that page and its coverage, not an inferred complete account history. Passed, failed, expired, pending-as-of-close and unknown remain distinct; jury alignment is not proof a local grade transaction settled.
 
 `--refresh` requires a close epoch and explicitly reads up to three bounded public reports without credentials, guidance or models. Unsupported/custom authorities refuse rather than query another network. Failed refreshes preserve each source's original last-good time and coverage and exit nonzero even when some positive evidence was retained. A local view may succeed with unknown outcomes. Reports never resolve journal uncertainty or authorize replay.
 

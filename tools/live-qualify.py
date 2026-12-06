@@ -60,8 +60,8 @@ def sample_worker_pids():
     return pids
 
 
-def sample_daemon_state():
-    """Read-only systemd + /proc sample of the live agmi.service daemon (if present)."""
+def sample_daemon_state(state_dir=None):
+    """Read-only systemd + /proc + WAL sample of the live agmi.service daemon (if present)."""
     env = dict(os.environ)
     if sys.platform.startswith("linux") and hasattr(os, "getuid"):
         env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -85,17 +85,33 @@ def sample_daemon_state():
         return None
     pid = int(kv.get("MainPID", "0") or "0")
     rss_kib = None
+    fd_count = None
     if pid > 0 and pathlib.Path(f"/proc/{pid}/status").exists():
         for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
             if line.startswith("VmRSS:"):
                 parts = line.split()
                 if len(parts) >= 2 and parts[1].isdigit():
                     rss_kib = int(parts[1])
+    if pid > 0 and pathlib.Path(f"/proc/{pid}/fd").is_dir():
+        try:
+            fd_count = len(list(pathlib.Path(f"/proc/{pid}/fd").iterdir()))
+        except OSError:
+            fd_count = None
+    wal_bytes = None
+    if state_dir:
+        wal_path = pathlib.Path(state_dir) / "state.sqlite3-wal"
+        if wal_path.exists():
+            try:
+                wal_bytes = wal_path.stat().st_size
+            except OSError:
+                wal_bytes = None
     return {
         "pid": pid,
         "n_restarts": int(kv.get("NRestarts", "0") or "0"),
         "memory_current_bytes": int(kv["MemoryCurrent"]) if kv.get("MemoryCurrent", "").isdigit() else None,
         "rss_kib": rss_kib,
+        "fd_count": fd_count,
+        "wal_bytes": wal_bytes,
     }
 
 
@@ -208,7 +224,11 @@ def main():
         sys.exit(1)
 
     # 3. Confirmed offline simulations with daemon resource & worker-cleanup bracketing.
-    daemon_before = sample_daemon_state()
+    state_dir = None
+    sp_proc = run_cmd(base + ["config", "state-path"], timeout=10)
+    if sp_proc.returncode == 0 and sp_proc.stdout.strip():
+        state_dir = sp_proc.stdout.strip()
+    daemon_before = sample_daemon_state(state_dir)
     workers_before = sample_worker_pids()
     select_executed = 0
     select_invalid = 0
@@ -275,9 +295,10 @@ def main():
             "calls_used": data.get("calls_used"),
             "duration_seconds": data.get("duration_seconds"),
             "execution_disposition": data.get("execution_disposition"),
+            "winner_naturalness": data.get("winner_naturalness"),
         })
 
-    daemon_after = sample_daemon_state()
+    daemon_after = sample_daemon_state(state_dir)
     surviving_workers = sorted(sample_worker_pids() - workers_before)
     if surviving_workers:
         hard_failures.append(f"surviving simulation worker PIDs after cleanup: {surviving_workers}")

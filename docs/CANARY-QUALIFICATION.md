@@ -44,5 +44,5 @@ Run on each canary (or via an isolated read-only session of the host's agent wit
 
 ## 5. Quiesced Production Rollback & Forward Drill
 After the soaked epoch settles, on one authorized canary at a time:
-1. Roll back to the verified prior stable release (`agmi update --rollback`), verifying `/proc/<MainPID>/exe`, `agmi.service` + `agmi-health.timer` intent, journal identity, retained unknowns, and unchanged dispatch counts against real candidate-written SQLite rows.
+1. Roll back to the verified prior stable release (`agmi update --release <prior-release-id>`), verifying `/proc/<MainPID>/exe`, `agmi.service` + `agmi-health.timer` intent, journal identity, retained unknowns, and unchanged dispatch counts against real candidate-written SQLite rows.
 2. Re-upgrade forward to the candidate release and verify the same invariants.
