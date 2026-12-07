@@ -12,6 +12,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -258,7 +259,8 @@ def discover_omp_capabilities(omp: Path, scratch: Path) -> tuple[str, bool]:
     """Query `GET /v1/pi/models` once to discover a built-in non-chat model and
     whether this omp version flags unverified custom openai-completions reasoning
     models with `thinking.dialectUnverified = true` (introduced in omp 19.4+)."""
-    agent = scratch / "discover-agent"
+    probe_root = scratch / "discover"
+    agent = probe_root / "agent"
     agent.mkdir(parents=True, exist_ok=True)
     probe_cfg = {
         "providers": {
@@ -284,7 +286,7 @@ def discover_omp_capabilities(omp: Path, scratch: Path) -> tuple[str, bool]:
     proc = subprocess.Popen(
         [str(omp), "auth-gateway", "stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={"PATH": os.defpath, "HOME": str(scratch), "PI_CODING_AGENT_DIR": str(agent)},
+        env={"PATH": os.defpath, "HOME": str(probe_root), "PI_CODING_AGENT_DIR": str(agent)},
     )
     try:
         ready = json.loads(proc.stdout.readline().decode())
@@ -308,6 +310,7 @@ def discover_omp_capabilities(omp: Path, scratch: Path) -> tuple[str, bool]:
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)
+        shutil.rmtree(probe_root, ignore_errors=True)
 
 
 def run_case(agmi, omp, root, case, code, execution, outcome, *,
@@ -619,6 +622,7 @@ def run_case(agmi, omp, root, case, code, execution, outcome, *,
         provider.shutdown()
         provider.server_close()
         thread.join(timeout=5)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def run_broker_account_pool_case(agmi: Path, omp: Path, root: Path):
@@ -794,6 +798,7 @@ def run_broker_account_pool_case(agmi: Path, omp: Path, root: Path):
         provider.server_close()
         broker_thread.join(timeout=5)
         prov_thread.join(timeout=5)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def main():

@@ -104,7 +104,7 @@ jobs:
             --cpus=2 \
             --ulimit nofile=1024:1024 \
             --env HOME=/home/agmi-canary \
-            --tmpfs /tmp:exec,nosuid,nodev,mode=1777,size=1g \
+            --tmpfs /tmp:exec,nosuid,nodev,mode=1777,size=2g \
             --tmpfs /home/agmi-canary:rw,exec,nosuid,nodev,uid=17321,gid=17321,mode=0700,size=1g \
             -v "$PWD/target/debug/agmi:/input/agmi:ro" \
             -v "$PWD/tests:/tests:ro" \
