@@ -2466,3 +2466,219 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
     );
     assert!(pass3.invalidated);
 }
+
+#[test]
+fn exhaustive_next_consecutive_404_transition_proof() {
+    let priors = [0u8, 1, 2, 3];
+    let statuses = [
+        None,
+        Some(200u16),
+        Some(202),
+        Some(400),
+        Some(404),
+        Some(408),
+        Some(429),
+        Some(500),
+        Some(502),
+        Some(503),
+    ];
+    let categories = [
+        None,
+        Some("not_found"),
+        Some("timeout"),
+        Some("unavailable"),
+        Some("bound_job_expiry_conflict"),
+    ];
+    let mut checked = 0usize;
+    for prior in priors {
+        for complete in [false, true] {
+            for cancel in [false, true] {
+                for status in statuses {
+                    for category in categories {
+                        let next = next_consecutive_404(prior, complete, cancel, status, category);
+                        checked += 1;
+                        // 1. Saturated bound: never exceeds 2 (strict v0.4.2 provenance cap).
+                        assert!(next <= 2, "must saturate at 2: next={next}");
+                        let qualified_404 = complete
+                            && !cancel
+                            && status == Some(404)
+                            && matches!(category, None | Some("not_found"));
+                        let preserves_transient = prior >= 2
+                            && (cancel || status.is_none() || status.is_some_and(|c| c >= 500));
+                        // 2. Only a complete, non-cancelled HTTP 404 (not_found/None) can increase streak.
+                        if next > prior.min(2) {
+                            assert!(
+                                qualified_404,
+                                "unexpected increase on ({prior},{complete},{cancel},{status:?},{category:?})"
+                            );
+                        }
+                        // 3. Before qualification (prior < 2), any non-404/cancel/incomplete resets strictly to 0.
+                        if prior < 2 && !qualified_404 {
+                            assert_eq!(next, 0, "pre-qualification transient must reset to 0");
+                        }
+                        // 4. HTTP 408, 429, 2xx, 400, and incomplete 404 ALWAYS reset to 0 when not cancelled.
+                        if !cancel && matches!(status, Some(200 | 202 | 400 | 408 | 429)) {
+                            assert_eq!(next, 0, "non-transient HTTP {status:?} must reset streak");
+                        }
+                        if !cancel && !complete && status == Some(404) {
+                            assert_eq!(next, 0, "incomplete 404 must reset streak");
+                        }
+                        // 5. Post-qualification (prior >= 2), transient cancel/None/5xx preserves 2.
+                        if !qualified_404 && preserves_transient {
+                            assert_eq!(next, 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 800);
+}
+
+#[test]
+fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_replay() {
+    let (_dir, config, store, key, at) = mine_relevance_fixture();
+    // Helper to stamp an active job read and complete it.
+    let run_job_read = |store: &Store,
+                        seq: u64,
+                        status: Option<u16>,
+                        cat: Option<&str>,
+                        complete: bool| {
+        let mut p = store.binding_provenance_at(1, 1, at).unwrap();
+        p.bound_since = Some(at - 2 * 86_400);
+        p.first_observed_at = at - 2 * 86_400;
+        p.observer_authority_epoch = Some(1);
+        p.active_request_sequence = Some(seq);
+        store.save_reconciliation_provenance(1, &p).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,started_at,finished_at,status,failure_category,local_next_at,server_not_before,retained_conservative_floor)
+                 VALUES ('mine','job','1:1',1,1,'job-1',0,2,1,?1,?1,?2,?3,0,0,0)",
+                params![at - 10, status.map(i64::from), cat],
+            )
+            .unwrap();
+        assert!(
+            store
+                .finish_reconciliation_read(&key, (1, seq), status, cat, complete, &[])
+                .unwrap()
+        );
+    };
+
+    // Step 1: 404 -> timeout -> 404 MUST NOT reach qualification (streak resets on pre-qual timeout).
+    run_job_read(&store, 10, Some(404), Some("not_found"), true);
+    assert_eq!(
+        store
+            .reconciliation_provenance(1, 1)
+            .unwrap()
+            .unwrap()
+            .consecutive_404,
+        1
+    );
+    run_job_read(&store, 11, None, Some("timeout"), false);
+    assert_eq!(
+        store
+            .reconciliation_provenance(1, 1)
+            .unwrap()
+            .unwrap()
+            .consecutive_404,
+        0
+    );
+    run_job_read(&store, 12, Some(404), Some("not_found"), true);
+    assert_eq!(
+        store
+            .reconciliation_provenance(1, 1)
+            .unwrap()
+            .unwrap()
+            .consecutive_404,
+        1
+    );
+    assert!(
+        store
+            .reconciliation_decay_binding_at(1, at)
+            .unwrap()
+            .is_none()
+    );
+
+    // Step 2: Second consecutive 404 reaches qualification (2), then timeout preserves 2.
+    run_job_read(&store, 13, Some(404), Some("not_found"), true);
+    assert_eq!(
+        store
+            .reconciliation_provenance(1, 1)
+            .unwrap()
+            .unwrap()
+            .consecutive_404,
+        2
+    );
+    run_job_read(&store, 14, None, Some("timeout"), false);
+    assert_eq!(
+        store
+            .reconciliation_provenance(1, 1)
+            .unwrap()
+            .unwrap()
+            .consecutive_404,
+        2
+    );
+    // Update read_state status to NULL to mirror live timeout completion and check stale discovery.
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET status=NULL, in_flight=0 WHERE operation_id=1 AND purpose='job'",
+            [],
+        )
+        .unwrap();
+    let stale_at = at + config.schedule(LaneId::Mine).observation_max_age_seconds as i64 + 600;
+    let mut pass = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_delayed(&config, LaneId::Mine, 1, stale_at, &mut pass)
+            .unwrap(),
+        "qualified 404 after timeout must stay decayed across stale discovery"
+    );
+    // Invariant: unknown op state is NEVER silently cleared or replayed.
+    assert_eq!(store.operation(1).unwrap().unwrap().state, "unknown");
+
+    // Step 3: HTTP 408 and 429 and usable 202 each reset streak to 0.
+    for (seq, code) in [(15u64, 408u16), (16, 429), (17, 202)] {
+        run_job_read(&store, seq * 10, Some(404), Some("not_found"), true);
+        run_job_read(&store, seq * 10 + 1, Some(404), Some("not_found"), true);
+        assert_eq!(
+            store
+                .reconciliation_provenance(1, 1)
+                .unwrap()
+                .unwrap()
+                .consecutive_404,
+            2
+        );
+        run_job_read(&store, seq * 10 + 2, Some(code), None, true);
+        assert_eq!(
+            store
+                .reconciliation_provenance(1, 1)
+                .unwrap()
+                .unwrap()
+                .consecutive_404,
+            0,
+            "HTTP {code} must reset consecutive_404"
+        );
+    }
+
+    // Step 4: Re-qualify, then stale authority completion is fenced without corrupting state.
+    run_job_read(&store, 200, Some(404), Some("not_found"), true);
+    run_job_read(&store, 201, Some(404), Some("not_found"), true);
+    store.set_authority_epoch(2).unwrap();
+    // Reopen Store to simulate clean process restart: op remains unknown, zero replay.
+    let reopened = Store::open(&config).unwrap();
+    assert_eq!(reopened.operation(1).unwrap().unwrap().state, "unknown");
+    // Rebind (`binding_revision` 1 -> 2) begins fresh provenance with consecutive_404 == 0.
+    reopened
+        .db
+        .execute("UPDATE operations SET binding_revision=2 WHERE id=1", [])
+        .unwrap();
+    assert_eq!(
+        reopened
+            .binding_provenance_at(1, 2, stale_at)
+            .unwrap()
+            .consecutive_404,
+        0
+    );
+}

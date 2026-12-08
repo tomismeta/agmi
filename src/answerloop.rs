@@ -2025,4 +2025,114 @@ mod tests {
         assert!(formatted.contains("Candidate B"));
         assert!(formatted.ends_with("..."));
     }
+
+    #[test]
+    fn exhaustive_resolve_verdict_symmetry_rule_precedence_and_strict_upgrade_proof() {
+        let orders = [
+            PresentationOrder::IncumbentFirst,
+            PresentationOrder::ChallengerFirst,
+        ];
+        let choices = [SelectChoice::A, SelectChoice::B, SelectChoice::Tie];
+        let reasons = [
+            SelectReasonCode::StrongerMechanism,
+            SelectReasonCode::TieEquivalent,
+        ];
+        let mut checked = 0usize;
+        for order in orders {
+            for preserves_a in [false, true] {
+                for preserves_b in [false, true] {
+                    for grade_a in 0u8..=3 {
+                        for grade_b in 0u8..=3 {
+                            for choice in choices {
+                                for reason_code in reasons {
+                                    for strict_upgrade in [false, true] {
+                                        checked += 1;
+                                        let verdict = SelectVerdict {
+                                            choice,
+                                            reason_code,
+                                            grade_a,
+                                            grade_b,
+                                            preserves_rules_a: preserves_a,
+                                            preserves_rules_b: preserves_b,
+                                        };
+                                        let (dec, rsn) =
+                                            order.resolve_verdict(verdict, strict_upgrade);
+
+                                        // 1. Exact A/B permutation symmetry: swapping A<->B and flipping order
+                                        //    must produce the exact same decision and reason.
+                                        let swapped_order = match order {
+                                            PresentationOrder::IncumbentFirst => {
+                                                PresentationOrder::ChallengerFirst
+                                            }
+                                            PresentationOrder::ChallengerFirst => {
+                                                PresentationOrder::IncumbentFirst
+                                            }
+                                        };
+                                        let swapped_choice = match choice {
+                                            SelectChoice::A => SelectChoice::B,
+                                            SelectChoice::B => SelectChoice::A,
+                                            SelectChoice::Tie => SelectChoice::Tie,
+                                        };
+                                        let swapped_verdict = SelectVerdict {
+                                            choice: swapped_choice,
+                                            reason_code,
+                                            grade_a: grade_b,
+                                            grade_b: grade_a,
+                                            preserves_rules_a: preserves_b,
+                                            preserves_rules_b: preserves_a,
+                                        };
+                                        assert_eq!(
+                                            (dec, rsn),
+                                            swapped_order
+                                                .resolve_verdict(swapped_verdict, strict_upgrade),
+                                            "permutation symmetry violated"
+                                        );
+
+                                        // 2. Rule preservation precedence: rule-violating candidate NEVER wins or stays incumbent.
+                                        let (inc_ok, ch_ok, inc_g, ch_g) = match order {
+                                            PresentationOrder::IncumbentFirst => {
+                                                (preserves_a, preserves_b, grade_a, grade_b)
+                                            }
+                                            PresentationOrder::ChallengerFirst => {
+                                                (preserves_b, preserves_a, grade_b, grade_a)
+                                            }
+                                        };
+                                        if !ch_ok {
+                                            assert_ne!(
+                                                dec,
+                                                SlotDecision::PromoteChallenger,
+                                                "rule-violating challenger must never promote"
+                                            );
+                                        }
+                                        if !inc_ok {
+                                            assert_ne!(
+                                                dec,
+                                                SlotDecision::KeepIncumbent,
+                                                "rule-violating incumbent must never be kept"
+                                            );
+                                        }
+
+                                        // 3. Strict upgrade invariant (Sharpen): when both preserve rules and
+                                        //    strict_upgrade is required, challenger promotes only on ch_g > inc_g
+                                        //    or at the grade-3 ceiling (3 == 3).
+                                        if strict_upgrade
+                                            && inc_ok
+                                            && ch_ok
+                                            && dec == SlotDecision::PromoteChallenger
+                                        {
+                                            assert!(
+                                                ch_g > inc_g || (inc_g == 3 && ch_g == 3),
+                                                "strict upgrade violated: inc={inc_g} ch={ch_g}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 1536);
+    }
 }
