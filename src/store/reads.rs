@@ -145,6 +145,26 @@ fn reconciliation_select_sql() -> String {
     )
 }
 
+/// Pure transition function for `ReconciliationProvenance::consecutive_404` on
+/// job-phase read completion. Once qualified (`prior >= 2`), transient cancellations,
+/// transport timeouts (`status == None`), and 5xx preserve the streak without
+/// fabricating new 404 evidence; HTTP 408/429/2xx/incomplete responses reset to 0.
+pub(super) fn next_consecutive_404(
+    prior: u8,
+    complete: bool,
+    cancel: bool,
+    status: Option<u16>,
+    category: Option<&str>,
+) -> u8 {
+    if complete && !cancel && status == Some(404) && matches!(category, None | Some("not_found")) {
+        prior.saturating_add(1).min(2)
+    } else if prior >= 2 && (cancel || status.is_none() || status.is_some_and(|code| code >= 500)) {
+        prior.min(2)
+    } else {
+        0
+    }
+}
+
 impl Store {
     pub(crate) fn operation_read_key(op: &Operation) -> Option<ReadKey> {
         let phase = if op.txid.is_some() {
@@ -498,19 +518,8 @@ impl Store {
         } = completion.unwrap_or_default();
         // Receipt flights share only the attempt fence, never job-missing evidence.
         if *phase == ReadPhase::Job {
-            p.consecutive_404 = if complete
-                && !cancel
-                && status == Some(404)
-                && matches!(category, None | Some("not_found"))
-            {
-                p.consecutive_404.saturating_add(1).min(2)
-            } else if p.consecutive_404 >= 2
-                && (cancel || status.is_none() || status.is_some_and(|code| code >= 500))
-            {
-                p.consecutive_404
-            } else {
-                0
-            };
+            p.consecutive_404 =
+                next_consecutive_404(p.consecutive_404, complete, cancel, status, category);
             p.last_result_at = Some(now());
             p.last_status = status;
             if complete
@@ -1263,7 +1272,7 @@ impl Store {
             }
         } else {
             let context = self.remote_observation_context(config, lane, at, true)?;
-            if !context.decay_current_at(config, at) {
+            if !context.has_decay_provenance() || at < context.context_at() {
                 pass.invalidated = true;
                 return Ok(false);
             }
@@ -1275,14 +1284,17 @@ impl Store {
             });
         }
         let cached = pass.lanes[index].as_mut().expect("initialized lane");
-        if !cached.context.decay_current_at(config, at) {
+        if !cached.context.has_decay_provenance() || at < cached.context.context_at() {
             pass.invalidated = true;
             return Ok(false);
         }
         // Admission may reopen when a scalar floor expires; never reuse its
         // previous answer as a source/relevance predicate.
         cached.context.set_admission_open(true);
-        if !self.reconciliation_decay_relevant(id, &cached.context)? {
+        if !self.reconciliation_decay_relevant_at(config, id, &cached.context, at)? {
+            if !cached.context.decay_current_at(config, at) {
+                pass.invalidated = true;
+            }
             return Ok(false);
         }
         if cached.totals.is_none() {

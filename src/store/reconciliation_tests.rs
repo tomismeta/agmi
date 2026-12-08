@@ -1353,13 +1353,15 @@ fn historical_missing_decay_is_revision_aged_dynamic_and_never_a_persisted_floor
         Some(true)
     );
     assert_eq!(
-        store.reconciliation_decay_at(1, &context, at).unwrap(),
+        store
+            .reconciliation_decay_at(&config, 1, &context, at)
+            .unwrap(),
         None
     );
     p.bound_since = Some(at - 86_400);
     store.save_reconciliation_provenance(1, &p).unwrap();
     let (due, cadence) = store
-        .reconciliation_decay_at(1, &context, at)
+        .reconciliation_decay_at(&config, 1, &context, at)
         .unwrap()
         .unwrap();
     assert_eq!(cadence, 21_600);
@@ -1377,7 +1379,9 @@ fn historical_missing_decay_is_revision_aged_dynamic_and_never_a_persisted_floor
     );
     store.db.execute("UPDATE operations SET request='{\"solver\":{\"kind\":\"mine\",\"epoch\":10}}' WHERE id=1",[]).unwrap();
     assert_eq!(
-        store.reconciliation_decay_at(1, &context, at).unwrap(),
+        store
+            .reconciliation_decay_at(&config, 1, &context, at)
+            .unwrap(),
         None,
         "same epoch is not historical"
     );
@@ -1394,7 +1398,9 @@ fn historical_missing_decay_is_revision_aged_dynamic_and_never_a_persisted_floor
     );
     store.db.execute("UPDATE operations SET request='{\"solver\":{\"kind\":\"mine\",\"epoch\":11}}' WHERE id=1",[]).unwrap();
     assert_eq!(
-        store.reconciliation_decay_at(1, &context, at).unwrap(),
+        store
+            .reconciliation_decay_at(&config, 1, &context, at)
+            .unwrap(),
         None,
         "future work is not historical"
     );
@@ -1706,7 +1712,7 @@ fn legacy_binding_age_is_a_lower_bound_and_seven_day_cadence_is_exact() {
         .unwrap();
     assert!(
         store
-            .reconciliation_decay_at(1, &context, at)
+            .reconciliation_decay_at(&config, 1, &context, at)
             .unwrap()
             .is_none()
     );
@@ -1714,7 +1720,7 @@ fn legacy_binding_age_is_a_lower_bound_and_seven_day_cadence_is_exact() {
     store.save_reconciliation_provenance(1, &p).unwrap();
     assert_eq!(
         store
-            .reconciliation_decay_at(1, &context, at)
+            .reconciliation_decay_at(&config, 1, &context, at)
             .unwrap()
             .unwrap()
             .1,
@@ -1724,7 +1730,7 @@ fn legacy_binding_age_is_a_lower_bound_and_seven_day_cadence_is_exact() {
     store.save_reconciliation_provenance(1, &p).unwrap();
     assert_eq!(
         store
-            .reconciliation_decay_at(1, &context, at)
+            .reconciliation_decay_at(&config, 1, &context, at)
             .unwrap()
             .unwrap()
             .1,
@@ -1947,7 +1953,7 @@ fn legacy_challenge_provenance_absence_keeps_ordinary_reconciliation() {
     );
     assert!(
         store
-            .reconciliation_decay_at(1, &context, at)
+            .reconciliation_decay_at(&config, 1, &context, at)
             .unwrap()
             .is_none()
     );
@@ -2012,8 +2018,10 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
         "claim uses the captured context"
     );
     let expiry = at + config.schedule(LaneId::Mine).observation_max_age_seconds as i64;
+    // Epoch 9 < stamped observed epoch 10 is monotonically historical: a brief
+    // discovery timeout past observation_max_age_seconds must NOT wake up dead 404 jobs.
     assert!(
-        store
+        !store
             .reconciliation_claim_with_pass(
                 &config,
                 LaneId::Mine,
@@ -2026,13 +2034,13 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
                 &mut pass,
             )
             .unwrap(),
-        "original observation expiry removes only the optional gate"
+        "monotone historical epoch preserves 404 decay across observation expiry"
     );
-    assert!(pass.invalidated);
+    assert!(!pass.invalidated);
     assert_eq!(
         remote_context_constructions() - baseline,
         1,
-        "expired context is not rebuilt"
+        "cached stamped context is reused without reconstruction"
     );
     assert!(pass.finite_totals.is_none());
 }
@@ -2293,4 +2301,168 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
             .consecutive_404,
         0
     );
+}
+
+#[test]
+fn monotone_historical_404_stays_decayed_across_stale_discovery_and_matches_inspection() {
+    let (_dir, config, store, key, at) = mine_relevance_fixture();
+    aged_missing_provenance(&store, 1, at);
+    // Simulate transient MinePOA discovery outage (observation expired by 300s) plus
+    // a transient timeout (`status=None`) on the dead job read itself.
+    let stale_at = at + config.schedule(LaneId::Mine).observation_max_age_seconds as i64 + 300;
+    let mut p = store.reconciliation_provenance(1, 1).unwrap().unwrap();
+    p.last_status = None;
+    p.last_result_at = Some(stale_at - 10);
+    store.save_reconciliation_provenance(1, &p).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET status=NULL, failure_category='timeout', started_at=?1, finished_at=?1, local_next_at=?2
+             WHERE operation_id=1 AND purpose='job' AND retired=0",
+            params![stale_at - 10, stale_at + 900],
+        )
+        .unwrap();
+
+    // Scheduler (`reconciliation_delayed`) and inspection (`bound_next_observation`) must agree.
+    let mut pass = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_delayed(&config, LaneId::Mine, 1, stale_at, &mut pass)
+            .unwrap(),
+        "monotone historical 404 job must stay decayed during stale discovery + transient timeout"
+    );
+    assert!(
+        !store
+            .reconciliation_claim_with_pass(
+                &config,
+                LaneId::Mine,
+                &key,
+                ReconciliationClaim {
+                    at: stale_at,
+                    service: None,
+                    flight: Some((1, 9)),
+                },
+                &mut pass,
+            )
+            .unwrap()
+    );
+    let accounting = accounting::AccountingReadSnapshot::load(&store.db, &config).unwrap();
+    let context = store
+        .remote_work_context(&config, LaneId::Mine, stale_at, &accounting)
+        .unwrap();
+    let decay = store
+        .reconciliation_decay_at(&config, 1, &context, stale_at)
+        .unwrap();
+    assert!(
+        decay.is_some(),
+        "inspection must report the same decay floor"
+    );
+    let obs = store
+        .bound_next_observation(&config, 1, &context, stale_at)
+        .unwrap();
+    assert_eq!(obs["floor_kind"], "historical_missing_binding");
+    assert_eq!(obs["historical_cadence_qualified"], true);
+    assert_eq!(obs["consecutive_404"], 2);
+    assert!(obs["http_status"].is_null());
+}
+
+#[test]
+fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_absent_or_recent() {
+    let (_dir, mut config, store) = fixture();
+    config.capabilities.judge.mode = Mode::Active;
+    config.capabilities.judge.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .judge
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    store.db.execute("UPDATE control SET paused=0", []).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&config, false).unwrap();
+    let at = now();
+    // Stamped current-authority observation at epoch 20 on answer lane.
+    let generation = store.control().unwrap().generation;
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,?1,1,?2,?2,20,?2,0,'fp','{}')",
+            params![generation, at],
+        )
+        .unwrap();
+
+    // Op 1: Judge job from epoch 18 (>=2 epochs behind 20).
+    seed(&store, LaneId::Judge, 1, true);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET request='{\"solver\":{\"kind\":\"judge\",\"epoch\":18}}' WHERE id=1",
+            [],
+        )
+        .unwrap();
+    aged_missing_provenance(&store, 1, at);
+
+    // Op 2: Judge job from epoch 19 (only 1 epoch behind 20 -> still needs fresh assessment).
+    seed(&store, LaneId::Judge, 2, true);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET request='{\"solver\":{\"kind\":\"judge\",\"epoch\":19}}' WHERE id=2",
+            [],
+        )
+        .unwrap();
+    aged_missing_provenance(&store, 2, at);
+
+    // Op 3: Judge job with no epoch (needs fresh assessment).
+    seed(&store, LaneId::Judge, 3, true);
+    aged_missing_provenance(&store, 3, at);
+
+    // Record a Judge assessment that expires at at + 120.
+    let stamp = AdmissionStampSnapshot {
+        account_generation: generation,
+        lane_control_revision: 0,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
+    };
+    let assessment = json!({
+        "source":"validated_assignment_inventory",
+        "observed_at":at,"valid_until":at+120,"completeness":"complete",
+        "negative_proof":"single_page_request_start",
+        "observed_opportunities":0,"eligible_candidates":0,
+        "exclusions":{},"locally_judgeable":false,
+        "excluded_work":[],"excluded_work_truncated":false
+    });
+    store
+        .record_lane_participation(LaneId::Judge, &stamp, &assessment)
+        .unwrap();
+
+    // Past valid_until: Op 1 (epoch 18 <= 20-2) stays decayed; Ops 2 & 3 drop decay and invalidate pass.
+    let expired = at + 200;
+    let mut pass = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_delayed(&config, LaneId::Judge, 1, expired, &mut pass)
+            .unwrap(),
+        "judge op >=2 epochs behind stamped observed epoch stays decayed across stale discovery"
+    );
+    assert!(
+        !store
+            .reconciliation_delayed(&config, LaneId::Judge, 2, expired, &mut pass)
+            .unwrap(),
+        "judge op only 1 epoch behind must still require fresh assessment"
+    );
+    assert!(pass.invalidated);
+    let mut pass3 = ReconciliationPass::default();
+    assert!(
+        !store
+            .reconciliation_delayed(&config, LaneId::Judge, 3, expired, &mut pass3)
+            .unwrap(),
+        "judge op lacking epoch must expire at valid_until"
+    );
+    assert!(pass3.invalidated);
 }

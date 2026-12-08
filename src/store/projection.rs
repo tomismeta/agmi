@@ -443,6 +443,7 @@ pub(super) struct RemoteWorkContext {
     completed_mine: Option<i64>,
     fresh: bool,
     decay_provenance: bool,
+    monotone_epoch: Option<u64>,
     at: i64,
 }
 
@@ -452,6 +453,31 @@ impl RemoteWorkContext {
     }
     pub(super) fn has_decay_provenance(&self) -> bool {
         self.decay_provenance
+    }
+    pub(super) fn admission_open(&self) -> bool {
+        self.scope.admission_open
+    }
+    pub(super) fn context_at(&self) -> i64 {
+        self.at
+    }
+    /// Monotone historical proof for read-decay throttling only: once a stamped
+    /// current-authority observation has seen a strictly newer epoch (or >=2 epochs
+    /// newer for Judge), a transient discovery timeout cannot un-age past epochs.
+    pub(super) fn monotone_historical_epoch(&self, epoch: Option<u64>) -> bool {
+        let Some(work) = epoch else {
+            return false;
+        };
+        if !self.decay_provenance {
+            return false;
+        }
+        match self.kind {
+            LaneId::Answer | LaneId::Mine => {
+                self.monotone_epoch.is_some_and(|current| work < current)
+            }
+            LaneId::Judge => self
+                .monotone_epoch
+                .is_some_and(|current| work.saturating_add(2) <= current),
+        }
     }
     pub(super) fn set_admission_open(&mut self, open: bool) {
         self.scope.admission_open = open;
@@ -707,6 +733,21 @@ impl Store {
         } else {
             false
         };
+        let monotone_epoch = if kind == LaneId::Judge {
+            self.db
+                .query_row(
+                    "SELECT MAX(o.epoch) FROM lane_observations o, control c, runtime_authority a
+                     WHERE c.singleton=1 AND a.singleton=1
+                       AND o.generation=c.generation AND o.authority_epoch=a.authority_epoch",
+                    [],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten()
+                .and_then(|ep| u64::try_from(ep).ok())
+        } else {
+            epoch
+        };
         Ok(RemoteWorkContext {
             kind,
             scope: RemoteWorkScope {
@@ -718,6 +759,7 @@ impl Store {
             assessment,
             fresh,
             decay_provenance,
+            monotone_epoch,
             at,
             original: None,
             retry_blocker: None,
@@ -758,6 +800,7 @@ impl Store {
             assessment,
             fresh,
             decay_provenance,
+            monotone_epoch,
             ..
         } = base;
         let epoch = observation.as_ref().and_then(|o| o["epoch"].as_u64());
@@ -845,6 +888,7 @@ impl Store {
             completed_mine,
             fresh,
             decay_provenance,
+            monotone_epoch,
             at,
         })
     }

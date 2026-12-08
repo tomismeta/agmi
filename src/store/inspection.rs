@@ -134,22 +134,27 @@ impl Store {
 
     pub(super) fn reconciliation_decay_at(
         &self,
+        config: &Config,
         id: i64,
         context: &RemoteWorkContext,
         at: i64,
     ) -> Result<Option<(i64, i64)>> {
-        if !self.reconciliation_decay_relevant(id, context)? {
+        if !self.reconciliation_decay_relevant_at(config, id, context, at)? {
             return Ok(None);
         }
         self.reconciliation_decay_binding_at(id, at)
     }
 
-    pub(super) fn reconciliation_decay_relevant(
+    /// Single authoritative decay relevance predicate shared by the reconciliation
+    /// scheduler (`reads.rs`) and read-only inspection (`inspection.rs`).
+    pub(super) fn reconciliation_decay_relevant_at(
         &self,
+        config: &Config,
         id: i64,
         context: &RemoteWorkContext,
+        at: i64,
     ) -> Result<bool> {
-        if !context.has_decay_provenance() {
+        if !context.has_decay_provenance() || at < context.context_at() {
             return Ok(false);
         }
         let strict_epoch = sql_strict_solver_epoch_for_kind_expr("request", "kind");
@@ -162,13 +167,18 @@ impl Store {
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
-        Ok(
-            OperationState::parse(&state).is_some_and(OperationState::is_decay_candidate)
-                && job
-                && !tx
-                && context.nonblocking(&state, epoch, &key) == Some(true)
-                && context.historical(epoch, &key, updated_at),
-        )
+        if !(OperationState::parse(&state).is_some_and(OperationState::is_decay_candidate)
+            && job
+            && !tx)
+        {
+            return Ok(false);
+        }
+        if context.monotone_historical_epoch(epoch) {
+            return Ok(context.admission_open());
+        }
+        Ok(context.decay_current_at(config, at)
+            && context.nonblocking(&state, epoch, &key) == Some(true)
+            && context.historical(epoch, &key, updated_at))
     }
 
     pub(super) fn reconciliation_decay_binding_at(
@@ -409,7 +419,7 @@ impl Store {
             return Ok(Value::Null);
         }
         let read = self.exact_poll_read(&key)?;
-        let decay = self.reconciliation_decay_at(id, context, at)?;
+        let decay = self.reconciliation_decay_at(config, id, context, at)?;
         let floors = self.poll_floors(config, &op, &read, decay)?;
         let in_flight = read["in_flight"] == true;
         let not_before = (!in_flight && floors.gate > at).then_some(floors.gate);
@@ -419,21 +429,36 @@ impl Store {
             "not_before":not_before, "floor_kind":not_before.map(|_| floors.kind),
             "status":if in_flight {"in_flight"} else if not_before.is_some() {"waiting"} else {"eligible"},
         });
-        if read["status"] == 404 {
-            let provenance = self
-                .reconciliation_provenance(id, op.binding_revision)?
-                .filter(|p| {
-                    p.first_observed_at >= 0
-                        && p.first_observed_at <= at
-                        && p.bound_since
-                            .is_none_or(|since| since >= 0 && since <= p.first_observed_at)
-                });
-            observation["http_status"] = json!(404);
-            observation["scope"] = json!(match context.nonblocking(&op.state, op.epoch, &op.key) {
-                Some(false) => "current",
-                Some(true) => "background",
-                None => "unassessed",
+        let read_status = read["status"]
+            .as_u64()
+            .and_then(|code| u16::try_from(code).ok());
+        let provenance = (read_status == Some(404) || status_preserves_missing_decay(read_status))
+            .then(|| self.reconciliation_provenance(id, op.binding_revision))
+            .transpose()?
+            .flatten()
+            .filter(|p| {
+                p.first_observed_at >= 0
+                    && p.first_observed_at <= at
+                    && p.bound_since
+                        .is_none_or(|since| since >= 0 && since <= p.first_observed_at)
             });
+        let show_missing_cadence = read_status == Some(404)
+            || (status_preserves_missing_decay(read_status)
+                && provenance.as_ref().is_some_and(|p| p.consecutive_404 >= 2));
+        if show_missing_cadence {
+            if let Some(code) = read_status {
+                observation["http_status"] = json!(code);
+            }
+            let scope = if context.monotone_historical_epoch(op.epoch) && context.admission_open() {
+                "background"
+            } else {
+                match context.nonblocking(&op.state, op.epoch, &op.key) {
+                    Some(false) => "current",
+                    Some(true) => "background",
+                    None => "unassessed",
+                }
+            };
+            observation["scope"] = json!(scope);
             observation["historical_cadence_qualified"] = json!(decay.is_some());
             observation["cadence_seconds"] = json!(decay.map(|(_, cadence)| cadence));
             observation["binding_age_seconds"] = json!(
@@ -701,7 +726,7 @@ impl Store {
                 && op.txid.is_none()
             {
                 context
-                    .map(|context| self.reconciliation_decay_at(*id, context, at))
+                    .map(|context| self.reconciliation_decay_at(config, *id, context, at))
                     .transpose()?
                     .flatten()
             } else {
