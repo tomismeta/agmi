@@ -524,6 +524,39 @@ Choosing OpenClaw trusts that Gateway's configuration, plugins and hooks. This i
 
 Native authentication and OS privilege isolation remain deployment prerequisites, not fixes delivered by this release. Provision authentication through the native harness; never copy another account's auth material. Same-user hostile processes and privileged Gateway access are not isolated by these adapters. Stronger OS identity/auth/container isolation is explicitly deferred; see [security boundaries](../SECURITY.md).
 
+### AnswerLoop open-model tuning (2/1)
+
+`[capabilities.answer.preparation.answer_loop]` is off by default; when `enabled = true` with `pitch_count` and `max_sharpen_rounds` omitted, stock counts remain `1/0` (`pitch_count = 1`, `max_sharpen_rounds = 0`) for backward compatibility with single-shot parity and spend expectations.
+
+For open-weight or budget-sensitive models, an explicit **2-pitch / 1-sharpen (`2/1`)** topology (`max_calls_per_run = 5`: 2 Pitches, 1 Pitch Select, 1 critique-guided Sharpen, 1 Sharpen Select) gives strong rubric lift per call while fitting comfortably inside normal epoch windows:
+
+```toml
+[capabilities.answer.preparation.answer_loop]
+enabled = true
+pitch_count = 2
+max_sharpen_rounds = 1
+max_calls_per_run = 5
+slot_timeout_seconds = 300
+run_timeout_seconds = 1200
+
+# Optional per-stage route overrides (omit to inherit capabilities.answer.model):
+# [capabilities.answer.preparation.answer_loop.pitch_model]
+# harness = "omp"
+# executable = "omp"
+# model = "openrouter/qwen/qwen3-max"
+# reasoning = "high"
+#
+# [capabilities.answer.preparation.answer_loop.select_model]
+# harness = "omp"
+# executable = "omp"
+# model = "openrouter/z-ai/glm-5"
+# reasoning = "medium"
+```
+
+- Test stage models and bundled/custom rubric prompts offline first against recorded local epochs without touching production state or submitting to MinePOA: `agmi simulate answer --epochs START-END --pitch-count 2 --max-sharpen-rounds 1 --confirm` (omit `--confirm` for a zero-call dry-run preview).
+- Inspect executed stage routes, per-slot timings, deadline headroom estimates, naturalness lint flags, and local Select grades (clearly separated from official jury verdicts) via `agmi epoch` and `agmi operations list`.
+- Because bundled AnswerLoop default prompt text participates in `producer_revision`, upgrade active AnswerLoop hosts between epochs using drain-aware updates (`agmi update --drain-seconds 300`).
+
 ## Reliability boundaries
 
 - SQLite persists intent before model execution or network submission. Local submission validation completes before dispatch intent; invalid payloads are not uncertain network writes.

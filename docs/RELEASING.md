@@ -10,7 +10,7 @@ Concise end-to-end release runbook for maintainers.
    tools/local-gates.sh --prior /path/to/agmi-prior
    ```
 4. Run read-only shadow checks against copies of production SQLite state and configs.
-5. Push `feat/vX.Y.Z` and run full 22-job Linux qualification CI (`workflow_dispatch` with `full_qualification=true`) on that exact commit.
+5. Push `feat/vX.Y.Z` and run full Linux qualification CI (`workflow_dispatch` with `full_qualification=true`) on that exact commit.
 
 ## 2. Canary Soak
 Follow [docs/CANARY-QUALIFICATION.md](CANARY-QUALIFICATION.md):

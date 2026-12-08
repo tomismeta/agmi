@@ -113,10 +113,23 @@ max_attempts_per_work = 2 # 1..=32 (raise when enabling answer_loop), or "unboun
 # select_guidance_file = "answer/select.md"    # optional private file (<= 16 KiB)
 # material_retention_days = 30       # 1..=365; private draft/rationale text redaction TTL
 # material_max_runs = 500            # 10..=10000; retained unredacted run ceiling
-# Optional per-stage model route overrides (inherit capabilities.answer.model when omitted):
+# Optional per-stage model route overrides (inherit capabilities.answer.model when omitted;
+# note that enabled = true with pitch_count/max_sharpen_rounds omitted stays 1/0 for parity):
 # [capabilities.answer.preparation.answer_loop.pitch_model]
+# harness = "hermes"
+# executable = "hermes"
+# model = "gpt-6.1-sol"
+# reasoning = "high"
 # [capabilities.answer.preparation.answer_loop.sharpen_model]
+# harness = "hermes"
+# executable = "hermes"
+# model = "gpt-6.1-sol"
+# reasoning = "high"
 # [capabilities.answer.preparation.answer_loop.select_model]
+# harness = "hermes"
+# executable = "hermes"
+# model = "gpt-6.1-sol"
+# reasoning = "medium"
 
 # New configurations continue distinct fresh work behind unresolved requests.
 # Unbounded participation-first can accumulate remote exposure and nonce
