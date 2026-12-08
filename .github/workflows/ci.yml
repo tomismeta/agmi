@@ -710,30 +710,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download crate-installed source binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Load verified source binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
         with:
-          artifact-ids: ${{ needs.crate-verify.outputs.install_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/agmi-source
-      - name: Download isolated fixture image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fixture
-      - name: Verify artifacts, load fixture image, and fetch omp 19.3.0
-        env:
-          INSTALL_SHA256: ${{ needs.crate-verify.outputs.install_sha256 }}
-          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
-          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+          binary-artifact-id: ${{ needs.crate-verify.outputs.install_artifact_id }}
+          binary-sha256: ${{ needs.crate-verify.outputs.install_sha256 }}
+          binary-subdir: agmi-source
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
+      - name: Fetch omp 19.3.0
         run: |
           set -euo pipefail
-          printf '%s  %s\n' "$INSTALL_SHA256" "$RUNNER_TEMP/agmi-source/agmi" | sha256sum --strict --check
-          chmod 0755 "$RUNNER_TEMP/agmi-source/agmi"
-          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
-          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
-          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
           omp_dir="$HOME/.agmi-ci-omp"
           install -d -m 0700 "$omp_dir"
           curl --fail --silent --show-error --location \
@@ -785,33 +773,21 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download verified musl binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Load verified musl binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
         with:
-          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/musl-bin
-      - name: Download isolated fixture image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fixture
-      - name: Verify artifacts, load fixture image, and fetch pinned omp fixture(s)
+          binary-artifact-id: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          binary-sha256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
+      - name: Fetch pinned omp fixture(s)
         env:
-          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
-          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
-          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
           OMP_VERSION: ${{ matrix.omp_version }}
           OMP_SHA256: ${{ matrix.omp_sha256 }}
           INCLUDE_EXTRA: ${{ matrix.include_unsupported_and_lifecycle }}
         run: |
           set -euo pipefail
-          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
-          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
-          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
-          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
-          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
           omp_dir="$HOME/.agmi-ci-omp"
           install -d -m 0700 "$omp_dir"
           fetch_omp() {
@@ -874,30 +850,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download verified musl binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Load verified musl binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
         with:
-          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/musl-bin
-      - name: Download isolated fixture image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fixture
-      - name: Verify artifacts and load fixture image
-        env:
-          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
-          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
-          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
-        run: |
-          set -euo pipefail
-          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
-          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
-          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
-          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
-          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+          binary-artifact-id: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          binary-sha256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Isolated systemd release lifecycle
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
@@ -937,30 +897,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download verified musl binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Load verified musl binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
         with:
-          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/musl-bin
-      - name: Download isolated fixture image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fixture
-      - name: Verify artifacts and load fixture image
-        env:
-          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
-          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
-          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
-        run: |
-          set -euo pipefail
-          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
-          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
-          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
-          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
-          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+          binary-artifact-id: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          binary-sha256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Isolated systemd managed health outcomes
         timeout-minutes: 8
         env:
@@ -998,39 +942,27 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download verified musl binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Load verified musl binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
         with:
-          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/musl-bin
+          binary-artifact-id: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          binary-sha256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Download rollback fixture binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.build-rollback-fixture.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/rollback-bin
-      - name: Download isolated fixture image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fixture
-      - name: Verify artifacts and load fixture image
+      - name: Verify rollback fixture binary
         env:
-          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
           ROLLBACK_SHA256: ${{ needs.build-rollback-fixture.outputs.rollback_sha256 }}
-          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
-          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
           set -euo pipefail
-          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
-          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
           printf '%s  %s\n' "$ROLLBACK_SHA256" "$RUNNER_TEMP/rollback-bin/agmi" | sha256sum --strict --check
           chmod 0755 "$RUNNER_TEMP/rollback-bin/agmi"
-          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
-          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
-          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
       - name: Isolated systemd retained writer rollback
         timeout-minutes: 8
         env:
@@ -1070,30 +1002,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download verified musl binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Load verified musl binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
         with:
-          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/musl-bin
-      - name: Download isolated fixture image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fixture
-      - name: Verify artifacts, load fixture image, and fetch published v0.3.2 fixture
-        env:
-          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
-          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
-          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+          binary-artifact-id: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          binary-sha256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
+      - name: Fetch published v0.3.2 fixture
         run: |
           set -euo pipefail
-          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
-          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
-          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
-          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
-          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
           v032_dir="$RUNNER_TEMP/agmi-v032"
           mkdir -p "$v032_dir"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
@@ -1142,30 +1061,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download verified musl binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Load verified musl binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
         with:
-          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/musl-bin
-      - name: Download isolated fixture image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.acceptance-fixture.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fixture
-      - name: Verify artifacts and load fixture image
-        env:
-          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
-          FIXTURE_TAR_SHA256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
-          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
-        run: |
-          set -euo pipefail
-          printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/musl-bin/agmi" | sha256sum --strict --check
-          chmod 0755 "$RUNNER_TEMP/musl-bin/agmi"
-          printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
-          gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
-          test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
+          binary-artifact-id: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          binary-sha256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Isolated model workspace recovery
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}

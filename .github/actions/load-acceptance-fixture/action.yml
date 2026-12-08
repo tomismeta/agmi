@@ -1,0 +1,51 @@
+name: Load verified acceptance binary and fixture image
+description: Download and SHA-256 verify the same-run agmi binary and systemd Docker fixture image.
+inputs:
+  binary-artifact-id:
+    description: Same-run artifact ID containing the agmi binary
+    required: true
+  binary-sha256:
+    description: Expected SHA-256 digest of the agmi binary
+    required: true
+  binary-subdir:
+    description: Subdirectory under runner.temp where the binary artifact is extracted
+    required: false
+    default: musl-bin
+  fixture-artifact-id:
+    description: Same-run artifact ID containing systemd-fixture.tar.gz
+    required: true
+  fixture-tar-sha256:
+    description: Expected SHA-256 digest of systemd-fixture.tar.gz
+    required: true
+  fixture-image-id:
+    description: Expected Docker image ID of agmi-systemd-fixture
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Download verified agmi binary
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        artifact-ids: ${{ inputs.binary-artifact-id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/${{ inputs.binary-subdir }}
+    - name: Download isolated fixture image
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        artifact-ids: ${{ inputs.fixture-artifact-id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/fixture
+    - name: Verify artifacts and load fixture image
+      shell: bash
+      env:
+        BINARY_SUBDIR: ${{ inputs.binary-subdir }}
+        BINARY_SHA256: ${{ inputs.binary-sha256 }}
+        FIXTURE_TAR_SHA256: ${{ inputs.fixture-tar-sha256 }}
+        FIXTURE_IMAGE_ID: ${{ inputs.fixture-image-id }}
+      run: |
+        set -euo pipefail
+        printf '%s  %s\n' "$BINARY_SHA256" "$RUNNER_TEMP/$BINARY_SUBDIR/agmi" | sha256sum --strict --check
+        chmod 0755 "$RUNNER_TEMP/$BINARY_SUBDIR/agmi"
+        printf '%s  %s\n' "$FIXTURE_TAR_SHA256" "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | sha256sum --strict --check
+        gzip -dc "$RUNNER_TEMP/fixture/systemd-fixture.tar.gz" | docker load
+        test "$(docker image inspect -f '{{.Id}}' agmi-systemd-fixture)" = "$FIXTURE_IMAGE_ID"
