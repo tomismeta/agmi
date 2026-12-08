@@ -1366,26 +1366,25 @@ impl Store {
             && let Some(draft_digest) = answer_digest.as_deref()
         {
             let prior_slots = Self::answerloop_slots_in(&tx, binding.operation_id)?;
-            if crate::answerloop::disqualified_answer_digests(&prior_slots).contains(draft_digest) {
+            let inc_digest: Option<String> = if let Some(inc_id) = incumbent_slot_id {
+                tx.query_row(
+                    "SELECT answer_digest FROM answerloop_slot WHERE id=?1 AND operation_id=?2",
+                    params![inc_id, binding.operation_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten()
+            } else {
+                None
+            };
+            if let Some(rejection) = crate::answerloop::candidate_rejection_reason(
+                stage,
+                draft_digest,
+                inc_digest.as_deref(),
+                &prior_slots,
+            ) {
                 decision = Some(SlotDecision::CandidateInvalid);
-                reason_code = "draft_matches_disqualified_answer";
-            } else if let Some(inc_id) = incumbent_slot_id {
-                let inc_digest: Option<String> = tx
-                    .query_row(
-                        "SELECT answer_digest FROM answerloop_slot WHERE id=?1 AND operation_id=?2",
-                        params![inc_id, binding.operation_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                if inc_digest.as_deref() == Some(draft_digest) {
-                    decision = Some(SlotDecision::CandidateInvalid);
-                    reason_code = if stage == Stage::Pitch {
-                        "pitch_identical_to_incumbent"
-                    } else {
-                        "sharpen_identical_to_incumbent"
-                    };
-                }
+                reason_code = rejection;
             }
         }
 

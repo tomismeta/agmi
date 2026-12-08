@@ -1610,8 +1610,12 @@ where
     let run_deadline_at =
         started_at.saturating_add(inputs.run_timeout_seconds.min(i64::MAX as u64) as i64);
     let clamped_stage_timeout = || {
-        let remaining_secs = u64::try_from(run_deadline_at.saturating_sub(now())).unwrap_or(1);
-        Duration::from_secs(inputs.slot_timeout_seconds.min(remaining_secs).max(1))
+        crate::answerloop::clamped_slot_budget(
+            inputs.slot_timeout_seconds,
+            run_deadline_at.saturating_sub(now()),
+            None,
+        )
+        .unwrap_or_else(|| Duration::from_secs(1))
     };
     let plan_max_calls = if opts.start_from == StartFrom::Submitted {
         // The seeded historical incumbent occupies one Completed slot in the pure
@@ -1687,10 +1691,7 @@ where
                 stop_reason,
             } => break (Some(slot_id), stop_reason),
             LoopDirective::CloseNoWinner { stop_reason } => break (None, stop_reason),
-            LoopDirective::RunPitch {
-                slot_index,
-                pitch_index,
-            } => {
+            LoopDirective::RunPitch { slot_index, .. } => {
                 let slot_id = next_slot_id;
                 next_slot_id += 1;
                 let req = NativeRequest::Answer(AnswerTask::new_answerloop_pitch(SolverRequest {
@@ -1724,16 +1725,17 @@ where
                     fallback_run_id = Some(res.run_id);
                     if let Some(text) = res.answer {
                         let digest = sha256_hex(text.as_bytes());
-                        let inc_text = crate::answerloop::derive_incumbent(&observed_slots)
-                            .and_then(|id| drafts.get(&id));
-                        if crate::answerloop::disqualified_answer_digests(&observed_slots)
-                            .contains(digest.as_str())
-                        {
+                        let inc_digest = crate::answerloop::derive_incumbent(&observed_slots)
+                            .and_then(|id| drafts.get(&id))
+                            .map(|inc| sha256_hex(inc.as_bytes()));
+                        if let Some(rejection) = crate::answerloop::candidate_rejection_reason(
+                            Stage::Pitch,
+                            &digest,
+                            inc_digest.as_deref(),
+                            &observed_slots,
+                        ) {
                             decision = Some(SlotDecision::CandidateInvalid);
-                            reason = "draft_matches_disqualified_answer".into();
-                        } else if inc_text.is_some_and(|inc| inc == &text) {
-                            decision = Some(SlotDecision::CandidateInvalid);
-                            reason = "pitch_identical_to_incumbent".into();
+                            reason = rejection.into();
                         } else {
                             decision = Some(SlotDecision::CandidateValid);
                             drafts.insert(slot_id, text.clone());
@@ -1753,9 +1755,9 @@ where
                     id: slot_id,
                     slot_index,
                     stage: Stage::Pitch,
-                    round: pitch_index,
+                    round: 0,
                     parent_slot_id: None,
-                    incumbent_slot_id: crate::answerloop::derive_incumbent(&observed_slots),
+                    incumbent_slot_id: None,
                     challenger_slot_id: None,
                     launch_at: (exec != SlotExecution::NotStarted).then(now),
                     execution: exec,
@@ -1772,7 +1774,7 @@ where
                     "slot_id": slot_id,
                     "slot_index": slot_index,
                     "stage": "pitch",
-                    "round": pitch_index,
+                    "round": 0,
                     "requested_route": route_summary(&inputs.pitch_model),
                     "observed_route": observed_route,
                     "execution": exec.as_str(),
@@ -1835,14 +1837,15 @@ where
                     fallback_run_id = Some(res.run_id);
                     if let Some(text) = res.answer {
                         let digest = sha256_hex(text.as_bytes());
-                        if crate::answerloop::disqualified_answer_digests(&observed_slots)
-                            .contains(digest.as_str())
-                        {
+                        let inc_digest = sha256_hex(incumbent_draft.as_bytes());
+                        if let Some(rejection) = crate::answerloop::candidate_rejection_reason(
+                            Stage::Sharpen,
+                            &digest,
+                            Some(&inc_digest),
+                            &observed_slots,
+                        ) {
                             decision = Some(SlotDecision::CandidateInvalid);
-                            reason = "draft_matches_disqualified_answer".into();
-                        } else if text == incumbent_draft {
-                            decision = Some(SlotDecision::CandidateInvalid);
-                            reason = "sharpen_identical_to_incumbent".into();
+                            reason = rejection.into();
                         } else {
                             decision = Some(SlotDecision::CandidateValid);
                             drafts.insert(slot_id, text.clone());
@@ -1929,9 +1932,10 @@ where
                     core_guidance: inputs.core_guidance.clone(),
                     select_guidance: inputs.select_guidance.clone(),
                 })?);
-                let require_strict_upgrade = observed_slots
-                    .iter()
-                    .any(|s| s.id == challenger_slot_id && s.stage == Stage::Sharpen);
+                let require_strict_upgrade = crate::answerloop::challenger_requires_strict_upgrade(
+                    &observed_slots,
+                    challenger_slot_id,
+                );
                 let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.select_model.clone(), timeout).await?;
                 let exec = map_execution(comp.evidence.execution);
@@ -2859,6 +2863,7 @@ where
     let mut wins = 0u64;
     let mut losses = 0u64;
     let mut ties = 0u64;
+    let mut identical_unassessed = 0u64;
     let mut undecided = 0u64;
     let mut errors = 0u64;
     let mut nat_triplets = 0u64;
@@ -2961,6 +2966,14 @@ where
                         let preferred = res
                             .pointer("/simulated_local_comparison/preferred")
                             .and_then(Value::as_str);
+                        let comparison_basis = res
+                            .pointer("/simulated_local_comparison/basis")
+                            .and_then(Value::as_str);
+                        let eligibility_assessed = res
+                            .pointer("/simulated_local_comparison/eligibility_assessed")
+                            .and_then(Value::as_bool);
+                        let is_identical_shortcut = eligibility_assessed == Some(false)
+                            && comparison_basis == Some("identical_to_historical_baseline");
                         let verdict = match preferred {
                             Some("simulated_winner") => {
                                 wins = wins.saturating_add(1);
@@ -2976,6 +2989,9 @@ where
                             }
                             Some("tie") => {
                                 ties = ties.saturating_add(1);
+                                if is_identical_shortcut {
+                                    identical_unassessed = identical_unassessed.saturating_add(1);
+                                }
                                 "tie"
                             }
                             _ => {
@@ -3017,6 +3033,8 @@ where
                             "published_filename": res["published_filename"],
                             "verdict": verdict,
                             "preferred": preferred,
+                            "comparison_basis": comparison_basis,
+                            "eligibility_assessed": eligibility_assessed,
                             "stop_reason": res["stop_reason"],
                             "calls_used": calls,
                             "calls_attempted": observed_attempts,
@@ -3141,6 +3159,11 @@ where
         "wins": wins,
         "losses": losses,
         "ties": ties,
+        "assessed_ties": ties.saturating_sub(identical_unassessed),
+        "identical_unassessed": identical_unassessed,
+        "assessed_comparisons": wins
+            .saturating_add(losses)
+            .saturating_add(ties.saturating_sub(identical_unassessed)),
         "undecided": undecided,
         "errors": errors,
         "naturalness_flags": {
@@ -4719,10 +4742,19 @@ mod tests {
         assert_eq!(summary["skipped_epochs"], json!([53]));
         assert_eq!(summary["wins"], 1);
         assert_eq!(summary["ties"], 1);
+        assert_eq!(summary["identical_unassessed"], 1);
+        assert_eq!(summary["assessed_ties"], 0);
+        assert_eq!(summary["assessed_comparisons"], 1);
         assert_eq!(summary["losses"], 0);
         assert_eq!(summary["errors"], 0);
         assert!(summary["total_duration_seconds"].as_u64().is_some());
         assert_eq!(summary["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(summary["runs"][0]["eligibility_assessed"], true);
+        assert_eq!(summary["runs"][1]["eligibility_assessed"], false);
+        assert_eq!(
+            summary["runs"][1]["comparison_basis"],
+            "identical_to_historical_baseline"
+        );
         assert_eq!(summary["partial"], false);
         assert_eq!(summary["all_failed"], false);
         assert!(summary["child_report_dir"].is_string());
@@ -5808,6 +5840,21 @@ mod tests {
             crits[0].contains("Latest pairwise select note"),
             "Sharpen must receive resolved Select critique: {}",
             crits[0]
+        );
+        // Pitch metadata parity with live runtime/answerloop.rs: all Pitch slots record round=0.
+        let report_path = PathBuf::from(res["report_path"].as_str().unwrap());
+        let report_json: Value =
+            serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        let pitch_slots: Vec<&Value> = report_json["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["stage"] == "pitch")
+            .collect();
+        assert_eq!(pitch_slots.len(), 2);
+        assert!(
+            pitch_slots.iter().all(|s| s["round"] == 0),
+            "every simulated Pitch slot must match live reservation round=0: {pitch_slots:?}"
         );
     }
 }

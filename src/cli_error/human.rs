@@ -1836,13 +1836,18 @@ fn render_simulate_answer_batch(out: &mut String, data: &Value, ui: &Ui) {
                 fmt_json(&data["total_calls_attempted"]),
             )
         };
+        let ident = data["identical_unassessed"].as_u64().unwrap_or(0);
+        let ties_part = if ident > 0 {
+            format!("{} ({ident} identical_unassessed)", fmt_json(&data["ties"]))
+        } else {
+            fmt_json(&data["ties"]).into_owned()
+        };
         let _ = writeln!(
             out,
-            "  Summary:    simulated={} · wins={} losses={} ties={} undecided={} errors={} · {calls_summary} · duration={dur}",
+            "  Summary:    simulated={} · wins={} losses={} ties={ties_part} undecided={} errors={} · {calls_summary} · duration={dur}",
             fmt_json(&data["epochs_simulated"]),
             fmt_json(&data["wins"]),
             fmt_json(&data["losses"]),
-            fmt_json(&data["ties"]),
             fmt_json(&data["undecided"]),
             fmt_json(&data["errors"]),
         );

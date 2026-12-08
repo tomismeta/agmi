@@ -610,9 +610,11 @@ impl AnswerLoopSlot {
                     challenger_slot_id,
                     presentation_order,
                 } => {
-                    let require_strict_upgrade = slots
-                        .iter()
-                        .any(|s| s.id == challenger_slot_id && s.stage == Stage::Sharpen);
+                    let require_strict_upgrade =
+                        crate::answerloop::challenger_requires_strict_upgrade(
+                            &slots,
+                            challenger_slot_id,
+                        );
                     let started_async = self.start_slot(
                         host,
                         SlotPlan {
@@ -962,7 +964,11 @@ impl AnswerLoopSlot {
             .run_deadline_instant
             .checked_duration_since(tokio::time::Instant::now())
             .unwrap_or(Duration::ZERO);
-        if remaining_run_secs <= 0 || remaining_monotonic.is_zero() {
+        let Some(slot_budget) = crate::answerloop::clamped_slot_budget(
+            run.eff.slot_timeout_seconds,
+            remaining_run_secs,
+            Some(remaining_monotonic),
+        ) else {
             drop(lane);
             drop(account);
             let run = self.run.as_ref().expect("active loop run");
@@ -974,14 +980,7 @@ impl AnswerLoopSlot {
             )?;
             self.clear_if_closed(host)?;
             return Ok(false);
-        }
-        let slot_budget = Duration::from_secs(
-            run.eff
-                .slot_timeout_seconds
-                .min(u64::try_from(remaining_run_secs).unwrap_or(1))
-                .max(1),
-        )
-        .min(remaining_monotonic);
+        };
         let started = start_preflight_with_invocation(
             native_req,
             selection,

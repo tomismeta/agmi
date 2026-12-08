@@ -883,6 +883,68 @@ pub(crate) fn deterministic_presentation_order(
     }
 }
 
+/// True when a `Select` challenger originated from `Stage::Sharpen` and therefore
+/// requires a strict upgrade (`grade_chal > grade_inc`) to displace the incumbent.
+pub(crate) fn challenger_requires_strict_upgrade(
+    slots: &[ObservedSlot],
+    challenger_slot_id: i64,
+) -> bool {
+    slots
+        .iter()
+        .any(|s| s.id == challenger_slot_id && s.stage == Stage::Sharpen)
+}
+
+/// Shared pure duplicate/disqualified candidate check used by both live AnswerLoop
+/// commits (`store::answerloop`) and offline simulation (`simulate`).
+/// Returns `Some(reason_code)` if `draft_digest` must be marked `CandidateInvalid`
+/// without spending a `Select` call.
+pub(crate) fn candidate_rejection_reason(
+    stage: Stage,
+    draft_digest: &str,
+    incumbent_digest: Option<&str>,
+    prior_slots: &[ObservedSlot],
+) -> Option<&'static str> {
+    if !matches!(stage, Stage::Pitch | Stage::Sharpen) {
+        return None;
+    }
+    if disqualified_answer_digests(prior_slots).contains(draft_digest) {
+        return Some("draft_matches_disqualified_answer");
+    }
+    if incumbent_digest == Some(draft_digest) {
+        return Some(if stage == Stage::Pitch {
+            "pitch_identical_to_incumbent"
+        } else {
+            "sharpen_identical_to_incumbent"
+        });
+    }
+    None
+}
+
+/// Shared pure per-slot timeout clamp bounding a slot by `slot_timeout_seconds`,
+/// remaining wall-clock seconds until `run_deadline_at`, and optional remaining
+/// monotonic budget. Returns `None` when no positive budget remains.
+pub(crate) fn clamped_slot_budget(
+    slot_timeout_seconds: u64,
+    remaining_wall_seconds: i64,
+    remaining_monotonic: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    if remaining_wall_seconds <= 0 {
+        return None;
+    }
+    if remaining_monotonic.is_some_and(|d| d.is_zero()) {
+        return None;
+    }
+    let wall_cap = std::time::Duration::from_secs(
+        slot_timeout_seconds
+            .min(remaining_wall_seconds as u64)
+            .max(1),
+    );
+    Some(match remaining_monotonic {
+        Some(m) => wall_cap.min(m),
+        None => wall_cap,
+    })
+}
+
 /// Collect answer digests permanently vetoed by ANY rule-violation `Select` verdict
 /// (both-sided or one-sided, regardless of winner or presentation order).
 pub(crate) fn disqualified_answer_digests(
@@ -2156,5 +2218,80 @@ mod tests {
             }
         }
         assert_eq!(checked, 1536);
+    }
+
+    #[test]
+    fn shared_answerloop_helpers_enforce_strict_upgrade_rejection_precedence_and_budget_clamping() {
+        let mut s_pitch = slot(
+            1,
+            0,
+            Stage::Pitch,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        s_pitch.answer_digest = Some("digest-a".into());
+        let mut s_sharpen = slot(
+            2,
+            1,
+            Stage::Sharpen,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::CandidateValid),
+        );
+        s_sharpen.answer_digest = Some("digest-b".into());
+        let mut s_sel_veto = slot(
+            3,
+            2,
+            Stage::Select,
+            SlotExecution::Completed,
+            SlotOutcome::Captured,
+            Some(SlotDecision::KeepIncumbent),
+        );
+        s_sel_veto.incumbent_slot_id = Some(1);
+        s_sel_veto.challenger_slot_id = Some(2);
+        s_sel_veto.challenger_disqualified = true;
+
+        let slots = vec![s_pitch, s_sharpen, s_sel_veto];
+        assert!(!challenger_requires_strict_upgrade(&slots, 1));
+        assert!(challenger_requires_strict_upgrade(&slots, 2));
+        assert!(!challenger_requires_strict_upgrade(&slots, 999));
+
+        // Disqualified digest takes precedence even if it also matched incumbent.
+        assert_eq!(
+            candidate_rejection_reason(Stage::Pitch, "digest-b", Some("digest-b"), &slots),
+            Some("draft_matches_disqualified_answer")
+        );
+        assert_eq!(
+            candidate_rejection_reason(Stage::Pitch, "digest-a", Some("digest-a"), &slots),
+            Some("pitch_identical_to_incumbent")
+        );
+        assert_eq!(
+            candidate_rejection_reason(Stage::Sharpen, "digest-a", Some("digest-a"), &slots),
+            Some("sharpen_identical_to_incumbent")
+        );
+        assert_eq!(
+            candidate_rejection_reason(Stage::Sharpen, "digest-c", Some("digest-a"), &slots),
+            None
+        );
+
+        assert_eq!(clamped_slot_budget(120, 0, None), None);
+        assert_eq!(clamped_slot_budget(120, -5, None), None);
+        assert_eq!(
+            clamped_slot_budget(120, 60, Some(std::time::Duration::ZERO)),
+            None
+        );
+        assert_eq!(
+            clamped_slot_budget(120, 45, Some(std::time::Duration::from_secs(30))),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            clamped_slot_budget(120, 45, Some(std::time::Duration::from_secs(90))),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(
+            clamped_slot_budget(20, 45, None),
+            Some(std::time::Duration::from_secs(20))
+        );
     }
 }
