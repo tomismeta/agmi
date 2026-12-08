@@ -1,6 +1,108 @@
 use super::*;
 use crate::protocol::reports::ReportInterest;
 
+pub(super) fn analyze_answer_row_naturalness(
+    raw_ctx: Option<&str>,
+) -> Option<crate::answerloop::AnswerNaturalnessReport> {
+    let ctx: Value = serde_json::from_str(raw_ctx?).ok()?;
+    let ans = ctx["answer"].as_str().filter(|s| !s.trim().is_empty())?;
+    let words: Vec<String> = ctx["words"]
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let history: Vec<String> = ctx["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    Some(crate::answerloop::analyze_answer_naturalness(
+        ans, &words, &history,
+    ))
+}
+
+fn sanitize_public_route_token(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'+' | b'-'))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_public_requested_route(raw_json: &str) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(raw_json).ok()?;
+    let harness = sanitize_public_route_token(parsed["harness"].as_str());
+    let provider = sanitize_public_route_token(parsed["provider"].as_str());
+    let model = sanitize_public_route_token(parsed["model"].as_str());
+    let reasoning_effort = sanitize_public_route_token(parsed["reasoning_effort"].as_str());
+    if harness.is_none() && provider.is_none() && model.is_none() && reasoning_effort.is_none() {
+        return None;
+    }
+    Some(json!({
+        "harness": harness,
+        "provider": provider,
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+    }))
+}
+
+fn sanitize_public_observed_route(raw_json: Option<&str>) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(raw_json?).ok()?;
+    // Null-honest projection: never substitute requested model/provider into observed fields.
+    let provider = sanitize_public_route_token(parsed["provider"].as_str());
+    let model = sanitize_public_route_token(parsed["model"].as_str());
+    let winner_provider = sanitize_public_route_token(parsed["winner_provider"].as_str());
+    let winner_model = sanitize_public_route_token(parsed["winner_model"].as_str());
+    let reasoning_effort = sanitize_public_route_token(parsed["reasoning_effort"].as_str());
+    if provider.is_none()
+        && model.is_none()
+        && winner_provider.is_none()
+        && winner_model.is_none()
+        && reasoning_effort.is_none()
+    {
+        return None;
+    }
+    Some(json!({
+        "provider": provider,
+        "model": model,
+        "winner_provider": winner_provider,
+        "winner_model": winner_model,
+        "reasoning_effort": reasoning_effort,
+    }))
+}
+
+fn sanitize_public_stage(raw: &str) -> &'static str {
+    match raw {
+        "pitch" => "pitch",
+        "sharpen" => "sharpen",
+        "select" => "select",
+        _ => "unknown",
+    }
+}
+
+fn sanitize_public_slot_outcome(raw: &str) -> &'static str {
+    match raw {
+        "pending" => "pending",
+        "captured" => "captured",
+        "invalid" => "invalid",
+        "not_started" => "not_started",
+        "unknown" => "unknown",
+        "skipped" => "skipped",
+        _ => "unknown",
+    }
+}
+
 pub(super) fn sanitize_public_stop_reason(raw: Option<&str>) -> Option<&'static str> {
     let value = raw.filter(|s| !s.is_empty())?;
     Some(match value {
@@ -150,26 +252,10 @@ impl Store {
                 value["answerloop"] = summary;
             }
             if kind == "answer"
-                && let Some(raw_ctx) = row.get::<_, Option<String>>(10)?
-                && let Ok(ctx) = serde_json::from_str::<Value>(&raw_ctx)
-                && let Some(ans) = ctx["answer"].as_str().filter(|s| !s.trim().is_empty())
-                && let Some(words_arr) = ctx["words"].as_array()
+                && let Some(report) =
+                    analyze_answer_row_naturalness(row.get::<_, Option<String>>(10)?.as_deref())
             {
-                let words: Vec<String> = words_arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                let history: Vec<String> = ctx["history"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                if !words.is_empty() {
-                    let report =
-                        crate::answerloop::analyze_answer_naturalness(ans, &words, &history);
-                    value["naturalness"] = serde_json::to_value(&report)?;
-                }
+                value["naturalness"] = serde_json::to_value(&report)?;
             }
             if private {
                 let material: Option<String> = row.get(9)?;
@@ -236,21 +322,50 @@ impl Store {
                 _ => "unknown_reason",
             }
         }
-        let run: Option<(String, Option<String>, String, i64, i64)> = self
+        struct RunRow {
+            status: String,
+            stop_reason: Option<String>,
+            plan_json: String,
+            run_deadline_at: i64,
+            winner_slot_id: Option<i64>,
+            created_at: i64,
+            updated_at: i64,
+        }
+        let run = self
             .db
             .query_row(
-                "SELECT status, stop_reason, plan_json, created_at, updated_at
+                "SELECT status, stop_reason, plan_json, run_deadline_at, winner_slot_id, created_at, updated_at
                  FROM answerloop_run WHERE operation_id=?1",
                 [operation_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(RunRow {
+                        status: r.get(0)?,
+                        stop_reason: r.get(1)?,
+                        plan_json: r.get(2)?,
+                        run_deadline_at: r.get(3)?,
+                        winner_slot_id: r.get(4)?,
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
             )
             .optional()?;
-        let Some((status, stop_reason, plan_json, created_at, updated_at)) = run else {
+        let Some(RunRow {
+            status,
+            stop_reason,
+            plan_json,
+            run_deadline_at,
+            winner_slot_id,
+            created_at,
+            updated_at,
+        }) = run
+        else {
             return Ok(None);
         };
         let plan: Value = serde_json::from_str(&plan_json).unwrap_or_else(|_| json!({}));
         let mut stmt = self.db.prepare(
-            "SELECT stage, execution, outcome, decision, reason_code, launch_at, completed_at
+            "SELECT slot_index, stage, execution, outcome, decision, reason_code, launch_at, completed_at,
+                    requested_route_json, observed_route_json
              FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
         )?;
         let mut recorded_slots = 0u64;
@@ -261,25 +376,45 @@ impl Store {
         let mut first_launch: Option<i64> = None;
         let mut last_finish: Option<i64> = None;
         let mut rejections = std::collections::BTreeMap::<&'static str, u64>::new();
+        let mut stage_routes =
+            std::collections::BTreeMap::<&'static str, (Option<Value>, Option<Value>)>::new();
+        let mut slots = Vec::new();
         let mut slot_rows = stmt.query([operation_id])?;
         while let Some(r) = slot_rows.next()? {
             recorded_slots = recorded_slots.saturating_add(1);
-            let stage: String = r.get(0)?;
-            let execution: String = r.get(1)?;
-            let outcome: String = r.get(2)?;
-            let decision: Option<String> = r.get(3)?;
-            let reason_code: Option<String> = r.get(4)?;
-            let launch_at: Option<i64> = r.get(5)?;
-            let completed_at: Option<i64> = r.get(6)?;
+            let slot_index: i64 = r.get(0)?;
+            let stage: String = r.get(1)?;
+            let execution: String = r.get(2)?;
+            let outcome: String = r.get(3)?;
+            let decision: Option<String> = r.get(4)?;
+            let reason_code: Option<String> = r.get(5)?;
+            let launch_at: Option<i64> = r.get(6)?;
+            let completed_at: Option<i64> = r.get(7)?;
+            let requested_route_raw: String = r.get(8)?;
+            let observed_route_raw: Option<String> = r.get(9)?;
+            let stage_key = sanitize_public_stage(&stage);
             let was_executed = matches!(execution.as_str(), "completed" | "unknown")
                 || (execution == "reserved" && launch_at.is_some());
             if was_executed {
                 executed_slots = executed_slots.saturating_add(1);
-                match stage.as_str() {
+                match stage_key {
                     "pitch" => pitch_slots = pitch_slots.saturating_add(1),
                     "sharpen" => sharpen_slots = sharpen_slots.saturating_add(1),
                     "select" => select_slots = select_slots.saturating_add(1),
                     _ => {}
+                }
+                if stage_key != "unknown" {
+                    let req_route = sanitize_public_requested_route(&requested_route_raw);
+                    let obs_route = sanitize_public_observed_route(observed_route_raw.as_deref());
+                    if req_route.is_some() || obs_route.is_some() {
+                        let entry = stage_routes.entry(stage_key).or_insert((None, None));
+                        if entry.0.is_none() {
+                            entry.0 = req_route;
+                        }
+                        if obs_route.is_some() {
+                            entry.1 = obs_route;
+                        }
+                    }
                 }
             }
             if let Some(ts) = launch_at {
@@ -288,6 +423,16 @@ impl Store {
             if let Some(ts) = completed_at {
                 last_finish = Some(last_finish.map_or(ts, |prev| prev.max(ts)));
             }
+            let slot_duration = match (launch_at, completed_at) {
+                (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                _ => None,
+            };
+            slots.push(json!({
+                "slot_index": slot_index,
+                "stage": stage_key,
+                "outcome": sanitize_public_slot_outcome(&outcome),
+                "duration_seconds": slot_duration,
+            }));
             if (outcome == "invalid" || decision.as_deref() == Some("candidate_invalid"))
                 && let Some(rc) = reason_code.as_deref().filter(|s| !s.is_empty())
             {
@@ -301,6 +446,25 @@ impl Store {
             _ if updated_at >= created_at => Some((updated_at - created_at) as u64),
             _ => None,
         };
+        let deadline_headroom_seconds = last_finish.map(|end| run_deadline_at.saturating_sub(end));
+        let winner_local_select_grade = if let Some(wid) = winner_slot_id
+            && self.has_table("answerloop_material")?
+        {
+            self.answerloop_latest_select_critique(operation_id, wid)?
+                .map(|crit| crit.own_grade)
+        } else {
+            None
+        };
+        let mut stage_routes_json = serde_json::Map::new();
+        for (stage_key, (req, obs)) in stage_routes {
+            stage_routes_json.insert(
+                stage_key.to_owned(),
+                json!({
+                    "requested": req,
+                    "observed": obs,
+                }),
+            );
+        }
         Ok(Some(json!({
             "status": status,
             "stop_reason": sanitize_public_stop_reason(stop_reason.as_deref()),
@@ -312,7 +476,11 @@ impl Store {
                 "sharpen": sharpen_slots,
                 "select": select_slots,
             },
+            "stage_routes": stage_routes_json,
+            "slots": slots,
             "duration_seconds": duration_seconds,
+            "deadline_headroom_seconds": deadline_headroom_seconds,
+            "winner_local_select_grade": winner_local_select_grade,
             "validation_rejections": rejections,
         })))
     }
@@ -527,8 +695,123 @@ mod tests {
         assert_eq!(al["validation_rejections"]["answer_duplicate_history"], 1);
         assert_eq!(al["validation_rejections"]["artifact_select_invalid"], 1);
         assert_eq!(al["validation_rejections"]["unknown_reason"], 1);
+        assert_eq!(al["deadline_headroom_seconds"], 620);
+        assert_eq!(al["slots"].as_array().unwrap().len(), 6);
+        assert_eq!(al["slots"][0]["duration_seconds"], 100);
+        assert_eq!(al["slots"][4]["duration_seconds"], Value::Null);
         assert!(!page.to_string().contains("PRIVATE_ANSWER_CANARY"));
         assert!(!page.to_string().contains("SECRET_REASON_CANARY"));
+    }
+
+    #[test]
+    fn epoch_page_answerloop_projects_null_honest_stage_routes_headroom_and_local_select_grade() {
+        let (_dir, store) = fixture();
+        seed(
+            &store,
+            9,
+            "20:hash",
+            json!(20),
+            "answer",
+            None,
+            Some("PRIVATE_DRAFT_CANARY"),
+        );
+        let req_pitch = json!({
+            "harness": "omp",
+            "provider": "openrouter",
+            "model": "qwen/qwen3-max",
+            "reasoning_effort": "high",
+            "native_route": "/home/secret/private-path",
+            "hermes_api_url": "https://secret.internal.example"
+        })
+        .to_string();
+        let obs_pitch_omp = json!({
+            "provider": "openrouter",
+            "model": null,
+            "winner_provider": "alibaba",
+            "winner_model": "qwen/qwen3-max-2026",
+            "run_id": "PRIVATE_RUN_ID_CANARY"
+        })
+        .to_string();
+        let req_select = json!({
+            "harness": "hermes",
+            "provider": "zai",
+            "model": "glm-5",
+            "reasoning_effort": "medium"
+        })
+        .to_string();
+        let obs_select = json!({
+            "provider": "zai",
+            "model": "glm-5",
+            "reasoning_effort": "medium"
+        })
+        .to_string();
+        let verdict = crate::answerloop::encode_select_evidence(
+            "inv-s3",
+            crate::answerloop::SelectVerdict {
+                choice: crate::answerloop::SelectChoice::B,
+                grade_a: 2,
+                grade_b: 3,
+                preserves_rules_a: true,
+                preserves_rules_b: true,
+                reason_code: crate::answerloop::SelectReasonCode::StrongerMechanism,
+            },
+            "PRIVATE_SELECT_RATIONALE_CANARY",
+        );
+        store.db.execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES (9,'db1','20:hash',20,'rev','pdig','rdig','{\"max_calls_per_run\":5}',1500,'completed_winner','plan_completed',1000,1455)",
+            [],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO answerloop_material(id,operation_id,role,content_digest,content_text,byte_len,created_at,expires_at)
+             VALUES (100,9,'select_rationale','dig',?1,?2,1450,9999999999)",
+            params![verdict, verdict.len() as i64],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (10,9,0,'pitch',0,?1,?2,'inv-p1',1010,1100,'completed','captured','candidate_valid','captured',1010,1100),
+                    (11,9,1,'sharpen',1,?1,?2,'inv-sh1',1110,1300,'completed','captured','candidate_valid','captured',1110,1300)",
+            params![req_pitch, obs_pitch_omp],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,incumbent_slot_id,challenger_slot_id,presentation_order,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,output_material_id,created_at,updated_at)
+             VALUES (12,9,2,'select',1,10,11,'incumbent_first',?1,?2,'inv-s3',1310,1455,'completed','captured','promote_challenger','stronger_mechanism',100,1310,1455)",
+            params![req_select, obs_select],
+        ).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE answerloop_run SET incumbent_slot_id=11, winner_slot_id=11 WHERE operation_id=9",
+                [],
+            )
+            .unwrap();
+
+        let page = store.epoch_page(20, true, &[], None, 50, false).unwrap();
+        let al = &page["rows"][0]["answerloop"];
+        assert_eq!(al["stage_routes"]["pitch"]["requested"]["harness"], "omp");
+        assert_eq!(
+            al["stage_routes"]["pitch"]["requested"]["model"],
+            "qwen/qwen3-max"
+        );
+        // OMP null-honesty: observed.model stays null while winner_model is projected.
+        assert_eq!(
+            al["stage_routes"]["pitch"]["observed"]["model"],
+            Value::Null
+        );
+        assert_eq!(
+            al["stage_routes"]["pitch"]["observed"]["winner_model"],
+            "qwen/qwen3-max-2026"
+        );
+        assert_eq!(al["stage_routes"]["select"]["observed"]["model"], "glm-5");
+        assert_eq!(al["deadline_headroom_seconds"], 45);
+        assert_eq!(al["winner_local_select_grade"], 3);
+
+        let encoded = page.to_string();
+        assert!(!encoded.contains("PRIVATE_DRAFT_CANARY"));
+        assert!(!encoded.contains("PRIVATE_SELECT_RATIONALE_CANARY"));
+        assert!(!encoded.contains("PRIVATE_RUN_ID_CANARY"));
+        assert!(!encoded.contains("/home/secret/private-path"));
+        assert!(!encoded.contains("secret.internal.example"));
     }
 
     #[test]

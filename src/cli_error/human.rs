@@ -823,6 +823,20 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     .get("duration_seconds")
                     .and_then(Value::as_u64)
                     .map_or_else(String::new, |s| format!(" · {}", Ui::format_duration(s)));
+                let headroom_str = al
+                    .get("deadline_headroom_seconds")
+                    .and_then(Value::as_i64)
+                    .map_or_else(String::new, |h| {
+                        if h >= 0 {
+                            format!(" · headroom_est=+{}", Ui::format_duration(h as u64))
+                        } else {
+                            format!(" · headroom_est=-{}", Ui::format_duration(h.unsigned_abs()))
+                        }
+                    });
+                let select_grade_str = al
+                    .get("winner_local_select_grade")
+                    .and_then(Value::as_u64)
+                    .map_or_else(String::new, |g| format!(" · local_select={g}/3 (not jury)"));
                 let mut rej_parts = Vec::new();
                 if let Some(map) = al.get("validation_rejections").and_then(Value::as_object) {
                     for (code, cnt) in map {
@@ -838,8 +852,77 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                 };
                 let _ = writeln!(
                     out,
-                    "    loop: {exec}/{max_calls} slots ({p} pitch, {sh} sharpen, {sel} select) · stop={stop}{dur}{rej_str}"
+                    "    loop: {exec}/{max_calls} slots ({p} pitch, {sh} sharpen, {sel} select) · stop={stop}{dur}{headroom_str}{select_grade_str}{rej_str}"
                 );
+                if let Some(routes) = al.get("stage_routes").and_then(Value::as_object) {
+                    let mut route_parts = Vec::new();
+                    for stage in ["pitch", "sharpen", "select"] {
+                        let Some(entry) = routes.get(stage).and_then(Value::as_object) else {
+                            continue;
+                        };
+                        let req_label =
+                            entry
+                                .get("requested")
+                                .and_then(Value::as_object)
+                                .and_then(|req| {
+                                    let harness = req.get("harness").and_then(Value::as_str);
+                                    let model = req.get("model").and_then(Value::as_str);
+                                    match (harness, model) {
+                                        (Some(h), Some(m)) => Some(format!("{h}:{m}")),
+                                        (None, Some(m)) => Some(m.to_owned()),
+                                        (Some(h), None) => Some(h.to_owned()),
+                                        (None, None) => None,
+                                    }
+                                });
+                        let obs_label =
+                            entry.get("observed").and_then(Value::as_object).map(|obs| {
+                                if let Some(m) = obs.get("model").and_then(Value::as_str) {
+                                    m.to_owned()
+                                } else if let Some(w) =
+                                    obs.get("winner_model").and_then(Value::as_str)
+                                {
+                                    format!("winner:{w}")
+                                } else if let Some(p) = obs.get("provider").and_then(Value::as_str)
+                                {
+                                    format!("{p}(model=null)")
+                                } else {
+                                    "unreported".to_owned()
+                                }
+                            });
+                        match (req_label, obs_label) {
+                            (Some(req), Some(obs)) => {
+                                route_parts.push(format!("{stage}=req({req})/obs({obs})"));
+                            }
+                            (Some(req), None) => {
+                                route_parts.push(format!("{stage}=req({req})"));
+                            }
+                            (None, Some(obs)) => {
+                                route_parts.push(format!("{stage}=obs({obs})"));
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    if !route_parts.is_empty() {
+                        let _ = writeln!(out, "    routes: {}", route_parts.join(" · "));
+                    }
+                }
+                if let Some(slots) = al
+                    .get("slots")
+                    .and_then(Value::as_array)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut slot_parts = Vec::new();
+                    for slot in slots {
+                        let idx = slot["slot_index"].as_i64().unwrap_or(-1);
+                        let stage = slot["stage"].as_str().unwrap_or("?");
+                        let outcome = slot["outcome"].as_str().unwrap_or("?");
+                        let dur_s = slot["duration_seconds"]
+                            .as_u64()
+                            .map_or_else(String::new, |s| format!(" {}", Ui::format_duration(s)));
+                        slot_parts.push(format!("#{idx} {stage} {outcome}{dur_s}"));
+                    }
+                    let _ = writeln!(out, "    slots: {}", slot_parts.join(" · "));
+                }
             }
         }
     }
@@ -1028,6 +1111,9 @@ fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
         );
         if !flags.is_empty() {
             let _ = write!(out, " · [{}]", flags.join(", "));
+        }
+        if let Some(lint_flags) = format_naturalness_flags(&op["naturalness"]) {
+            let _ = write!(out, " · {}", ui.warn(&format!("lint=[{lint_flags}]")));
         }
         let _ = writeln!(out);
     }
@@ -3054,6 +3140,100 @@ mod tests {
         assert!(
             headline.contains("Upstream request in flight"),
             "expected active in-flight wording: {headline}"
+        );
+    }
+
+    #[test]
+    fn epoch_and_operations_list_render_stage_routes_headroom_local_select_and_lint_flags() {
+        let epoch_data = json!({
+            "work_epoch": 177,
+            "close_epoch": null,
+            "summary": {"graded": 0, "passed": 0, "failed": 0, "expired": 0, "pending_as_of_close": 0, "unknown_answer_outcomes": 1},
+            "account_close_reward": {"status": "unknown"},
+            "rows": [{
+                "operation_id": 42,
+                "kind": "answer",
+                "work_epoch": 177,
+                "local_effect": "final",
+                "settlement": {"status": "unknown"},
+                "mining": {"status": "not_recorded", "attested": null},
+                "answerloop": {
+                    "status": "completed_winner",
+                    "stop_reason": "plan_completed",
+                    "slots_executed": 3,
+                    "slots_recorded": 3,
+                    "max_calls_per_run": 5,
+                    "stages": {"pitch": 1, "sharpen": 1, "select": 1},
+                    "duration_seconds": 120,
+                    "deadline_headroom_seconds": 45,
+                    "winner_local_select_grade": 3,
+                    "stage_routes": {
+                        "pitch": {
+                            "requested": {"harness": "omp", "provider": "openrouter", "model": "qwen/qwen3-max"},
+                            "observed": {"provider": "openrouter", "model": null, "winner_model": "qwen/qwen3-max-2026"}
+                        },
+                        "select": {
+                            "requested": {"harness": "hermes", "provider": "zai", "model": "glm-5"},
+                            "observed": {"provider": "zai", "model": "glm-5"}
+                        }
+                    },
+                    "slots": [
+                        {"slot_index": 0, "stage": "pitch", "outcome": "captured", "duration_seconds": 50},
+                        {"slot_index": 1, "stage": "sharpen", "outcome": "captured", "duration_seconds": 40},
+                        {"slot_index": 2, "stage": "select", "outcome": "captured", "duration_seconds": 30}
+                    ],
+                    "validation_rejections": {}
+                }
+            }]
+        });
+        let mut epoch_out = String::new();
+        render_epoch(&mut epoch_out, &epoch_data, &Ui::fixed(10_000));
+        assert!(
+            epoch_out.contains("headroom_est=+45s"),
+            "missing headroom estimate: {epoch_out}"
+        );
+        assert!(
+            epoch_out.contains("local_select=3/3 (not jury)"),
+            "missing local select grade label: {epoch_out}"
+        );
+        assert!(
+            epoch_out.contains("pitch=req(omp:qwen/qwen3-max)/obs(winner:qwen/qwen3-max-2026)"),
+            "OMP null-honest route missing: {epoch_out}"
+        );
+        assert!(
+            epoch_out.contains("select=req(hermes:glm-5)/obs(glm-5)"),
+            "select route missing: {epoch_out}"
+        );
+        assert!(
+            epoch_out.contains(
+                "slots: #0 pitch captured 50s · #1 sharpen captured 40s · #2 select captured 30s"
+            ),
+            "per-slot timings missing: {epoch_out}"
+        );
+
+        let ops_data = json!({
+            "operations": [{
+                "operation_id": 42,
+                "kind": "answer",
+                "state": "final",
+                "epoch": 177,
+                "updated_at": 9990,
+                "has_job_id": true,
+                "has_txid": true,
+                "acknowledged": false,
+                "naturalness": {
+                    "one_word_sentence_triplet": true,
+                    "crammed_all_words_single_sentence": false,
+                    "high_history_overlap": false,
+                    "max_history_trigram_overlap_pct": 12
+                }
+            }]
+        });
+        let mut ops_out = String::new();
+        render_operations_list(&mut ops_out, &ops_data, &Ui::fixed(10_000));
+        assert!(
+            ops_out.contains("lint=[triplet]"),
+            "missing naturalness lint flags in operations list: {ops_out}"
         );
     }
 }

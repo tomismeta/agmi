@@ -866,7 +866,12 @@ impl Store {
             "SELECT o.id,o.kind,o.state,
                 {strict_epoch},
                 o.created_at,o.updated_at,o.next_at,o.generation,
-                o.job_id IS NOT NULL,o.txid IS NOT NULL,{link_columns},{evidence_columns},{timing_column},{model_column},({ack_expr})
+                o.job_id IS NOT NULL,o.txid IS NOT NULL,{link_columns},{evidence_columns},{timing_column},{model_column},({ack_expr}),
+                CASE WHEN o.kind='answer' THEN json_object(
+                    'answer',json_extract(CASE WHEN json_valid(o.payload) THEN o.payload ELSE '{{}}' END,'$.answer'),
+                    'words',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.words'),
+                    'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history')
+                ) ELSE NULL END
             FROM operations o {link_join} {evidence_join} {timing_join}
             WHERE (?1 IS NULL OR o.kind=?1) AND (?2 IS NULL OR o.state=?2)
                 AND (?3 IS NULL OR o.id<?3)
@@ -902,13 +907,14 @@ impl Store {
                         "operator_acknowledged_at": ack_at,
                     }),
                     r.get::<_, Option<String>>(16)?,
+                    r.get::<_, Option<String>>(18)?,
                 ))
             },
         )?;
         let mut operations = Vec::with_capacity(limit);
         let mut more = false;
         for row in rows {
-            let (mut operation, model_attempt) = row?;
+            let (mut operation, model_attempt, raw_naturalness_ctx) = row?;
             if operations.len() == limit {
                 more = true;
                 break;
@@ -917,6 +923,11 @@ impl Store {
                 .map(|value| serde_json::from_str::<Value>(&value))
                 .transpose()?
                 .unwrap_or(Value::Null);
+            if let Some(report) =
+                super::epoch::analyze_answer_row_naturalness(raw_naturalness_ctx.as_deref())
+            {
+                operation["naturalness"] = serde_json::to_value(&report)?;
+            }
             let empty = WaitEvidence::default();
             operation["wait"] = waits
                 .get(&operation["operation_id"].as_i64().unwrap_or(-1))

@@ -509,11 +509,12 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
 }
 
 /// Build bounded untrusted diagnostic context for `SharpenRequest.critique_context`
-/// combining the latest resolved pairwise `Select` critique and deterministic naturalness hints.
-pub(crate) fn format_sharpen_critique(
+/// combining the latest resolved pairwise `Select` critique and deterministic naturalness hints,
+/// returning `(formatted, truncated)` so callers can observe byte-budget truncation explicitly.
+pub(crate) fn format_sharpen_critique_checked(
     select: Option<&SelectCritiqueSnapshot>,
     lint: &AnswerNaturalnessReport,
-) -> String {
+) -> (String, bool) {
     let mut parts = Vec::new();
     let hints = lint.hints();
     if !hints.is_empty() {
@@ -537,9 +538,23 @@ pub(crate) fn format_sharpen_critique(
         }
     }
     if parts.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
-    truncate_utf8_bytes(&parts.join("\n"), MAX_SHARPEN_CRITIQUE_FORMAT_BYTES)
+    let joined = parts.join("\n");
+    let truncated = joined.len() > MAX_SHARPEN_CRITIQUE_FORMAT_BYTES;
+    (
+        truncate_utf8_bytes(&joined, MAX_SHARPEN_CRITIQUE_FORMAT_BYTES),
+        truncated,
+    )
+}
+
+/// Build bounded untrusted diagnostic context for `SharpenRequest.critique_context`
+/// combining the latest resolved pairwise `Select` critique and deterministic naturalness hints.
+pub(crate) fn format_sharpen_critique(
+    select: Option<&SelectCritiqueSnapshot>,
+    lint: &AnswerNaturalnessReport,
+) -> String {
+    format_sharpen_critique_checked(select, lint).0
 }
 
 impl PresentationOrder {
@@ -2011,6 +2026,11 @@ mod tests {
             format_sharpen_critique(Some(&eq_b), &AnswerNaturalnessReport::default())
         );
 
+        let (short_formatted, short_truncated) =
+            format_sharpen_critique_checked(Some(&eq_a), &AnswerNaturalnessReport::default());
+        assert!(!short_formatted.is_empty());
+        assert!(!short_truncated);
+
         let long_snap = SelectCritiqueSnapshot {
             rationale: "改".repeat(1200),
             ..snap_b
@@ -2019,7 +2039,9 @@ mod tests {
             one_word_sentence_triplet: true,
             ..Default::default()
         };
-        let formatted = format_sharpen_critique(Some(&long_snap), &lint);
+        let (formatted, truncated) = format_sharpen_critique_checked(Some(&long_snap), &lint);
+        assert!(truncated);
+        assert_eq!(formatted, format_sharpen_critique(Some(&long_snap), &lint));
         assert!(formatted.len() <= MAX_SHARPEN_CRITIQUE_FORMAT_BYTES);
         assert!(formatted.contains("Naturalness lint notes:"));
         assert!(formatted.contains("Candidate B"));
