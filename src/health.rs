@@ -819,9 +819,11 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "source":"answer","evidence_fresh":answer_fresh,
         "evidence":"last_local_observation_not_a_live_remote_check"
     });
+    let identity_read_http_seconds = effective["policy"]["identity"]["read_http_seconds"].as_u64();
     result["thresholds"] = json!({
         "stale_seconds":stale,"answer_grace_seconds":grace,
-        "cycle_floor_seconds":floor,"timing_source":if floor.is_some() {"effective"} else {"unavailable"}
+        "cycle_floor_seconds":floor,"identity_read_http_seconds":identity_read_http_seconds,
+        "timing_source":if floor.is_some() {"effective"} else {"unavailable"}
     });
     result["thresholds"]["lanes"] = thresholds;
     result["operational"] = json!({
@@ -853,36 +855,73 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     result
 }
 
+/// Typed classification of an automatic managed health wait (exit 3), keeping
+/// proven future retry deadlines distinct from bounded active in-flight I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitClass {
+    None,
+    TimedWait,
+    ActiveInFlight,
+}
+
+impl WaitClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TimedWait => "timed_wait",
+            Self::ActiveInFlight => "active_in_flight",
+        }
+    }
+}
+
 /// Classify a failed health check as a managed wait only when every issue
 /// is covered by that lane's own fresh, bounded automatic admission path.
 pub fn managed_health_wait(report: &Value) -> bool {
+    classify_managed_wait(report) != WaitClass::None
+}
+
+/// Classify a failed health check into `TimedWait`, `ActiveInFlight`, or `None`.
+pub fn classify_managed_wait(report: &Value) -> WaitClass {
     let Some(at) = report["checked_at"].as_i64() else {
-        return false;
+        return WaitClass::None;
     };
     let Some(issues) = report["issues"]
         .as_array()
         .filter(|issues| !issues.is_empty())
     else {
-        return false;
+        return WaitClass::None;
     };
     let stale_limit = report["thresholds"]["stale_seconds"]
         .as_i64()
         .filter(|&s| s > 0)
         .unwrap_or(Options::default().stale_seconds as i64);
+    let identity_read_timeout = report["thresholds"]["identity_read_http_seconds"]
+        .as_i64()
+        .filter(|&s| s > 0)
+        .unwrap_or(120);
     let identity_api = &report["components"]["api"]["identity"];
     let identity_retry = identity_api["retry_at"].as_i64().filter(|&next| next > at);
+    let identity_in_flight_bounded =
+        identity_api["in_flight_started_at"]
+            .as_i64()
+            .is_some_and(|started| {
+                started <= at && at.saturating_sub(started) <= identity_read_timeout
+            });
     let identity_in_flight = report["intervention"]["next_observation"]["owner"] == "account"
         && report["intervention"]["next_observation"]["purpose"] == "identity"
         && report["intervention"]["next_observation"]["status"] == "in_flight"
-        && matches!(identity_api["state"].as_str(), Some("degraded" | "unknown"));
+        && matches!(identity_api["state"].as_str(), Some("degraded" | "unknown"))
+        && identity_in_flight_bounded;
+    let identity_timed = identity_api["state"] == "degraded"
+        && identity_retry.is_some_and(|next| next.saturating_sub(at) <= stale_limit.max(60));
     let transient_identity_wait = report["hosted_identity"]["status"] == "unavailable"
         && report["hosted_identity"]["rejection"].is_null()
         && report["hosted_identity"]["last_verified_at"]
             .as_i64()
             .is_some_and(|ts| ts <= at && at.saturating_sub(ts) <= 86_400)
-        && ((identity_api["state"] == "degraded"
-            && identity_retry.is_some_and(|next| next.saturating_sub(at) <= stale_limit.max(60)))
-            || identity_in_flight);
+        && (identity_timed || identity_in_flight);
+    let mut uses_active_in_flight =
+        transient_identity_wait && !identity_timed && identity_in_flight;
     let ctrl_only_identity_unavailable = report["components"]["controller"]["state"] == "unknown"
         && report["components"]["controller"]["reasons"]
             .as_array()
@@ -931,7 +970,7 @@ pub fn managed_health_wait(report: &Value) -> bool {
         || !controller_ok_for_wait
         || (report["hosted_identity_verified"] != true && !transient_identity_wait)
     {
-        return false;
+        return WaitClass::None;
     }
     let timed_reason = |reason: &Value| {
         reason
@@ -952,16 +991,16 @@ pub fn managed_health_wait(report: &Value) -> bool {
         if intervention["resolution"] == "polling_not_guaranteed"
             || report["work"][lane]["required_missing_observation"].is_object()
         {
-            return false;
+            return WaitClass::None;
         }
         if matches!(component["state"].as_str(), Some("ok" | "disabled")) && !lane_blocked {
             continue;
         }
         let Some(reasons) = component["reasons"].as_array() else {
-            return false;
+            return WaitClass::None;
         };
         if reasons.is_empty() {
-            return false;
+            return WaitClass::None;
         }
         if transient_identity_wait
             && !lane_blocked
@@ -980,7 +1019,21 @@ pub fn managed_health_wait(report: &Value) -> bool {
             .or_else(|| report["thresholds"]["stale_seconds"].as_i64())
             .filter(|&s| s > 0)
             .unwrap_or(Options::default().stale_seconds as i64);
+        let lane_read_timeout = report["thresholds"]["lanes"][lane]["read_http_seconds"]
+            .as_i64()
+            .filter(|&s| s > 0)
+            .unwrap_or(120);
+        let lane_write_timeout = report["thresholds"]["lanes"][lane]["write_http_seconds"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .unwrap_or(90);
         let next = intervention["next_at"].as_i64().filter(|&next| next > at);
+        let discovery_started_bounded =
+            report["components"]["api"]["lanes"][lane]["in_flight_started_at"]
+                .as_i64()
+                .is_some_and(|started| {
+                    started <= at && at.saturating_sub(started) <= lane_read_timeout
+                });
         let in_flight_discovery = intervention["status"] == "none_required"
             && intervention["reason"] == "read_in_flight"
             && matches!(
@@ -989,19 +1042,33 @@ pub fn managed_health_wait(report: &Value) -> bool {
             )
             && intervention["read_dependency"]
                 .as_str()
-                .is_none_or(intervention::is_discovery_dependency);
+                .is_none_or(intervention::is_discovery_dependency)
+            && discovery_started_bounded;
         let in_flight_next_obs = intervention["status"] == "automatic_recovery"
             && intervention["next_observation"]["status"] == "in_flight";
         let is_judge_pending = lane == "judge" && in_flight_judge_assessment;
+        let is_active_effect_wait = component["mode"] == "active"
+            && lane_blocked
+            && admission["reason"] == "effect_in_flight"
+            && intervention["status"] == "automatic_recovery"
+            && intervention["reason"] == "effect_in_flight"
+            && intervention["next_action"] == "await_effect"
+            && report["pending_age_seconds"]
+                .as_u64()
+                .is_some_and(|age| age <= lane_write_timeout)
+            && reasons
+                .iter()
+                .all(|r| matches!(r.as_str(), Some("admission_blocked" | "effect_in_flight")));
         if !matches!(component["mode"].as_str(), Some("active" | "read_only")) {
-            return false;
+            return WaitClass::None;
         }
         if !in_flight_discovery
             && !is_judge_pending
+            && !is_active_effect_wait
             && (intervention["status"] != "automatic_recovery"
                 || (next.is_none() && !in_flight_next_obs))
         {
-            return false;
+            return WaitClass::None;
         }
         let is_strict_blocked_wait = component["mode"] == "active"
             && next.is_some()
@@ -1067,8 +1134,15 @@ pub fn managed_health_wait(report: &Value) -> bool {
                     )
                 )
             });
-        if !is_strict_blocked_wait && !is_transient_upstream_wait {
-            return false;
+        if !is_strict_blocked_wait && !is_transient_upstream_wait && !is_active_effect_wait {
+            return WaitClass::None;
+        }
+        if is_active_effect_wait
+            || (is_transient_upstream_wait
+                && next.is_none()
+                && (in_flight_discovery || in_flight_next_obs || is_judge_pending))
+        {
+            uses_active_in_flight = true;
         }
         for reason in reasons {
             if let Some(code) = reason.as_str() {
@@ -1082,29 +1156,41 @@ pub fn managed_health_wait(report: &Value) -> bool {
             explained.push("challenge_observation_stale");
         }
         if lane_blocked {
-            let reason = &admission["reason"];
-            let deadline = admission["not_before"]
-                .as_i64()
-                .max(admission["request_restriction_at"].as_i64());
-            if !timed_reason(reason)
-                || deadline.is_none_or(|until| until <= at || Some(until) > next)
-            {
-                return false;
-            }
-            aggregate_covered = true;
-            if let Some(code) = reason.as_str() {
-                explained.push(code);
+            if is_active_effect_wait {
+                aggregate_covered = true;
+                explained.push("effect_in_flight");
+            } else {
+                let reason = &admission["reason"];
+                let deadline = admission["not_before"]
+                    .as_i64()
+                    .max(admission["request_restriction_at"].as_i64());
+                if !timed_reason(reason)
+                    || deadline.is_none_or(|until| until <= at || Some(until) > next)
+                {
+                    return WaitClass::None;
+                }
+                aggregate_covered = true;
+                if let Some(code) = reason.as_str() {
+                    explained.push(code);
+                }
             }
         }
     }
-    issues.iter().all(|issue| {
+    let all_explained = issues.iter().all(|issue| {
         issue.as_str().is_some_and(|code| {
             (code == "admission_blocked"
                 && aggregate_covered
                 && report["admission_blocked"] == true)
                 || explained.contains(&code)
         })
-    })
+    });
+    if !all_explained {
+        WaitClass::None
+    } else if uses_active_in_flight {
+        WaitClass::ActiveInFlight
+    } else {
+        WaitClass::TimedWait
+    }
 }
 
 /// Compact 3-axis operator summary for `agmi health --summary`: separates
@@ -1136,6 +1222,11 @@ pub fn summary_report(report: &Value) -> Value {
         .any(|lane| report["components"][lane]["mode"] == "read_only");
     let reload_is_blocked =
         report["reload_blocked"] == true || report["effective_runtime"]["reload_blocked"] == true;
+    let wait_class = if report["healthy"] == true {
+        WaitClass::None
+    } else {
+        classify_managed_wait(report)
+    };
     let participation_status = if report["healthy"] == true {
         if report["paused"] == true || all_lanes_inactive {
             "intentionally_inactive"
@@ -1146,7 +1237,7 @@ pub fn summary_report(report: &Value) -> Value {
         } else {
             "operational"
         }
-    } else if managed_health_wait(report) {
+    } else if wait_class != WaitClass::None {
         "degraded_waiting_automatically"
     } else if report["intervention"]["status"] == "automatic_recovery" {
         "degraded"
@@ -1211,6 +1302,7 @@ pub fn summary_report(report: &Value) -> Value {
         },
         "participation": {
             "status": participation_status,
+            "wait_kind": wait_class.as_str(),
             "paused": report["paused"],
             "hosted_identity": report["hosted_identity"]["status"],
             "lanes": lanes,

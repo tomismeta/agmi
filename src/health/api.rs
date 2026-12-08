@@ -70,6 +70,7 @@ fn empty(reason: &str) -> Value {
         "last_failure_at": null,
         "failure_category": null,
         "retry_at": null,
+        "in_flight_started_at": null,
         "evidence": "last_recorded_read_not_live_probe"
     })
 }
@@ -194,6 +195,12 @@ pub(super) fn project(row: Option<&Value>, at: i64, stale: u64) -> Value {
             .and_then(|_| timestamp(row, "last_http_success_at"))
     );
     component["retry_at"] = json!(retry);
+    let in_flight = row["state"] == "in_flight" || row["in_flight"] == true;
+    component["in_flight_started_at"] = json!(if in_flight {
+        timestamp(row, "started_at")
+    } else {
+        None
+    });
     // Never copy arbitrary source error strings into the health contract.
     if failed {
         component["failure_category"] = json!(crate::store::safe_read_category(

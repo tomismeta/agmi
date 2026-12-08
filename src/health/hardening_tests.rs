@@ -677,3 +677,96 @@ fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_id
         "sustained stale mine discovery must exit 1 even if in_flight"
     );
 }
+
+#[test]
+fn in_flight_identity_discovery_and_effect_waits_fail_closed_past_timeout() {
+    let at = 10_000_i64;
+
+    // 1. Hung identity_in_flight past identity_read_http_seconds (120s) must fail closed.
+    let (config, options, mut id_status) = super::tests::fixture();
+    id_status["hosted_identity"] = json!({
+        "status": "unavailable",
+        "observed_at": at - 5,
+        "last_verified_at": at - 600,
+        "rejection": null,
+        "legacy_failure": false
+    });
+    id_status["reads"].as_array_mut().unwrap().push(json!({
+        "owner": "account",
+        "purpose": "identity",
+        "resource": "identity",
+        "state": "in_flight",
+        "started_at": at - 10,
+        "last_success_at": at - 600,
+        "failures": 0,
+        "status": 200
+    }));
+    let fresh_id = evaluate(&config, options, &id_status, at);
+    assert_eq!(classify_managed_wait(&fresh_id), WaitClass::ActiveInFlight);
+    assert_eq!(
+        summary_report(&fresh_id)["participation"]["wait_kind"],
+        "active_in_flight"
+    );
+
+    // Move started_at beyond read_http_seconds (120s): hung probe must NOT mask health.
+    let last_idx = id_status["reads"].as_array().unwrap().len() - 1;
+    id_status["reads"][last_idx]["started_at"] = json!(at - 121);
+    let hung_id = evaluate(&config, options, &id_status, at);
+    assert_eq!(
+        classify_managed_wait(&hung_id),
+        WaitClass::None,
+        "hung identity probe past timeout must fail closed: {hung_id}"
+    );
+    // Missing started_at must also fail closed.
+    id_status["reads"][last_idx]["started_at"] = json!(null);
+    let no_start_id = evaluate(&config, options, &id_status, at);
+    assert_eq!(classify_managed_wait(&no_start_id), WaitClass::None);
+
+    // 2. Hung discovery in_flight past lane read_http_seconds (120s) must fail closed.
+    let (config2, options2, mut disc_status) = super::tests::fixture();
+    let stale = options2.stale_seconds as i64;
+    disc_status["observations"]["mine"]["observed_at"] = json!(at - stale - 5);
+    for r in disc_status["reads"].as_array_mut().unwrap().iter_mut() {
+        if r["owner"] == "mine" && r["purpose"] == "discovery" {
+            r["state"] = json!("in_flight");
+            r["started_at"] = json!(at - 200);
+            r["last_success_at"] = json!(at - stale - 5);
+        }
+    }
+    let hung_disc = evaluate(&config2, options2, &disc_status, at);
+    assert_eq!(
+        classify_managed_wait(&hung_disc),
+        WaitClass::None,
+        "hung discovery probe past read_http_seconds must fail closed: {hung_disc}"
+    );
+
+    // 3. Bounded effect_in_flight within write_http_seconds (90s) classifies as ActiveInFlight;
+    //    overdue effect_in_flight (> 90s) fails closed.
+    let (config3, options3, mut eff_status) = super::tests::fixture();
+    eff_status["admission_blocked"] = json!(true);
+    eff_status["observations"]["answer"]["answered"] = json!(false);
+    eff_status["pending"] =
+        json!({"id": 77, "kind": "answer", "state": "dispatching", "created_at": at - 20});
+    eff_status["work"]["answer"]["phase"] = json!("submitting");
+    eff_status["work"]["answer"]["progress"] = json!("waiting");
+    eff_status["work"]["answer"]["reason"] = json!("effect_in_flight");
+    eff_status["participation"]["lanes"]["answer"]["allowed"] = json!(false);
+    eff_status["participation"]["lanes"]["answer"]["reason"] = json!("effect_in_flight");
+    eff_status["participation"]["lanes"]["answer"]["state"] = json!("fenced");
+    eff_status["work"]["answer"]["admission"]["allowed"] = json!(false);
+    eff_status["work"]["answer"]["admission"]["reason"] = json!("effect_in_flight");
+    eff_status["work"]["answer"]["admission"]["state"] = json!("fenced");
+    let active_eff = evaluate(&config3, options3, &eff_status, at);
+    assert_eq!(
+        classify_managed_wait(&active_eff),
+        WaitClass::ActiveInFlight,
+        "in-flight write within write_http_seconds should be ActiveInFlight: {active_eff}"
+    );
+    eff_status["pending"]["created_at"] = json!(at - 95);
+    let overdue_eff = evaluate(&config3, options3, &eff_status, at);
+    assert_eq!(
+        classify_managed_wait(&overdue_eff),
+        WaitClass::None,
+        "overdue effect_in_flight past write_http_seconds must fail closed: {overdue_eff}"
+    );
+}

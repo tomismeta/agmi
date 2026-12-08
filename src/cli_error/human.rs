@@ -329,6 +329,10 @@ fn summary_binding_axis(data: &Value, ui: &Ui) -> String {
                     "Upstream wait · next {} · no operator action",
                     ui.format_ts(ts)
                 ),
+                None if data["participation"]["wait_kind"] == "active_in_flight" => {
+                    "Upstream request in flight · awaiting bounded response · no operator action"
+                        .to_owned()
+                }
                 None => "Upstream wait · automatic recovery · no operator action".to_owned(),
             }
         } else if ctrl_comp != "ok"
