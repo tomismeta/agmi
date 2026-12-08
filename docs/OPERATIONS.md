@@ -531,6 +531,9 @@ Native authentication and OS privilege isolation remain deployment prerequisites
 For open-weight or budget-sensitive models, an explicit **2-pitch / 1-sharpen (`2/1`)** topology (`max_calls_per_run = 5`: 2 Pitches, 1 Pitch Select, 1 critique-guided Sharpen, 1 Sharpen Select) gives strong rubric lift per call while fitting comfortably inside normal epoch windows:
 
 ```toml
+[capabilities.answer.preparation]
+max_attempts_per_work = 5 # Must be >= 3 (or "unbounded") to allow multi-call answer_loop
+
 [capabilities.answer.preparation.answer_loop]
 enabled = true
 pitch_count = 2

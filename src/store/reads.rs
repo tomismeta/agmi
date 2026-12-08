@@ -1292,9 +1292,6 @@ impl Store {
         // previous answer as a source/relevance predicate.
         cached.context.set_admission_open(true);
         if !self.reconciliation_decay_relevant_at(config, id, &cached.context, at)? {
-            if !cached.context.decay_current_at(config, at) {
-                pass.invalidated = true;
-            }
             return Ok(false);
         }
         if cached.totals.is_none() {

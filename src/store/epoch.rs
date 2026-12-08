@@ -27,7 +27,12 @@ pub(super) fn analyze_answer_row_naturalness(
 
 fn sanitize_public_route_token(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains(":/")
+    {
         return None;
     }
     if trimmed
@@ -812,6 +817,62 @@ mod tests {
         assert!(!encoded.contains("PRIVATE_RUN_ID_CANARY"));
         assert!(!encoded.contains("/home/secret/private-path"));
         assert!(!encoded.contains("secret.internal.example"));
+
+        // End-to-end R1-01 regression: harness envelope carrying a local filesystem path
+        // in `winner_model` must be dropped by public `epoch_page(private=false)` while
+        // valid `vendor/model:tag` identifiers remain visible.
+        let path_reported = crate::solver::contract::NativeReportedEvidence {
+            provider: Some(crate::solver::contract::Reported {
+                value: "openrouter".into(),
+                source: crate::solver::contract::EvidenceSource::NativeEnvelope,
+            }),
+            winner_model: Some(crate::solver::contract::Reported {
+                value: "/home/fixture/model.gguf".into(),
+                source: crate::solver::contract::EvidenceSource::NativeEnvelope,
+            }),
+            ..Default::default()
+        };
+        let path_obs = crate::solver::contract::observed_route_value(&path_reported, None)
+            .expect("observed route value")
+            .to_string();
+        let tag_reported = crate::solver::contract::NativeReportedEvidence {
+            provider: Some(crate::solver::contract::Reported {
+                value: "openrouter".into(),
+                source: crate::solver::contract::EvidenceSource::NativeEnvelope,
+            }),
+            winner_model: Some(crate::solver::contract::Reported {
+                value: "qwen/qwen3-max:nitro".into(),
+                source: crate::solver::contract::EvidenceSource::NativeEnvelope,
+            }),
+            ..Default::default()
+        };
+        let tag_obs = crate::solver::contract::observed_route_value(&tag_reported, None)
+            .expect("observed route value")
+            .to_string();
+        store
+            .db
+            .execute(
+                "UPDATE answerloop_slot SET observed_route_json=?1 WHERE id=10",
+                [path_obs],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE answerloop_slot SET observed_route_json=?1 WHERE id=11",
+                [tag_obs],
+            )
+            .unwrap();
+        let page2 = store.epoch_page(20, true, &[], None, 50, false).unwrap();
+        assert!(!page2.to_string().contains("/home/fixture"));
+        assert_eq!(
+            page2["rows"][0]["answerloop"]["stage_routes"]["pitch"]["observed"]["winner_model"],
+            Value::Null
+        );
+        assert_eq!(
+            page2["rows"][0]["answerloop"]["stage_routes"]["sharpen"]["observed"]["winner_model"],
+            "qwen/qwen3-max:nitro"
+        );
     }
 
     #[test]

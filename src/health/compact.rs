@@ -504,7 +504,31 @@ pub fn compact_diagnostics(data: &mut Value) {
                 ],
                 &mut truncated,
             );
+            if name == "risk" && source["risk"]["uncertainty_summary"].is_object() {
+                out["risk"]["uncertainty_summary"] = fields(
+                    &source["risk"]["uncertainty_summary"],
+                    &[
+                        "unresolved_effects",
+                        "unresolved_model_attempts",
+                        "awaiting_checkpoint_finality",
+                        "total_tracked",
+                    ],
+                    &mut truncated,
+                );
+            }
         }
+    }
+    if source["uncertainty_summary"].is_object() {
+        out["uncertainty_summary"] = fields(
+            &source["uncertainty_summary"],
+            &[
+                "unresolved_effects",
+                "unresolved_model_attempts",
+                "awaiting_checkpoint_finality",
+                "total_tracked",
+            ],
+            &mut truncated,
+        );
     }
     if source["linger"].is_object() {
         out["linger"] = fields(
@@ -1102,6 +1126,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                     name.as_str(),
                     "operational"
                         | "risk"
+                        | "uncertainty_summary"
                         | "historical_uncertainty"
                         | "intervention"
                         | "work"

@@ -2441,30 +2441,38 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
         .record_lane_participation(LaneId::Judge, &stamp, &assessment)
         .unwrap();
 
-    // Past valid_until: Op 1 (epoch 18 <= 20-2) stays decayed; Ops 2 & 3 drop decay and invalidate pass.
+    // Past valid_until: checking a non-monotone recent Judge op (epoch 19, E-1) or
+    // epochless op FIRST must NOT invalidate the pass for older monotone ops (epoch 18, E-2).
     let expired = at + 200;
     let mut pass = ReconciliationPass::default();
-    assert!(
-        store
-            .reconciliation_delayed(&config, LaneId::Judge, 1, expired, &mut pass)
-            .unwrap(),
-        "judge op >=2 epochs behind stamped observed epoch stays decayed across stale discovery"
-    );
     assert!(
         !store
             .reconciliation_delayed(&config, LaneId::Judge, 2, expired, &mut pass)
             .unwrap(),
         "judge op only 1 epoch behind must still require fresh assessment"
     );
-    assert!(pass.invalidated);
-    let mut pass3 = ReconciliationPass::default();
+    assert!(
+        !pass.invalidated,
+        "non-monotone row missing fresh assessment must not invalidate pass for older rows"
+    );
+    assert!(
+        store
+            .reconciliation_delayed(&config, LaneId::Judge, 1, expired, &mut pass)
+            .unwrap(),
+        "judge op >=2 epochs behind stamped observed epoch must stay decayed in the same pass"
+    );
     assert!(
         !store
-            .reconciliation_delayed(&config, LaneId::Judge, 3, expired, &mut pass3)
+            .reconciliation_delayed(&config, LaneId::Judge, 3, expired, &mut pass)
             .unwrap(),
         "judge op lacking epoch must expire at valid_until"
     );
-    assert!(pass3.invalidated);
+    assert!(
+        store
+            .reconciliation_delayed(&config, LaneId::Judge, 1, expired, &mut pass)
+            .unwrap(),
+        "epoch-18 judge op must remain decayed even after epochless op in the same pass"
+    );
 }
 
 #[test]

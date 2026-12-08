@@ -740,13 +740,22 @@ fn in_flight_identity_discovery_and_effect_waits_fail_closed_past_timeout() {
         "hung discovery probe past read_http_seconds must fail closed: {hung_disc}"
     );
 
-    // 3. Bounded effect_in_flight within write_http_seconds (90s) classifies as ActiveInFlight;
-    //    overdue effect_in_flight (> 90s) fails closed.
+    // 3. Bounded effect_in_flight uses this lane's dispatching row (`http_deadline` or
+    //    `updated_at` vs write_http_seconds), never global `pending.created_at`.
     let (config3, options3, mut eff_status) = super::tests::fixture();
     eff_status["admission_blocked"] = json!(true);
     eff_status["observations"]["answer"]["answered"] = json!(false);
     eff_status["pending"] =
-        json!({"id": 77, "kind": "answer", "state": "dispatching", "created_at": at - 20});
+        json!({"id": 77, "kind": "answer", "state": "dispatching", "created_at": at - 180});
+    eff_status["pending_work"] = json!([{
+        "operation_id": 77,
+        "kind": "answer",
+        "state": "dispatching",
+        "created_at": at - 180,
+        "updated_at": at - 5,
+        "http_deadline": at + 85,
+    }]);
+    eff_status["work"]["answer"]["operation_id"] = json!(77);
     eff_status["work"]["answer"]["phase"] = json!("submitting");
     eff_status["work"]["answer"]["progress"] = json!("waiting");
     eff_status["work"]["answer"]["reason"] = json!("effect_in_flight");
@@ -760,14 +769,116 @@ fn in_flight_identity_discovery_and_effect_waits_fail_closed_past_timeout() {
     assert_eq!(
         classify_managed_wait(&active_eff),
         WaitClass::ActiveInFlight,
-        "in-flight write within write_http_seconds should be ActiveInFlight: {active_eff}"
+        "fresh dispatch with old created_at (180s prep) and valid http_deadline must be ActiveInFlight: {active_eff}"
     );
-    eff_status["pending"]["created_at"] = json!(at - 95);
-    let overdue_eff = evaluate(&config3, options3, &eff_status, at);
+    eff_status["pending_work"][0]["http_deadline"] = json!(at - 5);
+    let overdue_deadline = evaluate(&config3, options3, &eff_status, at);
     assert_eq!(
-        classify_managed_wait(&overdue_eff),
+        classify_managed_wait(&overdue_deadline),
         WaitClass::None,
-        "overdue effect_in_flight past write_http_seconds must fail closed: {overdue_eff}"
+        "overdue effect_in_flight past http_deadline must fail closed: {overdue_deadline}"
+    );
+    // Fallback without http_deadline uses updated_at vs write_http_seconds (90s), failing closed if absent.
+    eff_status["pending_work"][0]["http_deadline"] = Value::Null;
+    eff_status["pending_work"][0]["updated_at"] = json!(at - 10);
+    assert_eq!(
+        classify_managed_wait(&evaluate(&config3, options3, &eff_status, at)),
+        WaitClass::ActiveInFlight
+    );
+    eff_status["pending_work"][0]["updated_at"] = json!(at - 95);
+    assert_eq!(
+        classify_managed_wait(&evaluate(&config3, options3, &eff_status, at)),
+        WaitClass::None
+    );
+    eff_status["pending_work"] = json!([]);
+    assert_eq!(
+        classify_managed_wait(&evaluate(&config3, options3, &eff_status, at)),
+        WaitClass::None,
+        "missing lane dispatching row must fail closed"
+    );
+}
+
+#[test]
+fn effect_in_flight_end_to_end_uses_dispatch_deadline_not_creation_age() {
+    use crate::config::{Config, Mode};
+    use crate::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.network.chain = format!(
+        "test-eff-e2e-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    cfg.network.address = format!("poa1{}", "9".repeat(32));
+    cfg.network.base_url = "https://api.example.invalid".to_owned();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    let store = Store::open(&cfg).unwrap();
+    let at = crate::store::now();
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("UPDATE control SET paused=0 WHERE singleton=1", [])
+            .unwrap();
+    }
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO hosted_identity_evidence(singleton,status,observed_at,last_verified_at,rejection,legacy_failure)
+             VALUES (1,'verified',?1,?1,NULL,0)",
+            [at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status)
+             VALUES ('account','identity','hosted_me',0,0,?1,?1,?1,?1,200),
+                    ('answer','discovery','challenge',0,0,?1,?1,?1,?1,200)",
+            [at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,0,1,?1,?1,200,?1,0,'fp','{}')",
+            [at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,created_at,updated_at)
+             VALUES (77,'answer','200:fp','dispatching','{\"solver\":{\"kind\":\"answer\",\"epoch\":200}}',0,'rev',?1,?2)",
+            rusqlite::params![at - 180, at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,http_deadline,blocked_since,observed_at)
+             VALUES (77,?1,?2,?2)",
+            rusqlite::params![at + 85, at - 5],
+        )
+        .unwrap();
+    }
+    let status = store.status(&cfg).unwrap();
+    let health_ok = evaluate(&cfg, Options::default(), &status, at);
+    assert_eq!(
+        classify_managed_wait(&health_ok),
+        WaitClass::ActiveInFlight,
+        "real Store::status + evaluate with 180s prep + fresh http_deadline must be ActiveInFlight: {health_ok}"
+    );
+    // Past http_deadline (even while discovery & identity are still fresh): must fail closed.
+    let mut overdue_status = status.clone();
+    overdue_status["pending_work"][0]["http_deadline"] = json!(at - 1);
+    let health_expired = evaluate(&cfg, Options::default(), &overdue_status, at);
+    assert_eq!(
+        classify_managed_wait(&health_expired),
+        WaitClass::None,
+        "real Store::status + evaluate past http_deadline must fail closed: {health_expired}"
     );
 }
 
@@ -843,6 +954,18 @@ fn canonical_uncertainty_summary_matches_across_status_health_summary_and_triage
         expected
     );
     assert_eq!(triage["uncertainty_summary"], expected);
+    let mut compact_status = status.clone();
+    compact_diagnostics(&mut compact_status);
+    assert_eq!(
+        compact_status["uncertainty_summary"], expected,
+        "compact status --json must preserve uncertainty_summary"
+    );
+    let mut compact_health = health.clone();
+    compact_diagnostics(&mut compact_health);
+    assert_eq!(
+        compact_health["risk"]["uncertainty_summary"], expected,
+        "compact health --json must preserve risk.uncertainty_summary"
+    );
     assert_eq!(triage["total_unresolved"], 6);
     assert_eq!(
         triage["actionable_count"].as_u64().unwrap() + triage["retained_count"].as_u64().unwrap(),

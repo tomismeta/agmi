@@ -1048,15 +1048,41 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
         let in_flight_next_obs = intervention["status"] == "automatic_recovery"
             && intervention["next_observation"]["status"] == "in_flight";
         let is_judge_pending = lane == "judge" && in_flight_judge_assessment;
+        let dispatching_in_flight_bounded = report["pending_work"].as_array().is_some_and(|rows| {
+            let target_id = report["work"][lane]["operation_id"].as_i64();
+            let mut matched = false;
+            for row in rows {
+                if row["kind"].as_str() != Some(lane)
+                    || row["state"].as_str() != Some("dispatching")
+                {
+                    continue;
+                }
+                if let Some(tid) = target_id
+                    && row["operation_id"].as_i64() != Some(tid)
+                {
+                    continue;
+                }
+                matched = true;
+                let within_budget = row["http_deadline"].as_i64().map_or_else(
+                    || age(&row["updated_at"], at).is_some_and(|s| s <= lane_write_timeout),
+                    |deadline| at <= deadline,
+                );
+                if !within_budget {
+                    return false;
+                }
+            }
+            matched
+        });
         let is_active_effect_wait = component["mode"] == "active"
             && lane_blocked
             && admission["reason"] == "effect_in_flight"
-            && intervention["status"] == "automatic_recovery"
+            && matches!(
+                intervention["status"].as_str(),
+                Some("none_required" | "automatic_recovery")
+            )
             && intervention["reason"] == "effect_in_flight"
             && intervention["next_action"] == "await_effect"
-            && report["pending_age_seconds"]
-                .as_u64()
-                .is_some_and(|age| age <= lane_write_timeout)
+            && dispatching_in_flight_bounded
             && reasons
                 .iter()
                 .all(|r| matches!(r.as_str(), Some("admission_blocked" | "effect_in_flight")));

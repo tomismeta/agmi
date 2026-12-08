@@ -2864,6 +2864,7 @@ where
     let mut losses = 0u64;
     let mut ties = 0u64;
     let mut identical_unassessed = 0u64;
+    let mut assessed_comparisons = 0u64;
     let mut undecided = 0u64;
     let mut errors = 0u64;
     let mut nat_triplets = 0u64;
@@ -2972,6 +2973,9 @@ where
                         let eligibility_assessed = res
                             .pointer("/simulated_local_comparison/eligibility_assessed")
                             .and_then(Value::as_bool);
+                        if eligibility_assessed == Some(true) {
+                            assessed_comparisons = assessed_comparisons.saturating_add(1);
+                        }
                         let is_identical_shortcut = eligibility_assessed == Some(false)
                             && comparison_basis == Some("identical_to_historical_baseline");
                         let verdict = match preferred {
@@ -3161,9 +3165,7 @@ where
         "ties": ties,
         "assessed_ties": ties.saturating_sub(identical_unassessed),
         "identical_unassessed": identical_unassessed,
-        "assessed_comparisons": wins
-            .saturating_add(losses)
-            .saturating_add(ties.saturating_sub(identical_unassessed)),
+        "assessed_comparisons": assessed_comparisons,
         "undecided": undecided,
         "errors": errors,
         "naturalness_flags": {
@@ -4761,6 +4763,69 @@ mod tests {
         assert!(summary["runs"][0]["generation_requested_route"].is_object());
         assert!(summary["runs"][0]["comparison_requested_route"].is_object());
         assert!(batch_report_path.exists());
+
+        // 2b. R1-05 regression: when Select marks both candidates ineligible (`neither_eligible`),
+        //     batch must count undecided=1, ties=0, identical_unassessed=0, and assessed_comparisons=1.
+        let ne_report = report_dir.join("batch-neither-eligible.json");
+        let ne_opts = SimulateAnswerBatchOptions {
+            start_epoch: 52,
+            end_epoch: 52,
+            output: Some(ne_report.clone()),
+            ..confirmed_opts.clone()
+        };
+        let ne_summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &ne_opts,
+            |req, _model, _timeout| async move {
+                match req {
+                    NativeRequest::Answer(task) => Ok(fake_ok_answer(&format!(
+                        "Simulated neither-eligible draft with {} for epoch {}.",
+                        task.request().words.join(" and "),
+                        task.request().epoch
+                    ))),
+                    NativeRequest::Select(_) => Ok(NativeCompletion {
+                        result: Ok(NativeArtifact::Select(SelectArtifact {
+                            choice: SelectChoice::Tie,
+                            reason_code: SelectReasonCode::TieEquivalent,
+                            grade_a: 0,
+                            grade_b: 0,
+                            preserves_rules_a: false,
+                            preserves_rules_b: false,
+                            rationale: "neither candidate satisfies rules".into(),
+                            provider: "test".into(),
+                            model: "openai/test".into(),
+                            run_id: "sim-ne".into(),
+                        })),
+                        evidence: NativeAttemptCompletion {
+                            phase: NativePhase::ArtifactValidation,
+                            execution: NativeExecution::Completed,
+                            outcome: NativeOutcome::Captured,
+                            reason_code: NativeReasonCode::Captured,
+                            grade_failure: None,
+                            select_failure: None,
+                            process_failure: None,
+                            collected_at: Some(now()),
+                            preflight_started_at: Some(now()),
+                            inference_spawned_at: Some(now()),
+                            reported: Default::default(),
+                            cancellation: Default::default(),
+                        },
+                    }),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ne_summary["wins"], 0);
+        assert_eq!(ne_summary["losses"], 0);
+        assert_eq!(ne_summary["ties"], 0);
+        assert_eq!(ne_summary["undecided"], 1);
+        assert_eq!(ne_summary["identical_unassessed"], 0);
+        assert_eq!(ne_summary["assessed_comparisons"], 1);
+        assert_eq!(ne_summary["runs"][0]["preferred"], "neither_eligible");
+        assert_eq!(ne_summary["runs"][0]["eligibility_assessed"], true);
 
         // 3. Confirmed batch where every epoch fails with an outer Err after attempting a call sets
         //    all_failed=true, keeps total_calls=null (never mixing used + attempted), and tracks
