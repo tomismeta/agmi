@@ -2,6 +2,7 @@
 //!
 //! Enforces consistent terminal, pollable, preparing, and unresolved-model checks
 //! across store, runtime, and health projections.
+#![deny(clippy::wildcard_enum_match_arm)]
 use std::fmt;
 
 /// Closed set of persisted `operations.state` values.
@@ -156,59 +157,204 @@ impl OperationState {
 
     /// States eligible for bound job/receipt reconciliation polling.
     pub(crate) const fn is_pollable(self) -> bool {
-        matches!(
-            self,
-            Self::Queued | Self::Unknown | Self::IncludedPending | Self::Confirmed
-        )
+        match self {
+            Self::Queued | Self::Unknown | Self::IncludedPending | Self::Confirmed => true,
+            Self::Generating
+            | Self::LoopActive
+            | Self::RetryModel
+            | Self::ModelUnknown
+            | Self::SupersededModelUnknown
+            | Self::AbandonedModel
+            | Self::PrelaunchFailed
+            | Self::LocallyRejected
+            | Self::Abstained
+            | Self::Generated
+            | Self::Prepared
+            | Self::Retry
+            | Self::Dispatching
+            | Self::Completed
+            | Self::Final
+            | Self::Rejected
+            | Self::Refused
+            | Self::Expired
+            | Self::Stale
+            | Self::Discarded => false,
+        }
     }
 
     /// States where an operation is actively preparing a local model artifact.
     pub(crate) const fn is_preparing(self) -> bool {
-        matches!(self, Self::Generating | Self::LoopActive)
+        match self {
+            Self::Generating | Self::LoopActive => true,
+            Self::RetryModel
+            | Self::ModelUnknown
+            | Self::SupersededModelUnknown
+            | Self::AbandonedModel
+            | Self::PrelaunchFailed
+            | Self::LocallyRejected
+            | Self::Abstained
+            | Self::Generated
+            | Self::Prepared
+            | Self::Retry
+            | Self::Dispatching
+            | Self::Queued
+            | Self::IncludedPending
+            | Self::Confirmed
+            | Self::Unknown
+            | Self::Completed
+            | Self::Final
+            | Self::Rejected
+            | Self::Refused
+            | Self::Expired
+            | Self::Stale
+            | Self::Discarded => false,
+        }
     }
 
     /// States representing unresolved model execution uncertainty.
     pub(crate) const fn is_unresolved_model(self) -> bool {
-        matches!(self, Self::ModelUnknown | Self::SupersededModelUnknown)
+        match self {
+            Self::ModelUnknown | Self::SupersededModelUnknown => true,
+            Self::Generating
+            | Self::LoopActive
+            | Self::RetryModel
+            | Self::AbandonedModel
+            | Self::PrelaunchFailed
+            | Self::LocallyRejected
+            | Self::Abstained
+            | Self::Generated
+            | Self::Prepared
+            | Self::Retry
+            | Self::Dispatching
+            | Self::Queued
+            | Self::IncludedPending
+            | Self::Confirmed
+            | Self::Unknown
+            | Self::Completed
+            | Self::Final
+            | Self::Rejected
+            | Self::Refused
+            | Self::Expired
+            | Self::Stale
+            | Self::Discarded => false,
+        }
     }
 
     /// Active in-progress or unresolved remote work for health component evaluation.
     pub(crate) const fn is_current_remote_work(self) -> bool {
-        matches!(self, Self::Unknown | Self::Queued | Self::IncludedPending)
+        match self {
+            Self::Unknown | Self::Queued | Self::IncludedPending => true,
+            Self::Generating
+            | Self::LoopActive
+            | Self::RetryModel
+            | Self::ModelUnknown
+            | Self::SupersededModelUnknown
+            | Self::AbandonedModel
+            | Self::PrelaunchFailed
+            | Self::LocallyRejected
+            | Self::Abstained
+            | Self::Generated
+            | Self::Prepared
+            | Self::Retry
+            | Self::Dispatching
+            | Self::Confirmed
+            | Self::Completed
+            | Self::Final
+            | Self::Rejected
+            | Self::Refused
+            | Self::Expired
+            | Self::Stale
+            | Self::Discarded => false,
+        }
     }
 
     /// Active work across preparation, sealed-candidate, or unsettled remote phases.
     pub(crate) const fn is_current_work(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Unknown
-                | Self::LoopActive
-                | Self::Generating
-                | Self::Generated
-                | Self::Prepared
-                | Self::Dispatching
-                | Self::Retry
-                | Self::Queued
-                | Self::IncludedPending
-        )
+            | Self::LoopActive
+            | Self::Generating
+            | Self::Generated
+            | Self::Prepared
+            | Self::Dispatching
+            | Self::Retry
+            | Self::Queued
+            | Self::IncludedPending => true,
+            Self::RetryModel
+            | Self::ModelUnknown
+            | Self::SupersededModelUnknown
+            | Self::AbandonedModel
+            | Self::PrelaunchFailed
+            | Self::LocallyRejected
+            | Self::Abstained
+            | Self::Confirmed
+            | Self::Completed
+            | Self::Final
+            | Self::Rejected
+            | Self::Refused
+            | Self::Expired
+            | Self::Stale
+            | Self::Discarded => false,
+        }
     }
 
     /// Judge model states whose assignment relevance remains unassessed.
     pub(crate) const fn is_judge_unassessed_model(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::ModelUnknown
-                | Self::SupersededModelUnknown
-                | Self::AbandonedModel
-                | Self::RetryModel
-                | Self::PrelaunchFailed
-                | Self::Rejected
-        )
+            | Self::SupersededModelUnknown
+            | Self::AbandonedModel
+            | Self::RetryModel
+            | Self::PrelaunchFailed
+            | Self::Rejected => true,
+            Self::Generating
+            | Self::LoopActive
+            | Self::LocallyRejected
+            | Self::Abstained
+            | Self::Generated
+            | Self::Prepared
+            | Self::Retry
+            | Self::Dispatching
+            | Self::Queued
+            | Self::IncludedPending
+            | Self::Confirmed
+            | Self::Unknown
+            | Self::Completed
+            | Self::Final
+            | Self::Refused
+            | Self::Expired
+            | Self::Stale
+            | Self::Discarded => false,
+        }
     }
 
     /// States eligible for historical missing-job reconciliation cadence decay.
     pub(crate) const fn is_decay_candidate(self) -> bool {
-        matches!(self, Self::Queued | Self::Unknown)
+        match self {
+            Self::Queued | Self::Unknown => true,
+            Self::Generating
+            | Self::LoopActive
+            | Self::RetryModel
+            | Self::ModelUnknown
+            | Self::SupersededModelUnknown
+            | Self::AbandonedModel
+            | Self::PrelaunchFailed
+            | Self::LocallyRejected
+            | Self::Abstained
+            | Self::Generated
+            | Self::Prepared
+            | Self::Retry
+            | Self::Dispatching
+            | Self::IncludedPending
+            | Self::Confirmed
+            | Self::Completed
+            | Self::Final
+            | Self::Rejected
+            | Self::Refused
+            | Self::Expired
+            | Self::Stale
+            | Self::Discarded => false,
+        }
     }
 }
 

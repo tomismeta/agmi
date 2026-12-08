@@ -1483,12 +1483,35 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         ),
         ("historical_model_unknown", "Historical · model_unknown"),
     ];
-    for (key, label) in sections {
+    for (key, base_label) in sections {
         let bucket = &data["buckets"][key];
         let count = bucket["count"].as_u64().unwrap_or(0);
         if count == 0 {
             continue;
         }
+        let past_count = bucket["past_epoch_count"].as_u64().unwrap_or(0);
+        let label = match (key, past_count) {
+            ("current_unbound", p) if p > 0 && p == count => {
+                "Past-epoch · unbound (retry-eligible or unassessed; no safe auto-reconcile)"
+                    .to_owned()
+            }
+            ("current_unbound", p) if p > 0 => {
+                format!("Active/Past · unbound ({p} past-epoch; no safe auto-reconcile)")
+            }
+            ("current_bound", p) if p > 0 && p == count => {
+                "Past-epoch · bound (reconcilable)".to_owned()
+            }
+            ("current_bound", p) if p > 0 => {
+                format!("Active/Past · bound ({p} past-epoch; reconcilable)")
+            }
+            ("current_model_unknown", p) if p > 0 && p == count => {
+                "Past-epoch · model_unknown (unassessed)".to_owned()
+            }
+            ("current_model_unknown", p) if p > 0 => {
+                format!("Active/Past · model_unknown ({p} past-epoch)")
+            }
+            _ => base_label.to_owned(),
+        };
         let age = bucket["oldest_age_seconds"]
             .as_u64()
             .map_or_else(|| "?".to_owned(), Ui::format_duration);
@@ -1517,7 +1540,7 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         let _ = writeln!(
             out,
             "  - {} count={count} ({}) · oldest={age} · ids=[{}{more}]",
-            ui.bold(label),
+            ui.bold(&label),
             lanes.join(", "),
             ids.join(", ")
         );
@@ -1527,6 +1550,10 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                 let Some(id) = item["operation_id"].as_i64() else {
                     continue;
                 };
+                let ep_tag = (key.starts_with("current_") && item["epoch_relation"] == "past")
+                    .then(|| item["epoch"].as_u64().map(|ep| format!("ep={ep} ")))
+                    .flatten()
+                    .unwrap_or_default();
                 let hist: Vec<&str> = item["category_history"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1534,13 +1561,15 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                 let st = item["last_http_status"].as_u64();
                 let cat = item["last_error_category"].as_str();
                 if hist.len() > 1 {
-                    diag_bits.push(format!("#{id} ({})", hist.join(" -> ")));
+                    diag_bits.push(format!("#{id} ({ep_tag}{})", hist.join(" -> ")));
                 } else if let (Some(s), Some(c)) = (st, cat) {
-                    diag_bits.push(format!("#{id} (HTTP {s} · {c})"));
+                    diag_bits.push(format!("#{id} ({ep_tag}HTTP {s} · {c})"));
                 } else if let Some(s) = st {
-                    diag_bits.push(format!("#{id} (HTTP {s})"));
+                    diag_bits.push(format!("#{id} ({ep_tag}HTTP {s})"));
                 } else if let Some(c) = cat {
-                    diag_bits.push(format!("#{id} ({c})"));
+                    diag_bits.push(format!("#{id} ({ep_tag}{c})"));
+                } else if !ep_tag.is_empty() {
+                    diag_bits.push(format!("#{id} ({})", ep_tag.trim_end()));
                 }
             }
             if !diag_bits.is_empty() {
@@ -2948,4 +2977,65 @@ pub(super) fn print_actions(actions: &Value) {
     let mut out = String::new();
     render_actions(&mut out, actions, &Ui::detect());
     let _ = ui::write_stdout_safe(&out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn past_epoch_current_unbound_renders_past_label_not_current() {
+        let data = json!({
+            "total_unresolved": 1,
+            "latest_observed_epoch": 177,
+            "filters": {},
+            "buckets": {
+                "current_unbound": {
+                    "count": 1,
+                    "past_epoch_count": 1,
+                    "by_lane": {"answer": 1},
+                    "oldest_age_seconds": 3600,
+                    "sample_operation_ids": [2350],
+                    "sample_items": [{
+                        "operation_id": 2350,
+                        "kind": "answer",
+                        "state": "unknown",
+                        "epoch": 175,
+                        "epoch_relation": "past",
+                        "acknowledged": false,
+                        "last_error_category": "timeout"
+                    }],
+                    "sample_truncated": false
+                }
+            }
+        });
+        let mut out = String::new();
+        render_recovery_triage(&mut out, &data, &Ui::fixed(10_000));
+        assert!(
+            out.contains("Past-epoch · unbound"),
+            "expected Past-epoch label: {out}"
+        );
+        assert!(
+            !out.contains("Current · unbound"),
+            "must not mislabel epoch 175 as Current when latest_epoch=177: {out}"
+        );
+        assert!(out.contains("ep=175"), "expected past epoch tag: {out}");
+    }
+
+    #[test]
+    fn active_in_flight_health_summary_wording_distinguishes_in_flight_from_timed_wait() {
+        let data = json!({
+            "healthy": false,
+            "controller": {"component_state": "ok", "state": "running", "reload_blocked": false},
+            "participation": {"status": "degraded_waiting_automatically", "wait_kind": "active_in_flight"},
+            "next_actions": [],
+            "lanes": {}
+        });
+        let headline = summary_binding_axis(&data, &Ui::fixed(10_000));
+        assert!(
+            headline.contains("Upstream request in flight"),
+            "expected active in-flight wording: {headline}"
+        );
+    }
 }

@@ -1890,9 +1890,19 @@ impl Store {
             evidence_raw: Option<String>,
             model_attempt_raw: Option<String>,
         }
+        fn epoch_relation(epoch: Option<u64>, latest_epoch: Option<u64>) -> &'static str {
+            match (epoch, latest_epoch) {
+                (Some(ep), Some(latest)) if ep < latest => "past",
+                (Some(ep), Some(latest)) if ep == latest => "current",
+                (Some(ep), Some(latest)) if ep > latest => "future",
+                _ => "unknown",
+            }
+        }
         #[derive(Default)]
         struct Bucket {
+            latest_epoch: Option<u64>,
             count: u64,
+            past_epoch_count: u64,
             acknowledged_count: u64,
             by_lane: std::collections::BTreeMap<&'static str, u64>,
             oldest_created_at: Option<i64>,
@@ -1901,6 +1911,12 @@ impl Store {
             ids_truncated: bool,
         }
         impl Bucket {
+            fn with_latest_epoch(latest_epoch: Option<u64>) -> Self {
+                Self {
+                    latest_epoch,
+                    ..Self::default()
+                }
+            }
             #[allow(clippy::too_many_arguments)]
             fn push(
                 &mut self,
@@ -1916,6 +1932,9 @@ impl Store {
                 model_attempt_raw: Option<String>,
             ) {
                 self.count = self.count.saturating_add(1);
+                if epoch_relation(epoch, self.latest_epoch) == "past" {
+                    self.past_epoch_count = self.past_epoch_count.saturating_add(1);
+                }
                 if acknowledged {
                     self.acknowledged_count = self.acknowledged_count.saturating_add(1);
                 }
@@ -1997,6 +2016,7 @@ impl Store {
                         "kind": seed.kind,
                         "state": seed.state,
                         "epoch": seed.epoch,
+                        "epoch_relation": epoch_relation(seed.epoch, self.latest_epoch),
                         "acknowledged": seed.acknowledged,
                         "last_observed_at": last_observed_at,
                         "last_http_status": last_http_status,
@@ -2006,6 +2026,7 @@ impl Store {
                 }
                 Ok(json!({
                     "count": self.count,
+                    "past_epoch_count": self.past_epoch_count,
                     "acknowledged_count": self.acknowledged_count,
                     "by_lane": self.by_lane,
                     "oldest_age_seconds": self.oldest_created_at.map(|ts| at.saturating_sub(ts).max(0)),
@@ -2018,16 +2039,16 @@ impl Store {
             }
         }
 
-        let mut current_bound = Bucket::default();
-        let mut current_unbound = Bucket::default();
-        let mut current_model_unknown = Bucket::default();
-        let mut superseded_model_unknown = Bucket::default();
-        let mut awaiting_checkpoint = Bucket::default();
-        let mut settlement_window_closed = Bucket::default();
-        let mut historical_bound = Bucket::default();
-        let mut historical_unbound_unack = Bucket::default();
-        let mut historical_unbound_ack = Bucket::default();
-        let mut historical_model_unknown = Bucket::default();
+        let mut current_bound = Bucket::with_latest_epoch(latest_epoch);
+        let mut current_unbound = Bucket::with_latest_epoch(latest_epoch);
+        let mut current_model_unknown = Bucket::with_latest_epoch(latest_epoch);
+        let mut superseded_model_unknown = Bucket::with_latest_epoch(latest_epoch);
+        let mut awaiting_checkpoint = Bucket::with_latest_epoch(latest_epoch);
+        let mut settlement_window_closed = Bucket::with_latest_epoch(latest_epoch);
+        let mut historical_bound = Bucket::with_latest_epoch(latest_epoch);
+        let mut historical_unbound_unack = Bucket::with_latest_epoch(latest_epoch);
+        let mut historical_unbound_ack = Bucket::with_latest_epoch(latest_epoch);
+        let mut historical_model_unknown = Bucket::with_latest_epoch(latest_epoch);
         let mut total = 0u64;
 
         let mut rows = stmt.query([])?;
