@@ -2682,3 +2682,68 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
         0
     );
 }
+
+#[test]
+fn decay_relevance_guards_strict_admission_receipt_tx_and_status_allowlist() {
+    // 1. status_preserves_missing_decay strictly allows only None, 404, and 5xx.
+    for status in [None, Some(404), Some(500), Some(502), Some(503), Some(599)] {
+        assert!(
+            super::super::inspection::status_preserves_missing_decay(status),
+            "expected {status:?} to preserve missing decay"
+        );
+    }
+    for status in [
+        Some(200),
+        Some(202),
+        Some(204),
+        Some(400),
+        Some(401),
+        Some(403),
+        Some(408),
+        Some(429),
+        Some(499),
+    ] {
+        assert!(
+            !super::super::inspection::status_preserves_missing_decay(status),
+            "expected {status:?} NOT to preserve missing decay"
+        );
+    }
+
+    // 2. Monotone historical 404 job MUST NOT decay when strict admission is closed
+    //    (context.admission_open() == false) OR once bound to a txid (receipt phase).
+    let (_dir, config, store, _key, at) = mine_relevance_fixture();
+    aged_missing_provenance(&store, 1, at);
+    let accounting = accounting::AccountingReadSnapshot::load(&store.db, &config).unwrap();
+    let mut context = store
+        .remote_work_context(&config, LaneId::Mine, at, &accounting)
+        .unwrap();
+    assert!(
+        store
+            .reconciliation_decay_relevant_at(&config, 1, &context, at)
+            .unwrap(),
+        "open admission + monotone historical bound job without txid must be decay-relevant"
+    );
+
+    context.set_admission_open(false);
+    assert!(
+        !store
+            .reconciliation_decay_relevant_at(&config, 1, &context, at)
+            .unwrap(),
+        "closed strict admission must refuse decay even on monotone older epoch"
+    );
+
+    context.set_admission_open(true);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET txid=?1 WHERE id=1",
+            ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        )
+        .unwrap();
+    assert!(
+        !store
+            .reconciliation_decay_relevant_at(&config, 1, &context, at)
+            .unwrap(),
+        "receipt-bound operation with txid must never be job-404 decay-relevant"
+    );
+}
