@@ -2343,11 +2343,36 @@ impl Store {
                 "Older epoch uncertain model attempt retained as accounting history; does not block fresh epochs."
             )?,
         });
+        let uncertainty_summary = crate::store::state::UncertaintySummary {
+            unresolved_effects: current_bound
+                .count
+                .saturating_add(current_unbound.count)
+                .saturating_add(historical_bound.count)
+                .saturating_add(historical_unbound_unack.count)
+                .saturating_add(historical_unbound_ack.count),
+            unresolved_model_attempts: current_model_unknown
+                .count
+                .saturating_add(superseded_model_unknown.count)
+                .saturating_add(historical_model_unknown.count),
+            awaiting_checkpoint_finality: awaiting_checkpoint
+                .count
+                .saturating_add(settlement_window_closed.count),
+            total_tracked: total,
+        };
+        let actionable_count = current_bound
+            .count
+            .saturating_add(current_unbound.count)
+            .saturating_add(current_model_unknown.count)
+            .saturating_add(historical_unbound_unack.count);
+        let retained_count = total.saturating_sub(actionable_count);
         snapshot.commit()?;
         Ok(json!({
             "checked_at": at,
             "latest_observed_epoch": latest_epoch,
             "total_unresolved": total,
+            "actionable_count": actionable_count,
+            "retained_count": retained_count,
+            "uncertainty_summary": uncertainty_summary,
             "replay_authorized": false,
             "filters": {
                 "lane": filter.lane.map(|l| l.as_str()),

@@ -423,12 +423,26 @@ fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     let bg = data["historical_reconciliation"]["background_remote_work"]
         .as_u64()
         .unwrap_or(0);
-    let _ = writeln!(
-        out,
-        "  {}   {} · unresolved_effects={eff} · model_attempts={mdl} · background={bg}",
-        ui.bold("Historical:"),
-        ui.status_badge(hist_status)
-    );
+    let summary_obj = &data["historical_reconciliation"]["uncertainty_summary"];
+    if summary_obj.is_object() {
+        let fin = summary_obj["awaiting_checkpoint_finality"]
+            .as_u64()
+            .unwrap_or(0);
+        let tot = summary_obj["total_tracked"].as_u64().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "  {}   {} · unresolved_effects={eff} · model_attempts={mdl} · awaiting_finality={fin} · total={tot} · background={bg}",
+            ui.bold("Historical:"),
+            ui.status_badge(hist_status)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  {}   {} · unresolved_effects={eff} · model_attempts={mdl} · background={bg}",
+            ui.bold("Historical:"),
+            ui.status_badge(hist_status)
+        );
+    }
 
     if data["answerloop"].is_object() {
         render_answerloop_strip(out, &data["answerloop"], ui);
@@ -1408,16 +1422,20 @@ fn render_recovery_ack(out: &mut String, data: &Value, ui: &Ui) {
 
 fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     let total = data["total_unresolved"].as_u64().unwrap_or(0);
-    let actionable: u64 = [
-        "current_bound",
-        "current_unbound",
-        "current_model_unknown",
-        "historical_unbound_unacknowledged",
-    ]
-    .iter()
-    .map(|k| data["buckets"][*k]["count"].as_u64().unwrap_or(0))
-    .sum();
-    let retained = total.saturating_sub(actionable);
+    let actionable = data["actionable_count"].as_u64().unwrap_or_else(|| {
+        [
+            "current_bound",
+            "current_unbound",
+            "current_model_unknown",
+            "historical_unbound_unacknowledged",
+        ]
+        .iter()
+        .map(|k| data["buckets"][*k]["count"].as_u64().unwrap_or(0))
+        .sum()
+    });
+    let retained = data["retained_count"]
+        .as_u64()
+        .unwrap_or_else(|| total.saturating_sub(actionable));
     let ep_part = data["latest_observed_epoch"]
         .as_u64()
         .map_or_else(String::new, |ep| format!(" · latest_epoch={ep}"));

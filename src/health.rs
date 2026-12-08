@@ -835,6 +835,7 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "historical_eligible_answers":status["participation"]["lanes"]["answer"]["historical_eligible_count"].as_u64(),
         "capacity_exempt_answers":status["participation"]["lanes"]["answer"]["capacity_exempt_count"].as_u64(),
         "unresolved_model_attempts":unresolved_models,
+        "uncertainty_summary":status["uncertainty_summary"].clone(),
         "retained_uncertainty_nonblocking_lanes":LANES.into_iter().filter(|lane|status["participation"]["lanes"][*lane]["retained_uncertainty_nonblocking"]==true).collect::<Vec<_>>(),
     });
     result["risk"]["background_remote_work"] = json!(
@@ -1313,6 +1314,7 @@ pub fn summary_report(report: &Value) -> Value {
             "unresolved_model_attempts": report["risk"]["unresolved_model_attempts"],
             "background_remote_work": report["risk"]["background_remote_work"],
             "attention_required": report["risk"]["attention_required"],
+            "uncertainty_summary": report["risk"]["uncertainty_summary"],
         },
         "current_epoch": report["current_epoch"],
         "answerloop": report["work"]["answer"]["answerloop"],

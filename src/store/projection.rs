@@ -2161,16 +2161,9 @@ impl Store {
                 )
             })
             .or(pending_work.first());
-        let unresolved: u64 = counts
-            .iter()
-            .filter(|row| {
-                matches!(
-                    row["state"].as_str(),
-                    Some("dispatching" | "queued" | "unknown" | "included_pending")
-                )
-            })
-            .map(|row| row["count"].as_u64().expect("grouped operation count"))
-            .sum();
+        let uncertainty_summary =
+            crate::store::state::UncertaintySummary::from_operation_counts(&counts);
+        let unresolved = uncertainty_summary.unresolved_effects;
         let risk_admissions: u64 =
             self.db
                 .query_row("SELECT COUNT(*) FROM risk_admissions", [], |r| r.get(0))?;
@@ -2240,6 +2233,7 @@ impl Store {
         status["last_event"] = json!(last_event);
         status["migration"] = json!(migration);
         status["participation"] = participation;
+        status["uncertainty_summary"] = json!(uncertainty_summary);
         status["admission_blocked"] =
             json!(effective_config.as_ref().map(|_| !affected.is_empty()));
         status["affected_capabilities"] = json!(affected);

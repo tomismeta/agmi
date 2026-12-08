@@ -364,6 +364,74 @@ impl fmt::Display for OperationState {
     }
 }
 
+/// Canonical breakdown of non-terminal uncertainty populations shared identically
+/// across `status`, `health`, `health --summary`, and `recover triage`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UncertaintySummary {
+    /// Operations in `dispatching | queued | unknown | included_pending`.
+    pub unresolved_effects: u64,
+    /// Operations in `model_unknown | superseded_model_unknown`.
+    pub unresolved_model_attempts: u64,
+    /// Operations in `confirmed` (awaiting checkpoint finality or past window).
+    pub awaiting_checkpoint_finality: u64,
+    /// Exact sum of the three disjoint populations above (matches `triage.total_unresolved`).
+    pub total_tracked: u64,
+}
+
+impl UncertaintySummary {
+    pub(crate) fn add_state(&mut self, state: OperationState, count: u64) {
+        match state {
+            OperationState::Dispatching
+            | OperationState::Queued
+            | OperationState::Unknown
+            | OperationState::IncludedPending => {
+                self.unresolved_effects = self.unresolved_effects.saturating_add(count);
+                self.total_tracked = self.total_tracked.saturating_add(count);
+            }
+            OperationState::ModelUnknown | OperationState::SupersededModelUnknown => {
+                self.unresolved_model_attempts =
+                    self.unresolved_model_attempts.saturating_add(count);
+                self.total_tracked = self.total_tracked.saturating_add(count);
+            }
+            OperationState::Confirmed => {
+                self.awaiting_checkpoint_finality =
+                    self.awaiting_checkpoint_finality.saturating_add(count);
+                self.total_tracked = self.total_tracked.saturating_add(count);
+            }
+            OperationState::Generating
+            | OperationState::LoopActive
+            | OperationState::RetryModel
+            | OperationState::AbandonedModel
+            | OperationState::PrelaunchFailed
+            | OperationState::LocallyRejected
+            | OperationState::Abstained
+            | OperationState::Generated
+            | OperationState::Prepared
+            | OperationState::Retry
+            | OperationState::Completed
+            | OperationState::Final
+            | OperationState::Rejected
+            | OperationState::Refused
+            | OperationState::Expired
+            | OperationState::Stale
+            | OperationState::Discarded => {}
+        }
+    }
+
+    pub(crate) fn from_operation_counts(counts: &[serde_json::Value]) -> Self {
+        let mut out = Self::default();
+        for row in counts {
+            if let (Some(state), Some(count)) = (
+                row["state"].as_str().and_then(OperationState::parse),
+                row["count"].as_u64(),
+            ) {
+                out.add_state(state, count);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

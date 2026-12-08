@@ -770,3 +770,82 @@ fn in_flight_identity_discovery_and_effect_waits_fail_closed_past_timeout() {
         "overdue effect_in_flight past write_http_seconds must fail closed: {overdue_eff}"
     );
 }
+
+#[test]
+fn canonical_uncertainty_summary_matches_across_status_health_summary_and_triage() {
+    use crate::config::Config;
+    use crate::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.network.chain = format!(
+        "test-uncertainty-parity-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    cfg.network.address = format!("poa1{}", "8".repeat(32));
+    let store = Store::open(&cfg).unwrap();
+    let at = 1_796_700_000_i64;
+    let rows = [
+        (1, "answer", "unknown", Some("job-1"), None),
+        (2, "answer", "unknown", None, None),
+        (3, "judge", "queued", Some("job-3"), None),
+        (4, "judge", "model_unknown", None, None),
+        (5, "answer", "superseded_model_unknown", None, None),
+        (
+            6,
+            "answer",
+            "confirmed",
+            Some("job-6"),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ),
+        (
+            7,
+            "answer",
+            "final",
+            Some("job-7"),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ),
+    ];
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        for (id, kind, state, job, tx) in rows {
+            let req = json!({"solver":{"kind":kind,"epoch":100}});
+            db.execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,job_id,txid,generation,revision,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,0,'rev',?8,?8)",
+                rusqlite::params![id, kind, format!("100:k{id}"), state, req.to_string(), job, tx, at - 60],
+            )
+            .unwrap();
+        }
+    }
+    let status = store.status(&cfg).unwrap();
+    let health = evaluate(&cfg, Options::default(), &status, at);
+    let summary = summary_report(&health);
+    let triage = store.uncertainty_triage(&cfg).unwrap();
+
+    let expected = json!({
+        "unresolved_effects": 3,
+        "unresolved_model_attempts": 2,
+        "awaiting_checkpoint_finality": 1,
+        "total_tracked": 6,
+    });
+    assert_eq!(status["uncertainty_summary"], expected);
+    assert_eq!(health["risk"]["uncertainty_summary"], expected);
+    assert_eq!(
+        summary["historical_reconciliation"]["uncertainty_summary"],
+        expected
+    );
+    assert_eq!(triage["uncertainty_summary"], expected);
+    assert_eq!(triage["total_unresolved"], 6);
+    assert_eq!(
+        triage["actionable_count"].as_u64().unwrap() + triage["retained_count"].as_u64().unwrap(),
+        6
+    );
+}
