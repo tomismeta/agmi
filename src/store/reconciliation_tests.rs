@@ -2255,8 +2255,9 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
             [],
         )
         .unwrap();
+    let check_at = now().max(at);
     let (_, cadence_no_2xx) = store
-        .reconciliation_decay_binding_at(1, at)
+        .reconciliation_decay_binding_at(1, check_at)
         .unwrap()
         .expect("decay binding expected");
     assert_eq!(cadence_no_2xx, 86_400);
@@ -2268,11 +2269,11 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .execute(
             "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
              VALUES ('account','identity','account:identity',0,1,0,?1,?1,?2,?2,503,0,0,0)",
-            params![at - 10, at - 30],
+            params![check_at - 10, check_at - 30],
         )
         .unwrap();
     let (_, cadence_with_2xx) = store
-        .reconciliation_decay_binding_at(1, at)
+        .reconciliation_decay_binding_at(1, check_at)
         .unwrap()
         .expect("7d decay binding expected");
     assert_eq!(cadence_with_2xx, 7 * 86_400);

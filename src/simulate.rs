@@ -1802,10 +1802,11 @@ where
                     &inputs.words,
                     &inputs.history,
                 );
-                let critique_context = crate::answerloop::format_sharpen_critique(
-                    select_critiques.get(&parent_slot_id),
-                    &incumbent_lint,
-                );
+                let (critique_context, critique_truncated) =
+                    crate::answerloop::format_sharpen_critique_checked(
+                        select_critiques.get(&parent_slot_id),
+                        &incumbent_lint,
+                    );
                 let req = NativeRequest::Sharpen(SharpenTask::new(SharpenRequest {
                     id: format!("{run_id}-s{slot_index}"),
                     epoch: inputs.epoch,
@@ -1895,6 +1896,7 @@ where
                     "draft_digest": draft_text.as_deref().map(|s| sha256_hex(s.as_bytes())),
                     "draft_answer": draft_text,
                     "naturalness": draft_naturalness,
+                    "critique_truncated": critique_truncated,
                 }));
             }
             LoopDirective::RunSelect {

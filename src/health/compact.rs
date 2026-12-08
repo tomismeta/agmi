@@ -441,6 +441,12 @@ pub fn compact_diagnostics(data: &mut Value) {
         "capacity_exempt_count",
         "unresolved_count",
     ];
+    const UNCERTAINTY_SUMMARY_FIELDS: &[&str] = &[
+        "unresolved_effects",
+        "unresolved_model_attempts",
+        "awaiting_checkpoint_finality",
+        "total_tracked",
+    ];
     for name in [
         "operational",
         "risk",
@@ -507,12 +513,7 @@ pub fn compact_diagnostics(data: &mut Value) {
             if name == "risk" && source["risk"]["uncertainty_summary"].is_object() {
                 out["risk"]["uncertainty_summary"] = fields(
                     &source["risk"]["uncertainty_summary"],
-                    &[
-                        "unresolved_effects",
-                        "unresolved_model_attempts",
-                        "awaiting_checkpoint_finality",
-                        "total_tracked",
-                    ],
+                    UNCERTAINTY_SUMMARY_FIELDS,
                     &mut truncated,
                 );
             }
@@ -521,12 +522,7 @@ pub fn compact_diagnostics(data: &mut Value) {
     if source["uncertainty_summary"].is_object() {
         out["uncertainty_summary"] = fields(
             &source["uncertainty_summary"],
-            &[
-                "unresolved_effects",
-                "unresolved_model_attempts",
-                "awaiting_checkpoint_finality",
-                "total_tracked",
-            ],
+            UNCERTAINTY_SUMMARY_FIELDS,
             &mut truncated,
         );
     }

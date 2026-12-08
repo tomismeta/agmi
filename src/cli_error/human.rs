@@ -424,25 +424,21 @@ fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         .as_u64()
         .unwrap_or(0);
     let summary_obj = &data["historical_reconciliation"]["uncertainty_summary"];
-    if summary_obj.is_object() {
+    let finality_part = if summary_obj.is_object() {
         let fin = summary_obj["awaiting_checkpoint_finality"]
             .as_u64()
             .unwrap_or(0);
         let tot = summary_obj["total_tracked"].as_u64().unwrap_or(0);
-        let _ = writeln!(
-            out,
-            "  {}   {} · unresolved_effects={eff} · model_attempts={mdl} · awaiting_finality={fin} · total={tot} · background={bg}",
-            ui.bold("Historical:"),
-            ui.status_badge(hist_status)
-        );
+        format!(" · awaiting_finality={fin} · total={tot}")
     } else {
-        let _ = writeln!(
-            out,
-            "  {}   {} · unresolved_effects={eff} · model_attempts={mdl} · background={bg}",
-            ui.bold("Historical:"),
-            ui.status_badge(hist_status)
-        );
-    }
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "  {}   {} · unresolved_effects={eff} · model_attempts={mdl}{finality_part} · background={bg}",
+        ui.bold("Historical:"),
+        ui.status_badge(hist_status)
+    );
 
     if data["answerloop"].is_object() {
         render_answerloop_strip(out, &data["answerloop"], ui);

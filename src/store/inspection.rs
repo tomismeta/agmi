@@ -432,7 +432,7 @@ impl Store {
         let read_status = read["status"]
             .as_u64()
             .and_then(|code| u16::try_from(code).ok());
-        let provenance = (read_status == Some(404) || status_preserves_missing_decay(read_status))
+        let provenance = status_preserves_missing_decay(read_status)
             .then(|| self.reconciliation_provenance(id, op.binding_revision))
             .transpose()?
             .flatten()
