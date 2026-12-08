@@ -1053,13 +1053,10 @@ fn snapshot(
         let (phase, token, raw) = seals::raw_record(db, None)?;
         let sealed: Value = serde_json::from_str(&raw)?;
         ensure!(
-            phase == "complete"
-                && matches!(
-                    seals::target(&token, &sealed)?,
-                    3 | 4 | CURRENT_JOURNAL_FORMAT
-                ),
+            phase == "complete",
             "only a completed supported predecessor may be superseded"
         );
+        let _ = seals::target(&token, &sealed)?;
         result["predecessor"] = json!({"phase":phase,"token":token,"sealed_raw":raw});
     } else {
         ensure!(

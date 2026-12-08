@@ -29,7 +29,7 @@ use authority::{
 };
 pub(crate) use events::{EventCursorError, JournalEvent};
 pub use recovery::{
-    BulkAckPlan, MAX_BULK_ACK_BATCH, OperationsFilter, TriageFilter, parse_human_duration_seconds,
+    BulkAckPlan, OperationsFilter, TriageFilter, parse_human_duration_seconds,
     parse_since_timestamp, parse_since_timestamp_now, recovery_refusal,
 };
 pub(crate) use recovery::{SimulationSelectionOverrides, doctor_repairs, skipped_doctor_repair};

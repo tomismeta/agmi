@@ -295,10 +295,7 @@ pub(super) fn prepare_storage(db: &Connection) -> Result<()> {
     let (phase, token, raw) = raw_record(db, None)?;
     ensure!(phase == "complete", MigrationError::Pending);
     let sealed: Value = serde_json::from_str(&raw)?;
-    ensure!(
-        matches!(target(&token, &sealed)?, 3 | 4 | CURRENT_JOURNAL_FORMAT),
-        "unsupported predecessor target"
-    );
+    let _ = target(&token, &sealed)?;
     db.execute(
         "INSERT INTO capability_migration_evidence(source,row_json) VALUES(?1,?2)",
         params![

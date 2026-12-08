@@ -578,7 +578,7 @@ struct RawData {
     basis: bool,
     pending_seen: bool,
     reward: Option<String>,
-    pending: BTreeMap<String, Option<u64>>,
+    pending: BTreeMap<String, u64>,
 }
 #[derive(Clone, Copy)]
 enum Scope {
@@ -666,7 +666,7 @@ impl<'de> Visitor<'de> for Filter<'_> {
                     }
                     let value: Pending = map.next_value()?;
                     if self.data.pending.len() < MAX_MATCHES {
-                        self.data.pending.insert(key, Some(value.since));
+                        self.data.pending.insert(key, value.since);
                     } else {
                         return Err(de::Error::custom("pending retention limit"));
                     }
@@ -706,10 +706,7 @@ pub fn parse_raw<R: Read>(
         || !data.rewards
         || !data.basis
         || !data.pending_seen
-        || data
-            .pending
-            .values()
-            .any(|since| since.is_some_and(|n| n > epoch))
+        || data.pending.values().any(|&since| since > epoch)
     {
         return Err(Failure::new("raw_binding_or_schema"));
     }

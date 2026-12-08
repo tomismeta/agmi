@@ -10,9 +10,7 @@ pub(super) fn add_current_state(db: &Connection, source: i64, gates: &LaneGateSe
     } else {
         initialize_schema(db)?;
         super::super::schema::add_current_columns(db)?;
-        if source < 4 {
-            initialize_lane_state(db, gates)?;
-        }
+        initialize_lane_state(db, gates)?;
     }
     Ok(())
 }
@@ -190,11 +188,7 @@ pub(super) fn convert(db: &Connection, config: &Config, snapshot: &Value) -> Res
         )?;
     }
     migrate_reads(db, config)?;
-    for (from, to) in [
-        ("loop_active", "model_unknown"),
-        ("generating", "model_unknown"),
-        ("dispatching", "unknown"),
-    ] {
+    for (from, to) in [("generating", "model_unknown"), ("dispatching", "unknown")] {
         db.execute("INSERT INTO events(at,code,kind,operation_id) SELECT ?1,?2,kind,id FROM operations WHERE state=?3",params![at,to,from])?;
         db.execute(
             "UPDATE operations SET state=?1,updated_at=?2 WHERE state=?3",

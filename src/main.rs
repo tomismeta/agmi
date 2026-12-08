@@ -1241,25 +1241,24 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
     }
     let path = match config_path(cli) {
         Ok(path) => path,
-        Err(_) if matches!(cli.command, Command::Health { .. }) => {
-            return Ok(("health", health_prerequisite("config_location_unavailable")));
-        }
-        Err(_) if matches!(cli.command, Command::Doctor { .. }) => {
-            let Command::Doctor { repair, .. } = cli.command else {
-                unreachable!()
-            };
-            return Ok((
-                "doctor",
-                doctor_prerequisite("config_location_unavailable", repair),
-            ));
-        }
-        Err(_) => {
-            return Err(cli_error::BoundaryError(
-                "config_location_unavailable",
-                "Cannot locate configuration; select its path explicitly with --config.",
-            )
-            .into());
-        }
+        Err(_) => match cli.command {
+            Command::Health { .. } => {
+                return Ok(("health", health_prerequisite("config_location_unavailable")));
+            }
+            Command::Doctor { repair, .. } => {
+                return Ok((
+                    "doctor",
+                    doctor_prerequisite("config_location_unavailable", repair),
+                ));
+            }
+            _ => {
+                return Err(cli_error::BoundaryError(
+                    "config_location_unavailable",
+                    "Cannot locate configuration; select its path explicitly with --config.",
+                )
+                .into());
+            }
+        },
     };
     let _managed_control = if matches!(
         cli.command,

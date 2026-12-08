@@ -67,6 +67,10 @@ impl PollFloors {
     }
 }
 
+pub(super) const fn status_preserves_missing_decay(status: Option<u16>) -> bool {
+    matches!(status, Some(404) | None | Some(500..))
+}
+
 impl Store {
     pub(super) fn reconciliation_provenance(
         &self,
@@ -201,7 +205,7 @@ impl Store {
                 .is_none_or(|result| result < 0 || result > at)
             || authority.is_none()
             || p.observer_authority_epoch != authority
-            || !matches!(p.last_status, Some(404) | None | Some(500..))
+            || !status_preserves_missing_decay(p.last_status)
         {
             return Ok(None);
         }
@@ -211,7 +215,7 @@ impl Store {
         let Some((Some(started), status, false)) = read else {
             return Ok(None);
         };
-        if !matches!(status, Some(404) | None | Some(500..)) {
+        if !status_preserves_missing_decay(status) {
             return Ok(None);
         }
         if started < 0 || started > at {

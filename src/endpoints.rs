@@ -212,17 +212,12 @@ impl ApiEndpoints {
             "API configuration must contain every endpoint"
         );
         for (index, endpoint) in Endpoint::ALL.into_iter().enumerate() {
-            let path = self
-                .routes
-                .get(&endpoint)
-                .ok_or_else(|| anyhow::anyhow!("API endpoint missing"))?;
+            let path = &self.routes[&endpoint];
             validate_template(path, endpoint.placeholder())?;
             for other in Endpoint::ALL.iter().skip(index + 1) {
                 if endpoint.method() == other.method() {
                     ensure!(
-                        self.routes
-                            .get(other)
-                            .is_some_and(|other| !templates_overlap(path, other)),
+                        !templates_overlap(path, &self.routes[other]),
                         "API endpoint paths collide"
                     );
                 }
