@@ -480,18 +480,19 @@ fn parse_systemd_autostart_full(
     dangling_wants: &[&'static str],
 ) -> Option<Value> {
     let (service_active, state) = parse_systemd_unit_active_state(service_stdout)?;
-    if !service_active {
-        return None;
-    }
     let timer_state = timer_stdout
         .and_then(parse_systemd_unit_active_state)
         .filter(|(active, _)| *active)
         .map(|(_, s)| s);
     let timer_not_enabled = timer_state.is_some_and(|s| s != "enabled");
     let has_dangling = !dangling_wants.is_empty();
-    let enabled = state == "enabled" && !timer_not_enabled && !has_dangling;
+    if !service_active && !timer_not_enabled && !has_dangling {
+        return None;
+    }
+    let service_problem = service_active && state != "enabled";
+    let enabled = !service_problem && !timer_not_enabled && !has_dangling;
     let mut problems = Vec::new();
-    if state != "enabled" {
+    if service_problem {
         problems.push(format!(
             "agmi.service is active but UnitFileState is '{state}'; it will not auto-start after reboot"
         ));
@@ -507,8 +508,12 @@ fn parse_systemd_autostart_full(
             dangling_wants.join(", ")
         ));
     }
+    let any_masked = (service_problem && matches!(state, "masked" | "masked-runtime"))
+        || timer_state.is_some_and(|s| matches!(s, "masked" | "masked-runtime"));
     let note = if problems.is_empty() {
         "agmi.service enabled for boot autostart".to_owned()
+    } else if any_masked {
+        format!("{} (unmask unit before enabling)", problems.join("; "))
     } else {
         format!("{} (run `agmi service enable`)", problems.join("; "))
     };
@@ -527,7 +532,7 @@ fn parse_systemd_autostart_full(
     Some(out)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn parse_systemd_autostart(stdout: &str) -> Option<Value> {
     parse_systemd_autostart_full(stdout, None, &[])
 }
@@ -785,6 +790,19 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("dangling systemd wants symlink(s): agmi.service")
+            );
+            // Stopped controller still surfaces active unenabled timer and dangling .wants/ links.
+            let stopped_timer = parse_systemd_autostart_full(
+                "ActiveState=inactive\nUnitFileState=enabled\n",
+                Some("ActiveState=active\nUnitFileState=linked\n"),
+                &found,
+            )
+            .unwrap();
+            assert_eq!(stopped_timer["enabled"], false);
+            assert_eq!(stopped_timer["timer_unit_file_state"], "linked");
+            assert_eq!(
+                stopped_timer["dangling_wants_links"],
+                json!(["agmi.service"])
             );
         }
     }

@@ -2678,9 +2678,12 @@ async fn main() {
                     let needs_enable = ["controller", "health_timer"].iter().any(|field| {
                         let unit = &data["manager"][*field];
                         unit["active"] == "active"
-                            && unit["unit_file_state"]
-                                .as_str()
-                                .is_some_and(|ufs| !matches!(ufs, "enabled" | "unavailable"))
+                            && unit["unit_file_state"].as_str().is_some_and(|ufs| {
+                                !matches!(
+                                    ufs,
+                                    "enabled" | "unavailable" | "masked" | "masked-runtime"
+                                )
+                            })
                     });
                     data["next_actions"] = if needs_enable {
                         json!([cli_error::action(None, &["service", "enable"], false)])

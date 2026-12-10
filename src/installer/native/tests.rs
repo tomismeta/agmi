@@ -2386,6 +2386,8 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
         std::os::unix::fs::symlink(&external_unit, &unit_link)?;
         let ext_list = releases_list_at(&home, Some(&proc_dir))?;
         assert_eq!(ext_list["references_verified"], false);
+        assert!(ext_list["reclaimable_count"].is_null());
+        assert!(ext_list["reclaimable_bytes"].is_null());
         let ext_err = releases_prune_at(&home, Some(&proc_dir), 2, false).unwrap_err();
         assert_eq!(
             ext_err

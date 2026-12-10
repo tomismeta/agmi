@@ -1364,6 +1364,9 @@ impl Installation {
                     .and_then(Path::to_str)
                     .context("missing service preflight")?;
                 self.loaded(id)?;
+                if action == "enable" && self.normalize_wants_links()? {
+                    self.control(&["daemon-reload"])?;
+                }
                 self.control(&[action, "agmi.service", "agmi-health.timer"])?;
                 if action == "enable" && self.normalize_wants_links()? {
                     self.control(&["daemon-reload"])?;
@@ -2305,17 +2308,19 @@ pub(super) fn releases_list_at(home: &Path, proc_root: Option<&Path>) -> Result<
             })
         })
         .collect();
+    let references_verified = !refs.unverifiable_refs && !rollback_unverifiable;
+    let prune_eligible = !update_in_progress && references_verified && refs.proc_verified;
     Ok(json!({
         "root": root.to_string_lossy(),
         "current": refs.current_id,
         "rollback_target": rollback_id,
         "count": rows.len(),
         "total_bytes": total_bytes,
-        "reclaimable_count": reclaimable_count,
-        "reclaimable_bytes": reclaimable_bytes,
+        "reclaimable_count": prune_eligible.then_some(reclaimable_count),
+        "reclaimable_bytes": prune_eligible.then_some(reclaimable_bytes),
         "update_in_progress": update_in_progress,
         "orphaned_temp_count": orphaned_temp_count,
-        "references_verified": !refs.unverifiable_refs && !rollback_unverifiable,
+        "references_verified": references_verified,
         "process_scan_verified": refs.proc_verified,
         "releases": rows,
     }))

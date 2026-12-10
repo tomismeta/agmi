@@ -1906,7 +1906,10 @@ fn render_releases_list(out: &mut String, data: &Value, ui: &Ui) {
             "  {} update transaction (.update-state.json) in progress; pruning is blocked.",
             ui.warn("Notice:")
         );
-    } else if let Some(reclaim_n) = data["reclaimable_count"].as_u64().filter(|n| *n > 0) {
+    } else if data["references_verified"] != false
+        && data["process_scan_verified"] != false
+        && let Some(reclaim_n) = data["reclaimable_count"].as_u64().filter(|n| *n > 0)
+    {
         let reclaim_sz = ui::format_bytes(data["reclaimable_bytes"].as_u64().unwrap_or(0));
         let noun = if reclaim_n == 1 {
             "release"

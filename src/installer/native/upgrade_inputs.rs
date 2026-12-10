@@ -943,6 +943,9 @@ impl Installation {
                     );
                     match desired {
                         "enabled" => {
+                            if self.normalize_wants_links()? {
+                                self.control(&["daemon-reload"])?;
+                            }
                             self.control(&["enable", unit])?;
                             if self.normalize_wants_links()? {
                                 self.control(&["daemon-reload"])?;
@@ -1283,10 +1286,14 @@ impl Installation {
             sync_directory(&self.units)?;
             replace_link(Path::new(id), &self.root.join("current"))?;
             sync_directory(&self.root)?;
-            if !self.migrate {
-                self.normalize_wants_links()?;
-            }
             self.activation = "selected";
+            if !self.migrate
+                && let Err(err) = self.normalize_wants_links()
+            {
+                self.output.push_str(&format!(
+                    "warning: skipped systemd wants symlink normalization: {err}\n"
+                ));
+            }
             self.phase = "reloading";
             self.failure = "reload_failed";
             self.control(&["daemon-reload"])?;
