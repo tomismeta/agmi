@@ -279,6 +279,44 @@ fn is_automatic_upstream_wait(data: &Value) -> bool {
         && data["participation"]["status"] == "degraded_waiting_automatically"
 }
 
+fn is_sustained_upstream_outage(data: &Value) -> bool {
+    if data["healthy"] != false || is_automatic_upstream_wait(data) {
+        return false;
+    }
+    let ctrl_comp = data["controller"]["component_state"]
+        .as_str()
+        .unwrap_or("unknown");
+    let ctrl_state = data["controller"]["state"].as_str().unwrap_or("unknown");
+    let ctrl_ok = ctrl_comp == "ok"
+        || (ctrl_comp == "unknown" && data["participation"]["hosted_identity"] == "unavailable");
+    if !ctrl_ok || ctrl_state == "stopped" || data["controller"]["reload_blocked"] == true {
+        return false;
+    }
+    if agmi::capability::LaneId::NAMES
+        .iter()
+        .any(|lane| data["components"][lane]["state"] == "blocked")
+    {
+        return false;
+    }
+    let Some(issues) = data["issues"].as_array().filter(|arr| !arr.is_empty()) else {
+        return false;
+    };
+    issues.iter().all(|item| {
+        matches!(
+            item.as_str(),
+            Some(
+                "api_dependency_unavailable"
+                    | "challenge_observation_stale"
+                    | "challenge_unobserved"
+                    | "work_evidence_unavailable"
+                    | "hosted_identity_unavailable"
+                    | "hosted_identity_unobserved"
+                    | "hosted_identity_invalid_response"
+            )
+        )
+    })
+}
+
 fn summary_wait_deadline(data: &Value, ui: &Ui) -> Option<i64> {
     if let Some(until) = data["next_actions"]
         .as_array()
@@ -335,6 +373,8 @@ fn summary_binding_axis(data: &Value, ui: &Ui) -> String {
                 }
                 None => "Upstream wait · automatic recovery · no operator action".to_owned(),
             }
+        } else if is_sustained_upstream_outage(data) {
+            "Sustained upstream outage · automatic retry active".to_owned()
         } else if ctrl_comp != "ok"
             || ctrl_state == "stopped"
             || data["controller"]["reload_blocked"] == true
@@ -351,6 +391,9 @@ fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     let verdict = match &data["healthy"] {
         Value::Bool(true) => ui.ok("healthy"),
         Value::Bool(false) if is_automatic_upstream_wait(data) => ui.warn("degraded"),
+        Value::Bool(false) if is_sustained_upstream_outage(data) => {
+            ui.warn("degraded (sustained upstream)")
+        }
         Value::Bool(false) => ui.err("attention required"),
         _ => ui.warn("unknown"),
     };
@@ -972,11 +1015,25 @@ fn render_read_row(out: &mut String, row: &Value, ui: &Ui) {
     if let Some(cat) = row["failure_category"].as_str() {
         let _ = write!(out, " ({})", ui.err(cat));
     }
-    if let Some(next_at) = row["next_at"].as_i64() {
+    let cadence_reason = row["cadence_reason"].as_str();
+    if cadence_reason == Some("missing_job_retired") {
+        let _ = write!(out, " · {}", ui.dim("polling retired (14d 404)"));
+    } else if let Some(next_at) = row["effective_next_at"]
+        .as_i64()
+        .or_else(|| row["next_at"].as_i64())
+    {
+        let decay_tag = if cadence_reason == Some("historical_missing_binding_decay") {
+            row["decay_cadence_seconds"]
+                .as_u64()
+                .map(|c| format!(" (decay-eligible {})", Ui::format_duration(c)))
+                .unwrap_or_else(|| " (decay-eligible)".to_owned())
+        } else {
+            String::new()
+        };
         if next_at > ui.now_unix {
-            let _ = write!(out, " · next {}", ui.format_ts(next_at));
+            let _ = write!(out, " · next {}{decay_tag}", ui.format_ts(next_at));
         } else if next_at > 0 {
-            let _ = write!(out, " · due now");
+            let _ = write!(out, " · due now{decay_tag}");
         }
     }
     if let Some(last_ok) = row["last_success_at"].as_i64() {
@@ -1026,13 +1083,29 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     let jobs = bg.iter().filter(|r| r["purpose"] == "job").count();
     let receipts = bg.len().saturating_sub(jobs);
     let http_404 = bg.iter().filter(|r| r["status"] == 404).count();
+    let retired_404 = bg
+        .iter()
+        .filter(|r| r["cadence_reason"] == "missing_job_retired")
+        .count();
+    let decayed = bg
+        .iter()
+        .filter(|r| r["cadence_reason"] == "historical_missing_binding_decay")
+        .count();
+    let effective_ts = |r: &&Value| -> Option<i64> {
+        if r["cadence_reason"] == "missing_job_retired" {
+            return None;
+        }
+        r["effective_next_at"]
+            .as_i64()
+            .or_else(|| r["next_at"].as_i64())
+    };
     let any_due_now = bg
         .iter()
-        .filter_map(|r| r["next_at"].as_i64())
+        .filter_map(effective_ts)
         .any(|ts| ts > 0 && ts <= ui.now_unix);
     let earliest_next = bg
         .iter()
-        .filter_map(|r| r["next_at"].as_i64())
+        .filter_map(effective_ts)
         .filter(|&ts| ts > ui.now_unix)
         .min();
     let worst = bg
@@ -1045,6 +1118,12 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
         ui.bold("Background operation reads:"),
         bg.len()
     );
+    if retired_404 > 0 {
+        let _ = write!(summary, " · {retired_404} retired (14d 404)");
+    }
+    if decayed > 0 {
+        let _ = write!(summary, " · {decayed} decay-eligible");
+    }
     if let Some((f, op)) = worst {
         let _ = write!(summary, " · max_failures={f} on op #{op}");
     }
@@ -1052,6 +1131,8 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
         let _ = write!(summary, " · next due now");
     } else if let Some(ts) = earliest_next {
         let _ = write!(summary, " · next {}", ui.format_ts(ts));
+    } else if retired_404 == bg.len() {
+        let _ = write!(summary, " · polling retired");
     }
     let _ = writeln!(out, "{summary})");
     let non_404_failing: Vec<&Value> = bg
@@ -1567,7 +1648,7 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         ("current_bound", "Current · bound (reconcilable)"),
         (
             "current_unbound",
-            "Current · unbound (no safe auto-reconcile)",
+            "Current · unbound (reviewable · no safe auto-reconcile)",
         ),
         ("current_model_unknown", "Current · model_unknown"),
         (
@@ -1580,21 +1661,24 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         ),
         (
             "settlement_window_closed",
-            "Historical · confirmed (settlement window closed)",
+            "Historical · confirmed (retained · settlement window closed)",
         ),
         (
             "historical_bound",
-            "Historical · bound (background reconcilable)",
+            "Historical · bound (retained · background reconcilable)",
         ),
         (
             "historical_unbound_unacknowledged",
-            "Historical · unbound & unacknowledged",
+            "Historical · unbound & unacknowledged (reviewable · non-reconcilable)",
         ),
         (
             "historical_unbound_acknowledged",
-            "Historical · unbound & acknowledged",
+            "Historical · unbound & acknowledged (retained · non-reconcilable)",
         ),
-        ("historical_model_unknown", "Historical · model_unknown"),
+        (
+            "historical_model_unknown",
+            "Historical · model_unknown (retained)",
+        ),
     ];
     for (key, base_label) in sections {
         let bucket = &data["buckets"][key];
@@ -1650,9 +1734,13 @@ fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         } else {
             ""
         };
+        let retired_part = bucket["missing_job_retired_count"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map_or_else(String::new, |n| format!(" · retired_404={n}"));
         let _ = writeln!(
             out,
-            "  - {} count={count} ({}) · oldest={age} · ids=[{}{more}]",
+            "  - {} count={count} ({}) · oldest={age}{retired_part} · ids=[{}{more}]",
             ui.bold(&label),
             lanes.join(", "),
             ids.join(", ")

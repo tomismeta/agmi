@@ -71,6 +71,37 @@ pub(super) const fn status_preserves_missing_decay(status: Option<u16>) -> bool 
     matches!(status, Some(404) | None | Some(500..))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MissingJobDecay {
+    /// Background polling delayed until `due_at` on `cadence` seconds (6h / 24h).
+    Decayed { due_at: i64, cadence: i64 },
+    /// 14d+ missing job with proven recent strict-2xx origin reachability: automatic
+    /// background polling retired to 0 polls while admission is open (ledger remains
+    /// immutable `'queued'`/`'unknown'`; explicit `agmi recover resolve` still works).
+    Retired,
+}
+
+impl MissingJobDecay {
+    pub(super) const fn due_at(self) -> Option<i64> {
+        match self {
+            Self::Decayed { due_at, .. } => Some(due_at),
+            Self::Retired => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn cadence(self) -> Option<i64> {
+        match self {
+            Self::Decayed { cadence, .. } => Some(cadence),
+            Self::Retired => None,
+        }
+    }
+
+    pub(super) const fn is_retired(self) -> bool {
+        matches!(self, Self::Retired)
+    }
+}
+
 impl Store {
     pub(super) fn reconciliation_provenance(
         &self,
@@ -138,7 +169,7 @@ impl Store {
         id: i64,
         context: &RemoteWorkContext,
         at: i64,
-    ) -> Result<Option<(i64, i64)>> {
+    ) -> Result<Option<MissingJobDecay>> {
         if !self.reconciliation_decay_relevant_at(config, id, context, at)? {
             return Ok(None);
         }
@@ -185,7 +216,7 @@ impl Store {
         &self,
         id: i64,
         at: i64,
-    ) -> Result<Option<(i64, i64)>> {
+    ) -> Result<Option<MissingJobDecay>> {
         let revision: Option<i64> = self.db.query_row(
             "SELECT binding_revision FROM operations WHERE id=?1 AND state IN ('queued','unknown')
              AND job_id IS NOT NULL AND txid IS NULL", [id], |r|r.get(0)).optional()?;
@@ -219,10 +250,10 @@ impl Store {
         {
             return Ok(None);
         }
-        let read: Option<(Option<i64>, Option<u16>, bool)> = self.db.query_row(
-            "SELECT started_at,status,in_flight FROM read_state WHERE operation_id=?1 AND binding_revision=?2 AND purpose='job' AND retired=0",
-            params![id, revision], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let Some((Some(started), status, false)) = read else {
+        let read: Option<(Option<i64>, Option<u16>, bool, Option<i64>)> = self.db.query_row(
+            "SELECT started_at,status,in_flight,last_http_success_at FROM read_state WHERE operation_id=?1 AND binding_revision=?2 AND purpose='job' AND retired=0",
+            params![id, revision], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let Some((Some(started), status, false, read_last_ok)) = read else {
             return Ok(None);
         };
         if !status_preserves_missing_decay(status) {
@@ -246,13 +277,13 @@ impl Store {
                 [at],
                 |r| r.get::<_, bool>(0),
             )?;
-        let cadence = if has_recent_origin_2xx {
-            7 * 86_400
-        } else if age >= 7 * 86_400 {
-            86_400
-        } else {
-            21_600
-        };
+        // Never retire a 14d-old job that actually returned HTTP 2xx within the last 7 days.
+        let job_not_recently_2xx =
+            read_last_ok.is_none_or(|ok_at| ok_at >= 0 && ok_at <= at && at.saturating_sub(ok_at) >= 7 * 86_400);
+        if has_recent_origin_2xx && job_not_recently_2xx {
+            return Ok(Some(MissingJobDecay::Retired));
+        }
+        let cadence = if age >= 7 * 86_400 { 86_400 } else { 21_600 };
         let (uuid, _) = self.database_identity()?;
         let mut hash = Sha256::new();
         hash.update(uuid.as_bytes());
@@ -260,12 +291,12 @@ impl Store {
         hash.update(revision.to_be_bytes());
         let hash = hash.finalize();
         let jitter = u64::from_be_bytes(hash[..8].try_into().expect("SHA256 prefix")) % 301;
-        Ok(Some((
-            started
+        Ok(Some(MissingJobDecay::Decayed {
+            due_at: started
                 .saturating_add(cadence)
                 .saturating_add(jitter as i64),
             cadence,
-        )))
+        }))
     }
 
     fn inspection_operation(&self, id: i64) -> Result<Option<InspectionOperation>> {
@@ -317,7 +348,7 @@ impl Store {
         config: &Config,
         op: &InspectionOperation,
         read: &Value,
-        decay: Option<(i64, i64)>,
+        decay: Option<MissingJobDecay>,
     ) -> Result<PollFloors> {
         let schedule = (
             self.reconciliation_schedule(&format!("reconciliation:{}", op.kind.as_str()))?
@@ -335,7 +366,7 @@ impl Store {
         config: &Config,
         op: &InspectionOperation,
         read: &Value,
-        decay: Option<(i64, i64)>,
+        decay: Option<MissingJobDecay>,
         (recent, fair, missing_schedule): (i64, i64, i64),
         cached_restrictions: Option<&reads::ReadRestrictionCache>,
     ) -> Result<PollFloors> {
@@ -374,15 +405,13 @@ impl Store {
             Some("retained_legacy_floor") => "retained_floor",
             _ => "shared_restriction",
         };
+        let decay_due = decay.and_then(MissingJobDecay::due_at);
         let (kind, time) = [
             ("operation_poll", op.next_at),
             ("local_backoff", local),
             ("retained_floor", retained),
             ("reconciliation_service", service.unwrap_or(0)),
-            (
-                "historical_missing_binding",
-                decay.map_or(0, |(next, _)| next),
-            ),
+            ("historical_missing_binding", decay_due.unwrap_or(0)),
             ("server_restriction", server),
             (source_kind, source.unwrap_or(0)),
         ]
@@ -396,7 +425,7 @@ impl Store {
             retained,
             source,
             service,
-            historical_missing: decay.map(|(next, _)| next),
+            historical_missing: decay_due,
             kind,
             gate: time,
         })
@@ -420,14 +449,29 @@ impl Store {
         }
         let read = self.exact_poll_read(&key)?;
         let decay = self.reconciliation_decay_at(config, id, context, at)?;
+        let retired = decay.is_some_and(MissingJobDecay::is_retired);
         let floors = self.poll_floors(config, &op, &read, decay)?;
         let in_flight = read["in_flight"] == true;
-        let not_before = (!in_flight && floors.gate > at).then_some(floors.gate);
+        let not_before = (!in_flight && !retired && floors.gate > at).then_some(floors.gate);
+        let floor_kind = if retired && !in_flight {
+            Some("missing_job_retired")
+        } else {
+            not_before.map(|_| floors.kind)
+        };
+        let obs_status = if in_flight {
+            "in_flight"
+        } else if retired {
+            "retired"
+        } else if not_before.is_some() {
+            "waiting"
+        } else {
+            "eligible"
+        };
         let mut observation = json!({
             "owner":op.kind, "purpose":if op.txid.is_some() {"receipt"} else {"job"},
             "operation_id":id, "binding_revision":op.binding_revision,
-            "not_before":not_before, "floor_kind":not_before.map(|_| floors.kind),
-            "status":if in_flight {"in_flight"} else if not_before.is_some() {"waiting"} else {"eligible"},
+            "not_before":not_before, "floor_kind":floor_kind,
+            "status":obs_status,
         });
         let read_status = read["status"]
             .as_u64()
@@ -460,7 +504,12 @@ impl Store {
             };
             observation["scope"] = json!(scope);
             observation["historical_cadence_qualified"] = json!(decay.is_some());
-            observation["cadence_seconds"] = json!(decay.map(|(_, cadence)| cadence));
+            observation["cadence_seconds"] = json!(match decay {
+                Some(MissingJobDecay::Decayed { cadence, .. }) => Some(cadence),
+                Some(MissingJobDecay::Retired) => Some(0),
+                None => None,
+            });
+            observation["polling_retired"] = json!(retired);
             observation["binding_age_seconds"] = json!(
                 provenance
                     .as_ref()
@@ -732,6 +781,7 @@ impl Store {
             } else {
                 None
             };
+            let retired = decay.is_some_and(MissingJobDecay::is_retired);
             let poll = self.poll_floors_with_schedule(
                 config,
                 op,
@@ -741,7 +791,7 @@ impl Store {
                 restrictions.as_ref(),
             )?;
             let floors = poll.projection();
-            let next = (key.is_some() && op.pollable()).then_some(poll.gate);
+            let next = (key.is_some() && op.pollable() && !retired).then_some(poll.gate);
             let reason = if parsed_state.is_some_and(OperationState::is_terminal) {
                 "terminal_evidence"
             } else if parsed_state == Some(OperationState::ModelUnknown) {
@@ -805,8 +855,16 @@ impl Store {
                 "last_check_source":last_check_source,
                 "last_usable_evidence_at":read["usable_at"],"missing_streak":provenance.as_ref().map(|p|p.consecutive_404),
                 "in_flight":read["in_flight"].as_bool().unwrap_or(false),"next_eligible_at":next,"floors":floors,
-                "cadence_reason":if decay.is_some(){"historical_missing_binding"}else{"ordinary_reconciliation"},
-                "cadence_seconds":decay.map(|(_,cadence)|cadence),"service_time":"not_promised_bounded_page",
+                "cadence_reason":match decay {
+                    Some(MissingJobDecay::Retired) => "missing_job_retired",
+                    Some(MissingJobDecay::Decayed { .. }) => "historical_missing_binding",
+                    None => "ordinary_reconciliation",
+                },
+                "cadence_seconds":match decay {
+                    Some(MissingJobDecay::Decayed { cadence, .. }) => Some(cadence),
+                    Some(MissingJobDecay::Retired) => Some(0),
+                    None => None,
+                },"service_time":"not_promised_bounded_page",
                 "reason":reason,"evidence_missing":read["usable_at"].is_null(),
                 "safe_next_action":if reason=="terminal_evidence"{"none"}else if reason=="model_uncertain"{"recover_model"}else if key.is_some(){"await_authoritative_read"}else{"inspect_authoritative_recovery"},
                 "replay_authorized":false

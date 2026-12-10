@@ -1220,10 +1220,12 @@ impl Store {
             return Ok(false);
         }
         // The age/404 producer chain is a point read, evaluated only once.
-        let Some((due, _)) = self.reconciliation_decay_binding_at(id, at)? else {
+        let Some(decay) = self.reconciliation_decay_binding_at(id, at)? else {
             return Ok(false);
         };
-        if due <= at {
+        if let inspection::MissingJobDecay::Decayed { due_at, .. } = decay
+            && due_at <= at
+        {
             return Ok(false);
         }
         self.recheck_reconciliation_database(pass)?;

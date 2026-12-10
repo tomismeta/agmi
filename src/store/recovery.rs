@@ -2057,6 +2057,7 @@ impl Store {
         let mut awaiting_checkpoint = Bucket::with_latest_epoch(latest_epoch);
         let mut settlement_window_closed = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_bound = Bucket::with_latest_epoch(latest_epoch);
+        let mut historical_bound_retired_404 = 0u64;
         let mut historical_unbound_unack = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_unbound_ack = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_model_unknown = Bucket::with_latest_epoch(latest_epoch);
@@ -2227,6 +2228,15 @@ impl Store {
                     );
                 }
             } else if bound {
+                if matches!(state_raw.as_str(), "queued" | "unknown")
+                    && has_job
+                    && !has_tx
+                    && self
+                        .reconciliation_decay_binding_at(id, at)?
+                        .is_some_and(inspection::MissingJobDecay::is_retired)
+                {
+                    historical_bound_retired_404 = historical_bound_retired_404.saturating_add(1);
+                }
                 historical_bound.push(
                     id,
                     safe_kind,
@@ -2282,6 +2292,18 @@ impl Store {
                 );
             }
         }
+        let mut historical_bound_json = historical_bound.to_json(
+            &self.db,
+            has_read_state,
+            at,
+            true,
+            if historical_bound_retired_404 > 0 {
+                "Older epoch bound operation; 14d+ HTTP 404 jobs have stopped automatic background polling while ledger state remains immutable 'unknown'/'queued'. Explicit `agmi recover resolve --operation <id>` can still inspect on demand (never replays)."
+            } else {
+                "Older epoch bound operation; background polling or `agmi recover resolve --operation <id>` can reconcile if upstream retains it."
+            },
+        )?;
+        historical_bound_json["missing_job_retired_count"] = json!(historical_bound_retired_404);
         let buckets = json!({
             "current_bound": current_bound.to_json(
                 &self.db,
@@ -2325,13 +2347,7 @@ impl Store {
                 true,
                 "Historical confirmed transaction past the checkpoint settlement window; automatic receipt polling stopped while ledger state stays immutable 'confirmed'. Use `agmi recover resolve --operation <id>` for an explicit same-route receipt check (never replays)."
             )?,
-            "historical_bound": historical_bound.to_json(
-                &self.db,
-                has_read_state,
-                at,
-                true,
-                "Older epoch bound operation; background polling or `agmi recover resolve --operation <id>` can reconcile if upstream retains it."
-            )?,
+            "historical_bound": historical_bound_json,
             "historical_unbound_unacknowledged": historical_unbound_unack.to_json(
                 &self.db,
                 has_read_state,

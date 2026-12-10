@@ -1360,11 +1360,12 @@ fn historical_missing_decay_is_revision_aged_dynamic_and_never_a_persisted_floor
     );
     p.bound_since = Some(at - 86_400);
     store.save_reconciliation_provenance(1, &p).unwrap();
-    let (due, cadence) = store
+    let decay = store
         .reconciliation_decay_at(&config, 1, &context, at)
         .unwrap()
         .unwrap();
-    assert_eq!(cadence, 21_600);
+    assert_eq!(decay.cadence(), Some(21_600));
+    let due = decay.due_at().unwrap();
     assert!((at - 100 + 21_600..=at - 100 + 21_600 + 300).contains(&due));
     assert!(
         store
@@ -1723,8 +1724,8 @@ fn legacy_binding_age_is_a_lower_bound_and_seven_day_cadence_is_exact() {
             .reconciliation_decay_at(&config, 1, &context, at)
             .unwrap()
             .unwrap()
-            .1,
-        21_600
+            .cadence(),
+        Some(21_600)
     );
     p.first_observed_at = at - 7 * 86_400;
     store.save_reconciliation_provenance(1, &p).unwrap();
@@ -1733,8 +1734,8 @@ fn legacy_binding_age_is_a_lower_bound_and_seven_day_cadence_is_exact() {
             .reconciliation_decay_at(&config, 1, &context, at)
             .unwrap()
             .unwrap()
-            .1,
-        86_400
+            .cadence(),
+        Some(86_400)
     );
     let row = store
         .operation_inspection(&config, &[1], at)
@@ -2194,8 +2195,8 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
             .reconciliation_decay_binding_at(1, check_at)
             .unwrap()
             .expect("decay floor must survive transient 502")
-            .1,
-        86_400
+            .cadence(),
+        Some(86_400)
     );
 
     // A transient timeout (status=None) must also preserve consecutive_404 = 2 and the decay floor.
@@ -2223,8 +2224,8 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
             .reconciliation_decay_binding_at(1, check_at)
             .unwrap()
             .expect("decay floor must survive transient timeout")
-            .1,
-        86_400
+            .cadence(),
+        Some(86_400)
     );
 
     // A subsequent 404 keeps consecutive_404 = 2 and restores HTTP 404 status.
@@ -2256,14 +2257,15 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         )
         .unwrap();
     let check_at = now().max(at);
-    let (_, cadence_no_2xx) = store
+    let decay_no_2xx = store
         .reconciliation_decay_binding_at(1, check_at)
         .unwrap()
         .expect("decay binding expected");
-    assert_eq!(cadence_no_2xx, 86_400);
+    assert_eq!(decay_no_2xx.cadence(), Some(86_400));
+    assert!(!decay_no_2xx.is_retired());
 
-    // With a recent same-origin 2xx (`last_http_success_at` within 24h, even if a later read got 503),
-    // >= 14d engages 7d (604_800s).
+    // With a recent same-origin strict-2xx (`last_http_success_at` within 24h, even if a later
+    // read got 503), >= 14d retires background polling to 0 polls.
     store
         .db
         .execute(
@@ -2272,11 +2274,12 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
             params![check_at - 10, check_at - 30],
         )
         .unwrap();
-    let (_, cadence_with_2xx) = store
+    let decay_with_2xx = store
         .reconciliation_decay_binding_at(1, check_at)
         .unwrap()
-        .expect("7d decay binding expected");
-    assert_eq!(cadence_with_2xx, 7 * 86_400);
+        .expect("14d+ retirement expected");
+    assert!(decay_with_2xx.is_retired());
+    assert_eq!(decay_with_2xx.due_at(), None);
 
     // An authoritative non-404 2xx response resets consecutive_404 to 0.
     let mut p3 = store.reconciliation_provenance(1, 1).unwrap().unwrap();
@@ -2754,5 +2757,119 @@ fn decay_relevance_guards_strict_admission_receipt_tx_and_status_allowlist() {
             .reconciliation_decay_relevant_at(&config, 1, &context, at)
             .unwrap(),
         "receipt-bound operation with txid must never be job-404 decay-relevant"
+    );
+}
+
+#[test]
+fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocked_lanes() {
+    let (_dir, mut config, store, _key, at) = mine_relevance_fixture();
+    let mut p = store.binding_provenance_at(1, 1, at).unwrap();
+    p.bound_since = Some(at - 15 * 86_400);
+    p.first_observed_at = at - 15 * 86_400;
+    p.consecutive_404 = 2;
+    p.observer_authority_epoch = Some(1);
+    p.last_status = Some(404);
+    p.last_result_at = Some(at - 60);
+    store.save_reconciliation_provenance(1, &p).unwrap();
+    // Seed job read as 404 with expired local_next_at so normal polling would fire immediately.
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET started_at=?1,finished_at=?1,status=404,failures=200,local_next_at=?2,last_http_success_at=NULL WHERE operation_id=1",
+            params![at - 86_400 * 10, at - 100],
+        )
+        .unwrap();
+    // Recent strict 2xx on account/identity proves origin reachability.
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 30],
+        )
+        .unwrap();
+
+    // 1. Recent job-level 2xx (<7d ago) prevents premature retirement (falls back to 24h decay).
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET last_http_success_at=?1 WHERE operation_id=1",
+            [at - 2 * 86_400],
+        )
+        .unwrap();
+    let recent_job_ok = store.reconciliation_decay_binding_at(1, at).unwrap().unwrap();
+    assert!(!recent_job_ok.is_retired());
+    assert_eq!(recent_job_ok.cadence(), Some(86_400));
+
+    // 2. Clear recent job-level 2xx -> 14d+ missing job retires cleanly to 0 polls while admission open.
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET last_http_success_at=NULL WHERE operation_id=1",
+            [],
+        )
+        .unwrap();
+    let retired = store.reconciliation_decay_binding_at(1, at).unwrap().unwrap();
+    assert!(retired.is_retired());
+    assert!(
+        store
+            .reconciliation_selection(&config, LaneId::Mine, at)
+            .unwrap()
+            .is_empty(),
+        "non-blocking 14d+ retired 404 job must receive 0 background polls"
+    );
+    assert_eq!(
+        store.operation(1).unwrap().unwrap().state,
+        "unknown",
+        "retirement must never mutate immutable operation state"
+    );
+
+    // 3. Inspection, reads projection, and recover triage all project retirement truthfully.
+    let accounting = accounting::AccountingReadSnapshot::load(&store.db, &config).unwrap();
+    let context = store
+        .remote_work_context(&config, LaneId::Mine, at, &accounting)
+        .unwrap();
+    let obs = store
+        .bound_next_observation(&config, 1, &context, at)
+        .unwrap();
+    assert_eq!(obs["status"], "retired");
+    assert_eq!(obs["floor_kind"], "missing_job_retired");
+    assert_eq!(obs["cadence_seconds"], 0);
+    assert_eq!(obs["polling_retired"], true);
+    assert!(obs["not_before"].is_null());
+
+    let reads = store.reads_projection().unwrap();
+    let job_row = reads["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["operation_id"] == 1)
+        .expect("job read row");
+    assert_eq!(job_row["cadence_reason"], "missing_job_retired");
+    assert!(job_row["effective_next_at"].is_null());
+    assert_eq!(job_row["next_at"], at - 100);
+
+    let triage = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(triage["buckets"]["historical_bound"]["count"], 1);
+    assert_eq!(
+        triage["buckets"]["historical_bound"]["missing_job_retired_count"],
+        1
+    );
+
+    // 4. Anti-deadlock invariant: when this op blocks strict finite lane admission, retirement
+    //    must NOT suppress polling — normal reconciliation still selects it!
+    config.capabilities.mine.participation.mode = ParticipationMode::Strict;
+    config
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = CountLimit::Bounded(1);
+    store.runtime_state(&config, false).unwrap();
+    let selected_when_blocked = store
+        .reconciliation_selection(&config, LaneId::Mine, at)
+        .unwrap();
+    assert!(
+        selected_when_blocked.iter().any(|(id, _)| *id == 1),
+        "lane-blocking op must never be starved by 14d+ retirement"
     );
 }

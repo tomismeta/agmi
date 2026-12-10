@@ -1169,8 +1169,9 @@ impl Store {
             let resource_floor: i64 = r.get(19)?;
             let next=local.max(server).max(legacy).max(shared).max(resource_floor);
             let category:Option<String>=r.get(14)?;
+            let op_id: Option<i64> = r.get(3)?;
             Ok(json!({"owner":r.get::<_,String>(0)?,"purpose":purpose,"resource":r.get::<_,String>(2)?,
-                "operation_id":r.get::<_,Option<i64>>(3)?,"binding_revision":r.get::<_,Option<i64>>(4)?,
+                "operation_id":op_id,"binding_revision":r.get::<_,Option<i64>>(4)?,
                 "remote_resource_digest":r.get::<_,Option<String>>(5)?.map(digest),"retired":r.get::<_,bool>(6)?,
                 "failures":r.get::<_,u32>(7)?,"state":if r.get::<_,bool>(8)?{"in_flight"}else{"idle"},
                 "started_at":r.get::<_,Option<i64>>(9)?,"finished_at":r.get::<_,Option<i64>>(10)?,
@@ -1185,6 +1186,26 @@ impl Store {
         })?.collect::<std::result::Result<Vec<_>,_>>()?;
         let truncated = rows.len() > 256;
         rows.truncate(256);
+        for row in &mut rows {
+            if row["purpose"] == "job"
+                && row["state"] != "in_flight"
+                && let Some(op_id) = row["operation_id"].as_i64()
+                && let Some(decay) = self.reconciliation_decay_binding_at(op_id, at)?
+            {
+                match decay {
+                    inspection::MissingJobDecay::Retired => {
+                        row["effective_next_at"] = Value::Null;
+                        row["cadence_reason"] = json!("missing_job_retired");
+                    }
+                    inspection::MissingJobDecay::Decayed { due_at, cadence } => {
+                        let base_next = row["next_at"].as_i64().unwrap_or(0);
+                        row["effective_next_at"] = json!(base_next.max(due_at));
+                        row["cadence_reason"] = json!("historical_missing_binding_decay");
+                        row["decay_cadence_seconds"] = json!(cadence);
+                    }
+                }
+            }
+        }
         Ok((json!(rows), truncated))
     }
 

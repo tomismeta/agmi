@@ -781,7 +781,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         "Uncertainty triage: actionable=1 · retained=0 · total_unresolved=1 · latest_epoch=161"
     ));
     assert!(rendered_triage.contains(
-        "Historical · unbound & unacknowledged count=1 (mine=1) · oldest=2h · ids=[#1351]"
+        "Historical · unbound & unacknowledged (reviewable · non-reconcilable) count=1 (mine=1) · oldest=2h · ids=[#1351]"
     ));
 
     let rendered_epoch_loop = render_human(
@@ -1602,7 +1602,7 @@ fn dirty_state_operator_ux_contracts() {
         "filters": {},
         "buckets": {
             "current_bound": {"count": 1},
-            "historical_bound": {"count": 2},
+            "historical_bound": {"count": 2, "missing_job_retired_count": 2},
             "historical_unbound_acknowledged": {"count": 2},
             "historical_model_unknown": {"count": 1}
         }
@@ -1611,5 +1611,80 @@ fn dirty_state_operator_ux_contracts() {
     assert!(
         rendered_triage.contains("actionable=1 · retained=5 · total_unresolved=6"),
         "{rendered_triage}"
+    );
+    assert!(
+        rendered_triage.contains("Historical · bound (retained · background reconcilable)")
+            && rendered_triage.contains("retired_404=2"),
+        "{rendered_triage}"
+    );
+
+    // 8. Wave 2 v0.4.4 UX: sustained upstream outage summary (exit 1 preserved, non-local label),
+    //    reads retired/decay-eligible display, and service UnitFileState / doctor Autostart warnings.
+    let sustained_upstream = json!({
+        "healthy": false,
+        "checked_at": 1_700_000_000,
+        "controller": {"state": "running", "component_state": "ok", "reload_blocked": false},
+        "participation": {"status": "degraded", "hosted_identity": "ok"},
+        "components": {
+            "answer": {"state": "degraded"},
+            "judge": {"state": "degraded"},
+            "mine": {"state": "degraded"}
+        },
+        "issues": ["api_dependency_unavailable", "challenge_observation_stale"]
+    });
+    let rendered_sustained = render_human("health_summary", &sustained_upstream, &wave2_ui);
+    assert!(
+        rendered_sustained.contains("degraded (sustained upstream)")
+            && rendered_sustained.contains("Sustained upstream outage · automatic retry active")
+            && !rendered_sustained.contains("Local/lane blocker"),
+        "{rendered_sustained}"
+    );
+    let mut mixed_local_fault = sustained_upstream.clone();
+    mixed_local_fault["issues"] = json!(["api_dependency_unavailable", "model_attempt_budget_exhausted"]);
+    let rendered_mixed = render_human("health_summary", &mixed_local_fault, &wave2_ui);
+    assert!(
+        rendered_mixed.contains("Local/lane blocker · operator action required")
+            && !rendered_mixed.contains("Sustained upstream outage"),
+        "{rendered_mixed}"
+    );
+
+    let retired_reads = json!({
+        "reads_truncated": false,
+        "reads": [
+            {"owner": "account", "purpose": "identity", "state": "idle", "status": 200, "failures": 0, "last_success_at": 1_699_999_990},
+            {"owner": "answer", "purpose": "job", "operation_id": 201, "state": "idle", "status": 404, "failures": 500, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "judge", "purpose": "job", "operation_id": 202, "state": "idle", "status": 404, "failures": 400, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "judge", "purpose": "job", "operation_id": 203, "state": "idle", "status": 404, "failures": 300, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "mine", "purpose": "job", "operation_id": 204, "state": "idle", "status": 404, "failures": 200, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"}
+        ]
+    });
+    let rendered_retired_reads = render_human("reads", &retired_reads, &wave2_ui);
+    assert!(
+        rendered_retired_reads.contains("4 retired (14d 404)")
+            && rendered_retired_reads.contains("polling retired")
+            && !rendered_retired_reads.contains("next due now"),
+        "{rendered_retired_reads}"
+    );
+    let rendered_retired_all = render_human("reads_all", &retired_reads, &wave2_ui);
+    assert!(
+        rendered_retired_all.contains("polling retired (14d 404)")
+            && !rendered_retired_all.contains("due now"),
+        "{rendered_retired_all}"
+    );
+
+    let service_linked = json!({
+        "stage": "complete",
+        "activation": "loaded_verified",
+        "service": "command_completed",
+        "manager": {
+            "controller": {"active": "active", "substate": "running", "unit_file_state": "linked", "pid": 42},
+            "health_probe": {"active": "inactive", "substate": "dead", "unit_file_state": "static"},
+            "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "enabled"}
+        }
+    });
+    let rendered_svc = render_human("service", &service_linked, &wave2_ui);
+    assert!(
+        rendered_svc.contains("unit_file_state linked (not enabled for boot; run `agmi service enable`)"),
+        "{rendered_svc}"
     );
 }
