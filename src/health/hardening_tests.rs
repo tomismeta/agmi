@@ -454,7 +454,8 @@ fn two_judge_assignments_select_one_canonical_witness_through_store_status_and_h
         status_b_fresh["work"]["judge"]["read_key"]["resource"], assign_b,
         "Store::status must pick future wait B, not elapsed wait A"
     );
-    let report_b_fresh = evaluate(&cfg, Options::default(), &status_b_fresh, now_ts);
+    let eval_fresh_at = crate::store::now().max(now_ts);
+    let report_b_fresh = evaluate(&cfg, Options::default(), &status_b_fresh, eval_fresh_at);
     assert!(
         managed_health_wait(&report_b_fresh),
         "fresh assignment B through real Store::status -> health::evaluate must exit 3: {report_b_fresh}"
@@ -467,7 +468,8 @@ fn two_judge_assignments_select_one_canonical_witness_through_store_status_and_h
     )
     .unwrap();
     let status_b_never = store.status(&cfg).unwrap();
-    let report_b_never = evaluate(&cfg, Options::default(), &status_b_never, now_ts);
+    let eval_never_at = crate::store::now().max(now_ts);
+    let report_b_never = evaluate(&cfg, Options::default(), &status_b_never, eval_never_at);
     assert!(
         !managed_health_wait(&report_b_never),
         "never-succeeded assignment B through real Store::status -> health::evaluate must exit 1: {report_b_never}"
@@ -822,7 +824,6 @@ fn effect_in_flight_end_to_end_uses_dispatch_deadline_not_creation_age() {
     cfg.capabilities.judge.mode = Mode::Off;
     cfg.capabilities.mine.mode = Mode::Off;
     let store = Store::open(&cfg).unwrap();
-    let at = crate::store::now();
     {
         let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
         db.execute("UPDATE control SET paused=0 WHERE singleton=1", [])
@@ -830,6 +831,7 @@ fn effect_in_flight_end_to_end_uses_dispatch_deadline_not_creation_age() {
     }
     store.set_authority_epoch(1).unwrap();
     store.runtime_state(&cfg, false).unwrap();
+    let at = crate::store::now();
     {
         let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
         db.execute(
@@ -865,7 +867,8 @@ fn effect_in_flight_end_to_end_uses_dispatch_deadline_not_creation_age() {
         .unwrap();
     }
     let status = store.status(&cfg).unwrap();
-    let health_ok = evaluate(&cfg, Options::default(), &status, at);
+    let eval_at = crate::store::now().max(at);
+    let health_ok = evaluate(&cfg, Options::default(), &status, eval_at);
     assert_eq!(
         classify_managed_wait(&health_ok),
         WaitClass::ActiveInFlight,
@@ -873,8 +876,8 @@ fn effect_in_flight_end_to_end_uses_dispatch_deadline_not_creation_age() {
     );
     // Past http_deadline (even while discovery & identity are still fresh): must fail closed.
     let mut overdue_status = status.clone();
-    overdue_status["pending_work"][0]["http_deadline"] = json!(at - 1);
-    let health_expired = evaluate(&cfg, Options::default(), &overdue_status, at);
+    overdue_status["pending_work"][0]["http_deadline"] = json!(eval_at - 1);
+    let health_expired = evaluate(&cfg, Options::default(), &overdue_status, eval_at);
     assert_eq!(
         classify_managed_wait(&health_expired),
         WaitClass::None,
