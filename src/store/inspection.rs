@@ -250,10 +250,34 @@ impl Store {
         {
             return Ok(None);
         }
-        let read: Option<(Option<i64>, Option<u16>, bool, Option<i64>)> = self.db.query_row(
-            "SELECT started_at,status,in_flight,last_http_success_at FROM read_state WHERE operation_id=?1 AND binding_revision=?2 AND purpose='job' AND retired=0",
-            params![id, revision], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let Some((Some(started), status, false, read_last_ok)) = read else {
+        struct DecayJobRead {
+            started: Option<i64>,
+            status: Option<u16>,
+            in_flight: bool,
+            last_http_success_at: Option<i64>,
+        }
+        let read = self
+            .db
+            .query_row(
+                "SELECT started_at,status,in_flight,last_http_success_at FROM read_state WHERE operation_id=?1 AND binding_revision=?2 AND purpose='job' AND retired=0",
+                params![id, revision],
+                |r| {
+                    Ok(DecayJobRead {
+                        started: r.get(0)?,
+                        status: r.get(1)?,
+                        in_flight: r.get(2)?,
+                        last_http_success_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(DecayJobRead {
+            started: Some(started),
+            status,
+            in_flight: false,
+            last_http_success_at: read_last_ok,
+        }) = read
+        else {
             return Ok(None);
         };
         if !status_preserves_missing_decay(status) {
