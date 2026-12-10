@@ -1621,14 +1621,18 @@ fn dirty_state_operator_ux_contracts() {
     // 8. Wave 2 v0.4.4 UX: sustained upstream outage summary (exit 1 preserved, non-local label),
     //    reads retired/decay-eligible display, and service UnitFileState / doctor Autostart warnings.
     let sustained_upstream = json!({
+        "summary": true,
         "healthy": false,
         "checked_at": 1_700_000_000,
         "controller": {"state": "running", "component_state": "ok", "reload_blocked": false},
-        "participation": {"status": "degraded", "hosted_identity": "ok"},
-        "components": {
-            "answer": {"state": "degraded"},
-            "judge": {"state": "degraded"},
-            "mine": {"state": "degraded"}
+        "participation": {
+            "status": "degraded",
+            "hosted_identity": "ok",
+            "lanes": {
+                "answer": {"state": "degraded"},
+                "judge": {"state": "degraded"},
+                "mine": {"state": "degraded"}
+            }
         },
         "issues": ["api_dependency_unavailable", "challenge_observation_stale"]
     });
@@ -1638,6 +1642,24 @@ fn dirty_state_operator_ux_contracts() {
             && rendered_sustained.contains("Sustained upstream outage · automatic retry active")
             && !rendered_sustained.contains("Local/lane blocker"),
         "{rendered_sustained}"
+    );
+    // Partial-inventory pagination (`work_evidence_unavailable` alone) must NOT claim an outage (W2-03).
+    let mut partial_inv = sustained_upstream.clone();
+    partial_inv["issues"] = json!(["work_evidence_unavailable"]);
+    let rendered_partial_inv = render_human("health_summary", &partial_inv, &wave2_ui);
+    assert!(
+        rendered_partial_inv.contains("Local/lane blocker · operator action required")
+            && !rendered_partial_inv.contains("Sustained upstream outage"),
+        "{rendered_partial_inv}"
+    );
+    // A blocked lane in `participation.lanes` must fall back to local/lane blocker (W2-03).
+    let mut blocked_lane_summary = sustained_upstream.clone();
+    blocked_lane_summary["participation"]["lanes"]["answer"]["state"] = json!("blocked");
+    let rendered_blocked_lane = render_human("health_summary", &blocked_lane_summary, &wave2_ui);
+    assert!(
+        rendered_blocked_lane.contains("Local/lane blocker · operator action required")
+            && !rendered_blocked_lane.contains("Sustained upstream outage"),
+        "{rendered_blocked_lane}"
     );
     let mut mixed_local_fault = sustained_upstream.clone();
     mixed_local_fault["issues"] = json!([
@@ -1682,13 +1704,16 @@ fn dirty_state_operator_ux_contracts() {
         "manager": {
             "controller": {"active": "active", "substate": "running", "unit_file_state": "linked", "pid": 42},
             "health_probe": {"active": "inactive", "substate": "dead", "unit_file_state": "static"},
-            "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "enabled"}
+            "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "enabled-runtime"}
         }
     });
     let rendered_svc = render_human("service", &service_linked, &wave2_ui);
     assert!(
         rendered_svc
-            .contains("unit_file_state linked (not enabled for boot; run `agmi service enable`)"),
+            .contains("unit_file_state linked (not enabled for boot; run `agmi service enable`)")
+            && rendered_svc.contains(
+                "unit_file_state enabled-runtime (not enabled for boot; run `agmi service enable`)"
+            ),
         "{rendered_svc}"
     );
 
@@ -1715,6 +1740,20 @@ fn dirty_state_operator_ux_contracts() {
                 }
             },
             {
+                "operation_id": 1804,
+                "kind": "answer",
+                "work_epoch": 185,
+                "local_effect": "final",
+                "settlement": {"status": "unknown"},
+                "mining": {"status": "not_recorded"},
+                "answerloop": {
+                    "slots_executed": 3,
+                    "max_calls_per_run": 3,
+                    "stages": {"pitch": 2, "sharpen": 0, "select": 1},
+                    "stop_reason": "plan_completed"
+                }
+            },
+            {
                 "operation_id": 1805,
                 "kind": "judge",
                 "work_epoch": 185,
@@ -1728,8 +1767,8 @@ fn dirty_state_operator_ux_contracts() {
     let rendered_ep_usage = render_human("epoch", &epoch_with_usage, &wave2_ui);
     assert!(
         rendered_ep_usage.contains(
-            "Tokens (reported): in=15000 · out=1800 · cache_read=4000 · reported_calls=5/6"
-        ),
+            "Tokens (reported): in=15000 · out=1800 · cache_read=4000 · reported_calls=5"
+        ) && !rendered_ep_usage.contains("reported_calls=5/6"),
         "{rendered_ep_usage}"
     );
     assert!(

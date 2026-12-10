@@ -12,13 +12,8 @@ const DEADLINE_BEFORE_CALL = Symbol('local deadline before Gateway call');
 const UNSUPPORTED_SDK = Symbol('installed OpenClaw Gateway SDK unavailable');
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,256}$/.test(value) ? value : null;
 const boundedTokens = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : null;
-const captureUsage = native => {
-  const hasRunUsage = native?.usage && typeof native.usage === 'object' && !Array.isArray(native.usage);
-  const raw = hasRunUsage
-    ? native.usage
-    : (native?.lastCallUsage && typeof native.lastCallUsage === 'object' && !Array.isArray(native.lastCallUsage)
-      ? native.lastCallUsage : null);
-  if (!raw) return null;
+const parseUsageObj = (raw, scope) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const usage = {};
   for (const [key, val] of [
     ['input_tokens', boundedTokens(raw.input)],
@@ -30,9 +25,11 @@ const captureUsage = native => {
     if (val !== null) usage[key] = val;
   }
   if (Object.keys(usage).length === 0) return null;
-  usage.scope = hasRunUsage ? 'run' : 'call';
+  usage.scope = scope;
   return usage;
 };
+const captureUsage = native =>
+  parseUsageObj(native?.usage, 'run') ?? parseUsageObj(native?.lastCallUsage, 'call');
 // Match solver.rs: one more JSON escaping pass over the complete request
 // allowance, plus envelope/policy/model metadata. Do not reduce guidance/task limits.
 const MAX_INPUT_BYTES = 2 * (128 * 1024 + 12 * 64 * 1024) + 16 * 1024;

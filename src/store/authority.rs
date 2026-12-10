@@ -674,7 +674,8 @@ impl AccountLock {
 
     /// Stopped authority adoption that supports both current format-5 journals (returning
     /// the opened `Store` for interrupted-model recovery) and intact format-4 journals
-    /// (anchoring authority files without opening or mutating the format-4 SQLite journal).
+    /// (anchoring authority files, refreshing shifted `lane_control.gate_device` if a
+    /// verified Linux block-device major shift occurred, without upgrading the format-4 schema).
     pub(crate) fn adopt_authority(config: &Config) -> Result<Option<(Self, Store)>> {
         migration::ensure_no_pending(config)?;
         Self::refresh_shifted_device_if_needed(config, true, true)?;
@@ -726,7 +727,13 @@ impl AccountLock {
         }
 
         // Acquire exclusive guards in canonical lock order: admission -> writer -> lane gates.
-        let gate = AccountAdmissionGuard::acquire(config)?;
+        // Adoption must use the adoption-aware guard so an interrupted-initialization empty
+        // `.writer` file after a device shift is still verified and repaired under writer lock.
+        let gate = if adopt {
+            AccountAdmissionGuard::for_initialization(config, true)?
+        } else {
+            AccountAdmissionGuard::acquire(config)?
+        };
         let writer = lane_control::opened_file(&writer_path, true, false)
             .context("writer authority missing or unsafe; authoritative recovery required")?;
         writer
@@ -763,7 +770,7 @@ impl AccountLock {
         };
 
         // Read-only journal verification before any mutation.
-        let (existing, version) = if allow_format4_authority && adopt {
+        let (existing, _version) = if allow_format4_authority && adopt {
             Store::read_only_for_adoption(config)?.context("bound journal is missing")?
         } else {
             (
@@ -783,11 +790,10 @@ impl AccountLock {
             .as_ref()
             .context("bound journal metadata missing")?
             .clone();
-        let needs_lane_refresh = if version == CURRENT_JOURNAL_FORMAT {
-            lane_control::lane_devices_need_refresh(&existing.db, old_dev, new_dev)?
-        } else {
-            false
-        };
+        // Both format-4 and format-5 journals store `lane_control.gate_device`, so refresh
+        // `lane_control` before `.binding` on either format to avoid leaving a half-shifted state.
+        let needs_lane_refresh =
+            lane_control::lane_devices_need_refresh(&existing.db, old_dev, new_dev)?;
         drop(existing);
 
         // Step 1: refresh SQLite `lane_control.gate_device` FIRST (crash-recoverable if

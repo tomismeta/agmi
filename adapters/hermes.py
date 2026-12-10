@@ -64,7 +64,7 @@ def capture_usage(agent):
             usage[key] = val
     if not usage:
         return None
-    usage["scope"] = "call"
+    usage["scope"] = "call" if api_calls == 1 else "run"
     return usage
 
 
@@ -272,9 +272,11 @@ def main():
             # Policy uses the inspected native privileged channel. The user
             # message contains only the envelope; this is not semantic validation
             # or a claim that model prompt injection is solved.
-            result = agent.run_conversation(
-                payload["prompt"], system_message=payload["policy"], task_id=invocation_id)
-            REPORTED = capture(agent)
+            try:
+                result = agent.run_conversation(
+                    payload["prompt"], system_message=payload["policy"], task_id=invocation_id)
+            finally:
+                REPORTED = capture(agent)
             REPORTED["native_turn_id"] = identifier(result.get("turn_id"))
             if (result.get("completed") is not True or result.get("partial")
                     or result.get("interrupted") or result.get("failed")):

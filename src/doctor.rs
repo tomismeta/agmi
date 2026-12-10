@@ -452,7 +452,7 @@ fn parse_systemd_autostart(stdout: &str) -> Option<Value> {
         ) => s,
         _ => return None,
     };
-    let enabled = matches!(state, "enabled" | "enabled-runtime");
+    let enabled = state == "enabled";
     Some(json!({
         "checked": true,
         "enabled": enabled,
@@ -657,6 +657,17 @@ mod tests {
             parse_systemd_autostart("ActiveState=active\nUnitFileState=enabled\n").unwrap();
         assert_eq!(enabled["enabled"], true);
         assert_eq!(enabled["unit_file_state"], "enabled");
+
+        let runtime =
+            parse_systemd_autostart("ActiveState=active\nUnitFileState=enabled-runtime\n").unwrap();
+        assert_eq!(runtime["enabled"], false);
+        assert_eq!(runtime["unit_file_state"], "enabled-runtime");
+        assert!(
+            runtime["note"]
+                .as_str()
+                .unwrap()
+                .contains("will not auto-start after reboot")
+        );
 
         assert!(parse_systemd_autostart("ActiveState=inactive\nUnitFileState=linked\n").is_none());
         assert!(parse_systemd_autostart("ActiveState=active\nUnitFileState=weird;rm\n").is_none());

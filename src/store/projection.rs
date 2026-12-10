@@ -1186,6 +1186,8 @@ impl Store {
         })?.collect::<std::result::Result<Vec<_>,_>>()?;
         let truncated = rows.len() > 256;
         rows.truncate(256);
+        // Binding-evidence cadence projection (read-only; `recover inspect` and `health`
+        // remain authoritative for full admission-gated scheduling eligibility).
         for row in &mut rows {
             if row["purpose"] == "job"
                 && row["state"] != "in_flight"

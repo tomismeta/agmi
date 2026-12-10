@@ -155,6 +155,9 @@ impl ReceivedTerminal {
         reported.model = None;
         let msg = &self.body["message"];
         ensure_failure(msg["role"].as_str() == Some("assistant"), INVALID_ENVELOPE)?;
+        reported.usage = msg
+            .get("usage")
+            .and_then(|u| super::contract::parse_usage(u, Some("call")));
         let optional_id = |key: &str| match msg.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(val)) if safe_identifier(val) => {
@@ -164,9 +167,6 @@ impl ReceivedTerminal {
         };
         reported.winner_provider = optional_id("upstreamProvider")?;
         reported.winner_model = optional_id("upstreamModel")?;
-        reported.usage = msg
-            .get("usage")
-            .and_then(|u| super::contract::parse_usage(u, Some("call")));
         let msg_provider = required_str(&msg["provider"])?;
         let msg_model = required_str(&msg["model"])?;
         if msg_provider != self.provider || msg_model != self.model_id {
@@ -1102,5 +1102,37 @@ mod tests {
             qualify_catalog_model(&models, "custom-openai", "unverified-r", "high").unwrap_err();
         assert_eq!(failure_code(&err), API_UNSUPPORTED);
         assert!(qualify_catalog_model(&models, "custom-openai", "unverified-r", "off").is_ok());
+    }
+
+    #[test]
+    fn omp_records_valid_usage_even_when_optional_upstream_metadata_is_malformed() {
+        let resp = ReceivedTerminal {
+            body: json!({
+                "message": {
+                    "role": "assistant",
+                    "provider": "opencode-go",
+                    "model": "deepseek-v4.1-flash",
+                    "upstreamModel": 7,
+                    "usage": {"input": 9, "output": 4},
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "{}"}]
+                }
+            }),
+            provider: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            reasoning: "high".into(),
+            invocation_id: "inv-omp-usage".into(),
+        };
+        let mut reported = NativeReportedEvidence::default();
+        let err = resp.verify_message(&mut reported).unwrap_err();
+        assert_eq!(failure_code(&err), INVALID_ENVELOPE);
+        assert_eq!(
+            reported.usage.as_ref().and_then(|u| u.input_tokens),
+            Some(9)
+        );
+        assert_eq!(
+            reported.usage.as_ref().and_then(|u| u.output_tokens),
+            Some(4)
+        );
     }
 }

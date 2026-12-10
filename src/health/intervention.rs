@@ -263,6 +263,7 @@ fn earlier_observation<'a>(
 ) -> Option<&'a Value> {
     let rank = |row: &Value| match row["status"].as_str() {
         Some("in_flight") => i64::MIN,
+        Some("retired") => i64::MAX,
         _ => future(&row["not_before"], at).unwrap_or(at),
     };
     if current.is_none_or(|old| rank(new) < rank(old)) {
@@ -1423,7 +1424,9 @@ pub(super) fn qualify_operational(report: &mut Value, status: &Value) {
             if matches!(row["read_key"]["purpose"].as_str(), Some("job" | "receipt")) {
                 bound += 1;
                 if let (Some(at), Some(observation)) = (observed, bound_observation(row)) {
-                    selected = earlier_observation(selected, observation, at);
+                    if observation["status"] != "retired" {
+                        selected = earlier_observation(selected, observation, at);
+                    }
                     if observation["http_status"] == 404 {
                         missing = earlier_observation(missing, observation, at);
                     }

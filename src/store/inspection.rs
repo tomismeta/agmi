@@ -891,7 +891,7 @@ impl Store {
                     None => None,
                 },"service_time":"not_promised_bounded_page",
                 "reason":reason,"evidence_missing":read["usable_at"].is_null(),
-                "safe_next_action":if reason=="terminal_evidence"{"none"}else if reason=="model_uncertain"{"recover_model"}else if key.is_some(){"await_authoritative_read"}else{"inspect_authoritative_recovery"},
+                "safe_next_action":if reason=="terminal_evidence"{"none"}else if reason=="model_uncertain"{"recover_model"}else if retired{"inspect_authoritative_recovery"}else if key.is_some(){"await_authoritative_read"}else{"inspect_authoritative_recovery"},
                 "replay_authorized":false
             }) });
         }

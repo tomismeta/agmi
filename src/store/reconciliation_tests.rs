@@ -2844,6 +2844,17 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
     assert_eq!(obs["polling_retired"], true);
     assert!(obs["not_before"].is_null());
 
+    let insp = store.operation_inspection(&config, &[1], at).unwrap();
+    assert_eq!(
+        insp[0].reconciliation["cadence_reason"],
+        "missing_job_retired"
+    );
+    assert_eq!(insp[0].reconciliation["cadence_seconds"], 0);
+    assert_eq!(
+        insp[0].reconciliation["safe_next_action"],
+        "inspect_authoritative_recovery"
+    );
+
     let reads = store.reads_projection().unwrap();
     let job_row = reads["reads"]
         .as_array()

@@ -414,8 +414,8 @@ fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_m
         live_dev
     );
 
-    // 2. Reverse half-state (`.binding` on `live_dev`, `lane_control` on `fake_old_dev`) is NEVER
-    //    produced by our write order and MUST fail closed.
+    // 2. Reverse half-state (`.binding` on `live_dev`, `lane_control` on `fake_old_dev`) is
+    //    not produced by a single-reboot refresh and MUST fail closed on ordinary startup.
     rewrite_stored_devices(config, live_dev, live_dev, [fake_old_dev; 3]);
     {
         let _shift = with_test_device_shift(fake_old_dev, live_dev);
@@ -474,4 +474,60 @@ fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_m
         live_dev
     );
     drop(Store::read_only(config).unwrap().unwrap());
+
+    // 7. Interrupted-initialization empty `.writer` marker + device shift (W1-03):
+    //    `AccountLock::adopt` must use the adoption-aware guard, repair the marker, and
+    //    refresh both `lane_control` and `.binding` to `live_dev`.
+    rewrite_stored_devices(config, fake_old_dev, fake_old_dev, [fake_old_dev; 3]);
+    {
+        let writer =
+            lane_control::opened_file(&lock_path(config, "writer").unwrap(), true, false).unwrap();
+        writer.set_len(0).unwrap();
+    }
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        drop(AccountLock::adopt(config).unwrap());
+    }
+    assert_eq!(
+        read_binding(config)
+            .unwrap()
+            .unwrap()
+            .writer_inode
+            .unwrap()
+            .device,
+        live_dev
+    );
+    assert_eq!(
+        fs::read(lock_path(config, "writer").unwrap()).unwrap(),
+        WRITER_MARKER
+    );
+    drop(Store::read_only(config).unwrap().unwrap());
+
+    // 8. Format-4 `adopt_authority` after device shift (W1-01): must refresh BOTH
+    //    format-4's `lane_control.gate_device` and `.binding` so reopen and repeated adopt pass.
+    {
+        let db = Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("DROP TABLE answerloop_material", []).unwrap();
+        db.execute("DROP TABLE answerloop_slot", []).unwrap();
+        db.execute("DROP TABLE answerloop_run", []).unwrap();
+        db.execute("UPDATE control SET version=4 WHERE singleton=1", [])
+            .unwrap();
+    }
+    rewrite_stored_devices(config, fake_old_dev, fake_old_dev, [fake_old_dev; 3]);
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        assert!(AccountLock::adopt_authority(config).unwrap().is_none());
+        assert!(AccountLock::adopt_authority(config).unwrap().is_none());
+    }
+    assert_eq!(
+        read_binding(config)
+            .unwrap()
+            .unwrap()
+            .writer_inode
+            .unwrap()
+            .device,
+        live_dev
+    );
+    let (_ro_v4, ver) = Store::read_only_for_adoption(config).unwrap().unwrap();
+    assert_eq!(ver, 4);
 }

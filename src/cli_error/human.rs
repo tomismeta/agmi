@@ -292,29 +292,36 @@ fn is_sustained_upstream_outage(data: &Value) -> bool {
     if !ctrl_ok || ctrl_state == "stopped" || data["controller"]["reload_blocked"] == true {
         return false;
     }
-    if agmi::capability::LaneId::NAMES
-        .iter()
-        .any(|lane| data["components"][lane]["state"] == "blocked")
-    {
+    if agmi::capability::LaneId::NAMES.iter().any(|lane| {
+        data["participation"]["lanes"][lane]["state"] == "blocked"
+            || data["components"][lane]["state"] == "blocked"
+    }) {
         return false;
     }
     let Some(issues) = data["issues"].as_array().filter(|arr| !arr.is_empty()) else {
         return false;
     };
-    issues.iter().all(|item| {
+    let has_upstream_failure = issues.iter().any(|item| {
         matches!(
             item.as_str(),
-            Some(
-                "api_dependency_unavailable"
-                    | "challenge_observation_stale"
-                    | "challenge_unobserved"
-                    | "work_evidence_unavailable"
-                    | "hosted_identity_unavailable"
-                    | "hosted_identity_unobserved"
-                    | "hosted_identity_invalid_response"
-            )
+            Some("api_dependency_unavailable" | "hosted_identity_unavailable")
         )
-    })
+    });
+    has_upstream_failure
+        && issues.iter().all(|item| {
+            matches!(
+                item.as_str(),
+                Some(
+                    "api_dependency_unavailable"
+                        | "challenge_observation_stale"
+                        | "challenge_unobserved"
+                        | "work_evidence_unavailable"
+                        | "hosted_identity_unavailable"
+                        | "hosted_identity_unobserved"
+                        | "hosted_identity_invalid_response"
+                )
+            )
+        })
 }
 
 fn summary_wait_deadline(data: &Value, ui: &Ui) -> Option<i64> {
@@ -769,11 +776,13 @@ fn format_usage_fields(usage: &Value) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    if let (Some(rep), Some(exec)) = (
+    match (
         obj.get("reported_calls").and_then(Value::as_u64),
         obj.get("executed_calls").and_then(Value::as_u64),
     ) {
-        parts.push(format!("reported_calls={rep}/{exec}"));
+        (Some(rep), Some(exec)) => parts.push(format!("reported_calls={rep}/{exec}")),
+        (Some(rep), None) => parts.push(format!("reported_calls={rep}")),
+        _ => {}
     }
     Some(parts.join(" · "))
 }
@@ -813,7 +822,6 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let _ = writeln!(out);
     let rows = data["rows"].as_array().map_or(&[][..], Vec::as_slice);
     let mut page_rep = 0u64;
-    let mut page_exec = 0u64;
     let mut page_in: Option<u64> = None;
     let mut page_out: Option<u64> = None;
     let mut page_cr: Option<u64> = None;
@@ -828,7 +836,6 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
             continue;
         };
         page_rep = page_rep.saturating_add(u["reported_calls"].as_u64().unwrap_or(1));
-        page_exec = page_exec.saturating_add(u["executed_calls"].as_u64().unwrap_or(1));
         let add = |dst: &mut Option<u64>, src: Option<u64>| {
             if let Some(v) = src {
                 *dst = Some(dst.unwrap_or(0).saturating_add(v));
@@ -848,7 +855,6 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
             "cache_write_tokens": page_cw,
             "reasoning_tokens": page_rsn,
             "reported_calls": page_rep,
-            "executed_calls": page_exec,
         }))
     {
         let _ = writeln!(out, "Tokens (reported): {line}");
@@ -2310,7 +2316,7 @@ fn render_install_or_service(out: &mut String, kind: &str, data: &Value, _ui: &U
                 let _ = write!(out, "; unit_file_state {ufs}");
                 if matches!(field, "controller" | "health_timer")
                     && unit["active"].as_str() == Some("active")
-                    && !matches!(ufs, "enabled" | "enabled-runtime")
+                    && ufs != "enabled"
                 {
                     let _ = write!(out, " (not enabled for boot; run `agmi service enable`)");
                 }

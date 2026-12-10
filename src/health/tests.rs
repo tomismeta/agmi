@@ -1289,3 +1289,58 @@ fn restoration_reports_lane_pause_not_global_pause_for_desired_judge_pause() {
         );
     }
 }
+
+#[test]
+fn retired_background_job_is_excluded_from_automatic_next_observation_selection() {
+    let (config, options, mut status) = fixture();
+    status["pending_work"] = json!([
+        {
+            "operation_id": 10,
+            "kind": "judge",
+            "state": "unknown",
+            "binding_revision": 1,
+            "nonblocking_for_fresh_work": true,
+            "required_for_current_work": false,
+            "read_key": {"owner": "judge", "purpose": "job"},
+            "bound_observation": {
+                "owner": "judge",
+                "purpose": "job",
+                "operation_id": 10,
+                "binding_revision": 1,
+                "status": "retired",
+                "not_before": null,
+                "floor_kind": "missing_job_retired",
+                "http_status": 404,
+                "polling_retired": true
+            }
+        },
+        {
+            "operation_id": 11,
+            "kind": "judge",
+            "state": "unknown",
+            "binding_revision": 1,
+            "nonblocking_for_fresh_work": true,
+            "required_for_current_work": false,
+            "read_key": {"owner": "judge", "purpose": "job"},
+            "bound_observation": {
+                "owner": "judge",
+                "purpose": "job",
+                "operation_id": 11,
+                "binding_revision": 1,
+                "status": "waiting",
+                "not_before": 10_600,
+                "floor_kind": "historical_missing_binding",
+                "http_status": 404
+            }
+        }
+    ]);
+    let health = evaluate(&config, options, &status, 10_000);
+    let bg = &health["work"]["judge"]["background_recovery"];
+    assert_eq!(bg["count"], 2);
+    assert_eq!(bg["bound_count"], 2);
+    assert_eq!(
+        bg["next_observation"]["operation_id"], 11,
+        "retired op #10 with null not_before must not preempt real waiting op #11: {bg}"
+    );
+    assert_eq!(bg["next_at"], 10_600);
+}

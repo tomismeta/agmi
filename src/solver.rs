@@ -1778,6 +1778,15 @@ async fn collect_native_evidence(
         let prompt_channel = evidence.prompt_channel.take();
         *evidence = contract::reported(&value);
         evidence.prompt_channel = prompt_channel;
+        if let Some(expected_id) = invocation_id
+            && evidence
+                .run_id
+                .as_ref()
+                .is_some_and(|reported| reported.value != expected_id)
+        {
+            // Keep foreign run_id for diagnostics, but never attribute replayed token usage.
+            evidence.usage = None;
+        }
     }
     diagnostics?;
     let status = status?;
@@ -2061,6 +2070,7 @@ invocation=${invocation%%\"*}
             "run_id":"__INVOCATION__",
             "native_turn_id":"__INVOCATION__:__INVOCATION__:0123abcd",
             "fallback_used":false, "tool_count":0,
+            "usage":{"scope":"call","input_tokens":40,"output_tokens":12},
             "output":artifact().to_string(),
         });
         // The first real child captures its complete native envelope. The
@@ -2114,6 +2124,15 @@ invocation=${invocation%%\"*}
             completion_a.evidence.outcome,
             contract::NativeOutcome::Captured
         );
+        assert_eq!(
+            completion_a
+                .evidence
+                .reported
+                .usage
+                .as_ref()
+                .and_then(|u| u.input_tokens),
+            Some(40)
+        );
         let result_a = completion_a.result.unwrap().into_result();
 
         let pending_b = prepare(&model, &b, 10).await.unwrap();
@@ -2164,6 +2183,10 @@ invocation=${invocation%%\"*}
             contract::NativeOutcome::Unknown
         );
         assert!(completion_b.evidence.inference_spawned_at.is_some());
+        assert!(
+            completion_b.evidence.reported.usage.is_none(),
+            "replayed foreign run_id must clear usage so tokens are never double-counted"
+        );
         assert_eq!(
             completion_b
                 .evidence
