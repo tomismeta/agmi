@@ -2854,6 +2854,19 @@ fn compact_diagnostics_keeps_prerequisite_with_authorized_command_and_updates_li
     // findings.truncated MUST be updated to true.
     let mut dense = json!({
         "healthy": false,
+        "linger": {
+            "checked": true,
+            "enabled": true,
+            "note": "systemd user linger enabled"
+        },
+        "service_autostart": {
+            "checked": true,
+            "enabled": false,
+            "unit_file_state": "linked",
+            "timer_unit_file_state": "linked",
+            "dangling_wants_links": ["agmi.service"],
+            "note": "agmi.service is active but UnitFileState is 'linked' (run `agmi service enable`)"
+        },
         "issues": vec![filler.clone(); 64],
         "warnings": vec![filler.clone(); 64],
         "diagnostics": vec![json!({"code": filler, "message": filler, "next_actions": [prereq, recover]}); 32],
@@ -2871,6 +2884,19 @@ fn compact_diagnostics_keeps_prerequisite_with_authorized_command_and_updates_li
         }
     });
     agmi::health::compact_diagnostics(&mut dense);
+    assert_eq!(dense["linger"]["checked"], true);
+    assert_eq!(dense["linger"]["enabled"], true);
+    assert_eq!(dense["service_autostart"]["checked"], true);
+    assert_eq!(dense["service_autostart"]["enabled"], false);
+    assert_eq!(dense["service_autostart"]["unit_file_state"], "linked");
+    assert_eq!(
+        dense["service_autostart"]["timer_unit_file_state"],
+        "linked"
+    );
+    assert_eq!(
+        dense["service_autostart"]["dangling_wants_links"],
+        json!(["agmi.service"])
+    );
     if let Some(findings) = dense["work"]["answer"].get("findings")
         && findings["items"]
             .as_array()

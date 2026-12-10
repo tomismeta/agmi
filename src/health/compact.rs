@@ -1141,6 +1141,8 @@ pub fn compact_diagnostics(data: &mut Value) {
                         | "intervention"
                         | "work"
                         | "repairs"
+                        | "linger"
+                        | "service_autostart"
                 )
             {
                 *value = json!({});
