@@ -427,7 +427,28 @@ fn check_systemd_linger() -> Option<Value> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_systemd_autostart(stdout: &str) -> Option<Value> {
+fn dangling_wants_links_at(units_dir: &Path) -> Vec<&'static str> {
+    let mut dangling = Vec::new();
+    for (unit, wants_dir) in [
+        ("agmi.service", "default.target.wants"),
+        ("agmi-health.timer", "timers.target.wants"),
+    ] {
+        let link = units_dir.join(wants_dir).join(unit);
+        if let Ok(meta) = std::fs::symlink_metadata(&link)
+            && meta.file_type().is_symlink()
+            && matches!(
+                std::fs::metadata(&link),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            dangling.push(unit);
+        }
+    }
+    dangling
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_systemd_unit_active_state(stdout: &str) -> Option<(bool, &str)> {
     let mut active: Option<&str> = None;
     let mut unit_file_state: Option<&str> = None;
     for line in stdout.lines() {
@@ -441,9 +462,6 @@ fn parse_systemd_autostart(stdout: &str) -> Option<Value> {
             _ => {}
         }
     }
-    if active != Some("active") {
-        return None;
-    }
     let state = match unit_file_state {
         Some(
             s @ ("enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "disabled"
@@ -452,19 +470,66 @@ fn parse_systemd_autostart(stdout: &str) -> Option<Value> {
         ) => s,
         _ => return None,
     };
-    let enabled = state == "enabled";
-    Some(json!({
+    Some((active == Some("active"), state))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_systemd_autostart_full(
+    service_stdout: &str,
+    timer_stdout: Option<&str>,
+    dangling_wants: &[&'static str],
+) -> Option<Value> {
+    let (service_active, state) = parse_systemd_unit_active_state(service_stdout)?;
+    if !service_active {
+        return None;
+    }
+    let timer_state = timer_stdout
+        .and_then(parse_systemd_unit_active_state)
+        .filter(|(active, _)| *active)
+        .map(|(_, s)| s);
+    let timer_not_enabled = timer_state.is_some_and(|s| s != "enabled");
+    let has_dangling = !dangling_wants.is_empty();
+    let enabled = state == "enabled" && !timer_not_enabled && !has_dangling;
+    let mut problems = Vec::new();
+    if state != "enabled" {
+        problems.push(format!(
+            "agmi.service is active but UnitFileState is '{state}'; it will not auto-start after reboot"
+        ));
+    }
+    if let Some(t_state) = timer_state.filter(|s| *s != "enabled") {
+        problems.push(format!(
+            "agmi-health.timer is active but UnitFileState is '{t_state}'"
+        ));
+    }
+    if has_dangling {
+        problems.push(format!(
+            "dangling systemd wants symlink(s): {}",
+            dangling_wants.join(", ")
+        ));
+    }
+    let note = if problems.is_empty() {
+        "agmi.service enabled for boot autostart".to_owned()
+    } else {
+        format!("{} (run `agmi service enable`)", problems.join("; "))
+    };
+    let mut out = json!({
         "checked": true,
         "enabled": enabled,
         "unit_file_state": state,
-        "note": if enabled {
-            "agmi.service enabled for boot autostart".to_owned()
-        } else {
-            format!(
-                "agmi.service is active but UnitFileState is '{state}'; it will not auto-start after reboot (run `agmi service enable`)"
-            )
-        },
-    }))
+        "note": note,
+    });
+    if let Some(t_state) = timer_state {
+        out["timer_unit_file_state"] = json!(t_state);
+    }
+    if has_dangling {
+        out["dangling_wants_links"] = json!(dangling_wants);
+    }
+    Some(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_systemd_autostart(stdout: &str) -> Option<Value> {
+    parse_systemd_autostart_full(stdout, None, &[])
 }
 
 fn check_systemd_autostart() -> Option<Value> {
@@ -473,18 +538,25 @@ fn check_systemd_autostart() -> Option<Value> {
         use std::process::Command;
         use std::time::Duration;
 
-        let mut cmd = Command::new("systemctl");
-        cmd.args([
-            "--user",
-            "show",
-            "agmi.service",
-            "--no-pager",
-            "--property=ActiveState,UnitFileState",
-        ]);
-        crate::installer::apply_verified_user_dbus_env(&mut cmd);
-        let buf = capture_command_stdout_bounded(cmd, Duration::from_secs(3), 16 * 1024)?;
-        let text = std::str::from_utf8(&buf).ok()?;
-        parse_systemd_autostart(text)
+        let show_unit = |unit: &str| -> Option<String> {
+            let mut cmd = Command::new("systemctl");
+            cmd.args([
+                "--user",
+                "show",
+                unit,
+                "--no-pager",
+                "--property=ActiveState,UnitFileState",
+            ]);
+            crate::installer::apply_verified_user_dbus_env(&mut cmd);
+            let buf = capture_command_stdout_bounded(cmd, Duration::from_secs(3), 16 * 1024)?;
+            String::from_utf8(buf).ok()
+        };
+        let service_text = show_unit("agmi.service")?;
+        let timer_text = show_unit("agmi-health.timer");
+        let dangling = dirs::home_dir()
+            .map(|h| dangling_wants_links_at(&h.join(".config/systemd/user")))
+            .unwrap_or_default();
+        parse_systemd_autostart_full(&service_text, timer_text.as_deref(), &dangling)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -671,5 +743,49 @@ mod tests {
 
         assert!(parse_systemd_autostart("ActiveState=inactive\nUnitFileState=linked\n").is_none());
         assert!(parse_systemd_autostart("ActiveState=active\nUnitFileState=weird;rm\n").is_none());
+
+        // Active timer with linked UnitFileState or dangling .wants/ symlinks marks autostart disabled.
+        let timer_linked = parse_systemd_autostart_full(
+            "ActiveState=active\nUnitFileState=enabled\n",
+            Some("ActiveState=active\nUnitFileState=linked\n"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(timer_linked["enabled"], false);
+        assert_eq!(timer_linked["timer_unit_file_state"], "linked");
+        assert!(
+            timer_linked["note"]
+                .as_str()
+                .unwrap()
+                .contains("agmi-health.timer is active but UnitFileState is 'linked'")
+        );
+
+        let dangling_dir = tempfile::tempdir().unwrap();
+        let wants = dangling_dir.path().join("default.target.wants");
+        std::fs::create_dir(&wants).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dangling_dir.path().join("pruned-release/agmi.service"),
+                wants.join("agmi.service"),
+            )
+            .unwrap();
+            let found = dangling_wants_links_at(dangling_dir.path());
+            assert_eq!(found, vec!["agmi.service"]);
+            let broken = parse_systemd_autostart_full(
+                "ActiveState=active\nUnitFileState=enabled\n",
+                Some("ActiveState=active\nUnitFileState=enabled\n"),
+                &found,
+            )
+            .unwrap();
+            assert_eq!(broken["enabled"], false);
+            assert_eq!(broken["dangling_wants_links"], json!(["agmi.service"]));
+            assert!(
+                broken["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("dangling systemd wants symlink(s): agmi.service")
+            );
+        }
     }
 }

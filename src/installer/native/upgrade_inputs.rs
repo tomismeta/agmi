@@ -942,7 +942,12 @@ impl Installation {
                         "boot enablement changed outside the update"
                     );
                     match desired {
-                        "enabled" => self.control(&["enable", unit])?,
+                        "enabled" => {
+                            self.control(&["enable", unit])?;
+                            if self.normalize_wants_links()? {
+                                self.control(&["daemon-reload"])?;
+                            }
+                        }
                         "enabled-runtime" => self.control(&["enable", "--runtime", unit])?,
                         "disabled" | "linked" | "linked-runtime" | "static" | "indirect" => {
                             ensure!(
@@ -1278,6 +1283,9 @@ impl Installation {
             sync_directory(&self.units)?;
             replace_link(Path::new(id), &self.root.join("current"))?;
             sync_directory(&self.root)?;
+            if !self.migrate {
+                self.normalize_wants_links()?;
+            }
             self.activation = "selected";
             self.phase = "reloading";
             self.failure = "reload_failed";

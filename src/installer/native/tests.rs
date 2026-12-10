@@ -3,6 +3,7 @@ use super::*;
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 #[test]
 fn manager_unit_entry_sanitizes_untrusted_properties() {
+    let valid_rel = format!("r-{}", "a".repeat(64));
     let entry = manager_unit_entry(
         "agmi.service",
         Some("loaded"),
@@ -10,6 +11,9 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         Some("running"),
         Some("enabled"),
         Some("123"),
+        Some(&format!(
+            "agmi — Agent network harness [release={valid_rel}]"
+        )),
         None,
         None,
     );
@@ -19,6 +23,7 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
     assert_eq!(entry["substate"], "running");
     assert_eq!(entry["unit_file_state"], "enabled");
     assert_eq!(entry["pid"], 123);
+    assert_eq!(entry["loaded_release"], valid_rel);
     assert!(entry.get("result").is_none());
     assert!(entry["error"].is_null());
 
@@ -29,10 +34,12 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         Some("running"),
         Some("static"),
         Some("7"),
+        Some(&format!("agmi health [release={valid_rel}]")),
         Some((Some("success"), Some("0"))),
         None,
     );
     assert_eq!(probe["unit_file_state"], "static");
+    assert_eq!(probe["loaded_release"], valid_rel);
     assert_eq!(probe["result"], "success");
     assert_eq!(probe["exit_code"], 0);
 
@@ -44,6 +51,7 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         Some(&"x".repeat(200)),
         Some("enabled\ninjected"),
         Some("0"),
+        Some("hostile [release=r-NOTHEX;rm]"),
         Some((Some("weird;`rm -rf /`"), Some("99999999999"))),
         None,
     );
@@ -52,6 +60,7 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
     assert_eq!(hostile["substate"], "unavailable");
     assert_eq!(hostile["unit_file_state"], "unavailable");
     assert!(hostile["pid"].is_null());
+    assert!(hostile["loaded_release"].is_null());
     assert_eq!(hostile["result"], "unknown");
     assert!(hostile["exit_code"].is_null());
 
@@ -63,11 +72,13 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         None,
         None,
         None,
+        None,
         Some("client_error"),
     );
     assert_eq!(missing["error"], "client_error");
     assert_eq!(missing["load"], "unavailable");
     assert_eq!(missing["unit_file_state"], "unavailable");
+    assert!(missing["loaded_release"].is_null());
 
     let absent = manager_unit_entry(
         "agmi-health.timer",
@@ -77,11 +88,75 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         Some("linked"),
         None,
         None,
+        None,
         Some("unavailable"),
     );
     assert_eq!(absent["load"], "not-found");
     assert_eq!(absent["unit_file_state"], "linked");
     assert_eq!(absent["error"], "unavailable");
+}
+
+#[test]
+fn normalize_wants_links_heals_stale_and_dangling_release_pins_without_enabling_disabled_units()
+-> Result<()> {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-wants-norm")?;
+    let home = temp.path.join("home");
+    let root = home.join(".local/share/agmi/releases");
+    let units = home.join(".config/systemd/user");
+    let svc_wants = units.join("default.target.wants");
+    let tmr_wants = units.join("timers.target.wants");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&svc_wants)?;
+    fs::create_dir_all(&tmr_wants)?;
+    let old_id = format!("r-{}", "1".repeat(64));
+    let cur_id = format!("r-{}", "2".repeat(64));
+    fs::create_dir_all(root.join(&cur_id))?;
+    write_file(&root.join(&cur_id).join("agmi.service"), b"[Unit]\n", 0o644)?;
+    write_file(
+        &root.join(&cur_id).join("agmi-health.timer"),
+        b"[Unit]\n",
+        0o644,
+    )?;
+    symlink(&cur_id, root.join("current"))?;
+
+    // Dangling release-pinned service link (like pruned old release on herbie) + missing timer link (linked).
+    symlink(
+        root.join(&old_id).join("agmi.service"),
+        svc_wants.join("agmi.service"),
+    )?;
+    // Before normalization, collect_referenced_release_ids flags the dangling .wants/ link as unverifiable.
+    let pre_refs = collect_referenced_release_ids(&root, &home.join(".local/bin"), &units, None);
+    assert!(pre_refs.unverifiable_refs);
+    assert!(pre_refs.symlink_refs.contains(&old_id));
+
+    let installation = Installation::new(home.clone())?;
+    assert!(installation.normalize_wants_links()?);
+    assert_eq!(
+        fs::read_link(svc_wants.join("agmi.service"))?,
+        root.join("current/agmi.service")
+    );
+    // Missing timer link must NOT be created (boot-disabled intent preserved).
+    assert!(fs::symlink_metadata(tmr_wants.join("agmi-health.timer")).is_err());
+    // Second pass is a no-op.
+    assert!(!installation.normalize_wants_links()?);
+
+    // After normalization, references verify cleanly and point only to current_id.
+    let post_refs = collect_referenced_release_ids(&root, &home.join(".local/bin"), &units, None);
+    assert!(!post_refs.unverifiable_refs);
+    assert!(post_refs.symlink_refs.contains(&cur_id));
+    assert!(!post_refs.symlink_refs.contains(&old_id));
+
+    // Operator-owned external link outside `releases/` is never rewritten.
+    let external = temp.path.join("custom-timer.timer");
+    write_file(&external, b"[Unit]\n", 0o644)?;
+    symlink(&external, tmr_wants.join("agmi-health.timer"))?;
+    assert!(!installation.normalize_wants_links()?);
+    assert_eq!(
+        fs::read_link(tmr_wants.join("agmi-health.timer"))?,
+        external
+    );
+    Ok(())
 }
 
 #[test]
@@ -2104,11 +2179,14 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
     fs::create_dir_all(&unrelated_stage)?;
     symlink(&ids[4], bin.join(".agmi-link.777.1"))?;
 
-    // 1. releases_list_at reports exact tags & orphan count (ignoring non-grammar `.stage.custom`).
+    // 1. releases_list_at reports exact tags, total/reclaimable disk bytes & orphan count (ignoring non-grammar `.stage.custom`).
     let listed = releases_list_at(&home, Some(&proc_dir))?;
     assert_eq!(listed["count"], 5);
     assert_eq!(listed["current"], ids[4]);
     assert_eq!(listed["rollback_target"], ids[3]);
+    assert_eq!(listed["reclaimable_count"], 1);
+    assert!(listed["total_bytes"].as_u64().unwrap() > 0);
+    assert!(listed["reclaimable_bytes"].as_u64().unwrap() > 0);
     assert_eq!(listed["orphaned_temp_count"], 2);
     assert_eq!(listed["update_in_progress"], false);
     assert_eq!(listed["references_verified"], true);

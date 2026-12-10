@@ -573,6 +573,11 @@ pub(super) fn refresh_lane_gate_devices(
         )?;
         ensure!(affected == 1, LaneControlError::Continuity);
     }
+    tx.execute(
+        "INSERT INTO events(at,code) VALUES(?1,'authority_device_refreshed')",
+        [now()],
+    )
+    .map_err(map_sqlite_busy)?;
     check_file_identity(database_path, expected_database)?;
     check_sqlite_has_moved(&tx).context(LaneControlError::Continuity)?;
     tx.commit().map_err(map_sqlite_busy)?;

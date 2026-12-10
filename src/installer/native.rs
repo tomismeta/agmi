@@ -38,6 +38,10 @@ const UNITS: [(&str, &str, &str); 3] = [
         include_str!("../../deploy/agmi-health.timer"),
     ),
 ];
+const WANTS_LINKS: [(&str, &str); 2] = [
+    ("agmi.service", "default.target.wants"),
+    ("agmi-health.timer", "timers.target.wants"),
+];
 const ARTIFACTS: [&str; 5] = [
     "agmi",
     "agmi.service",
@@ -517,9 +521,9 @@ impl Installation {
         // One manager reply per unit; do not join properties sampled
         // across different invocations of the same service.
         let properties = if probe {
-            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,Result,ExecMainStatus"
+            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,Description,Result,ExecMainStatus"
         } else {
-            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID"
+            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,Description"
         };
         let output = self.systemctl(&["show", unit, properties], true);
         let text = output.as_ref().ok().and_then(|output| {
@@ -559,6 +563,7 @@ impl Installation {
             substate,
             field("UnitFileState"),
             field("MainPID"),
+            field("Description"),
             result,
             error,
         )
@@ -569,7 +574,11 @@ impl Installation {
     /// or client-error entries. The free-text `.data.output` is retained
     /// separately and stays untrusted.
     fn manager_snapshot(&self) -> Value {
+        let installed = fs::read_link(self.root.join("current"))
+            .ok()
+            .and_then(|p| p.to_str().filter(|id| valid_id(id)).map(str::to_owned));
         json!({
+            "installed_release": installed,
             "controller": self.manager_entry("agmi.service", false),
             "health_probe": self.manager_entry("agmi-health.service", true),
             "health_timer": self.manager_entry("agmi-health.timer", false),
@@ -698,6 +707,51 @@ impl Installation {
         }
         Ok(())
     }
+    /// Normalize existing systemd `.wants/` symlinks that `systemctl enable` dereferenced
+    /// into a release-specific `releases/r-<hash>/<unit>` path (including dangling ones
+    /// left behind after pruning) so they follow `releases/current/<unit>` instead. Never
+    /// creates missing `.wants/` links (preserving boot-disabled intent) and never modifies
+    /// operator-owned links targeting paths outside `self.root`.
+    pub(super) fn normalize_wants_links(&self) -> Result<bool> {
+        let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let mut changed = false;
+        for (unit, wants_dir) in WANTS_LINKS {
+            let dir = self.units.join(wants_dir);
+            let link = dir.join(unit);
+            match fs::symlink_metadata(&link) {
+                Ok(meta) if meta.file_type().is_symlink() => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
+            let desired = self.root.join("current").join(unit);
+            let target = fs::read_link(&link)?;
+            if target == desired {
+                continue;
+            }
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                dir.join(target)
+            };
+            if release_id_in_path(&self.root, &resolved).is_none()
+                && release_id_in_path(&canonical_root, &resolved).is_none()
+            {
+                continue;
+            }
+            let dir_meta = fs::symlink_metadata(&dir)?;
+            ensure!(
+                dir_meta.file_type().is_dir() && !dir_meta.file_type().is_symlink(),
+                "systemd wants directory must be a real directory"
+            );
+            account_owned(&dir)?;
+            replace_link(&desired, &link)?;
+            sync_directory(&dir)?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     fn verify_autostart_disabled(&self) -> Result<()> {
         for unit in ["agmi.service", "agmi-health.timer"] {
             ensure!(
@@ -1247,6 +1301,9 @@ impl Installation {
         if let Some(prev) = previous_release.as_deref() {
             record_previous_release(&self.root, prev, id)?;
         }
+        if !request.migration_only {
+            self.normalize_wants_links()?;
+        }
         self.phase = "reloading";
         self.failure = "reload_failed";
         self.control(&["daemon-reload"])?;
@@ -1258,6 +1315,9 @@ impl Installation {
             self.output.push_str("Migration bootstrap disabled boot activation. After local migration, explicitly enable/start services; participation still requires resume.\n");
         } else if request.action == "install" {
             self.control(&["enable", "agmi.service", "agmi-health.timer"])?;
+            if self.normalize_wants_links()? {
+                self.control(&["daemon-reload"])?;
+            }
         }
         self.verify_stopped()?;
         self.status()?;
@@ -1305,6 +1365,9 @@ impl Installation {
                     .context("missing service preflight")?;
                 self.loaded(id)?;
                 self.control(&[action, "agmi.service", "agmi-health.timer"])?;
+                if action == "enable" && self.normalize_wants_links()? {
+                    self.control(&["daemon-reload"])?;
+                }
                 if action != "enable" {
                     self.control(&["is-active", "--quiet", "agmi.service", "agmi-health.timer"])?;
                 }
@@ -2035,6 +2098,16 @@ fn collect_referenced_release_ids(
             }
         }
     }
+    // Inspect systemd `.wants/` boot-enablement symlinks so pruning cannot delete a
+    // release still pinned by an un-normalized `.wants/` entry or overlook a dangling one.
+    for (unit, wants_dir) in WANTS_LINKS {
+        inspect_ref_path(
+            &units.join(wants_dir).join(unit),
+            true,
+            &mut symlink_refs,
+            &mut unverifiable_refs,
+        );
+    }
     // Inspect active processes via /proc/*/exe; mark proc_verified=false if proc_root is absent,
     // unreadable, /proc/self/exe is unreadable on real /proc, or an own-UID process's `exe`
     // symlink fails with a non-NotFound error that is not a provably non-agmi non-dumpable helper
@@ -2200,13 +2273,23 @@ pub(super) fn releases_list_at(home: &Path, proc_root: Option<&Path>) -> Result<
     let rollback_id = rollback_result.ok().flatten();
     let update_in_progress = update_transaction_active(&root);
     let orphaned_temp_count = count_orphaned_staging(&root, &bin, &units);
+    let mut total_bytes = 0u64;
+    let mut reclaimable_count = 0usize;
+    let mut reclaimable_bytes = 0u64;
     let rows: Vec<Value> = entries
         .iter()
-        .map(|e| {
+        .enumerate()
+        .map(|(idx, e)| {
             let is_current = refs.current_id.as_deref() == Some(e.id.as_str());
             let is_rollback = rollback_id.as_deref() == Some(e.id.as_str());
             let is_active_proc = refs.active_proc.contains(&e.id);
             let is_unit_or_bin = refs.symlink_refs.contains(&e.id);
+            let protected = is_current || is_rollback || is_active_proc || is_unit_or_bin;
+            total_bytes = total_bytes.saturating_add(e.size_bytes);
+            if !protected && idx >= 2 {
+                reclaimable_count = reclaimable_count.saturating_add(1);
+                reclaimable_bytes = reclaimable_bytes.saturating_add(e.size_bytes);
+            }
             json!({
                 "id": e.id,
                 "version": e.version,
@@ -2218,7 +2301,7 @@ pub(super) fn releases_list_at(home: &Path, proc_root: Option<&Path>) -> Result<
                 "rollback_target": is_rollback,
                 "active_process": is_active_proc,
                 "unit_or_bin_referenced": is_unit_or_bin,
-                "protected": is_current || is_rollback || is_active_proc || is_unit_or_bin,
+                "protected": protected,
             })
         })
         .collect();
@@ -2227,6 +2310,9 @@ pub(super) fn releases_list_at(home: &Path, proc_root: Option<&Path>) -> Result<
         "current": refs.current_id,
         "rollback_target": rollback_id,
         "count": rows.len(),
+        "total_bytes": total_bytes,
+        "reclaimable_count": reclaimable_count,
+        "reclaimable_bytes": reclaimable_bytes,
         "update_in_progress": update_in_progress,
         "orphaned_temp_count": orphaned_temp_count,
         "references_verified": !refs.unverifiable_refs && !rollback_unverifiable,

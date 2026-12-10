@@ -361,6 +361,14 @@ pub(super) fn sanitize_unit_file_state(value: Option<&str>) -> &'static str {
     }
 }
 
+pub(super) fn extract_unit_release_id(description: Option<&str>) -> Option<&str> {
+    let text = description?;
+    let rest = text.rsplit_once("[release=")?.1;
+    let id = rest.strip_suffix(']')?;
+    let hex = id.strip_prefix("r-")?;
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(id)
+}
+
 /// One typed unit entry from already-fetched property strings. Pure and
 /// bounded for tests; the caller reports fetch failures via `error`.
 /// `probe` carries the health-probe result/exit properties; other units
@@ -373,6 +381,7 @@ pub(super) fn manager_unit_entry(
     substate: Option<&str>,
     unit_file_state: Option<&str>,
     pid: Option<&str>,
+    description: Option<&str>,
     probe: Option<(Option<&str>, Option<&str>)>,
     error: Option<&'static str>,
 ) -> Value {
@@ -397,6 +406,10 @@ pub(super) fn manager_unit_entry(
     entry.insert(
         "pid".into(),
         sanitize_pid(pid).map_or(Value::Null, |pid| json!(pid)),
+    );
+    entry.insert(
+        "loaded_release".into(),
+        extract_unit_release_id(description).map_or(Value::Null, |id| Value::String(id.to_owned())),
     );
     if let Some((result, exit_code)) = probe {
         entry.insert("result".into(), sanitize_result(result));

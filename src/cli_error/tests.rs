@@ -1780,4 +1780,94 @@ fn dirty_state_operator_ux_contracts() {
         !rendered_ep.contains("Tokens (reported):"),
         "older epochs without usage must omit token line:\n{rendered_ep}"
     );
+
+    // 10. Wave 4: service status header, per-unit loaded release & mismatch, releases_list totals,
+    //     and reads assignment labels / retired max_failures / aligned cadence_reason.
+    let rel_cur = format!("r-{}", "a".repeat(64));
+    let rel_old = format!("r-{}", "b".repeat(64));
+    let rendered_svc = render_human(
+        "service",
+        &json!({
+            "plan": {"arguments": ["service", "status"]},
+            "installation": {"stage": "status", "activation": "not_started", "service": "unknown"},
+            "manager": {
+                "installed_release": rel_cur,
+                "controller": {"active": "active", "substate": "running", "unit_file_state": "enabled", "loaded_release": rel_cur, "pid": 42},
+                "health_probe": {"active": "inactive", "substate": "dead", "unit_file_state": "linked", "loaded_release": rel_old, "result": "success", "exit_code": 3},
+                "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "linked", "loaded_release": rel_cur}
+            },
+            "next_actions": []
+        }),
+        &wave2_ui,
+    );
+    assert!(
+        rendered_svc.contains("Service status: installed_release=r-aaaaaaaaaaaaaa")
+            && !rendered_svc.contains("activation="),
+        "{rendered_svc}"
+    );
+    assert!(
+        rendered_svc.contains(
+            "Controller: active/running; unit_file_state enabled; release r-aaaaaaaaaaaaaa; PID 42"
+        ),
+        "{rendered_svc}"
+    );
+    assert!(
+        rendered_svc.contains("mismatch vs installed r-aaaaaaaaaaaaaa"),
+        "{rendered_svc}"
+    );
+    assert!(
+        rendered_svc.contains("Health timer: active/waiting; unit_file_state linked (not enabled for boot; run `agmi service enable`)"),
+        "{rendered_svc}"
+    );
+
+    let rendered_rel_totals = render_human(
+        "releases_list",
+        &json!({
+            "count": 4,
+            "total_bytes": 40_000_000,
+            "reclaimable_count": 2,
+            "reclaimable_bytes": 20_000_000,
+            "root": "/home/u/.local/share/agmi/releases",
+            "update_in_progress": false,
+            "orphaned_temp_count": 0,
+            "releases": [
+                {"id": rel_cur, "version": "0.4.4", "target": "x86_64-unknown-linux-musl", "size_bytes": 10_000_000, "modified_at": 1_796_393_500, "current": true, "rollback_target": false, "active_process": true, "unit_or_bin_referenced": true}
+            ]
+        }),
+        &wave2_ui,
+    );
+    assert!(
+        rendered_rel_totals.contains("Managed releases: 4 · 38.1 MiB total"),
+        "{rendered_rel_totals}"
+    );
+    assert!(
+        rendered_rel_totals.contains("Reclaimable (--keep 2): 2 releases (19.1 MiB)"),
+        "{rendered_rel_totals}"
+    );
+
+    let rendered_reads_w4 = render_human(
+        "reads",
+        &json!({
+            "reads": [
+                {"owner": "judge", "purpose": "assignment", "resource": "130a0e1bcabbca4b5e7150aedd8c12ab", "state": "idle", "last_success_at": 1_796_393_400},
+                {"owner": "judge", "purpose": "assignment", "resource": "9c265d28a96cf70cee8f9b97d90166c0", "state": "idle", "last_success_at": 1_796_393_400},
+                {"owner": "answer", "purpose": "job", "operation_id": 165, "state": "idle", "status": 404, "failures": 1563, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
+                {"owner": "answer", "purpose": "job", "operation_id": 166, "state": "idle", "status": 404, "failures": 1200, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
+                {"owner": "judge", "purpose": "job", "operation_id": 200, "state": "idle", "status": 404, "failures": 7, "cadence_reason": "historical_missing_binding", "effective_next_at": 1_796_480_000, "decay_cadence_seconds": 86400, "next_at": 1_796_393_500},
+                {"owner": "judge", "purpose": "receipt", "operation_id": 201, "state": "idle", "status": 200, "failures": 0, "next_at": 1_796_394_000}
+            ],
+            "reads_truncated": false
+        }),
+        &wave2_ui,
+    );
+    assert!(
+        rendered_reads_w4.contains("judge/assignment 130a0e1bcabb…")
+            && rendered_reads_w4.contains("judge/assignment 9c265d28a96c…"),
+        "{rendered_reads_w4}"
+    );
+    assert!(
+        rendered_reads_w4.contains("1 decay-eligible")
+            && rendered_reads_w4.contains("max_failures=7 on op #200"),
+        "{rendered_reads_w4}"
+    );
 }

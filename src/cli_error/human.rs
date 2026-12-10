@@ -1076,9 +1076,21 @@ fn render_read_row(out: &mut String, row: &Value, ui: &Ui) {
     let purpose = row["purpose"].as_str().unwrap_or("unknown");
     let state = row["state"].as_str().unwrap_or("unknown");
     let failures = row["failures"].as_u64().unwrap_or(0);
-    let op_part = row["operation_id"]
-        .as_i64()
-        .map_or_else(String::new, |id| format!(" op #{id}"));
+    let op_part = if let Some(id) = row["operation_id"].as_i64() {
+        format!(" op #{id}")
+    } else if let Some(res) = row["resource"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != purpose)
+    {
+        if res.chars().count() > 12 {
+            let short: String = res.chars().take(12).collect();
+            format!(" {short}…")
+        } else {
+            format!(" {res}")
+        }
+    } else {
+        String::new()
+    };
     let _ = write!(
         out,
         "  {owner}/{purpose}{op_part} · {}",
@@ -1100,7 +1112,7 @@ fn render_read_row(out: &mut String, row: &Value, ui: &Ui) {
         .as_i64()
         .or_else(|| row["next_at"].as_i64())
     {
-        let decay_tag = if cadence_reason == Some("historical_missing_binding_decay") {
+        let decay_tag = if cadence_reason == Some("historical_missing_binding") {
             row["decay_cadence_seconds"]
                 .as_u64()
                 .map(|c| format!(" (decay-eligible {})", Ui::format_duration(c)))
@@ -1167,7 +1179,7 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
         .count();
     let decayed = bg
         .iter()
-        .filter(|r| r["cadence_reason"] == "historical_missing_binding_decay")
+        .filter(|r| r["cadence_reason"] == "historical_missing_binding")
         .count();
     let effective_ts = |r: &&Value| -> Option<i64> {
         if r["cadence_reason"] == "missing_job_retired" {
@@ -1186,8 +1198,15 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
         .filter_map(effective_ts)
         .filter(|&ts| ts > ui.now_unix)
         .min();
-    let worst = bg
+    let active_worst = bg
         .iter()
+        .filter(|r| r["cadence_reason"] != "missing_job_retired")
+        .filter_map(|r| Some((r["failures"].as_u64()?, r["operation_id"].as_i64()?)))
+        .filter(|(f, _)| *f > 0)
+        .max_by_key(|(f, _)| *f);
+    let retired_worst = bg
+        .iter()
+        .filter(|r| r["cadence_reason"] == "missing_job_retired")
         .filter_map(|r| Some((r["failures"].as_u64()?, r["operation_id"].as_i64()?)))
         .filter(|(f, _)| *f > 0)
         .max_by_key(|(f, _)| *f);
@@ -1202,8 +1221,10 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     if decayed > 0 {
         let _ = write!(summary, " · {decayed} decay-eligible");
     }
-    if let Some((f, op)) = worst {
+    if let Some((f, op)) = active_worst {
         let _ = write!(summary, " · max_failures={f} on op #{op}");
+    } else if let Some((f, op)) = retired_worst {
+        let _ = write!(summary, " · max_failures={f} on op #{op} (retired)");
     }
     if any_due_now {
         let _ = write!(summary, " · next due now");
@@ -1869,12 +1890,32 @@ fn render_releases_list(out: &mut String, data: &Value, ui: &Ui) {
     let root = data["root"]
         .as_str()
         .unwrap_or("~/.local/share/agmi/releases");
-    let _ = writeln!(out, "{} {count} ({root})", ui.bold("Managed releases:"));
+    if let Some(total_bytes) = data["total_bytes"].as_u64() {
+        let total = ui::format_bytes(total_bytes);
+        let _ = writeln!(
+            out,
+            "{} {count} · {total} total ({root})",
+            ui.bold("Managed releases:")
+        );
+    } else {
+        let _ = writeln!(out, "{} {count} ({root})", ui.bold("Managed releases:"));
+    }
     if data["update_in_progress"] == true {
         let _ = writeln!(
             out,
             "  {} update transaction (.update-state.json) in progress; pruning is blocked.",
             ui.warn("Notice:")
+        );
+    } else if let Some(reclaim_n) = data["reclaimable_count"].as_u64().filter(|n| *n > 0) {
+        let reclaim_sz = ui::format_bytes(data["reclaimable_bytes"].as_u64().unwrap_or(0));
+        let noun = if reclaim_n == 1 {
+            "release"
+        } else {
+            "releases"
+        };
+        let _ = writeln!(
+            out,
+            "  Reclaimable (--keep 2): {reclaim_n} {noun} ({reclaim_sz}) — preview with `agmi releases prune --keep 2 --dry-run`"
         );
     }
     if let Some(orphans) = data["orphaned_temp_count"].as_u64().filter(|n| *n > 0) {
@@ -2286,13 +2327,26 @@ fn render_simulate_answer(out: &mut String, data: &Value, ui: &Ui) {
     }
 }
 
-fn render_install_or_service(out: &mut String, kind: &str, data: &Value, _ui: &Ui) {
+fn render_install_or_service(out: &mut String, kind: &str, data: &Value, ui: &Ui) {
     let evidence = data.get("installation").unwrap_or(data);
-    let _ = writeln!(
-        out,
-        "{kind}: stage={}, activation={}, service={}",
-        evidence["stage"], evidence["activation"], evidence["service"]
-    );
+    let is_status = kind == "service"
+        && (data["plan"]["arguments"][1] == "status" || evidence["stage"] == "status");
+    let installed_release = data["manager"]["installed_release"].as_str();
+    let short_rel = |id: &str| -> String { id.chars().take(16).collect() };
+    if is_status {
+        let installed_label = installed_release.map_or_else(|| "none".to_owned(), short_rel);
+        let _ = writeln!(
+            out,
+            "{} installed_release={installed_label}",
+            ui.bold("Service status:")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{kind}: stage={}, activation={}, service={}",
+            evidence["stage"], evidence["activation"], evidence["service"]
+        );
+    }
     if data["dry_run"] == true {
         let _ = writeln!(out, "Dry run: no installer changes.");
     }
@@ -2321,6 +2375,18 @@ fn render_install_or_service(out: &mut String, kind: &str, data: &Value, _ui: &U
                     let _ = write!(out, " (not enabled for boot; run `agmi service enable`)");
                 }
             }
+            if let Some(loaded) = unit["loaded_release"].as_str() {
+                let _ = write!(out, "; release {}", short_rel(loaded));
+                if let Some(installed) = installed_release
+                    && loaded != installed
+                {
+                    let _ = write!(
+                        out,
+                        " ({})",
+                        ui.warn(&format!("mismatch vs installed {}", short_rel(installed)))
+                    );
+                }
+            }
             if let Some(pid) = unit["pid"].as_u64() {
                 let _ = write!(out, "; PID {pid}");
             }
@@ -2335,10 +2401,7 @@ fn render_install_or_service(out: &mut String, kind: &str, data: &Value, _ui: &U
             }
             let _ = writeln!(out);
         }
-    } else if kind == "service"
-        && data["plan"]["arguments"][1] == "status"
-        && let Some(output) = data["output"].as_str()
-    {
+    } else if is_status && let Some(output) = data["output"].as_str() {
         let _ = write!(out, "{output}");
     }
 }

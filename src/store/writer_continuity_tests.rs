@@ -365,12 +365,21 @@ fn uniform_device_shift_allows_readonly_and_lane_control_then_refreshes_on_write
         );
 
         // Exclusive writer acquire refreshes BOTH `lane_control` and `.binding` to `live_dev`
-        // without changing `paused` or `control_revision`, and strict post-checks pass.
+        // without changing `paused` or `control_revision`, records an audit event, and passes strict post-checks.
         let (owner, store) = AccountLock::acquire(config).unwrap();
         store.continuity().unwrap();
         let snap = store.lane_control(LaneId::Answer).unwrap();
         assert!(snap.paused);
         assert_eq!(snap.control_revision, rev_after_pause);
+        let refreshed_events: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE code='authority_device_refreshed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(refreshed_events, 1);
         drop(store);
         drop(owner);
     }

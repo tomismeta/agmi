@@ -536,7 +536,14 @@ pub fn compact_diagnostics(data: &mut Value) {
     if source["service_autostart"].is_object() {
         out["service_autostart"] = fields(
             &source["service_autostart"],
-            &["checked", "enabled", "unit_file_state", "note"],
+            &[
+                "checked",
+                "enabled",
+                "unit_file_state",
+                "timer_unit_file_state",
+                "dangling_wants_links",
+                "note",
+            ],
             &mut truncated,
         );
     }

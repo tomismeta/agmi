@@ -1202,7 +1202,7 @@ impl Store {
                     inspection::MissingJobDecay::Decayed { due_at, cadence } => {
                         let base_next = row["next_at"].as_i64().unwrap_or(0);
                         row["effective_next_at"] = json!(base_next.max(due_at));
-                        row["cadence_reason"] = json!("historical_missing_binding_decay");
+                        row["cadence_reason"] = json!("historical_missing_binding");
                         row["decay_cadence_seconds"] = json!(cadence);
                     }
                 }

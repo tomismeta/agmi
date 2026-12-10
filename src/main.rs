@@ -2670,9 +2670,27 @@ async fn main() {
             if kind == "update" {
                 update_actions(&mut data, action_config.as_deref());
             }
-            if matches!(kind, "install" | "service") {
+            if kind == "install" {
                 data["next_actions"] =
                     json!([cli_error::action(None, &["service", "status"], false)]);
+            } else if kind == "service" {
+                if data["plan"]["arguments"][1] == "status" {
+                    let needs_enable = ["controller", "health_timer"].iter().any(|field| {
+                        let unit = &data["manager"][*field];
+                        unit["active"] == "active"
+                            && unit["unit_file_state"]
+                                .as_str()
+                                .is_some_and(|ufs| !matches!(ufs, "enabled" | "unavailable"))
+                    });
+                    data["next_actions"] = if needs_enable {
+                        json!([cli_error::action(None, &["service", "enable"], false)])
+                    } else {
+                        json!([])
+                    };
+                } else {
+                    data["next_actions"] =
+                        json!([cli_error::action(None, &["service", "status"], false)]);
+                }
             }
             if let Command::Identity {
                 command:
