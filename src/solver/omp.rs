@@ -164,6 +164,9 @@ impl ReceivedTerminal {
         };
         reported.winner_provider = optional_id("upstreamProvider")?;
         reported.winner_model = optional_id("upstreamModel")?;
+        reported.usage = msg
+            .get("usage")
+            .and_then(|u| super::contract::parse_usage(u, Some("call")));
         let msg_provider = required_str(&msg["provider"])?;
         let msg_model = required_str(&msg["model"])?;
         if msg_provider != self.provider || msg_model != self.model_id {

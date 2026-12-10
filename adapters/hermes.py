@@ -38,6 +38,36 @@ def valid_https_base_url(value):
             and not parsed.query and not parsed.fragment)
 
 
+def bounded_tokens(value):
+    return value if type(value) is int and 0 <= value <= 100_000_000 else None
+
+
+def capture_usage(agent):
+    api_calls = getattr(agent, "session_api_calls", None)
+    if type(api_calls) is not int or api_calls < 1:
+        return None
+    inp = bounded_tokens(getattr(agent, "session_input_tokens", None))
+    if inp is None:
+        inp = bounded_tokens(getattr(agent, "session_prompt_tokens", None))
+    out = bounded_tokens(getattr(agent, "session_output_tokens", None))
+    if out is None:
+        out = bounded_tokens(getattr(agent, "session_completion_tokens", None))
+    usage = {}
+    for key, val in (
+        ("input_tokens", inp),
+        ("output_tokens", out),
+        ("cache_read_tokens", bounded_tokens(getattr(agent, "session_cache_read_tokens", None))),
+        ("cache_write_tokens", bounded_tokens(getattr(agent, "session_cache_write_tokens", None))),
+        ("reasoning_tokens", bounded_tokens(getattr(agent, "session_reasoning_tokens", None))),
+    ):
+        if val is not None:
+            usage[key] = val
+    if not usage:
+        return None
+    usage["scope"] = "call"
+    return usage
+
+
 def capture(agent):
     rc = getattr(agent, "reasoning_config", None)
     if not isinstance(rc, dict):
@@ -48,10 +78,14 @@ def capture(agent):
         effort = identifier(rc.get("effort"))
     else:
         effort = None
-    return {"provider": identifier(agent.provider), "model": identifier(agent.model),
+    info = {"provider": identifier(agent.provider), "model": identifier(agent.model),
             "run_id": identifier(agent.session_id),
             "reasoning_effort": effort,
             "fallback_used": bool(agent._fallback_chain), "tool_count": len(agent.tools)}
+    usage = capture_usage(agent)
+    if usage is not None:
+        info["usage"] = usage
+    return info
 
 
 class NativeFailure(Exception):

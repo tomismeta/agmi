@@ -646,9 +646,15 @@ mod tests {
         assert_eq!(linked["checked"], true);
         assert_eq!(linked["enabled"], false);
         assert_eq!(linked["unit_file_state"], "linked");
-        assert!(linked["note"].as_str().unwrap().contains("agmi service enable"));
+        assert!(
+            linked["note"]
+                .as_str()
+                .unwrap()
+                .contains("agmi service enable")
+        );
 
-        let enabled = parse_systemd_autostart("ActiveState=active\nUnitFileState=enabled\n").unwrap();
+        let enabled =
+            parse_systemd_autostart("ActiveState=active\nUnitFileState=enabled\n").unwrap();
         assert_eq!(enabled["enabled"], true);
         assert_eq!(enabled["unit_file_state"], "enabled");
 

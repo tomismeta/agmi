@@ -338,9 +338,22 @@ fn validate_active_select_slot(check: ActiveSelectCheck<'_>) -> Result<(bool, bo
     let verdict = decoded.verdict;
     let (expected_decision, expected_reason) =
         order.resolve_verdict(verdict, check.require_strict_upgrade);
+    let (incumbent_grade, challenger_grade) = match order {
+        PresentationOrder::IncumbentFirst => (verdict.grade_a, verdict.grade_b),
+        PresentationOrder::ChallengerFirst => (verdict.grade_b, verdict.grade_a),
+    };
+    // Accept a legacy v0.4.3 persisted 2-vs-2 Sharpen KeepIncumbent decision when resuming
+    // an in-flight loop across a v0.4.3 -> v0.4.4 upgrade.
+    let legacy_v043_2v2_keep = check.require_strict_upgrade
+        && incumbent_grade == 2
+        && challenger_grade == 2
+        && expected_decision == SlotDecision::PromoteChallenger
+        && check.recorded_decision == Some(SlotDecision::KeepIncumbent)
+        && check.recorded_reason == Some("incumbent_kept_no_grade_improvement");
     ensure!(
-        check.recorded_decision == Some(expected_decision)
-            && check.recorded_reason == Some(expected_reason),
+        (check.recorded_decision == Some(expected_decision)
+            && check.recorded_reason == Some(expected_reason))
+            || legacy_v043_2v2_keep,
         "completed captured select decision/reason disagrees with select_rationale verdict"
     );
     let (incumbent_ok, challenger_ok) = match order {

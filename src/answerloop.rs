@@ -596,8 +596,9 @@ impl PresentationOrder {
     /// - When `require_strict_upgrade` is `true` (Sharpen promotion) and the incumbent
     ///   preserves rules, the challenger is promoted ONLY when it preserves rules AND
     ///   achieves a strictly higher local rubric grade (`challenger_grade > incumbent_grade`),
-    ///   except at the grade-3 ceiling (`incumbent_grade == 3 && challenger_grade == 3`)
-    ///   where an explicit non-tie blind Select victory promotes the challenger.
+    ///   or matches a passing incumbent grade (`incumbent_grade >= 2 && challenger_grade == incumbent_grade`,
+    ///   i.e. `2 vs 2` or `3 vs 3`) with an explicit non-tie blind Select victory. Weak drafts
+    ///   (`0/1`) still require a strict grade upgrade, and ties/regressions always keep the incumbent.
     pub(crate) fn resolve_verdict(
         self,
         verdict: SelectVerdict,
@@ -660,7 +661,7 @@ impl PresentationOrder {
         }
         if require_strict_upgrade
             && challenger_grade <= incumbent_grade
-            && !(incumbent_grade == 3 && challenger_grade == 3)
+            && !(incumbent_grade >= 2 && challenger_grade == incumbent_grade)
         {
             return (
                 SlotDecision::KeepIncumbent,
@@ -1445,8 +1446,10 @@ mod tests {
             );
         }
 
-        // Sharpen promotion requires strictly higher grade AND rules preserved in both orders.
-        let equal_grade_a_wins = SelectVerdict {
+        // Sharpen promotion at passing grades (2 vs 2 and 3 vs 3) promotes on an explicit
+        // non-tie blind Select win with rules preserved, while weak grades (0/1) still require
+        // a strict grade gain, and ties/regressions keep the incumbent.
+        let equal_passing_grade_a_wins = SelectVerdict {
             choice: SelectChoice::A,
             reason_code: SelectReasonCode::StrongerMechanism,
             grade_a: 2,
@@ -1454,13 +1457,40 @@ mod tests {
             preserves_rules_a: true,
             preserves_rules_b: true,
         };
-        // Peer pitch select may promote on equal grade; sharpen select requires strict grade gain.
         assert_eq!(
-            PresentationOrder::ChallengerFirst.resolve_verdict(equal_grade_a_wins, false),
+            PresentationOrder::ChallengerFirst.resolve_verdict(equal_passing_grade_a_wins, false),
             (SlotDecision::PromoteChallenger, "stronger_mechanism")
         );
         assert_eq!(
-            PresentationOrder::ChallengerFirst.resolve_verdict(equal_grade_a_wins, true),
+            PresentationOrder::ChallengerFirst.resolve_verdict(equal_passing_grade_a_wins, true),
+            (SlotDecision::PromoteChallenger, "stronger_mechanism")
+        );
+        let equal_weak_grade_a_wins = SelectVerdict {
+            choice: SelectChoice::A,
+            reason_code: SelectReasonCode::StrongerMechanism,
+            grade_a: 1,
+            grade_b: 1,
+            preserves_rules_a: true,
+            preserves_rules_b: true,
+        };
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.resolve_verdict(equal_weak_grade_a_wins, false),
+            (SlotDecision::PromoteChallenger, "stronger_mechanism")
+        );
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.resolve_verdict(equal_weak_grade_a_wins, true),
+            (
+                SlotDecision::KeepIncumbent,
+                "incumbent_kept_no_grade_improvement"
+            )
+        );
+        let equal_zero_grade_a_wins = SelectVerdict {
+            grade_a: 0,
+            grade_b: 0,
+            ..equal_weak_grade_a_wins
+        };
+        assert_eq!(
+            PresentationOrder::ChallengerFirst.resolve_verdict(equal_zero_grade_a_wins, true),
             (
                 SlotDecision::KeepIncumbent,
                 "incumbent_kept_no_grade_improvement"
@@ -2198,15 +2228,27 @@ mod tests {
 
                                         // 3. Strict upgrade invariant (Sharpen): when both preserve rules and
                                         //    strict_upgrade is required, challenger promotes only on ch_g > inc_g
-                                        //    or at the grade-3 ceiling (3 == 3).
+                                        //    or at passing equal grades (inc_g >= 2 && ch_g == inc_g).
                                         if strict_upgrade
                                             && inc_ok
                                             && ch_ok
                                             && dec == SlotDecision::PromoteChallenger
                                         {
                                             assert!(
-                                                ch_g > inc_g || (inc_g == 3 && ch_g == 3),
+                                                ch_g > inc_g || (inc_g >= 2 && ch_g == inc_g),
                                                 "strict upgrade violated: inc={inc_g} ch={ch_g}"
+                                            );
+                                        }
+                                        if strict_upgrade
+                                            && inc_ok
+                                            && ch_ok
+                                            && inc_g < 2
+                                            && ch_g <= inc_g
+                                        {
+                                            assert_ne!(
+                                                dec,
+                                                SlotDecision::PromoteChallenger,
+                                                "weak equal/lower sharpen must never promote: inc={inc_g} ch={ch_g}"
                                             );
                                         }
                                     }

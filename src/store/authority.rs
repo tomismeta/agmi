@@ -333,8 +333,7 @@ impl Binding {
             return Ok(None);
         };
         let old_device = writer_anchor.device;
-        if admission_anchor.device != old_device
-            || !device_shift_permitted(old_device, live_device)
+        if admission_anchor.device != old_device || !device_shift_permitted(old_device, live_device)
         {
             return Ok(None);
         }
@@ -758,7 +757,9 @@ impl AccountLock {
         let Some((old_dev, new_dev)) =
             binding.verified_anchor_device_shift(&writer_path, live_writer.device)?
         else {
-            bail!("writer inode differs from immutable account binding; authoritative recovery required");
+            bail!(
+                "writer inode differs from immutable account binding; authoritative recovery required"
+            );
         };
 
         // Read-only journal verification before any mutation.
@@ -793,12 +794,7 @@ impl AccountLock {
         // interrupted before Step 2's atomic `.binding` rename).
         if needs_lane_refresh {
             lane_control::refresh_lane_gate_devices(
-                config,
-                &db_file.0,
-                &db_file.1,
-                &db_id,
-                old_dev,
-                new_dev,
+                config, &db_file.0, &db_file.1, &db_id, old_dev, new_dev,
             )?;
         }
 

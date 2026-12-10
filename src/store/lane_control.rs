@@ -453,16 +453,17 @@ pub(super) fn validate_required_lane_state(db: &Connection) -> Result<()> {
     let new_dev = u64::try_from(*first_live).map_err(|_| LaneControlError::Continuity)?;
     ensure!(
         device_shift_permitted(old_dev, new_dev)
-            && lane_checks.iter().all(|(_, dev, node, live_dev, live_node)| {
-                *dev == *first_old && *live_dev == *first_live && *node == *live_node
-            }),
+            && lane_checks
+                .iter()
+                .all(|(_, dev, node, live_dev, live_node)| {
+                    *dev == *first_old && *live_dev == *first_live && *node == *live_node
+                }),
         LaneControlError::Continuity
     );
     let parent = first_path.parent().context(LaneControlError::Continuity)?;
     ensure!(dir_device(parent)? == new_dev, LaneControlError::Continuity);
     let binding_path = account_lock_path(chain, address, "binding")?;
-    let binding =
-        read_account_binding(&binding_path)?.context(LaneControlError::Continuity)?;
+    let binding = read_account_binding(&binding_path)?.context(LaneControlError::Continuity)?;
     ensure!(
         binding.database_id == id && binding.identity == digest(&raw),
         LaneControlError::Continuity

@@ -1640,7 +1640,10 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_sustained}"
     );
     let mut mixed_local_fault = sustained_upstream.clone();
-    mixed_local_fault["issues"] = json!(["api_dependency_unavailable", "model_attempt_budget_exhausted"]);
+    mixed_local_fault["issues"] = json!([
+        "api_dependency_unavailable",
+        "model_attempt_budget_exhausted"
+    ]);
     let rendered_mixed = render_human("health_summary", &mixed_local_fault, &wave2_ui);
     assert!(
         rendered_mixed.contains("Local/lane blocker · operator action required")
@@ -1684,7 +1687,58 @@ fn dirty_state_operator_ux_contracts() {
     });
     let rendered_svc = render_human("service", &service_linked, &wave2_ui);
     assert!(
-        rendered_svc.contains("unit_file_state linked (not enabled for boot; run `agmi service enable`)"),
+        rendered_svc
+            .contains("unit_file_state linked (not enabled for boot; run `agmi service enable`)"),
         "{rendered_svc}"
+    );
+
+    // 9. Wave 3: epoch usage rendering (page summary + per-row usage, omitted when absent).
+    let epoch_with_usage = json!({
+        "work_epoch": 185,
+        "close_epoch": null,
+        "summary": {"graded": 0, "passed": 0, "failed": 0, "expired": 0, "pending_as_of_close": 0, "unknown_answer_outcomes": 1},
+        "account_close_reward": {"status": "unknown"},
+        "rows": [
+            {
+                "operation_id": 1803,
+                "kind": "answer",
+                "work_epoch": 185,
+                "local_effect": "final",
+                "settlement": {"status": "unknown"},
+                "mining": {"status": "not_recorded"},
+                "answerloop": {
+                    "slots_executed": 5,
+                    "max_calls_per_run": 5,
+                    "stages": {"pitch": 2, "sharpen": 1, "select": 2},
+                    "stop_reason": "plan_completed",
+                    "usage": {"input_tokens": 12000, "output_tokens": 1500, "cache_read_tokens": 4000, "reported_calls": 4, "executed_calls": 5}
+                }
+            },
+            {
+                "operation_id": 1805,
+                "kind": "judge",
+                "work_epoch": 185,
+                "local_effect": "final",
+                "settlement": {"status": "unknown"},
+                "mining": {"status": "not_recorded"},
+                "usage": {"input_tokens": 3000, "output_tokens": 300, "reported_calls": 1, "executed_calls": 1}
+            }
+        ]
+    });
+    let rendered_ep_usage = render_human("epoch", &epoch_with_usage, &wave2_ui);
+    assert!(
+        rendered_ep_usage.contains(
+            "Tokens (reported): in=15000 · out=1800 · cache_read=4000 · reported_calls=5/6"
+        ),
+        "{rendered_ep_usage}"
+    );
+    assert!(
+        rendered_ep_usage
+            .contains("usage: in=12000 · out=1500 · cache_read=4000 · reported_calls=4/5"),
+        "{rendered_ep_usage}"
+    );
+    assert!(
+        !rendered_ep.contains("Tokens (reported):"),
+        "older epochs without usage must omit token line:\n{rendered_ep}"
     );
 }

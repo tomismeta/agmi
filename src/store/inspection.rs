@@ -278,8 +278,9 @@ impl Store {
                 |r| r.get::<_, bool>(0),
             )?;
         // Never retire a 14d-old job that actually returned HTTP 2xx within the last 7 days.
-        let job_not_recently_2xx =
-            read_last_ok.is_none_or(|ok_at| ok_at >= 0 && ok_at <= at && at.saturating_sub(ok_at) >= 7 * 86_400);
+        let job_not_recently_2xx = read_last_ok.is_none_or(|ok_at| {
+            ok_at >= 0 && ok_at <= at && at.saturating_sub(ok_at) >= 7 * 86_400
+        });
         if has_recent_origin_2xx && job_not_recently_2xx {
             return Ok(Some(MissingJobDecay::Retired));
         }

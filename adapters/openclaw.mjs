@@ -11,6 +11,28 @@ let requestedRunId;
 const DEADLINE_BEFORE_CALL = Symbol('local deadline before Gateway call');
 const UNSUPPORTED_SDK = Symbol('installed OpenClaw Gateway SDK unavailable');
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,256}$/.test(value) ? value : null;
+const boundedTokens = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : null;
+const captureUsage = native => {
+  const hasRunUsage = native?.usage && typeof native.usage === 'object' && !Array.isArray(native.usage);
+  const raw = hasRunUsage
+    ? native.usage
+    : (native?.lastCallUsage && typeof native.lastCallUsage === 'object' && !Array.isArray(native.lastCallUsage)
+      ? native.lastCallUsage : null);
+  if (!raw) return null;
+  const usage = {};
+  for (const [key, val] of [
+    ['input_tokens', boundedTokens(raw.input)],
+    ['output_tokens', boundedTokens(raw.output)],
+    ['cache_read_tokens', boundedTokens(raw.cacheRead)],
+    ['cache_write_tokens', boundedTokens(raw.cacheWrite)],
+    ['reasoning_tokens', boundedTokens(raw.reasoning)],
+  ]) {
+    if (val !== null) usage[key] = val;
+  }
+  if (Object.keys(usage).length === 0) return null;
+  usage.scope = hasRunUsage ? 'run' : 'call';
+  return usage;
+};
 // Match solver.rs: one more JSON escaping pass over the complete request
 // allowance, plus envelope/policy/model metadata. Do not reduce guidance/task limits.
 const MAX_INPUT_BYTES = 2 * (128 * 1024 + 12 * 64 * 1024) + 16 * 1024;
@@ -77,6 +99,7 @@ try {
   const native = meta?.agentMeta;
   const report = meta?.systemPromptReport;
   const trace = meta?.executionTrace;
+  const usage = captureUsage(native);
   reported = {
     provider: identifier(native?.provider), model: identifier(native?.model),
     runId: identifier(response?.runId),
@@ -86,6 +109,7 @@ try {
     winnerProvider: identifier(trace?.winnerProvider), winnerModel: identifier(trace?.winnerModel),
     toolCount: Array.isArray(report?.tools?.entries) ? report.tools.entries.length : null,
     bootstrapFileCount: Array.isArray(report?.injectedWorkspaceFiles) ? report.injectedWorkspaceFiles.length : null,
+    ...(usage ? {usage} : {}),
   };
   if (response?.status === 'timeout') throw 'timeout';
   if (meta?.aborted === true) throw 'aborted';

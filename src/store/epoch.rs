@@ -62,6 +62,76 @@ fn sanitize_public_requested_route(raw_json: &str) -> Option<Value> {
     }))
 }
 
+#[derive(Default)]
+struct UsageAccumulator {
+    reported_calls: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
+impl UsageAccumulator {
+    fn add(&mut self, usage: &crate::solver::contract::NativeUsageEvidence) {
+        if usage.is_empty() {
+            return;
+        }
+        self.reported_calls = self.reported_calls.saturating_add(1);
+        let acc = |dst: &mut Option<u64>, src: Option<u64>| {
+            if let Some(v) = src {
+                *dst = Some(dst.unwrap_or(0).saturating_add(v));
+            }
+        };
+        acc(&mut self.input_tokens, usage.input_tokens);
+        acc(&mut self.output_tokens, usage.output_tokens);
+        acc(&mut self.cache_read_tokens, usage.cache_read_tokens);
+        acc(&mut self.cache_write_tokens, usage.cache_write_tokens);
+        acc(&mut self.reasoning_tokens, usage.reasoning_tokens);
+    }
+
+    fn to_json(&self, executed_calls: u64) -> Option<Value> {
+        if self.reported_calls == 0 {
+            return None;
+        }
+        let mut map = serde_json::Map::new();
+        map.insert("reported_calls".into(), json!(self.reported_calls));
+        map.insert("executed_calls".into(), json!(executed_calls));
+        for (key, val) in [
+            ("input_tokens", self.input_tokens),
+            ("output_tokens", self.output_tokens),
+            ("cache_read_tokens", self.cache_read_tokens),
+            ("cache_write_tokens", self.cache_write_tokens),
+            ("reasoning_tokens", self.reasoning_tokens),
+        ] {
+            if let Some(n) = val {
+                map.insert(key.into(), json!(n));
+            }
+        }
+        Some(Value::Object(map))
+    }
+}
+
+fn sanitize_observed_usage(
+    raw_json: Option<&str>,
+) -> Option<crate::solver::contract::NativeUsageEvidence> {
+    let parsed: Value = serde_json::from_str(raw_json?).ok()?;
+    crate::solver::contract::parse_usage(parsed.get("usage")?, None)
+}
+
+fn sanitize_model_attempt_usage(raw_json: Option<&str>) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(raw_json?).ok()?;
+    let usage =
+        crate::solver::contract::parse_usage(parsed.pointer("/completion/reported/usage")?, None)?;
+    let mut acc = UsageAccumulator::default();
+    acc.add(&usage);
+    let mut obj = acc.to_json(1)?;
+    if let Some(scope) = usage.scope {
+        obj["scope"] = json!(scope);
+    }
+    Some(obj)
+}
+
 fn sanitize_public_observed_route(raw_json: Option<&str>) -> Option<Value> {
     let parsed: Value = serde_json::from_str(raw_json?).ok()?;
     // Null-honest projection: never substitute requested model/provider into observed fields.
@@ -196,7 +266,8 @@ impl Store {
                 'answer',json_extract(CASE WHEN json_valid(o.payload) THEN o.payload ELSE '{{}}' END,'$.answer'),
                 'words',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.words'),
                 'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history')
-            ) ELSE NULL END
+            ) ELSE NULL END,
+            e.model_attempt
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             WHERE (?1 IS NULL OR o.id<?1) AND (({strict_epoch}=?2 AND json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind')=o.kind)
               OR (?3=0 AND (lower(o.txid) IN (SELECT value FROM json_each(?4))
@@ -250,11 +321,20 @@ impl Store {
                 "settlement":{"status":"unknown"},"jury":null,
                 "_tx":tx.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok()),
                 "_candidate":candidate.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok())});
-            if has_answerloop
+            let has_al = if has_answerloop
                 && kind == "answer"
                 && let Some(summary) = self.answerloop_epoch_summary(id)?
             {
                 value["answerloop"] = summary;
+                true
+            } else {
+                false
+            };
+            if !has_al
+                && let Some(usage) =
+                    sanitize_model_attempt_usage(row.get::<_, Option<String>>(11)?.as_deref())
+            {
+                value["usage"] = usage;
             }
             if kind == "answer"
                 && let Some(report) =
@@ -383,6 +463,7 @@ impl Store {
         let mut rejections = std::collections::BTreeMap::<&'static str, u64>::new();
         let mut stage_routes =
             std::collections::BTreeMap::<&'static str, (Option<Value>, Option<Value>)>::new();
+        let mut usage_acc = UsageAccumulator::default();
         let mut slots = Vec::new();
         let mut slot_rows = stmt.query([operation_id])?;
         while let Some(r) = slot_rows.next()? {
@@ -420,6 +501,9 @@ impl Store {
                             entry.1 = obs_route;
                         }
                     }
+                }
+                if let Some(slot_usage) = sanitize_observed_usage(observed_route_raw.as_deref()) {
+                    usage_acc.add(&slot_usage);
                 }
             }
             if let Some(ts) = launch_at {
@@ -470,7 +554,7 @@ impl Store {
                 }),
             );
         }
-        Ok(Some(json!({
+        let mut summary = json!({
             "status": status,
             "stop_reason": sanitize_public_stop_reason(stop_reason.as_deref()),
             "slots_executed": executed_slots,
@@ -487,7 +571,11 @@ impl Store {
             "deadline_headroom_seconds": deadline_headroom_seconds,
             "winner_local_select_grade": winner_local_select_grade,
             "validation_rejections": rejections,
-        })))
+        });
+        if let Some(usage_json) = usage_acc.to_json(executed_slots) {
+            summary["usage"] = usage_json;
+        }
+        Ok(Some(summary))
     }
 }
 
@@ -1060,5 +1148,70 @@ mod tests {
             1
         );
         assert!(!store.routing_busy(&strict_cfg).unwrap());
+    }
+
+    #[test]
+    fn epoch_page_aggregates_answerloop_and_judge_usage_without_fabricating_missing_calls() {
+        let (_dir, store) = fixture();
+        seed(
+            &store,
+            100,
+            "10:ans",
+            json!(10),
+            "answer",
+            None,
+            Some("valid"),
+        );
+        seed(&store, 101, "10:jdg", json!(10), "judge", None, None);
+
+        store
+            .db
+            .execute(
+                "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+                 VALUES (100,'db1','10:ans',10,'rev','pdig','rdig','{\"max_calls_per_run\":3}',2000,'completed_winner','plan_completed',1000,1100)",
+                [],
+            )
+            .unwrap();
+        // Slot 0 reports usage; slot 1 executed without reporting usage -> reported_calls = 1/2.
+        store
+            .db
+            .execute(
+                "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,created_at,updated_at)
+                 VALUES (1,100,0,'pitch',0,'{}',?1,'inv-1',1000,1030,'completed','captured',1000,1030),
+                        (2,100,1,'sharpen',1,'{}',?2,'inv-2',1035,1070,'completed','captured',1035,1070)",
+                params![
+                    json!({"provider":"opencode-go","model":"deepseek-v4.1-flash","usage":{"scope":"call","input_tokens":1200,"output_tokens":300,"cache_read_tokens":400}}).to_string(),
+                    json!({"provider":"opencode-go","model":"deepseek-v4.1-flash"}).to_string(),
+                ],
+            )
+            .unwrap();
+        // Judge row reports usage via operation_evidence.model_attempt.
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id,model_attempt) VALUES (101,?1)",
+                [json!({"completion":{"reported":{"usage":{"scope":"call","input_tokens":800,"output_tokens":120}}}}).to_string()],
+            )
+            .unwrap();
+
+        let page = store.epoch_page(10, true, &[], None, 10, false).unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        let ans = rows.iter().find(|r| r["operation_id"] == 100).unwrap();
+        assert_eq!(ans["answerloop"]["usage"]["reported_calls"], 1);
+        assert_eq!(ans["answerloop"]["usage"]["executed_calls"], 2);
+        assert_eq!(ans["answerloop"]["usage"]["input_tokens"], 1200);
+        assert_eq!(ans["answerloop"]["usage"]["output_tokens"], 300);
+        assert_eq!(ans["answerloop"]["usage"]["cache_read_tokens"], 400);
+        assert!(
+            ans["answerloop"]["usage"]
+                .get("cache_write_tokens")
+                .is_none()
+        );
+
+        let jdg = rows.iter().find(|r| r["operation_id"] == 101).unwrap();
+        assert_eq!(jdg["usage"]["reported_calls"], 1);
+        assert_eq!(jdg["usage"]["executed_calls"], 1);
+        assert_eq!(jdg["usage"]["input_tokens"], 800);
+        assert_eq!(jdg["usage"]["output_tokens"], 120);
     }
 }

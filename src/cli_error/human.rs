@@ -752,6 +752,32 @@ fn format_naturalness_flags(val: &Value) -> Option<String> {
     (!flags.is_empty()).then(|| flags.join(","))
 }
 
+fn format_usage_fields(usage: &Value) -> Option<String> {
+    let obj = usage.as_object()?;
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("input_tokens", "in"),
+        ("output_tokens", "out"),
+        ("cache_read_tokens", "cache_read"),
+        ("cache_write_tokens", "cache_write"),
+        ("reasoning_tokens", "reasoning"),
+    ] {
+        if let Some(n) = obj.get(key).and_then(Value::as_u64) {
+            parts.push(format!("{label}={n}"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if let (Some(rep), Some(exec)) = (
+        obj.get("reported_calls").and_then(Value::as_u64),
+        obj.get("executed_calls").and_then(Value::as_u64),
+    ) {
+        parts.push(format!("reported_calls={rep}/{exec}"));
+    }
+    Some(parts.join(" · "))
+}
+
 fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let _ = writeln!(
         out,
@@ -785,6 +811,48 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         );
     }
     let _ = writeln!(out);
+    let rows = data["rows"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut page_rep = 0u64;
+    let mut page_exec = 0u64;
+    let mut page_in: Option<u64> = None;
+    let mut page_out: Option<u64> = None;
+    let mut page_cr: Option<u64> = None;
+    let mut page_cw: Option<u64> = None;
+    let mut page_rsn: Option<u64> = None;
+    for row in rows {
+        let u = if row["answerloop"]["usage"].is_object() {
+            &row["answerloop"]["usage"]
+        } else if row["usage"].is_object() {
+            &row["usage"]
+        } else {
+            continue;
+        };
+        page_rep = page_rep.saturating_add(u["reported_calls"].as_u64().unwrap_or(1));
+        page_exec = page_exec.saturating_add(u["executed_calls"].as_u64().unwrap_or(1));
+        let add = |dst: &mut Option<u64>, src: Option<u64>| {
+            if let Some(v) = src {
+                *dst = Some(dst.unwrap_or(0).saturating_add(v));
+            }
+        };
+        add(&mut page_in, u["input_tokens"].as_u64());
+        add(&mut page_out, u["output_tokens"].as_u64());
+        add(&mut page_cr, u["cache_read_tokens"].as_u64());
+        add(&mut page_cw, u["cache_write_tokens"].as_u64());
+        add(&mut page_rsn, u["reasoning_tokens"].as_u64());
+    }
+    if page_rep > 0
+        && let Some(line) = format_usage_fields(&json!({
+            "input_tokens": page_in,
+            "output_tokens": page_out,
+            "cache_read_tokens": page_cr,
+            "cache_write_tokens": page_cw,
+            "reasoning_tokens": page_rsn,
+            "reported_calls": page_rep,
+            "executed_calls": page_exec,
+        }))
+    {
+        let _ = writeln!(out, "Tokens (reported): {line}");
+    }
     if let Some(complete) = data["refresh_ok"].as_bool() {
         let _ = writeln!(
             out,
@@ -796,7 +864,6 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
             }
         );
     }
-    let rows = data["rows"].as_array().map_or(&[][..], Vec::as_slice);
     if rows.is_empty() {
         if data["work_epoch"].is_null() && data["close_epoch"].is_null() {
             let _ = writeln!(out, "Rows: no local work epochs recorded yet.");
@@ -975,6 +1042,11 @@ fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     }
                     let _ = writeln!(out, "    slots: {}", slot_parts.join(" · "));
                 }
+                if let Some(usage_str) = al.get("usage").and_then(format_usage_fields) {
+                    let _ = writeln!(out, "    usage: {usage_str}");
+                }
+            } else if let Some(usage_str) = row.get("usage").and_then(format_usage_fields) {
+                let _ = writeln!(out, "    usage: {usage_str}");
             }
         }
     }

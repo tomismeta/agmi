@@ -703,6 +703,62 @@ pub struct Reported<T> {
     pub value: T,
     pub source: EvidenceSource,
 }
+pub const MAX_REPORTED_TOKENS: u64 = 100_000_000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeUsageEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl NativeUsageEvidence {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+    }
+}
+
+pub(crate) fn parse_usage(
+    value: &Value,
+    default_scope: Option<&str>,
+) -> Option<NativeUsageEvidence> {
+    let obj = value.as_object()?;
+    let tok = |snake: &str, camel: &str| {
+        obj.get(snake)
+            .or_else(|| obj.get(camel))
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= MAX_REPORTED_TOKENS)
+    };
+    let scope = obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .or(default_scope)
+        .filter(|s| matches!(*s, "call" | "run"))
+        .map(str::to_owned);
+    let usage = NativeUsageEvidence {
+        scope,
+        input_tokens: tok("input_tokens", "input"),
+        output_tokens: tok("output_tokens", "output"),
+        cache_read_tokens: tok("cache_read_tokens", "cacheRead"),
+        cache_write_tokens: tok("cache_write_tokens", "cacheWrite"),
+        reasoning_tokens: tok("reasoning_tokens", "reasoning"),
+    };
+    (!usage.is_empty()).then_some(usage)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeReportedEvidence {
     pub provider: Option<Reported<String>>,
@@ -715,6 +771,8 @@ pub struct NativeReportedEvidence {
     pub tool_count: Option<Reported<u64>>,
     pub bootstrap_file_count: Option<Reported<u64>>,
     pub prompt_channel: Option<Reported<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<NativeUsageEvidence>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancellationEvidence {
@@ -823,6 +881,7 @@ pub(super) fn reported(value: &Value) -> NativeReportedEvidence {
         tool_count: count("tool_count").or_else(|| count("toolCount")),
         bootstrap_file_count: count("bootstrap_file_count").or_else(|| count("bootstrapFileCount")),
         prompt_channel: None,
+        usage: value.get("usage").and_then(|u| parse_usage(u, None)),
     }
 }
 
@@ -867,7 +926,7 @@ pub(crate) fn observed_route_value(
             );
         }
     }
-    Some(json!({
+    let mut out = json!({
         "provider": provider,
         "model": model,
         "winner_provider": winner_provider,
@@ -875,7 +934,13 @@ pub(crate) fn observed_route_value(
         "run_id": run_id,
         "reasoning_effort": reasoning_effort,
         "sources": sources,
-    }))
+    });
+    if let Some(usage) = reported.usage.as_ref().filter(|u| !u.is_empty())
+        && let Ok(val) = serde_json::to_value(usage)
+    {
+        out["usage"] = val;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1344,5 +1409,61 @@ mod tests {
             }
         });
         assert!(serde_json::from_value::<NativeAttemptCompletion>(malformed).is_err());
+    }
+
+    #[test]
+    fn native_usage_evidence_enforces_bounds_omits_absent_and_roundtrips_for_v043_rollback() {
+        // Empty, non-object, boolean, negative, or out-of-range fields are dropped without fabricating zeros.
+        assert!(parse_usage(&json!({}), Some("call")).is_none());
+        assert!(
+            parse_usage(
+                &json!({"input": true, "output": -1, "cacheRead": 100_000_001}),
+                Some("call")
+            )
+            .is_none()
+        );
+
+        let parsed = parse_usage(
+            &json!({"input": 1200, "output": 340, "cacheRead": 900, "reasoning": 150, "scope": "invalid"}),
+            Some("call"),
+        )
+        .unwrap();
+        assert_eq!(parsed.scope, None);
+        assert_eq!(parsed.input_tokens, Some(1200));
+        assert_eq!(parsed.output_tokens, Some(340));
+        assert_eq!(parsed.cache_read_tokens, Some(900));
+        assert_eq!(parsed.cache_write_tokens, None);
+        assert_eq!(parsed.reasoning_tokens, Some(150));
+
+        // Absent usage omits the JSON key completely on NativeReportedEvidence and observed_route_value.
+        let without_usage =
+            reported(&json!({"provider": "openai", "model": "gpt-test", "run_id": "run-1"}));
+        let serialized_without = serde_json::to_value(&without_usage).unwrap();
+        assert!(serialized_without.get("usage").is_none());
+        let route_without = observed_route_value(&without_usage, None).unwrap();
+        assert!(route_without.get("usage").is_none());
+
+        // Present usage round-trips and stays readable by the v0.4.3 NativeReportedEvidence shape.
+        let with_usage = reported(&json!({
+            "provider": "opencode-go",
+            "model": "deepseek-v4.1-flash",
+            "run_id": "run-2",
+            "usage": {"scope": "call", "input_tokens": 5000, "output_tokens": 420}
+        }));
+        assert_eq!(with_usage.usage.as_ref().unwrap().input_tokens, Some(5000));
+        let route_with = observed_route_value(&with_usage, None).unwrap();
+        assert_eq!(route_with["usage"]["output_tokens"], 420);
+
+        #[derive(Deserialize)]
+        struct V043NativeReportedEvidence {
+            provider: Option<Reported<String>>,
+            model: Option<Reported<String>>,
+            run_id: Option<Reported<String>>,
+        }
+        let encoded = serde_json::to_vec(&with_usage).unwrap();
+        let v043_read: V043NativeReportedEvidence = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(v043_read.provider.unwrap().value, "opencode-go");
+        assert_eq!(v043_read.model.unwrap().value, "deepseek-v4.1-flash");
+        assert_eq!(v043_read.run_id.unwrap().value, "run-2");
     }
 }

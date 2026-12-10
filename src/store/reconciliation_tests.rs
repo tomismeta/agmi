@@ -2797,7 +2797,10 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
             [at - 2 * 86_400],
         )
         .unwrap();
-    let recent_job_ok = store.reconciliation_decay_binding_at(1, at).unwrap().unwrap();
+    let recent_job_ok = store
+        .reconciliation_decay_binding_at(1, at)
+        .unwrap()
+        .unwrap();
     assert!(!recent_job_ok.is_retired());
     assert_eq!(recent_job_ok.cadence(), Some(86_400));
 
@@ -2809,7 +2812,10 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
             [],
         )
         .unwrap();
-    let retired = store.reconciliation_decay_binding_at(1, at).unwrap().unwrap();
+    let retired = store
+        .reconciliation_decay_binding_at(1, at)
+        .unwrap()
+        .unwrap();
     assert!(retired.is_retired());
     assert!(
         store

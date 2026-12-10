@@ -287,8 +287,14 @@ fn linux_block_major_shift_predicate_enforces_nonzero_major_and_matching_minor()
 
     #[cfg(target_os = "linux")]
     for dev in [0u64, 42, 2049, 64768, 65024, 65025, 0x0001_0020_0030_0405] {
-        assert_eq!(linux_dev_major(dev), u64::from(libc::major(dev as libc::dev_t)));
-        assert_eq!(linux_dev_minor(dev), u64::from(libc::minor(dev as libc::dev_t)));
+        assert_eq!(
+            linux_dev_major(dev),
+            u64::from(libc::major(dev as libc::dev_t))
+        );
+        assert_eq!(
+            linux_dev_minor(dev),
+            u64::from(libc::minor(dev as libc::dev_t))
+        );
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -309,12 +315,7 @@ fn uniform_device_shift_allows_readonly_and_lane_control_then_refreshes_on_write
     let live_dev = orig_binding.writer_inode.unwrap().device;
     let fake_old_dev = live_dev ^ 0x0100;
     assert_ne!(fake_old_dev, live_dev);
-    rewrite_stored_devices(
-        config,
-        fake_old_dev,
-        fake_old_dev,
-        [fake_old_dev; 3],
-    );
+    rewrite_stored_devices(config, fake_old_dev, fake_old_dev, [fake_old_dev; 3]);
 
     // Without an eligible shift, ordinary opens fail closed.
     #[cfg(not(target_os = "linux"))]
@@ -336,7 +337,10 @@ fn uniform_device_shift_allows_readonly_and_lane_control_then_refreshes_on_write
         drop(stopped_lock);
 
         let status = lane_control_status(config, LaneId::Answer).unwrap();
-        let token = status["desired"]["control_token"].as_str().unwrap().to_owned();
+        let token = status["desired"]["control_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let paused = set_lane_paused(
             config,
             LaneId::Answer,
@@ -351,7 +355,12 @@ fn uniform_device_shift_allows_readonly_and_lane_control_then_refreshes_on_write
 
         // Read-only and lane pause must NOT have mutated stored devices.
         assert_eq!(
-            read_binding(config).unwrap().unwrap().writer_inode.unwrap().device,
+            read_binding(config)
+                .unwrap()
+                .unwrap()
+                .writer_inode
+                .unwrap()
+                .device,
             fake_old_dev
         );
 
@@ -396,7 +405,12 @@ fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_m
         drop(AccountLock::acquire(config).unwrap());
     }
     assert_eq!(
-        read_binding(config).unwrap().unwrap().writer_inode.unwrap().device,
+        read_binding(config)
+            .unwrap()
+            .unwrap()
+            .writer_inode
+            .unwrap()
+            .device,
         live_dev
     );
 
@@ -451,7 +465,12 @@ fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_m
         drop(AccountLock::adopt(config).unwrap());
     }
     assert_eq!(
-        read_binding(config).unwrap().unwrap().writer_inode.unwrap().device,
+        read_binding(config)
+            .unwrap()
+            .unwrap()
+            .writer_inode
+            .unwrap()
+            .device,
         live_dev
     );
     drop(Store::read_only(config).unwrap().unwrap());
