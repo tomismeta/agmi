@@ -266,7 +266,7 @@ fn rewrite_stored_devices(
 
 #[test]
 fn linux_block_major_shift_predicate_enforces_nonzero_major_and_matching_minor() {
-    // Exact 2026-12-10 exe.xyz virtio-blk reboot shift: 254:0 (65024) -> 253:0 (64768).
+    // Simulated Linux virtio-blk reboot shift: 254:0 (65024) -> 253:0 (64768).
     assert_eq!(linux_dev_major(65024), 254);
     assert_eq!(linux_dev_minor(65024), 0);
     assert_eq!(linux_dev_major(64768), 253);

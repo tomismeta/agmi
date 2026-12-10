@@ -4,7 +4,7 @@ Standard pre-tag qualification procedure for `agmi` release candidates. Runs out
 
 ## Prerequisites
 - Full Linux CI qualification (`workflow_dispatch` with `full_qualification=true`) is 100% green and `SHA256SUMS` for `agmi-linux-x64-qualified` are verified.
-- Canary hosts cover both production harnesses (e.g. one Hermes host + one OMP host), while remaining fleet hosts stay untouched on the prior stable tag.
+- Canary hosts cover the required canary harnesses (one Hermes host and one OMP host), while remaining hosts stay untouched on the prior stable tag (N−1).
 
 ## 1. Canary Deploy (Zero-Downtime Drain)
 1. Stage the CI-qualified binary and verify its SHA-256 digest on each canary.
@@ -13,7 +13,7 @@ Standard pre-tag qualification procedure for `agmi` release candidates. Runs out
 4. Remove the temporary staged binary after activation.
 
 ## 2. Operator UX Pass (Read-Only, Zero Model Spend)
-Run on each canary (or via an isolated read-only session of the host's agent without disturbing active TUI sessions):
+Run on each canary (or via a read-only operator session):
 - `agmi health --summary` and `agmi status` (confirm coherent headline/countdown, zero `Next: agmi status` self-loops).
 - `agmi doctor --summary`, `agmi reads`, `agmi epoch` (bare latest local work epoch), `agmi commands` (compact human output) and `agmi --json commands`.
 - `agmi lane show answer` (confirm CAS `control_token` is visible here and redacted in `status`/`health`).

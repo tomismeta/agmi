@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deterministic local verification gates for agmi.
-# Uses a /tmp target dir by default on macOS to avoid ovnfs xattr ENOATTR hardlink errors.
+# Uses a /tmp target dir by default on macOS to avoid filesystem hardlink/xattr ENOATTR errors.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

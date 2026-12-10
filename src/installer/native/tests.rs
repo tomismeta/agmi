@@ -120,7 +120,7 @@ fn normalize_wants_links_heals_stale_and_dangling_release_pins_without_enabling_
     )?;
     symlink(&cur_id, root.join("current"))?;
 
-    // Dangling release-pinned service link (like pruned old release on herbie) + missing timer link (linked).
+    // Dangling release-pinned service link (e.g., after pruning an older release) + missing timer link (linked).
     symlink(
         root.join(&old_id).join("agmi.service"),
         svc_wants.join("agmi.service"),
