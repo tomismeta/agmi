@@ -479,22 +479,22 @@ fn parse_systemd_autostart_full(
     timer_stdout: Option<&str>,
     dangling_wants: &[&'static str],
 ) -> Option<Value> {
-    let (service_active, state) = parse_systemd_unit_active_state(service_stdout)?;
-    let timer_state = timer_stdout
-        .and_then(parse_systemd_unit_active_state)
-        .filter(|(active, _)| *active)
-        .map(|(_, s)| s);
+    let service_parsed = parse_systemd_unit_active_state(service_stdout);
+    let service_active = service_parsed.is_some_and(|(active, _)| active);
+    let state = service_parsed.map(|(_, s)| s);
+    let timer_parsed = timer_stdout.and_then(parse_systemd_unit_active_state);
+    let timer_state = timer_parsed.filter(|(active, _)| *active).map(|(_, s)| s);
     let timer_not_enabled = timer_state.is_some_and(|s| s != "enabled");
     let has_dangling = !dangling_wants.is_empty();
     if !service_active && !timer_not_enabled && !has_dangling {
         return None;
     }
-    let service_problem = service_active && state != "enabled";
+    let service_problem = service_active && state.is_some_and(|s| s != "enabled");
     let enabled = !service_problem && !timer_not_enabled && !has_dangling;
     let mut problems = Vec::new();
-    if service_problem {
+    if let Some(s) = state.filter(|_| service_problem) {
         problems.push(format!(
-            "agmi.service is active but UnitFileState is '{state}'; it will not auto-start after reboot"
+            "agmi.service is active but UnitFileState is '{s}'; it will not auto-start after reboot"
         ));
     }
     if let Some(t_state) = timer_state.filter(|s| *s != "enabled") {
@@ -508,8 +508,8 @@ fn parse_systemd_autostart_full(
             dangling_wants.join(", ")
         ));
     }
-    let any_masked = (service_problem && matches!(state, "masked" | "masked-runtime"))
-        || timer_state.is_some_and(|s| matches!(s, "masked" | "masked-runtime"));
+    let any_masked = state.is_some_and(|s| matches!(s, "masked" | "masked-runtime"))
+        || timer_parsed.is_some_and(|(_, s)| matches!(s, "masked" | "masked-runtime"));
     let note = if problems.is_empty() {
         "agmi.service enabled for boot autostart".to_owned()
     } else if any_masked {
@@ -520,7 +520,7 @@ fn parse_systemd_autostart_full(
     let mut out = json!({
         "checked": true,
         "enabled": enabled,
-        "unit_file_state": state,
+        "unit_file_state": state.unwrap_or("unavailable"),
         "note": note,
     });
     if let Some(t_state) = timer_state {
@@ -803,6 +803,34 @@ mod tests {
             assert_eq!(
                 stopped_timer["dangling_wants_links"],
                 json!(["agmi.service"])
+            );
+            // Missing controller UnitFileState still surfaces active timer and dangling links.
+            let missing_service_ufs = parse_systemd_autostart_full(
+                "ActiveState=inactive\n",
+                Some("ActiveState=active\nUnitFileState=linked\n"),
+                &found,
+            )
+            .unwrap();
+            assert_eq!(missing_service_ufs["enabled"], false);
+            assert_eq!(missing_service_ufs["unit_file_state"], "unavailable");
+            assert_eq!(missing_service_ufs["timer_unit_file_state"], "linked");
+            assert_eq!(
+                missing_service_ufs["dangling_wants_links"],
+                json!(["agmi.service"])
+            );
+            // Inactive masked controller + active linked timer requires unmask before enable.
+            let masked_service = parse_systemd_autostart_full(
+                "ActiveState=inactive\nUnitFileState=masked\n",
+                Some("ActiveState=active\nUnitFileState=linked\n"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(masked_service["enabled"], false);
+            assert!(
+                masked_service["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unmask unit before enabling")
             );
         }
     }

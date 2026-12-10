@@ -2675,16 +2675,19 @@ async fn main() {
                     json!([cli_error::action(None, &["service", "status"], false)]);
             } else if kind == "service" {
                 if data["plan"]["arguments"][1] == "status" {
-                    let needs_enable = ["controller", "health_timer"].iter().any(|field| {
-                        let unit = &data["manager"][*field];
-                        unit["active"] == "active"
-                            && unit["unit_file_state"].as_str().is_some_and(|ufs| {
-                                !matches!(
-                                    ufs,
-                                    "enabled" | "unavailable" | "masked" | "masked-runtime"
-                                )
-                            })
+                    let any_masked = ["controller", "health_timer"].iter().any(|field| {
+                        data["manager"][*field]["unit_file_state"]
+                            .as_str()
+                            .is_some_and(|ufs| matches!(ufs, "masked" | "masked-runtime"))
                     });
+                    let needs_enable = !any_masked
+                        && ["controller", "health_timer"].iter().any(|field| {
+                            let unit = &data["manager"][*field];
+                            unit["active"] == "active"
+                                && unit["unit_file_state"]
+                                    .as_str()
+                                    .is_some_and(|ufs| !matches!(ufs, "enabled" | "unavailable"))
+                        });
                     data["next_actions"] = if needs_enable {
                         json!([cli_error::action(None, &["service", "enable"], false)])
                     } else {
