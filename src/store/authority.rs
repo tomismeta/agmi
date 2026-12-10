@@ -218,6 +218,83 @@ impl WriterInode {
     }
 }
 
+/// Linux `makedev(3)` / `<sys/sysmacros.h>` major/minor decomposition.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const fn linux_dev_major(dev: u64) -> u64 {
+    ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) const fn linux_dev_minor(dev: u64) -> u64 {
+    (dev & 0xff) | ((dev >> 12) & 0xffff_ff00)
+}
+
+/// Pure Linux dynamic block-device major-shift check (e.g. `virtio-blk` `254:0 -> 253:0`).
+/// Rejects identical devices, anonymous filesystems (major 0: btrfs subvolumes, overlay,
+/// NFS, tmpfs), and minor-number changes (partition/volume shifts).
+#[cfg(any(target_os = "linux", test))]
+pub(super) const fn linux_block_major_shift_devs(old_dev: u64, new_dev: u64) -> bool {
+    if old_dev == new_dev {
+        return false;
+    }
+    let old_major = linux_dev_major(old_dev);
+    let new_major = linux_dev_major(new_dev);
+    old_major != 0 && new_major != 0 && linux_dev_minor(old_dev) == linux_dev_minor(new_dev)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DEVICE_SHIFT_OVERRIDE: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestDeviceShiftGuard(Option<(u64, u64)>);
+
+#[cfg(test)]
+impl Drop for TestDeviceShiftGuard {
+    fn drop(&mut self) {
+        TEST_DEVICE_SHIFT_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_test_device_shift(old_dev: u64, new_dev: u64) -> TestDeviceShiftGuard {
+    let prev = TEST_DEVICE_SHIFT_OVERRIDE.with(|cell| cell.replace(Some((old_dev, new_dev))));
+    TestDeviceShiftGuard(prev)
+}
+
+/// Returns true iff `old_dev -> new_dev` is an eligible dynamic block-device major shift
+/// on this platform. Production permits this ONLY on Linux for non-zero major numbers
+/// with matching minor number; non-Linux platforms (e.g. macOS) remain strictly exact.
+pub(super) fn device_shift_permitted(old_dev: u64, new_dev: u64) -> bool {
+    #[cfg(test)]
+    if let Some((allowed_old, allowed_new)) = TEST_DEVICE_SHIFT_OVERRIDE.with(|cell| cell.get()) {
+        return old_dev == allowed_old && new_dev == allowed_new;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_block_major_shift_devs(old_dev, new_dev)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (old_dev, new_dev);
+        false
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn dir_device(path: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    validate_private_dir(path)?;
+    Ok(fs::symlink_metadata(path)?.dev())
+}
+
+#[cfg(not(unix))]
+pub(super) fn dir_device(_path: &Path) -> Result<u64> {
+    bail!("writer authority requires stable operating-system file identities")
+}
+
 impl Binding {
     pub(super) fn validate(&self) -> Result<()> {
         if self.database_id.len() != 32
@@ -241,11 +318,67 @@ impl Binding {
         Ok(())
     }
 
+    /// Verify a uniform Linux dynamic block-device major shift (`D_old -> D_new`) across
+    /// the private lock directory and both anchored files (`.writer` and `.admission`)
+    /// with exact inode matches on both files. Returns `Ok(Some((D_old, D_new)))` only
+    /// when every invariant holds simultaneously; returns `Ok(None)` otherwise.
+    pub(super) fn verified_anchor_device_shift(
+        &self,
+        anchor_path: &Path,
+        live_device: u64,
+    ) -> Result<Option<(u64, u64)>> {
+        let (Some(writer_anchor), Some(admission_anchor)) =
+            (self.writer_inode, self.admission_inode)
+        else {
+            return Ok(None);
+        };
+        let old_device = writer_anchor.device;
+        if admission_anchor.device != old_device
+            || !device_shift_permitted(old_device, live_device)
+        {
+            return Ok(None);
+        }
+        let Some(parent) = anchor_path.parent() else {
+            return Ok(None);
+        };
+        if dir_device(parent)? != live_device {
+            return Ok(None);
+        }
+        let writer_path = anchor_path.with_extension("writer");
+        let admission_path = anchor_path.with_extension("admission");
+        let Ok(writer_meta) = fs::symlink_metadata(&writer_path) else {
+            return Ok(None);
+        };
+        let Ok(admission_meta) = fs::symlink_metadata(&admission_path) else {
+            return Ok(None);
+        };
+        let Ok(live_writer) = WriterInode::from_metadata(&writer_meta) else {
+            return Ok(None);
+        };
+        let Ok(live_admission) = WriterInode::from_metadata(&admission_meta) else {
+            return Ok(None);
+        };
+        if live_writer.device != live_device
+            || live_admission.device != live_device
+            || live_writer.inode != writer_anchor.inode
+            || live_admission.inode != admission_anchor.inode
+        {
+            return Ok(None);
+        }
+        Ok(Some((old_device, live_device)))
+    }
+
     pub(super) fn check_writer(&self, path: &Path, metadata: &fs::Metadata) -> Result<()> {
         let anchor = self.writer_inode.context(
             "writer authority is unanchored; stop all controllers and native work, then explicitly recover adopt",
         )?;
-        if WriterInode::from_metadata(metadata)? != anchor {
+        let live = WriterInode::from_metadata(metadata)?;
+        if live != anchor
+            && !(live.inode == anchor.inode
+                && self
+                    .verified_anchor_device_shift(path, live.device)?
+                    .is_some())
+        {
             bail!(
                 "writer inode differs from immutable account binding; authoritative recovery required"
             );
@@ -258,7 +391,13 @@ impl Binding {
         let anchor = self.admission_inode.context(
             "account admission authority is unanchored; stop all controllers and native work, then explicitly recover adopt",
         )?;
-        if WriterInode::from_metadata(metadata)? != anchor {
+        let live = WriterInode::from_metadata(metadata)?;
+        if live != anchor
+            && !(live.inode == anchor.inode
+                && self
+                    .verified_anchor_device_shift(path, live.device)?
+                    .is_some())
+        {
             bail!(
                 "account admission inode differs from immutable account binding; authoritative recovery required"
             );
@@ -539,6 +678,7 @@ impl AccountLock {
     /// (anchoring authority files without opening or mutating the format-4 SQLite journal).
     pub(crate) fn adopt_authority(config: &Config) -> Result<Option<(Self, Store)>> {
         migration::ensure_no_pending(config)?;
+        Self::refresh_shifted_device_if_needed(config, true, true)?;
         let gate = AccountAdmissionGuard::for_initialization(config, true)?;
         let mut file = Self::open_writer(config, true)?;
         file.try_lock()
@@ -547,6 +687,137 @@ impl AccountLock {
         let store =
             Self::open_bound_store_inner(&mut file, config, &gate, true, true, true, false)?;
         Ok(store.map(|store| (Self(file), store)))
+    }
+
+    /// Stopped-writer pre-step: when a Linux reboot reassigns the root block device's dynamic
+    /// major number (`D_old -> D_new`, identical minor, identical inodes across lock dir,
+    /// `.writer`, `.admission`, and all lane gates), refresh `lane_control.gate_device` first
+    /// (DML-only, preserving `paused` and `control_revision`) and then atomically rewrite
+    /// `.binding` under exclusive locks, then release all guards so the normal strict startup
+    /// path observes exact device matches (and N-1 rollback remains immediately compatible).
+    fn refresh_shifted_device_if_needed(
+        config: &Config,
+        adopt: bool,
+        allow_format4_authority: bool,
+    ) -> Result<()> {
+        let Some(pre_binding) = read_binding(config)? else {
+            return Ok(());
+        };
+        let (Some(w_anchor), Some(a_anchor)) =
+            (pre_binding.writer_inode, pre_binding.admission_inode)
+        else {
+            return Ok(());
+        };
+        if w_anchor.device != a_anchor.device {
+            return Ok(());
+        }
+        let writer_path = lock_path(config, "writer")?;
+        let Ok(writer_meta) = fs::symlink_metadata(&writer_path) else {
+            return Ok(());
+        };
+        let Ok(live_writer) = WriterInode::from_metadata(&writer_meta) else {
+            return Ok(());
+        };
+        if live_writer.device == w_anchor.device
+            || live_writer.inode != w_anchor.inode
+            || !device_shift_permitted(w_anchor.device, live_writer.device)
+            || !config.state_dir.join("state.sqlite3").try_exists()?
+        {
+            return Ok(());
+        }
+
+        // Acquire exclusive guards in canonical lock order: admission -> writer -> lane gates.
+        let gate = AccountAdmissionGuard::acquire(config)?;
+        let writer = lane_control::opened_file(&writer_path, true, false)
+            .context("writer authority missing or unsafe; authoritative recovery required")?;
+        writer
+            .try_lock()
+            .map_err(std::io::Error::from)
+            .context("another runtime already owns this account")?;
+        let admission_path = lock_path(config, "admission")?;
+        let binding_path = lock_path(config, "binding")?;
+        let Some(binding) = read_binding(config)? else {
+            return Ok(());
+        };
+        let writer_meta = writer.metadata()?;
+        let admission_meta = gate.0.metadata()?;
+        let live_writer = WriterInode::from_metadata(&writer_meta)?;
+        let live_admission = WriterInode::from_metadata(&admission_meta)?;
+        if binding.writer_inode == Some(live_writer)
+            && binding.admission_inode == Some(live_admission)
+        {
+            return Ok(());
+        }
+        binding.check_context(config)?;
+        binding.check_writer(&writer_path, &writer_meta)?;
+        binding.check_admission(&admission_path, &admission_meta)?;
+        let marker = writer_marker(&writer)?;
+        if !(marker == WRITER_MARKER || (adopt && marker.is_empty())) {
+            bail!("permanent writer marker missing; explicit stopped adoption required");
+        }
+        let Some((old_dev, new_dev)) =
+            binding.verified_anchor_device_shift(&writer_path, live_writer.device)?
+        else {
+            bail!("writer inode differs from immutable account binding; authoritative recovery required");
+        };
+
+        // Read-only journal verification before any mutation.
+        let (existing, version) = if allow_format4_authority && adopt {
+            Store::read_only_for_adoption(config)?.context("bound journal is missing")?
+        } else {
+            (
+                Store::read_only(config)?.context("bound journal is missing")?,
+                CURRENT_JOURNAL_FORMAT,
+            )
+        };
+        migration::ensure_complete(&existing.db)?;
+        existing.check_config_identity(config)?;
+        let (db_id, db_seq) = existing.database_identity()?;
+        anyhow::ensure!(
+            db_id == binding.database_id && db_seq >= binding.dispatch_sequence,
+            "bound journal identity or dispatch witness mismatch"
+        );
+        let db_file = existing
+            .database_file
+            .as_ref()
+            .context("bound journal metadata missing")?
+            .clone();
+        let needs_lane_refresh = if version == CURRENT_JOURNAL_FORMAT {
+            lane_control::lane_devices_need_refresh(&existing.db, old_dev, new_dev)?
+        } else {
+            false
+        };
+        drop(existing);
+
+        // Step 1: refresh SQLite `lane_control.gate_device` FIRST (crash-recoverable if
+        // interrupted before Step 2's atomic `.binding` rename).
+        if needs_lane_refresh {
+            lane_control::refresh_lane_gate_devices(
+                config,
+                &db_file.0,
+                &db_file.1,
+                &db_id,
+                old_dev,
+                new_dev,
+            )?;
+        }
+
+        // Step 2: atomically refresh `.binding` to the exact same JSON shape on `new_dev`.
+        lane_control::check_opened_path(&admission_path, &gate.0)?;
+        lane_control::check_opened_path(&writer_path, &writer)?;
+        let mut refreshed = binding;
+        refreshed.writer_inode = Some(WriterInode {
+            device: new_dev,
+            inode: live_writer.inode,
+        });
+        refreshed.admission_inode = Some(WriterInode {
+            device: new_dev,
+            inode: live_admission.inode,
+        });
+        write_binding(&binding_path, &refreshed)?;
+        drop(writer);
+        drop(gate);
+        Ok(())
     }
 
     pub(super) fn open_writer(config: &Config, adopt: bool) -> Result<File> {
@@ -567,6 +838,7 @@ impl AccountLock {
 
     pub(super) fn acquire_with_migration(config: &Config, adopt: bool) -> Result<(Self, Store)> {
         migration::ensure_no_pending(config)?;
+        Self::refresh_shifted_device_if_needed(config, adopt, false)?;
         let gate = AccountAdmissionGuard::for_initialization(config, adopt)?;
         let mut file = Self::open_writer(config, adopt)?;
         file.try_lock()

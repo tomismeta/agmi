@@ -533,6 +533,13 @@ pub fn compact_diagnostics(data: &mut Value) {
             &mut truncated,
         );
     }
+    if source["service_autostart"].is_object() {
+        out["service_autostart"] = fields(
+            &source["service_autostart"],
+            &["checked", "enabled", "unit_file_state", "note"],
+            &mut truncated,
+        );
+    }
     if let Some(storms) = source["prelaunch_storms"]
         .as_array()
         .filter(|rows| !rows.is_empty())

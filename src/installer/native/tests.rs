@@ -8,6 +8,7 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         Some("loaded"),
         Some("active"),
         Some("running"),
+        Some("enabled"),
         Some("123"),
         None,
         None,
@@ -16,6 +17,7 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
     assert_eq!(entry["load"], "loaded");
     assert_eq!(entry["active"], "active");
     assert_eq!(entry["substate"], "running");
+    assert_eq!(entry["unit_file_state"], "enabled");
     assert_eq!(entry["pid"], 123);
     assert!(entry.get("result").is_none());
     assert!(entry["error"].is_null());
@@ -25,10 +27,12 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         Some("loaded"),
         Some("active"),
         Some("running"),
+        Some("static"),
         Some("7"),
         Some((Some("success"), Some("0"))),
         None,
     );
+    assert_eq!(probe["unit_file_state"], "static");
     assert_eq!(probe["result"], "success");
     assert_eq!(probe["exit_code"], 0);
 
@@ -38,6 +42,7 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         Some("loaded\ninjected"),
         Some("ACTIVE"),
         Some(&"x".repeat(200)),
+        Some("enabled\ninjected"),
         Some("0"),
         Some((Some("weird;`rm -rf /`"), Some("99999999999"))),
         None,
@@ -45,6 +50,7 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
     assert_eq!(hostile["load"], "unavailable");
     assert_eq!(hostile["active"], "unavailable");
     assert_eq!(hostile["substate"], "unavailable");
+    assert_eq!(hostile["unit_file_state"], "unavailable");
     assert!(hostile["pid"].is_null());
     assert_eq!(hostile["result"], "unknown");
     assert!(hostile["exit_code"].is_null());
@@ -56,21 +62,25 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
         None,
         None,
         None,
+        None,
         Some("client_error"),
     );
     assert_eq!(missing["error"], "client_error");
     assert_eq!(missing["load"], "unavailable");
+    assert_eq!(missing["unit_file_state"], "unavailable");
 
     let absent = manager_unit_entry(
         "agmi-health.timer",
         Some("not-found"),
         None,
         None,
+        Some("linked"),
         None,
         None,
         Some("unavailable"),
     );
     assert_eq!(absent["load"], "not-found");
+    assert_eq!(absent["unit_file_state"], "linked");
     assert_eq!(absent["error"], "unavailable");
 }
 

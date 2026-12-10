@@ -517,9 +517,9 @@ impl Installation {
         // One manager reply per unit; do not join properties sampled
         // across different invocations of the same service.
         let properties = if probe {
-            "--property=LoadState,ActiveState,SubState,MainPID,Result,ExecMainStatus"
+            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,Result,ExecMainStatus"
         } else {
-            "--property=LoadState,ActiveState,SubState,MainPID"
+            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID"
         };
         let output = self.systemctl(&["show", unit, properties], true);
         let text = output.as_ref().ok().and_then(|output| {
@@ -557,6 +557,7 @@ impl Installation {
             load,
             active,
             substate,
+            field("UnitFileState"),
             field("MainPID"),
             result,
             error,
@@ -1339,6 +1340,7 @@ impl Installation {
                     unit,
                     "--property=Description",
                     "--property=LoadState",
+                    "--property=UnitFileState",
                     "--property=ActiveState",
                     "--property=SubState",
                     "--property=MainPID",
@@ -1751,7 +1753,7 @@ pub(super) fn verified_user_dbus_env_at(
     Some((runtime_dir, canonical_bus))
 }
 
-pub(super) fn apply_verified_user_dbus_env(command: &mut Command) {
+pub(crate) fn apply_verified_user_dbus_env(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         let xdg_env = std::env::var_os("XDG_RUNTIME_DIR");

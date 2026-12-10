@@ -247,10 +247,16 @@ impl LaneAdmissionGuard {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .context(LaneControlError::MissingState)?;
-        ensure!(
-            expected == inode(&self.file.metadata()?)?,
-            LaneControlError::Continuity
-        );
+        let live = inode(&self.file.metadata()?)?;
+        if expected != live {
+            let shift_ok = expected.1 == live.1
+                && u64::try_from(expected.0)
+                    .ok()
+                    .zip(u64::try_from(live.0).ok())
+                    .is_some_and(|(old_dev, new_dev)| device_shift_permitted(old_dev, new_dev));
+            ensure!(shift_ok, LaneControlError::Continuity);
+            validate_required_lane_state(db)?;
+        }
         Ok(())
     }
 }
@@ -411,6 +417,7 @@ pub(super) fn validate_required_lane_state(db: &Connection) -> Result<()> {
     let address = identity["address"]
         .as_str()
         .context(LaneControlError::Continuity)?;
+    let mut lane_checks = Vec::with_capacity(LaneId::COUNT);
     for lane in LaneId::ALL {
         let (paused, revision, device, node, served): (i64, i64, i64, i64, i64) = db
             .query_row(
@@ -426,11 +433,150 @@ pub(super) fn validate_required_lane_state(db: &Connection) -> Result<()> {
         );
         let path = account_lock_path(chain, address, &format!("lane-{id}-{}", lane.as_str()))?;
         let file = opened_file(&path, false, false).context(LaneControlError::MissingState)?;
-        ensure!(
-            (device, node) == inode(&file.metadata()?)?,
-            LaneControlError::Continuity
-        );
+        let (live_dev, live_node) = inode(&file.metadata()?)?;
+        lane_checks.push((path, device, node, live_dev, live_node));
     }
+    if lane_checks
+        .iter()
+        .all(|(_, device, node, live_dev, live_node)| (device, node) == (live_dev, live_node))
+    {
+        return Ok(());
+    }
+    // Uniform Linux dynamic block-device major shift fallback: every lane gate must match
+    // its stored inode, share one uniform `D_old` across all lanes, share one uniform `D_new`
+    // with the private lock directory, and match the exact same `D_old -> D_new` shift in
+    // `.binding` + `.writer` + `.admission`.
+    let Some((first_path, first_old, _, first_live, _)) = lane_checks.first() else {
+        return Err(LaneControlError::MissingState.into());
+    };
+    let old_dev = u64::try_from(*first_old).map_err(|_| LaneControlError::Continuity)?;
+    let new_dev = u64::try_from(*first_live).map_err(|_| LaneControlError::Continuity)?;
+    ensure!(
+        device_shift_permitted(old_dev, new_dev)
+            && lane_checks.iter().all(|(_, dev, node, live_dev, live_node)| {
+                *dev == *first_old && *live_dev == *first_live && *node == *live_node
+            }),
+        LaneControlError::Continuity
+    );
+    let parent = first_path.parent().context(LaneControlError::Continuity)?;
+    ensure!(dir_device(parent)? == new_dev, LaneControlError::Continuity);
+    let binding_path = account_lock_path(chain, address, "binding")?;
+    let binding =
+        read_account_binding(&binding_path)?.context(LaneControlError::Continuity)?;
+    ensure!(
+        binding.database_id == id && binding.identity == digest(&raw),
+        LaneControlError::Continuity
+    );
+    let writer_path = account_lock_path(chain, address, "writer")?;
+    ensure!(
+        binding.verified_anchor_device_shift(&writer_path, new_dev)? == Some((old_dev, new_dev)),
+        LaneControlError::Continuity
+    );
+    Ok(())
+}
+
+pub(super) fn lane_devices_need_refresh(
+    db: &Connection,
+    old_dev: u64,
+    new_dev: u64,
+) -> Result<bool> {
+    let old_i64 = i64::try_from(old_dev).map_err(|_| LaneControlError::Continuity)?;
+    let new_i64 = i64::try_from(new_dev).map_err(|_| LaneControlError::Continuity)?;
+    let mut devices = Vec::with_capacity(LaneId::COUNT);
+    for lane in LaneId::ALL {
+        let dev: i64 = db
+            .query_row(
+                "SELECT gate_device FROM lane_control WHERE lane=?1",
+                [lane.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_busy_or_missing)?;
+        devices.push(dev);
+    }
+    if devices.iter().all(|&d| d == new_i64) {
+        // Crash-recovery half-written state: lane_control already refreshed to `new_dev`,
+        // only `.binding` still needs its atomic rename.
+        Ok(false)
+    } else if devices.iter().all(|&d| d == old_i64) {
+        Ok(true)
+    } else {
+        Err(LaneControlError::Continuity.into())
+    }
+}
+
+pub(super) fn refresh_lane_gate_devices(
+    config: &Config,
+    database_path: &Path,
+    expected_database: &fs::Metadata,
+    database_id: &str,
+    old_dev: u64,
+    new_dev: u64,
+) -> Result<()> {
+    ensure!(
+        device_shift_permitted(old_dev, new_dev),
+        LaneControlError::Continuity
+    );
+    let old_i64 = i64::try_from(old_dev).map_err(|_| LaneControlError::Continuity)?;
+    let new_i64 = i64::try_from(new_dev).map_err(|_| LaneControlError::Continuity)?;
+    // Acquire all lane gates BEFORE opening the SQLite IMMEDIATE transaction.
+    let mut gates = Vec::with_capacity(LaneId::COUNT);
+    for lane in LaneId::ALL {
+        let gate = LaneAdmissionGuard::lock(config, database_id, lane, false, None)?;
+        let (live_dev, live_ino) = inode(&gate.file.metadata()?)?;
+        ensure!(live_dev == new_i64, LaneControlError::Continuity);
+        gates.push((gate, live_ino));
+    }
+    let parent = gates[0]
+        .0
+        .path
+        .parent()
+        .context(LaneControlError::Continuity)?;
+    ensure!(dir_device(parent)? == new_dev, LaneControlError::Continuity);
+
+    let mut db = {
+        let _opening = DATABASE_OPEN
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database opening lock poisoned"))?;
+        Connection::open_with_flags(
+            database_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sqlite_busy)?
+    };
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(map_sqlite_busy)?;
+    check_file_identity(database_path, expected_database)?;
+    check_sqlite_has_moved(&db).context(LaneControlError::Continuity)?;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+        .map_err(map_sqlite_busy)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sqlite_busy)?;
+    migration::ensure_complete(&tx)?;
+    let (stored_id, stored_identity): (String, String) = tx.query_row(
+        "SELECT a.database_id,c.identity FROM authority a,control c WHERE a.singleton=1 AND c.singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(
+        stored_id == database_id && stored_identity == identity(config)?,
+        LaneControlError::Continuity
+    );
+    for (gate, live_ino) in &gates {
+        check_opened_path(&gate.path, &gate.file)?;
+        let affected = tx.execute(
+            "UPDATE lane_control SET gate_device=?1 WHERE lane=?2 AND gate_device=?3 AND gate_inode=?4",
+            params![new_i64, gate.lane.as_str(), old_i64, *live_ino],
+        )?;
+        ensure!(affected == 1, LaneControlError::Continuity);
+    }
+    check_file_identity(database_path, expected_database)?;
+    check_sqlite_has_moved(&tx).context(LaneControlError::Continuity)?;
+    tx.commit().map_err(map_sqlite_busy)?;
+    drop(db);
+    drop(gates);
     Ok(())
 }
 

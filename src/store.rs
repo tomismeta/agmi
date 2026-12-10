@@ -23,9 +23,13 @@ pub(crate) use authority::{
 static DATABASE_OPEN: Mutex<()> = Mutex::new(());
 use authority::{
     Binding, WRITER_MARKER, WriterInode, account_lock_path, binding_at, check_sqlite_has_moved,
-    lock_path, prepare_database, private_dir, private_file, read_account_binding, read_binding,
-    read_private_bytes, validate_private_dir, validate_private_file, write_binding,
-    write_binding_bytes, writer_marker,
+    device_shift_permitted, dir_device, lock_path, prepare_database, private_dir, private_file,
+    read_account_binding, read_binding, read_private_bytes, validate_private_dir,
+    validate_private_file, write_binding, write_binding_bytes, writer_marker,
+};
+#[cfg(test)]
+use authority::{
+    linux_block_major_shift_devs, linux_dev_major, linux_dev_minor, with_test_device_shift,
 };
 pub(crate) use events::{EventCursorError, JournalEvent};
 pub use recovery::{

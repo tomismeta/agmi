@@ -268,6 +268,9 @@ pub fn check(path: &Path, repair: bool) -> Value {
     if let Some(linger) = check_systemd_linger() {
         report["linger"] = linger;
     }
+    if let Some(autostart) = check_systemd_autostart() {
+        report["service_autostart"] = autostart;
+    }
     report
 }
 
@@ -423,6 +426,72 @@ fn check_systemd_linger() -> Option<Value> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_systemd_autostart(stdout: &str) -> Option<Value> {
+    let mut active: Option<&str> = None;
+    let mut unit_file_state: Option<&str> = None;
+    for line in stdout.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        match key {
+            "ActiveState" => active = Some(val),
+            "UnitFileState" => unit_file_state = Some(val),
+            _ => {}
+        }
+    }
+    if active != Some("active") {
+        return None;
+    }
+    let state = match unit_file_state {
+        Some(
+            s @ ("enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "disabled"
+            | "static" | "masked" | "masked-runtime" | "indirect" | "generated" | "transient"
+            | "alias" | "bad"),
+        ) => s,
+        _ => return None,
+    };
+    let enabled = matches!(state, "enabled" | "enabled-runtime");
+    Some(json!({
+        "checked": true,
+        "enabled": enabled,
+        "unit_file_state": state,
+        "note": if enabled {
+            "agmi.service enabled for boot autostart".to_owned()
+        } else {
+            format!(
+                "agmi.service is active but UnitFileState is '{state}'; it will not auto-start after reboot (run `agmi service enable`)"
+            )
+        },
+    }))
+}
+
+fn check_systemd_autostart() -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        use std::time::Duration;
+
+        let mut cmd = Command::new("systemctl");
+        cmd.args([
+            "--user",
+            "show",
+            "agmi.service",
+            "--no-pager",
+            "--property=ActiveState,UnitFileState",
+        ]);
+        crate::installer::apply_verified_user_dbus_env(&mut cmd);
+        let buf = capture_command_stdout_bounded(cmd, Duration::from_secs(3), 16 * 1024)?;
+        let text = std::str::from_utf8(&buf).ok()?;
+        parse_systemd_autostart(text)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +638,21 @@ mod tests {
             "continuous stdout flood must not postpone bounded deadline (elapsed={:?})",
             started_flood.elapsed()
         );
+    }
+
+    #[test]
+    fn parse_systemd_autostart_detects_active_unenabled_units() {
+        let linked = parse_systemd_autostart("ActiveState=active\nUnitFileState=linked\n").unwrap();
+        assert_eq!(linked["checked"], true);
+        assert_eq!(linked["enabled"], false);
+        assert_eq!(linked["unit_file_state"], "linked");
+        assert!(linked["note"].as_str().unwrap().contains("agmi service enable"));
+
+        let enabled = parse_systemd_autostart("ActiveState=active\nUnitFileState=enabled\n").unwrap();
+        assert_eq!(enabled["enabled"], true);
+        assert_eq!(enabled["unit_file_state"], "enabled");
+
+        assert!(parse_systemd_autostart("ActiveState=inactive\nUnitFileState=linked\n").is_none());
+        assert!(parse_systemd_autostart("ActiveState=active\nUnitFileState=weird;rm\n").is_none());
     }
 }

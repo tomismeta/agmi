@@ -342,15 +342,36 @@ pub(super) fn sanitize_exit(value: Option<&str>) -> Value {
         .map_or(Value::Null, |code| json!(code))
 }
 
+pub(super) fn sanitize_unit_file_state(value: Option<&str>) -> &'static str {
+    match value {
+        Some("enabled") => "enabled",
+        Some("enabled-runtime") => "enabled-runtime",
+        Some("linked") => "linked",
+        Some("linked-runtime") => "linked-runtime",
+        Some("alias") => "alias",
+        Some("masked") => "masked",
+        Some("masked-runtime") => "masked-runtime",
+        Some("static") => "static",
+        Some("disabled") => "disabled",
+        Some("indirect") => "indirect",
+        Some("generated") => "generated",
+        Some("transient") => "transient",
+        Some("bad") => "bad",
+        _ => "unavailable",
+    }
+}
+
 /// One typed unit entry from already-fetched property strings. Pure and
 /// bounded for tests; the caller reports fetch failures via `error`.
 /// `probe` carries the health-probe result/exit properties; other units
 /// omit them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn manager_unit_entry(
     unit: &'static str,
     load: Option<&str>,
     active: Option<&str>,
     substate: Option<&str>,
+    unit_file_state: Option<&str>,
     pid: Option<&str>,
     probe: Option<(Option<&str>, Option<&str>)>,
     error: Option<&'static str>,
@@ -368,6 +389,10 @@ pub(super) fn manager_unit_entry(
     entry.insert(
         "substate".into(),
         Value::String(sanitize_substate(substate)),
+    );
+    entry.insert(
+        "unit_file_state".into(),
+        Value::String(sanitize_unit_file_state(unit_file_state).to_owned()),
     );
     entry.insert(
         "pid".into(),

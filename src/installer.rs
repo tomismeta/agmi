@@ -342,5 +342,8 @@ pub(crate) fn releases_prune(keep: usize, dry_run: bool) -> Result<Value> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use native::apply_verified_user_dbus_env;
+
 #[cfg(unix)]
 mod native;

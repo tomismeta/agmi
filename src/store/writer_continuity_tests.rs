@@ -240,3 +240,219 @@ fn present_null_or_partial_writer_metadata_is_not_legacy_absence() {
         assert!(AccountLock::adopt(config).is_err());
     }
 }
+
+#[cfg(unix)]
+fn rewrite_stored_devices(
+    config: &Config,
+    writer_dev: u64,
+    admission_dev: u64,
+    lane_devs: [u64; 3],
+) {
+    let binding_path = lock_path(config, "binding").unwrap();
+    let mut binding = read_binding(config).unwrap().unwrap();
+    binding.writer_inode.as_mut().unwrap().device = writer_dev;
+    binding.admission_inode.as_mut().unwrap().device = admission_dev;
+    write_binding(&binding_path, &binding).unwrap();
+
+    let db = Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    for (lane, dev) in LaneId::ALL.into_iter().zip(lane_devs) {
+        db.execute(
+            "UPDATE lane_control SET gate_device=?1 WHERE lane=?2",
+            params![i64::try_from(dev).unwrap(), lane.as_str()],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn linux_block_major_shift_predicate_enforces_nonzero_major_and_matching_minor() {
+    // Exact 2026-12-10 exe.xyz virtio-blk reboot shift: 254:0 (65024) -> 253:0 (64768).
+    assert_eq!(linux_dev_major(65024), 254);
+    assert_eq!(linux_dev_minor(65024), 0);
+    assert_eq!(linux_dev_major(64768), 253);
+    assert_eq!(linux_dev_minor(64768), 0);
+    assert!(linux_block_major_shift_devs(65024, 64768));
+    assert!(linux_block_major_shift_devs(64768, 65024));
+
+    // Non-zero minor preserved across major shift (e.g. 254:1 -> 253:1).
+    assert!(linux_block_major_shift_devs(65025, 64769));
+    // Identical device is not a shift.
+    assert!(!linux_block_major_shift_devs(65024, 65024));
+    // Minor mismatch (partition/volume change) rejected.
+    assert!(!linux_block_major_shift_devs(65024, 64769));
+    // Major 0 (anonymous fs: btrfs subvolume, overlayfs, tmpfs, NFS) rejected on either side.
+    assert!(!linux_block_major_shift_devs(50, 64768 | 50));
+    assert!(!linux_block_major_shift_devs(65024 | 50, 50));
+    assert!(!linux_block_major_shift_devs(42, 43));
+
+    #[cfg(target_os = "linux")]
+    for dev in [0u64, 42, 2049, 64768, 65024, 65025, 0x0001_0020_0030_0405] {
+        assert_eq!(linux_dev_major(dev), u64::from(libc::major(dev as libc::dev_t)));
+        assert_eq!(linux_dev_minor(dev), u64::from(libc::minor(dev as libc::dev_t)));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        !device_shift_permitted(65024, 64768),
+        "non-Linux hosts must never allow device-number shifts"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn uniform_device_shift_allows_readonly_and_lane_control_then_refreshes_on_writer_acquire() {
+    let fixture = Fixture::new();
+    let config = &fixture.config;
+    drop(AccountLock::acquire(config).unwrap());
+
+    let orig_binding = read_binding(config).unwrap().unwrap();
+    let live_dev = orig_binding.writer_inode.unwrap().device;
+    let fake_old_dev = live_dev ^ 0x0100;
+    assert_ne!(fake_old_dev, live_dev);
+    rewrite_stored_devices(
+        config,
+        fake_old_dev,
+        fake_old_dev,
+        [fake_old_dev; 3],
+    );
+
+    // Without an eligible shift, ordinary opens fail closed.
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(Store::read_only(config).is_err());
+        assert!(AccountLock::acquire(config).is_err());
+    }
+
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+
+        // Read-only opens, stopped checks, and lane control accept the uniform shift
+        // WITHOUT mutating `.binding` or `lane_control.gate_device`.
+        let ro = Store::read_only(config).unwrap().unwrap();
+        assert_eq!(ro.writer_authority_status().unwrap()["state"], "anchored");
+        drop(ro);
+
+        let stopped_lock = AccountLock::stopped(config).unwrap();
+        drop(stopped_lock);
+
+        let status = lane_control_status(config, LaneId::Answer).unwrap();
+        let token = status["desired"]["control_token"].as_str().unwrap().to_owned();
+        let paused = set_lane_paused(
+            config,
+            LaneId::Answer,
+            true,
+            &token,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(paused["desired"]["paused"], true);
+        let rev_after_pause = paused["desired"]["control_revision"].as_i64().unwrap();
+        assert_eq!(rev_after_pause, 1);
+
+        // Read-only and lane pause must NOT have mutated stored devices.
+        assert_eq!(
+            read_binding(config).unwrap().unwrap().writer_inode.unwrap().device,
+            fake_old_dev
+        );
+
+        // Exclusive writer acquire refreshes BOTH `lane_control` and `.binding` to `live_dev`
+        // without changing `paused` or `control_revision`, and strict post-checks pass.
+        let (owner, store) = AccountLock::acquire(config).unwrap();
+        store.continuity().unwrap();
+        let snap = store.lane_control(LaneId::Answer).unwrap();
+        assert!(snap.paused);
+        assert_eq!(snap.control_revision, rev_after_pause);
+        drop(store);
+        drop(owner);
+    }
+
+    // Override dropped: strict exact-device checks now pass everywhere (N-1 rollback safe).
+    let refreshed = read_binding(config).unwrap().unwrap();
+    assert_eq!(refreshed.writer_inode, orig_binding.writer_inode);
+    assert_eq!(refreshed.admission_inode, orig_binding.admission_inode);
+    let ro = Store::read_only(config).unwrap().unwrap();
+    assert_eq!(ro.writer_authority_status().unwrap()["state"], "anchored");
+    drop(ro);
+    drop(AccountLock::acquire(config).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_mismatches() {
+    let fixture = Fixture::new();
+    let config = &fixture.config;
+    drop(AccountLock::acquire(config).unwrap());
+
+    let orig_binding = read_binding(config).unwrap().unwrap();
+    let live_dev = orig_binding.writer_inode.unwrap().device;
+    let fake_old_dev = live_dev ^ 0x0100;
+
+    // 1. Half-written crash state: SQLite `lane_control` already on `live_dev`, `.binding` still
+    //    on `fake_old_dev` (simulated crash between Step 1 and Step 2). Must recover cleanly.
+    rewrite_stored_devices(config, fake_old_dev, fake_old_dev, [live_dev; 3]);
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        assert!(Store::read_only(config).is_ok());
+        drop(AccountLock::acquire(config).unwrap());
+    }
+    assert_eq!(
+        read_binding(config).unwrap().unwrap().writer_inode.unwrap().device,
+        live_dev
+    );
+
+    // 2. Reverse half-state (`.binding` on `live_dev`, `lane_control` on `fake_old_dev`) is NEVER
+    //    produced by our write order and MUST fail closed.
+    rewrite_stored_devices(config, live_dev, live_dev, [fake_old_dev; 3]);
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        assert!(Store::read_only(config).is_err());
+        assert!(AccountLock::acquire(config).is_err());
+    }
+
+    // 3. Non-uniform `.binding` anchors (writer on old, admission on live) MUST fail closed.
+    rewrite_stored_devices(config, fake_old_dev, live_dev, [fake_old_dev; 3]);
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        assert!(Store::read_only(config).is_err());
+        assert!(AccountLock::acquire(config).is_err());
+    }
+
+    // 4. Non-uniform `lane_control` (2 lanes old, 1 lane live) MUST fail closed.
+    rewrite_stored_devices(
+        config,
+        fake_old_dev,
+        fake_old_dev,
+        [fake_old_dev, fake_old_dev, live_dev],
+    );
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        assert!(Store::read_only(config).is_err());
+        assert!(AccountLock::acquire(config).is_err());
+    }
+
+    // 5. Uniform shift with ANY inode mismatch MUST fail closed.
+    rewrite_stored_devices(config, fake_old_dev, fake_old_dev, [fake_old_dev; 3]);
+    let mut bad_ino = read_binding(config).unwrap().unwrap();
+    bad_ino.writer_inode.as_mut().unwrap().inode += 1;
+    write_binding(&lock_path(config, "binding").unwrap(), &bad_ino).unwrap();
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        assert!(Store::read_only(config).is_err());
+        assert!(AccountLock::acquire(config).is_err());
+    }
+
+    // 6. `AccountLock::adopt` on shifted state refreshes BOTH `lane_control` and `.binding`.
+    rewrite_stored_devices(config, fake_old_dev, fake_old_dev, [fake_old_dev; 3]);
+    {
+        let mut restore = read_binding(config).unwrap().unwrap();
+        restore.writer_inode.as_mut().unwrap().inode = orig_binding.writer_inode.unwrap().inode;
+        write_binding(&lock_path(config, "binding").unwrap(), &restore).unwrap();
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        drop(AccountLock::adopt(config).unwrap());
+    }
+    assert_eq!(
+        read_binding(config).unwrap().unwrap().writer_inode.unwrap().device,
+        live_dev
+    );
+    drop(Store::read_only(config).unwrap().unwrap());
+}

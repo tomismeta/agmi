@@ -488,6 +488,19 @@ fn render_doctor(out: &mut String, data: &Value, ui: &Ui) {
             let _ = writeln!(out, "Linger: {}", ui.ok("enabled"));
         }
     }
+    if data["service_autostart"]["checked"] == true {
+        let ufs = data["service_autostart"]["unit_file_state"]
+            .as_str()
+            .unwrap_or("unknown");
+        if data["service_autostart"]["enabled"] == false {
+            let note = data["service_autostart"]["note"]
+                .as_str()
+                .unwrap_or("agmi.service not enabled for boot; run `agmi service enable`");
+            let _ = writeln!(out, "Autostart: {} — {note}", ui.warn(ufs));
+        } else if data["service_autostart"]["enabled"] == true {
+            let _ = writeln!(out, "Autostart: {}", ui.ok(ufs));
+        }
+    }
     if let Some(storms) = data["prelaunch_storms"]
         .as_array()
         .filter(|rows| !rows.is_empty())
@@ -2130,6 +2143,18 @@ fn render_install_or_service(out: &mut String, kind: &str, data: &Value, _ui: &U
                 unit["active"].as_str().unwrap_or("unavailable"),
                 unit["substate"].as_str().unwrap_or("unavailable")
             );
+            if let Some(ufs) = unit["unit_file_state"]
+                .as_str()
+                .filter(|state| *state != "unavailable")
+            {
+                let _ = write!(out, "; unit_file_state {ufs}");
+                if matches!(field, "controller" | "health_timer")
+                    && unit["active"].as_str() == Some("active")
+                    && !matches!(ufs, "enabled" | "enabled-runtime")
+                {
+                    let _ = write!(out, " (not enabled for boot; run `agmi service enable`)");
+                }
+            }
             if let Some(pid) = unit["pid"].as_u64() {
                 let _ = write!(out, "; PID {pid}");
             }
