@@ -3445,6 +3445,37 @@ fn delegated_installer_interruption_reobserves_selection_and_units() -> Result<(
     assert_eq!(unavail["manager"]["health_timer"]["error"], "client_error");
     fs::remove_file(&ctl_fail)?;
 
+    let _ = fs::remove_file(inst.root.join("current"));
+    symlink(Path::new(&old_id), inst.root.join("current"))?;
+    let drain_after_switch = temporary.path.join("drain-after-switch-agmi");
+    let drain_script = format!(
+        "#!/bin/sh\n\
+        if [ \"$1\" = build-info ] && [ \"$2\" = --installer-capabilities ]; then\n\
+          printf 'bound_dispute_fence=1\\n'\n\
+          exit 0\n\
+        fi\n\
+        rm -f {}\n\
+        ln -s \"r-$6\" {}\n\
+        printf '{{\"schema\":\"agmi.cli.v1\",\"ok\":false,\"type\":\"error\",\"error\":{{\"code\":\"update_drain_check_unavailable\",\"message\":\"drain unavailable\"}}}}\\n' >&2\n\
+        exit 1\n",
+        quoted(&inst.root.join("current")),
+        quoted(&inst.root.join("current")),
+    );
+    write_owned_file(
+        &mut scripts,
+        &drain_after_switch,
+        drain_script.as_bytes(),
+        0o700,
+    )?;
+    let drain_err = inst.delegate(&drain_after_switch, &request).unwrap_err();
+    let drain_ev = &drain_err
+        .downcast_ref::<InstallerError>()
+        .expect("cutover before drain_check_unavailable must re-observe manager")
+        .evidence;
+    assert_eq!(drain_ev["manager"]["installed_release"], new_id);
+    assert_eq!(drain_ev["manager"]["controller"]["active"], "active");
+    assert_eq!(drain_ev["manager"]["health_timer"]["active"], "inactive");
+
     let unfenced = temporary.path.join("unfenced-agmi");
     write_owned_file(&mut scripts, &unfenced, b"#!/bin/sh\nexit 1\n", 0o700)?;
     let pre_err = inst.delegate(&unfenced, &request).unwrap_err();

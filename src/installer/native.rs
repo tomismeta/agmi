@@ -1504,20 +1504,29 @@ impl Installation {
     }
 
     fn delegate(&mut self, binary: &Path, request: &Request<'_>) -> Result<Value> {
+        let prior_selection = fs::read_link(self.root.join("current"))
+            .ok()
+            .and_then(|p| p.to_str().filter(|id| valid_id(id)).map(str::to_owned));
         let mut started = false;
         match incoming(binary, request, &mut started) {
             Ok(delegated) => Ok(delegated),
             Err(error) => {
+                if !started {
+                    return Err(error);
+                }
+                let manager = self.manager_snapshot();
+                self.manager = manager.clone();
                 if let Some(le) = error.downcast_ref::<crate::lifecycle::LifecycleError>()
                     && matches!(
                         le.code,
                         "update_deferred_active_answerloop" | "update_drain_check_unavailable"
                     )
                 {
-                    return Err(error);
-                }
-                if !started {
-                    return Err(error);
+                    let selection_unchanged =
+                        manager["installed_release"].as_str().map(str::to_owned) == prior_selection;
+                    if selection_unchanged {
+                        return Err(error);
+                    }
                 }
                 let mut evidence = error
                     .downcast_ref::<InstallerError>()
@@ -1526,9 +1535,7 @@ impl Installation {
                 if CANCELLED.load(Ordering::Relaxed) != 0 && evidence["failure_code"] == "unknown" {
                     evidence["failure_code"] = json!("interrupted");
                 }
-                let manager = self.manager_snapshot();
-                evidence["manager"] = manager.clone();
-                self.manager = manager;
+                evidence["manager"] = manager;
                 Err(InstallerError { evidence }.into())
             }
         }

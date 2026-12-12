@@ -1542,17 +1542,15 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_sim_refused}"
     );
 
-    // 7. Wave 2 OX: compact human `reads` (with `--all` override), `epoch` mode + hint,
-    //    `logs` inline `#<op_id>`, and `recover triage` actionable vs retained headline.
     let wave2_ui = ui::Ui::fixed(1_700_000_000);
     let reads_data = json!({
         "reads_truncated": false,
         "reads": [
             {"owner": "account", "purpose": "identity", "state": "idle", "status": 200, "failures": 0, "last_success_at": 1_699_999_990},
-            {"owner": "answer", "purpose": "job", "operation_id": 101, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 800, "next_at": 1_700_050_000},
-            {"owner": "answer", "purpose": "job", "operation_id": 102, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 120, "next_at": 1_700_040_000},
-            {"owner": "mine", "purpose": "job", "operation_id": 103, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_060_000},
-            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 502, "failures": 3, "failure_category": "server_error", "next_at": 1_700_000_900}
+            {"owner": "answer", "purpose": "job", "operation_id": 101, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 800, "next_at": 1_700_050_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 102, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 120, "next_at": 1_700_040_000},
+            {"owner": "mine", "purpose": "job", "operation_id": 103, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_060_000},
+            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "binding_revision": 1, "dependency": "background_remote_work", "confirmed_finality": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 502, "failures": 3, "failure_category": "server_error", "next_at": 1_700_000_900}
         ]
     });
     let compact_reads = render_human("reads", &reads_data, &wave2_ui);
@@ -1688,10 +1686,10 @@ fn dirty_state_operator_ux_contracts() {
         "reads_truncated": false,
         "reads": [
             {"owner": "account", "purpose": "identity", "state": "idle", "status": 200, "failures": 0, "last_success_at": 1_699_999_990},
-            {"owner": "answer", "purpose": "job", "operation_id": 201, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 500, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
-            {"owner": "judge", "purpose": "job", "operation_id": 202, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 400, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
-            {"owner": "judge", "purpose": "job", "operation_id": 203, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 300, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
-            {"owner": "mine", "purpose": "job", "operation_id": 204, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 200, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"}
+            {"owner": "answer", "purpose": "job", "operation_id": 201, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 500, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "judge", "purpose": "job", "operation_id": 202, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 400, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "judge", "purpose": "job", "operation_id": 203, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 300, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "mine", "purpose": "job", "operation_id": 204, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 200, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"}
         ]
     });
     let rendered_retired_reads = render_human("reads", &retired_reads, &wave2_ui);
@@ -1863,10 +1861,10 @@ fn dirty_state_operator_ux_contracts() {
             "reads": [
                 {"owner": "judge", "purpose": "assignment", "resource": "130a0e1bcabbca4b5e7150aedd8c12ab", "state": "idle", "last_success_at": 1_796_393_400},
                 {"owner": "judge", "purpose": "assignment", "resource": "9c265d28a96cf70cee8f9b97d90166c0", "state": "idle", "last_success_at": 1_796_393_400},
-                {"owner": "answer", "purpose": "job", "operation_id": 165, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 1563, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
-                {"owner": "answer", "purpose": "job", "operation_id": 166, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 1200, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
-                {"owner": "judge", "purpose": "job", "operation_id": 200, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 7, "cadence_reason": "historical_missing_binding", "effective_next_at": 1_796_480_000, "decay_cadence_seconds": 86400, "next_at": 1_796_393_500},
-                {"owner": "judge", "purpose": "receipt", "operation_id": 201, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 200, "failures": 0, "next_at": 1_796_394_000}
+                {"owner": "answer", "purpose": "job", "operation_id": 165, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 1563, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
+                {"owner": "answer", "purpose": "job", "operation_id": 166, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 1200, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
+                {"owner": "judge", "purpose": "job", "operation_id": 200, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 7, "cadence_reason": "historical_missing_binding", "effective_next_at": 1_796_480_000, "decay_cadence_seconds": 86400, "next_at": 1_796_393_500},
+                {"owner": "judge", "purpose": "receipt", "operation_id": 201, "binding_revision": 1, "dependency": "background_remote_work", "confirmed_finality": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 200, "failures": 0, "next_at": 1_796_394_000}
             ],
             "reads_truncated": false
         }),
@@ -1959,10 +1957,11 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
         "reads": [
             {"owner": "answer", "purpose": "job", "operation_id": 500, "binding_revision": 2, "dependency": "current_or_unclassified", "state": "idle", "status": 404, "failures": 4, "next_at": 1_700_010_000},
             {"owner": "answer", "purpose": "job", "operation_id": 501, "binding_revision": 1, "state": "idle", "status": 404, "failures": 2, "next_at": 1_700_010_000},
-            {"owner": "answer", "purpose": "job", "operation_id": 101, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_050_000},
-            {"owner": "answer", "purpose": "job", "operation_id": 102, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 40, "next_at": 1_700_050_000},
-            {"owner": "mine", "purpose": "job", "operation_id": 103, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 30, "next_at": 1_700_050_000},
-            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 20, "next_at": 1_700_050_000}
+            {"owner": "judge", "purpose": "job", "operation_id": 502, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 5, "next_at": 1_700_010_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 101, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_050_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 102, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 40, "next_at": 1_700_050_000},
+            {"owner": "mine", "purpose": "job", "operation_id": 103, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 30, "next_at": 1_700_050_000},
+            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "binding_revision": 1, "dependency": "background_remote_work", "confirmed_finality": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 20, "next_at": 1_700_050_000}
         ]
     });
     let rendered_reads = render_human("reads", &reads_mixed, &ui);
@@ -1973,6 +1972,10 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
     assert!(
         rendered_reads.contains("op #501"),
         "unclassified 404 must stay visible: {rendered_reads}"
+    );
+    assert!(
+        rendered_reads.contains("op #502"),
+        "missing proof flags must stay visible: {rendered_reads}"
     );
     assert!(
         rendered_reads.contains("Background operation reads: (4 idle:"),

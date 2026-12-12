@@ -1657,6 +1657,7 @@ fn decay_pass_is_lazy_and_drops_only_extra_gate_on_current_evidence_change() {
                     at,
                     service: None,
                     flight: Some((1, 2)),
+                    allow_closed_settlement: false,
                 },
                 &mut pass
             )
@@ -2072,7 +2073,8 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
                 ReconciliationClaim {
                     at,
                     service: None,
-                    flight: Some((1, 2))
+                    flight: Some((1, 2)),
+                    allow_closed_settlement: false,
                 },
                 &mut pass,
             )
@@ -2093,7 +2095,8 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
                 ReconciliationClaim {
                     at: expiry,
                     service: None,
-                    flight: Some((1, 3))
+                    flight: Some((1, 3)),
+                    allow_closed_settlement: false,
                 },
                 &mut pass,
             )
@@ -2423,6 +2426,7 @@ fn monotone_historical_404_stays_decayed_across_stale_discovery_and_matches_insp
                     at: stale_at,
                     service: None,
                     flight: Some((1, 9)),
+                    allow_closed_settlement: false,
                 },
                 &mut pass,
             )
@@ -3807,6 +3811,7 @@ fn automatic_receipt_claim_rechecks_settlement_closure_without_blocking_manual_r
                     at: updated + 21_600,
                     service: Some(ReconciliationService::Recent),
                     flight: Some((1, 1)),
+                    allow_closed_settlement: false,
                 },
                 &mut pass,
             )
@@ -3833,6 +3838,31 @@ fn automatic_receipt_claim_rechecks_settlement_closure_without_blocking_manual_r
         )
         .unwrap();
     assert_eq!(in_flight, 0);
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO schedule(kind,next_at,served_in_round) VALUES('reconciliation:answer',?1,0),('reconciliation:fair:answer',?1,0)",
+            [updated + 21_700],
+        )
+        .unwrap();
+    assert!(
+        !store
+            .manual_recovery_read_started_at(
+                &config,
+                LaneId::Answer,
+                &key,
+                updated + 21_600,
+                (1, 3),
+            )
+            .unwrap()
+    );
+    store
+        .db
+        .execute(
+            "DELETE FROM schedule WHERE kind IN ('reconciliation:answer','reconciliation:fair:answer')",
+            [],
+        )
+        .unwrap();
     assert!(
         store
             .manual_recovery_read_started_at(
@@ -3844,6 +3874,15 @@ fn automatic_receipt_claim_rechecks_settlement_closure_without_blocking_manual_r
             )
             .unwrap()
     );
+    let reserved: i64 = store
+        .db
+        .query_row(
+            "SELECT next_at FROM schedule WHERE kind='reconciliation:answer'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(reserved > updated + 21_600);
 }
 
 #[test]
@@ -4089,6 +4128,29 @@ fn judge_absent_or_incomplete_inventory_never_marks_bound_404_reads_historical()
                 "eligible_candidates": 0,
                 "exclusions": {},
                 "locally_judgeable": false,
+                "excluded_work": [],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+    assert_unclassified(
+        &store.status_compact(&config).unwrap(),
+        &store.reads_projection().unwrap(),
+    );
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &stamp,
+            &json!({
+                "source": "validated_assignment_inventory",
+                "observed_at": observed_at,
+                "valid_until": observed_at + 300,
+                "completeness": "bounded_partial",
+                "negative_proof": null,
+                "observed_opportunities": 1,
+                "eligible_candidates": 1,
+                "exclusions": {},
+                "locally_judgeable": true,
                 "excluded_work": [],
                 "excluded_work_truncated": false
             }),

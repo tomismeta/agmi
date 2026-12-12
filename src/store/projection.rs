@@ -500,11 +500,11 @@ fn judging_work_proven_background_at(assessment: &Value, key: &str, at: i64) -> 
     if judging_work_positively_listed_at(assessment, key, at) {
         return false;
     }
-    if assessment["locally_judgeable"] == true {
-        return true;
-    }
     if assessment["completeness"] != "complete" {
         return false;
+    }
+    if assessment["locally_judgeable"] == true {
+        return true;
     }
     let relevant = |reason: &str| reason == "already_attempted" || reason.starts_with("model_");
     let Some(count) = assessment["exclusions"]

@@ -1119,8 +1119,8 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     let (mut primary, mut bg) = (Vec::new(), Vec::new());
     for row in rows {
         let proven_bg = row["dependency"] == "background_remote_work"
-            && (row["historical"] != false || row["confirmed_finality"] == true)
-            && row["nonblocking_for_fresh_work"] != false
+            && (row["historical"] == true || row["confirmed_finality"] == true)
+            && row["nonblocking_for_fresh_work"] == true
             && row["operation_id"].is_i64()
             && row["binding_revision"].is_i64()
             && row["state"].as_str() != Some("in_flight")

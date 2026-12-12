@@ -80,6 +80,7 @@ struct ReconciliationClaim {
     at: i64,
     service: Option<ReconciliationService>,
     flight: Option<(u64, u64)>,
+    allow_closed_settlement: bool,
 }
 
 #[derive(Default)]
@@ -1597,62 +1598,18 @@ impl Store {
         at: i64,
         flight: (u64, u64),
     ) -> Result<bool> {
-        self.continuity()?;
-        let ReadKey::Operation {
-            operation_id,
-            binding_revision,
-            phase,
-        } = key
-        else {
-            bail!("reconciliation requires an operation binding");
-        };
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        if !self.read_current(key)? {
-            return Ok(false);
-        }
-        let current: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_authority WHERE singleton=1 AND authority_epoch=?1)",
-            [flight.0],
-            |r| r.get(0),
-        )?;
-        if !current {
-            return Ok(false);
-        }
-        let next_at: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT next_at FROM operations WHERE id=?1 AND kind=?2",
-                params![operation_id, lane.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if next_at.is_none_or(|next| next > at) {
-            return Ok(false);
-        }
-        let (_, purpose, _, remote) = self.read_parts(key)?;
-        let endpoint = if purpose == "receipt" {
-            Endpoint::Receipt
-        } else {
-            Endpoint::Job
-        };
-        if self.request_not_before(config, endpoint, remote.as_deref())? > at {
-            return Ok(false);
-        }
-        if self.read_backoff(key)?.next_at > at {
-            return Ok(false);
-        }
-        if !self.start_read_in(key, at)? {
-            return Ok(false);
-        }
-        self.record_reconciliation_flight_provenance(
-            *operation_id,
-            *binding_revision,
-            *phase,
-            at,
-            Some(flight),
-        )?;
-        tx.commit()?;
-        Ok(true)
+        self.reconciliation_claim_with_pass(
+            config,
+            lane,
+            key,
+            ReconciliationClaim {
+                at,
+                service: None,
+                flight: Some(flight),
+                allow_closed_settlement: true,
+            },
+            &mut ReconciliationPass::default(),
+        )
     }
 
     fn record_reconciliation_flight_provenance(
@@ -1698,6 +1655,7 @@ impl Store {
                 at: now(),
                 service: None,
                 flight: Some((authority_epoch, request_sequence)),
+                allow_closed_settlement: false,
             },
             pass,
         )
@@ -1720,6 +1678,7 @@ impl Store {
                 at: now(),
                 service: Some(service),
                 flight: Some((authority_epoch, request_sequence)),
+                allow_closed_settlement: false,
             },
             pass,
         )
@@ -1766,6 +1725,7 @@ impl Store {
                 at,
                 service,
                 flight,
+                allow_closed_settlement: false,
             },
             &mut ReconciliationPass::default(),
         )
@@ -1783,6 +1743,7 @@ impl Store {
             at,
             service,
             flight,
+            allow_closed_settlement,
         } = claim;
         self.continuity()?;
         let ReadKey::Operation { operation_id, .. } = key else {
@@ -1862,7 +1823,7 @@ impl Store {
         if self.read_backoff(key)?.next_at > at {
             return Ok(false);
         }
-        if purpose == "receipt" && state == "confirmed" && has_tx {
+        if !allow_closed_settlement && purpose == "receipt" && state == "confirmed" && has_tx {
             let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
             if crate::decision::reconciliation::closed(
                 crate::decision::reconciliation::Settlement {
