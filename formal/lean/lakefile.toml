@@ -1,0 +1,10 @@
+name = "agmi"
+version = "0.1.0"
+defaultTargets = ["Agmi", "agmi-oracle"]
+
+[[lean_lib]]
+name = "Agmi"
+
+[[lean_exe]]
+name = "agmi-oracle"
+root = "Main"

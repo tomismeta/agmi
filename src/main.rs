@@ -383,10 +383,10 @@ enum SimulateCommand {
         /// Start fresh (blind to submitted answer) or refine the historically submitted answer.
         #[arg(long, default_value = "fresh", value_parser = ["fresh", "submitted"])]
         start_from: String,
-        /// Optional private output path for the simulation report JSON (default: <state_dir>/simulations/<run_id>.json).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_total_calls: Option<u64>,
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Authorize local model calls for this simulation (never submits to MinePOA or mutates state.sqlite3).
         #[arg(long)]
         confirm: bool,
     },
@@ -1144,7 +1144,7 @@ fn discovery() -> Value {
         json!({"name":"logs","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized local events; --follow streams retained tail then new IDs, stopping on retention gaps or journal replacement"}),
         json!({"name":"completions","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"print Bash, Zsh or Fish completions from command definitions; never installs shell files"}),
         json!({"name":"agents","network_reads":false,"network_writes":false,"local_writes":false,"model_calls":false,"purpose":"independent desired answer/judge harness, model and guidance references; mine has no model route; not effective or native-reported evidence"}),
-        json!({"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"purpose":"read-only historical AnswerLoop simulation against --operation ID or --epochs START-END (max 20); supports --user-guidance-file; never submits to MinePOA or mutates production state.sqlite3"}),
+        json!({"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"purpose":"read-only historical AnswerLoop simulation against --operation ID or --epochs START-END (max 20); supports --user-guidance-file and --max-total-calls N; never submits to MinePOA or mutates production state.sqlite3"}),
         json!({"name":"commands","network_writes":false,"local_writes":false}),
     ];
     for command in &mut commands {
@@ -1715,6 +1715,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     sharpen_guidance_file,
                     select_guidance_file,
                     start_from,
+                    max_total_calls,
                     output,
                     confirm,
                 },
@@ -1740,6 +1741,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                             sharpen_guidance_file: sharpen_guidance_file.clone(),
                             select_guidance_file: select_guidance_file.clone(),
                             start_from: parsed_start_from,
+                            max_total_calls: *max_total_calls,
                             output: output.clone(),
                             confirm: *confirm,
                         },
@@ -1767,6 +1769,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                             sharpen_guidance_file: sharpen_guidance_file.clone(),
                             select_guidance_file: select_guidance_file.clone(),
                             start_from: parsed_start_from,
+                            max_total_calls: *max_total_calls,
                             output: output.clone(),
                             confirm: *confirm,
                         },
@@ -3251,6 +3254,38 @@ mod tests {
                 }
             }
         ));
+        let cli_cap = Cli::try_parse_from([
+            "agmi",
+            "simulate",
+            "answer",
+            "--operation",
+            "7",
+            "--max-total-calls",
+            "12",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_cap.command,
+            Command::Simulate {
+                command: SimulateCommand::Answer {
+                    operation: Some(7),
+                    max_total_calls: Some(12),
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "agmi",
+                "simulate",
+                "answer",
+                "--operation",
+                "7",
+                "--max-total-calls",
+                "0",
+            ])
+            .is_err()
+        );
         assert!(Cli::try_parse_from(["agmi", "simulate", "answer"]).is_err());
         assert!(
             Cli::try_parse_from(["agmi", "simulate", "answer", "--epochs", "160-150"]).is_err(),

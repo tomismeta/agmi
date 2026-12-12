@@ -6,7 +6,7 @@ Concise end-to-end release runbook for maintainers.
 1. Prepare a release candidate commit in a clean checkout based on `origin/main`, including final `Cargo.toml` version bump, `Cargo.lock` refresh, `CHANGELOG.md`, and `README.md` updates **before** final qualification so the CI-qualified canary binary reports `X.Y.Z` and matches the tagged release binary.
 2. Run deterministic local gates, RustSec audit (`cargo audit --file /absolute/path/to/agmi/Cargo.lock --deny warnings`), and the bidirectional N−1 rollback drill:
    ```sh
-   tools/local-gates.sh --prior /path/to/agmi-prior
+   tools/local-gates.sh --prior /path/to/agmi-prior --prior-sha256 <prior-sha256>
    ```
 3. Run read-only shadow checks against private copies of production SQLite state and configs covering **both** human output and default non-`--verbose` `--json` parity.
 4. Push the candidate commit and run full Linux qualification CI (`workflow_dispatch` with `full_qualification=true`) on that exact SHA. If the candidate commit changes after qualification, requalify before tagging.

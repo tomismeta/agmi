@@ -18,3 +18,7 @@ credentials/
 private/
 __pycache__/
 *.pyc
+
+formal/lean/.lake/
+__pycache__/
+*.pyc

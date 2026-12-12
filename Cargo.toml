@@ -1,6 +1,6 @@
 [package]
 name = "agmi"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Run and supervise MinePOA agents with durable scheduling, submission, and recovery"
@@ -77,4 +77,7 @@ tokio = { version = "1", features = ["net"] }
 [build-dependencies]
 serde_json = "1"
 sha2 = "0.10"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 

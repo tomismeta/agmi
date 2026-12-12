@@ -14,6 +14,7 @@ mod answerloop;
 pub mod capability;
 #[doc(hidden)]
 pub mod config;
+mod decision;
 #[doc(hidden)]
 pub mod doctor;
 mod endpoints;

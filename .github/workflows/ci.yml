@@ -101,6 +101,19 @@ jobs:
         run: node --check adapters/openclaw.mjs
       - name: Native bridge contracts
         run: python3 -B tests/native_bridge_smoke.py
+      - name: Qualification tool contracts
+        run: python3 -B -m unittest discover -s tests -p test_qualification.py
+      - name: Verify Cargo.lock transport feature boundary
+        run: |
+          set -euo pipefail
+          tree="$(cargo +1.96.0 tree --locked -e features -i reqwest)"
+          printf '%s\n' "$tree"
+          for forbidden in native-tls default-tls http2 system-proxy; do
+            if printf '%s\n' "$tree" | grep -Fq "$forbidden"; then
+              echo "forbidden reqwest feature detected: $forbidden" >&2
+              exit 1
+            fi
+          done
       - name: Build binary and verify CLI identity
         id: build
         run: |
@@ -1199,6 +1212,152 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  formal-lean:
+    name: Formal — Lean 4 proofs & differential oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Cache Lean 4.36.0 toolchain
+        id: lean-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ~/.agmi-lean-4.36.0
+          key: linux-x86_64-lean-4.36.0-2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+      - name: Install verified Lean 4.36.0
+        if: steps.lean-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/lean-4.36.0-linux.tar.zst"
+          curl -fsSL -o "$archive" https://releases.lean-lang.org/lean4/v4.36.0/lean-4.36.0-linux.tar.zst
+          printf '%s  %s\n' "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb" "$archive" | sha256sum --strict --check
+          mkdir -p "$HOME/.agmi-lean-4.36.0"
+          tar --zstd -xf "$archive" --strip-components=1 -C "$HOME/.agmi-lean-4.36.0"
+      - name: Build proofs, verify axioms, and run Rust lockstep oracle
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.agmi-lean-4.36.0/bin:$PATH"
+          lean --version
+          (cd formal/lean && lake build)
+          python3 -B - formal/lean <<'PY'
+          import pathlib, re, subprocess, sys
+          lean_dir = pathlib.Path(sys.argv[1])
+          forbidden_re = re.compile(r"\b(sorry|admit|native_decide|axiom|unsafe)\b")
+          for p in sorted(lean_dir.rglob("*.lean")):
+              if ".lake" in p.parts:
+                  continue
+              if forbidden_re.search(p.read_text(encoding="utf-8")):
+                  raise SystemExit(f"forbidden Lean construct in {p}")
+          check = "\n".join([
+              "import Agmi",
+              "#print axioms Agmi.AnswerLoop.allowance_includes_comparison",
+              "#print axioms Agmi.AnswerLoop.debit_step_bounded",
+              "#print axioms Agmi.AnswerLoop.debit_trace_bounded",
+          ])
+          proc = subprocess.run(
+              ["lake", "env", "lean", "--stdin"],
+              cwd=lean_dir,
+              input=check,
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          for line in proc.stdout.splitlines():
+              if "depends on axioms:" in line:
+                  raw = line.split("[", 1)[1].rsplit("]", 1)[0]
+                  extra = {x.strip() for x in raw.split(",") if x.strip()} - allowed
+                  if extra:
+                      raise SystemExit(f"disallowed Lean axioms: {extra}")
+          PY
+          cargo +1.96.0 test --locked --test formal_conformance -- --ignored --exact lockstep
+
+  formal-kani:
+    name: Formal — Kani bounded Rust proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Cache Kani 0.68.0
+        id: kani-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
+          key: linux-x86_64-kani-0.68.0-32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+      - name: Install verified Kani 0.68.0
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version 0.68.0
+          archive="$RUNNER_TEMP/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3" "$archive" | sha256sum --strict --check
+          cargo kani setup --use-local-bundle "$archive"
+      - name: Run Kani proof harnesses
+        run: |
+          set -euo pipefail
+          for h in a_approve a_debit a_comparison33; do
+            cargo kani --lib --harness "$h"
+          done
+
+  acceptance-n-minus-one:
+    name: Acceptance — bidirectional N-1 rollback drill (v0.4.4)
+    needs:
+      - plan
+      - release-musl
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Download candidate musl binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/cand-bin
+      - name: Verify candidate and published v0.4.4 prior binary and run drill
+        env:
+          CAND_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          cand="$RUNNER_TEMP/cand-bin/agmi"
+          printf '%s  %s\n' "$CAND_SHA256" "$cand" | sha256sum --strict --check
+          chmod 0755 "$cand"
+          prior_tar="$RUNNER_TEMP/agmi-v0.4.4.tar.gz"
+          curl -fsSL -o "$prior_tar" https://github.com/tomismeta/agmi/releases/download/v0.4.4/agmi-v0.4.4-x86_64-unknown-linux-musl.tar.gz
+          printf '%s  %s\n' "45c29c9d7878a222a4833cb5e86fc9d890ccf65fc106153b21e9c505592a467a" "$prior_tar" | sha256sum --strict --check
+          mkdir -p "$RUNNER_TEMP/prior-v0.4.4"
+          tar -xzf "$prior_tar" -C "$RUNNER_TEMP/prior-v0.4.4"
+          prior_bin="$(find "$RUNNER_TEMP/prior-v0.4.4" -type f -name agmi | head -n 1)"
+          printf '%s  %s\n' "a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" "$prior_bin" | sha256sum --strict --check
+          chmod 0755 "$prior_bin"
+          AGMI_PRIOR_BIN="$prior_bin" python3 -B tools/rollback-drill.py --prior v0.4.4 --candidate "$cand" --candidate-sha256 "$CAND_SHA256"
+
   ci-gate:
     name: CI verdict gate
     if: ${{ always() }}
@@ -1207,6 +1366,8 @@ jobs:
       - rustsec
       - core
       - smoke
+      - formal-lean
+      - formal-kani
       - acceptance-fixture
       - build-rollback-fixture
       - release-musl
@@ -1219,6 +1380,7 @@ jobs:
       - acceptance-systemd-rollback
       - acceptance-systemd-published032
       - acceptance-storage-runtime
+      - acceptance-n-minus-one
       - qualify-release
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1234,7 +1396,7 @@ jobs:
           import json, os, sys
           full = os.environ["FULL_TIER"]
           needs = json.loads(os.environ["NEEDS_JSON"])
-          fast_jobs = ["plan", "rustsec", "core", "smoke"]
+          fast_jobs = ["plan", "rustsec", "core", "smoke", "formal-lean", "formal-kani"]
           full_jobs = [
               "acceptance-fixture",
               "build-rollback-fixture",
@@ -1248,6 +1410,7 @@ jobs:
               "acceptance-systemd-rollback",
               "acceptance-systemd-published032",
               "acceptance-storage-runtime",
+              "acceptance-n-minus-one",
               "qualify-release",
           ]
           errors = []

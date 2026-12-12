@@ -15,7 +15,7 @@ Standard pre-tag qualification procedure for `agmi` release candidates. Runs out
 ## 2. Operator UX Pass (Read-Only, Zero Model Spend)
 Run on each canary (or via a read-only operator session):
 - `agmi health --summary` and `agmi status` (confirm coherent headline/countdown, zero `Next: agmi status` self-loops).
-- `agmi doctor --summary`, `agmi reads`, `agmi epoch` (bare latest local work epoch), `agmi commands` (compact human output) and `agmi --json commands`.
+- `agmi doctor`, `agmi reads`, `agmi epoch` (bare latest local work epoch), `agmi commands` (compact human output) and `agmi --json commands`.
 - `agmi lane show answer` (confirm CAS `control_token` is visible here and redacted in `status`/`health`).
 - `agmi releases prune --dry-run` (confirm preview parity with apply under real `systemd --user` `/proc`).
 
@@ -36,7 +36,7 @@ Run on each canary (or via a read-only operator session):
    - Zero contradictory `Select` verdicts or promotions of rule-ineligible drafts.
    - Zero paid slots or post-loop comparison calls after an `unknown` slot.
    - Zero surviving simulation child workers and stable live daemon PID / `NRestarts` / idle RSS delta.
-4. **Rate gate honesty:** `tools/live-qualify.py` reports `rate_gate=insufficient_evidence` below 60 executed `Select` invocations per route (one-sided 95% upper bound <5% at 0 invalids) rather than calling a 12-call smoke run statistically proven. Inspect `select_telemetry.failure_details` and `unknown` separately.
+4. **Rate gate honesty & in-process call caps:** `tools/live-qualify.py` forwards each operation's previewed cap via `agmi simulate answer --max-total-calls N` so confirmed execution enforces the approved bound against its final loaded configuration before any solver qualification or model launch, requires managed Linux daemon samples (or explicit `--unmanaged` which marks daemon stability `unassessed`), and partitions `Select` telemetry strictly by `(requested_harness, observed_provider, observed_model, observed_reasoning)` — reporting `rate_gate=insufficient_evidence` whenever any route has fewer than 60 executed `Select` invocations (one-sided 95% upper bound <5% at 0 invalids and 0 unknowns). Inspect `select_telemetry.routes` and `unattributed` separately.
 
 ## 4. Live Epoch Soak & Resource Trend
 - Observe at least one full live epoch (AnswerLoop -> Answer submit -> Mine -> Judge) on both harnesses.

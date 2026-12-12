@@ -122,6 +122,7 @@ pub struct SimulateAnswerOptions {
     pub sharpen_guidance_file: Option<PathBuf>,
     pub select_guidance_file: Option<PathBuf>,
     pub start_from: StartFrom,
+    pub max_total_calls: Option<u64>,
     pub output: Option<PathBuf>,
     pub confirm: bool,
 }
@@ -141,6 +142,7 @@ pub struct SimulateAnswerBatchOptions {
     pub sharpen_guidance_file: Option<PathBuf>,
     pub select_guidance_file: Option<PathBuf>,
     pub start_from: StartFrom,
+    pub max_total_calls: Option<u64>,
     pub output: Option<PathBuf>,
     pub confirm: bool,
 }
@@ -1514,9 +1516,21 @@ where
     }
     let comparison_planned =
         opts.start_from == StartFrom::Fresh && inputs.submitted_answer.is_some();
-    let planned_total_calls = inputs
-        .max_calls
-        .saturating_add(u32::from(comparison_planned));
+    let planned_total_calls = u64::from(inputs.max_calls)
+        .checked_add(u64::from(comparison_planned))
+        .context("simulation planned call count overflow")?;
+    if let Some(approved) = opts.max_total_calls {
+        ensure!(approved >= 1, "--max-total-calls must be >= 1");
+        let allowance = crate::decision::answer_loop::Allowance { approved, spent: 0 };
+        ensure!(
+            crate::decision::answer_loop::approve(
+                allowance,
+                u64::from(inputs.max_calls),
+                comparison_planned,
+            ),
+            "planned simulation calls ({planned_total_calls}) exceed --max-total-calls ({approved})"
+        );
+    }
 
     let budget_clamped = (inputs.max_calls < inputs.derived_calls).then(|| {
         json!({
@@ -1539,6 +1553,7 @@ where
         "loop_max_calls": inputs.max_calls,
         "comparison_select_planned": comparison_planned,
         "planned_total_calls": planned_total_calls,
+        "approved_max_total_calls": opts.max_total_calls,
         "slot_timeout_seconds": inputs.slot_timeout_seconds,
         "run_timeout_seconds": inputs.run_timeout_seconds,
         "work_attempt_cap": inputs.work_attempt_cap,
@@ -1562,6 +1577,7 @@ where
         "max_sharpen_rounds": inputs.max_sharpen_rounds,
         "loop_max_calls": inputs.max_calls,
         "planned_max_calls": planned_total_calls,
+        "approved_max_total_calls": opts.max_total_calls,
         "comparison_select_planned": comparison_planned,
         "effective_limits": effective_limits,
         "budget_clamped": budget_clamped,
@@ -1643,6 +1659,9 @@ where
     let mut slot_reports: Vec<Value> = Vec::new();
     let mut next_slot_id: i64 = 1;
     let mut calls_used: u32 = 0;
+    let mut allowance = opts
+        .max_total_calls
+        .map(|approved| crate::decision::answer_loop::Allowance { approved, spent: 0 });
 
     if opts.start_from == StartFrom::Submitted {
         let submitted = inputs
@@ -1709,11 +1728,21 @@ where
                     candidate_author: None,
                     author_history: None,
                 })?);
+                if let Some(cur) = allowance {
+                    allowance = Some(
+                        crate::decision::answer_loop::debit(cur)
+                            .context("approved simulation call allowance exhausted")?,
+                    );
+                }
                 let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.pitch_model.clone(), timeout).await?;
                 let exec = map_execution(comp.evidence.execution);
                 let outcome = map_outcome(comp.evidence.outcome);
-                if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
+                if exec == SlotExecution::NotStarted {
+                    if let Some(cur) = allowance.as_mut() {
+                        cur.spent = cur.spent.saturating_sub(1);
+                    }
+                } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                     calls_used = calls_used.saturating_add(1);
                 }
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
@@ -1822,11 +1851,21 @@ where
                     sharpen_guidance: inputs.sharpen_guidance.clone(),
                     critique_context,
                 })?);
+                if let Some(cur) = allowance {
+                    allowance = Some(
+                        crate::decision::answer_loop::debit(cur)
+                            .context("approved simulation call allowance exhausted")?,
+                    );
+                }
                 let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.sharpen_model.clone(), timeout).await?;
                 let exec = map_execution(comp.evidence.execution);
                 let outcome = map_outcome(comp.evidence.outcome);
-                if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
+                if exec == SlotExecution::NotStarted {
+                    if let Some(cur) = allowance.as_mut() {
+                        cur.spent = cur.spent.saturating_sub(1);
+                    }
+                } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                     calls_used = calls_used.saturating_add(1);
                 }
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
@@ -1938,11 +1977,21 @@ where
                     &observed_slots,
                     challenger_slot_id,
                 );
+                if let Some(cur) = allowance {
+                    allowance = Some(
+                        crate::decision::answer_loop::debit(cur)
+                            .context("approved simulation call allowance exhausted")?,
+                    );
+                }
                 let timeout = clamped_stage_timeout();
                 let comp = runner(req, inputs.select_model.clone(), timeout).await?;
                 let exec = map_execution(comp.evidence.execution);
                 let outcome = map_outcome(comp.evidence.outcome);
-                if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
+                if exec == SlotExecution::NotStarted {
+                    if let Some(cur) = allowance.as_mut() {
+                        cur.spent = cur.spent.saturating_sub(1);
+                    }
+                } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                     calls_used = calls_used.saturating_add(1);
                 }
                 let mut fallback_run_id: Option<String> = None;
@@ -2146,11 +2195,21 @@ where
                 core_guidance: inputs.core_guidance.clone(),
                 select_guidance: inputs.select_guidance.clone(),
             })?);
+            if let Some(cur) = allowance {
+                allowance = Some(
+                    crate::decision::answer_loop::debit(cur)
+                        .context("approved simulation call allowance exhausted")?,
+                );
+            }
             let timeout = clamped_stage_timeout();
             let comp = runner(req, inputs.select_model.clone(), timeout).await?;
             comparison_native_execution = Some(comp.evidence.execution);
             let exec = map_execution(comp.evidence.execution);
-            if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
+            if exec == SlotExecution::NotStarted {
+                if let Some(cur) = allowance.as_mut() {
+                    cur.spent = cur.spent.saturating_sub(1);
+                }
+            } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
                 calls_used = calls_used.saturating_add(1);
             }
             simulated_local_comparison = match comp.result {
@@ -2395,6 +2454,8 @@ where
         "execution_disposition": disposition_label,
         "failure_stage": failure_stage_opt,
         "stop_reason": stop_reason.as_str(),
+        "planned_max_calls": planned_total_calls,
+        "approved_max_total_calls": opts.max_total_calls,
         "calls_used": calls_used,
         "duration_seconds": duration_seconds,
         "winner_slot_id": winner_slot_id,
@@ -2516,6 +2577,8 @@ where
         "execution_disposition": disposition_label,
         "failure_stage": failure_stage_opt,
         "stop_reason": stop_reason.as_str(),
+        "planned_max_calls": planned_total_calls,
+        "approved_max_total_calls": opts.max_total_calls,
         "calls_used": calls_used,
         "duration_seconds": duration_seconds,
         "winner_slot_id": winner_slot_id,
@@ -2737,22 +2800,27 @@ where
         opts.end_epoch
     );
 
-    let make_op_opts = |operation_id: i64, confirm: bool| SimulateAnswerOptions {
-        operation_id,
-        pitch_count: opts.pitch_count,
-        max_sharpen_rounds: opts.max_sharpen_rounds,
-        model: opts.model.clone(),
-        pitch_model: opts.pitch_model.clone(),
-        sharpen_model: opts.sharpen_model.clone(),
-        select_model: opts.select_model.clone(),
-        user_guidance_file: opts.user_guidance_file.clone(),
-        rubric_file: opts.rubric_file.clone(),
-        sharpen_guidance_file: opts.sharpen_guidance_file.clone(),
-        select_guidance_file: opts.select_guidance_file.clone(),
-        start_from: opts.start_from,
-        output: None,
-        confirm,
-    };
+    if let Some(approved) = opts.max_total_calls {
+        ensure!(approved >= 1, "--max-total-calls must be >= 1");
+    }
+    let make_op_opts =
+        |operation_id: i64, confirm: bool, max_total_calls: Option<u64>| SimulateAnswerOptions {
+            operation_id,
+            pitch_count: opts.pitch_count,
+            max_sharpen_rounds: opts.max_sharpen_rounds,
+            model: opts.model.clone(),
+            pitch_model: opts.pitch_model.clone(),
+            sharpen_model: opts.sharpen_model.clone(),
+            select_model: opts.select_model.clone(),
+            user_guidance_file: opts.user_guidance_file.clone(),
+            rubric_file: opts.rubric_file.clone(),
+            sharpen_guidance_file: opts.sharpen_guidance_file.clone(),
+            select_guidance_file: opts.select_guidance_file.clone(),
+            start_from: opts.start_from,
+            max_total_calls,
+            output: None,
+            confirm,
+        };
 
     if !opts.confirm {
         let mut planned_total_calls = 0u64;
@@ -2761,7 +2829,7 @@ where
         let mut errors = 0u64;
         let mut first_error: Option<anyhow::Error> = None;
         for (epoch, op_id) in &matched {
-            let op_opts = make_op_opts(*op_id, false);
+            let op_opts = make_op_opts(*op_id, false, None);
             let pin = BatchSelectionPin {
                 database_id: database_id.clone(),
                 epoch: *epoch,
@@ -2812,6 +2880,13 @@ where
         {
             return Err(err);
         }
+        if let Some(approved) = opts.max_total_calls {
+            let allowance = crate::decision::answer_loop::Allowance { approved, spent: 0 };
+            ensure!(
+                crate::decision::answer_loop::approve(allowance, planned_total_calls, false),
+                "planned batch simulation calls ({planned_total_calls}) exceed --max-total-calls ({approved})"
+            );
+        }
         return Ok(json!({
             "batch": true,
             "private": true,
@@ -2827,6 +2902,7 @@ where
             "skipped_epochs": skipped_epochs,
             "errors": errors,
             "planned_total_calls": planned_total_calls,
+            "approved_max_total_calls": opts.max_total_calls,
             "child_report_dir": child_report_dir_str,
             "aggregate_output": aggregate_output_str,
             "stage_routes": stage_routes,
@@ -2882,10 +2958,55 @@ where
         #[cfg(unix)]
         published_file: crate::fs_util::PublishedFile,
     }
+    let mut batch_planned_total = 0u64;
+    let mut per_op_planned: Vec<u64> = Vec::with_capacity(matched.len());
+    if let Some(approved) = opts.max_total_calls {
+        for (epoch, op_id) in &matched {
+            let preview_opts = make_op_opts(*op_id, false, None);
+            let pin = BatchSelectionPin {
+                database_id: database_id.clone(),
+                epoch: *epoch,
+                preloaded: Some(preloaded_guidance.clone()),
+            };
+            let op_inputs =
+                reconstruct_inputs_pinned(config_path, config, &preview_opts, Some(&pin))?;
+            let cmp_planned =
+                opts.start_from == StartFrom::Fresh && op_inputs.submitted_answer.is_some();
+            let op_planned = u64::from(op_inputs.max_calls)
+                .checked_add(u64::from(cmp_planned))
+                .context("simulation batch planned call count overflow")?;
+            batch_planned_total = batch_planned_total
+                .checked_add(op_planned)
+                .context("simulation batch planned call sum overflow")?;
+            per_op_planned.push(op_planned);
+        }
+        let allowance = crate::decision::answer_loop::Allowance { approved, spent: 0 };
+        ensure!(
+            crate::decision::answer_loop::approve(allowance, batch_planned_total, false),
+            "planned batch simulation calls ({batch_planned_total}) exceed --max-total-calls ({approved})"
+        );
+    }
+    let mut batch_allowance = opts
+        .max_total_calls
+        .map(|approved| crate::decision::answer_loop::Allowance { approved, spent: 0 });
     let mut runs = Vec::with_capacity(matched.len());
     let mut child_refs: Vec<ChildReportRef> = Vec::with_capacity(matched.len());
-    for (epoch, op_id) in &matched {
-        let op_opts = make_op_opts(*op_id, true);
+    for (idx, (epoch, op_id)) in matched.iter().enumerate() {
+        let op_cap = if let Some(cur) = batch_allowance {
+            let remaining = cur
+                .approved
+                .checked_sub(cur.spent)
+                .context("approved batch simulation call allowance exhausted")?;
+            let planned = per_op_planned[idx];
+            ensure!(
+                crate::decision::answer_loop::approve(cur, planned, false),
+                "remaining batch simulation allowance ({remaining}) below operation plan ({planned})"
+            );
+            Some(remaining)
+        } else {
+            None
+        };
+        let op_opts = make_op_opts(*op_id, true, op_cap);
         let pin = BatchSelectionPin {
             database_id: database_id.clone(),
             epoch: *epoch,
@@ -2908,6 +3029,15 @@ where
         let epoch_elapsed = epoch_started.elapsed().as_secs();
         let observed_attempts = attempted_calls.load(std::sync::atomic::Ordering::Relaxed);
         total_calls_attempted = total_calls_attempted.saturating_add(observed_attempts);
+        if let Some(cur) = batch_allowance.as_mut() {
+            let charged = match &res {
+                Ok(outcome) => outcome.data["calls_used"]
+                    .as_u64()
+                    .unwrap_or(observed_attempts),
+                Err(_) => observed_attempts,
+            };
+            cur.spent = cur.spent.saturating_add(charged);
+        }
         match res {
             Ok(outcome) => {
                 let res = outcome.data;
@@ -3175,6 +3305,8 @@ where
             "crammed_all_words_single_sentence": nat_crammed,
             "high_history_overlap": nat_overlap,
         },
+        "planned_total_calls": if opts.max_total_calls.is_some() { json!(batch_planned_total) } else { Value::Null },
+        "approved_max_total_calls": opts.max_total_calls,
         "total_calls": total_calls,
         "total_calls_used_known": total_calls_used_known,
         "total_calls_attempted": total_calls_attempted,
@@ -3570,6 +3702,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -3611,6 +3744,7 @@ mod tests {
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
                     start_from: StartFrom::Submitted,
+                    max_total_calls: None,
                     output: None,
                     confirm: false,
                 },
@@ -3640,6 +3774,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: true,
             },
@@ -3721,6 +3856,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 output: None,
                 confirm: true,
             },
@@ -3788,6 +3924,7 @@ mod tests {
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
                     start_from: StartFrom::Fresh,
+                    max_total_calls: None,
                     output: None,
                     confirm: true,
                 },
@@ -3817,6 +3954,7 @@ mod tests {
                         sharpen_guidance_file: None,
                         select_guidance_file: None,
                         start_from: StartFrom::Fresh,
+                        max_total_calls: None,
                         output: Some(forbidden_out.clone()),
                         confirm: false,
                     },
@@ -3845,6 +3983,7 @@ mod tests {
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
                     start_from: StartFrom::Fresh,
+                    max_total_calls: None,
                     output: None,
                     confirm: false,
                 },
@@ -3886,6 +4025,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -3934,6 +4074,7 @@ mod tests {
                         sharpen_guidance_file: None,
                         select_guidance_file: None,
                         start_from: StartFrom::Fresh,
+                        max_total_calls: None,
                         output: None,
                         confirm: false,
                     },
@@ -3982,6 +4123,7 @@ mod tests {
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
                     start_from: StartFrom::Fresh,
+                    max_total_calls: None,
                     output: Some(existing_guidance.clone()),
                     confirm: true,
                 },
@@ -4021,6 +4163,7 @@ mod tests {
                         sharpen_guidance_file: None,
                         select_guidance_file: None,
                         start_from: StartFrom::Fresh,
+                        max_total_calls: None,
                         output: None,
                         confirm: true,
                     },
@@ -4097,6 +4240,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4128,6 +4272,7 @@ mod tests {
                     sharpen_guidance_file: None,
                     select_guidance_file: None,
                     start_from: StartFrom::Submitted,
+                    max_total_calls: None,
                     output: None,
                     confirm: false,
                 },
@@ -4171,6 +4316,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4230,6 +4376,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4275,6 +4422,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4301,6 +4449,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4333,6 +4482,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4382,6 +4532,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4436,6 +4587,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: Some(report_path.clone()),
                 confirm: true,
             },
@@ -4515,6 +4667,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
+                max_total_calls: None,
                 output: None,
                 confirm: false,
             },
@@ -4646,6 +4799,7 @@ mod tests {
             sharpen_guidance_file: None,
             select_guidance_file: None,
             start_from: StartFrom::Fresh,
+            max_total_calls: None,
             output: Some(batch_report_path.clone()),
             confirm: false,
         };
@@ -5194,6 +5348,7 @@ mod tests {
         let sub_ns_report = report_dir.join("batch-submitted-not-started.json");
         let sub_ns_opts = SimulateAnswerBatchOptions {
             start_from: StartFrom::Submitted,
+            max_total_calls: None,
             pitch_count: None,
             max_sharpen_rounds: Some(1),
             output: Some(sub_ns_report.clone()),
@@ -5307,6 +5462,7 @@ mod tests {
                 start_epoch: 52,
                 end_epoch: 52,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 pitch_count: None,
                 max_sharpen_rounds: None,
                 output: Some(zero_attempt_report.clone()),
@@ -5339,6 +5495,7 @@ mod tests {
                 start_epoch: 52,
                 end_epoch: 52,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 pitch_count: None,
                 max_sharpen_rounds: Some(1),
                 output: Some(unk_report.clone()),
@@ -5386,6 +5543,7 @@ mod tests {
                 start_epoch: 52,
                 end_epoch: 52,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 pitch_count: None,
                 max_sharpen_rounds: Some(1),
                 output: Some(kept_report.clone()),
@@ -5420,6 +5578,7 @@ mod tests {
                 start_epoch: 52,
                 end_epoch: 52,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 pitch_count: None,
                 max_sharpen_rounds: Some(1),
                 output: Some(invalid_sel_report.clone()),
@@ -5476,6 +5635,7 @@ mod tests {
                 start_epoch: 52,
                 end_epoch: 52,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 pitch_count: None,
                 max_sharpen_rounds: Some(2),
                 output: Some(multi_sel_report.clone()),
@@ -5544,6 +5704,7 @@ mod tests {
                 start_epoch: 52,
                 end_epoch: 52,
                 start_from: StartFrom::Submitted,
+                max_total_calls: None,
                 pitch_count: None,
                 max_sharpen_rounds: Some(2),
                 output: Some(early_halt_report.clone()),
@@ -5702,6 +5863,7 @@ mod tests {
             sharpen_guidance_file: None,
             select_guidance_file: None,
             start_from: StartFrom::Fresh,
+            max_total_calls: None,
             output: None,
             confirm: false,
         };
@@ -5776,6 +5938,7 @@ mod tests {
             sharpen_guidance_file: Some(cli_sharpen.clone()),
             select_guidance_file: None,
             start_from: StartFrom::Submitted,
+            max_total_calls: None,
             output: None,
             confirm: true,
         };
@@ -5855,6 +6018,7 @@ mod tests {
             sharpen_guidance_file: None,
             select_guidance_file: None,
             start_from: StartFrom::Fresh,
+            max_total_calls: None,
             output: None,
             confirm: true,
         };
@@ -5923,5 +6087,146 @@ mod tests {
             pitch_slots.iter().all(|s| s["round"] == 0),
             "every simulated Pitch slot must match live reservation round=0: {pitch_slots:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn simulate_max_total_calls_rejects_before_launch_and_includes_comparison() {
+        let (dir, cfg, op_loop, _op_native) = sim_fixture();
+        let cfg_path = dir.path().join("config.toml");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let calls_ref = calls.clone();
+        let err = simulate_answer_with_runner(
+            &cfg_path,
+            &cfg,
+            &SimulateAnswerOptions {
+                operation_id: op_loop,
+                pitch_count: Some(2),
+                max_sharpen_rounds: Some(1),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                user_guidance_file: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                max_total_calls: Some(5),
+                output: None,
+                confirm: true,
+            },
+            move |_, _, _| {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(fake_ok_answer("unused")) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--max-total-calls"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn simulate_max_total_calls_batch_rejects_whole_batch_before_any_launch() {
+        let (dir, cfg, _op_loop, _op_native) = sim_fixture();
+        let cfg_path = dir.path().join("config.toml");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let calls_ref = calls.clone();
+        let err = simulate_answer_batch_with_runner(
+            &cfg_path,
+            &cfg,
+            &SimulateAnswerBatchOptions {
+                start_epoch: 51,
+                end_epoch: 52,
+                pitch_count: Some(2),
+                max_sharpen_rounds: Some(1),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                user_guidance_file: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                max_total_calls: Some(5),
+                output: None,
+                confirm: true,
+            },
+            move |_, _, _| {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(fake_ok_answer("unused")) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--max-total-calls"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn simulate_max_total_calls_not_started_not_charged_and_unknown_stops_spend() {
+        let (dir, cfg, op_loop, _op_native) = sim_fixture();
+        let cfg_path = dir.path().join("config.toml");
+        let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seq_ref = seq.clone();
+        let out = simulate_answer_with_runner(
+            &cfg_path,
+            &cfg,
+            &SimulateAnswerOptions {
+                operation_id: op_loop,
+                pitch_count: Some(2),
+                max_sharpen_rounds: Some(1),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                user_guidance_file: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                max_total_calls: Some(6),
+                output: None,
+                confirm: true,
+            },
+            move |_, _, _| {
+                let n = seq_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(fake_ok_answer(
+                            "State machine journals preserve every commitment cleanly across restarts.",
+                        ))
+                    } else {
+                        Ok(NativeCompletion {
+                            result: Err(NativeReasonCode::HermesTimeout),
+                            evidence: NativeAttemptCompletion {
+                                phase: NativePhase::Inference,
+                                execution: NativeExecution::Unknown,
+                                outcome: NativeOutcome::Unknown,
+                                reason_code: NativeReasonCode::HermesTimeout,
+                                grade_failure: None,
+                                select_failure: None,
+                                process_failure: None,
+                                collected_at: Some(now()),
+                                preflight_started_at: Some(now()),
+                                inference_spawned_at: Some(now()),
+                                reported: Default::default(),
+                                cancellation: Default::default(),
+                            },
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["approved_max_total_calls"], json!(6));
+        assert_eq!(out["calls_used"], json!(2));
+        assert_eq!(
+            out["stop_reason"],
+            json!("incumbent_kept_after_slot_unknown")
+        );
+        assert_eq!(seq.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
