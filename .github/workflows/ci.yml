@@ -1102,6 +1102,8 @@ jobs:
       - rustsec
       - core
       - smoke
+      - formal-lean
+      - formal-kani
       - acceptance-fixture
       - build-rollback-fixture
       - release-musl
@@ -1114,6 +1116,7 @@ jobs:
       - acceptance-systemd-rollback
       - acceptance-systemd-published032
       - acceptance-storage-runtime
+      - acceptance-n-minus-one
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1256,12 +1259,12 @@ jobs:
                   continue
               if forbidden_re.search(p.read_text(encoding="utf-8")):
                   raise SystemExit(f"forbidden Lean construct in {p}")
-          check = "\n".join([
-              "import Agmi",
-              "#print axioms Agmi.AnswerLoop.allowance_includes_comparison",
-              "#print axioms Agmi.AnswerLoop.debit_step_bounded",
-              "#print axioms Agmi.AnswerLoop.debit_trace_bounded",
-          ])
+          expected = [
+              "Agmi.AnswerLoop.allowance_includes_comparison",
+              "Agmi.AnswerLoop.debit_step_bounded",
+              "Agmi.AnswerLoop.debit_trace_bounded",
+          ]
+          check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected])
           proc = subprocess.run(
               ["lake", "env", "lean", "--stdin"],
               cwd=lean_dir,
@@ -1271,14 +1274,23 @@ jobs:
               check=True,
           )
           allowed = {"propext", "Classical.choice", "Quot.sound"}
+          seen = set()
           for line in proc.stdout.splitlines():
+              for t in expected:
+                  if f"'{t}'" in line:
+                      seen.add(t)
               if "depends on axioms:" in line:
                   raw = line.split("[", 1)[1].rsplit("]", 1)[0]
                   extra = {x.strip() for x in raw.split(",") if x.strip()} - allowed
                   if extra:
                       raise SystemExit(f"disallowed Lean axioms: {extra}")
+          missing = set(expected) - seen
+          if missing:
+              raise SystemExit(f"missing verified Lean theorem outputs: {sorted(missing)}")
           PY
-          cargo +1.96.0 test --locked --test formal_conformance -- --ignored --exact lockstep
+          lockstep_out="$(cargo +1.96.0 test --locked --test formal_conformance -- --ignored --exact lockstep)"
+          printf '%s\n' "$lockstep_out"
+          printf '%s\n' "$lockstep_out" | grep -Fq "test result: ok. 1 passed; 0 failed;"
 
   formal-kani:
     name: Formal — Kani bounded Rust proofs
@@ -1348,6 +1360,12 @@ jobs:
           cand="$RUNNER_TEMP/cand-bin/agmi"
           printf '%s  %s\n' "$CAND_SHA256" "$cand" | sha256sum --strict --check
           chmod 0755 "$cand"
+          prior_bi="$RUNNER_TEMP/v0.4.4-BUILD-INFO.txt"
+          curl -fsSL -o "$prior_bi" https://github.com/tomismeta/agmi/releases/download/v0.4.4/BUILD-INFO.txt
+          printf '%s  %s\n' "be226d617f130ab4e58511d1e2de216b8f80941413c061198a1ad8839603d41d" "$prior_bi" | sha256sum --strict --check
+          grep -Fx "package_version=0.4.4" "$prior_bi"
+          grep -Fx "commit=af2119289a794b130df20dcf2b9d4731d6fd23c9" "$prior_bi"
+          grep -Fx "binary_sha256=a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" "$prior_bi"
           prior_tar="$RUNNER_TEMP/agmi-v0.4.4.tar.gz"
           curl -fsSL -o "$prior_tar" https://github.com/tomismeta/agmi/releases/download/v0.4.4/agmi-v0.4.4-x86_64-unknown-linux-musl.tar.gz
           printf '%s  %s\n' "45c29c9d7878a222a4833cb5e86fc9d890ccf65fc106153b21e9c505592a467a" "$prior_tar" | sha256sum --strict --check
@@ -1356,7 +1374,22 @@ jobs:
           prior_bin="$(find "$RUNNER_TEMP/prior-v0.4.4" -type f -name agmi | head -n 1)"
           printf '%s  %s\n' "a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" "$prior_bin" | sha256sum --strict --check
           chmod 0755 "$prior_bin"
-          AGMI_PRIOR_BIN="$prior_bin" python3 -B tools/rollback-drill.py --prior v0.4.4 --candidate "$cand" --candidate-sha256 "$CAND_SHA256"
+          stage="/tmp/agmi-n1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sudo rm -rf "$stage"
+          sudo install -d -m 0755 "$stage"
+          sudo install -m 0755 "$cand" "$stage/cand-agmi"
+          sudo install -m 0755 "$prior_bin" "$stage/prior-agmi"
+          sudo useradd -m -s /bin/bash agmi-rollback-n1 || true
+          trap 'sudo userdel -r agmi-rollback-n1 >/dev/null 2>&1 || true; sudo rm -rf "$stage"' EXIT
+          sudo runuser -u agmi-rollback-n1 -- env \
+            HOME=/home/agmi-rollback-n1 \
+            AGMI_ROLLBACK_ISOLATED_UID=1 \
+            AGMI_PRIOR_BIN="$stage/prior-agmi" \
+            python3 -B "$PWD/tools/rollback-drill.py" \
+              --prior v0.4.4 \
+              --candidate "$stage/cand-agmi" \
+              --candidate-sha256 "$CAND_SHA256" \
+              --expected-candidate-commit "$GITHUB_SHA"
 
   ci-gate:
     name: CI verdict gate

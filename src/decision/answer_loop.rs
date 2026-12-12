@@ -146,5 +146,7 @@ mod kani_proofs {
         assert!(cur.spent <= cur.approved);
         assert!(cur.spent >= initial_spent);
         assert!(cur.spent - initial_spent <= u64::from(slot_count) + u64::from(comparison));
+        kani::cover!(admitted && comparison && slot_count == 32 && cur.spent - initial_spent == 33);
+        kani::cover!(admitted && comparison && saw_unknown);
     }
 }

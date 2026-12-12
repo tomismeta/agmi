@@ -1403,11 +1403,10 @@ fn map_outcome(out: NativeOutcome) -> SlotOutcome {
     }
 }
 
-/// Typed publication-only error carrying the exact confirmed inference calls already spent
-/// so batch aggregation preserves known call spend rather than marking it unknown.
 #[derive(Debug)]
 struct ReportPublicationError {
     calls_used: u64,
+    saw_unknown: bool,
     duration_seconds: u64,
     detail: String,
 }
@@ -1429,9 +1428,42 @@ enum SimulateRunDisposition {
 struct SimulateSingleOutcome {
     data: Value,
     disposition: SimulateRunDisposition,
+    calls_used: u64,
+    saw_unknown: bool,
     published_report_path: Option<PathBuf>,
     #[cfg(unix)]
     published_file: Option<crate::fs_util::PublishedFile>,
+}
+
+async fn run_counted_slot<F, Fut>(
+    allowance: &mut Option<crate::decision::answer_loop::Allowance>,
+    calls_used: &mut u32,
+    runner: &mut F,
+    req: NativeRequest,
+    model: ModelConfig,
+    timeout: Duration,
+) -> Result<(NativeCompletion, SlotExecution, SlotOutcome)>
+where
+    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    Fut: Future<Output = Result<NativeCompletion>>,
+{
+    if let Some(cur) = *allowance {
+        *allowance = Some(
+            crate::decision::answer_loop::debit(cur)
+                .context("approved simulation call allowance exhausted")?,
+        );
+    }
+    let comp = runner(req, model, timeout).await?;
+    let exec = map_execution(comp.evidence.execution);
+    let outcome = map_outcome(comp.evidence.outcome);
+    if exec == SlotExecution::NotStarted {
+        if let Some(cur) = allowance.as_mut() {
+            cur.spent = cur.spent.saturating_sub(1);
+        }
+    } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
+        *calls_used = calls_used.saturating_add(1);
+    }
+    Ok((comp, exec, outcome))
 }
 
 pub async fn simulate_answer(
@@ -1598,6 +1630,8 @@ where
         return Ok(SimulateSingleOutcome {
             data: out,
             disposition: SimulateRunDisposition::Completed,
+            calls_used: 0,
+            saw_unknown: false,
             published_report_path: None,
             #[cfg(unix)]
             published_file: None,
@@ -1728,23 +1762,15 @@ where
                     candidate_author: None,
                     author_history: None,
                 })?);
-                if let Some(cur) = allowance {
-                    allowance = Some(
-                        crate::decision::answer_loop::debit(cur)
-                            .context("approved simulation call allowance exhausted")?,
-                    );
-                }
-                let timeout = clamped_stage_timeout();
-                let comp = runner(req, inputs.pitch_model.clone(), timeout).await?;
-                let exec = map_execution(comp.evidence.execution);
-                let outcome = map_outcome(comp.evidence.outcome);
-                if exec == SlotExecution::NotStarted {
-                    if let Some(cur) = allowance.as_mut() {
-                        cur.spent = cur.spent.saturating_sub(1);
-                    }
-                } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
-                    calls_used = calls_used.saturating_add(1);
-                }
+                let (comp, exec, outcome) = run_counted_slot(
+                    &mut allowance,
+                    &mut calls_used,
+                    &mut runner,
+                    req,
+                    inputs.pitch_model.clone(),
+                    clamped_stage_timeout(),
+                )
+                .await?;
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
                 let mut draft_text: Option<String> = None;
                 let mut fallback_run_id: Option<String> = None;
@@ -1851,23 +1877,15 @@ where
                     sharpen_guidance: inputs.sharpen_guidance.clone(),
                     critique_context,
                 })?);
-                if let Some(cur) = allowance {
-                    allowance = Some(
-                        crate::decision::answer_loop::debit(cur)
-                            .context("approved simulation call allowance exhausted")?,
-                    );
-                }
-                let timeout = clamped_stage_timeout();
-                let comp = runner(req, inputs.sharpen_model.clone(), timeout).await?;
-                let exec = map_execution(comp.evidence.execution);
-                let outcome = map_outcome(comp.evidence.outcome);
-                if exec == SlotExecution::NotStarted {
-                    if let Some(cur) = allowance.as_mut() {
-                        cur.spent = cur.spent.saturating_sub(1);
-                    }
-                } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
-                    calls_used = calls_used.saturating_add(1);
-                }
+                let (comp, exec, outcome) = run_counted_slot(
+                    &mut allowance,
+                    &mut calls_used,
+                    &mut runner,
+                    req,
+                    inputs.sharpen_model.clone(),
+                    clamped_stage_timeout(),
+                )
+                .await?;
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
                 let mut draft_text: Option<String> = None;
                 let mut fallback_run_id: Option<String> = None;
@@ -1977,23 +1995,15 @@ where
                     &observed_slots,
                     challenger_slot_id,
                 );
-                if let Some(cur) = allowance {
-                    allowance = Some(
-                        crate::decision::answer_loop::debit(cur)
-                            .context("approved simulation call allowance exhausted")?,
-                    );
-                }
-                let timeout = clamped_stage_timeout();
-                let comp = runner(req, inputs.select_model.clone(), timeout).await?;
-                let exec = map_execution(comp.evidence.execution);
-                let outcome = map_outcome(comp.evidence.outcome);
-                if exec == SlotExecution::NotStarted {
-                    if let Some(cur) = allowance.as_mut() {
-                        cur.spent = cur.spent.saturating_sub(1);
-                    }
-                } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
-                    calls_used = calls_used.saturating_add(1);
-                }
+                let (comp, exec, outcome) = run_counted_slot(
+                    &mut allowance,
+                    &mut calls_used,
+                    &mut runner,
+                    req,
+                    inputs.select_model.clone(),
+                    clamped_stage_timeout(),
+                )
+                .await?;
                 let mut fallback_run_id: Option<String> = None;
                 let (decision, reason, rationale, grades, inc_disq, chal_disq) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
@@ -2195,23 +2205,16 @@ where
                 core_guidance: inputs.core_guidance.clone(),
                 select_guidance: inputs.select_guidance.clone(),
             })?);
-            if let Some(cur) = allowance {
-                allowance = Some(
-                    crate::decision::answer_loop::debit(cur)
-                        .context("approved simulation call allowance exhausted")?,
-                );
-            }
-            let timeout = clamped_stage_timeout();
-            let comp = runner(req, inputs.select_model.clone(), timeout).await?;
+            let (comp, exec, _outcome) = run_counted_slot(
+                &mut allowance,
+                &mut calls_used,
+                &mut runner,
+                req,
+                inputs.select_model.clone(),
+                clamped_stage_timeout(),
+            )
+            .await?;
             comparison_native_execution = Some(comp.evidence.execution);
-            let exec = map_execution(comp.evidence.execution);
-            if exec == SlotExecution::NotStarted {
-                if let Some(cur) = allowance.as_mut() {
-                    cur.spent = cur.spent.saturating_sub(1);
-                }
-            } else if matches!(exec, SlotExecution::Completed | SlotExecution::Unknown) {
-                calls_used = calls_used.saturating_add(1);
-            }
             simulated_local_comparison = match comp.result {
                 Ok(NativeArtifact::Select(sel)) => {
                     let observed_route = crate::solver::contract::observed_route_value(
@@ -2487,8 +2490,13 @@ where
             )),
         ),
         Err(crate::fs_util::AtomicWriteNewError::NotCreated(err)) => {
+            let saw_unknown = observed_slots
+                .iter()
+                .any(|s| s.execution == SlotExecution::Unknown)
+                || comparison_native_execution == Some(NativeExecution::Unknown);
             return Err(anyhow::Error::new(ReportPublicationError {
                 calls_used: u64::from(calls_used),
+                saw_unknown,
                 duration_seconds,
                 detail: format!(
                     "cannot publish private simulation report without replacement: {err}"
@@ -2501,8 +2509,13 @@ where
         let _ = pinned_dir;
         if let Err(err) = crate::fs_util::atomic_write_new(&report_path, &report_bytes, "agmi-sim")
         {
+            let saw_unknown = observed_slots
+                .iter()
+                .any(|s| s.execution == SlotExecution::Unknown)
+                || comparison_native_execution == Some(NativeExecution::Unknown);
             return Err(anyhow::Error::new(ReportPublicationError {
                 calls_used: u64::from(calls_used),
+                saw_unknown,
                 duration_seconds,
                 detail: format!(
                     "cannot publish private simulation report without replacement: {err}"
@@ -2598,9 +2611,15 @@ where
         outcome_data["publication_error"] = json!(pub_err);
     }
 
+    let saw_unknown = observed_slots
+        .iter()
+        .any(|s| s.execution == SlotExecution::Unknown)
+        || comparison_native_execution == Some(NativeExecution::Unknown);
     Ok(SimulateSingleOutcome {
         data: outcome_data,
         disposition,
+        calls_used: u64::from(calls_used),
+        saw_unknown,
         published_report_path: Some(report_path),
         #[cfg(unix)]
         published_file: Some(published_file),
@@ -2991,18 +3010,29 @@ where
         .map(|approved| crate::decision::answer_loop::Allowance { approved, spent: 0 });
     let mut runs = Vec::with_capacity(matched.len());
     let mut child_refs: Vec<ChildReportRef> = Vec::with_capacity(matched.len());
+    let mut halted_after_unknown = false;
+    let mut skipped_after_unknown: usize = 0;
     for (idx, (epoch, op_id)) in matched.iter().enumerate() {
+        if halted_after_unknown {
+            skipped_after_unknown = skipped_after_unknown.saturating_add(1);
+            runs.push(json!({
+                "epoch": epoch,
+                "operation_id": op_id,
+                "verdict": "skipped",
+                "failure_stage": "halted_after_unknown_slot",
+                "calls_used": 0,
+                "calls_attempted": 0,
+                "duration_seconds": 0,
+            }));
+            continue;
+        }
         let op_cap = if let Some(cur) = batch_allowance {
-            let remaining = cur
-                .approved
-                .checked_sub(cur.spent)
-                .context("approved batch simulation call allowance exhausted")?;
             let planned = per_op_planned[idx];
             ensure!(
                 crate::decision::answer_loop::approve(cur, planned, false),
-                "remaining batch simulation allowance ({remaining}) below operation plan ({planned})"
+                "remaining batch simulation allowance below operation plan ({planned})"
             );
-            Some(remaining)
+            Some(planned)
         } else {
             None
         };
@@ -3029,14 +3059,21 @@ where
         let epoch_elapsed = epoch_started.elapsed().as_secs();
         let observed_attempts = attempted_calls.load(std::sync::atomic::Ordering::Relaxed);
         total_calls_attempted = total_calls_attempted.saturating_add(observed_attempts);
+        let (charged_for_batch, child_unknown) = match &res {
+            Ok(outcome) => (outcome.calls_used, outcome.saw_unknown),
+            Err(err) => {
+                if let Some(pub_err) = err.downcast_ref::<ReportPublicationError>() {
+                    (pub_err.calls_used, pub_err.saw_unknown)
+                } else {
+                    (observed_attempts, observed_attempts > 0)
+                }
+            }
+        };
         if let Some(cur) = batch_allowance.as_mut() {
-            let charged = match &res {
-                Ok(outcome) => outcome.data["calls_used"]
-                    .as_u64()
-                    .unwrap_or(observed_attempts),
-                Err(_) => observed_attempts,
-            };
-            cur.spent = cur.spent.saturating_add(charged);
+            cur.spent = cur.spent.saturating_add(charged_for_batch);
+        }
+        if child_unknown {
+            halted_after_unknown = true;
         }
         match res {
             Ok(outcome) => {
@@ -3221,7 +3258,10 @@ where
     }
 
     let total_duration_seconds = batch_started.elapsed().as_secs();
-    let epochs_simulated = matched.len().saturating_sub(errors as usize);
+    let epochs_simulated = matched
+        .len()
+        .saturating_sub(errors as usize)
+        .saturating_sub(skipped_after_unknown);
     let partial = errors > 0 && epochs_simulated > 0;
     let all_failed = epochs_simulated == 0;
     let report_path = if let Some(path) = &opts.output {
@@ -3289,6 +3329,8 @@ where
         "epoch_range": {"start": opts.start_epoch, "end": opts.end_epoch},
         "epochs_requested": requested_count,
         "epochs_simulated": epochs_simulated,
+        "halted_after_unknown": halted_after_unknown,
+        "skipped_after_unknown": skipped_after_unknown,
         "skipped_epochs": skipped_epochs,
         "partial": partial,
         "all_failed": all_failed,
@@ -6128,7 +6170,7 @@ mod tests {
 
     #[tokio::test]
     async fn simulate_max_total_calls_batch_rejects_whole_batch_before_any_launch() {
-        let (dir, cfg, _op_loop, _op_native) = sim_fixture();
+        let (dir, cfg, _op_native, _op_loop) = sim_fixture();
         let cfg_path = dir.path().join("config.toml");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let calls_ref = calls.clone();
@@ -6136,8 +6178,8 @@ mod tests {
             &cfg_path,
             &cfg,
             &SimulateAnswerBatchOptions {
-                start_epoch: 51,
-                end_epoch: 52,
+                start_epoch: 50,
+                end_epoch: 51,
                 pitch_count: Some(2),
                 max_sharpen_rounds: Some(1),
                 model: None,
@@ -6149,7 +6191,7 @@ mod tests {
                 sharpen_guidance_file: None,
                 select_guidance_file: None,
                 start_from: StartFrom::Fresh,
-                max_total_calls: Some(5),
+                max_total_calls: Some(10),
                 output: None,
                 confirm: true,
             },
@@ -6162,6 +6204,75 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("--max-total-calls"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn simulate_max_total_calls_batch_halts_second_epoch_after_unknown() {
+        let (dir, cfg, _op_native, _op_loop) = sim_fixture();
+        let cfg_path = dir.path().join("config.toml");
+        let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seq_ref = seq.clone();
+        let out = simulate_answer_batch_with_runner(
+            &cfg_path,
+            &cfg,
+            &SimulateAnswerBatchOptions {
+                start_epoch: 50,
+                end_epoch: 51,
+                pitch_count: Some(2),
+                max_sharpen_rounds: Some(1),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                user_guidance_file: None,
+                rubric_file: None,
+                sharpen_guidance_file: None,
+                select_guidance_file: None,
+                start_from: StartFrom::Fresh,
+                max_total_calls: Some(12),
+                output: None,
+                confirm: true,
+            },
+            move |_, _, _| {
+                let n = seq_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(fake_ok_answer(
+                            "State machine journals preserve every commitment cleanly across restarts.",
+                        ))
+                    } else {
+                        Ok(NativeCompletion {
+                            result: Err(NativeReasonCode::HermesTimeout),
+                            evidence: NativeAttemptCompletion {
+                                phase: NativePhase::Inference,
+                                execution: NativeExecution::Unknown,
+                                outcome: NativeOutcome::Unknown,
+                                reason_code: NativeReasonCode::HermesTimeout,
+                                grade_failure: None,
+                                select_failure: None,
+                                process_failure: None,
+                                collected_at: Some(now()),
+                                preflight_started_at: Some(now()),
+                                inference_spawned_at: Some(now()),
+                                reported: Default::default(),
+                                cancellation: Default::default(),
+                            },
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(seq.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(out["halted_after_unknown"], json!(true));
+        assert_eq!(out["skipped_after_unknown"], json!(1));
+        assert_eq!(out["epochs_simulated"], json!(1));
+        assert_eq!(out["runs"][1]["verdict"], json!("skipped"));
+        assert_eq!(
+            out["runs"][1]["failure_stage"],
+            json!("halted_after_unknown_slot")
+        );
     }
 
     #[tokio::test]

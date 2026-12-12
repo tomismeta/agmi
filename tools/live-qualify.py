@@ -3,6 +3,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import os
 import pathlib
 import stat
@@ -10,6 +11,7 @@ import subprocess
 import sys
 
 OFFICIAL_MIN_SELECT_SAMPLES = 60
+MAX_OFFICIAL_RSS_DELTA_MIB = 16.0
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -188,6 +190,7 @@ def route_key_for_select(entry, requested_route):
 
 
 def check_select_hard_gates(entry, label, failures):
+    before = len(failures)
     decision = entry.get("decision")
     reason = entry.get("reason_code")
     order = entry.get("presentation_order")
@@ -204,38 +207,55 @@ def check_select_hard_gates(entry, label, failures):
         sim_preserves = preserves_b if order == "incumbent_first" else preserves_a
         if sim_preserves is False:
             failures.append(f"{label}: comparison preferred rule-ineligible simulated_winner")
+    return len(failures) > before
+
+
+def validate_daemon_sample(sample, label, failures):
+    if not sample:
+        failures.append(f"managed daemon {label} sample missing")
+        return False
+    ok = True
+    if sample.get("exe_matches_candidate") is not True:
+        failures.append(f"managed daemon {label} executable match not verified ({sample.get('exe_matches_candidate')!r})")
+        ok = False
+    if not isinstance(sample.get("pid"), int) or sample["pid"] <= 0:
+        failures.append(f"managed daemon {label} invalid pid ({sample.get('pid')!r})")
+        ok = False
+    if not isinstance(sample.get("invocation_id"), str) or not sample["invocation_id"]:
+        failures.append(f"managed daemon {label} missing invocation_id")
+        ok = False
+    if not isinstance(sample.get("start_monotonic"), str) or not sample["start_monotonic"] or sample["start_monotonic"] == "0":
+        failures.append(f"managed daemon {label} missing start_monotonic")
+        ok = False
+    if sample.get("n_restarts") is None:
+        failures.append(f"managed daemon {label} NRestarts unavailable")
+        ok = False
+    elif sample["n_restarts"] != 0:
+        failures.append(f"managed daemon {label} NRestarts={sample['n_restarts']} != 0")
+        ok = False
+    if not isinstance(sample.get("rss_kib"), int) or sample["rss_kib"] <= 0:
+        failures.append(f"managed daemon {label} VmRSS unavailable")
+        ok = False
+    return ok
 
 
 def validate_daemon_brackets(daemon_before, daemon_after, max_rss_delta_mib, unmanaged, failures):
     if unmanaged:
         return "unassessed"
-    if not daemon_before or not daemon_after:
-        failures.append(
-            f"managed daemon evidence missing (before={bool(daemon_before)}, after={bool(daemon_after)})"
-        )
-        return "fail"
-    if daemon_before.get("exe_matches_candidate") is False or daemon_after.get("exe_matches_candidate") is False:
-        failures.append("live daemon executable does not match candidate binary")
-    if daemon_after["pid"] != daemon_before["pid"]:
-        failures.append(f"live daemon PID changed ({daemon_before['pid']} -> {daemon_after['pid']})")
-    if (
-        daemon_before.get("invocation_id") != daemon_after.get("invocation_id")
-        or daemon_before.get("start_monotonic") != daemon_after.get("start_monotonic")
-    ):
-        failures.append("live daemon invocation continuity changed across qualification")
-    if daemon_before.get("n_restarts") is None or daemon_after.get("n_restarts") is None:
-        failures.append("live daemon NRestarts counter unavailable")
-    elif daemon_after["n_restarts"] != daemon_before["n_restarts"] or daemon_after["n_restarts"] != 0:
-        failures.append(
-            f"live daemon restarted ({daemon_before['n_restarts']} -> {daemon_after['n_restarts']})"
-        )
-    if daemon_before.get("rss_kib") is None or daemon_after.get("rss_kib") is None:
-        failures.append("live daemon VmRSS counter unavailable")
-    else:
+    before_len = len(failures)
+    ok_before = validate_daemon_sample(daemon_before, "before", failures)
+    ok_after = validate_daemon_sample(daemon_after, "after", failures)
+    if ok_before and ok_after:
+        if daemon_after["pid"] != daemon_before["pid"]:
+            failures.append(f"live daemon PID changed ({daemon_before['pid']} -> {daemon_after['pid']})")
+        if daemon_before["invocation_id"] != daemon_after["invocation_id"] or daemon_before["start_monotonic"] != daemon_after["start_monotonic"]:
+            failures.append("live daemon invocation continuity changed across qualification")
+        if daemon_after["n_restarts"] != daemon_before["n_restarts"]:
+            failures.append(f"live daemon restarted ({daemon_before['n_restarts']} -> {daemon_after['n_restarts']})")
         delta_mib = (daemon_after["rss_kib"] - daemon_before["rss_kib"]) / 1024.0
-        if delta_mib > max_rss_delta_mib:
+        if not math.isfinite(delta_mib) or delta_mib > max_rss_delta_mib:
             failures.append(f"live daemon RSS grew by {delta_mib:.1f} MiB (limit {max_rss_delta_mib} MiB)")
-    return "fail" if failures else "pass"
+    return "fail" if len(failures) > before_len else "pass"
 
 
 def evaluate_route_telemetry(route_stats, unattributed_stats, min_samples):
@@ -253,6 +273,37 @@ def evaluate_route_telemetry(route_stats, unattributed_stats, min_samples):
     return ("insufficient_evidence" if any_insufficient else "pass"), required
 
 
+def validate_rss_limit(limit: float):
+    if not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0.0 or limit > MAX_OFFICIAL_RSS_DELTA_MIB:
+        raise ValueError(
+            f"--max-rss-delta-mib must be finite in [0.0, {MAX_OFFICIAL_RSS_DELTA_MIB}], got {limit!r}"
+        )
+    return float(limit)
+
+
+def redacted_comparison(val):
+    if not isinstance(val, dict):
+        return val
+    return {k: v for k, v in val.items() if k != "rationale"}
+
+
+def recompute_charged_calls(full_report):
+    charged = 0
+    for slot in full_report.get("slots") or []:
+        if slot.get("execution") in ("completed", "unknown"):
+            charged += 1
+    cmp_data = full_report.get("simulated_local_comparison")
+    if isinstance(cmp_data, dict):
+        basis = cmp_data.get("basis")
+        if basis not in (
+            "identical_to_historical_baseline",
+            "skipped_run_deadline_reached",
+            "skipped_after_unknown_slot",
+        ) and cmp_data.get("execution") in ("completed", "unknown"):
+            charged += 1
+    return charged
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--agmi", type=pathlib.Path, default=pathlib.Path.home() / ".local/bin/agmi")
@@ -261,9 +312,10 @@ def main():
     parser.add_argument("--start-from", choices=("fresh", "submitted"), default="fresh")
     parser.add_argument("--max-total-calls", type=int, default=24)
     parser.add_argument("--min-select-samples", type=int, default=OFFICIAL_MIN_SELECT_SAMPLES)
-    parser.add_argument("--max-rss-delta-mib", type=float, default=16.0)
+    parser.add_argument("--max-rss-delta-mib", type=float, default=MAX_OFFICIAL_RSS_DELTA_MIB)
     parser.add_argument("--expected-sha256", default=None)
     parser.add_argument("--unmanaged", action="store_true")
+    parser.add_argument("--allow-smoke", action="store_true")
     parser.add_argument("--confirm", action="store_true")
     args = parser.parse_args()
 
@@ -271,6 +323,10 @@ def main():
         sys.exit("FAIL --max-total-calls must be >= 1")
     if args.min_select_samples < OFFICIAL_MIN_SELECT_SAMPLES:
         sys.exit(f"FAIL --min-select-samples must be >= {OFFICIAL_MIN_SELECT_SAMPLES} for official evidence")
+    try:
+        max_rss_delta_mib = validate_rss_limit(args.max_rss_delta_mib)
+    except ValueError as exc:
+        sys.exit(f"FAIL {exc}")
 
     agmi_bin = args.agmi.resolve(strict=True)
     actual_sha = sha256_file(agmi_bin)
@@ -320,7 +376,16 @@ def main():
             hard_failures.append(f"preview op #{op_id} returned invalid planned_max_calls={calls}")
             continue
         planned_total += calls
-        previews.append({"operation_id": op_id, "planned_max_calls": calls})
+        previews.append(
+            {
+                "operation_id": op_id,
+                "planned_max_calls": calls,
+                "epoch": data.get("epoch"),
+                "work_key": data.get("work_key"),
+                "start_from": data.get("start_from"),
+                "historical_payload_status": data.get("historical_payload_status"),
+            }
+        )
 
     if planned_total > args.max_total_calls:
         hard_failures.append(f"planned_total_calls={planned_total} exceeds --max-total-calls={args.max_total_calls}")
@@ -350,15 +415,33 @@ def main():
     if sp_proc.returncode == 0 and sp_proc.stdout.strip():
         state_dir = sp_proc.stdout.strip()
     daemon_before = sample_daemon_state(state_dir, agmi_bin)
+    if not args.unmanaged:
+        pre_daemon_failures = []
+        if not validate_daemon_sample(daemon_before, "before", pre_daemon_failures):
+            print(
+                json.dumps(
+                    {
+                        "mode": "aborted_before_confirm",
+                        "daemon_before": daemon_before,
+                        "hard_failures": pre_daemon_failures,
+                    },
+                    indent=2,
+                )
+            )
+            sys.exit(1)
+
     workers_before = sample_worker_pids()
 
-    route_stats = collections.defaultdict(lambda: {"executed": 0, "invalid": 0, "unknown": 0, "failure_details": collections.Counter()})
+    route_stats = collections.defaultdict(
+        lambda: {"executed": 0, "invalid": 0, "unknown": 0, "failure_details": collections.Counter()}
+    )
     unattributed = {"executed": 0, "invalid": 0, "unknown": 0, "failure_details": collections.Counter()}
     runs = []
 
     for preview in previews:
         op_id = preview["operation_id"]
         op_cap = preview["planned_max_calls"]
+        failures_before = len(hard_failures)
         proc = run_cmd(
             base
             + [
@@ -381,31 +464,36 @@ def main():
             hard_failures.append(str(exc))
             break
         data = env.get("data") if isinstance(env.get("data"), dict) else {}
-        op_failed = False
+        op_terminal = False
         if proc.returncode != 0:
             hard_failures.append(f"op #{op_id}: nonzero exit rc={proc.returncode}")
-            op_failed = True
+            op_terminal = True
         if env.get("ok") is not True:
             hard_failures.append(f"op #{op_id}: envelope ok={env.get('ok')!r}")
-            op_failed = True
+            op_terminal = True
         if data.get("confirmed") is not True:
             hard_failures.append(f"op #{op_id}: confirmed={data.get('confirmed')!r}")
-            op_failed = True
+            op_terminal = True
         if data.get("execution_disposition") != "completed":
             hard_failures.append(f"op #{op_id}: execution_disposition={data.get('execution_disposition')!r}")
-            op_failed = True
+            op_terminal = True
         if data.get("failure_stage") is not None:
             hard_failures.append(f"op #{op_id}: failure_stage={data.get('failure_stage')!r}")
-            op_failed = True
+            op_terminal = True
         for flag in ("report_published", "report_path_verified", "report_durability_confirmed"):
             if data.get(flag) is not True:
                 hard_failures.append(f"op #{op_id}: {flag}={data.get(flag)!r}")
-                op_failed = True
+                op_terminal = True
         if data.get("approved_max_total_calls") != op_cap:
             hard_failures.append(
                 f"op #{op_id}: approved_max_total_calls={data.get('approved_max_total_calls')!r} != {op_cap}"
             )
-            op_failed = True
+            op_terminal = True
+        if data.get("planned_max_calls") != op_cap:
+            hard_failures.append(
+                f"op #{op_id}: planned_max_calls drifted ({preview['planned_max_calls']} -> {data.get('planned_max_calls')!r})"
+            )
+            op_terminal = True
 
         report_path = data.get("report_path")
         full_report = None
@@ -414,59 +502,87 @@ def main():
                 full_report, _inode = open_verified_private_report(report_path)
             except Exception as exc:
                 hard_failures.append(f"op #{op_id}: private report verification failed: {exc}")
-                op_failed = True
+                op_terminal = True
         else:
             hard_failures.append(f"op #{op_id}: missing report_path={report_path!r}")
-            op_failed = True
+            op_terminal = True
 
         if full_report is not None:
             if full_report.get("submits_to_minepoa") is not False:
                 hard_failures.append(f"op #{op_id}: submits_to_minepoa was not false")
-                op_failed = True
+                op_terminal = True
             if full_report.get("mutates_production_journal") is not False:
                 hard_failures.append(f"op #{op_id}: mutates_production_journal was not false")
-                op_failed = True
-            for field in (
+                op_terminal = True
+            required_matching = (
                 "operation_id",
                 "run_id",
+                "epoch",
                 "start_from",
+                "historical_payload_status",
                 "stop_reason",
                 "calls_used",
-                "execution_disposition",
+                "planned_max_calls",
                 "approved_max_total_calls",
-            ):
-                if full_report.get(field) != data.get(field):
+                "execution_disposition",
+            )
+            for field in required_matching:
+                if data.get(field) is None or full_report.get(field) is None:
+                    hard_failures.append(f"op #{op_id}: missing required durable field {field}")
+                    op_terminal = True
+                elif full_report.get(field) != data.get(field):
                     hard_failures.append(
                         f"op #{op_id}: stdout/report mismatch on {field}: {data.get(field)!r} != {full_report.get(field)!r}"
                     )
-                    op_failed = True
+                    op_terminal = True
+            for preview_field in ("epoch", "work_key", "start_from", "historical_payload_status"):
+                if preview.get(preview_field) is not None and full_report.get(preview_field) != preview.get(preview_field):
+                    hard_failures.append(
+                        f"op #{op_id}: preview drift on {preview_field}: {preview.get(preview_field)!r} != {full_report.get(preview_field)!r}"
+                    )
+                    op_terminal = True
             if full_report.get("operation_id") != op_id:
                 hard_failures.append(f"op #{op_id}: report operation_id={full_report.get('operation_id')!r}")
-                op_failed = True
-            if int(full_report.get("calls_used") or 0) > op_cap:
-                hard_failures.append(f"op #{op_id}: calls_used={full_report.get('calls_used')} exceeded cap {op_cap}")
-                op_failed = True
+                op_terminal = True
+            reported_calls = full_report.get("calls_used")
+            recomputed_calls = recompute_charged_calls(full_report)
+            if not isinstance(reported_calls, int) or reported_calls != recomputed_calls or reported_calls > op_cap:
+                hard_failures.append(
+                    f"op #{op_id}: calls_used={reported_calls!r} recomputed={recomputed_calls} cap={op_cap}"
+                )
+                op_terminal = True
+            if redacted_comparison(full_report.get("simulated_local_comparison")) != redacted_comparison(
+                data.get("simulated_local_comparison")
+            ):
+                hard_failures.append(f"op #{op_id}: stdout/report comparison projection mismatch")
+                op_terminal = True
 
             select_requested = (data.get("stage_routes") or {}).get("select")
             saw_unknown = False
             for slot in full_report.get("slots") or []:
                 if saw_unknown:
                     hard_failures.append(f"op #{op_id}: slot #{slot.get('slot_id')} ran after unknown slot")
-                    op_failed = True
+                    op_terminal = True
                 if slot.get("execution") == "unknown":
                     saw_unknown = True
+                    op_terminal = True
                 if slot.get("stage") == "select":
                     slot_req = slot.get("requested_route") or select_requested
                     rk = route_key_for_select(slot, slot_req)
                     bucket = route_stats[rk] if rk is not None else unattributed
+                    if rk is None and slot.get("execution") in ("completed", "unknown"):
+                        op_terminal = True
                     if slot.get("execution") in ("completed", "unknown"):
                         bucket["executed"] += 1
                     if slot.get("outcome") == "invalid":
                         bucket["invalid"] += 1
                         bucket["failure_details"][slot.get("select_failure") or "unspecified"] += 1
+                        op_terminal = True
                     elif slot.get("outcome") == "unknown":
                         bucket["unknown"] += 1
-                    check_select_hard_gates(slot, f"op #{op_id} slot #{slot.get('slot_id')}", hard_failures)
+                        op_terminal = True
+                    if check_select_hard_gates(slot, f"op #{op_id} slot #{slot.get('slot_id')}", hard_failures):
+                        op_terminal = True
 
             cmp_data = full_report.get("simulated_local_comparison")
             if isinstance(cmp_data, dict):
@@ -474,7 +590,7 @@ def main():
                 if saw_unknown:
                     if basis != "skipped_after_unknown_slot":
                         hard_failures.append(f"op #{op_id}: comparison ran after unknown slot (basis={basis})")
-                        op_failed = True
+                        op_terminal = True
                 elif basis not in (
                     "identical_to_historical_baseline",
                     "skipped_run_deadline_reached",
@@ -484,16 +600,24 @@ def main():
                         cmp_req = cmp_data.get("requested_route") or select_requested
                         rk = route_key_for_select(cmp_data, cmp_req)
                         bucket = route_stats[rk] if rk is not None else unattributed
+                        if rk is None:
+                            op_terminal = True
                         bucket["executed"] += 1
                         if cmp_data.get("execution") == "unknown":
                             bucket["unknown"] += 1
+                            op_terminal = True
                         elif (
                             cmp_data.get("preferred") == "undecided"
                             and cmp_data.get("reason_code") == "artifact_select_invalid"
                         ):
                             bucket["invalid"] += 1
                             bucket["failure_details"][cmp_data.get("select_failure") or "unspecified"] += 1
-                    check_select_hard_gates(cmp_data, f"op #{op_id} comparison", hard_failures)
+                            op_terminal = True
+                    if check_select_hard_gates(cmp_data, f"op #{op_id} comparison", hard_failures):
+                        op_terminal = True
+
+        if len(hard_failures) > failures_before:
+            op_terminal = True
 
         runs.append(
             {
@@ -508,7 +632,7 @@ def main():
                 "winner_naturalness": data.get("winner_naturalness"),
             }
         )
-        if op_failed:
+        if op_terminal:
             break
 
     daemon_after = sample_daemon_state(state_dir, agmi_bin)
@@ -517,7 +641,7 @@ def main():
         hard_failures.append(f"surviving simulation worker PIDs after cleanup: {surviving_workers}")
 
     daemon_gate = validate_daemon_brackets(
-        daemon_before, daemon_after, args.max_rss_delta_mib, args.unmanaged, hard_failures
+        daemon_before, daemon_after, max_rss_delta_mib, args.unmanaged, hard_failures
     )
     rate_gate, min_required = evaluate_route_telemetry(route_stats, unattributed, args.min_select_samples)
 
@@ -545,8 +669,19 @@ def main():
         "failure_details": dict(unattributed["failure_details"]),
     }
 
+    if hard_failures or rate_gate == "fail" or daemon_gate == "fail":
+        qualification_status = "failed"
+        exit_code = 1
+    elif rate_gate == "pass" and daemon_gate == "pass":
+        qualification_status = "qualified"
+        exit_code = 0
+    else:
+        qualification_status = "smoke_only"
+        exit_code = 0 if args.allow_smoke else 2
+
     report = {
         "mode": "confirmed",
+        "qualification_status": qualification_status,
         "binary": str(agmi_bin),
         "sha256": confirm_sha,
         "runs": runs,
@@ -565,7 +700,7 @@ def main():
         "hard_failures": hard_failures,
     }
     print(json.dumps(report, indent=2))
-    sys.exit(1 if hard_failures or rate_gate == "fail" else 0)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

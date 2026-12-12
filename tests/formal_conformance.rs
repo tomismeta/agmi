@@ -4,9 +4,15 @@ mod decision;
 use decision::answer_loop::{Allowance, approve, debit};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_REPLY_BYTES: usize = 16_384;
+const ORACLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Rng(u64);
 
@@ -40,9 +46,84 @@ fn encode_option_allowance(opt: Option<Allowance>) -> Value {
     }
 }
 
-fn build_vectors() -> (Vec<(String, String, Value)>, usize, usize) {
+struct BranchCoverage {
+    approve_ok_no_cmp: usize,
+    approve_ok_cmp: usize,
+    approve_err_spent_gt_approved: usize,
+    approve_err_planned_overflow: usize,
+    approve_err_exceeds_remaining: usize,
+    debit_some: usize,
+    debit_none_eq: usize,
+    debit_none_gt: usize,
+}
+
+impl BranchCoverage {
+    fn new() -> Self {
+        Self {
+            approve_ok_no_cmp: 0,
+            approve_ok_cmp: 0,
+            approve_err_spent_gt_approved: 0,
+            approve_err_planned_overflow: 0,
+            approve_err_exceeds_remaining: 0,
+            debit_some: 0,
+            debit_none_eq: 0,
+            debit_none_gt: 0,
+        }
+    }
+
+    fn record_approve(&mut self, a: Allowance, loop_max: u64, comparison: bool, res: bool) {
+        if res {
+            if comparison {
+                self.approve_ok_cmp += 1;
+            } else {
+                self.approve_ok_no_cmp += 1;
+            }
+        } else if loop_max.checked_add(u64::from(comparison)).is_none() {
+            self.approve_err_planned_overflow += 1;
+        } else if a.approved.checked_sub(a.spent).is_none() {
+            self.approve_err_spent_gt_approved += 1;
+        } else {
+            self.approve_err_exceeds_remaining += 1;
+        }
+    }
+
+    fn record_debit(&mut self, a: Allowance, res: Option<Allowance>) {
+        if res.is_some() {
+            self.debit_some += 1;
+        } else if a.spent == a.approved {
+            self.debit_none_eq += 1;
+        } else {
+            self.debit_none_gt += 1;
+        }
+    }
+
+    fn assert_complete(&self) {
+        assert!(self.approve_ok_no_cmp > 0);
+        assert!(self.approve_ok_cmp > 0);
+        assert!(self.approve_err_spent_gt_approved > 0);
+        assert!(self.approve_err_planned_overflow > 0);
+        assert!(self.approve_err_exceeds_remaining > 0);
+        assert!(self.debit_some > 0);
+        assert!(self.debit_none_eq > 0);
+        assert!(self.debit_none_gt > 0);
+    }
+
+    fn total(&self) -> usize {
+        self.approve_ok_no_cmp
+            + self.approve_ok_cmp
+            + self.approve_err_spent_gt_approved
+            + self.approve_err_planned_overflow
+            + self.approve_err_exceeds_remaining
+            + self.debit_some
+            + self.debit_none_eq
+            + self.debit_none_gt
+    }
+}
+
+fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     let mut vectors: Vec<(String, String, Value)> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut cov = BranchCoverage::new();
     let mut push = |id: String, req: String, expected: Value| {
         assert!(seen_ids.insert(id.clone()), "duplicate case id {id}");
         vectors.push((id, req, expected));
@@ -65,11 +146,6 @@ fn build_vectors() -> (Vec<(String, String, Value)>, usize, usize) {
         u64::MAX,
     ];
 
-    let mut approve_true = 0usize;
-    let mut approve_false = 0usize;
-    let mut debit_some = 0usize;
-    let mut debit_none = 0usize;
-
     let mut seq = 0usize;
     for &approved in &boundaries {
         for &spent in &boundaries {
@@ -79,11 +155,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, usize, usize) {
                     seq += 1;
                     let id = format!("a.approve.b.{seq}");
                     let res = approve(a, loop_max, comparison);
-                    if res {
-                        approve_true += 1;
-                    } else {
-                        approve_false += 1;
-                    }
+                    cov.record_approve(a, loop_max, comparison, res);
                     let req = json!([
                         1,
                         id,
@@ -97,11 +169,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, usize, usize) {
             seq += 1;
             let id = format!("a.debit.b.{seq}");
             let res = debit(a);
-            if res.is_some() {
-                debit_some += 1;
-            } else {
-                debit_none += 1;
-            }
+            cov.record_debit(a, res);
             let req = json!([1, id, "A.debit", [encode_allowance(a)]]).to_string();
             push(id, req, encode_option_allowance(res));
         }
@@ -133,11 +201,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, usize, usize) {
 
         let id = format!("a.approve.r.{i}");
         let res = approve(a, loop_max, comparison);
-        if res {
-            approve_true += 1;
-        } else {
-            approve_false += 1;
-        }
+        cov.record_approve(a, loop_max, comparison, res);
         let req = json!([
             1,
             id,
@@ -149,46 +213,36 @@ fn build_vectors() -> (Vec<(String, String, Value)>, usize, usize) {
 
         let did = format!("a.debit.r.{i}");
         let dres = debit(a);
-        if dres.is_some() {
-            debit_some += 1;
-        } else {
-            debit_none += 1;
-        }
+        cov.record_debit(a, dres);
         let dreq = json!([1, did, "A.debit", [encode_allowance(a)]]).to_string();
         push(did, dreq, encode_option_allowance(dres));
     }
 
-    assert!(approve_true > 0 && approve_false > 0);
-    assert!(debit_some > 0 && debit_none > 0);
-    (
-        vectors,
-        approve_true + approve_false,
-        debit_some + debit_none,
-    )
+    cov.assert_complete();
+    (vectors, cov)
 }
 
 #[test]
 fn vector_manifest_covers_all_wave0_branches() {
-    let (vectors, approve_count, debit_count) = build_vectors();
-    assert!(approve_count >= 4096);
-    assert!(debit_count >= 4096);
-    assert_eq!(vectors.len(), approve_count + debit_count);
+    let (vectors, cov) = build_vectors();
+    cov.assert_complete();
+    assert_eq!(vectors.len(), cov.total());
+    assert!(vectors.len() >= 10_000);
 }
 
 #[test]
 #[ignore = "requires Lean toolchain"]
 fn lockstep() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let lean_dir = manifest_dir.join("formal/lean");
-    let oracle = lean_dir.join(".lake/build/bin/agmi-oracle");
+    let oracle = manifest_dir.join("formal/lean/.lake/build/bin/agmi-oracle");
     assert!(
         oracle.is_file(),
         "missing built Lean oracle at {}",
         oracle.display()
     );
 
-    let (vectors, approve_count, debit_count) = build_vectors();
-    assert!(approve_count > 0 && debit_count > 0);
+    let (vectors, cov) = build_vectors();
+    cov.assert_complete();
 
     let mut child = Command::new(&oracle)
         .stdin(Stdio::piped())
@@ -199,39 +253,133 @@ fn lockstep() {
 
     let mut stdin = child.stdin.take().expect("oracle stdin");
     let stdout = child.stdout.take().expect("oracle stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
+    let stderr = child.stderr.take().expect("oracle stderr");
 
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.take(MAX_REPLY_BYTES as u64).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+    let reader_handle = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut raw = Vec::new();
+            let mut limited = (&mut reader).take((MAX_REPLY_BYTES + 2) as u64);
+            match limited.read_until(b'\n', &mut raw) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(None));
+                    break;
+                }
+                Ok(_) => {
+                    if raw.len() > MAX_REPLY_BYTES + 1 {
+                        let _ = tx.send(Err("oracle reply exceeded 16384 bytes".into()));
+                        break;
+                    }
+                    if !raw.ends_with(b"\n") {
+                        let _ = tx.send(Err("oracle reply missing LF".into()));
+                        break;
+                    }
+                    match String::from_utf8(raw) {
+                        Ok(s) => {
+                            if tx.send(Ok(Some(s))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("invalid UTF-8 reply: {e}")));
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("stdout read error: {e}")));
+                    break;
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + ORACLE_TIMEOUT;
+    let mut failure: Option<String> = None;
     for (expected_id, req, expected_val) in &vectors {
-        writeln!(stdin, "{req}").expect("write oracle request");
-        stdin.flush().expect("flush oracle request");
-        line.clear();
-        let n = reader.read_line(&mut line).expect("read oracle reply");
-        assert!(n > 0, "unexpected EOF before case {expected_id}");
-        assert!(line.ends_with('\n'), "reply missing LF for {expected_id}");
-        let parsed: Value = serde_json::from_str(line.trim_end_matches('\n'))
-            .unwrap_or_else(|e| panic!("invalid JSON reply for {expected_id}: {e}: {line}"));
-        let arr = parsed.as_array().expect("reply must be JSON array");
-        assert_eq!(
-            arr.len(),
-            3,
-            "reply arity mismatch for {expected_id}: {parsed}"
-        );
-        assert_eq!(arr[0], json!(1));
-        assert_eq!(arr[1], json!(expected_id));
-        let res_arr = arr[2].as_array().expect("result must be 1-element array");
-        assert_eq!(res_arr.len(), 1);
-        assert_eq!(
-            &res_arr[0], expected_val,
-            "Lean/Rust divergence on {expected_id} req={req}"
-        );
+        if let Err(e) = writeln!(stdin, "{req}").and_then(|()| stdin.flush()) {
+            failure = Some(format!("write failed on {expected_id}: {e}"));
+            break;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            failure = Some(format!("oracle timeout before reply for {expected_id}"));
+            break;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(Ok(Some(line))) => {
+                let parsed: Value = match serde_json::from_str(line.trim_end_matches('\n')) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failure = Some(format!("invalid JSON for {expected_id}: {e}: {line}"));
+                        break;
+                    }
+                };
+                let Some(arr) = parsed.as_array() else {
+                    failure = Some(format!("non-array reply for {expected_id}: {parsed}"));
+                    break;
+                };
+                if arr.len() != 3 || arr[0] != json!(1) || arr[1] != json!(expected_id) {
+                    failure = Some(format!("envelope mismatch for {expected_id}: {parsed}"));
+                    break;
+                }
+                let Some(res_arr) = arr[2].as_array() else {
+                    failure = Some(format!("result not array for {expected_id}: {parsed}"));
+                    break;
+                };
+                if res_arr.len() != 1 || &res_arr[0] != expected_val {
+                    failure = Some(format!(
+                        "Lean/Rust divergence on {expected_id} req={req} expected={expected_val} got={parsed}"
+                    ));
+                    break;
+                }
+            }
+            Ok(Ok(None)) => {
+                failure = Some(format!("unexpected EOF before {expected_id}"));
+                break;
+            }
+            Ok(Err(e)) => {
+                failure = Some(format!("reader error on {expected_id}: {e}"));
+                break;
+            }
+            Err(_) => {
+                failure = Some(format!("timeout waiting for {expected_id}"));
+                break;
+            }
+        }
     }
 
     drop(stdin);
-    line.clear();
-    let trailing = reader.read_line(&mut line).expect("check EOF");
-    assert_eq!(trailing, 0, "unexpected trailing oracle output: {line}");
+    if failure.is_none() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(extra))) => failure = Some(format!("trailing output: {extra}")),
+            Ok(Err(e)) => failure = Some(e),
+            Err(_) => failure = Some("timeout waiting for oracle EOF".into()),
+        }
+    }
 
+    if failure.is_some() {
+        let _ = child.kill();
+    }
     let status = child.wait().expect("wait agmi-oracle");
-    assert!(status.success(), "agmi-oracle exited with {status}");
+    let _ = reader_handle.join();
+    let err_out = stderr_handle.join().unwrap_or_default();
+
+    if let Some(msg) = failure {
+        panic!("{msg}; status={status}; stderr={err_out}");
+    }
+    assert!(
+        status.success(),
+        "agmi-oracle exited with {status}; stderr={err_out}"
+    );
+    assert!(err_out.is_empty(), "unexpected oracle stderr: {err_out}");
 }

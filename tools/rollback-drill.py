@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import json
 import os
+import pwd
 import secrets
 import signal
 import sqlite3
@@ -21,8 +22,14 @@ PRIOR_V044 = {
     "journal_schema": "5",
     "update_protocol": "1",
     "source_dirty": "clean",
+    "profile": "release",
     "binary_sha256": "a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68",
 }
+
+
+def check(cond, msg: str):
+    if not cond:
+        raise AssertionError(msg)
 
 
 def sha256_file(path: str) -> str:
@@ -47,44 +54,54 @@ def parse_manifest(binary: str) -> dict[str, str]:
     return out
 
 
+def abs_non_symlink_regular(raw: str, label: str) -> str:
+    p = Path(os.path.abspath(raw))
+    if p.is_symlink() or not p.is_file():
+        raise SystemExit(f"{label} binary must be an existing regular non-symlink file: {p}")
+    return str(p)
+
+
 def validate_binaries(
     prior_arg: str,
     prior_sha_arg: str | None,
     cand_arg: str,
     cand_sha_arg: str | None,
     allow_rehearsal: bool,
+    expected_cand_version: str | None = None,
+    expected_cand_commit: str | None = None,
 ):
     pinned_alias = prior_arg == "v0.4.4"
     if pinned_alias:
         env_prior = os.environ.get("AGMI_PRIOR_BIN")
         if not env_prior:
             raise SystemExit("--prior v0.4.4 requires AGMI_PRIOR_BIN pointing to the verified v0.4.4 binary")
-        prior_path = Path(env_prior)
+        prior_abs = abs_non_symlink_regular(env_prior, "prior")
         expected_prior_sha = PRIOR_V044["binary_sha256"]
     else:
-        prior_path = Path(prior_arg)
+        prior_abs = abs_non_symlink_regular(prior_arg, "prior")
         expected_prior_sha = (prior_sha_arg or os.environ.get("AGMI_PRIOR_SHA256") or "").strip().lower()
         if not expected_prior_sha:
             raise SystemExit("explicit --prior path requires --prior-sha256 or AGMI_PRIOR_SHA256")
 
-    cand_path = Path(cand_arg)
-    for label, p in (("prior", prior_path), ("candidate", cand_path)):
-        if not p.is_file() or p.is_symlink():
-            raise SystemExit(f"{label} binary must be an existing regular non-symlink file: {p}")
+    cand_abs = abs_non_symlink_regular(cand_arg, "candidate")
 
-    prior_sha = sha256_file(str(prior_path))
+    prior_sha = sha256_file(prior_abs)
     if prior_sha != expected_prior_sha.lower():
         raise SystemExit(f"prior binary SHA-256 mismatch: expected {expected_prior_sha}, got {prior_sha}")
 
-    cand_sha = sha256_file(str(cand_path))
-    if cand_sha_arg and cand_sha != cand_sha_arg.lower():
-        raise SystemExit(f"candidate binary SHA-256 mismatch: expected {cand_sha_arg}, got {cand_sha}")
+    cand_sha = sha256_file(cand_abs)
+    expected_cand_sha = (cand_sha_arg or os.environ.get("AGMI_CANDIDATE_SHA256") or "").strip().lower()
+    if expected_cand_sha:
+        if cand_sha != expected_cand_sha:
+            raise SystemExit(f"candidate binary SHA-256 mismatch: expected {expected_cand_sha}, got {cand_sha}")
+    elif not allow_rehearsal:
+        raise SystemExit("release acceptance requires --candidate-sha256 or AGMI_CANDIDATE_SHA256")
 
     if prior_sha == cand_sha:
         raise SystemExit("prior and candidate binaries have identical SHA-256 digests")
 
-    prior_m = parse_manifest(str(prior_path))
-    cand_m = parse_manifest(str(cand_path))
+    prior_m = parse_manifest(prior_abs)
+    cand_m = parse_manifest(cand_abs)
 
     if prior_m.get("journal_schema") != "5" or cand_m.get("journal_schema") != "5":
         raise SystemExit(f"expected journal_schema=5 on both binaries: prior={prior_m} cand={cand_m}")
@@ -95,36 +112,72 @@ def validate_binaries(
             f"prior and candidate share identical version and commit: {prior_m.get('package_version')}@{prior_m.get('commit')}"
         )
 
-    rehearsal = False
-    if pinned_alias:
-        for field in ("package_version", "commit", "target", "source_dirty"):
-            if prior_m.get(field) != PRIOR_V044[field]:
-                raise SystemExit(
-                    f"prior v0.4.4 manifest mismatch on {field}: expected {PRIOR_V044[field]!r}, got {prior_m.get(field)!r}"
-                )
+    if expected_cand_version and cand_m.get("package_version") != expected_cand_version:
+        raise SystemExit(
+            f"candidate package_version mismatch: expected {expected_cand_version!r}, got {cand_m.get('package_version')!r}"
+        )
+    if expected_cand_commit and cand_m.get("commit") != expected_cand_commit:
+        raise SystemExit(
+            f"candidate commit mismatch: expected {expected_cand_commit!r}, got {cand_m.get('commit')!r}"
+        )
+
+    prior_matches_pinned = all(
+        prior_m.get(k) == PRIOR_V044[k]
+        for k in ("package_version", "commit", "target", "source_dirty", "profile")
+    ) and prior_sha == PRIOR_V044["binary_sha256"]
+
+    cand_is_release_musl = (
+        cand_m.get("target") == PRIOR_V044["target"]
+        and cand_m.get("profile") == "release"
+        and cand_m.get("source_dirty") == "clean"
+        and cand_m.get("package_version") != PRIOR_V044["package_version"]
+        and cand_m.get("commit") != PRIOR_V044["commit"]
+    )
+
+    if pinned_alias and not prior_matches_pinned:
+        raise SystemExit(f"prior v0.4.4 manifest/digest mismatch: {prior_m} sha={prior_sha}")
+
+    if not allow_rehearsal:
+        if not prior_matches_pinned:
+            raise SystemExit(
+                f"release acceptance requires exact pinned prior v0.4.4 tuple (use --allow-rehearsal for other priors): {prior_m}"
+            )
+        if not cand_is_release_musl:
+            raise SystemExit(
+                f"release acceptance requires clean release {PRIOR_V044['target']} candidate distinct from prior v0.4.4: {cand_m}"
+            )
+        mode = "release_acceptance"
     else:
-        if prior_m.get("profile") != "release" or prior_m.get("source_dirty") != "clean":
-            if not allow_rehearsal:
-                raise SystemExit(
-                    f"non-release/dirty prior binary requires --allow-rehearsal (profile={prior_m.get('profile')}, source_dirty={prior_m.get('source_dirty')})"
-                )
-            rehearsal = True
-        if prior_m.get("target") != PRIOR_V044["target"]:
-            if not allow_rehearsal:
-                raise SystemExit(
-                    f"non-Linux-musl prior target {prior_m.get('target')!r} requires --allow-rehearsal"
-                )
-            rehearsal = True
+        if prior_m.get("package_version") != PRIOR_V044["package_version"] or prior_m.get("commit") != PRIOR_V044["commit"]:
+            raise SystemExit(
+                f"rehearsal prior must still match v0.4.4 version/commit ({PRIOR_V044['package_version']}@{PRIOR_V044['commit']}): {prior_m}"
+            )
+        mode = "rehearsal"
 
     return {
-        "prior_path": str(prior_path),
-        "cand_path": str(cand_path),
+        "prior_path": prior_abs,
+        "cand_path": cand_abs,
         "prior_sha": prior_sha,
         "cand_sha": cand_sha,
         "prior_manifest": prior_m,
         "cand_manifest": cand_m,
-        "mode": "rehearsal" if rehearsal else "release_acceptance",
+        "mode": mode,
     }
+
+
+def check_disposable_account(allow_rehearsal: bool):
+    if allow_rehearsal:
+        return
+    if os.environ.get("AGMI_ROLLBACK_ISOLATED_UID") != "1":
+        raise SystemExit(
+            "release acceptance requires running under a disposable OS account with AGMI_ROLLBACK_ISOLATED_UID=1 (or pass --allow-rehearsal)"
+        )
+    pw = pwd.getpwuid(os.geteuid())
+    if os.geteuid() == 0:
+        raise SystemExit("release acceptance must run as a non-root disposable UID")
+    env_home = os.environ.get("HOME", "")
+    if env_home and os.path.realpath(env_home) != os.path.realpath(pw.pw_dir):
+        raise SystemExit(f"HOME ({env_home}) disagrees with passwd home ({pw.pw_dir})")
 
 
 def run_json(binary: str, args: list[str], expect_ok=None):
@@ -135,9 +188,10 @@ def run_json(binary: str, args: list[str], expect_ok=None):
             f"{binary} {args} produced empty stdout; rc={res.returncode} stderr={res.stderr}"
         )
     env = json.loads(out)
-    assert env.get("schema") == "agmi.cli.v1", f"unexpected schema: {env}"
+    check(env.get("schema") == "agmi.cli.v1", f"unexpected schema: {env}")
+    check((res.returncode == 0) == bool(env.get("ok")), f"exit/ok mismatch rc={res.returncode} env={env}")
     if expect_ok is not None:
-        assert env.get("ok") == expect_ok, f"expected ok={expect_ok} for {binary} {args}: {env}"
+        check(env.get("ok") == expect_ok, f"expected ok={expect_ok} for {binary} {args}: {env}")
     return env
 
 
@@ -146,7 +200,7 @@ def stop_clean(proc: subprocess.Popen, label: str):
         proc.send_signal(signal.SIGTERM)
     rc = proc.wait(timeout=10)
     stderr = proc.stderr.read() if proc.stderr else ""
-    assert rc == 0, f"{label} exited with rc={rc}: {stderr}"
+    check(rc == 0, f"{label} exited with rc={rc}: {stderr}")
 
 
 def wait_until(predicate, timeout: float, proc: subprocess.Popen | None, label: str, interval: float = 0.1):
@@ -168,6 +222,8 @@ def parse_args():
     ap.add_argument("--prior", required=True)
     ap.add_argument("--prior-sha256")
     ap.add_argument("--candidate-sha256")
+    ap.add_argument("--expected-candidate-version")
+    ap.add_argument("--expected-candidate-commit")
     ap.add_argument("--prior-label", default="prior")
     ap.add_argument("--candidate-label", default="candidate")
     ap.add_argument("--allow-rehearsal", action="store_true")
@@ -176,6 +232,8 @@ def parse_args():
 
 
 def main():
+    if sys.flags.optimize != 0:
+        raise SystemExit("rollback-drill.py refuses optimized Python execution (PYTHONOPTIMIZE/-O)")
     args = parse_args()
     info = validate_binaries(
         args.prior,
@@ -183,10 +241,13 @@ def main():
         args.candidate,
         args.candidate_sha256,
         args.allow_rehearsal,
+        args.expected_candidate_version,
+        args.expected_candidate_commit,
     )
     if args.verify_only:
         print(json.dumps(info, indent=2))
         return
+    check_disposable_account(args.allow_rehearsal)
 
     cand = info["cand_path"]
     prior = info["prior_path"]
@@ -209,16 +270,15 @@ def main():
         os.chmod(cred, 0o600)
 
         env = run_json(cand, ["--config", str(raw_cfg_path), "config", "init"], expect_ok=True)
-        assert env["data"]["created"] is True
+        check(env["data"]["created"] is True, f"config init did not create file: {env}")
         raw_cfg = raw_cfg_path.read_text()
-        assert "permit_ttl_seconds" not in raw_cfg
+        check("permit_ttl_seconds" not in raw_cfg, "unmodified onboarding config must omit permit_ttl_seconds")
         untouched_chk = run_json(prior, ["--config", str(raw_cfg_path), "config", "check"])
-        assert untouched_chk["schema"] == "agmi.cli.v1"
         if untouched_chk["ok"]:
-            assert untouched_chk["data"].get("valid") is True
+            check(untouched_chk["data"].get("valid") is True, f"untouched ok but invalid: {untouched_chk}")
         else:
             code = (untouched_chk.get("error") or {}).get("code")
-            assert code in ("config_invalid", "admin_guidance_missing", "config_missing"), untouched_chk
+            check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
             f"PASS [1a/9]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
@@ -240,18 +300,18 @@ def main():
         os.chmod(cfg, 0o600)
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
-        assert chk_prior["data"]["valid"] is True
+        check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
         print(f"PASS [1b/9]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
-        assert db_path.is_file()
+        check(db_path.is_file(), "state.sqlite3 not created")
 
         now = int(time.time())
         con = sqlite3.connect(db_path)
         cur = con.cursor()
         fmt = cur.execute("SELECT version FROM control WHERE singleton = 1").fetchone()[0]
-        assert fmt == 5, f"expected journal format 5, got {fmt}"
+        check(fmt == 5, f"expected journal format 5, got {fmt}")
 
         cur.execute(
             """INSERT OR REPLACE INTO lane_observations(lane, authority_epoch, generation, request_sequence, started_at, observed_at, epoch, first_observed_at, answered, fingerprint, challenge)
@@ -291,26 +351,26 @@ def main():
         con.close()
 
         ack = run_json(cand, ["--config", str(cfg), "recover", "ack", "--operation", "10"], expect_ok=True)
-        assert ack["data"]["state"] == "unknown"
-        assert ack["data"]["ledger_mutated"] is False
-        assert ack["data"]["replay_authorized"] is False
+        check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
+        check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
+        check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
         print(f"PASS [2/9]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
-        assert st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True
+        check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
         h_prior = run_json(prior, ["--config", str(cfg), "health", "--min-free-mib", "0"])
-        assert h_prior["type"] == "health" and "healthy" in h_prior["data"]
+        check(h_prior["type"] == "health" and "healthy" in h_prior["data"], f"prior health: {h_prior}")
         d_prior = run_json(prior, ["--config", str(cfg), "doctor"])
-        assert d_prior["type"] == "doctor"
+        check(d_prior["type"] == "doctor", f"prior doctor: {d_prior}")
         ops_prior = run_json(prior, ["--config", str(cfg), "operations", "list"], expect_ok=True)
-        assert {row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}
+        check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
-        assert "operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]]
+        check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
         print(f"PASS [3/9]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
-        assert "acknowledged_historical_uncertainty" in st_cand["data"]["warnings"]
-        assert "settlement_window_closed" in st_cand["data"]["warnings"]
+        check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
+        check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         print(f"PASS [4/9]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
@@ -475,7 +535,7 @@ mode = "off"
             run_json(cand, ["--config", str(live_cfg), "pause"], expect_ok=True)
             con = sqlite3.connect(live_db)
             repaired_pol = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=20").fetchone()[0])
-            assert repaired_pol.get("bound_job_expiry_conflict_revision") == 1, f"conflict marker missing: {repaired_pol}"
+            check(repaired_pol.get("bound_job_expiry_conflict_revision") == 1, f"conflict marker missing: {repaired_pol}")
             con.close()
             run_json(cand, ["--config", str(live_cfg), "resume"], expect_ok=True)
             con = sqlite3.connect(live_db)
@@ -503,12 +563,12 @@ mode = "off"
             finally:
                 stop_clean(pp, f"{p_lbl} disputed writer")
 
-            assert hits["prior_disputed"]["submit"] == 0, f"{p_lbl} submitted retry on disputed binding! hits={hits}"
+            check(hits["prior_disputed"]["submit"] == 0, f"{p_lbl} submitted retry on disputed binding! hits={hits}")
             con = sqlite3.connect(live_db)
             op_count_201 = con.execute("SELECT COUNT(*) FROM operations WHERE kind='answer' AND work_key LIKE '201:%'").fetchone()[0]
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
-            assert op_count_201 == 1 and job_after_201 == "job-disputed-201", (op_count_201, job_after_201, state_after_201)
+            check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
             print(f"PASS [5/9]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
@@ -529,7 +589,7 @@ mode = "off"
             con.execute("DELETE FROM read_state")
             con.execute("UPDATE schedule SET next_at=0")
             gen_before_compat, paused_before_compat = con.execute("SELECT generation, paused FROM control WHERE singleton=1").fetchone()
-            assert paused_before_compat == 0
+            check(paused_before_compat == 0, "expected unpaused before compat phase")
             con.commit()
             con.close()
 
@@ -552,15 +612,15 @@ mode = "off"
             con = sqlite3.connect(live_db)
             gen_after_compat, paused_after_compat = con.execute("SELECT generation, paused FROM control WHERE singleton=1").fetchone()
             compat_pol = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=20").fetchone()[0])
-            assert paused_after_compat == 0 and gen_after_compat == gen_before_compat
-            assert compat_pol.get("bound_job_expiry_conflict_revision") == 1
+            check(paused_after_compat == 0 and gen_after_compat == gen_before_compat, "compat phase mutated pause/gen")
+            check(compat_pol.get("bound_job_expiry_conflict_revision") == 1, "compat phase lost conflict marker")
             pol22 = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             exact_mirror_keys = {
                 "binding_revision", "bound_since", "first_observed_at",
                 "consecutive_404", "last_result_at", "last_status",
                 "observer_authority_epoch", "active_request_sequence",
             }
-            assert set(pol22["reconciliation"].keys()) == exact_mirror_keys, sorted(pol22["reconciliation"].keys())
+            check(set(pol22["reconciliation"].keys()) == exact_mirror_keys, f"mirror keys: {sorted(pol22['reconciliation'].keys())}")
             saved_first_observed_22 = pol22["reconciliation"]["first_observed_at"]
             time.sleep(1.5)
             con.execute("UPDATE operations SET next_at=0 WHERE id IN (20, 22)")
@@ -589,11 +649,11 @@ mode = "off"
             finally:
                 stop_clean(pp_compat, f"{p_lbl} no-pause compat writer")
 
-            assert hits["prior_no_pause_compat"]["submit"] == 0
+            check(hits["prior_no_pause_compat"]["submit"] == 0, f"unexpected submit in no-pause compat: {hits}")
             con = sqlite3.connect(live_db)
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
-            assert pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22
+            check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
             print(f"PASS [6/9]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
@@ -624,12 +684,37 @@ mode = "off"
                 def check_clean_expiry():
                     con = sqlite3.connect(live_db)
                     st21, job21 = con.execute("SELECT state, job_id FROM operations WHERE id=21").fetchone()
+                    rs21 = con.execute(
+                        "SELECT status, in_flight, finished_at FROM read_state WHERE operation_id=21 AND purpose='job'"
+                    ).fetchone()
+                    ev21 = con.execute(
+                        "SELECT COUNT(*) FROM events WHERE operation_id=21 AND code='queued_job_expired'"
+                    ).fetchone()[0]
                     con.close()
-                    return st21 == "expired" or job21 is None
+                    with lock:
+                        ex = hits["prior_undisputed"]["expiry"]
+                    return bool(
+                        ex >= 1
+                        and rs21
+                        and rs21[0] == 408
+                        and rs21[1] == 0
+                        and rs21[2] is not None
+                        and ev21 >= 1
+                        and job21 is None
+                        and st21 in ("retry", "expired", "dispatching", "unknown", "discarded")
+                    )
                 wait_until(check_clean_expiry, 12.0, pp_pos, f"{p_lbl} clean 408 expiry")
             finally:
                 stop_clean(pp_pos, f"{p_lbl} clean 408 writer")
-            print(f"PASS [7/9]: positive control confirmed {p_lbl} processes clean 408 expiry")
+            con = sqlite3.connect(live_db)
+            st21, job21 = con.execute("SELECT state, job_id FROM operations WHERE id=21").fetchone()
+            ev21 = con.execute(
+                "SELECT COUNT(*) FROM events WHERE operation_id=21 AND code='queued_job_expired'"
+            ).fetchone()[0]
+            con.close()
+            check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
+            check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
+            print(f"PASS [7/9]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -659,19 +744,14 @@ elif k == 'sharpen':
     (root / 'n.txt').write_text(str(n))
     out = json.dumps({'answer': f'A sharpened clock audits each bridge crossing cleanly ({n}) with daily unit locks.', 'score': None, 'reasoning': None})
 elif k == 'select':
-    if mode == 'cand_new':
-        sc = int((root / 'sc.txt').read_text()) + 1 if (root / 'sc.txt').exists() else 1
-        (root / 'sc.txt').write_text(str(sc))
-        if sc == 1:
-            out = 'Candidate A is clearly better than Candidate B.'
-        else:
-            out = json.dumps({'choice': 'A', 'reason_code': 'better_constraint_fit', 'grade_a': 3, 'grade_b': 2,
-                              'preserves_rules_a': True, 'preserves_rules_b': True,
-                              'rationale': 'Candidate A preserves all constraints cleanly.'})
-    elif mode == 'equal_grade_22':
+    if mode == 'equal_grade_22':
         out = json.dumps({'choice': 'B', 'reason_code': 'clearer_precision', 'grade_a': 2, 'grade_b': 2,
                           'preserves_rules_a': True, 'preserves_rules_b': True,
-                          'rationale': 'Candidate B tightens phrasing cleanly at equal passing grade.'})
+                          'rationale': 'Candidate B tightens phrasing cleanly at equal passing grade 2/2.'})
+    elif mode == 'equal_grade_33':
+        out = json.dumps({'choice': 'B', 'reason_code': 'stronger_mechanism', 'grade_a': 3, 'grade_b': 3,
+                          'preserves_rules_a': True, 'preserves_rules_b': True,
+                          'rationale': 'Candidate B deepens mechanism cleanly at equal passing grade 3/3.'})
     else:
         out = json.dumps({'choice': 'A', 'reason_code': 'better_constraint_fit', 'grade_a': 3, 'grade_b': 2,
                           'preserves_rules_a': True, 'preserves_rules_b': True,
@@ -766,8 +846,8 @@ max_attempts_per_work = 10
 [capabilities.answer.preparation.answer_loop]
 enabled = true
 pitch_count = 2
-max_sharpen_rounds = 1
-max_calls_per_run = 6
+max_sharpen_rounds = 2
+max_calls_per_run = 8
 slot_timeout_seconds = 10
 run_timeout_seconds = 60
 [capabilities.answer.model]
@@ -786,75 +866,71 @@ mode = "off"
                 def count_launches():
                     return len(launch_log.read_text().splitlines()) if launch_log.exists() else 0
 
-                (al_dir / "mode.txt").write_text("prior_clean")
-                run_json(prior, ["--config", str(al_cfg), "resume"], expect_ok=True)
-                p = subprocess.Popen([prior, "--config", str(al_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                try:
-                    def check_ep300():
-                        if not (al_state / "state.sqlite3").exists():
-                            return False
-                        con = sqlite3.connect(al_state / "state.sqlite3")
-                        r = con.execute("SELECT state, txid FROM operations WHERE kind='answer' AND work_key LIKE '300:%'").fetchone()
-                        con.close()
-                        return bool(r and r[0] == "final" and r[1])
-                    wait_until(check_ep300, 20.0, p, f"{p_lbl} epoch 300 final", 0.2)
-                finally:
-                    stop_clean(p, f"{p_lbl} epoch 300 writer")
-                assert al_srv_state["writes"] == 1
-                ep_c = run_json(cand, ["--config", str(al_cfg), "epoch", "--work-epoch", "300"], expect_ok=True)
-                assert len(ep_c["data"]["rows"]) == 1, ep_c
-                st_c = run_json(cand, ["--config", str(al_cfg), "status"], expect_ok=True)
-                assert st_c["data"]["initialized"] is True
+                def verify_resumed_no_replay(writer_bin: str, writer_lbl: str, expected_writes: int):
+                    launches_before = count_launches()
+                    con = sqlite3.connect(al_state / "state.sqlite3")
+                    prev_auth = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+                    prev_inst = con.execute("SELECT runtime_instance FROM runtime_state WHERE singleton=1").fetchone()
+                    con.close()
+                    prev_auth_epoch = prev_auth[0] if prev_auth else 0
+                    prev_instance = prev_inst[0] if prev_inst else None
+                    start_ts = int(time.time())
+                    proc = subprocess.Popen([writer_bin, "--config", str(al_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    try:
+                        def check_ready():
+                            con = sqlite3.connect(al_state / "state.sqlite3")
+                            ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+                            rs = con.execute("SELECT runtime_instance, observed_at, controller_stopped FROM runtime_state WHERE singleton=1").fetchone()
+                            con.close()
+                            return bool(
+                                ra
+                                and ra[0] > prev_auth_epoch
+                                and rs
+                                and rs[0]
+                                and rs[0] != prev_instance
+                                and rs[1] >= start_ts
+                                and rs[2] == 0
+                            )
+                        wait_until(check_ready, 10.0, proc, f"{writer_lbl} resumed readiness", 0.1)
+                        time.sleep(1.5)
+                    finally:
+                        stop_clean(proc, f"{writer_lbl} no-replay verification writer")
+                    check(al_srv_state["writes"] == expected_writes, f"{writer_lbl} replayed completed epoch! writes={al_srv_state['writes']} != {expected_writes}")
+                    check(count_launches() == launches_before, f"{writer_lbl} launched extra model calls on completed epoch")
 
-                al_srv_state["epoch"] = 301
-                (al_dir / "mode.txt").write_text("equal_grade_22")
-                p2 = subprocess.Popen([cand, "--config", str(al_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                try:
-                    def check_ep301():
-                        con = sqlite3.connect(al_state / "state.sqlite3")
-                        r = con.execute("SELECT state, txid FROM operations WHERE kind='answer' AND work_key LIKE '301:%'").fetchone()
-                        con.close()
-                        return bool(r and r[0] == "final" and r[1])
-                    wait_until(check_ep301, 20.0, p2, f"{c_lbl} epoch 301 final", 0.2)
-                finally:
-                    stop_clean(p2, f"{c_lbl} epoch 301 writer")
-                assert al_srv_state["writes"] == 2, al_srv_state
-                ep_p = run_json(prior, ["--config", str(al_cfg), "epoch", "--work-epoch", "301"], expect_ok=True)
-                assert len(ep_p["data"]["rows"]) == 1, ep_p
+                def run_complete_epoch(epoch_num: int, mode_name: str, writer_bin: str, reader_bin: str, w_lbl: str, r_lbl: str, expected_writes: int):
+                    al_srv_state["epoch"] = epoch_num
+                    (al_dir / "mode.txt").write_text(mode_name)
+                    if epoch_num == 300:
+                        run_json(writer_bin, ["--config", str(al_cfg), "resume"], expect_ok=True)
+                    proc = subprocess.Popen([writer_bin, "--config", str(al_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    try:
+                        def check_final():
+                            if not (al_state / "state.sqlite3").exists():
+                                return False
+                            con = sqlite3.connect(al_state / "state.sqlite3")
+                            r = con.execute(
+                                "SELECT o.state, o.txid, r.status FROM operations o JOIN answerloop_run r ON r.operation_id=o.id WHERE o.kind='answer' AND o.work_key LIKE ?",
+                                (f"{epoch_num}:%",),
+                            ).fetchone()
+                            con.close()
+                            return bool(r and r[0] == "final" and r[1] == f"{epoch_num:064x}" and r[2] == "completed_winner")
+                        wait_until(check_final, 25.0, proc, f"{w_lbl} epoch {epoch_num} final", 0.2)
+                    finally:
+                        stop_clean(proc, f"{w_lbl} epoch {epoch_num} writer")
+                    check(al_srv_state["writes"] == expected_writes, f"unexpected writes after epoch {epoch_num}: {al_srv_state}")
+                    ep_r = run_json(reader_bin, ["--config", str(al_cfg), "epoch", "--work-epoch", str(epoch_num)], expect_ok=True)
+                    check(len(ep_r["data"]["rows"]) == 1, f"{r_lbl} epoch read: {ep_r}")
+                    verify_resumed_no_replay(reader_bin, r_lbl, expected_writes)
 
-                launches_before_p3 = count_launches()
-                con = sqlite3.connect(al_state / "state.sqlite3")
-                prev_auth = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
-                prev_inst = con.execute("SELECT runtime_instance FROM runtime_state WHERE singleton=1").fetchone()
-                con.close()
-                prev_auth_epoch = prev_auth[0] if prev_auth else 0
-                prev_instance = prev_inst[0] if prev_inst else None
-                p3_start = int(time.time())
-                p3 = subprocess.Popen([prior, "--config", str(al_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                try:
-                    def check_p3_ready():
-                        con = sqlite3.connect(al_state / "state.sqlite3")
-                        ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
-                        rs = con.execute("SELECT runtime_instance, observed_at, controller_stopped FROM runtime_state WHERE singleton=1").fetchone()
-                        con.close()
-                        return bool(
-                            ra
-                            and ra[0] > prev_auth_epoch
-                            and rs
-                            and rs[0]
-                            and rs[0] != prev_instance
-                            and rs[1] >= p3_start
-                            and rs[2] == 0
-                        )
-                    wait_until(check_p3_ready, 10.0, p3, f"{p_lbl} resumed readiness", 0.1)
-                    time.sleep(1.5)
-                finally:
-                    stop_clean(p3, f"{p_lbl} no-replay verification writer")
-                assert al_srv_state["writes"] == 2, f"{p_lbl} replayed completed epoch 301! writes={al_srv_state['writes']}"
-                assert count_launches() == launches_before_p3, f"{p_lbl} launched extra model calls on completed epoch 301"
-                print(f"PASS [8/9]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 compat (0 replays, 0 extra launches)")
+                run_complete_epoch(300, "prior_clean", prior, cand, p_lbl, c_lbl, 1)
+                run_complete_epoch(301, "equal_grade_22", cand, prior, c_lbl, p_lbl, 2)
+                run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
+                print(
+                    f"PASS [8/9]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
+                )
 
-                def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str):
+                def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False):
                     al_srv_state["epoch"] = epoch_num
                     writes_before = al_srv_state["writes"]
                     (al_dir / "mode.txt").write_text("stall_sharpen")
@@ -878,16 +954,21 @@ mode = "off"
                         (op_row[0],),
                     ).fetchall() if op_row else []
                     con.close()
-                    assert op_row and op_row[1] == "loop_active", f"expected loop_active on {epoch_num}, got {op_row} slots={slots}"
-                    assert any(s[1] == "select" and s[3] == "captured" for s in slots), slots
-                    assert any(s[1] == "sharpen" and s[2] == "reserved" and s[4] is not None for s in slots), slots
+                    check(bool(op_row and op_row[1] == "loop_active"), f"expected loop_active on {epoch_num}, got {op_row} slots={slots}")
+                    check(any(s[1] == "select" and s[3] == "captured" for s in slots), f"missing captured select: {slots}")
+                    pre_sharpen = [s for s in slots if s[1] == "sharpen" and s[2] == "reserved" and s[4] is not None]
+                    check(len(pre_sharpen) == 1, f"expected 1 launched reserved sharpen, got {pre_sharpen}")
+                    sharpen_slot_id, sharpen_launch_at = pre_sharpen[0][0], pre_sharpen[0][4]
 
                     st_mid = run_json(consumer, ["--config", str(al_cfg), "status"], expect_ok=True)
-                    assert st_mid["data"]["initialized"] is True
+                    check(st_mid["data"]["initialized"] is True, f"mid status: {st_mid}")
                     ep_mid = run_json(consumer, ["--config", str(al_cfg), "epoch", "--work-epoch", str(epoch_num)], expect_ok=True)
-                    assert len(ep_mid["data"]["rows"]) >= 1, ep_mid
+                    check(len(ep_mid["data"]["rows"]) >= 1, f"mid epoch: {ep_mid}")
                     ops_mid = run_json(consumer, ["--config", str(al_cfg), "operations", "list"], expect_ok=True)
-                    assert any(r["operation_id"] == op_row[0] for r in ops_mid["data"]["operations"])
+                    check(any(r["operation_id"] == op_row[0] for r in ops_mid["data"]["operations"]), f"mid ops: {ops_mid}")
+
+                    if paused_recovery:
+                        run_json(consumer, ["--config", str(al_cfg), "pause"], expect_ok=True)
 
                     launches_before_recover = count_launches()
                     recovery_start = int(time.time())
@@ -898,14 +979,17 @@ mode = "off"
                             con = sqlite3.connect(al_state / "state.sqlite3")
                             st = con.execute("SELECT state FROM operations WHERE id=?", (op_row[0],)).fetchone()[0]
                             run_st = con.execute(
-                                "SELECT status FROM answerloop_run WHERE operation_id=?", (op_row[0],)
-                            ).fetchone()[0]
+                                "SELECT status, stop_reason FROM answerloop_run WHERE operation_id=?", (op_row[0],)
+                            ).fetchone()
                             con.close()
-                            return st == "model_unknown" and run_st == "aborted_unknown"
+                            return bool(st == "model_unknown" and run_st and run_st[0] == "aborted_unknown" and run_st[1] == "interrupted_recovery")
                         wait_until(check_recovered, 20.0, cons, f"{cons_lbl} recover interrupted epoch {epoch_num}", 0.1)
                         time.sleep(0.5)
                     finally:
                         stop_clean(cons, f"{cons_lbl} interrupted recovery writer")
+
+                    if paused_recovery:
+                        run_json(consumer, ["--config", str(al_cfg), "resume"], expect_ok=True)
 
                     con = sqlite3.connect(al_state / "state.sqlite3")
                     final_op = con.execute(
@@ -915,28 +999,69 @@ mode = "off"
                         "SELECT status, stop_reason FROM answerloop_run WHERE operation_id=?", (op_row[0],)
                     ).fetchone()
                     final_sharpen = con.execute(
-                        "SELECT execution, outcome, launch_at FROM answerloop_slot WHERE operation_id=? AND stage='sharpen' ORDER BY id DESC LIMIT 1",
-                        (op_row[0],),
+                        "SELECT id, execution, outcome, reason_code, launch_at FROM answerloop_slot WHERE id=?",
+                        (sharpen_slot_id,),
                     ).fetchone()
+                    unknown_sharpen_count = con.execute(
+                        "SELECT COUNT(*) FROM answerloop_slot WHERE operation_id=? AND stage='sharpen' AND execution='unknown'",
+                        (op_row[0],),
+                    ).fetchone()[0]
                     con.close()
 
-                    assert final_op[0] == "model_unknown", f"expected model_unknown, got {final_op}"
-                    assert final_op[1] is None, f"expected null payload after interrupted recovery, got {final_op[1]!r}"
-                    assert final_op[2] >= recovery_start + 55, f"expected >=60s backoff from recovery, got next_at={final_op[2]} start={recovery_start}"
-                    assert final_run[0] == "aborted_unknown", f"expected run aborted_unknown, got {final_run}"
-                    assert final_sharpen[0] == "unknown" and final_sharpen[2] is not None, f"expected launched unknown sharpen slot, got {final_sharpen}"
-                    assert al_srv_state["writes"] == writes_before, (
-                        f"forbidden POST during interrupted recovery! before={writes_before} after={al_srv_state['writes']}"
+                    check(final_op[0] == "model_unknown", f"expected model_unknown, got {final_op}")
+                    check(final_op[1] is None, f"expected null payload after interrupted recovery, got {final_op[1]!r}")
+                    check(final_op[2] >= recovery_start + 60, f"expected >=60s backoff from recovery, got next_at={final_op[2]} start={recovery_start}")
+                    check(final_run == ("aborted_unknown", "interrupted_recovery"), f"unexpected run state: {final_run}")
+                    check(
+                        final_sharpen == (sharpen_slot_id, "unknown", "unknown", "interrupted", sharpen_launch_at),
+                        f"unexpected sharpen slot state: {final_sharpen}",
                     )
-                    assert count_launches() == launches_before_recover, (
-                        f"forbidden extra model launch during interrupted recovery! before={launches_before_recover} after={count_launches()}"
+                    check(unknown_sharpen_count == 1, f"expected exactly 1 charged unknown sharpen slot, got {unknown_sharpen_count}")
+                    check(
+                        al_srv_state["writes"] == writes_before,
+                        f"forbidden POST during interrupted recovery! before={writes_before} after={al_srv_state['writes']}",
+                    )
+                    check(
+                        count_launches() == launches_before_recover,
+                        f"forbidden extra model launch during interrupted recovery! before={launches_before_recover} after={count_launches()}",
                     )
 
-                run_interrupted_sharpen(302, cand, prior, c_lbl, p_lbl)
-                run_interrupted_sharpen(303, prior, cand, p_lbl, c_lbl)
+                run_interrupted_sharpen(303, cand, prior, c_lbl, p_lbl, paused_recovery=False)
+                run_interrupted_sharpen(304, prior, cand, p_lbl, c_lbl, paused_recovery=False)
+                run_interrupted_sharpen(305, cand, prior, c_lbl, p_lbl, paused_recovery=True)
+
+                con = sqlite3.connect(al_state / "state.sqlite3")
+                last_op_id = con.execute("SELECT id FROM operations WHERE kind='answer' AND work_key LIKE '305:%'").fetchone()[0]
+                con.execute("UPDATE operations SET state='loop_active' WHERE id=?", (last_op_id,))
+                con.execute("UPDATE answerloop_run SET status='active', stop_reason=NULL WHERE operation_id=?", (last_op_id,))
+                con.execute("UPDATE answerloop_slot SET execution='not_started', outcome='not_started' WHERE operation_id=? AND execution='unknown'", (last_op_id,))
+                con.execute(
+                    "UPDATE answerloop_slot SET execution='reserved', outcome='pending', launch_at=NULL, reason_code=NULL WHERE operation_id=? AND stage='sharpen'",
+                    (last_op_id,),
+                )
+                con.commit()
+                con.close()
+                launches_before_prelaunch = count_launches()
+                writes_before_prelaunch = al_srv_state["writes"]
+                run_json(prior, ["--config", str(al_cfg), "pause"], expect_ok=True)
+                p_pre = subprocess.Popen([prior, "--config", str(al_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    def check_prelaunch_recovered():
+                        con = sqlite3.connect(al_state / "state.sqlite3")
+                        st = con.execute("SELECT state FROM operations WHERE id=?", (last_op_id,)).fetchone()[0]
+                        run_st = con.execute("SELECT status, stop_reason FROM answerloop_run WHERE operation_id=?", (last_op_id,)).fetchone()
+                        sh = con.execute("SELECT execution, outcome, launch_at FROM answerloop_slot WHERE operation_id=? AND stage='sharpen'", (last_op_id,)).fetchone()
+                        con.close()
+                        return bool(st == "rejected" and run_st == ("aborted_error", "interrupted_recovery") and sh == ("not_started", "not_started", None))
+                    wait_until(check_prelaunch_recovered, 15.0, p_pre, f"{p_lbl} prelaunch-reserved recovery", 0.1)
+                finally:
+                    stop_clean(p_pre, f"{p_lbl} prelaunch-reserved writer")
+                check(al_srv_state["writes"] == writes_before_prelaunch, "forbidden POST on prelaunch-reserved recovery")
+                check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
+
                 print(
-                    f"PASS [9/9]: bidirectional interrupted launched-Sharpen rollback "
-                    f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: model_unknown, aborted_unknown, 0 extra POSTs, 0 extra launches)"
+                    f"PASS [9/9]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
+                    f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
                 al_srv.shutdown()

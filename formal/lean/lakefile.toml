@@ -1,6 +1,7 @@
 name = "agmi"
 version = "0.1.0"
 defaultTargets = ["Agmi", "agmi-oracle"]
+moreLeanArgs = ["-DwarningAsError=true"]
 
 [[lean_lib]]
 name = "Agmi"

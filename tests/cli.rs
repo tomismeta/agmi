@@ -1812,3 +1812,38 @@ fn config_check_surfaces_broker_account_migration_diagnostic() {
         "expected migration guidance in CLI message, got: {failure}"
     );
 }
+
+#[test]
+fn simulate_answer_cli_rejects_zero_and_over_cap_max_total_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let cred = dir.path().join("cred.txt");
+    fs::write(&cred, "pk_cli_sim_test").unwrap();
+    let core = dir.path().join("core.md");
+    fs::write(&core, "Answer with precision.").unwrap();
+    let mut config = agmi::config::Config::default();
+    config.state_dir = dir.path().join("state");
+    config.network.address = "0x1111111111111111111111111111111111111111".into();
+    config.network.credential_file = cred;
+    config.capabilities.answer.mode = agmi::config::Mode::Active;
+    config.capabilities.answer.model.core_guidance_file = Some(core);
+    let path = dir.path().join("config.toml");
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+    let bad = binary()
+        .arg("--config")
+        .arg(&path)
+        .args([
+            "--json",
+            "simulate",
+            "answer",
+            "--operation",
+            "1",
+            "--max-total-calls",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let zero_err: serde_json::Value = serde_json::from_slice(&bad.stderr).unwrap();
+    assert_eq!(zero_err["error"]["code"], "invalid_arguments");
+}

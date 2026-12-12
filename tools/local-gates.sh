@@ -13,6 +13,7 @@ fi
 PRIOR_BIN=""
 PRIOR_SHA256="${AGMI_PRIOR_SHA256:-}"
 REHEARSAL=0
+SKIP_FORMAL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --prior)
@@ -27,8 +28,12 @@ while [[ $# -gt 0 ]]; do
       REHEARSAL=1
       shift 1
       ;;
+    --skip-formal)
+      SKIP_FORMAL=1
+      shift 1
+      ;;
     *)
-      echo "usage: $0 [--prior /path/to/prior-agmi|v0.4.4] [--prior-sha256 HEX] [--rehearsal]" >&2
+      echo "usage: $0 [--prior /path/to/prior-agmi|v0.4.4] [--prior-sha256 HEX] [--rehearsal] [--skip-formal]" >&2
       exit 2
       ;;
   esac
@@ -42,7 +47,7 @@ cargo +1.96.0 clippy --locked --all-targets -- -D warnings
 
 echo "==> Cargo.lock transport/dependency policy check"
 python3 -B - <<'PY'
-import subprocess, sys
+import subprocess
 tree = subprocess.check_output(
     ["cargo", "+1.96.0", "tree", "--locked", "-e", "features", "-i", "reqwest"],
     text=True,
@@ -58,7 +63,11 @@ cargo +1.96.0 test --locked --lib --bin agmi
 echo "==> python3 -B -m unittest discover -s tests -p test_qualification.py"
 python3 -B -m unittest discover -s tests -p test_qualification.py
 
-if command -v lake >/dev/null 2>&1 && [[ -f "$REPO_ROOT/formal/lean/lakefile.toml" ]]; then
+if [[ "$SKIP_FORMAL" -eq 0 ]]; then
+  if ! command -v lake >/dev/null 2>&1; then
+    echo "ERROR: Lean toolchain (lake) missing; install Lean 4.36.0 or pass --skip-formal for non-qualifying run" >&2
+    exit 1
+  fi
   echo "==> formal/lean lake build + axiom check + lockstep"
   (cd "$REPO_ROOT/formal/lean" && lake build)
   python3 -B - "$REPO_ROOT/formal/lean" <<'PY'
@@ -68,15 +77,14 @@ forbidden_re = re.compile(r"\b(sorry|admit|native_decide|axiom|unsafe)\b")
 for p in sorted(lean_dir.rglob("*.lean")):
     if ".lake" in p.parts:
         continue
-    text = p.read_text(encoding="utf-8")
-    if forbidden_re.search(text):
+    if forbidden_re.search(p.read_text(encoding="utf-8")):
         raise SystemExit(f"forbidden Lean construct in {p}")
-check = "\n".join([
-    "import Agmi",
-    "#print axioms Agmi.AnswerLoop.allowance_includes_comparison",
-    "#print axioms Agmi.AnswerLoop.debit_step_bounded",
-    "#print axioms Agmi.AnswerLoop.debit_trace_bounded",
-])
+expected_theorems = [
+    "Agmi.AnswerLoop.allowance_includes_comparison",
+    "Agmi.AnswerLoop.debit_step_bounded",
+    "Agmi.AnswerLoop.debit_trace_bounded",
+]
+check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected_theorems])
 proc = subprocess.run(
     ["lake", "env", "lean", "--stdin"],
     cwd=lean_dir,
@@ -86,22 +94,34 @@ proc = subprocess.run(
     check=True,
 )
 allowed = {"propext", "Classical.choice", "Quot.sound"}
+seen = set()
 for line in proc.stdout.splitlines():
+    for t in expected_theorems:
+        if f"'{t}'" in line:
+            seen.add(t)
     if "depends on axioms:" in line:
         raw = line.split("[", 1)[1].rsplit("]", 1)[0]
-        used = {x.strip() for x in raw.split(",") if x.strip()}
-        extra = used - allowed
+        extra = {x.strip() for x in raw.split(",") if x.strip()} - allowed
         if extra:
             raise SystemExit(f"disallowed Lean axioms: {extra} in {line}")
+missing = set(expected_theorems) - seen
+if missing:
+    raise SystemExit(f"missing verified Lean theorem outputs: {sorted(missing)}")
 PY
-  cargo +1.96.0 test --locked --test formal_conformance -- --ignored --exact lockstep
+  lockstep_out="$(cargo +1.96.0 test --locked --test formal_conformance -- --ignored --exact lockstep)"
+  printf '%s\n' "$lockstep_out"
+  if ! printf '%s\n' "$lockstep_out" | grep -Fq "test result: ok. 1 passed; 0 failed;"; then
+    echo "ERROR: formal_conformance lockstep did not execute exactly 1 passing test" >&2
+    exit 1
+  fi
 fi
 
 if [[ -n "$PRIOR_BIN" ]]; then
   echo "==> cargo build --locked --bin agmi"
   cargo +1.96.0 build --locked --bin agmi
   CAND_BIN="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/agmi"
-  DRILL_ARGS=(--prior "$PRIOR_BIN" --candidate "$CAND_BIN")
+  CAND_SHA256="$(python3 -B -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$CAND_BIN")"
+  DRILL_ARGS=(--prior "$PRIOR_BIN" --candidate "$CAND_BIN" --candidate-sha256 "$CAND_SHA256")
   if [[ -n "$PRIOR_SHA256" ]]; then
     DRILL_ARGS+=(--prior-sha256 "$PRIOR_SHA256")
   fi
