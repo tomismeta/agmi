@@ -1835,9 +1835,40 @@ pub(super) fn read_trusted_private_file_bounded(path: &Path, max_bytes: usize) -
     Ok(bytes)
 }
 
-/// Own all descendants, including when solve's future is dropped by shutdown or
-/// its deadline. Pause fences admission/results, not in-flight inference.
-/// kill_on_drop also reaps the direct child through Tokio's reaper.
+#[cfg(unix)]
+const GROUP_STOPPED: i32 = 0;
+#[cfg(unix)]
+const GROUP_DISARMED: i32 = -1;
+
+#[cfg(unix)]
+fn disarm_group(group: &std::sync::atomic::AtomicI32) {
+    group.store(GROUP_DISARMED, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(unix)]
+fn is_group_disarmed(group: &std::sync::atomic::AtomicI32) -> bool {
+    group.load(std::sync::atomic::Ordering::Acquire) == GROUP_DISARMED
+}
+
+#[cfg(unix)]
+fn take_armed_group(group: &std::sync::atomic::AtomicI32) -> Option<u32> {
+    let mut current = group.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if current <= GROUP_STOPPED {
+            return None;
+        }
+        match group.compare_exchange_weak(
+            current,
+            GROUP_STOPPED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(current as u32),
+            Err(next) => current = next,
+        }
+    }
+}
+
 struct OwnedChild {
     child: Child,
     #[cfg(unix)]
@@ -1847,37 +1878,78 @@ struct OwnedChild {
 impl OwnedChild {
     fn request_stop(&self) {
         #[cfg(unix)]
-        {
-            let pgid = self.group.swap(0, std::sync::atomic::Ordering::AcqRel);
-            if pgid > 0 {
-                let _ = crate::os::process::kill_group(pgid as u32, libc::SIGKILL);
-            }
-        }
+        kill_process_group(Some(&self.group));
     }
 
     fn kill_child(&mut self) {
-        self.request_stop();
+        #[cfg(unix)]
+        {
+            if is_group_disarmed(&self.group) {
+                return;
+            }
+            self.request_stop();
+            if is_group_disarmed(&self.group) {
+                return;
+            }
+            let Some(pid) = self.child.id() else {
+                disarm_group(&self.group);
+                return;
+            };
+            if matches!(
+                crate::os::process::wait_exited_nowait(pid),
+                Ok(crate::os::process::WaitExited::LostOwnership)
+            ) {
+                disarm_group(&self.group);
+                return;
+            }
+        }
         let _ = self.child.start_kill();
     }
 
     async fn stop_and_observe(&mut self) -> bool {
         self.kill_child();
-        // Kill the group before reaping its leader. Give the kernel a short async
-        // window to reap the SIGKILLed leader without blocking the Tokio worker;
-        // otherwise dropping Child hands it to Tokio's orphan reaper.
-        tokio::time::timeout(Duration::from_millis(50), self.child.wait())
-            .await
-            .is_ok_and(|res| res.is_ok())
+        #[cfg(unix)]
+        if is_group_disarmed(&self.group) {
+            return self.child.id().is_none();
+        }
+        let outcome = tokio::time::timeout(Duration::from_millis(50), self.child.wait()).await;
+        match outcome {
+            Ok(Ok(_)) => {
+                #[cfg(unix)]
+                disarm_group(&self.group);
+                true
+            }
+            Ok(Err(err)) => {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    disarm_group(&self.group);
+                }
+                #[cfg(not(unix))]
+                let _ = err;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     #[cfg(unix)]
     fn exited_unreaped(&self) -> Result<bool> {
-        let pid = self
-            .child
-            .id()
-            .context(NativeFailure("native_process_failed"))?;
-        crate::os::process::wait_exited_nowait(pid)
-            .map_err(|_| NativeFailure("native_process_failed").into())
+        if is_group_disarmed(&self.group) {
+            return Err(NativeFailure("native_process_failed").into());
+        }
+        let Some(pid) = self.child.id() else {
+            disarm_group(&self.group);
+            return Err(NativeFailure("native_process_failed").into());
+        };
+        match crate::os::process::wait_exited_nowait(pid) {
+            Ok(crate::os::process::WaitExited::Running) => Ok(false),
+            Ok(crate::os::process::WaitExited::Exited) => Ok(true),
+            Ok(crate::os::process::WaitExited::LostOwnership) => {
+                disarm_group(&self.group);
+                Err(NativeFailure("native_process_failed").into())
+            }
+            Err(_) => Err(NativeFailure("native_process_failed").into()),
+        }
     }
 
     #[cfg(not(unix))]
@@ -1900,11 +1972,20 @@ impl OwnedChild {
                     .context(NativeFailure("native_process_failed"))?;
             }
             self.kill_child();
+            if is_group_disarmed(&self.group) && self.child.id().is_some() {
+                return Err(NativeFailure("native_process_failed").into());
+            }
         }
-        self.child
-            .wait()
-            .await
-            .map_err(|_| NativeFailure("native_process_failed").into())
+        let res = self.child.wait().await;
+        #[cfg(unix)]
+        if res.is_ok()
+            || res
+                .as_ref()
+                .is_err_and(|err| err.raw_os_error() == Some(libc::ECHILD))
+        {
+            disarm_group(&self.group);
+        }
+        res.map_err(|_| NativeFailure("native_process_failed").into())
     }
 }
 
@@ -1916,10 +1997,19 @@ impl Drop for OwnedChild {
 
 fn kill_process_group(group: Option<&std::sync::Arc<std::sync::atomic::AtomicI32>>) {
     #[cfg(unix)]
-    if let Some(group) = group {
-        let pgid = group.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if pgid > 0 {
-            let _ = crate::os::process::kill_group(pgid as u32, libc::SIGKILL);
+    if let Some(group) = group
+        && let Some(pgid) = take_armed_group(group)
+    {
+        match crate::os::process::wait_exited_nowait(pgid) {
+            Ok(crate::os::process::WaitExited::LostOwnership) => {
+                disarm_group(group);
+            }
+            Ok(
+                crate::os::process::WaitExited::Running | crate::os::process::WaitExited::Exited,
+            )
+            | Err(_) => {
+                let _ = crate::os::process::kill_group(pgid, libc::SIGKILL);
+            }
         }
     }
     #[cfg(not(unix))]
@@ -2015,7 +2105,7 @@ fn spawn_owned(mut command: Command) -> Result<OwnedChild> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(false);
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(not(unix))]
@@ -2025,8 +2115,10 @@ fn spawn_owned(mut command: Command) -> Result<OwnedChild> {
         .context("native adapter launch failed")
         .map_err(|error| error.context(SolverNotStarted("executable_unavailable")))?;
     #[cfg(unix)]
+    let pid = child.id().context(NativeFailure("native_process_failed"))?;
+    #[cfg(unix)]
     let group = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
-        child.id().context(NativeFailure("native_process_failed"))? as i32,
+        i32::try_from(pid).map_err(|_| NativeFailure("native_process_failed"))?,
     ));
     Ok(OwnedChild {
         child,
@@ -3690,6 +3782,37 @@ invocation=${invocation%%\"*}
         drop(flight);
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!escaped.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn solver_owned_child_disarms_permanently_on_echild() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut owner = spawn_owned(command).unwrap();
+        let pid = owner.child.id().unwrap();
+        crate::os::process::reap_pid_raw_for_test(pid).unwrap();
+        assert_eq!(owner.child.id(), Some(pid));
+        assert!(owner.exited_unreaped().is_err());
+        assert!(is_group_disarmed(&owner.group));
+        assert!(take_armed_group(&owner.group).is_none());
+        owner.kill_child();
+        assert!(!owner.stop_and_observe().await);
+        assert!(is_group_disarmed(&owner.group));
+        drop(owner);
+
+        let mut command2 = Command::new("/bin/sh");
+        command2.args(["-c", "exit 0"]);
+        let mut owner2 = spawn_owned(command2).unwrap();
+        let pid2 = owner2.child.id().unwrap();
+        crate::os::process::reap_pid_raw_for_test(pid2).unwrap();
+        assert_eq!(owner2.child.id(), Some(pid2));
+        owner2.kill_child();
+        assert!(is_group_disarmed(&owner2.group));
+        assert!(take_armed_group(&owner2.group).is_none());
+        assert!(!owner2.stop_and_observe().await);
+        assert!(is_group_disarmed(&owner2.group));
+        drop(owner2);
     }
 
     #[cfg(unix)]

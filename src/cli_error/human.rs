@@ -254,7 +254,7 @@ fn render_health(out: &mut String, data: &Value, ui: &Ui) {
                 .as_array()
                 .map(|r| r.len() as u64)
         })
-        .unwrap_or(0);
+        .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
     let _ = writeln!(
         out,
         "  {}      identity={} · reads={reads_state} · restrictions={restrictions}",
@@ -1119,6 +1119,8 @@ fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     let (mut primary, mut bg) = (Vec::new(), Vec::new());
     for row in rows {
         let proven_bg = row["dependency"] == "background_remote_work"
+            && (row["historical"] != false || row["confirmed_finality"] == true)
+            && row["nonblocking_for_fresh_work"] != false
             && row["operation_id"].is_i64()
             && row["binding_revision"].is_i64()
             && row["state"].as_str() != Some("in_flight")
@@ -2276,9 +2278,6 @@ fn render_install_or_service(out: &mut String, kind: &str, data: &Value, ui: &Ui
                 .filter(|s| *s != "unavailable")
             {
                 let _ = write!(out, "; unit_file_state {ufs}");
-                if super::service_unit_needs_enable(&data["manager"], field) {
-                    let _ = write!(out, " (not enabled for boot; run `agmi service enable`)");
-                }
             }
             if let Some(loaded) = unit["loaded_release"].as_str() {
                 let _ = write!(out, "; release {}", short_chars(loaded, 16, false));

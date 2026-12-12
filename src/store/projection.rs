@@ -2,7 +2,14 @@ use super::*;
 use crate::endpoints::Endpoint;
 use crate::solver::contract::{NativeAttemptCompletion, NativeOutcome};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LanePendingWorkTotals {
+    pub background: u64,
+    pub bound: u64,
+    pub automatic: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PendingWorkTotals {
     pub total: u64,
     pub current: u64,
@@ -12,9 +19,13 @@ pub(crate) struct PendingWorkTotals {
     pub historical_unbound_unknown: u64,
     pub historical_acknowledged_unknown: u64,
     pub historical_uncertainty_aged: u64,
+    pub historical_unacknowledged_aged_unknown: u64,
+    pub live_unknown: u64,
     pub settlement_window_closed: u64,
     pub nonblocking_background: u64,
+    pub background_retained: u64,
     pub required_for_current_work: u64,
+    pub by_lane: std::collections::BTreeMap<String, LanePendingWorkTotals>,
     pub by_status: std::collections::BTreeMap<String, u64>,
     pub oldest_operation_id: Option<i64>,
     pub oldest_created_at: Option<i64>,
@@ -26,10 +37,117 @@ pub(crate) struct PendingWorkTotals {
     pub earliest_retry_not_before: Option<i64>,
 }
 
+impl Default for PendingWorkTotals {
+    fn default() -> Self {
+        let mut by_lane = std::collections::BTreeMap::new();
+        for lane in LaneId::NAMES {
+            by_lane.insert(lane.to_owned(), LanePendingWorkTotals::default());
+        }
+        Self {
+            total: 0,
+            current: 0,
+            blocker: 0,
+            historical: 0,
+            historical_retired_404: 0,
+            historical_unbound_unknown: 0,
+            historical_acknowledged_unknown: 0,
+            historical_uncertainty_aged: 0,
+            historical_unacknowledged_aged_unknown: 0,
+            live_unknown: 0,
+            settlement_window_closed: 0,
+            nonblocking_background: 0,
+            background_retained: 0,
+            required_for_current_work: 0,
+            by_lane,
+            by_status: std::collections::BTreeMap::new(),
+            oldest_operation_id: None,
+            oldest_created_at: None,
+            oldest_blocked_since: None,
+            earliest_model_deadline: None,
+            earliest_http_deadline: None,
+            earliest_pending_execution_deadline: None,
+            earliest_next_at: None,
+            earliest_retry_not_before: None,
+        }
+    }
+}
+
 fn min_opt(slot: &mut Option<i64>, candidate: Option<i64>) {
     if let Some(v) = candidate {
         *slot = Some(slot.map_or(v, |p| p.min(v)));
     }
+}
+
+fn observation_rank(obs: &Value, at: i64) -> i64 {
+    match obs["status"].as_str() {
+        Some("in_flight") => i64::MIN,
+        Some("retired" | "settlement_window_closed") => i64::MAX,
+        _ => obs["not_before"].as_i64().filter(|&t| t > at).unwrap_or(at),
+    }
+}
+
+fn witness_tier(
+    base: u8,
+    op_id: i64,
+    best_selected: &[Option<(i64, i64)>; LaneId::COUNT],
+    best_missing: &[Option<(i64, i64)>; LaneId::COUNT],
+) -> u8 {
+    if best_selected
+        .iter()
+        .any(|slot| slot.is_some_and(|(_, best_id)| best_id == op_id))
+        || best_missing
+            .iter()
+            .any(|slot| slot.is_some_and(|(_, best_id)| best_id == op_id))
+    {
+        base.max(2)
+    } else {
+        base
+    }
+}
+
+fn row_nonblocking_and_historical(
+    fact: &inspection::PageFact,
+    settlement_closed: bool,
+    historical_unbound_unknown: bool,
+    retired_404: bool,
+    latest_observed_epoch: Option<u64>,
+    context: Option<&RemoteWorkContext>,
+    at: i64,
+) -> (Option<bool>, bool, bool) {
+    let nonblocking_flat = context.and_then(|ctx| {
+        if settlement_closed {
+            Some(true)
+        } else {
+            ctx.nonblocking(&fact.state, fact.settlement_epoch, &fact.key)
+        }
+    });
+    let historical_aged = fact.state == "unknown"
+        && nonblocking_flat == Some(true)
+        && fact
+            .settlement_epoch
+            .zip(latest_observed_epoch)
+            .is_some_and(|(ep, latest)| latest >= ep.saturating_add(2))
+        && at.saturating_sub(fact.updated_at) >= crate::store::HISTORICAL_UNCERTAINTY_AGE_SECONDS;
+    let row_historical = if fact.kind == LaneId::Judge {
+        settlement_closed
+            || historical_unbound_unknown
+            || context.is_some_and(|ctx| {
+                ctx.historical(fact.settlement_epoch, &fact.key, fact.updated_at)
+                    || judging_work_proven_background_at(&ctx.assessment, &fact.key, at)
+            })
+    } else {
+        settlement_closed
+            || historical_unbound_unknown
+            || historical_aged
+            || retired_404
+            || context.is_some_and(|ctx| {
+                ctx.historical(fact.settlement_epoch, &fact.key, fact.updated_at)
+                    || (!ctx.positively_current_at(&fact.state, fact.epoch, &fact.key, at)
+                        && nonblocking_flat != Some(false)
+                        && ctx.monotone_historical_epoch(fact.epoch))
+            })
+    };
+    (nonblocking_flat, historical_aged, row_historical)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -345,9 +463,78 @@ impl RemoteWorkScope {
     }
 }
 
-/// Aggregate exclusions cannot identify a retained operation. A positive
-/// witness remains useful when truncated; absence requires complete witnesses.
+fn judging_work_positively_listed_at(assessment: &Value, key: &str, at: i64) -> bool {
+    if assessment["observed_at"]
+        .as_i64()
+        .is_none_or(|observed| observed < 0 || observed > at)
+        || assessment["valid_until"]
+            .as_i64()
+            .is_none_or(|until| until <= at)
+    {
+        return false;
+    }
+    let relevant = |reason: &str| reason == "already_attempted" || reason.starts_with("model_");
+    assessment["excluded_work"]
+        .as_array()
+        .is_some_and(|witnesses| {
+            witnesses.iter().any(|row| {
+                row["reason"].as_str().is_some_and(relevant)
+                    && row["work_key"]
+                        .as_str()
+                        .is_some_and(|current| current.eq_ignore_ascii_case(key))
+            })
+        })
+}
+
+fn judging_work_proven_background_at(assessment: &Value, key: &str, at: i64) -> bool {
+    if assessment["observed_at"]
+        .as_i64()
+        .is_none_or(|observed| observed < 0 || observed > at)
+        || assessment["valid_until"]
+            .as_i64()
+            .is_none_or(|until| until <= at)
+        || !assessment["source"].is_string()
+    {
+        return false;
+    }
+    if judging_work_positively_listed_at(assessment, key, at) {
+        return false;
+    }
+    if assessment["locally_judgeable"] == true {
+        return true;
+    }
+    if assessment["completeness"] != "complete" {
+        return false;
+    }
+    let relevant = |reason: &str| reason == "already_attempted" || reason.starts_with("model_");
+    let Some(count) = assessment["exclusions"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(reason, _)| relevant(reason))
+        .try_fold(0_u64, |acc, (_, count)| acc.checked_add(count.as_u64()?))
+    else {
+        return false;
+    };
+    if count == 0 {
+        return true;
+    }
+    let Some(witnesses) = assessment["excluded_work"].as_array() else {
+        return false;
+    };
+    let covered = witnesses
+        .iter()
+        .filter(|row| {
+            row["reason"].as_str().is_some_and(relevant) && row["work_key"].as_str().is_some()
+        })
+        .count() as u64;
+    assessment["excluded_work_truncated"] == false && covered >= count
+}
+
 fn judging_work_current_at(assessment: &Value, key: &str, at: i64) -> Option<bool> {
+    if judging_work_positively_listed_at(assessment, key, at) {
+        return Some(true);
+    }
     if assessment["locally_judgeable"] == true {
         return Some(false);
     }
@@ -372,14 +559,6 @@ fn judging_work_current_at(assessment: &Value, key: &str, at: i64) -> Option<boo
         return None;
     }
     let witnesses = assessment["excluded_work"].as_array()?;
-    if witnesses.iter().any(|row| {
-        row["reason"].as_str().is_some_and(relevant)
-            && row["work_key"]
-                .as_str()
-                .is_some_and(|current| current.eq_ignore_ascii_case(key))
-    }) {
-        return Some(true);
-    }
     let covered = witnesses
         .iter()
         .filter(|row| {
@@ -461,10 +640,10 @@ fn judging_model_scope(context: &RemoteWorkContext, key: &str, op_updated_at: i6
     }
 }
 
-/// One lane's bounded, validated participation-relevance snapshot.
 pub(super) struct RemoteWorkContext {
     kind: LaneId,
     scope: RemoteWorkScope,
+    strict_release_blocked: bool,
     observation: Option<Value>,
     assessment: Value,
     original: Option<Operation>,
@@ -484,15 +663,12 @@ impl RemoteWorkContext {
     pub(super) fn has_decay_provenance(&self) -> bool {
         self.decay_provenance
     }
-    pub(super) fn admission_open(&self) -> bool {
-        self.scope.admission_open
+    pub(super) fn decay_admission_open(&self) -> bool {
+        self.scope.admission_open && !self.strict_release_blocked
     }
     pub(super) fn context_at(&self) -> i64 {
         self.at
     }
-    /// Monotone historical proof for read-decay throttling only: once a stamped
-    /// current-authority observation has seen a strictly newer epoch (or >=2 epochs
-    /// newer for Judge), a transient discovery timeout cannot un-age past epochs.
     pub(super) fn monotone_historical_epoch(&self, epoch: Option<u64>) -> bool {
         let Some(work) = epoch else {
             return false;
@@ -511,6 +687,9 @@ impl RemoteWorkContext {
     }
     pub(super) fn set_admission_open(&mut self, open: bool) {
         self.scope.admission_open = open;
+    }
+    pub(super) fn set_strict_release_blocked(&mut self, blocked: bool) {
+        self.strict_release_blocked = blocked;
     }
     pub(super) fn decay_current_at(&self, config: &Config, at: i64) -> bool {
         if !self.fresh || !self.decay_provenance || at < self.at {
@@ -533,7 +712,12 @@ impl RemoteWorkContext {
         };
         until.is_some_and(|until| at < until)
     }
-    pub(super) fn nonblocking(&self, state: &str, epoch: Option<u64>, key: &str) -> Option<bool> {
+    pub(super) fn lane_nonblocking(
+        &self,
+        state: &str,
+        epoch: Option<u64>,
+        key: &str,
+    ) -> Option<bool> {
         self.scope.background(
             state,
             epoch,
@@ -541,6 +725,22 @@ impl RemoteWorkContext {
             key,
             self.at,
         )
+    }
+    pub(super) fn nonblocking(&self, state: &str, epoch: Option<u64>, key: &str) -> Option<bool> {
+        self.lane_nonblocking(state, epoch, key)
+    }
+    pub(super) fn positively_current_at(
+        &self,
+        state: &str,
+        epoch: Option<u64>,
+        key: &str,
+        at: i64,
+    ) -> bool {
+        if self.kind == LaneId::Judge {
+            return judging_work_positively_listed_at(&self.assessment, key, at)
+                || judging_work_current_at(&self.assessment, key, at) == Some(true);
+        }
+        self.nonblocking(state, epoch, key) == Some(false)
     }
 
     fn requires_binding(&self, state: &str, epoch: Option<u64>, key: &str) -> bool {
@@ -641,6 +841,88 @@ impl Store {
             .admission_intent(config, kind, blocker)?
             .blocker
             .is_none())
+    }
+
+    pub(super) fn account_strict_release_blocked(&self, config: &Config) -> Result<bool> {
+        self.account_strict_release_blocked_with(config, None)
+    }
+
+    pub(super) fn account_strict_release_blocked_with(
+        &self,
+        config: &Config,
+        accounting: Option<&accounting::AccountingReadSnapshot>,
+    ) -> Result<bool> {
+        let any_strict = LaneId::ALL.into_iter().any(|lane| {
+            config.mode(lane) == Mode::Active
+                && config.participation(lane).mode == ParticipationMode::Strict
+        });
+        if !any_strict {
+            return Ok(false);
+        }
+        let has_unresolved = match accounting {
+            Some(snapshot) => snapshot.has_unresolved(),
+            None => self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE state IN ('dispatching','queued','unknown','included_pending'))",
+                [],
+                |r| r.get(0),
+            )?,
+        };
+        if !has_unresolved {
+            return Ok(false);
+        }
+        for lane in LaneId::ALL {
+            if config.mode(lane) == Mode::Active
+                && config.participation(lane).mode == ParticipationMode::Strict
+            {
+                let paused: bool = self.db.query_row(
+                    "SELECT paused FROM lane_control WHERE lane=?1",
+                    [lane.as_str()],
+                    |r| r.get(0),
+                )?;
+                if !paused {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn lane_decay_context(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        at: i64,
+        lane_revision: Option<&str>,
+        finite_totals: &mut Option<[UncertaintyAccounting; LaneId::COUNT]>,
+        strict_blocked: &mut Option<bool>,
+    ) -> Result<RemoteWorkContext> {
+        let mut context =
+            self.remote_observation_context_with_revision(config, lane, at, true, lane_revision)?;
+        let policy = config.participation(lane);
+        let index = inspection::lane_index(lane);
+        let mut totals = if policy.mode == ParticipationMode::ParticipationFirst
+            && policy.max_unresolved_operations == CountLimit::Unbounded
+        {
+            Self::uncertainty_accounting(&self.db, config, lane, None, None, false)?
+        } else {
+            if finite_totals.is_none() {
+                *finite_totals = Some(accounting::reconciliation_totals(&self.db, config)?);
+            }
+            finite_totals.as_ref().expect("initialized totals")[index].clone()
+        };
+        let open =
+            self.fresh_lane_admission_open(config, lane, context.epoch(), at, &mut totals)?;
+        context.set_admission_open(open);
+        let strict = match *strict_blocked {
+            Some(value) => value,
+            None => {
+                let value = self.account_strict_release_blocked(config)?;
+                *strict_blocked = Some(value);
+                value
+            }
+        };
+        context.set_strict_release_blocked(strict);
+        Ok(context)
     }
 
     pub(super) fn remote_observation_context(
@@ -785,6 +1067,7 @@ impl Store {
                 epoch,
                 ..RemoteWorkScope::default()
             },
+            strict_release_blocked: false,
             observation,
             assessment,
             fresh,
@@ -907,9 +1190,12 @@ impl Store {
                 .filter(|_| retry_blocker.is_none())
                 .and_then(|original| original.strict_epoch),
         };
+        let strict_release_blocked =
+            self.account_strict_release_blocked_with(config, Some(accounting))?;
         Ok(RemoteWorkContext {
             kind,
             scope,
+            strict_release_blocked,
             observation,
             assessment,
             original,
@@ -1127,10 +1413,10 @@ impl Store {
             pre_intent_blocker,
         };
         if op.is_none() {
-            snapshot
-                .admissions
-                .borrow_mut()
-                .insert((kind, cache_epoch), projection.clone());
+            let mut admissions = snapshot.admissions.borrow_mut();
+            if admissions.len() < 64 {
+                admissions.insert((kind, cache_epoch), projection.clone());
+            }
         }
         Ok(projection)
     }
@@ -1138,6 +1424,9 @@ impl Store {
     fn current_read_projection_with(
         &self,
         facts_snapshot: &inspection::SnapshotFacts,
+        effective_config: Option<&Config>,
+        work_scopes: Option<&[RemoteWorkContext]>,
+        lane_revisions: Option<&Value>,
     ) -> Result<(Value, bool)> {
         let (_, identity) = self.diagnostic_journal_identity()?;
         let authority = format!(
@@ -1168,7 +1457,8 @@ impl Store {
         let public_prefix = serde_json::to_value(Endpoint::ExplorerTx)?;
         let public_prefix = public_prefix.as_str().context("unexpected endpoint name")?;
         let at = facts_snapshot.at;
-        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let settlement_epoch = sql_strict_solver_epoch_expr("o.request");
         let prov = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
         let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
         let mut stmt = self.db.prepare(&format!(
@@ -1178,7 +1468,7 @@ impl Store {
                 FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource'
                 AND target=(?4 || ':' || r.resource) AND read_class!=0),0) ELSE 0 END,
             o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
-            {strict_epoch},o.created_at,o.updated_at,{prov},{read_cols}
+            {decay_epoch},{settlement_epoch},o.created_at,o.updated_at,{prov},{read_cols}
             FROM read_state r
             LEFT JOIN operations o ON o.id=r.operation_id AND o.binding_revision=r.binding_revision
             LEFT JOIN operation_evidence e ON e.operation_id=o.id
@@ -1191,6 +1481,10 @@ impl Store {
             ORDER BY CASE WHEN r.purpose='identity' THEN 0 WHEN r.purpose='discovery' THEN 1 ELSE 2 END,
                 r.in_flight DESC,CASE WHEN r.operation_id IS NOT NULL THEN 0 ELSE 1 END,r.owner,r.purpose,r.resource LIMIT 257"
         ))?;
+        let mut lazy_contexts: [Option<RemoteWorkContext>; LaneId::COUNT] =
+            std::array::from_fn(|_| None);
+        let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
+        let mut strict_blocked: Option<bool> = None;
         let mut rows = Vec::new();
         let mut truncated = false;
         let mut cursor =
@@ -1208,16 +1502,16 @@ impl Store {
                 (shared, shared_server, shared_local, shared_retained)
             };
             let read = inspection::PageReadState {
-                started_at: r.get(22)?,
-                finished_at: r.get(23)?,
-                status: r.get(24)?,
-                usable_at: r.get(25)?,
-                last_http_success_at: r.get(26)?,
-                in_flight: r.get(27)?,
-                local: r.get(28)?,
-                server: r.get(29)?,
-                retained: r.get(30)?,
-                failures: r.get(31)?,
+                started_at: r.get(23)?,
+                finished_at: r.get(24)?,
+                status: r.get(25)?,
+                usable_at: r.get(26)?,
+                last_http_success_at: r.get(27)?,
+                in_flight: r.get(28)?,
+                local: r.get(29)?,
+                server: r.get(30)?,
+                retained: r.get(31)?,
+                failures: r.get(32)?,
             };
             let resource_floor: i64 = r.get(9)?;
             let next = read
@@ -1240,23 +1534,76 @@ impl Store {
                 "shared_server_not_before":shared_server,"shared_local_not_before":shared_local,
                 "shared_retained_not_before":shared_retained,"resource_not_before":resource_floor,
                 "next_at":next,"due_in_seconds":next.saturating_sub(at).max(0)});
-            if purpose == "job"
-                && !read.in_flight
-                && let Some(op_id) = op_id
+            if let Some(op_id) = op_id
                 && r.get::<_, Option<String>>(10)?.is_some()
             {
                 let fact = inspection::PageFact::from_row_with_id(op_id, r, 10)?;
-                match facts_snapshot.eval_decay(&fact, None)? {
-                    crate::decision::reconciliation::Decay::Retired => {
-                        row["effective_next_at"] = Value::Null;
-                        row["cadence_reason"] = json!("missing_job_retired");
+                let idx = inspection::lane_index(fact.kind);
+                let context = if let Some(scopes) = work_scopes {
+                    scopes.get(idx)
+                } else {
+                    if lazy_contexts[idx].is_none()
+                        && let (Some(cfg), Some(revs)) = (effective_config, lane_revisions)
+                    {
+                        lazy_contexts[idx] = Some(self.lane_decay_context(
+                            cfg,
+                            fact.kind,
+                            at,
+                            revs[fact.kind.as_str()].as_str(),
+                            &mut finite_totals,
+                            &mut strict_blocked,
+                        )?);
                     }
-                    crate::decision::reconciliation::Decay::Paced(cadence, due_at) => {
-                        row["effective_next_at"] = json!(next.max(due_at));
-                        row["cadence_reason"] = json!("historical_missing_binding");
-                        row["decay_cadence_seconds"] = json!(cadence);
+                    lazy_contexts[idx].as_ref()
+                };
+                let disp = facts_snapshot
+                    .eval_polling_disposition(&fact, effective_config.zip(context))?;
+                let (nonblocking_flat, _, row_historical) = row_nonblocking_and_historical(
+                    &fact,
+                    disp.settlement_closed,
+                    false,
+                    disp.retired,
+                    facts_snapshot.latest_epoch,
+                    context,
+                    at,
+                );
+                row["historical"] = json!(row_historical);
+                row["confirmed_finality"] = json!(fact.state == "confirmed");
+                row["nonblocking_for_fresh_work"] = json!(nonblocking_flat == Some(true));
+                row["settlement_window_closed"] = json!(disp.settlement_closed);
+                row["automatic_eligible"] = json!(disp.automatic_eligible);
+                if disp.settlement_closed && !read.in_flight {
+                    row["effective_next_at"] = Value::Null;
+                    row["next_eligible_at"] = Value::Null;
+                    row["cadence_reason"] = json!("settlement_window_closed");
+                } else if purpose == "job" && !read.in_flight {
+                    match disp.decay {
+                        crate::decision::reconciliation::Decay::Retired => {
+                            row["effective_next_at"] = Value::Null;
+                            row["next_eligible_at"] = Value::Null;
+                            row["cadence_reason"] = json!("missing_job_retired");
+                        }
+                        crate::decision::reconciliation::Decay::Paced(cadence, due_at) => {
+                            let eff = next.max(due_at);
+                            row["effective_next_at"] = json!(eff);
+                            row["next_eligible_at"] = json!(eff);
+                            row["cadence_reason"] = json!("historical_missing_binding");
+                            row["decay_cadence_seconds"] = json!(cadence);
+                        }
+                        crate::decision::reconciliation::Decay::Ordinary => {
+                            row["next_eligible_at"] = if disp.automatic_eligible {
+                                json!(next)
+                            } else {
+                                Value::Null
+                            };
+                        }
                     }
-                    crate::decision::reconciliation::Decay::Ordinary => {}
+                } else {
+                    row["next_eligible_at"] = if disp.automatic_eligible && !read.in_flight {
+                        json!(next)
+                    } else {
+                        Value::Null
+                    };
                 }
             }
             rows.push(row);
@@ -1267,7 +1614,27 @@ impl Store {
     pub(crate) fn reads_projection(&self) -> Result<Value> {
         let snapshot = self.db.unchecked_transaction()?;
         let facts_snapshot = inspection::SnapshotFacts::load(&self.db, now())?;
-        let (reads, reads_truncated) = self.current_read_projection_with(&facts_snapshot)?;
+        let policy = if self.has_table("runtime_policy")? && self.has_table("runtime_state")? {
+            self.diagnostic_runtime_policy()?
+        } else {
+            None
+        };
+        let effective_config = if let Some(ref policy) = policy {
+            let (_, stored) = self.diagnostic_journal_identity()?;
+            Self::diagnostic_applied_config(&Config::default(), &stored, Some(policy))?
+        } else {
+            None
+        };
+        let lane_revisions = policy
+            .as_ref()
+            .filter(|_| effective_config.is_some())
+            .map(|p| &p["lane_revisions"]);
+        let (reads, reads_truncated) = self.current_read_projection_with(
+            &facts_snapshot,
+            effective_config.as_ref(),
+            None,
+            lane_revisions,
+        )?;
         snapshot.commit()?;
         Ok(json!({"reads":reads,"reads_truncated":reads_truncated}))
     }
@@ -1330,7 +1697,7 @@ impl Store {
                     }
                 }
                 let cand_epoch: Option<u64> = candidate.get(2)?;
-                if context.nonblocking(state, cand_epoch, key) == Some(false) {
+                if context.lane_nonblocking(state, cand_epoch, key) == Some(false) {
                     id = Some(candidate.get::<_, i64>(0)?);
                     selected_op_epoch = cand_epoch;
                     break;
@@ -1892,6 +2259,10 @@ impl Store {
         self.status_with_mode(config, None)
     }
 
+    pub(crate) fn status_compact(&self, config: &Config) -> Result<Value> {
+        self.status_with_mode(config, Some(64))
+    }
+
     pub(crate) fn status_with_mode(
         &self,
         config: &Config,
@@ -1999,7 +2370,12 @@ impl Store {
                 lanes[kind.as_str()] = Value::Null;
             }
         }
-        let (reads, reads_truncated) = self.current_read_projection_with(&facts_snapshot)?;
+        let (reads, reads_truncated) = self.current_read_projection_with(
+            &facts_snapshot,
+            effective_config.as_ref(),
+            (!work_scopes.is_empty()).then_some(work_scopes.as_slice()),
+            None,
+        )?;
         let mut read_page_keys: std::collections::HashMap<i64, Value> =
             std::collections::HashMap::new();
         let mut poll_ids = std::collections::HashSet::new();
@@ -2015,15 +2391,32 @@ impl Store {
                 });
             }
         }
-        let mut blocker_ids = std::collections::HashSet::new();
+        let mut blocker_sample_ids = std::collections::HashSet::new();
         let mut selected_lane_ids = std::collections::HashSet::new();
-        for lane in LaneId::NAMES {
+        let mut account_wide_blocker = false;
+        let mut effect_in_flight_blocker = false;
+        let mut lane_capacity_blocker = [false; LaneId::COUNT];
+        for lane_id in LaneId::ALL {
+            let lane = lane_id.as_str();
+            let lane_idx = inspection::lane_index(lane_id);
             if let Some(id) = work[lane]["operation_id"].as_i64() {
                 poll_ids.insert(id);
                 selected_lane_ids.insert(id);
             }
             for detail in [&work[lane]["admission"], &lanes[lane]] {
                 if detail["required_release"].as_u64().is_some_and(|n| n > 0) {
+                    match detail["reason"].as_str() {
+                        Some("account_uncertainty" | "manual_authorization_required") => {
+                            account_wide_blocker = true;
+                        }
+                        Some("effect_in_flight") => {
+                            effect_in_flight_blocker = true;
+                        }
+                        Some("lane_unresolved_capacity") => {
+                            lane_capacity_blocker[lane_idx] = true;
+                        }
+                        _ => {}
+                    }
                     for id in detail["blocker_ids"]
                         .as_array()
                         .into_iter()
@@ -2031,7 +2424,7 @@ impl Store {
                         .filter_map(Value::as_i64)
                     {
                         poll_ids.insert(id);
-                        blocker_ids.insert(id);
+                        blocker_sample_ids.insert(id);
                     }
                 }
             }
@@ -2046,24 +2439,41 @@ impl Store {
             .get(inspection::lane_index(LaneId::Judge))
             .map(|scope| &scope.assessment)
             .unwrap_or(&fallback_judge_assessment);
-        let mut pending_work: Vec<(bool, Value)> = Vec::new();
+        let mut pending_work: Vec<(u8, i64, Value)> = Vec::new();
+        let mut best_bg_selected: [Option<(i64, i64)>; LaneId::COUNT] = [None; LaneId::COUNT];
+        let mut best_bg_missing: [Option<(i64, i64)>; LaneId::COUNT] = [None; LaneId::COUNT];
         let mut captured_work = Vec::new();
         let mut totals = PendingWorkTotals::default();
         let mut omitted_count = 0_u64;
         let mut required_read_keys: Vec<Value> = Vec::new();
         let mut extra_missing = [false; LaneId::COUNT];
-        let mut answer_perm_cache: std::collections::HashMap<u64, bool> =
-            std::collections::HashMap::new();
+        let has_links = self.has_table("operation_links")?;
         let decay_o_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
         let strict_o_epoch = sql_strict_solver_epoch_expr("o.request");
+        let accepted_strict_epoch = sql_strict_solver_epoch_expr("accepted.request");
+        let direct_witness_expr = if has_links {
+            format!(
+                "CASE WHEN o.kind='answer' AND o.state='unknown' AND o.job_id IS NULL AND o.txid IS NULL AND e.dispatch_sequence IS NOT NULL
+                 THEN EXISTS(
+                     SELECT 1 FROM operation_links link
+                     JOIN operations accepted ON accepted.id=link.operation_id
+                     WHERE link.retry_of=o.id
+                       AND accepted.id>o.id AND accepted.kind='answer' AND accepted.txid IS NOT NULL
+                       AND accepted.state IN ('included_pending','confirmed','final')
+                       AND {strict_o_epoch}={accepted_strict_epoch}
+                 ) ELSE 0 END"
+            )
+        } else {
+            "0".to_owned()
+        };
         let prov = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
         let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
         let read_join = inspection::SQL_READ_STATE_JOIN;
         let mut statement = self.db.prepare(&format!(
             "SELECT o.id,o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
-            {decay_o_epoch},o.created_at,o.updated_at,{prov},{read_cols},
+            {decay_o_epoch},{strict_o_epoch},o.created_at,o.updated_at,{prov},{read_cols},
             o.revision,o.generation,e.model_deadline,e.http_deadline,e.blocked_since,
-            e.evidence,e.policy,COALESCE(t.retry_not_before,0),e.model_attempt,{strict_o_epoch}
+            e.evidence,e.policy,COALESCE(t.retry_not_before,0),e.model_attempt,{direct_witness_expr}
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             LEFT JOIN operation_timing t ON t.operation_id=o.id {read_join}
             WHERE o.id>?1 AND o.state IN ('loop_active','generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed')
@@ -2080,7 +2490,7 @@ impl Store {
             policy_raw: Option<String>,
             retry_not_before: i64,
             model_attempt: Option<String>,
-            op_epoch: Option<u64>,
+            has_direct_witness: bool,
         }
         let mut after_id = i64::MIN;
         loop {
@@ -2092,16 +2502,16 @@ impl Store {
                     after_id = id;
                     page.push(PendingRowData {
                         fact: inspection::PageFact::from_row_with_id(id, row, 1)?,
-                        revision: row.get(23)?,
-                        generation: row.get(24)?,
-                        model_deadline: row.get(25)?,
-                        http_deadline: row.get(26)?,
-                        blocked_since: row.get(27)?,
-                        evidence: row.get(28)?,
-                        policy_raw: row.get(29)?,
-                        retry_not_before: row.get(30)?,
-                        model_attempt: row.get(31)?,
-                        op_epoch: row.get(32)?,
+                        revision: row.get(24)?,
+                        generation: row.get(25)?,
+                        model_deadline: row.get(26)?,
+                        http_deadline: row.get(27)?,
+                        blocked_since: row.get(28)?,
+                        evidence: row.get(29)?,
+                        policy_raw: row.get(30)?,
+                        retry_not_before: row.get(31)?,
+                        model_attempt: row.get(32)?,
+                        has_direct_witness: row.get(33)?,
                     });
                 }
             }
@@ -2122,6 +2532,41 @@ impl Store {
                         .map(|item| &item.fact),
                 )?,
                 None => None,
+            };
+            let page_answer_blocked = if let Some(policy) = &effective_config {
+                let epochs: Vec<u64> = page
+                    .iter()
+                    .filter_map(|item| {
+                        let fact = &item.fact;
+                        if fact.kind == LaneId::Answer
+                            && fact.state == "unknown"
+                            && fact.job_id.is_none()
+                            && fact.txid.is_none()
+                            && crate::store::is_strictly_historical_unbound_unknown(
+                                fact.kind.as_str(),
+                                &fact.key,
+                                fact.settlement_epoch,
+                                fact.updated_at,
+                                latest_observed_epoch,
+                                judge_assessment,
+                                status_at,
+                            )
+                        {
+                            fact.settlement_epoch
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if epochs.is_empty() {
+                    None
+                } else {
+                    Some(Self::answer_retry_permanent_policy_blocked_batch(
+                        &self.db, policy, &epochs, true, has_links,
+                    )?)
+                }
+            } else {
+                None
             };
             for item in page {
                 let fact = &item.fact;
@@ -2150,15 +2595,14 @@ impl Store {
                     .as_deref()
                     .and_then(|raw| crate::store::parse_policy_ack_timestamp(Some(raw), id).ok())
                     .and_then(|(_, ack)| ack);
-                let op_epoch = item.op_epoch;
-                let settlement_closed = facts_snapshot.eval_settlement_closed_fields(
-                    state == "confirmed",
-                    has_tx,
-                    op_epoch,
-                    fact.updated_at,
-                );
+                let op_epoch = fact.settlement_epoch;
+                let context = work_scopes.get(lane_index);
+                let disp = facts_snapshot
+                    .eval_polling_disposition(fact, effective_config.as_ref().zip(context))?;
+                let settlement_closed = disp.settlement_closed;
+                let retired_404 = has_job && !has_tx && disp.retired;
                 let historical_unbound_unknown = if state == "unknown" && !has_job && !has_tx {
-                    self.is_historical_unbound_unknown_cached(
+                    self.is_historical_unbound_unknown_with_batch(
                         effective_config.as_ref(),
                         kind.as_str(),
                         &fact.key,
@@ -2167,30 +2611,24 @@ impl Store {
                         latest_observed_epoch,
                         judge_assessment,
                         status_at,
-                        Some(&mut answer_perm_cache),
+                        page_answer_blocked.as_ref(),
                     )?
                 } else {
                     false
                 };
-                let context = work_scopes.get(lane_index);
-                let nonblocking_flat = context.and_then(|ctx| {
-                    if settlement_closed {
-                        Some(true)
-                    } else {
-                        ctx.nonblocking(state, op_epoch, &fact.key)
-                    }
-                });
-                let historical_aged = state == "unknown"
-                    && nonblocking_flat == Some(true)
-                    && op_epoch
-                        .zip(latest_observed_epoch)
-                        .is_some_and(|(ep, latest)| latest >= ep.saturating_add(2))
-                    && status_at.saturating_sub(fact.updated_at)
-                        >= crate::store::HISTORICAL_UNCERTAINTY_AGE_SECONDS;
-                let retired_404 = has_job
-                    && !has_tx
-                    && facts_snapshot.eval_decay(fact, effective_config.as_ref().zip(context))?
-                        == crate::decision::reconciliation::Decay::Retired;
+                let (nonblocking_flat, historical_aged, row_historical) =
+                    row_nonblocking_and_historical(
+                        fact,
+                        settlement_closed,
+                        historical_unbound_unknown,
+                        retired_404,
+                        latest_observed_epoch,
+                        context,
+                        status_at,
+                    );
+                let nonblocking_bool = nonblocking_flat == Some(true);
+                let acknowledged_historical =
+                    historical_unbound_unknown && operator_acknowledged_at.is_some();
                 let required_flag =
                     effective_config
                         .as_ref()
@@ -2240,7 +2678,27 @@ impl Store {
                         bound_observation = observation;
                     }
                 }
-                let is_blocker = blocker_ids.contains(&id);
+                let is_uncertain = matches!(
+                    state,
+                    "dispatching" | "queued" | "unknown" | "included_pending"
+                );
+                let is_blocker = is_uncertain
+                    && (account_wide_blocker
+                        || (effect_in_flight_blocker && state == "dispatching")
+                        || (lane_capacity_blocker[lane_index]
+                            && effective_config
+                                .as_ref()
+                                .zip(accounting.as_ref())
+                                .is_some_and(|(policy, acc)| {
+                                    acc.capacity_counted_row(
+                                        policy,
+                                        kind,
+                                        id,
+                                        state,
+                                        item.has_direct_witness,
+                                    )
+                                })));
+                let is_blocker_sample = blocker_sample_ids.contains(&id);
                 let is_selected_lane = selected_lane_ids.contains(&id);
                 let is_active_local = matches!(
                     state,
@@ -2255,7 +2713,7 @@ impl Store {
                     || historical_aged
                     || settlement_closed
                     || retired_404
-                    || nonblocking_flat == Some(true));
+                    || nonblocking_bool);
                 if (is_current || is_blocker || is_selected_lane || required_for_current_work)
                     && let Some(key_json) = read_page_keys.get(&id)
                 {
@@ -2267,12 +2725,30 @@ impl Store {
                 totals.blocker += u64::from(is_blocker);
                 totals.historical_retired_404 += u64::from(retired_404);
                 totals.historical_unbound_unknown += u64::from(historical_unbound_unknown);
-                totals.historical_acknowledged_unknown +=
-                    u64::from(historical_unbound_unknown && operator_acknowledged_at.is_some());
+                totals.historical_acknowledged_unknown += u64::from(acknowledged_historical);
                 totals.historical_uncertainty_aged += u64::from(historical_aged);
+                if state == "unknown" && !acknowledged_historical {
+                    if historical_aged {
+                        totals.historical_unacknowledged_aged_unknown += 1;
+                    } else {
+                        totals.live_unknown += 1;
+                    }
+                }
                 totals.settlement_window_closed += u64::from(settlement_closed);
-                totals.nonblocking_background += u64::from(nonblocking_flat == Some(true));
+                totals.nonblocking_background += u64::from(nonblocking_bool);
+                totals.background_retained +=
+                    u64::from(nonblocking_bool && !settlement_closed && !acknowledged_historical);
                 totals.required_for_current_work += u64::from(required_for_current_work);
+                if nonblocking_bool {
+                    let lane_totals = totals.by_lane.entry(kind.as_str().to_owned()).or_default();
+                    lane_totals.background += 1;
+                    if phase.is_some() {
+                        lane_totals.bound += 1;
+                        if disp.automatic_eligible {
+                            lane_totals.automatic += 1;
+                        }
+                    }
+                }
                 *totals.by_status.entry(state.to_owned()).or_insert(0) += 1;
                 if totals
                     .oldest_created_at
@@ -2299,23 +2775,60 @@ impl Store {
                     &mut totals.earliest_retry_not_before,
                     (item.retry_not_before > 0).then_some(item.retry_not_before),
                 );
-                let protected = is_blocker
-                    || is_selected_lane
+                if nonblocking_bool && !bound_observation.is_null() {
+                    let rank = observation_rank(&bound_observation, status_at);
+                    if disp.automatic_eligible
+                        && best_bg_selected[lane_index].is_none_or(|(best, _)| rank < best)
+                    {
+                        best_bg_selected[lane_index] = Some((rank, id));
+                    }
+                    if bound_observation["http_status"] == 404
+                        && !settlement_closed
+                        && best_bg_missing[lane_index].is_none_or(|(best, _)| rank < best)
+                    {
+                        best_bg_missing[lane_index] = Some((rank, id));
+                    }
+                }
+                let base_tier: u8 = if is_selected_lane
                     || required_for_current_work
                     || required_flag
-                    || is_active_local;
+                    || is_active_local
+                {
+                    2
+                } else if is_blocker_sample {
+                    1
+                } else {
+                    0
+                };
                 if let Some(limit) = max_witnesses {
-                    if protected {
-                        if pending_work.len() >= limit
-                            && let Some(evict_idx) =
-                                pending_work.iter().rposition(|(prot, _)| !*prot)
-                        {
+                    let tier = witness_tier(base_tier, id, &best_bg_selected, &best_bg_missing);
+                    if pending_work.len() >= limit {
+                        if tier == 0 {
+                            omitted_count += 1;
+                            continue;
+                        }
+                        let evict_idx = pending_work
+                            .iter()
+                            .rposition(|(b, pid, _)| {
+                                witness_tier(*b, *pid, &best_bg_selected, &best_bg_missing) == 0
+                            })
+                            .or_else(|| {
+                                if tier == 2 {
+                                    pending_work.iter().rposition(|(b, pid, _)| {
+                                        witness_tier(*b, *pid, &best_bg_selected, &best_bg_missing)
+                                            == 1
+                                    })
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(evict_idx) = evict_idx {
                             pending_work.remove(evict_idx);
                             omitted_count += 1;
+                        } else {
+                            omitted_count += 1;
+                            continue;
                         }
-                    } else if pending_work.len() >= limit {
-                        omitted_count += 1;
-                        continue;
                     }
                 }
                 let candidate = if matches!(state, "generated" | "prepared" | "retry") {
@@ -2341,6 +2854,15 @@ impl Store {
                         "awaiting_checkpoint"
                     });
                 }
+                entry["settlement_window_closed"] = json!(settlement_closed);
+                entry["automatic_eligible"] = json!(disp.automatic_eligible);
+                entry["next_eligible_at"] =
+                    if disp.automatic_eligible && !bound_observation.is_null() {
+                        bound_observation["next_eligible_at"].clone()
+                    } else {
+                        Value::Null
+                    };
+                entry["historical"] = json!(row_historical);
                 entry["historical_unbound_unknown"] = json!(historical_unbound_unknown);
                 if let Some(evidence) = item.evidence.as_deref() {
                     entry["diagnostic"] = serde_json::from_str(evidence)?;
@@ -2349,8 +2871,13 @@ impl Store {
                     let accounting = accounting
                         .as_ref()
                         .context("effective accounting missing")?;
-                    entry["capacity_counted"] =
-                        json!(accounting.capacity_counted(policy, kind, id));
+                    entry["capacity_counted"] = json!(accounting.capacity_counted_row(
+                        policy,
+                        kind,
+                        id,
+                        state,
+                        item.has_direct_witness,
+                    ));
                     entry["epoch"] = json!(op_epoch);
                     entry["work_class"] = json!(match state {
                         "unknown" => "retained_uncertainty",
@@ -2389,13 +2916,16 @@ impl Store {
                     }
                     captured_work.push(captured);
                 }
-                pending_work.push((protected, entry));
+                pending_work.push((base_tier, id, entry));
             }
             if page_len < 256 {
                 break;
             }
         }
-        let pending_work: Vec<Value> = pending_work.into_iter().map(|(_, entry)| entry).collect();
+        let pending_work: Vec<Value> = pending_work
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
         let pending = pending_work
             .iter()
             .find(|p| {

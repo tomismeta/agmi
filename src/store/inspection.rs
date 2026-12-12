@@ -107,6 +107,7 @@ pub(super) struct PageFact {
     pub(super) next_at: i64,
     pub(super) binding_revision: i64,
     pub(super) epoch: Option<u64>,
+    pub(super) settlement_epoch: Option<u64>,
     pub(super) created_at: i64,
     pub(super) updated_at: i64,
     pub(super) provenance: Option<ReconciliationProvenance>,
@@ -125,7 +126,7 @@ impl PageFact {
             .find(|lane| lane.as_str() == kind_str)
             .ok_or(rusqlite::Error::InvalidQuery)?;
         let binding_revision: i64 = row.get(offset + 6)?;
-        let raw_provenance: Option<String> = row.get(offset + 10)?;
+        let raw_provenance: Option<String> = row.get(offset + 11)?;
         let provenance =
             parse_reconciliation_provenance(raw_provenance.as_deref(), binding_revision)?;
         Ok(Self {
@@ -138,10 +139,11 @@ impl PageFact {
             next_at: row.get(offset + 5)?,
             binding_revision,
             epoch: row.get(offset + 7)?,
-            created_at: row.get(offset + 8)?,
-            updated_at: row.get(offset + 9)?,
+            settlement_epoch: row.get(offset + 8)?,
+            created_at: row.get(offset + 9)?,
+            updated_at: row.get(offset + 10)?,
             provenance,
-            read: PageReadState::from_row(row, offset + 11)?,
+            read: PageReadState::from_row(row, offset + 12)?,
         })
     }
 
@@ -300,10 +302,86 @@ impl SnapshotFacts {
         })
     }
 
+    pub(super) fn eval_settlement_closed(&self, fact: &PageFact) -> bool {
+        self.eval_settlement_closed_fields(
+            fact.state == "confirmed",
+            fact.txid.is_some(),
+            fact.settlement_epoch,
+            fact.updated_at,
+        )
+    }
+
+    pub(super) fn eval_polling_disposition(
+        &self,
+        fact: &PageFact,
+        relevance: Option<(&Config, &RemoteWorkContext)>,
+    ) -> Result<BoundPollingDisposition> {
+        let settlement_closed = self.eval_settlement_closed(fact);
+        let decay = self.eval_decay(fact, relevance)?;
+        let retired = decay == Decay::Retired;
+        let in_flight = fact.read.is_some_and(|r| r.in_flight);
+        let automatic_eligible =
+            fact.read_key().is_some() && fact.pollable() && !retired && !settlement_closed;
+        Ok(BoundPollingDisposition {
+            decay,
+            retired,
+            settlement_closed,
+            automatic_eligible,
+            in_flight,
+        })
+    }
+
+    pub(super) fn eval_decay_prefilter(&self, fact: &PageFact) -> Result<Decay> {
+        self.eval_decay_with_flags(fact, (true, true, true, true, true))
+    }
+
     pub(super) fn eval_decay(
         &self,
         fact: &PageFact,
         relevance: Option<(&Config, &RemoteWorkContext)>,
+    ) -> Result<Decay> {
+        let Some((config, context)) = relevance else {
+            return Ok(Decay::Ordinary);
+        };
+        let trusted = context.has_decay_provenance() && self.at >= context.context_at();
+        let open = context.decay_admission_open();
+        let nonblocking = context.nonblocking(&fact.state, fact.epoch, &fact.key);
+        let positively_current =
+            context.positively_current_at(&fact.state, fact.epoch, &fact.key, self.at);
+        let (current_evidence, historical, nonblocking_flag) = if !positively_current
+            && nonblocking != Some(false)
+            && context.monotone_historical_epoch(fact.epoch)
+        {
+            (true, true, true)
+        } else {
+            (
+                context.decay_current_at(config, self.at),
+                context.historical(fact.epoch, &fact.key, fact.updated_at),
+                nonblocking == Some(true),
+            )
+        };
+        self.eval_decay_with_flags(
+            fact,
+            (
+                trusted,
+                current_evidence,
+                historical,
+                nonblocking_flag,
+                open,
+            ),
+        )
+    }
+
+    fn eval_decay_with_flags(
+        &self,
+        fact: &PageFact,
+        (trusted_clock, current_evidence, historical, nonblocking, open_capacity): (
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+        ),
     ) -> Result<Decay> {
         let pending_job = OperationState::parse(&fact.state)
             .is_some_and(OperationState::is_decay_candidate)
@@ -322,25 +400,6 @@ impl SnapshotFacts {
         let Some(started) = read.started_at else {
             return Ok(Decay::Ordinary);
         };
-        let (trusted_clock, current_evidence, historical, nonblocking, open_capacity) =
-            match relevance {
-                None => (true, true, true, true, true),
-                Some((config, context)) => {
-                    let trusted = context.has_decay_provenance() && self.at >= context.context_at();
-                    let open = context.admission_open();
-                    if context.monotone_historical_epoch(fact.epoch) {
-                        (trusted, true, true, true, open)
-                    } else {
-                        (
-                            trusted,
-                            context.decay_current_at(config, self.at),
-                            context.historical(fact.epoch, &fact.key, fact.updated_at),
-                            context.nonblocking(&fact.state, fact.epoch, &fact.key) == Some(true),
-                            open,
-                        )
-                    }
-                }
-            };
         let mut hash = Sha256::new();
         hash.update(self.database_uuid.as_bytes());
         hash.update(fact.id.to_be_bytes());
@@ -374,6 +433,14 @@ impl SnapshotFacts {
             jitter,
         }))
     }
+}
+
+pub(super) struct BoundPollingDisposition {
+    pub(super) decay: Decay,
+    pub(super) retired: bool,
+    pub(super) settlement_closed: bool,
+    pub(super) automatic_eligible: bool,
+    pub(super) in_flight: bool,
 }
 
 impl Store {
@@ -446,10 +513,11 @@ impl Store {
     }
 
     pub(super) fn load_page_fact_by_id(&self, id: i64) -> Result<Option<PageFact>> {
-        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let settlement_epoch = sql_strict_solver_epoch_expr("o.request");
         let sql = format!(
             "SELECT o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
-                    {strict_epoch},o.created_at,o.updated_at,{SQL_RECONCILIATION_PROVENANCE_EXPR},
+                    {decay_epoch},{settlement_epoch},o.created_at,o.updated_at,{SQL_RECONCILIATION_PROVENANCE_EXPR},
                     {SQL_PAGE_FACT_READ_COLUMNS}
              FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id {SQL_READ_STATE_JOIN}
              WHERE o.id=?1"
@@ -543,27 +611,30 @@ impl Store {
         if fact.read_key().is_none() || !fact.pollable() {
             return Ok(Value::Null);
         }
-        let decay = snapshot.eval_decay(fact, Some((config, context)))?;
-        let retired = decay == Decay::Retired;
+        let disp = snapshot.eval_polling_disposition(fact, Some((config, context)))?;
         let floors = self.poll_floors_with_schedule(
             config,
             fact,
-            decay,
+            disp.decay,
             snapshot.schedules[lane_index(fact.kind)],
             restrictions,
         )?;
-        let in_flight = fact.read.is_some_and(|r| r.in_flight);
-        let not_before =
-            (!in_flight && !retired && floors.gate > snapshot.at).then_some(floors.gate);
-        let floor_kind = if retired && !in_flight {
+        let not_before = (!disp.in_flight && disp.automatic_eligible && floors.gate > snapshot.at)
+            .then_some(floors.gate);
+        let next_eligible_at = (!disp.in_flight && disp.automatic_eligible).then_some(floors.gate);
+        let floor_kind = if disp.retired && !disp.in_flight {
             Some("missing_job_retired")
+        } else if disp.settlement_closed && !disp.in_flight {
+            Some("settlement_window_closed")
         } else {
             not_before.map(|_| floors.kind)
         };
-        let obs_status = if in_flight {
+        let obs_status = if disp.in_flight {
             "in_flight"
-        } else if retired {
+        } else if disp.retired {
             "retired"
+        } else if disp.settlement_closed {
+            "settlement_window_closed"
         } else if not_before.is_some() {
             "waiting"
         } else {
@@ -571,7 +642,10 @@ impl Store {
         };
         let mut observation = json!({"owner":fact.kind,"purpose":if fact.txid.is_some(){"receipt"}else{"job"},
             "operation_id":fact.id,"binding_revision":fact.binding_revision,
-            "not_before":not_before,"floor_kind":floor_kind,"status":obs_status});
+            "not_before":not_before,"next_eligible_at":next_eligible_at,
+            "automatic_eligible":disp.automatic_eligible,
+            "settlement_window_closed":disp.settlement_closed,
+            "floor_kind":floor_kind,"status":obs_status});
         let read_status = fact.read.and_then(|r| r.status);
         let provenance = status_preserves_missing_decay(read_status)
             .then(|| fact.valid_provenance(snapshot.at))
@@ -583,24 +657,29 @@ impl Store {
             if let Some(code) = read_status {
                 observation["http_status"] = json!(code);
             }
-            let scope = if context.monotone_historical_epoch(fact.epoch) && context.admission_open()
-            {
-                "background"
-            } else {
-                match context.nonblocking(&fact.state, fact.epoch, &fact.key) {
-                    Some(false) => "current",
-                    Some(true) => "background",
-                    None => "unassessed",
-                }
-            };
+            let nonblocking = context.nonblocking(&fact.state, fact.epoch, &fact.key);
+            let scope =
+                if !context.positively_current_at(&fact.state, fact.epoch, &fact.key, snapshot.at)
+                    && nonblocking != Some(false)
+                    && context.monotone_historical_epoch(fact.epoch)
+                    && context.decay_admission_open()
+                {
+                    "background"
+                } else {
+                    match nonblocking {
+                        Some(false) => "current",
+                        Some(true) => "background",
+                        None => "unassessed",
+                    }
+                };
             observation["scope"] = json!(scope);
-            observation["historical_cadence_qualified"] = json!(decay != Decay::Ordinary);
-            observation["cadence_seconds"] = json!(match decay {
+            observation["historical_cadence_qualified"] = json!(disp.decay != Decay::Ordinary);
+            observation["cadence_seconds"] = json!(match disp.decay {
                 Decay::Paced(cadence, _) => Some(cadence),
                 Decay::Retired => Some(0),
                 Decay::Ordinary => None,
             });
-            observation["polling_retired"] = json!(retired);
+            observation["polling_retired"] = json!(disp.retired);
             observation["binding_age_seconds"] = json!(provenance.map(|p| {
                 snapshot
                     .at
@@ -642,16 +721,18 @@ impl Store {
             .map(|p| &p["lane_revisions"]);
         let config = applied.as_ref().unwrap_or(config);
         let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
+        let mut strict_blocked: Option<bool> = None;
         let mut contexts: [Option<RemoteWorkContext>; LaneId::COUNT] =
             std::array::from_fn(|_| None);
         let ids_json = serde_json::to_string(ids)?;
         let mut ops_by_id: std::collections::HashMap<i64, (PageFact, Option<String>)> =
             std::collections::HashMap::with_capacity(ids.len());
         {
-            let strict_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+            let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+            let settlement_epoch = sql_strict_solver_epoch_expr("o.request");
             let mut stmt = self.db.prepare(&format!(
                 "SELECT o.id,o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
-                 {strict_epoch},o.created_at,o.updated_at,{SQL_RECONCILIATION_PROVENANCE_EXPR},
+                 {decay_epoch},{settlement_epoch},o.created_at,o.updated_at,{SQL_RECONCILIATION_PROVENANCE_EXPR},
                  {SQL_PAGE_FACT_READ_COLUMNS},e.evidence
                  FROM json_each(?1) j JOIN operations o ON o.id=j.value
                  LEFT JOIN operation_evidence e ON e.operation_id=o.id {SQL_READ_STATE_JOIN}"
@@ -659,7 +740,7 @@ impl Store {
             let mut rows = stmt.query([&ids_json])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
-                ops_by_id.insert(id, (PageFact::from_row_with_id(id, r, 1)?, r.get(23)?));
+                ops_by_id.insert(id, (PageFact::from_row_with_id(id, r, 1)?, r.get(24)?));
             }
         }
         let restrictions =
@@ -673,46 +754,31 @@ impl Store {
             if contexts[index].is_none()
                 && let Some(lane_revisions) = lane_revisions
             {
-                let mut context = self.remote_observation_context_with_revision(
+                let context = self.lane_decay_context(
                     config,
                     fact.kind,
                     at,
-                    true,
                     lane_revisions[fact.kind.as_str()].as_str(),
+                    &mut finite_totals,
+                    &mut strict_blocked,
                 )?;
-                let policy = config.participation(fact.kind);
-                let mut totals = if policy.mode == ParticipationMode::ParticipationFirst
-                    && policy.max_unresolved_operations == CountLimit::Unbounded
-                {
-                    Self::uncertainty_accounting(&self.db, config, fact.kind, None, None, false)?
-                } else {
-                    if finite_totals.is_none() {
-                        finite_totals = Some(accounting::reconciliation_totals(&self.db, config)?);
-                    }
-                    finite_totals.as_ref().expect("initialized totals")[index].clone()
-                };
-                let open = self.fresh_lane_admission_open(
-                    config,
-                    fact.kind,
-                    context.epoch(),
-                    at,
-                    &mut totals,
-                )?;
-                context.set_admission_open(open);
                 contexts[index] = Some(context);
             }
             let context = contexts[index].as_ref();
-            let scope =
-                if context.is_some_and(|c| c.historical(fact.epoch, &fact.key, fact.updated_at)) {
-                    "historical"
-                } else if context
-                    .and_then(|c| c.nonblocking(&fact.state, fact.epoch, &fact.key))
-                    .is_some()
-                {
-                    "current"
-                } else {
-                    "not_assessed"
-                };
+            let disp = snapshot.eval_polling_disposition(fact, context.map(|ctx| (config, ctx)))?;
+            let scope = if disp.settlement_closed
+                || context.is_some_and(|c| {
+                    c.historical(fact.settlement_epoch, &fact.key, fact.updated_at)
+                }) {
+                "historical"
+            } else if context
+                .and_then(|c| c.nonblocking(&fact.state, fact.settlement_epoch, &fact.key))
+                .is_some()
+            {
+                "current"
+            } else {
+                "not_assessed"
+            };
             let provenance = fact.valid_provenance(at);
             let since = provenance
                 .map(|p| p.bound_since.unwrap_or(p.first_observed_at))
@@ -726,15 +792,10 @@ impl Store {
             };
             let key = fact.read_key();
             let parsed_state = OperationState::parse(&fact.state);
-            let decay = match context {
-                Some(context) => snapshot.eval_decay(fact, Some((config, context)))?,
-                None => Decay::Ordinary,
-            };
-            let retired = decay == Decay::Retired;
             let poll = self.poll_floors_with_schedule(
                 config,
                 fact,
-                decay,
+                disp.decay,
                 snapshot.schedules[index],
                 restrictions.as_ref(),
             )?;
@@ -745,6 +806,8 @@ impl Store {
                 "model_uncertain"
             } else if key.is_none() {
                 "no_safe_binding"
+            } else if disp.settlement_closed {
+                "settlement_window_closed"
             } else if fact.txid.is_some() {
                 "receipt_pending"
             } else if read_status == Some(404) {
@@ -793,6 +856,26 @@ impl Store {
             } else {
                 "not_recorded"
             };
+            let cadence_reason = if disp.retired {
+                "missing_job_retired"
+            } else if disp.settlement_closed {
+                "settlement_window_closed"
+            } else if matches!(disp.decay, Decay::Paced(..)) {
+                "historical_missing_binding"
+            } else {
+                "ordinary_reconciliation"
+            };
+            let safe_next_action = if reason == "terminal_evidence" {
+                "none"
+            } else if reason == "model_uncertain" {
+                "recover_model"
+            } else if disp.retired || disp.settlement_closed {
+                "inspect_authoritative_recovery"
+            } else if key.is_some() {
+                "await_authoritative_read"
+            } else {
+                "inspect_authoritative_recovery"
+            };
             result.push(OperationInspection {
                 operation_id: *id,
                 mining,
@@ -803,13 +886,15 @@ impl Store {
                     "last_actual_check_at":last_actual_check_at,"last_status":last_status,
                     "last_check_source":last_check_source,"last_usable_evidence_at":read_usable_at,
                     "missing_streak":provenance.map(|p|p.consecutive_404),
-                    "in_flight":fact.read.is_some_and(|r|r.in_flight),
-                    "next_eligible_at":(key.is_some() && fact.pollable() && !retired).then_some(poll.gate),
+                    "in_flight":disp.in_flight,
+                    "settlement_window_closed":disp.settlement_closed,
+                    "automatic_eligible":disp.automatic_eligible,
+                    "next_eligible_at":disp.automatic_eligible.then_some(poll.gate),
                     "floors":poll.projection(),
-                    "cadence_reason":match decay { Decay::Retired => "missing_job_retired", Decay::Paced(..) => "historical_missing_binding", Decay::Ordinary => "ordinary_reconciliation" },
-                    "cadence_seconds":match decay { Decay::Paced(cadence, _) => Some(cadence), Decay::Retired => Some(0), Decay::Ordinary => None },
+                    "cadence_reason":cadence_reason,
+                    "cadence_seconds":match disp.decay { Decay::Paced(cadence, _) => Some(cadence), Decay::Retired => Some(0), Decay::Ordinary => None },
                     "service_time":"not_promised_bounded_page","reason":reason,"evidence_missing":read_usable_at.is_none(),
-                    "safe_next_action":if reason=="terminal_evidence"{"none"}else if reason=="model_uncertain"{"recover_model"}else if retired{"inspect_authoritative_recovery"}else if key.is_some(){"await_authoritative_read"}else{"inspect_authoritative_recovery"},
+                    "safe_next_action":safe_next_action,
                     "replay_authorized":false
                 }),
             });
@@ -880,7 +965,7 @@ impl Store {
             return Ok(None);
         };
         Ok(TestDecay::from_decay(
-            SnapshotFacts::load(&self.db, at)?.eval_decay(&fact, None)?,
+            SnapshotFacts::load(&self.db, at)?.eval_decay_prefilter(&fact)?,
         ))
     }
 }

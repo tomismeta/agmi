@@ -5712,216 +5712,444 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         obs_preserves: true,
         read_preserves: true,
         streak: RStreak::Two,
-        bound_since: Some(1_000_000),
-        first: 1_000_100,
-        last_result: 2_300_000,
-        started: 2_300_000,
-        now: 1_000_000 + 14 * 86_400,
-        last_job_ok: Some(1_000_000),
-        last_origin_ok: Some(1_000_000 + 14 * 86_400 - 3600),
+        bound_since: Some(50),
+        first: 100,
+        last_result: 200,
+        started: 300,
+        now: 2_600_000,
+        last_job_ok: Some(100),
+        last_origin_ok: Some(2_599_900),
         jitter: 150,
     };
-    let mut decay_cases = vec![
-        base_job,
-        RJob {
-            pending_job: false,
-            ..base_job
-        },
-        RJob {
-            no_tx: false,
-            ..base_job
-        },
-        RJob {
-            revision_match: false,
-            ..base_job
-        },
-        RJob {
-            authority_match: false,
-            ..base_job
-        },
-        RJob {
-            trusted_clock: false,
-            ..base_job
-        },
-        RJob {
-            current_evidence: false,
-            ..base_job
-        },
-        RJob {
-            historical: false,
-            ..base_job
-        },
-        RJob {
-            nonblocking: false,
-            ..base_job
-        },
-        RJob {
-            open_capacity: false,
-            ..base_job
-        },
-        RJob {
-            in_flight: true,
-            ..base_job
-        },
-        RJob {
-            active_sequence: true,
-            ..base_job
-        },
-        RJob {
-            obs_preserves: false,
-            ..base_job
-        },
-        RJob {
-            read_preserves: false,
-            ..base_job
-        },
-        RJob {
-            streak: RStreak::One,
-            ..base_job
-        },
-        RJob {
-            streak: RStreak::Zero,
-            ..base_job
-        },
-        RJob {
-            bound_since: None,
-            first: 1_000_000,
-            ..base_job
-        },
-        RJob {
-            bound_since: Some(-1),
-            ..base_job
-        },
-        RJob {
-            first: 999_999,
-            ..base_job
-        },
-        RJob {
-            last_result: -1,
-            ..base_job
-        },
-        RJob {
-            last_result: base_job.now + 1,
-            ..base_job
-        },
-        RJob {
-            started: -1,
-            ..base_job
-        },
-        RJob {
-            started: base_job.now + 1,
-            ..base_job
-        },
-        RJob {
-            now: 1_000_000 + 86_399,
-            last_result: 1_000_000,
-            started: 1_000_000,
-            ..base_job
-        },
-        RJob {
-            now: 1_000_000 + 86_400,
-            last_result: 1_000_000,
-            started: 1_000_000,
-            ..base_job
-        },
-        RJob {
-            now: 1_000_000 + 7 * 86_400 - 1,
-            last_result: 1_000_000,
-            started: 1_000_000,
-            ..base_job
-        },
-        RJob {
-            now: 1_000_000 + 7 * 86_400,
-            last_result: 1_000_000,
-            started: 1_000_000,
-            ..base_job
-        },
-        RJob {
-            now: 1_000_000 + 14 * 86_400 - 1,
-            last_result: 1_000_000,
-            started: 1_000_000,
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: None,
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: Some(-1),
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: Some(base_job.now + 1),
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: Some(base_job.now - 86_401),
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: Some(base_job.now - 86_400),
-            ..base_job
-        },
-        RJob {
-            last_job_ok: None,
-            ..base_job
-        },
-        RJob {
-            last_job_ok: Some(-1),
-            ..base_job
-        },
-        RJob {
-            last_job_ok: Some(base_job.now + 1),
-            ..base_job
-        },
-        RJob {
-            last_job_ok: Some(base_job.now - 7 * 86_400 + 1),
-            ..base_job
-        },
-        RJob {
-            last_job_ok: Some(base_job.now - 7 * 86_400),
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: None,
-            jitter: 0,
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: None,
-            jitter: 300,
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: None,
-            jitter: 301,
-            ..base_job
-        },
-        RJob {
-            last_origin_ok: None,
-            jitter: u16::MAX,
-            ..base_job
-        },
-        RJob {
-            bound_since: Some(0),
-            first: 0,
-            last_result: i64::MAX,
-            started: i64::MAX - 10,
-            now: i64::MAX,
-            last_job_ok: None,
-            last_origin_ok: None,
-            jitter: 300,
-            ..base_job
-        },
-        RJob {
-            bound_since: Some(i64::MIN),
-            first: i64::MIN,
-            last_result: i64::MIN,
-            started: i64::MIN,
-            now: i64::MIN,
-            ..base_job
-        },
+    assert_eq!(r_decay(&base_job), RDecay::Retired);
+    let paced_6h = RDecay::Paced(21_600, 300 + 21_600 + 150);
+    let paced_24h = RDecay::Paced(86_400, 300 + 86_400 + 150);
+    let canonical_decay_cases = vec![
+        (base_job, RDecay::Retired),
+        (
+            RJob {
+                pending_job: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                no_tx: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                revision_match: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                authority_match: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                trusted_clock: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                current_evidence: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                historical: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                nonblocking: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                open_capacity: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                in_flight: true,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                active_sequence: true,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                obs_preserves: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                read_preserves: false,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                streak: RStreak::One,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                streak: RStreak::Zero,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                bound_since: None,
+                ..base_job
+            },
+            RDecay::Retired,
+        ),
+        (
+            RJob {
+                bound_since: Some(-1),
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                bound_since: Some(base_job.now + 1),
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                bound_since: None,
+                first: -1,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                first: 49,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                first: base_job.now + 1,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                last_result: -1,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                last_result: base_job.now + 1,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                started: -1,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                started: base_job.now + 1,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                now: 50 + 86_399,
+                last_origin_ok: Some(50 + 86_399 - 100),
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                now: 50 + 86_400,
+                last_origin_ok: Some(50 + 86_400 - 100),
+                ..base_job
+            },
+            paced_6h,
+        ),
+        (
+            RJob {
+                now: 50 + 7 * 86_400 - 1,
+                last_origin_ok: Some(50 + 7 * 86_400 - 101),
+                ..base_job
+            },
+            paced_6h,
+        ),
+        (
+            RJob {
+                now: 50 + 7 * 86_400,
+                last_origin_ok: Some(50 + 7 * 86_400 - 100),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                now: 50 + 14 * 86_400 - 1,
+                last_origin_ok: Some(50 + 14 * 86_400 - 101),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                now: 50 + 14 * 86_400,
+                last_origin_ok: Some(50 + 14 * 86_400 - 100),
+                ..base_job
+            },
+            RDecay::Retired,
+        ),
+        (
+            RJob {
+                last_origin_ok: None,
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_origin_ok: Some(-1),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_origin_ok: Some(base_job.now + 1),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_origin_ok: Some(base_job.now - 86_401),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_origin_ok: Some(base_job.now - 86_400),
+                ..base_job
+            },
+            RDecay::Retired,
+        ),
+        (
+            RJob {
+                last_origin_ok: Some(base_job.now),
+                ..base_job
+            },
+            RDecay::Retired,
+        ),
+        (
+            RJob {
+                last_job_ok: None,
+                ..base_job
+            },
+            RDecay::Retired,
+        ),
+        (
+            RJob {
+                last_job_ok: Some(-1),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_job_ok: Some(base_job.now + 1),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_job_ok: Some(base_job.now - 7 * 86_400 + 1),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_job_ok: Some(base_job.now - 7 * 86_400),
+                ..base_job
+            },
+            RDecay::Retired,
+        ),
+        (
+            RJob {
+                nonblocking: false,
+                last_origin_ok: Some(base_job.now),
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                open_capacity: false,
+                last_job_ok: None,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                in_flight: true,
+                last_origin_ok: None,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                first: 49,
+                last_origin_ok: Some(base_job.now),
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
+        (
+            RJob {
+                last_origin_ok: Some(base_job.now - 86_401),
+                last_job_ok: Some(base_job.now - 7 * 86_400),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_origin_ok: Some(base_job.now),
+                last_job_ok: Some(base_job.now - 7 * 86_400 + 1),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_origin_ok: None,
+                last_job_ok: Some(base_job.now),
+                ..base_job
+            },
+            paced_24h,
+        ),
+        (
+            RJob {
+                last_origin_ok: None,
+                jitter: 0,
+                ..base_job
+            },
+            RDecay::Paced(86_400, 300 + 86_400),
+        ),
+        (
+            RJob {
+                last_origin_ok: None,
+                jitter: 300,
+                ..base_job
+            },
+            RDecay::Paced(86_400, 300 + 86_400 + 300),
+        ),
+        (
+            RJob {
+                last_origin_ok: None,
+                jitter: 301,
+                ..base_job
+            },
+            RDecay::Paced(86_400, 300 + 86_400 + 300),
+        ),
+        (
+            RJob {
+                last_origin_ok: None,
+                jitter: u16::MAX,
+                ..base_job
+            },
+            RDecay::Paced(86_400, 300 + 86_400 + 300),
+        ),
+        (
+            RJob {
+                bound_since: Some(0),
+                first: 0,
+                last_result: i64::MAX,
+                started: i64::MAX - 10,
+                now: i64::MAX,
+                last_job_ok: None,
+                last_origin_ok: None,
+                jitter: 300,
+                ..base_job
+            },
+            RDecay::Paced(86_400, i64::MAX),
+        ),
+        (
+            RJob {
+                bound_since: Some(i64::MIN),
+                first: i64::MIN,
+                last_result: i64::MIN,
+                started: i64::MIN,
+                now: i64::MIN,
+                ..base_job
+            },
+            RDecay::Ordinary,
+        ),
     ];
+    let mut decay_cases = Vec::with_capacity(canonical_decay_cases.len() + 4096);
+    for (idx, (job, expected)) in canonical_decay_cases.into_iter().enumerate() {
+        assert_eq!(
+            r_decay(&job),
+            expected,
+            "canonical decay vector {idx} diverged"
+        );
+        decay_cases.push(job);
+    }
     let mut r_rng = Rng::new(0x52_44_45_43_41_59_00_01);
     for idx in 0..4096 {
         let mode = idx % 8;
@@ -6061,96 +6289,402 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     }
 
     let mut rcl_seq = 0usize;
-    let mut closed_cases = vec![
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(10),
-            latest: Some(14),
-            updated: 1_000,
-            now: 1_000 + 21_600,
-        },
-        RSettlement {
-            confirmed: false,
-            tx: true,
-            epoch: Some(10),
-            latest: Some(14),
-            updated: 1_000,
-            now: 1_000 + 21_600,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: false,
-            epoch: Some(10),
-            latest: Some(14),
-            updated: 1_000,
-            now: 1_000 + 21_600,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: None,
-            latest: Some(14),
-            updated: 1_000,
-            now: 1_000 + 21_600,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(10),
-            latest: None,
-            updated: 1_000,
-            now: 1_000 + 21_600,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(10),
-            latest: Some(13),
-            updated: 1_000,
-            now: 1_000 + 21_600,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(10),
-            latest: Some(14),
-            updated: 1_000,
-            now: 1_000 + 21_599,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(u64::MAX),
-            latest: Some(u64::MAX),
-            updated: 1_000,
-            now: 1_000 + 21_600,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(u64::MAX - 4),
-            latest: Some(u64::MAX),
-            updated: 0,
-            now: i64::MAX,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(10),
-            latest: Some(20),
-            updated: -1,
-            now: 100_000,
-        },
-        RSettlement {
-            confirmed: true,
-            tx: true,
-            epoch: Some(10),
-            latest: Some(20),
-            updated: i64::MIN,
-            now: 0,
-        },
+    let canonical_closed_cases = vec![
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(14),
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: false,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(14),
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: false,
+                epoch: Some(10),
+                latest: Some(14),
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: None,
+                latest: Some(14),
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: None,
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(9),
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(13),
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(15),
+                updated: 1_000,
+                now: 1_000 + 21_600,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(0),
+                latest: Some(3),
+                updated: 0,
+                now: 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(0),
+                latest: Some(4),
+                updated: 0,
+                now: 21_600,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(14),
+                updated: 1_000,
+                now: 999,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(14),
+                updated: 1_000,
+                now: 1_000 + 21_599,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(14),
+                updated: 1_000,
+                now: 1_000 + 21_601,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX),
+                latest: Some(u64::MAX),
+                updated: 0,
+                now: 21_600,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX),
+                latest: Some(u64::MAX),
+                updated: 0,
+                now: 21_599,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX),
+                latest: Some(u64::MAX - 1),
+                updated: 0,
+                now: 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX - 3),
+                latest: Some(u64::MAX),
+                updated: 0,
+                now: 21_600,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX - 3),
+                latest: Some(u64::MAX - 1),
+                updated: 0,
+                now: 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX - 4),
+                latest: Some(u64::MAX),
+                updated: 0,
+                now: i64::MAX,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX - 4),
+                latest: Some(u64::MAX - 1),
+                updated: 0,
+                now: 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX - 5),
+                latest: Some(u64::MAX - 1),
+                updated: 0,
+                now: 21_600,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(u64::MAX - 5),
+                latest: Some(u64::MAX - 2),
+                updated: 0,
+                now: 21_600,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: -1,
+                now: 21_598,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: -1,
+                now: 21_599,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: -1,
+                now: 100_000,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: -30_000,
+                now: -8_401,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: -30_000,
+                now: -8_400,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: i64::MIN,
+                now: 0,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: i64::MIN,
+                now: i64::MIN + 21_599,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: i64::MIN,
+                now: i64::MIN + 21_600,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: i64::MIN,
+                now: i64::MAX,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: i64::MAX,
+                now: i64::MIN,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: i64::MAX - 21_600,
+                now: i64::MAX,
+            },
+            true,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: i64::MAX - 21_599,
+                now: i64::MAX,
+            },
+            false,
+        ),
+        (
+            RSettlement {
+                confirmed: true,
+                tx: true,
+                epoch: Some(10),
+                latest: Some(20),
+                updated: -10,
+                now: i64::MAX,
+            },
+            true,
+        ),
     ];
+    let mut closed_cases = Vec::with_capacity(canonical_closed_cases.len() + 4096);
+    for (idx, (s, expected)) in canonical_closed_cases.into_iter().enumerate() {
+        assert_eq!(
+            r_closed(s),
+            expected,
+            "canonical closed vector {idx} diverged"
+        );
+        closed_cases.push(s);
+    }
     let mut rc_rng = Rng::new(0x52_43_4C_4F_53_45_44_01);
     for idx in 0..4096 {
         let s = if idx % 2 == 0 {

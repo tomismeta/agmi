@@ -36,6 +36,13 @@ pub(crate) struct EffectCandidate<'a> {
     pub coordinator_exclusion: Option<&'static str>,
 }
 
+pub(crate) struct CommittedDispatch {
+    pub sequence: i64,
+    pub fences: crate::decision::reconciliation::Dispatch,
+    pub observation_admit_before: Instant,
+    pub identity_permit_admit_before: Instant,
+}
+
 const _: [LaneId; 3] = LaneId::ALL;
 const _: () = assert!(matches!(
     LaneId::ALL,
@@ -580,7 +587,7 @@ impl Store {
     ) -> Result<Option<i64>> {
         Ok(self
             .admit_effect_dispatch(config, account, gates, candidates, selected)?
-            .map(|(sequence, _)| sequence))
+            .map(|dispatch| dispatch.sequence))
     }
 
     pub(crate) fn admit_effect_dispatch(
@@ -590,7 +597,7 @@ impl Store {
         gates: &[LaneAdmissionGuard],
         candidates: &[EffectCandidate<'_>],
         selected: usize,
-    ) -> Result<Option<(i64, crate::decision::reconciliation::Dispatch)>> {
+    ) -> Result<Option<CommittedDispatch>> {
         self.continuity()?;
         let tx = self
             .db
@@ -673,11 +680,12 @@ impl Store {
         dispatch.committed = true;
         self.publish_dispatch_witness()?;
         dispatch.witness = true;
-        ensure!(
-            crate::decision::reconciliation::send(&dispatch),
-            "dispatch send fence closed"
-        );
-        Ok(Some((sequence, dispatch)))
+        Ok(Some(CommittedDispatch {
+            sequence,
+            fences: dispatch,
+            observation_admit_before: candidate.observation_admit_before,
+            identity_permit_admit_before: candidate.identity_permit_admit_before,
+        }))
     }
 
     fn finish_bound_transition(

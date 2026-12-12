@@ -1391,10 +1391,50 @@ jobs:
           import pathlib, re, subprocess, sys
           lean_dir = pathlib.Path(sys.argv[1])
           forbidden_re = re.compile(r"\b(sorry|admit|native_decide|axiom|unsafe)\b")
+          def strip_lean_comments_and_protocol_strings(src: str, allow_protocol_literals: bool) -> str:
+              out, i, n = [], 0, len(src)
+              while i < n:
+                  if src[i:i+2] == "--":
+                      while i < n and src[i] != "\n":
+                          i += 1
+                      continue
+                  if src[i:i+2] == "/-":
+                      depth, i = 1, i + 2
+                      while i < n and depth > 0:
+                          if src[i:i+2] == "/-":
+                              depth += 1
+                              i += 2
+                          elif src[i:i+2] == "-/":
+                              depth -= 1
+                              i += 2
+                          else:
+                              i += 1
+                      out.append(" ")
+                      continue
+                  if src[i] == '"':
+                      j = i + 1
+                      while j < n:
+                          if src[j] == "\\" and j + 1 < n:
+                              j += 2
+                          elif src[j] == '"':
+                              j += 1
+                              break
+                          else:
+                              j += 1
+                      lit = src[i:j]
+                      if allow_protocol_literals and lit in ('"R.admit"', '"R.admit expects 1 argument"'):
+                          out.append('""')
+                      else:
+                          out.append(lit)
+                      i = j
+                      continue
+                  out.append(src[i])
+                  i += 1
+              return "".join(out)
           for p in sorted(lean_dir.rglob("*.lean")):
               if ".lake" in p.parts:
                   continue
-              code_only = re.sub(r'"(?:\\.|[^"\\])*"', '""', p.read_text(encoding="utf-8"))
+              code_only = strip_lean_comments_and_protocol_strings(p.read_text(encoding="utf-8"), p.name == "Main.lean")
               if forbidden_re.search(code_only):
                   raise SystemExit(f"forbidden Lean construct in {p}")
           expected = [

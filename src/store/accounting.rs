@@ -223,46 +223,50 @@ pub(super) struct AdmissionProjection {
     pub(super) pre_intent_blocker: Option<(&'static str, Option<i64>)>,
 }
 
-/// Exists only inside the caller's SQLite read transaction. Ordinary projections
-/// reuse lane totals; candidate exclusions never accidentally remove their retry
-/// origin. Rare exclusions of unresolved rows are recalculated in canonical order
-/// so capped historical exemptions promote the next eligible direct witness.
 pub(super) struct AccountingReadSnapshot {
-    rows: BTreeMap<i64, UncertainRow>,
-    lanes: BTreeMap<LaneId, UncertaintyAccounting>,
-    witness_ranks: BTreeMap<i64, u64>,
+    lanes: [UncertaintyAccounting; LaneId::COUNT],
+    exempt_witness_max_id: Option<i64>,
     pub(super) admissions: std::cell::RefCell<BTreeMap<(LaneId, Option<u64>), AdmissionProjection>>,
     pub(super) cutoff: AdmissionCutoff,
 }
 
 impl AccountingReadSnapshot {
     pub(super) fn load(db: &Connection, config: &Config) -> Result<Self> {
-        let mut rows = BTreeMap::new();
-        let mut lanes: BTreeMap<_, _> = LaneId::ALL
-            .into_iter()
-            .map(|lane| (lane, UncertaintyAccounting::default()))
-            .collect();
-        let mut witness_ranks = BTreeMap::new();
+        let mut lanes = std::array::from_fn(|_| UncertaintyAccounting::default());
+        let answer = &config.capabilities.answer.participation;
+        let mut seen_answer_witnesses = 0_u64;
+        let mut exempt_witness_max_id = None;
         visit_uncertain(db, |row| {
-            if row.witness.is_some() {
-                witness_ranks.insert(row.id, witness_ranks.len() as u64 + 1);
+            if row.lane == LaneId::Answer && row.witness.is_some() {
+                if answer.historical_unknown_answer_capacity
+                    == HistoricalAnswerCapacity::AcceptedLinked
+                {
+                    exempt_witness_max_id = Some(i64::MAX);
+                } else {
+                    seen_answer_witnesses += 1;
+                    if seen_answer_witnesses <= u64::from(answer.max_historical_unknown_answers) {
+                        exempt_witness_max_id = Some(row.id);
+                    }
+                }
             }
-            for (&lane, result) in &mut lanes {
-                accumulate(result, row, config, lane, true, true);
+            for (index, lane) in LaneId::ALL.into_iter().enumerate() {
+                accumulate(&mut lanes[index], row, config, lane, true, true);
             }
-            rows.insert(row.id, row);
         })?;
-        for (&lane, result) in &mut lanes {
-            apply_floor(db, config, lane, result)?;
-            result.history_evaluated = true;
+        for (index, lane) in LaneId::ALL.into_iter().enumerate() {
+            apply_floor(db, config, lane, &mut lanes[index])?;
+            lanes[index].history_evaluated = true;
         }
         Ok(Self {
-            rows,
             lanes,
-            witness_ranks,
+            exempt_witness_max_id,
             admissions: Default::default(),
             cutoff: AdmissionCutoff::current(),
         })
+    }
+
+    pub(super) fn has_unresolved(&self) -> bool {
+        self.lanes[0].total > 0
     }
 
     pub(super) fn accounting(
@@ -273,58 +277,80 @@ impl AccountingReadSnapshot {
         excluding: Option<i64>,
         retry_of: Option<i64>,
     ) -> Result<UncertaintyAccounting> {
-        let base = &self.lanes[&lane];
-        let mut result = if excluding.is_some_and(|id| self.rows.contains_key(&id)) {
-            let mut result = UncertaintyAccounting::default();
-            for row in self.rows.values() {
-                if Some(row.id) != excluding {
-                    accumulate(&mut result, *row, config, lane, true, true);
-                }
+        if let Some(excluded) = excluding {
+            let excluded_uncertain: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1 AND state IN ('dispatching','queued','unknown','included_pending'))",
+                [excluded],
+                |r| r.get(0),
+            )?;
+            if excluded_uncertain {
+                return uncertainty_accounting(db, config, lane, excluding, retry_of, true);
             }
-            result.retry_not_before = base.retry_not_before;
-            result.restriction_basis = base.restriction_basis;
-            result.restriction_scope = base.restriction_scope.clone();
-            result.history_evaluated = true;
-            result
-        } else {
-            base.clone()
-        };
+        }
+        let mut result = self.lanes[inspection::lane_index(lane)].clone();
         if let Some(id) = retry_of {
-            if Some(id) != excluding
-                && let Some(row) = self.rows.get(&id)
-            {
-                result.retry_grace_until = row.since.saturating_add(
-                    i64::try_from(
-                        config
-                            .capabilities
-                            .answer
-                            .participation
-                            .uncertain_answer_retry_seconds,
+            if Some(id) != excluding {
+                let since: Option<i64> = db
+                    .query_row(
+                        "SELECT COALESCE(e.blocked_since,o.created_at) FROM operations o
+                         LEFT JOIN operation_evidence e ON e.operation_id=o.id
+                         WHERE o.id=?1 AND o.state IN ('dispatching','queued','unknown','included_pending')",
+                        [id],
+                        |row| row.get(0),
                     )
-                    .unwrap_or(i64::MAX),
-                );
+                    .optional()?
+                    .flatten();
+                if let Some(since) = since {
+                    result.retry_grace_until = since.saturating_add(
+                        i64::try_from(
+                            config
+                                .capabilities
+                                .answer
+                                .participation
+                                .uncertain_answer_retry_seconds,
+                        )
+                        .unwrap_or(i64::MAX),
+                    );
+                }
             }
             result.retry_origin_floor = origin_floor(db, retry_of)?;
         }
         Ok(result)
     }
 
-    pub(super) fn capacity_counted(&self, config: &Config, lane: LaneId, id: i64) -> bool {
-        let Some(row) = self.rows.get(&id) else {
+    pub(super) fn capacity_counted_row(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        id: i64,
+        state: &str,
+        has_direct_witness: bool,
+    ) -> bool {
+        if !matches!(
+            state,
+            "dispatching" | "queued" | "unknown" | "included_pending"
+        ) {
             return false;
-        };
+        }
         let policy = &config.capabilities.answer.participation;
         if lane != LaneId::Answer
             || policy.mode != ParticipationMode::ParticipationFirst
-            || row.witness.is_none()
+            || !has_direct_witness
         {
             return true;
         }
         if policy.historical_unknown_answer_capacity == HistoricalAnswerCapacity::AcceptedLinked {
             return false;
         }
-        // The capped exemption list is ordered by original ID, not witness ID.
-        self.witness_ranks[&id] > u64::from(policy.max_historical_unknown_answers)
+        self.exempt_witness_max_id.is_none_or(|max_id| id > max_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_id_count(&self) -> usize {
+        self.lanes
+            .iter()
+            .map(|lane| lane.blockers.len() + lane.own_blockers.len() + lane.historical.len())
+            .sum()
     }
 }
 
@@ -625,7 +651,12 @@ mod tests {
                 .accounting(&db, &config, LaneId::Answer, Some(1), None)
                 .unwrap();
             assert_eq!(excluded.historical[0].operation_id, 2);
-            assert!(!snapshot.capacity_counted(&config, LaneId::Answer, 1));
+            assert!(!snapshot.capacity_counted_row(&config, LaneId::Answer, 1, "unknown", true));
+            assert_eq!(
+                snapshot.capacity_counted_row(&config, LaneId::Answer, 2, "unknown", true),
+                !linked
+            );
+            assert!(snapshot.retained_id_count() <= LaneId::COUNT * 3 * HISTORICAL_EXAMPLE_LIMIT);
         }
     }
 

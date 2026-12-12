@@ -2681,6 +2681,7 @@ fn unreadable_journal_evidence_does_not_claim_empty_history_or_assessed_filesyst
         "not_assessed"
     );
     assert_eq!(report["risk"]["unresolved_effects"], Value::Null);
+    assert_eq!(report["request_restrictions"], Value::Null);
     for field in [
         "background_remote_work",
         "retained_uncertainty_nonblocking_lanes",
@@ -3001,4 +3002,169 @@ fn reads_projection_tags_exact_operation_and_binding_revision_dependency() {
         .unwrap();
     assert_eq!(old_row["dependency"], "background_remote_work");
     assert_eq!(cur_row["dependency"], "current_or_unclassified");
+}
+
+#[test]
+fn closed_settlement_confirmed_operation_is_not_selected_for_automatic_receipt_recovery() {
+    use agmi::config::CountLimit;
+    let (_dir, mut config, db, at) = initialized_health_fixture();
+    diagnostic_lane(&mut config, &db, "answer", CountLimit::Bounded(4), at);
+    db.execute(
+        "UPDATE lane_observations SET epoch=99,answered=1,observed_at=?1,first_observed_at=?1 WHERE lane='answer'",
+        [at - 5],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operations(id,kind,work_key,state,request,txid,binding_revision,generation,revision,created_at,updated_at,next_at)
+         SELECT 1,'answer','90:closed','confirmed','{\"solver\":{\"kind\":\"answer\",\"epoch\":90}}',?1,1,generation,'rev',?2,?2,0 FROM control",
+        rusqlite::params!["a".repeat(64), at - 8 * 3600],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,status,last_success_at,local_next_at)
+         VALUES('answer','receipt','1:1',1,1,?1,0,0,0,200,?2,0)",
+        rusqlite::params!["a".repeat(64), at - 8 * 3600],
+    )
+    .unwrap();
+
+    let full = diagnostic_health(&config);
+    let compact = agmi::health::check_compact(
+        &config.state_dir.join("config.toml"),
+        &config,
+        agmi::health::Options {
+            min_free_mib: 0,
+            ..agmi::health::Options::default()
+        },
+    )
+    .unwrap();
+    for report in [&full, &compact] {
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == "settlement_window_closed"),
+            "{report}"
+        );
+        let bg = &report["work"]["answer"]["background_recovery"];
+        assert_eq!(bg["count"], 1, "{bg}");
+        assert_eq!(bg["bound_count"], 1, "{bg}");
+        assert_eq!(bg["unbound_count"], 0, "{bg}");
+        assert_eq!(bg["next_action"], "inspect_operations", "{bg}");
+        assert_ne!(bg["next_action"], "await_reconciliation", "{bg}");
+        assert_ne!(bg["next_action"], "await_authoritative_read", "{bg}");
+        assert!(bg["next_at"].is_null(), "{bg}");
+        assert!(
+            bg.get("next_observation").is_none_or(Value::is_null),
+            "{bg}"
+        );
+    }
+
+    let cfg_path = _dir.path().join("closed-settlement.toml");
+    fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_agmi"))
+        .env("AGMI_UPDATE_CHECKS", "0")
+        .env("HOME", _dir.path())
+        .env("XDG_CACHE_HOME", _dir.path().join("cache"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "operations", "list", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let ops: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rec = &ops["data"]["operations"][0]["reconciliation"];
+    assert_eq!(rec["automatic_eligible"], false, "{ops}");
+    assert!(rec["next_eligible_at"].is_null(), "{ops}");
+    assert_ne!(rec["safe_next_action"], "await_authoritative_read", "{ops}");
+}
+
+#[test]
+fn compact_health_status_and_reads_match_full_without_materializing_full_pending_work() {
+    use agmi::config::CountLimit;
+    let (_dir, mut config, db, at) = initialized_health_fixture();
+    diagnostic_lane(&mut config, &db, "answer", CountLimit::Unbounded, at);
+    db.execute(
+        "UPDATE lane_observations SET epoch=99,answered=1,observed_at=?1,first_observed_at=?1 WHERE lane='answer'",
+        [at - 5],
+    )
+    .unwrap();
+    for id in 1..=80_i64 {
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,binding_revision,generation,revision,created_at,updated_at)
+             SELECT ?1,'answer',?2,'queued','{\"solver\":{\"kind\":\"answer\",\"epoch\":1}}',?3,1,generation,'rev',?4,?4 FROM control",
+            rusqlite::params![id, format!("1:old-{id}"), format!("job-{id}"), at - 3600],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,status,last_failure_at,local_next_at)
+             VALUES('answer','job',?1,?2,1,?3,0,5,0,404,?4,?5)",
+            rusqlite::params![format!("{id}:1"), id, format!("job-{id}"), at - 60, at + 300],
+        )
+        .unwrap();
+    }
+
+    let opts = agmi::health::Options {
+        min_free_mib: 0,
+        ..agmi::health::Options::default()
+    };
+    let cfg_path = config.state_dir.join("config.toml");
+    let full = agmi::health::check(&cfg_path, &config, opts).unwrap();
+    let compact = agmi::health::check_compact(&cfg_path, &config, opts).unwrap();
+    assert_eq!(full["pending_work"].as_array().unwrap().len(), 80);
+    assert!(compact["pending_work"].as_array().unwrap().len() <= 64);
+    assert_eq!(compact["healthy"], full["healthy"]);
+    assert_eq!(compact["warnings"], full["warnings"]);
+    assert_eq!(compact["risk"]["background_remote_work"], 80);
+    assert_eq!(
+        compact["risk"]["background_remote_work"],
+        full["risk"]["background_remote_work"]
+    );
+    assert_eq!(
+        compact["work"]["answer"]["background_recovery"]["count"],
+        80
+    );
+    assert_eq!(
+        compact["work"]["answer"]["background_recovery"]["bound_count"],
+        80
+    );
+    assert_eq!(
+        compact["work"]["answer"]["background_recovery"]["unbound_count"],
+        0
+    );
+    assert_eq!(
+        compact["work"]["answer"]["background_recovery"]["next_action"],
+        full["work"]["answer"]["background_recovery"]["next_action"]
+    );
+
+    let full_status = agmi::runtime::status(&cfg_path, &config).unwrap();
+    let compact_status = agmi::runtime::status_compact(&cfg_path, &config).unwrap();
+    assert_eq!(full_status["pending_work"].as_array().unwrap().len(), 80);
+    assert!(compact_status["pending_work"].as_array().unwrap().len() <= 64);
+    assert_eq!(compact_status["risk"]["background_remote_work"], 80);
+
+    let full_reads = agmi::health::reads_projection(&config).unwrap();
+    let compact_reads = agmi::health::reads_projection_compact(&config).unwrap();
+    let full_rows = full_reads["reads"].as_array().unwrap();
+    let compact_rows = compact_reads["reads"].as_array().unwrap();
+    assert_eq!(compact_rows.len(), full_rows.len());
+    let bg_count = compact_rows
+        .iter()
+        .filter(|row| row["dependency"] == "background_remote_work")
+        .count();
+    assert_eq!(bg_count, 80);
+
+    let (_cli_dir, cli_compact) = run_health(&config, &["--min-free-mib", "0"]);
+    let cli_compact: Value = serde_json::from_slice(&cli_compact.stdout).unwrap();
+    let (_cli_dir, cli_verbose) = run_health(&config, &["--min-free-mib", "0", "--verbose"]);
+    let cli_verbose: Value = serde_json::from_slice(&cli_verbose.stdout).unwrap();
+    assert_eq!(cli_compact["data"]["pending_work_count"], 80);
+    assert_eq!(
+        cli_compact["data"]["pending_work_count"],
+        cli_verbose["data"]["pending_work"]
+            .as_array()
+            .unwrap()
+            .len()
+    );
+    assert_eq!(cli_compact["data"]["risk"]["background_remote_work"], 80);
 }

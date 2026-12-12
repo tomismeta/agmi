@@ -36,27 +36,66 @@ pub(super) fn completed_migration_evidence(
     inspection: &crate::store::migration::UpgradeInspection,
     sealed: Option<&Value>,
 ) -> Value {
+    let config_only_current = inspection.kind == UpgradeKind::Compatible
+        && inspection.journal_format.is_none()
+        && sealed.is_some_and(|status| {
+            (status["phase"] == "absent" && status["journal_present"] == false)
+                || (status["phase"] == "complete" && status["branch"] == "config_only")
+        });
+    if config_only_current {
+        return json!({
+            "phase": "complete",
+            "release_id": id,
+            "token": token,
+            "participation_resumed": participation_resumed,
+            "paused": inspection.paused,
+            "generation": inspection.generation,
+            "pending": false,
+            "target_journal_format": CURRENT_JOURNAL_FORMAT,
+            "further_migration_required": false,
+            "recovery_prerequisite": Value::Null,
+        });
+    }
+    let Some(status) = sealed else {
+        return json!({
+            "phase": "recovery_required",
+            "release_id": id,
+            "token": token,
+            "participation_resumed": participation_resumed,
+            "paused": inspection.paused,
+            "generation": inspection.generation,
+        });
+    };
+    let target = status["target_journal_format"].as_i64();
+    let affirmative_current = inspection.kind == UpgradeKind::Compatible
+        && inspection.journal_format == Some(CURRENT_JOURNAL_FORMAT)
+        && status["phase"] == "complete"
+        && status.get("pending").is_none_or(|v| v == false)
+        && target == Some(CURRENT_JOURNAL_FORMAT)
+        && status["further_migration_required"] == false
+        && status.get("recovery_prerequisite") == Some(&Value::Null);
+    if affirmative_current {
+        return json!({
+            "phase": "complete",
+            "release_id": id,
+            "token": token,
+            "participation_resumed": participation_resumed,
+            "paused": inspection.paused,
+            "generation": inspection.generation,
+            "pending": false,
+            "target_journal_format": CURRENT_JOURNAL_FORMAT,
+            "further_migration_required": false,
+            "recovery_prerequisite": Value::Null,
+        });
+    }
     let mut payload = json!({
-        "phase": "complete",
+        "phase": "recovery_required",
         "release_id": id,
         "token": token,
         "participation_resumed": participation_resumed,
         "paused": inspection.paused,
         "generation": inspection.generation,
     });
-    let config_only_current =
-        inspection.kind == UpgradeKind::Compatible && inspection.journal_format.is_none();
-    if config_only_current {
-        payload["pending"] = json!(false);
-        payload["target_journal_format"] = json!(CURRENT_JOURNAL_FORMAT);
-        payload["further_migration_required"] = json!(false);
-        payload["recovery_prerequisite"] = Value::Null;
-        return payload;
-    }
-    let Some(status) = sealed else {
-        return payload;
-    };
-    let target = status["target_journal_format"].as_i64();
     if let Some(format) = target {
         payload["target_journal_format"] = json!(format);
     }
@@ -72,19 +111,6 @@ pub(super) fn completed_migration_evidence(
         .get("recovery_prerequisite")
         .is_some_and(Value::is_null)
     {
-        payload["recovery_prerequisite"] = Value::Null;
-    }
-    let affirmative_current = inspection.kind == UpgradeKind::Compatible
-        && inspection.journal_format == Some(CURRENT_JOURNAL_FORMAT)
-        && status["phase"] == "complete"
-        && status.get("pending").is_none_or(|v| v == false)
-        && target == Some(CURRENT_JOURNAL_FORMAT)
-        && status["further_migration_required"] == false
-        && status.get("recovery_prerequisite") == Some(&Value::Null);
-    if affirmative_current {
-        payload["pending"] = json!(false);
-        payload["target_journal_format"] = json!(CURRENT_JOURNAL_FORMAT);
-        payload["further_migration_required"] = json!(false);
         payload["recovery_prerequisite"] = Value::Null;
     }
     payload
@@ -1366,7 +1392,13 @@ impl Installation {
                     record.payload["phase"].as_str(),
                     Some("runtime_ready" | "restoring" | "complete")
                 ) {
-                    let sealed = migration::status(&inspected.state_dir).ok();
+                    let sealed = if record.payload["database_id"].is_null()
+                        || inspected.journal_format.is_some()
+                    {
+                        migration::status(&inspected.state_dir).ok()
+                    } else {
+                        None
+                    };
                     self.migration = completed_migration_evidence(
                         id,
                         record.payload["token"].clone(),

@@ -241,11 +241,27 @@ pub(crate) fn qualify_doctor(report: &mut Value, repairs: &Value) {
     operational_summary(report);
 }
 
-/// This command opens existing state read-only, never recovers it, and performs
-/// neither network nor model calls. Errors are deliberately replaced at this boundary.
 pub fn check(config_path: &Path, config: &Config, options: Options) -> Result<Value> {
+    check_with(config_path, config, options, false)
+}
+
+pub fn check_compact(config_path: &Path, config: &Config, options: Options) -> Result<Value> {
+    check_with(config_path, config, options, true)
+}
+
+fn check_with(
+    config_path: &Path,
+    config: &Config,
+    options: Options,
+    compact: bool,
+) -> Result<Value> {
     let at = now();
-    let status = match local_status(config_path, config, at) {
+    let loaded = if compact {
+        local_status_compact(config_path, config, at)
+    } else {
+        local_status(config_path, config, at)
+    };
+    let status = match loaded {
         Ok(status) => status,
         Err(_) => {
             let mut report = json!({
@@ -256,6 +272,7 @@ pub fn check(config_path: &Path, config: &Config, options: Options) -> Result<Va
                 "issues":["local_evidence_unavailable"],"warnings":[],
                 "operational":{"status":"unknown","issues":["local_evidence_unavailable"]},
                 "risk":unknown_risk(),
+                "request_restrictions":Value::Null,
                 "assessment_scope":{"evidence":"local_only","state_filesystem":"not_assessed"},
                 "evidence":"local_only","mutations":false,"process_identity":"not_assessed",
                 "process_observation":{"state":"not_assessed","reason":"local_evidence_unavailable",
@@ -303,13 +320,29 @@ pub fn check(config_path: &Path, config: &Config, options: Options) -> Result<Va
     Ok(result)
 }
 
-/// Journal facts plus bounded local observations and a read-only release cache.
-/// This path must not initialize installer state, read credentials or probe HTTP.
+fn status_evidence_compact(config: &Config) -> Result<Value> {
+    match crate::store::Store::read_only(config)? {
+        Some(store) => store.status_compact(config),
+        None => runtime::status_evidence(config),
+    }
+}
+
 pub fn local_status(config_path: &Path, config: &Config, at: i64) -> Result<Value> {
+    local_status_with(config_path, config, at, || runtime::status_evidence(config))
+}
+
+pub(crate) fn local_status_compact(config_path: &Path, config: &Config, at: i64) -> Result<Value> {
+    local_status_with(config_path, config, at, || status_evidence_compact(config))
+}
+
+fn local_status_with(
+    config_path: &Path,
+    config: &Config,
+    at: i64,
+    load: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
     let (mut status, process) =
-        crate::installer::observe_status_process(config_path, config, || {
-            runtime::status_evidence(config)
-        })?;
+        crate::installer::observe_status_process(config_path, config, load)?;
     if let Some(object) = status.as_object_mut() {
         object.remove("journal_identity");
     }
@@ -348,7 +381,20 @@ pub fn local_status(config_path: &Path, config: &Config, at: i64) -> Result<Valu
 }
 
 pub fn reads_projection(config: &Config) -> Result<Value> {
-    match runtime::status_evidence(config) {
+    reads_projection_with(config, false)
+}
+
+pub fn reads_projection_compact(config: &Config) -> Result<Value> {
+    reads_projection_with(config, true)
+}
+
+fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
+    let loaded = if compact {
+        status_evidence_compact(config)
+    } else {
+        runtime::status_evidence(config)
+    };
+    match loaded {
         Ok(status) => {
             let mut reads = status["reads"].clone();
             api::annotate_read_dependencies(&mut reads, &status);
@@ -507,6 +553,9 @@ pub(crate) fn evaluate(config: &Config, options: Options, status: &Value, at: i6
     let mut result = evaluate_evidence(options, status, at);
     result["captured_work"] = status["captured_work"].clone();
     result["pending_work"] = status["pending_work"].clone();
+    if status.get("pending_work_totals").is_some() {
+        result["pending_work_totals"] = status["pending_work_totals"].clone();
+    }
     result["desired_capabilities"] = json!(
         LaneId::ALL
             .into_iter()
@@ -674,6 +723,52 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
             issues.push(issue);
         }
     }
+    if let Some(totals) = status["pending_work_totals"].as_object() {
+        let acked = totals
+            .get("historical_acknowledged_unknown")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let aged = totals
+            .get("historical_uncertainty_aged")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let closed = totals
+            .get("settlement_window_closed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let retained = totals
+            .get("background_retained")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let unknowns = totals
+            .get("by_status")
+            .and_then(|map| map.get("unknown"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let unacked_aged = totals
+            .get("historical_unacknowledged_aged_unknown")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| aged.saturating_sub(acked));
+        let live_unknown = totals
+            .get("live_unknown")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| unknowns.saturating_sub(acked.saturating_add(unacked_aged)));
+        if acked > 0 && !warnings.contains(&"acknowledged_historical_uncertainty") {
+            warnings.push("acknowledged_historical_uncertainty");
+        }
+        if unacked_aged > 0 && !warnings.contains(&"historical_outcome_uncertain") {
+            warnings.push("historical_outcome_uncertain");
+        }
+        if live_unknown > 0 && !warnings.contains(&"pending_outcome_uncertain") {
+            warnings.push("pending_outcome_uncertain");
+        }
+        if closed > 0 && !warnings.contains(&"settlement_window_closed") {
+            warnings.push("settlement_window_closed");
+        }
+        if retained > 0 && !warnings.contains(&"background_remote_work_retained") {
+            warnings.push("background_remote_work_retained");
+        }
+    }
     if options.expect_participation && lane_mode(status, "answer") == Some("active") {
         match (observation_age, answer_fresh) {
             (None, _) => issues.push("challenge_unobserved"),
@@ -738,15 +833,19 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     } else if admission.is_none() {
         issues.push("admission_unobserved");
     }
-    let acknowledged_unknowns = status["pending_work"].as_array().map_or(0u64, |rows| {
-        rows.iter()
-            .filter(|work| {
-                work["state"] == "unknown"
-                    && work["operator_acknowledged_at"].as_i64().is_some()
-                    && work["historical_unbound_unknown"] == true
+    let acknowledged_unknowns = status["pending_work_totals"]["historical_acknowledged_unknown"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            status["pending_work"].as_array().map_or(0u64, |rows| {
+                rows.iter()
+                    .filter(|work| {
+                        work["state"] == "unknown"
+                            && work["operator_acknowledged_at"].as_i64().is_some()
+                            && work["historical_unbound_unknown"] == true
+                    })
+                    .count() as u64
             })
-            .count() as u64
-    });
+        });
     let unacknowledged_unresolved = status["participation"]["unresolved_count"]
         .as_u64()
         .unwrap_or(0)
@@ -845,12 +944,17 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "uncertainty_summary":status["uncertainty_summary"].clone(),
         "retained_uncertainty_nonblocking_lanes":LANES.into_iter().filter(|lane|status["participation"]["lanes"][*lane]["retained_uncertainty_nonblocking"]==true).collect::<Vec<_>>(),
     });
-    result["risk"]["background_remote_work"] =
-        json!(status["pending_work"].as_array().map(|rows| {
-            rows.iter()
-                .filter(|work| work["nonblocking_for_fresh_work"] == true)
-                .count()
-        }));
+    result["risk"]["background_remote_work"] = json!(
+        status["pending_work_totals"]["nonblocking_background"]
+            .as_u64()
+            .or_else(|| {
+                status["pending_work"].as_array().map(|rows| {
+                    rows.iter()
+                        .filter(|work| work["nonblocking_for_fresh_work"] == true)
+                        .count() as u64
+                })
+            })
+    );
     result["components"] = components(status, &result, at, stale, options);
     qualify_components(&mut result, status, options);
     finalize_readiness(&mut result);

@@ -1812,15 +1812,30 @@ def main():
         assert start_out['manager']['health_timer']['active'] == 'active', start_out
         ever_started = True
         selected(first, runtime=True, timer=True)
-        systemctl('mask', '--runtime', 'agmi-health.timer')
+        cli('service', 'disable')
         try:
-            masked_status = cli('service', 'status')
-            assert not any(
+            disabled_status = cli('service', 'status')
+            assert disabled_status['manager']['controller']['active'] == 'active', disabled_status
+            assert disabled_status['manager']['health_timer']['active'] == 'active', disabled_status
+            assert disabled_status['manager']['controller']['unit_file_state'] in ('disabled', 'linked'), disabled_status
+            assert any(
                 a.get('argv') == ['agmi', 'service', 'enable']
-                for a in masked_status.get('next_actions', [])
-            ), masked_status
+                for a in disabled_status.get('next_actions', [])
+            ), disabled_status
+            systemctl('mask', '--runtime', 'agmi-health.timer')
+            try:
+                masked_status = cli('service', 'status')
+                assert masked_status['manager']['health_timer']['unit_file_state'] == 'masked-runtime', masked_status
+                assert masked_status['manager']['controller']['active'] == 'active', masked_status
+                assert masked_status['manager']['controller']['unit_file_state'] in ('disabled', 'linked'), masked_status
+                assert not any(
+                    a.get('argv') == ['agmi', 'service', 'enable']
+                    for a in masked_status.get('next_actions', [])
+                ), masked_status
+            finally:
+                systemctl('unmask', '--runtime', 'agmi-health.timer')
         finally:
-            systemctl('unmask', '--runtime', 'agmi-health.timer')
+            cli('service', 'enable')
         scratch_marker = scratch / 'fixture-before-native-update'
         scratch_marker.write_text('must disappear with the old invocation')
         install('update', second)

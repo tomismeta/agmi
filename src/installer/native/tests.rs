@@ -3203,15 +3203,22 @@ fn finish_cancelled_preconversion_accepts_retained_format4_source() -> Result<()
 fn service_start_and_restart_verify_controller_and_timer_independently_and_preserve_partial_state()
 -> Result<()> {
     let _serial = TEST_SERIAL.lock().unwrap();
+    CANCELLED.store(0, Ordering::Relaxed);
     let temporary = OwnedPath::directory(&std::env::temp_dir(), "agmi-service-indep")?;
     let home = temporary.path.join("home");
     fs::create_dir_all(&home)?;
     let mut inst = Installation::new(home.clone())?;
-    let id = format!("r-{}", "c".repeat(64));
+    let bin_bytes = b"#!/bin/sh\nexit 0\n";
+    let expected = format!("{:x}", Sha256::digest(bin_bytes));
+    let id = format!("r-{expected}");
     let rel_dir = inst.root.join(&id);
     fs::create_dir_all(&rel_dir)?;
     fs::create_dir_all(&inst.bin)?;
     fs::create_dir_all(&inst.units)?;
+    let selected_bin = rel_dir.join("agmi");
+    write_file(&selected_bin, bin_bytes, 0o700)?;
+    let other_bin = temporary.path.join("other-agmi");
+    write_file(&other_bin, b"#!/bin/sh\nexit 1\n", 0o700)?;
     for (unit, _, _) in UNITS {
         fs::write(
             rel_dir.join(unit),
@@ -3222,7 +3229,24 @@ fn service_start_and_restart_verify_controller_and_timer_independently_and_prese
     for (unit, _, _) in UNITS {
         symlink(inst.root.join("current").join(unit), inst.units.join(unit))?;
     }
+    inst.proc_root = temporary.path.join("proc");
+    let proc_dir = inst.proc_root.join("42");
+    fs::create_dir_all(&proc_dir)?;
+    symlink(&selected_bin, proc_dir.join("exe"))?;
+    let mut cmdline = Vec::new();
+    for arg in [
+        selected_bin.as_os_str().as_bytes(),
+        b"--config",
+        inst.config.as_os_str().as_bytes(),
+        b"run",
+    ] {
+        cmdline.extend_from_slice(arg);
+        cmdline.push(0);
+    }
+    fs::write(proc_dir.join("cmdline"), &cmdline)?;
     let state_file = temporary.path.join("unit-states");
+    let fail_snapshot_file = temporary.path.join("fail-snapshot");
+    let zero_pid_file = temporary.path.join("zero-pid");
     let fake_ctl = temporary.path.join("systemctl");
     let mut owner = OwnedPath::directory(&temporary.path, "scripts")?;
     let script = format!(
@@ -3245,6 +3269,10 @@ fn service_start_and_restart_verify_controller_and_timer_independently_and_prese
             act=\"$(state_of \"$unit\")\"\n\
             [ -n \"$act\" ] || act=inactive\n\
             sub=dead; [ \"$act\" = active ] && sub=running\n\
+            pid=0\n\
+            if [ \"$unit\" = agmi.service ] && [ \"$act\" = active ]; then\n\
+              if [ -f {} ]; then pid=0; else pid=42; fi\n\
+            fi\n\
             if [ \"$2\" = --value ]; then\n\
               case \"$1\" in\n\
                 --property=FragmentPath) printf '%s\\n' \"{}/$unit\" ;;\n\
@@ -3253,15 +3281,21 @@ fn service_start_and_restart_verify_controller_and_timer_independently_and_prese
                 --property=TimeoutStopUSec) printf 'infinity\\n' ;;\n\
                 --property=LoadState) printf 'loaded\\n' ;;\n\
                 --property=ActiveState) printf '%s\\n' \"$act\" ;;\n\
+                --property=MainPID) printf '%s\\n' \"$pid\" ;;\n\
                 *) printf '\\n' ;;\n\
               esac\n\
             else\n\
-              printf 'LoadState=loaded\\nActiveState=%s\\nSubState=%s\\nUnitFileState=enabled\\nMainPID=0\\nDescription=agmi [release={id}]\\n' \"$act\" \"$sub\"\n\
+              if [ \"$unit\" = agmi.service ] && [ -f {} ]; then\n\
+                act=failed; sub=failed; pid=0\n\
+              fi\n\
+              printf 'LoadState=loaded\\nActiveState=%s\\nSubState=%s\\nUnitFileState=enabled\\nMainPID=%s\\nDescription=agmi [release={id}]\\n' \"$act\" \"$sub\" \"$pid\"\n\
             fi ;;\n\
           *) exit 96 ;;\n\
         esac\n",
         quoted(&state_file),
+        quoted(&zero_pid_file),
         inst.units.display(),
+        quoted(&fail_snapshot_file),
     );
     write_owned_file(&mut owner, &fake_ctl, script.as_bytes(), 0o700)?;
     inst.systemctl = fake_ctl;
@@ -3290,11 +3324,156 @@ fn service_start_and_restart_verify_controller_and_timer_independently_and_prese
             &state_file,
             "agmi.service active\nagmi-health.timer active\n",
         )?;
+        fs::write(&fail_snapshot_file, b"1")?;
+        assert!(inst.service(action, Some(Path::new(&id))).is_err());
+        assert_eq!(inst.manager["controller"]["active"], "failed");
+        assert_eq!(inst.manager["health_timer"]["active"], "active");
+        assert_eq!(inst.manager["installed_release"], id);
+        assert_ne!(inst.service, "command_completed");
+        fs::remove_file(&fail_snapshot_file)?;
+
+        fs::remove_file(proc_dir.join("exe"))?;
+        symlink(&other_bin, proc_dir.join("exe"))?;
+        assert!(inst.service(action, Some(Path::new(&id))).is_err());
+        assert_eq!(inst.manager["controller"]["active"], "active");
+        assert_eq!(inst.manager["controller"]["pid"], 42);
+        assert_eq!(inst.manager["health_timer"]["active"], "active");
+        assert_ne!(inst.service, "command_completed");
+        fs::remove_file(proc_dir.join("exe"))?;
+        symlink(&selected_bin, proc_dir.join("exe"))?;
+
+        fs::write(&zero_pid_file, b"1")?;
+        assert!(inst.service(action, Some(Path::new(&id))).is_err());
+        assert_ne!(inst.service, "command_completed");
+        fs::remove_file(&zero_pid_file)?;
+
         inst.service(action, Some(Path::new(&id)))?;
         assert_eq!(inst.service, "command_completed");
         assert_eq!(inst.manager["controller"]["active"], "active");
+        assert_eq!(inst.manager["controller"]["pid"], 42);
         assert_eq!(inst.manager["health_timer"]["active"], "active");
     }
+    Ok(())
+}
+
+#[test]
+fn delegated_installer_interruption_reobserves_selection_and_units() -> Result<()> {
+    let _serial = TEST_SERIAL.lock().unwrap();
+    CANCELLED.store(0, Ordering::Relaxed);
+    let temporary = OwnedPath::directory(&std::env::temp_dir(), "agmi-delegate-obs")?;
+    let home = temporary.path.join("home");
+    fs::create_dir_all(&home)?;
+    let mut inst = Installation::new(home.clone())?;
+    fs::create_dir_all(&inst.root)?;
+    let old_id = format!("r-{}", "1".repeat(64));
+    symlink(Path::new(&old_id), inst.root.join("current"))?;
+
+    let mut scripts = OwnedPath::directory(&temporary.path, "scripts")?;
+    let candidate = temporary.path.join("candidate-agmi");
+    let candidate_script = format!(
+        "#!/bin/sh\n\
+        if [ \"$1\" = build-info ] && [ \"$2\" = --installer-capabilities ]; then\n\
+          printf 'bound_dispute_fence=1\\n'\n\
+          exit 0\n\
+        fi\n\
+        rm -f {}\n\
+        ln -s \"r-$6\" {}\n\
+        printf '{{\"schema\":\"agmi.cli.v1\"'\n\
+        kill -KILL $$\n",
+        quoted(&inst.root.join("current")),
+        quoted(&inst.root.join("current")),
+    );
+    write_owned_file(&mut scripts, &candidate, candidate_script.as_bytes(), 0o700)?;
+    let expected = format!("{:x}", Sha256::digest(candidate_script.as_bytes()));
+    let new_id = format!("r-{expected}");
+
+    let ctl_fail = temporary.path.join("ctl-fail");
+    let fake_ctl = temporary.path.join("systemctl");
+    let ctl_script = format!(
+        "#!/bin/sh\n\
+        [ \"$1\" = --user ] || exit 99\n\
+        shift\n\
+        if [ -f {} ]; then exit 1; fi\n\
+        [ \"$1\" = show ] || exit 96\n\
+        unit=\"$2\"\n\
+        case \"$unit\" in\n\
+          agmi.service)\n\
+            printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nUnitFileState=enabled\\nMainPID=77\\nDescription=agmi [release={new_id}]\\n' ;;\n\
+          agmi-health.timer)\n\
+            printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nUnitFileState=enabled\\nMainPID=0\\nDescription=agmi [release={new_id}]\\n' ;;\n\
+          agmi-health.service)\n\
+            printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nUnitFileState=static\\nMainPID=0\\nDescription=agmi [release={new_id}]\\nResult=success\\nExecMainStatus=0\\n' ;;\n\
+          *) exit 96 ;;\n\
+        esac\n",
+        quoted(&ctl_fail),
+    );
+    write_owned_file(&mut scripts, &fake_ctl, ctl_script.as_bytes(), 0o700)?;
+    inst.systemctl = fake_ctl;
+
+    let target_str = candidate.to_str().unwrap();
+    let request = Request {
+        action: "update",
+        target: target_str,
+        digest: Some(&expected),
+        expected_release: None,
+        stopped: false,
+        migration_only: false,
+        migrate: false,
+        proposal: None,
+        expected_token: None,
+        accept_risk_change: None,
+        force: false,
+        drain_seconds: None,
+    };
+    let err = inst.delegate(&candidate, &request).unwrap_err();
+    let evidence = &err.downcast_ref::<InstallerError>().unwrap().evidence;
+    assert_eq!(evidence["manager"]["installed_release"], new_id);
+    assert_eq!(evidence["manager"]["controller"]["active"], "active");
+    assert_eq!(evidence["manager"]["controller"]["pid"], 77);
+    assert_eq!(evidence["manager"]["health_timer"]["active"], "inactive");
+
+    fs::write(&ctl_fail, b"1")?;
+    let err_unavail = inst.delegate(&candidate, &request).unwrap_err();
+    let unavail = &err_unavail
+        .downcast_ref::<InstallerError>()
+        .unwrap()
+        .evidence;
+    assert_eq!(unavail["manager"]["installed_release"], new_id);
+    assert_eq!(unavail["manager"]["controller"]["active"], "unavailable");
+    assert_eq!(unavail["manager"]["controller"]["error"], "client_error");
+    assert_eq!(unavail["manager"]["health_timer"]["active"], "unavailable");
+    assert_eq!(unavail["manager"]["health_timer"]["error"], "client_error");
+    fs::remove_file(&ctl_fail)?;
+
+    let unfenced = temporary.path.join("unfenced-agmi");
+    write_owned_file(&mut scripts, &unfenced, b"#!/bin/sh\nexit 1\n", 0o700)?;
+    let pre_err = inst.delegate(&unfenced, &request).unwrap_err();
+    let pre = &pre_err.downcast_ref::<InstallerError>().unwrap().evidence;
+    assert_eq!(pre["stage"], "preflight");
+    assert_eq!(pre["failure_code"], "target_replay_fence_required");
+    assert!(pre.get("manager").is_none());
+
+    let non_exec = temporary.path.join("non-exec-agmi");
+    write_owned_file(&mut scripts, &non_exec, b"#!/bin/sh\nexit 0\n", 0o600)?;
+    let stage_req = Request {
+        action: "stage",
+        target: non_exec.to_str().unwrap(),
+        digest: Some(&expected),
+        expected_release: None,
+        stopped: false,
+        migration_only: false,
+        migrate: false,
+        proposal: None,
+        expected_token: None,
+        accept_risk_change: None,
+        force: false,
+        drain_seconds: None,
+    };
+    let perm_err = inst.delegate(&non_exec, &stage_req).unwrap_err();
+    let perm = &perm_err.downcast_ref::<InstallerError>().unwrap().evidence;
+    assert_eq!(perm["stage"], "preflight");
+    assert_eq!(perm["failure_code"], "candidate_execution_unavailable");
+    assert!(perm.get("manager").is_none());
     Ok(())
 }
 
@@ -3345,19 +3524,73 @@ fn completed_migration_evidence_requires_affirmative_current_facts() {
             "recovery_prerequisite": "authority_adoption"
         })),
     );
+    assert_ne!(older["phase"], "complete");
     assert_eq!(older["target_journal_format"], 4);
     assert_eq!(older["further_migration_required"], true);
     assert_eq!(older["recovery_prerequisite"], "authority_adoption");
 
     let foreign = completed_migration_evidence(
         &id,
-        tok,
+        tok.clone(),
         Some(false),
         &current_insp,
         Some(&json!({"phase": "complete"})),
     );
+    assert_ne!(foreign["phase"], "complete");
     assert!(foreign.get("target_journal_format").is_none());
     assert!(foreign.get("further_migration_required").is_none());
     assert!(foreign.get("recovery_prerequisite").is_none());
     assert!(foreign.get("pending").is_none());
+
+    let absent = completed_migration_evidence(&id, tok.clone(), Some(false), &current_insp, None);
+    assert_ne!(absent["phase"], "complete");
+    assert_eq!(absent["phase"], "recovery_required");
+    assert!(absent.get("target_journal_format").is_none());
+    assert!(absent.get("further_migration_required").is_none());
+    assert!(absent.get("pending").is_none());
+
+    let pending = completed_migration_evidence(
+        &id,
+        tok.clone(),
+        Some(false),
+        &current_insp,
+        Some(&json!({
+            "phase": "journal_ready",
+            "pending": true,
+            "target_journal_format": CURRENT_JOURNAL_FORMAT
+        })),
+    );
+    assert_ne!(pending["phase"], "complete");
+    assert_eq!(pending["phase"], "recovery_required");
+    assert_eq!(pending["pending"], true);
+    assert_eq!(pending["target_journal_format"], CURRENT_JOURNAL_FORMAT);
+    assert!(pending.get("further_migration_required").is_none());
+
+    let mut config_only_insp = current_insp;
+    config_only_insp.journal_format = None;
+    let config_only_missing =
+        completed_migration_evidence(&id, tok.clone(), Some(false), &config_only_insp, None);
+    assert_ne!(config_only_missing["phase"], "complete");
+    let config_only_absent = completed_migration_evidence(
+        &id,
+        tok.clone(),
+        Some(false),
+        &config_only_insp,
+        Some(&json!({"phase": "absent", "journal_present": false})),
+    );
+    assert_eq!(config_only_absent["phase"], "complete");
+    assert_eq!(config_only_absent["pending"], false);
+    assert_eq!(
+        config_only_absent["target_journal_format"],
+        CURRENT_JOURNAL_FORMAT
+    );
+    let config_only_direct = completed_migration_evidence(
+        &id,
+        tok,
+        Some(false),
+        &config_only_insp,
+        Some(&json!({"phase": "complete", "branch": "config_only"})),
+    );
+    assert_eq!(config_only_direct["phase"], "complete");
+    assert_eq!(config_only_direct["pending"], false);
 }

@@ -886,12 +886,22 @@ fn intervention_actions(
 
 pub(crate) fn service_status_needs_enable(manager: &Value) -> bool {
     let units = ["controller", "health_timer"];
-    if units.iter().any(|f| {
-        matches!(
-            manager[*f]["unit_file_state"].as_str(),
-            Some("masked" | "masked-runtime")
-        )
-    }) {
+    let usable = |u: &Value| {
+        u.is_object()
+            && u["error"].is_null()
+            && u.get("load").is_none_or(|v| v == "loaded")
+            && matches!(
+                u["active"].as_str(),
+                Some(
+                    "active" | "reloading" | "inactive" | "failed" | "activating" | "deactivating"
+                )
+            )
+            && !matches!(
+                u["unit_file_state"].as_str(),
+                None | Some("unavailable" | "bad" | "masked" | "masked-runtime")
+            )
+    };
+    if !units.iter().all(|f| usable(&manager[*f])) {
         return false;
     }
     units.iter().any(|f| {
@@ -904,14 +914,16 @@ pub(crate) fn service_status_needs_enable(manager: &Value) -> bool {
     })
 }
 
-pub(crate) fn service_unit_needs_enable(manager: &Value, field: &str) -> bool {
-    service_status_needs_enable(manager)
-        && matches!(field, "controller" | "health_timer")
-        && manager[field]["active"] == "active"
-        && matches!(
-            manager[field]["unit_file_state"].as_str(),
-            Some("disabled" | "linked" | "linked-runtime" | "enabled-runtime")
-        )
+pub(crate) fn service_actions(data: &Value) -> Value {
+    if data["plan"]["arguments"][1] == "status" {
+        if service_status_needs_enable(&data["manager"]) {
+            json!([action(None, &["service", "enable"], true)])
+        } else {
+            json!([])
+        }
+    } else {
+        json!([action(None, &["service", "status"], false)])
+    }
 }
 
 pub(crate) fn onboarding(data: &mut Value, config: Option<&Path>) {

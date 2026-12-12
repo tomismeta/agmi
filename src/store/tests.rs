@@ -5180,9 +5180,6 @@ fn c11_c12_c3_read_time_projections_and_operator_ack_preserve_immutable_ledger()
         )
         .unwrap();
 
-    // 3. C3: Confirmed op >= 4 epochs behind & >= 6h old stops indefinite receipt polling
-    //    and projects settlement_window_closed without fabricating 'final', while STILL
-    //    keeping routing_busy = true so rebind cannot clear lane_observations and poll on a new route.
     let mut old_confirmed = store
         .seed_operation_for_test(
             LaneId::Answer,
@@ -5194,11 +5191,25 @@ fn c11_c12_c3_read_time_projections_and_operator_ack_preserve_immutable_ledger()
         )
         .unwrap();
     old_confirmed.txid = Some("0xdeadbeef01".into());
+    let closed_at = now() - 8 * 3600;
     store
         .db
         .execute(
             "UPDATE operations SET state='confirmed', txid=?2, created_at=?3, updated_at=?3, next_at=0 WHERE id=?1",
-            params![old_confirmed.id, "0xdeadbeef01", now() - 8 * 3600],
+            params![old_confirmed.id, "0xdeadbeef01", closed_at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('answer','receipt',?1,?2,?3,'0xdeadbeef01',0,0,0,?4,?4,200,0,0,0)",
+            params![
+                format!("{}:{}", old_confirmed.id, old_confirmed.binding_revision),
+                old_confirmed.id,
+                old_confirmed.binding_revision,
+                closed_at
+            ],
         )
         .unwrap();
     assert!(
@@ -5213,6 +5224,34 @@ fn c11_c12_c3_read_time_projections_and_operator_ack_preserve_immutable_ledger()
         !batch.iter().any(|op| op.id == old_confirmed.id),
         "C3: closed-window confirmed op must stop indefinite receipt polling"
     );
+    let insp_c3 = store
+        .operation_inspection(&config, &[old_confirmed.id], now())
+        .unwrap();
+    assert_eq!(insp_c3[0].reconciliation["settlement_window_closed"], true);
+    assert_eq!(insp_c3[0].reconciliation["automatic_eligible"], false);
+    assert!(insp_c3[0].reconciliation["next_eligible_at"].is_null());
+    assert_eq!(
+        insp_c3[0].reconciliation["cadence_reason"],
+        "settlement_window_closed"
+    );
+    assert_eq!(
+        insp_c3[0].reconciliation["safe_next_action"],
+        "inspect_authoritative_recovery"
+    );
+    assert_eq!(insp_c3[0].reconciliation["floors"]["operation"], 0);
+    let reads_c3 = store.reads_projection().unwrap();
+    let read_row_c3 = reads_c3["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["operation_id"] == old_confirmed.id)
+        .expect("closed confirmed receipt read row");
+    assert_eq!(read_row_c3["settlement_window_closed"], true);
+    assert_eq!(read_row_c3["automatic_eligible"], false);
+    assert!(read_row_c3["next_eligible_at"].is_null());
+    assert!(read_row_c3["effective_next_at"].is_null());
+    assert_eq!(read_row_c3["cadence_reason"], "settlement_window_closed");
+    assert!(read_row_c3["next_at"].is_i64());
     let status_c3 = store.status(&config).unwrap();
     let row_c3 = status_c3["pending_work"]
         .as_array()
@@ -5222,6 +5261,28 @@ fn c11_c12_c3_read_time_projections_and_operator_ack_preserve_immutable_ledger()
         .unwrap();
     assert_eq!(row_c3["state"], "confirmed", "never fabricate 'final'");
     assert_eq!(row_c3["settlement_status"], "settlement_window_closed");
+    assert_eq!(row_c3["settlement_window_closed"], true);
+    assert_eq!(row_c3["automatic_eligible"], false);
+    assert!(row_c3["next_eligible_at"].is_null());
+    assert_eq!(
+        row_c3["bound_observation"]["settlement_window_closed"],
+        true
+    );
+    assert_eq!(row_c3["bound_observation"]["automatic_eligible"], false);
+    assert!(row_c3["bound_observation"]["next_eligible_at"].is_null());
+    assert_eq!(
+        row_c3["bound_observation"]["status"],
+        "settlement_window_closed"
+    );
+    let triage_c3 = store.uncertainty_triage(&config).unwrap();
+    let bucket_c3 = &triage_c3["buckets"]["settlement_window_closed"];
+    assert_eq!(bucket_c3["settlement_window_closed"], true);
+    assert_eq!(bucket_c3["automatic_eligible"], false);
+    assert!(bucket_c3["next_eligible_at"].is_null());
+    assert_eq!(bucket_c3["reconcilable"], true);
+    assert_eq!(bucket_c3["sample_items"][0]["state"], "confirmed");
+    assert_eq!(bucket_c3["sample_items"][0]["automatic_eligible"], false);
+    assert!(bucket_c3["sample_items"][0]["next_eligible_at"].is_null());
     let health_c3 = crate::health::evaluate(
         &config,
         crate::health::Options::default(),

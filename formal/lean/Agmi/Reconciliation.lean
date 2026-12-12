@@ -21,8 +21,19 @@ def intToI64Sat (z : Int) : I64 :=
     let n : Nat := (z + (i64Bias : Int)).toNat
     if h : n < 2 ^ 64 then ⟨n, h⟩ else ⟨2 ^ 64 - 1, by decide⟩
 
+def u64Max : Nat := 2 ^ 64 - 1
+
+def u64SatAdd (a b : U64) : U64 :=
+  if h : a.val + b.val < 2 ^ 64 then
+    ⟨a.val + b.val, h⟩
+  else
+    ⟨u64Max, by decide⟩
+
 def i64SatAdd (a b : I64) : I64 :=
   intToI64Sat (i64ToInt a + i64ToInt b)
+
+def i64SatSub (a b : I64) : I64 :=
+  intToI64Sat (i64ToInt a - i64ToInt b)
 
 inductive Streak where
   | zero
@@ -87,6 +98,12 @@ structure Settlement where
   latest : Option U64
   updated : I64
   now : I64
+  deriving DecidableEq, Repr
+
+structure PollingView where
+  certaintyUnchanged : Bool
+  autoEligible : Bool
+  decay : Decay
   deriving DecidableEq, Repr
 
 inductive Target where
@@ -190,10 +207,22 @@ def closed (s : Settlement) : Bool :=
   else
     match s.epoch, s.latest with
     | some ep, some latest =>
-      let upd := i64ToInt s.updated
-      let now := i64ToInt s.now
-      decide (latest.val ≥ ep.val + 4 ∧ 0 ≤ upd ∧ now ≥ upd + 21600)
+      decide (latest.val ≥ (u64SatAdd ep ⟨4, by decide⟩).val ∧
+        i64ToInt (i64SatSub s.now s.updated) ≥ 21600)
     | _, _ => false
+
+def projectJob (j : Job) : PollingView :=
+  let d := decay j
+  { certaintyUnchanged := true
+    autoEligible := match d with
+      | Decay.retired => false
+      | Decay.ordinary | Decay.paced _ _ => j.pendingJob && j.noTx && !j.inFlight
+    decay := d }
+
+def projectSettlement (s : Settlement) : PollingView :=
+  { certaintyUnchanged := true
+    autoEligible := s.confirmed && s.tx && !(closed s)
+    decay := Decay.ordinary }
 
 def childDepth (depth : U8) (complete cycle : Bool) : Option U8 :=
   if h : complete = true ∧ cycle = false ∧ depth.val < 64 then
@@ -372,18 +401,29 @@ theorem blocking_never_decays (j : Job)
 
 theorem retirement_no_replay_or_certainty_change (j : Job)
     (hRet : decay j = Decay.retired) :
+    (projectJob j).certaintyUnchanged = true ∧
+    (projectJob j).autoEligible = false ∧
+    (projectJob j).decay = Decay.retired ∧
     j.pendingJob = true ∧ j.noTx = true ∧ j.inFlight = false ∧ j.activeSequence = false := by
   have h := retirement_requires_provenance_age_and_relevance j hRet
-  exact ⟨h.1, h.2.1, h.2.2.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.2.2.1⟩
+  unfold projectJob
+  rw [hRet]
+  exact ⟨rfl, rfl, rfl, h.1, h.2.1, h.2.2.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.2.2.1⟩
 
 theorem closed_not_automatic (s : Settlement) :
     closed s = true →
+      (projectSettlement s).certaintyUnchanged = true ∧
+      (projectSettlement s).autoEligible = false ∧
       s.confirmed = true ∧ s.tx = true ∧
-      (∃ ep latest, s.epoch = some ep ∧ s.latest = some latest ∧ latest.val ≥ ep.val + 4) ∧
-      0 ≤ i64ToInt s.updated ∧ i64ToInt s.now ≥ i64ToInt s.updated + 21600 := by
+      (∃ ep latest, s.epoch = some ep ∧ s.latest = some latest ∧
+        latest.val ≥ (u64SatAdd ep ⟨4, by decide⟩).val) ∧
+      i64ToInt (i64SatSub s.now s.updated) ≥ 21600 := by
   intro h
+  have hView : (projectSettlement s).certaintyUnchanged = true ∧
+      (projectSettlement s).autoEligible = false := by
+    unfold projectSettlement
+    simp [h]
   unfold closed at h
-  dsimp only at h
   split at h
   · cases h
   · rename_i hCT
@@ -395,7 +435,7 @@ theorem closed_not_automatic (s : Settlement) :
       | none => simp [hEp, hLat] at h
       | some latest =>
         simp only [hEp, hLat, decide_eq_true_eq] at h
-        exact ⟨hCT.1, hCT.2, ⟨ep, latest, rfl, rfl, h.1⟩, h.2.1, h.2.2⟩
+        exact ⟨hView.1, hView.2, hCT.1, hCT.2, ⟨ep, latest, rfl, rfl, h.1⟩, h.2⟩
 
 theorem cadence_floor_monotone (j : Job) (now2 : I64) (c1 d1 c2 d2 : I64)
     (hMono : i64ToInt now2 ≥ i64ToInt j.now)

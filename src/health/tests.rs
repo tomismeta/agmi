@@ -180,7 +180,7 @@ fn old_bound_missing_jobs_do_not_mask_fresh_work_or_current_faults() {
         pending.push(
             json!({"operation_id":id,"binding_revision":1,"kind":"judge",
             "state":"queued","work_class":"pending_remote","nonblocking_for_fresh_work":true,
-            "created_at":1,"updated_at":1}),
+            "historical":true,"created_at":1,"updated_at":1}),
         );
         status["reads"].as_array_mut().unwrap().push(json!({
             "owner":"judge","purpose":"job","resource":format!("{id}:1"),

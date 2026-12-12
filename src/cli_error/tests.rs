@@ -1708,7 +1708,8 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_retired_all}"
     );
 
-    let service_linked = json!({
+    let mut service_linked = json!({
+        "plan": {"arguments": ["service", "start"]},
         "stage": "complete",
         "activation": "loaded_verified",
         "service": "command_completed",
@@ -1718,13 +1719,13 @@ fn dirty_state_operator_ux_contracts() {
             "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "enabled-runtime"}
         }
     });
+    service_linked["next_actions"] = service_actions(&service_linked);
     let rendered_svc = render_human("service", &service_linked, &wave2_ui);
     assert!(
-        rendered_svc
-            .contains("unit_file_state linked (not enabled for boot; run `agmi service enable`)")
-            && rendered_svc.contains(
-                "unit_file_state enabled-runtime (not enabled for boot; run `agmi service enable`)"
-            ),
+        rendered_svc.contains("unit_file_state linked")
+            && rendered_svc.contains("unit_file_state enabled-runtime")
+            && !rendered_svc.contains("agmi service enable")
+            && rendered_svc.contains("1. agmi service status"),
         "{rendered_svc}"
     );
 
@@ -1796,21 +1797,18 @@ fn dirty_state_operator_ux_contracts() {
     //     and reads assignment labels / retired max_failures / aligned cadence_reason.
     let rel_cur = format!("r-{}", "a".repeat(64));
     let rel_old = format!("r-{}", "b".repeat(64));
-    let rendered_svc = render_human(
-        "service",
-        &json!({
-            "plan": {"arguments": ["service", "status"]},
-            "installation": {"stage": "status", "activation": "not_started", "service": "unknown"},
-            "manager": {
-                "installed_release": rel_cur,
-                "controller": {"active": "active", "substate": "running", "unit_file_state": "enabled", "loaded_release": rel_cur, "pid": 42},
-                "health_probe": {"active": "inactive", "substate": "dead", "unit_file_state": "linked", "loaded_release": rel_old, "result": "success", "exit_code": 3},
-                "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "linked", "loaded_release": rel_cur}
-            },
-            "next_actions": []
-        }),
-        &wave2_ui,
-    );
+    let mut status_svc = json!({
+        "plan": {"arguments": ["service", "status"]},
+        "installation": {"stage": "status", "activation": "not_started", "service": "unknown"},
+        "manager": {
+            "installed_release": rel_cur,
+            "controller": {"active": "active", "substate": "running", "unit_file_state": "enabled", "loaded_release": rel_cur, "pid": 42},
+            "health_probe": {"active": "inactive", "substate": "dead", "unit_file_state": "linked", "loaded_release": rel_old, "result": "success", "exit_code": 3},
+            "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "linked", "loaded_release": rel_cur}
+        }
+    });
+    status_svc["next_actions"] = service_actions(&status_svc);
+    let rendered_svc = render_human("service", &status_svc, &wave2_ui);
     assert!(
         rendered_svc.contains("Service status: installed_release=r-aaaaaaaaaaaaaa")
             && !rendered_svc.contains("activation="),
@@ -1827,7 +1825,10 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_svc}"
     );
     assert!(
-        rendered_svc.contains("Health timer: active/waiting; unit_file_state linked (not enabled for boot; run `agmi service enable`)"),
+        rendered_svc.contains(
+            "Health timer: active/waiting; unit_file_state linked; release r-aaaaaaaaaaaaaa"
+        ) && !rendered_svc.contains("(not enabled for boot")
+            && rendered_svc.contains("1. agmi service enable [explicit authorization required]"),
         "{rendered_svc}"
     );
 
@@ -1929,6 +1930,11 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
             .contains("unresolved_effects=unknown · model_attempts=unknown · background=unknown"),
         "{rendered_health}"
     );
+    assert!(
+        rendered_health.contains("restrictions=unknown")
+            && !rendered_health.contains("restrictions=0"),
+        "{rendered_health}"
+    );
 
     for masked_state in ["masked", "masked-runtime"] {
         let manager = json!({
@@ -1972,4 +1978,132 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
         rendered_reads.contains("Background operation reads: (4 idle:"),
         "only the 4 proven background rows may be grouped: {rendered_reads}"
     );
+}
+
+#[test]
+fn service_enable_advice_requires_usable_pair_and_matches_single_typed_action() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let mut both_disabled = json!({
+        "plan": {"arguments": ["service", "status"]},
+        "installation": {"stage": "status", "activation": "not_started", "service": "unknown"},
+        "manager": {
+            "controller": {"load": "loaded", "active": "active", "substate": "running", "unit_file_state": "disabled", "error": null},
+            "health_probe": {"load": "loaded", "active": "inactive", "substate": "dead", "unit_file_state": "static", "error": null},
+            "health_timer": {"load": "loaded", "active": "active", "substate": "waiting", "unit_file_state": "disabled", "error": null}
+        }
+    });
+    both_disabled["next_actions"] = service_actions(&both_disabled);
+    assert_eq!(
+        both_disabled["next_actions"],
+        json!([action(None, &["service", "enable"], true)])
+    );
+    let rendered_both = render_human("service", &both_disabled, &ui);
+    assert_eq!(
+        rendered_both.matches("agmi service enable").count(),
+        1,
+        "{rendered_both}"
+    );
+    assert!(
+        rendered_both.contains("1. agmi service enable [explicit authorization required]")
+            && !rendered_both.contains("(not enabled for boot")
+            && !rendered_both.contains("2. "),
+        "{rendered_both}"
+    );
+
+    for bad_sibling in [
+        json!({"load": "unavailable", "active": "unavailable", "substate": "unavailable", "unit_file_state": "unavailable", "error": "unavailable"}),
+        json!({"load": "unavailable", "active": "unavailable", "substate": "unavailable", "unit_file_state": "unavailable", "error": "client_error"}),
+        json!({"load": "loaded", "active": "active", "substate": "waiting", "unit_file_state": "disabled", "error": "client_error"}),
+        json!({"load": "loaded", "active": "active", "substate": "waiting", "unit_file_state": "unavailable", "error": null}),
+        json!({"load": "not-found", "active": "inactive", "substate": "dead", "unit_file_state": "unavailable", "error": "unavailable"}),
+    ] {
+        for swap_timer in [true, false] {
+            let mut data = both_disabled.clone();
+            if swap_timer {
+                data["manager"]["health_timer"] = bad_sibling.clone();
+            } else {
+                data["manager"]["controller"] = bad_sibling.clone();
+            }
+            data["next_actions"] = service_actions(&data);
+            assert!(
+                !service_status_needs_enable(&data["manager"]),
+                "{bad_sibling}"
+            );
+            assert_eq!(data["next_actions"], json!([]), "{bad_sibling}");
+            let rendered = render_human("service", &data, &ui);
+            assert!(
+                !rendered.contains("agmi service enable")
+                    && !rendered.contains("explicit authorization required")
+                    && !rendered.contains("1. "),
+                "{rendered}"
+            );
+        }
+    }
+
+    for masked in ["masked", "masked-runtime"] {
+        for mask_timer in [true, false] {
+            let mut data = both_disabled.clone();
+            if mask_timer {
+                data["manager"]["health_timer"]["unit_file_state"] = json!(masked);
+            } else {
+                data["manager"]["controller"]["unit_file_state"] = json!(masked);
+            }
+            data["next_actions"] = service_actions(&data);
+            assert!(!service_status_needs_enable(&data["manager"]));
+            assert_eq!(data["next_actions"], json!([]));
+            let rendered = render_human("service", &data, &ui);
+            assert!(!rendered.contains("agmi service enable"), "{rendered}");
+        }
+    }
+
+    for op in ["start", "restart"] {
+        let mut after_cmd = both_disabled.clone();
+        after_cmd["plan"] = json!({"arguments": ["service", op]});
+        after_cmd["installation"] = json!({"stage": "complete", "activation": "loaded_verified", "service": "command_completed"});
+        after_cmd["next_actions"] = service_actions(&after_cmd);
+        assert_eq!(
+            after_cmd["next_actions"],
+            json!([action(None, &["service", "status"], false)])
+        );
+        let rendered = render_human("service", &after_cmd, &ui);
+        assert!(
+            rendered.contains("1. agmi service status")
+                && !rendered.contains("agmi service enable")
+                && !rendered.contains("explicit authorization required")
+                && !rendered.contains("2. "),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
+fn local_evidence_unavailable_health_report_renders_unknown_restrictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = agmi::config::Config::default();
+    config.state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&config.state_dir).unwrap();
+    std::fs::write(config.state_dir.join("state.sqlite3"), b"corrupt-journal").unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let raw = agmi::health::check(
+        &cfg_path,
+        &config,
+        agmi::health::Options {
+            min_free_mib: 0,
+            ..agmi::health::Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(raw["issues"], json!(["local_evidence_unavailable"]));
+    assert_eq!(raw["request_restrictions"], Value::Null);
+    let mut compact = raw.clone();
+    agmi::health::compact_diagnostics(&mut compact);
+    assert_eq!(compact["request_restrictions_count"], Value::Null);
+    let ui = ui::Ui::fixed(1_700_000_000);
+    for report in [&raw, &compact] {
+        let rendered = render_human("health", report, &ui);
+        assert!(
+            rendered.contains("restrictions=unknown") && !rendered.contains("restrictions=0"),
+            "{rendered}"
+        );
+    }
 }

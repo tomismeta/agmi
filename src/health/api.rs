@@ -81,30 +81,39 @@ pub(super) fn unknown() -> Value {
             "mine":empty("evidence_unavailable")},"resources":[],"resources_truncated":null})
 }
 
-pub(super) fn background_bindings(status: &Value) -> std::collections::HashSet<(i64, i64)> {
-    status["pending_work"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|work| work["nonblocking_for_fresh_work"] == true)
-        .filter_map(|work| {
-            Some((
-                work["operation_id"].as_i64()?,
-                work["binding_revision"].as_i64()?,
-            ))
-        })
-        .collect()
+pub(super) fn background_bindings(status: &Value) -> std::collections::HashMap<(i64, i64), bool> {
+    let mut bindings = std::collections::HashMap::new();
+    for work in status["pending_work"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(revision)) = (
+            work["operation_id"].as_i64(),
+            work["binding_revision"].as_i64(),
+        ) {
+            let proven = work["nonblocking_for_fresh_work"] == true
+                && (work["historical"] == true || work["state"] == "confirmed");
+            bindings
+                .entry((id, revision))
+                .and_modify(|existing| *existing &= proven)
+                .or_insert(proven);
+        }
+    }
+    bindings
 }
 
 pub(super) fn dependency_for(
     row: &Value,
-    background: &std::collections::HashSet<(i64, i64)>,
+    bindings: &std::collections::HashMap<(i64, i64), bool>,
 ) -> &'static str {
-    if row["operation_id"]
+    let Some(binding) = row["operation_id"]
         .as_i64()
         .zip(row["binding_revision"].as_i64())
-        .is_some_and(|binding| background.contains(&binding))
-    {
+    else {
+        return "current_or_unclassified";
+    };
+    let proven = bindings.get(&binding).copied().unwrap_or_else(|| {
+        row["nonblocking_for_fresh_work"] == true
+            && (row["historical"] == true || row["confirmed_finality"] == true)
+    });
+    if proven {
         "background_remote_work"
     } else {
         "current_or_unclassified"

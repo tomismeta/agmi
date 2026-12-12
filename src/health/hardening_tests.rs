@@ -117,7 +117,7 @@ fn compact_evidence_is_bounded_private_and_never_recalculates_risk() {
         (0..256)
             .map(|id| json!({
                 "kind":"answer","state":"unknown","nonblocking_for_fresh_work":true,
-                "operation_id":id,"binding_revision":1,"private":"private-work-canary"
+                "historical":true,"operation_id":id,"binding_revision":1,"private":"private-work-canary"
             }))
             .collect::<Vec<_>>()
     );
@@ -1088,19 +1088,26 @@ fn managed_health_wait_rejects_unattributed_or_rollover_controller_on_every_wait
     let mut reads = json!([
         {"owner": "answer", "purpose": "job", "resource": "1:1", "operation_id": 1, "binding_revision": 1},
         {"owner": "answer", "purpose": "job", "resource": "1:2", "operation_id": 1, "binding_revision": 2},
-        {"owner": "answer", "purpose": "job", "resource": "2:1", "operation_id": 2}
+        {"owner": "answer", "purpose": "job", "resource": "2:1", "operation_id": 2},
+        {"owner": "judge", "purpose": "job", "resource": "3:1", "operation_id": 3, "binding_revision": 1},
+        {"owner": "judge", "purpose": "job", "resource": "4:1", "operation_id": 4, "binding_revision": 1, "nonblocking_for_fresh_work": true, "historical": true},
+        {"owner": "judge", "purpose": "job", "resource": "5:1", "operation_id": 5, "binding_revision": 1, "nonblocking_for_fresh_work": true, "historical": false}
     ]);
     api::annotate_read_dependencies(
         &mut reads,
         &json!({
             "pending_work": [
-                {"operation_id": 1, "binding_revision": 1, "nonblocking_for_fresh_work": true},
-                {"operation_id": 1, "binding_revision": 2, "nonblocking_for_fresh_work": false},
-                {"operation_id": 2, "binding_revision": 1, "nonblocking_for_fresh_work": true}
+                {"operation_id": 1, "binding_revision": 1, "nonblocking_for_fresh_work": true, "historical": true},
+                {"operation_id": 1, "binding_revision": 2, "nonblocking_for_fresh_work": false, "historical": false},
+                {"operation_id": 2, "binding_revision": 1, "nonblocking_for_fresh_work": true, "historical": true},
+                {"operation_id": 3, "binding_revision": 1, "nonblocking_for_fresh_work": true, "historical": false}
             ]
         }),
     );
     assert_eq!(reads[0]["dependency"], "background_remote_work");
     assert_eq!(reads[1]["dependency"], "current_or_unclassified");
     assert_eq!(reads[2]["dependency"], "current_or_unclassified");
+    assert_eq!(reads[3]["dependency"], "current_or_unclassified");
+    assert_eq!(reads[4]["dependency"], "background_remote_work");
+    assert_eq!(reads[5]["dependency"], "current_or_unclassified");
 }

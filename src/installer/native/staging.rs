@@ -451,8 +451,7 @@ fn incoming_supports_drain_flags(binary: &Path) -> bool {
     })
 }
 
-pub(super) fn incoming(binary: &Path, request: &Request<'_>) -> Result<Value> {
-    // Staging does not select an executable or transfer lifecycle authority.
+pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool) -> Result<Value> {
     ensure!(
         request.action == "stage" || bound_dispute_capable(binary, true),
         installer_preflight_error("target_replay_fence_required")
@@ -507,10 +506,11 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>) -> Result<Value> {
             command.args([flag, value]);
         }
     }
-    let output = capture(&mut command, true).map_err(|error| {
-        if error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    let output = capture_tracked(&mut command, true, started).map_err(|error| {
+        if !*started
+            && error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
         {
             installer_preflight_error("candidate_execution_unavailable")
         } else {

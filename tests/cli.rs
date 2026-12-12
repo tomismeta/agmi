@@ -2237,3 +2237,134 @@ fn reads_cli_preserves_current_404_visibility_and_exact_dependency_in_json_and_h
         "only the 4 historical background reads may be grouped: {text}"
     );
 }
+
+#[test]
+fn reads_cli_keeps_unclassified_judge_404s_visible_when_inventory_unavailable() {
+    use agmi::config::{Config, CountLimit, Mode, ParticipationMode};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let mut config = Config::default();
+    config.state_dir = dir.path().join("state");
+    config.capabilities.answer.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Active;
+    config.capabilities.judge.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .judge
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    config.network.chain = format!(
+        "test-judge-reads-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    config.network.address = format!("poa1{}2", "1".repeat(31));
+    config.network.credential_file = dir.path().join("cred");
+    fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+
+    let paused = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "pause"])
+        .output()
+        .unwrap();
+    assert!(paused.status.success(), "{paused:?}");
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    let mut policy = serde_json::to_value(&config).unwrap();
+    policy["capabilities"]["answer"]["mode"] = serde_json::json!("off");
+    policy["capabilities"]["mine"]["mode"] = serde_json::json!("off");
+    policy["capabilities"]["judge"]["mode"] = serde_json::json!("active");
+    policy["lane_revisions"] = serde_json::json!({"answer":"rev","judge":"rev","mine":"rev"});
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute("INSERT OR REPLACE INTO runtime_authority VALUES(1,1)", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_policy VALUES(1,?1)",
+        [policy.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_state(singleton,effective_revision,reload_blocked,capabilities,observed_at)
+         VALUES(1,'rev',0,?1,?2)",
+        rusqlite::params![
+            serde_json::json!({"answer":"off","judge":"active","mine":"off"}).to_string(),
+            at - 5
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO hosted_identity_evidence(singleton,status,observed_at,last_verified_at,rejection,legacy_failure)
+         VALUES(1,'verified',?1,?1,NULL,0)",
+        [at - 5],
+    )
+    .unwrap();
+    for id in 10..=13_i64 {
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,binding_revision,generation,revision,created_at,updated_at)
+             SELECT ?1,'judge',?2,'queued',?3,?4,1,generation,'rev',?5,?5 FROM control",
+            rusqlite::params![
+                id,
+                format!("assign-{id}"),
+                serde_json::json!({"solver":{"kind":"judge","assignment_id":format!("assign-{id}")}}).to_string(),
+                format!("job-{id}"),
+                at - 3600,
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,status,last_failure_at,local_next_at)
+             VALUES('judge','job',?1,?2,1,?3,0,10,0,404,?4,?5)",
+            rusqlite::params![format!("{id}:1"), id, format!("job-{id}"), at - 60, at + 300],
+        )
+        .unwrap();
+    }
+
+    let json_out = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "reads"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "{json_out:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let rows = envelope["data"]["reads"].as_array().unwrap();
+    for id in 10..=13_i64 {
+        let row = rows
+            .iter()
+            .find(|r| r["operation_id"] == id && r["binding_revision"] == 1)
+            .unwrap();
+        assert_eq!(row["dependency"], "current_or_unclassified", "{row}");
+    }
+
+    let human_out = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["reads"])
+        .output()
+        .unwrap();
+    assert!(human_out.status.success(), "{human_out:?}");
+    let text = String::from_utf8(human_out.stdout).unwrap();
+    for id in 10..=13_i64 {
+        assert!(
+            text.contains(&format!("op #{id}")),
+            "unclassified judge 404 op #{id} must stay individually visible: {text}"
+        );
+    }
+    assert!(
+        !text.contains("Background operation reads:") && !text.contains("--all"),
+        "unclassified judge 404s must not be hidden into background group: {text}"
+    );
+}

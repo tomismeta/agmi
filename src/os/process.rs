@@ -9,9 +9,9 @@ use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(unix)]
-use std::sync::Arc;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,16 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn wait_exited_nowait(pid: u32) -> io::Result<bool> {
-    if pid == 0 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitExited {
+    Running,
+    Exited,
+    LostOwnership,
+}
+
+#[cfg(unix)]
+pub(crate) fn wait_exited_nowait(pid: u32) -> io::Result<WaitExited> {
+    if pid == 0 || pid > i32::MAX as u32 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
     }
     loop {
@@ -48,9 +56,15 @@ pub(crate) fn wait_exited_nowait(pid: u32) -> io::Result<bool> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                return Ok(WaitExited::LostOwnership);
+            }
             return Err(err);
         }
-        return Ok(info.si_signo != 0);
+        if info.si_signo != 0 {
+            return Ok(WaitExited::Exited);
+        }
+        return Ok(WaitExited::Running);
     }
 }
 
@@ -132,16 +146,149 @@ pub(crate) struct ProbeOptions {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildOwnership {
+    Armed,
+    SignaledUnreaped,
+    Reaped,
+    HandedOff,
+    LostOwnership,
+}
+
+#[cfg(unix)]
+trait ProbeOps {
+    fn wait_exited(&self, pid: u32) -> io::Result<WaitExited>;
+    fn kill_pgid(&self, pgid: u32, signal: i32) -> io::Result<()>;
+    fn kill_child(&self, child: &mut Child) -> io::Result<()>;
+    fn try_wait_child(&self, child: &mut Child) -> io::Result<Option<ExitStatus>>;
+    fn spawn_reaper(&self, task: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
+}
+
+#[cfg(unix)]
+struct RealProbeOps;
+
+#[cfg(unix)]
+impl ProbeOps for RealProbeOps {
+    fn wait_exited(&self, pid: u32) -> io::Result<WaitExited> {
+        wait_exited_nowait(pid)
+    }
+
+    fn kill_pgid(&self, pgid: u32, signal: i32) -> io::Result<()> {
+        kill_group(pgid, signal)
+    }
+
+    fn kill_child(&self, child: &mut Child) -> io::Result<()> {
+        child.kill()
+    }
+
+    fn try_wait_child(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+        child.try_wait()
+    }
+
+    fn spawn_reaper(&self, task: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name("agmi-probe-reaper".into())
+            .spawn(task)
+            .map(|_| ())
+    }
+}
+
+#[cfg(unix)]
+enum ReapAttempt {
+    Reaped,
+    LostOwnership,
+    StillRunning,
+    Error,
+}
+
+#[cfg(unix)]
+static RETAINED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn retain_child_in_queue(guard: &mut Vec<Child>) {
+    guard.retain_mut(|existing| {
+        loop {
+            match existing.try_wait() {
+                Ok(Some(_)) => break false,
+                Ok(None) => break true,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => break false,
+                Err(_) => break true,
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn drain_retained_children() {
+    let Ok(mut guard) = RETAINED_CHILDREN.try_lock() else {
+        return;
+    };
+    retain_child_in_queue(&mut guard);
+}
+
+#[cfg(unix)]
+fn retain_unreaped_child(child: Child) {
+    let mut guard = RETAINED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    retain_child_in_queue(&mut guard);
+    guard.push(child);
+}
+
+#[cfg(unix)]
+fn reap_blocking_child(mut child: Child) {
+    loop {
+        match child.wait() {
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => break,
+            Err(_) => {
+                retain_unreaped_child(child);
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn poll_reap_until<O: ProbeOps>(ops: &O, child: &mut Child, deadline: Instant) -> ReapAttempt {
+    let mut eintr_retries = 0_u8;
+    loop {
+        match ops.try_wait_child(child) {
+            Ok(Some(_)) => return ReapAttempt::Reaped,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return ReapAttempt::StillRunning;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline && eintr_retries >= 4 {
+                    return ReapAttempt::StillRunning;
+                }
+                eintr_retries = eintr_retries.saturating_add(1);
+                continue;
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {
+                return ReapAttempt::LostOwnership;
+            }
+            Err(_) => {
+                return ReapAttempt::Error;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 struct ProbeChild {
     child: Option<Child>,
     pgid: u32,
-    armed: bool,
-    reaped: bool,
+    ownership: ChildOwnership,
 }
 
 #[cfg(unix)]
 impl ProbeChild {
     fn spawn(mut cmd: Command, capture_stderr: bool) -> Result<Self, ProbeError> {
+        drain_retained_children();
         configure_process_group(&mut cmd);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -155,8 +302,7 @@ impl ProbeChild {
         Ok(Self {
             child: Some(child),
             pgid,
-            armed: pgid > 0 && pgid <= i32::MAX as u32,
-            reaped: false,
+            ownership: ChildOwnership::Armed,
         })
     }
 
@@ -168,82 +314,212 @@ impl ProbeChild {
         self.child.as_mut().and_then(|c| c.stderr.take())
     }
 
+    fn mark_lost_ownership(&mut self) {
+        self.ownership = ChildOwnership::LostOwnership;
+        self.child = None;
+    }
+
     fn leader_exited(&mut self) -> io::Result<bool> {
-        if self.reaped {
-            return Ok(true);
+        match self.ownership {
+            ChildOwnership::Reaped | ChildOwnership::HandedOff => return Ok(true),
+            ChildOwnership::LostOwnership => {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            ChildOwnership::Armed | ChildOwnership::SignaledUnreaped => {}
         }
-        match wait_exited_nowait(self.pgid) {
-            Ok(exited) => Ok(exited),
+        match wait_exited_nowait(self.pgid)? {
+            WaitExited::Running => Ok(false),
+            WaitExited::Exited => Ok(true),
+            WaitExited::LostOwnership => {
+                self.mark_lost_ownership();
+                Err(io::Error::from_raw_os_error(libc::ECHILD))
+            }
+        }
+    }
+
+    fn reap_exited(&mut self) -> io::Result<ExitStatus> {
+        if self.ownership == ChildOwnership::LostOwnership {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        let Some(mut child) = self.child.take() else {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        };
+        let res = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => break child.wait(),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
+            }
+        };
+        match res {
+            Ok(status) => {
+                self.ownership = ChildOwnership::Reaped;
+                Ok(status)
+            }
             Err(err) => {
                 if err.raw_os_error() == Some(libc::ECHILD) {
-                    self.armed = false;
+                    self.mark_lost_ownership();
+                } else {
+                    self.child = Some(child);
                 }
                 Err(err)
             }
         }
     }
 
-    fn reap_exited(&mut self) -> io::Result<ExitStatus> {
-        self.armed = false;
-        let Some(mut child) = self.child.take() else {
-            return Err(io::Error::from_raw_os_error(libc::ECHILD));
-        };
-        let status = match child.try_wait()? {
-            Some(status) => status,
-            None => child.wait()?,
-        };
-        self.reaped = true;
-        Ok(status)
+    fn terminate_and_reap(&mut self) {
+        self.terminate_and_reap_with(
+            &RealProbeOps,
+            Duration::from_millis(250),
+            Duration::from_millis(50),
+            false,
+        );
     }
 
-    fn terminate_and_reap(&mut self) {
-        if self.reaped {
-            return;
-        }
-        if self.armed {
-            let group_present = match wait_exited_nowait(self.pgid) {
-                Ok(_) => true,
-                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => false,
-                Err(_) => true,
-            };
-            self.armed = false;
-            if group_present {
-                let _ = kill_group(self.pgid, libc::SIGKILL);
+    fn terminate_and_reap_with<O: ProbeOps>(
+        &mut self,
+        ops: &O,
+        reap_timeout: Duration,
+        fallback_timeout: Duration,
+        dropping: bool,
+    ) {
+        drain_retained_children();
+        let mut child = match self.ownership {
+            ChildOwnership::Reaped | ChildOwnership::HandedOff | ChildOwnership::LostOwnership => {
+                return;
             }
-        }
-        let Some(mut child) = self.child.take() else {
-            self.reaped = true;
-            return;
-        };
-        let _ = child.kill();
-        let reap_deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) | Err(_) => {
-                    self.reaped = true;
+            ChildOwnership::Armed => {
+                if matches!(ops.wait_exited(self.pgid), Ok(WaitExited::LostOwnership)) {
+                    self.mark_lost_ownership();
                     return;
                 }
-                Ok(None) => {
-                    if Instant::now() >= reap_deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
+                let Some(mut child) = self.child.take() else {
+                    self.ownership = ChildOwnership::Reaped;
+                    return;
+                };
+                if self.pgid > 0 && self.pgid <= i32::MAX as u32 {
+                    let _ = ops.kill_pgid(self.pgid, libc::SIGKILL);
+                }
+                let _ = ops.kill_child(&mut child);
+                self.ownership = ChildOwnership::SignaledUnreaped;
+                child
+            }
+            ChildOwnership::SignaledUnreaped => {
+                let Some(child) = self.child.take() else {
+                    return;
+                };
+                child
+            }
+        };
+
+        match poll_reap_until(ops, &mut child, Instant::now() + reap_timeout) {
+            ReapAttempt::Reaped => {
+                self.ownership = ChildOwnership::Reaped;
+                return;
+            }
+            ReapAttempt::LostOwnership => {
+                self.mark_lost_ownership();
+                return;
+            }
+            ReapAttempt::Error => {
+                if dropping {
+                    retain_unreaped_child(child);
+                    self.ownership = ChildOwnership::HandedOff;
+                } else {
+                    self.child = Some(child);
+                }
+                return;
+            }
+            ReapAttempt::StillRunning => {}
+        }
+
+        let handoff = Arc::new(Mutex::new(Some(child)));
+        let worker_slot = Arc::clone(&handoff);
+        let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let child = worker_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(c) = child {
+                reap_blocking_child(c);
+            }
+        });
+        if ops.spawn_reaper(task).is_ok() {
+            self.ownership = ChildOwnership::HandedOff;
+            return;
+        }
+        let Some(mut child) = handoff.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            self.ownership = ChildOwnership::HandedOff;
+            return;
+        };
+        match poll_reap_until(ops, &mut child, Instant::now() + fallback_timeout) {
+            ReapAttempt::Reaped => {
+                self.ownership = ChildOwnership::Reaped;
+            }
+            ReapAttempt::LostOwnership => {
+                self.mark_lost_ownership();
+            }
+            ReapAttempt::StillRunning | ReapAttempt::Error => {
+                if dropping {
+                    retain_unreaped_child(child);
+                    self.ownership = ChildOwnership::HandedOff;
+                } else {
+                    self.child = Some(child);
                 }
             }
         }
-        self.reaped = true;
-        let _ = std::thread::Builder::new()
-            .name("agmi-probe-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
     }
 }
 
 #[cfg(unix)]
 impl Drop for ProbeChild {
     fn drop(&mut self) {
-        self.terminate_and_reap();
+        let (reap_timeout, fallback_timeout) = if self.ownership == ChildOwnership::SignaledUnreaped
+        {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (Duration::from_millis(250), Duration::from_millis(50))
+        };
+        self.terminate_and_reap_with(&RealProbeOps, reap_timeout, fallback_timeout, true);
+    }
+}
+
+#[cfg(all(unix, test))]
+type SetupHook = Box<dyn for<'a> FnMut(BorrowedFd<'a>, u32) -> io::Result<()>>;
+
+#[cfg(all(unix, test))]
+thread_local! {
+    static TEST_SETUP_HOOK: std::cell::RefCell<Option<SetupHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(unix, test))]
+fn configure_probe_fd(fd: BorrowedFd<'_>, pgid: u32) -> io::Result<()> {
+    let hook_result = TEST_SETUP_HOOK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        guard.as_mut().map(|hook| hook(fd, pgid))
+    });
+    if let Some(res) = hook_result {
+        return res;
+    }
+    set_nonblocking(fd)
+}
+
+#[cfg(all(unix, not(test)))]
+fn configure_probe_fd(fd: BorrowedFd<'_>, _pgid: u32) -> io::Result<()> {
+    set_nonblocking(fd)
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn reap_pid_raw_for_test(pid: u32) -> io::Result<()> {
+    loop {
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(());
     }
 }
 
@@ -266,7 +542,7 @@ pub(crate) fn run_bounded_probe(
     let mut stdout_pipe = probe
         .take_stdout()
         .ok_or_else(|| ProbeError::Setup(io::Error::other("missing child stdout")))?;
-    if let Err(err) = set_nonblocking(stdout_pipe.as_fd()) {
+    if let Err(err) = configure_probe_fd(stdout_pipe.as_fd(), probe.pgid) {
         drop(stdout_pipe);
         probe.terminate_and_reap();
         return Err(ProbeError::Setup(err));
@@ -275,7 +551,7 @@ pub(crate) fn run_bounded_probe(
         let pipe = probe
             .take_stderr()
             .ok_or_else(|| ProbeError::Setup(io::Error::other("missing child stderr")))?;
-        if let Err(err) = set_nonblocking(pipe.as_fd()) {
+        if let Err(err) = configure_probe_fd(pipe.as_fd(), probe.pgid) {
             drop(pipe);
             drop(stdout_pipe);
             probe.terminate_and_reap();
@@ -755,21 +1031,21 @@ mod tests {
         while !probe.leader_exited().unwrap() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(probe.armed);
+        assert_eq!(probe.ownership, ChildOwnership::Armed);
         let status = probe.reap_exited().unwrap();
         assert!(status.success());
-        assert!(!probe.armed);
-        assert!(probe.reaped);
-        let err = wait_exited_nowait(pid).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
+        assert_eq!(probe.ownership, ChildOwnership::Reaped);
+        assert!(probe.child.is_none());
+        assert_eq!(wait_exited_nowait(pid).unwrap(), WaitExited::LostOwnership);
 
         let mut probe2 = ProbeChild::spawn(sh("exit 0"), false).unwrap();
         let _ = probe2.child.as_mut().unwrap().wait();
         let err2 = probe2.leader_exited().unwrap_err();
         assert_eq!(err2.raw_os_error(), Some(libc::ECHILD));
-        assert!(!probe2.armed);
+        assert_eq!(probe2.ownership, ChildOwnership::LostOwnership);
+        assert!(probe2.child.is_none());
         probe2.terminate_and_reap();
-        assert!(probe2.reaped);
+        assert_eq!(probe2.ownership, ChildOwnership::LostOwnership);
     }
 
     #[test]
@@ -826,23 +1102,416 @@ mod tests {
         assert_eq!(out.status.code(), None);
     }
 
+    struct SetupHookGuard;
+
+    impl SetupHookGuard {
+        fn install<F>(hook: F) -> Self
+        where
+            F: for<'a> FnMut(BorrowedFd<'a>, u32) -> io::Result<()> + 'static,
+        {
+            TEST_SETUP_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(hook));
+            });
+            Self
+        }
+    }
+
+    impl Drop for SetupHookGuard {
+        fn drop(&mut self) {
+            TEST_SETUP_HOOK.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    guard.take();
+                }
+            });
+        }
+    }
+
     #[test]
     fn error_after_spawn_terminates_and_reaps_child_group() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("setup_err.pid");
-        let script = format!("echo $$ > '{}'; sleep 30", pid_file.display());
-        let mut probe = ProbeChild::spawn(sh(&script), false).unwrap();
+        let gpid_file = dir.path().join("setup_err_grandchild.pid");
+        let script = format!(
+            "echo $$ > '{p}.tmp' && mv '{p}.tmp' '{p}'; (sleep 30) & echo $! > '{g}.tmp' && mv '{g}.tmp' '{g}'; sleep 30",
+            p = pid_file.display(),
+            g = gpid_file.display(),
+        );
+        let observed_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let observed_pid_hook = Arc::clone(&observed_pid);
+        let pid_file_hook = pid_file.clone();
+        let gpid_file_hook = gpid_file.clone();
+        let _guard = SetupHookGuard::install(move |fd: BorrowedFd<'_>, pgid: u32| {
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            observed_pid_hook.store(pgid, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (!pid_file_hook.exists() || !gpid_file_hook.exists()) && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
+        let err = run_bounded_probe(sh(&script), base_opts(Duration::from_secs(2), 1024))
+            .err()
+            .expect("stdout setup error must fail");
+        drop(_guard);
+        assert!(matches!(err, ProbeError::Setup(e) if e.raw_os_error() == Some(libc::EIO)));
+        let pid = observed_pid.load(Ordering::SeqCst);
+        assert!(pid > 0);
+        let file_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(pid, file_pid);
+        assert!(!process_alive(pid));
+        assert_eq!(wait_exited_nowait(pid).unwrap(), WaitExited::LostOwnership);
+        if let Ok(raw) = std::fs::read_to_string(&gpid_file)
+            && let Ok(gpid) = raw.trim().parse::<u32>()
+        {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while process_alive(gpid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!process_alive(gpid));
+        }
+
+        let pid_file2 = dir.path().join("setup_stderr_err.pid");
+        let script2 = format!(
+            "echo $$ > '{p}.tmp' && mv '{p}.tmp' '{p}'; sleep 30",
+            p = pid_file2.display(),
+        );
+        let observed_pid2 = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let observed_pid2_hook = Arc::clone(&observed_pid2);
+        let pid_file2_hook = pid_file2.clone();
+        let mut calls = 0_u8;
+        let _guard2 = SetupHookGuard::install(move |fd: BorrowedFd<'_>, pgid: u32| {
+            calls += 1;
+            if calls == 1 {
+                return set_nonblocking(fd);
+            }
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            observed_pid2_hook.store(pgid, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !pid_file2_hook.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
+        let err2 = run_bounded_probe(
+            sh(&script2),
+            ProbeOptions {
+                timeout: Duration::from_secs(2),
+                max_bytes: 1024,
+                capture_stderr: true,
+                fail_on_truncation: false,
+                cancel: None,
+            },
+        )
+        .err()
+        .expect("stderr setup error must fail");
+        assert!(matches!(err2, ProbeError::Setup(e) if e.raw_os_error() == Some(libc::EIO)));
+        let pid2 = observed_pid2.load(Ordering::SeqCst);
+        assert!(pid2 > 0);
+        assert!(!process_alive(pid2));
+        assert_eq!(wait_exited_nowait(pid2).unwrap(), WaitExited::LostOwnership);
+    }
+
+    #[test]
+    fn independently_reaped_uncached_child_attempts_zero_numeric_signals_after_echild() {
+        struct RecordingOps {
+            group_kills: std::sync::atomic::AtomicUsize,
+            child_kills: std::sync::atomic::AtomicUsize,
+        }
+
+        impl ProbeOps for RecordingOps {
+            fn wait_exited(&self, pid: u32) -> io::Result<WaitExited> {
+                wait_exited_nowait(pid)
+            }
+
+            fn kill_pgid(&self, pgid: u32, signal: i32) -> io::Result<()> {
+                self.group_kills.fetch_add(1, Ordering::SeqCst);
+                kill_group(pgid, signal)
+            }
+
+            fn kill_child(&self, child: &mut Child) -> io::Result<()> {
+                self.child_kills.fetch_add(1, Ordering::SeqCst);
+                child.kill()
+            }
+
+            fn try_wait_child(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+                child.try_wait()
+            }
+
+            fn spawn_reaper(&self, task: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+                RealProbeOps.spawn_reaper(task)
+            }
+        }
+
+        let mut probe = ProbeChild::spawn(sh("exit 0"), false).unwrap();
         let pid = probe.pgid;
+        reap_pid_raw_for_test(pid).unwrap();
+        assert!(probe.child.is_some());
+        assert_eq!(wait_exited_nowait(pid).unwrap(), WaitExited::LostOwnership);
+        let ops = RecordingOps {
+            group_kills: std::sync::atomic::AtomicUsize::new(0),
+            child_kills: std::sync::atomic::AtomicUsize::new(0),
+        };
+        probe.terminate_and_reap_with(
+            &ops,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            false,
+        );
+        assert_eq!(probe.ownership, ChildOwnership::LostOwnership);
+        assert!(probe.child.is_none());
+        assert_eq!(ops.group_kills.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.child_kills.load(Ordering::SeqCst), 0);
+        probe.terminate_and_reap_with(
+            &ops,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            true,
+        );
+        assert_eq!(ops.group_kills.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.child_kills.load(Ordering::SeqCst), 0);
+        drop(probe);
+
+        let mut probe2 = ProbeChild::spawn(sh("exit 0"), false).unwrap();
+        let pid2 = probe2.pgid;
+        reap_pid_raw_for_test(pid2).unwrap();
+        assert!(probe2.child.is_some());
+        let err = probe2.leader_exited().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
+        assert_eq!(probe2.ownership, ChildOwnership::LostOwnership);
+        assert!(probe2.child.is_none());
+        let ops2 = RecordingOps {
+            group_kills: std::sync::atomic::AtomicUsize::new(0),
+            child_kills: std::sync::atomic::AtomicUsize::new(0),
+        };
+        probe2.terminate_and_reap_with(
+            &ops2,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            false,
+        );
+        probe2.terminate_and_reap_with(
+            &ops2,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            true,
+        );
+        assert_eq!(ops2.group_kills.load(Ordering::SeqCst), 0);
+        assert_eq!(ops2.child_kills.load(Ordering::SeqCst), 0);
+        drop(probe2);
+    }
+
+    #[test]
+    fn interrupted_wait_retries_and_rejected_reaper_retains_and_reaps_child() {
+        struct FaultyWaitOps {
+            eintr_left: std::sync::atomic::AtomicUsize,
+            none_left: std::sync::atomic::AtomicUsize,
+            fatal_errno: std::sync::atomic::AtomicI32,
+            try_wait_calls: std::sync::atomic::AtomicUsize,
+            reaper_attempts: std::sync::atomic::AtomicUsize,
+            reject_reaper: bool,
+        }
+
+        impl ProbeOps for FaultyWaitOps {
+            fn wait_exited(&self, pid: u32) -> io::Result<WaitExited> {
+                wait_exited_nowait(pid)
+            }
+
+            fn kill_pgid(&self, pgid: u32, signal: i32) -> io::Result<()> {
+                kill_group(pgid, signal)
+            }
+
+            fn kill_child(&self, child: &mut Child) -> io::Result<()> {
+                child.kill()
+            }
+
+            fn try_wait_child(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+                self.try_wait_calls.fetch_add(1, Ordering::SeqCst);
+                let fatal = self.fatal_errno.load(Ordering::SeqCst);
+                if fatal != 0 {
+                    return Err(io::Error::from_raw_os_error(fatal));
+                }
+                let eintr = self.eintr_left.load(Ordering::SeqCst);
+                if eintr > 0 {
+                    self.eintr_left.fetch_sub(1, Ordering::SeqCst);
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                let none = self.none_left.load(Ordering::SeqCst);
+                if none > 0 {
+                    self.none_left.fetch_sub(1, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                child.try_wait()
+            }
+
+            fn spawn_reaper(&self, task: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+                self.reaper_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.reject_reaper {
+                    drop(task);
+                    return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+                }
+                RealProbeOps.spawn_reaper(task)
+            }
+        }
+
+        let mut eintr_probe = ProbeChild::spawn(sh("exit 0"), false).unwrap();
+        let eintr_pid = eintr_probe.pgid;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !pid_file.exists() && Instant::now() < deadline {
+        while !eintr_probe.leader_exited().unwrap() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let invalid_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(99_999) };
-        assert!(set_nonblocking(invalid_fd).is_err());
-        probe.terminate_and_reap();
-        assert!(probe.reaped);
-        assert!(!probe.armed);
-        assert!(!process_alive(pid));
+        let eintr_ops = FaultyWaitOps {
+            eintr_left: std::sync::atomic::AtomicUsize::new(2),
+            none_left: std::sync::atomic::AtomicUsize::new(0),
+            fatal_errno: std::sync::atomic::AtomicI32::new(0),
+            try_wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            reaper_attempts: std::sync::atomic::AtomicUsize::new(0),
+            reject_reaper: true,
+        };
+        eintr_probe.terminate_and_reap_with(
+            &eintr_ops,
+            Duration::from_millis(250),
+            Duration::from_millis(50),
+            false,
+        );
+        assert_eq!(eintr_ops.eintr_left.load(Ordering::SeqCst), 0);
+        assert!(eintr_ops.try_wait_calls.load(Ordering::SeqCst) >= 3);
+        assert_eq!(eintr_ops.reaper_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(eintr_probe.ownership, ChildOwnership::Reaped);
+        assert!(eintr_probe.child.is_none());
+        assert_eq!(
+            wait_exited_nowait(eintr_pid).unwrap(),
+            WaitExited::LostOwnership
+        );
+
+        let mut err_probe = ProbeChild::spawn(sh("sleep 30"), false).unwrap();
+        let err_pid = err_probe.pgid;
+        let err_ops = FaultyWaitOps {
+            eintr_left: std::sync::atomic::AtomicUsize::new(0),
+            none_left: std::sync::atomic::AtomicUsize::new(0),
+            fatal_errno: std::sync::atomic::AtomicI32::new(libc::EINVAL),
+            try_wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            reaper_attempts: std::sync::atomic::AtomicUsize::new(0),
+            reject_reaper: true,
+        };
+        err_probe.terminate_and_reap_with(
+            &err_ops,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            false,
+        );
+        assert_eq!(err_probe.ownership, ChildOwnership::SignaledUnreaped);
+        assert!(err_probe.child.is_some());
+        err_probe.terminate_and_reap_with(
+            &RealProbeOps,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            false,
+        );
+        assert_eq!(err_probe.ownership, ChildOwnership::Reaped);
+        assert!(err_probe.child.is_none());
+        assert_eq!(
+            wait_exited_nowait(err_pid).unwrap(),
+            WaitExited::LostOwnership
+        );
+
+        let mut retained_probe = ProbeChild::spawn(sh("sleep 30"), false).unwrap();
+        let retained_pid = retained_probe.pgid;
+        let retained_ops = FaultyWaitOps {
+            eintr_left: std::sync::atomic::AtomicUsize::new(0),
+            none_left: std::sync::atomic::AtomicUsize::new(10_000),
+            fatal_errno: std::sync::atomic::AtomicI32::new(0),
+            try_wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            reaper_attempts: std::sync::atomic::AtomicUsize::new(0),
+            reject_reaper: true,
+        };
+        retained_probe.terminate_and_reap_with(
+            &retained_ops,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            false,
+        );
+        assert_eq!(retained_ops.reaper_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(retained_probe.ownership, ChildOwnership::SignaledUnreaped);
+        assert!(retained_probe.child.is_some());
+        retained_ops.none_left.store(0, Ordering::SeqCst);
+        retained_probe.terminate_and_reap_with(
+            &retained_ops,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            false,
+        );
+        assert_eq!(retained_probe.ownership, ChildOwnership::Reaped);
+        assert!(retained_probe.child.is_none());
+        assert_eq!(
+            wait_exited_nowait(retained_pid).unwrap(),
+            WaitExited::LostOwnership
+        );
+
+        let mut fallback_probe = ProbeChild::spawn(sh("exit 0"), false).unwrap();
+        let fallback_pid = fallback_probe.pgid;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !fallback_probe.leader_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let fallback_ops = FaultyWaitOps {
+            eintr_left: std::sync::atomic::AtomicUsize::new(0),
+            none_left: std::sync::atomic::AtomicUsize::new(1),
+            fatal_errno: std::sync::atomic::AtomicI32::new(0),
+            try_wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            reaper_attempts: std::sync::atomic::AtomicUsize::new(0),
+            reject_reaper: true,
+        };
+        fallback_probe.terminate_and_reap_with(
+            &fallback_ops,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            false,
+        );
+        assert_eq!(fallback_ops.reaper_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_probe.ownership, ChildOwnership::Reaped);
+        assert!(fallback_probe.child.is_none());
+        assert_eq!(
+            wait_exited_nowait(fallback_pid).unwrap(),
+            WaitExited::LostOwnership
+        );
+
+        let mut drop_probe = ProbeChild::spawn(sh("sleep 30"), false).unwrap();
+        let drop_pid = drop_probe.pgid;
+        let drop_ops = FaultyWaitOps {
+            eintr_left: std::sync::atomic::AtomicUsize::new(0),
+            none_left: std::sync::atomic::AtomicUsize::new(10_000),
+            fatal_errno: std::sync::atomic::AtomicI32::new(0),
+            try_wait_calls: std::sync::atomic::AtomicUsize::new(0),
+            reaper_attempts: std::sync::atomic::AtomicUsize::new(0),
+            reject_reaper: true,
+        };
+        drop_probe.terminate_and_reap_with(
+            &drop_ops,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            true,
+        );
+        assert_eq!(drop_ops.reaper_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(drop_probe.ownership, ChildOwnership::HandedOff);
+        assert!(drop_probe.child.is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wait_exited_nowait(drop_pid).unwrap() != WaitExited::LostOwnership
+            && Instant::now() < deadline
+        {
+            drain_retained_children();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            wait_exited_nowait(drop_pid).unwrap(),
+            WaitExited::LostOwnership
+        );
     }
 
     #[test]

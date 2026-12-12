@@ -268,7 +268,14 @@ impl HostContext {
         }
         let meta = self.meta(Some(kind), Some(&key), None, None)?;
         let sequence = self.sequence;
-        let started = if matches!(key, ReadKey::Operation { .. }) {
+        let started = if !self.controller && matches!(key, ReadKey::Operation { .. }) {
+            self.store.manual_recovery_read_started(
+                &self.config,
+                kind,
+                &key,
+                (self.authority_epoch, sequence),
+            )?
+        } else if matches!(key, ReadKey::Operation { .. }) {
             self.store.reconciliation_read_started(
                 &self.config,
                 kind,
@@ -803,6 +810,86 @@ mod recovery_tests {
             rusqlite::params![job, op.id],
         ).unwrap();
         runtime.store.operation(op.id).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn committed_effect_expiring_before_first_poll_keeps_uncertainty_without_http() {
+        use super::super::tests::{identity_fixture, offer_mine, request};
+
+        for expire_permit in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = Config::default();
+            config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+            config.capabilities.mine.mode = Mode::Active;
+            if expire_permit {
+                config.identity.permit_ttl_seconds = Some(2);
+            }
+            let (_dir, mut runtime, _stop) = fixture_with(config);
+            identity_fixture(&mut runtime, &listener).await;
+            let control = runtime.store.control().unwrap();
+            let revision = runtime.config.lane_revision(LaneId::Mine).unwrap();
+            let op = runtime
+                .store
+                .seed_operation_for_test(
+                    LaneId::Mine,
+                    "8:mine",
+                    "prepared",
+                    &json!({"solver":request(LaneId::Mine)}),
+                    control,
+                    &revision,
+                )
+                .unwrap();
+            let id = op.id;
+            offer_mine(&mut runtime, op);
+            let deadline = if expire_permit {
+                runtime
+                    .lanes
+                    .mine
+                    .ready
+                    .as_mut()
+                    .unwrap()
+                    .observation
+                    .admit_before = Instant::now() + Duration::from_secs(60);
+                runtime.permit_admit_before().unwrap().unwrap()
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                runtime
+                    .lanes
+                    .mine
+                    .ready
+                    .as_mut()
+                    .unwrap()
+                    .observation
+                    .admit_before = deadline;
+                deadline
+            };
+            runtime.arbitrate().unwrap();
+            assert_eq!(runtime.store.database_identity().unwrap().1, 1);
+            assert_eq!(
+                runtime.store.operation(id).unwrap().unwrap().state,
+                "dispatching"
+            );
+            assert!(runtime.effect.is_some());
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while runtime.effect.is_some() {
+                    tokio::select! {
+                        _ = listener.accept() => panic!("expired dispatch reached HTTP"),
+                        _ = runtime.wake.notified() => {}
+                    }
+                    runtime.collect_effect().unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                runtime.store.operation(id).unwrap().unwrap().state,
+                "unknown"
+            );
+            assert_eq!(runtime.store.database_identity().unwrap().1, 1);
+        }
     }
 
     async fn capture_job_dispute(

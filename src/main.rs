@@ -1050,6 +1050,7 @@ fn health_prerequisite(code: &'static str) -> Value {
         "assessment_scope":{"evidence":"local_only","state_filesystem":"not_assessed"},
         "operational":{"status":"unknown","issues":[code]},
         "risk":health::unknown_risk(),
+        "request_restrictions":Value::Null,
         "initialized":null,"paused":null,"mutations":false,
         "work":health::unknown_work(code),"intervention":health::unknown_intervention(code)
     })
@@ -1983,30 +1984,48 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 },
             )),
         },
-        Command::Status { .. } => Ok(("status", runtime::status(&path, &config)?)),
+        Command::Status { verbose, .. } => Ok((
+            "status",
+            if *verbose {
+                runtime::status(&path, &config)?
+            } else {
+                runtime::status_compact(&path, &config)?
+            },
+        )),
         Command::Doctor { repair, .. } => Ok(("doctor", doctor::check(&path, *repair))),
-        Command::Reads { .. } => Ok(("reads", health::reads_projection(&config)?)),
+        Command::Reads { all } => Ok((
+            "reads",
+            if *all {
+                health::reads_projection(&config)?
+            } else {
+                health::reads_projection_compact(&config)?
+            },
+        )),
         Command::Health {
+            verbose,
             stale_seconds,
             work_seconds,
             answer_grace_seconds,
             expect_participation,
             min_free_mib,
             ..
-        } => Ok((
-            "health",
-            health::check(
-                &path,
-                &config,
-                health::Options {
-                    stale_seconds: *stale_seconds,
-                    work_seconds: *work_seconds,
-                    answer_grace_seconds: *answer_grace_seconds,
-                    expect_participation: *expect_participation,
-                    min_free_mib: *min_free_mib,
+        } => {
+            let options = health::Options {
+                stale_seconds: *stale_seconds,
+                work_seconds: *work_seconds,
+                answer_grace_seconds: *answer_grace_seconds,
+                expect_participation: *expect_participation,
+                min_free_mib: *min_free_mib,
+            };
+            Ok((
+                "health",
+                if *verbose {
+                    health::check(&path, &config, options)?
+                } else {
+                    health::check_compact(&path, &config, options)?
                 },
-            )?,
-        )),
+            ))
+        }
         Command::Pause => {
             agmi::store::set_paused_with_guard(&config, true, managed_control.as_mut())?;
             Ok((
@@ -2498,12 +2517,22 @@ async fn status_watch(
     let mut last_transition_key: Option<Value> = None;
     loop {
         let config = Config::load_metadata(path)?;
-        let mut data = runtime::status(path, &config)?;
+        let mut data = if verbose {
+            runtime::status(path, &config)?
+        } else {
+            runtime::status_compact(path, &config)?
+        };
         cli_error::diagnostics(&mut data, Some(path));
         if json_mode {
             let full_safe = sanitize_status_watch_json(&data);
             if !verbose {
+                let pending_total = data["pending_work_totals"]["total"].as_u64();
                 health::compact_diagnostics(&mut data);
+                if let Some(total) = pending_total
+                    && data.get("pending_work_count").is_some()
+                {
+                    data["pending_work_count"] = json!(total);
+                }
             }
             let emitted_safe = if verbose {
                 full_safe.clone()
@@ -2520,7 +2549,13 @@ async fn status_watch(
             }
         } else {
             if !verbose {
+                let pending_total = data["pending_work_totals"]["total"].as_u64();
                 health::compact_diagnostics(&mut data);
+                if let Some(total) = pending_total
+                    && data.get("pending_work_count").is_some()
+                {
+                    data["pending_work_count"] = json!(total);
+                }
             }
             let ui = cli_error::ui::Ui::detect();
             let frame =
@@ -2727,15 +2762,7 @@ async fn main() {
                 data["next_actions"] =
                     json!([cli_error::action(None, &["service", "status"], false)]);
             } else if kind == "service" {
-                data["next_actions"] = if data["plan"]["arguments"][1] == "status" {
-                    if cli_error::service_status_needs_enable(&data["manager"]) {
-                        json!([cli_error::action(None, &["service", "enable"], true)])
-                    } else {
-                        json!([])
-                    }
-                } else {
-                    json!([cli_error::action(None, &["service", "status"], false)])
-                };
+                data["next_actions"] = cli_error::service_actions(&data);
             }
             if let Command::Identity {
                 command:
@@ -2821,9 +2848,17 @@ async fn main() {
             if health_summary && kind == "health" {
                 data = health::summary_report(&data);
             } else if !verbose {
+                let pending_total = data["pending_work_totals"]["total"].as_u64();
                 match kind {
                     "doctor" => doctor::compact_report(&mut data),
-                    "status" | "health" => health::compact_diagnostics(&mut data),
+                    "status" | "health" => {
+                        health::compact_diagnostics(&mut data);
+                        if let Some(total) = pending_total
+                            && data.get("pending_work_count").is_some()
+                        {
+                            data["pending_work_count"] = json!(total);
+                        }
+                    }
                     _ => {}
                 }
             }

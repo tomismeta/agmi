@@ -112,6 +112,11 @@ fn read_bounded_drain(mut reader: impl Read, limit: usize) -> std::io::Result<Ve
 }
 
 fn capture(command: &mut Command, cancellable: bool) -> Result<Output> {
+    let mut started = false;
+    capture_tracked(command, cancellable, &mut started)
+}
+
+fn capture_tracked(command: &mut Command, cancellable: bool, started: &mut bool) -> Result<Output> {
     if cancellable {
         checkpoint()?;
     }
@@ -120,6 +125,7 @@ fn capture(command: &mut Command, cancellable: bool) -> Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    *started = true;
     let stdout = child.stdout.take().context("missing child stdout")?;
     let stderr = child.stderr.take().context("missing child stderr")?;
     std::thread::scope(|scope| {
@@ -1446,6 +1452,88 @@ impl Installation {
         Ok(selected)
     }
 
+    fn verify_started_runtime_identity(&self, id: &str) -> Result<()> {
+        let attempts = 20;
+        let wait = Duration::from_millis(if cfg!(test) { 5 } else { 50 });
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            checkpoint()?;
+            ensure!(
+                self.active("agmi.service")?,
+                "controller is not active while verifying runtime identity"
+            );
+            match self.repair_runtime_identity(id, true) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < attempts {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("runtime identity verification failed")))
+    }
+
+    fn verify_final_service_snapshot(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.manager["installed_release"].as_str() == Some(id),
+            "selected release changed after service command"
+        );
+        for (field, unit) in [
+            ("controller", "agmi.service"),
+            ("health_timer", "agmi-health.timer"),
+        ] {
+            ensure!(
+                self.manager[field]["active"] == "active"
+                    && self.manager[field]["error"].is_null()
+                    && self.manager[field]["loaded_release"].as_str() == Some(id),
+                "final manager observation did not confirm active unit {unit}"
+            );
+        }
+        let pid = self.manager["controller"]["pid"]
+            .as_u64()
+            .filter(|pid| *pid > 0)
+            .context("final manager observation has no controller process identity")?;
+        self.repair_runtime_identity(id, true)?;
+        ensure!(
+            self.property("agmi.service", "MainPID", true)? == pid.to_string(),
+            "controller process changed after final manager snapshot"
+        );
+        Ok(())
+    }
+
+    fn delegate(&mut self, binary: &Path, request: &Request<'_>) -> Result<Value> {
+        let mut started = false;
+        match incoming(binary, request, &mut started) {
+            Ok(delegated) => Ok(delegated),
+            Err(error) => {
+                if let Some(le) = error.downcast_ref::<crate::lifecycle::LifecycleError>()
+                    && matches!(
+                        le.code,
+                        "update_deferred_active_answerloop" | "update_drain_check_unavailable"
+                    )
+                {
+                    return Err(error);
+                }
+                if !started {
+                    return Err(error);
+                }
+                let mut evidence = error
+                    .downcast_ref::<InstallerError>()
+                    .map(|err| err.evidence.clone())
+                    .unwrap_or_else(|| installer_evidence(None));
+                if CANCELLED.load(Ordering::Relaxed) != 0 && evidence["failure_code"] == "unknown" {
+                    evidence["failure_code"] = json!("interrupted");
+                }
+                let manager = self.manager_snapshot();
+                evidence["manager"] = manager.clone();
+                self.manager = manager;
+                Err(InstallerError { evidence }.into())
+            }
+        }
+    }
+
     #[cfg(test)]
     fn service(&mut self, action: &str, selected: Option<&Path>) -> Result<()> {
         self.service_with_nonce(action, selected, None)
@@ -1497,7 +1585,7 @@ impl Installation {
                     self.manager = self.manager_snapshot();
                     enable_result?;
                 } else {
-                    let verify = command_result.and_then(|()| {
+                    let mut verify = command_result.and_then(|()| {
                         self.loaded(id)?;
                         for unit in ["agmi.service", "agmi-health.timer"] {
                             ensure!(
@@ -1508,9 +1596,12 @@ impl Installation {
                                 "unit is not active after service command"
                             );
                         }
-                        Ok(())
+                        self.verify_started_runtime_identity(id)
                     });
                     self.manager = self.manager_snapshot();
+                    if verify.is_ok() {
+                        verify = self.verify_final_service_snapshot(id);
+                    }
                     if let Err(err) = verify {
                         let ctrl = self.manager["controller"]["active"].as_str();
                         let timer = self.manager["health_timer"]["active"].as_str();
@@ -2881,7 +2972,8 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                     &installation.bin,
                     &installation.units,
                 )?;
-                return incoming(&executable_fd_path(&executable), &request).map(Some);
+                let fd_path = executable_fd_path(&executable);
+                return installation.delegate(&fd_path, &request).map(Some);
             }
         }
         let candidate = if let Some(expected) = request.digest {
@@ -2901,7 +2993,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                     &installation.bin,
                     &installation.units,
                 )?;
-                return incoming(&candidate, &request).map(Some);
+                return installation.delegate(&candidate, &request).map(Some);
             }
             Some(candidate)
         } else {
@@ -3020,10 +3112,9 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
     match result {
         Ok(Some(delegated)) => {
             if CANCELLED.load(Ordering::Relaxed) != 0 {
-                // Cancellation can arrive after the child completed. Preserve
-                // its observed cutover instead of implying rollback or success.
                 let mut evidence = installer_evidence(Some(&delegated["installation"]));
                 evidence["failure_code"] = json!("interrupted");
+                evidence["manager"] = installation.manager_snapshot();
                 Err(InstallerError { evidence }.into())
             } else {
                 Ok(delegated)

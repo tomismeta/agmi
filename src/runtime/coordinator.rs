@@ -244,7 +244,7 @@ impl HostContext {
         if !self.permit_current()? {
             return Ok(());
         }
-        let Some((dispatch_sequence, dispatch)) = self.store.admit_effect_dispatch(
+        let Some(committed) = self.store.admit_effect_dispatch(
             &self.config,
             &account_gate,
             &gates,
@@ -254,6 +254,7 @@ impl HostContext {
         else {
             return Ok(());
         };
+        let dispatch_sequence = committed.sequence;
         anyhow::ensure!(
             dispatch_sequence == next_sequence,
             "dispatch sequence changed during guarded handoff"
@@ -274,14 +275,18 @@ impl HostContext {
             plan.lane_mut(selected_lane).effect = false;
         }
         self.store.continuity()?;
-        anyhow::ensure!(
-            crate::decision::reconciliation::send(&dispatch),
-            "dispatch send fence closed"
-        );
         let (sender, completion) = oneshot::channel();
         let wake = Arc::clone(&self.wake);
         let task = tokio::spawn(async move {
-            let result = prepared.await;
+            let mut dispatch = committed.fences;
+            let at = Instant::now();
+            dispatch.deadline = at < committed.observation_admit_before;
+            dispatch.permit = at < committed.identity_permit_admit_before;
+            let result = if crate::decision::reconciliation::send(&dispatch) {
+                prepared.await
+            } else {
+                Err(anyhow::anyhow!("dispatch send fence closed"))
+            };
             let _ = sender.send(result);
             wake.notify_one();
         });

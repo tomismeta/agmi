@@ -1508,7 +1508,76 @@ async fn diagnose(report: &mut Value, repair: bool, target: Option<&str>) {
     }
 }
 
-// Keep process-boundary metadata bounded independently of private preview data.
+fn bounded_manager_unit(unit: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "unit",
+        "load",
+        "active",
+        "substate",
+        "unit_file_state",
+        "loaded_release",
+        "error",
+    ] {
+        if let Some(value) = unit.get(key)
+            && (value.is_string() || value.is_null())
+        {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    if let Some(pid) = unit.get("pid")
+        && (pid.is_u64() || pid.is_null())
+    {
+        out.insert("pid".to_owned(), pid.clone());
+    }
+    Value::Object(out)
+}
+
+fn bounded_manager_snapshot(manager: &Value) -> Option<Value> {
+    if !manager.is_object() {
+        return None;
+    }
+    let installed_release = match manager.get("installed_release") {
+        Some(Value::String(id)) if id.strip_prefix("r-").is_some_and(|digest| hex(digest, 64)) => {
+            Value::String(id.clone())
+        }
+        _ => Value::Null,
+    };
+    let controller = manager
+        .get("controller")
+        .filter(|value| value.is_object())
+        .map(bounded_manager_unit)?;
+    let health_timer = manager
+        .get("health_timer")
+        .filter(|value| value.is_object())
+        .map(bounded_manager_unit)?;
+    let mut snapshot = json!({
+        "installed_release": installed_release,
+        "controller": controller,
+        "health_timer": health_timer,
+    });
+    if let Some(probe) = manager
+        .get("health_probe")
+        .filter(|value| value.is_object())
+    {
+        let mut bounded = bounded_manager_unit(probe);
+        if let Some(map) = bounded.as_object_mut() {
+            if let Some(value) = probe.get("result")
+                && (value.is_string() || value.is_null())
+            {
+                map.insert("result".to_owned(), value.clone());
+            }
+            if let Some(value) = probe.get("exit_code")
+                && (value.is_i64() || value.is_null())
+            {
+                map.insert("exit_code".to_owned(), value.clone());
+            }
+        }
+        snapshot["health_probe"] = bounded;
+    }
+    Some(snapshot)
+}
+
 fn installer_outcome(
     report: &mut Value,
     result: &Value,
@@ -1528,6 +1597,16 @@ fn installer_outcome(
         {
             report[key] = value;
         }
+    }
+    if !success
+        && !dry_run
+        && let Some(manager) = result
+            .get("manager")
+            .or_else(|| installation.get("manager"))
+            .and_then(bounded_manager_snapshot)
+    {
+        report["installation"]["manager"] = manager.clone();
+        report["manager"] = manager;
     }
     if report["restoration"]["status"] == "cancelled"
         && report["installation"]["service"] == "previous_intent_restored"
@@ -2263,5 +2342,70 @@ mod cancellation_tests {
         assert_eq!(rep["restoration"]["verified"], false);
         assert_eq!(rep["repair"]["status"], "not_run");
         assert!(rep["readiness"].is_null());
+    }
+
+    #[test]
+    fn installer_error_preserves_trusted_parent_manager_snapshot() {
+        let opts = Options {
+            check: false,
+            dry_run: false,
+            stopped: false,
+            migration_only: false,
+            migrate: false,
+            force: false,
+            drain_seconds: None,
+            repair: false,
+            release: None,
+            binary: None,
+            sha256: None,
+            expected_release: None,
+            proposal: None,
+            expected_token: None,
+            accept_risk_change: None,
+        };
+        let mut rep = report(&opts, "binary");
+        let release = format!("r-{}", "d".repeat(64));
+        let evidence = json!({
+            "stage": "unknown",
+            "staging": "unknown",
+            "activation": "unknown",
+            "service": "unknown",
+            "failure_code": "unknown",
+            "manager": {
+                "installed_release": release,
+                "controller": {
+                    "unit": "agmi.service",
+                    "load": "loaded",
+                    "active": "active",
+                    "substate": "running",
+                    "unit_file_state": "enabled",
+                    "pid": 77,
+                    "loaded_release": release,
+                    "error": null,
+                    "untrusted": "drop-me"
+                },
+                "health_timer": {
+                    "unit": "agmi-health.timer",
+                    "load": "loaded",
+                    "active": "inactive",
+                    "substate": "dead",
+                    "unit_file_state": "enabled",
+                    "pid": null,
+                    "loaded_release": release,
+                    "error": null
+                },
+                "extra": "drop-me"
+            }
+        });
+        installer_outcome(&mut rep, &evidence, false, false, false);
+        assert_eq!(rep["success"], false);
+        assert_eq!(rep["update"]["status"], "failed");
+        assert_eq!(rep["manager"]["installed_release"], release);
+        assert_eq!(rep["manager"]["controller"]["active"], "active");
+        assert_eq!(rep["manager"]["controller"]["pid"], 77);
+        assert_eq!(rep["manager"]["health_timer"]["active"], "inactive");
+        assert!(rep["manager"].get("extra").is_none());
+        assert!(rep["manager"]["controller"].get("untrusted").is_none());
+        assert_eq!(rep["installation"]["manager"], rep["manager"]);
     }
 }

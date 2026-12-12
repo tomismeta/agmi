@@ -1985,7 +1985,25 @@ fn remote_context_constructions() -> usize {
 fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry() {
     let (_dir, config, store, key, at) = mine_relevance_fixture();
     aged_missing_provenance(&store, 1, at);
-    for id in 2..=130 {
+    store
+        .db
+        .execute(
+            "DELETE FROM schedule WHERE kind LIKE 'reconciliation:%'",
+            [],
+        )
+        .unwrap();
+    let (one_sel, stmts_one) = crate::os::sqlite::count_statements(&store.db, || {
+        store
+            .reconciliation_selection_in(
+                &config,
+                LaneId::Mine,
+                at,
+                &mut ReconciliationPass::default(),
+            )
+            .unwrap()
+    });
+    assert!(one_sel.is_empty());
+    for id in 2..=50 {
         seed(&store, LaneId::Mine, id, true);
         store.db.execute(
             "UPDATE operations SET request='{\"solver\":{\"kind\":\"mine\",\"epoch\":9}}' WHERE id=?1",
@@ -1993,6 +2011,43 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
         ).unwrap();
         aged_missing_provenance(&store, id, at);
     }
+    store
+        .db
+        .execute(
+            "DELETE FROM schedule WHERE kind LIKE 'reconciliation:%'",
+            [],
+        )
+        .unwrap();
+    let (many_sel, stmts_many) = crate::os::sqlite::count_statements(&store.db, || {
+        store
+            .reconciliation_selection_in(
+                &config,
+                LaneId::Mine,
+                at,
+                &mut ReconciliationPass::default(),
+            )
+            .unwrap()
+    });
+    assert!(many_sel.is_empty());
+    assert_eq!(
+        stmts_many, stmts_one,
+        "delayed candidates on the same selection page must not perform per-row DB checks"
+    );
+    for id in 51..=130 {
+        seed(&store, LaneId::Mine, id, true);
+        store.db.execute(
+            "UPDATE operations SET request='{\"solver\":{\"kind\":\"mine\",\"epoch\":9}}' WHERE id=?1",
+            [id],
+        ).unwrap();
+        aged_missing_provenance(&store, id, at);
+    }
+    store
+        .db
+        .execute(
+            "DELETE FROM schedule WHERE kind LIKE 'reconciliation:%'",
+            [],
+        )
+        .unwrap();
     let baseline = remote_context_constructions();
     let mut pass = ReconciliationPass::default();
     for _ in 0..3 {
@@ -2029,8 +2084,6 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
         "claim uses the captured context"
     );
     let expiry = at + config.schedule(LaneId::Mine).observation_max_age_seconds as i64;
-    // Epoch 9 < stamped observed epoch 10 is monotonically historical: a brief
-    // discovery timeout past observation_max_age_seconds must NOT wake up dead 404 jobs.
     assert!(
         !store
             .reconciliation_claim_with_pass(
@@ -2451,13 +2504,48 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
     seed(&store, LaneId::Judge, 3, true);
     aged_missing_provenance(&store, 3, at);
 
-    // Record a Judge assessment that expires at at + 120.
     let stamp = AdmissionStampSnapshot {
         account_generation: generation,
         lane_control_revision: 0,
         authority_epoch: 1,
         lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
     };
+    let present_assessment = json!({
+        "source":"validated_assignment_inventory",
+        "observed_at":at,"valid_until":at+120,"completeness":"complete",
+        "negative_proof":"single_page_request_start",
+        "observed_opportunities":1,"eligible_candidates":0,
+        "exclusions":{"already_attempted":1},"locally_judgeable":false,
+        "excluded_work":[{"work_key":"work-1","reason":"already_attempted"}],
+        "excluded_work_truncated":false
+    });
+    store
+        .record_lane_participation(LaneId::Judge, &stamp, &present_assessment)
+        .unwrap();
+    let mut active_pass = ReconciliationPass::default();
+    assert!(
+        !store
+            .reconciliation_delayed(&config, LaneId::Judge, 1, at, &mut active_pass)
+            .unwrap(),
+        "monotone two-epoch lag must not override affirmative current Judge inventory relevance"
+    );
+    let accounting_present = accounting::AccountingReadSnapshot::load(&store.db, &config).unwrap();
+    let context_present = store
+        .remote_work_context(&config, LaneId::Judge, at, &accounting_present)
+        .unwrap();
+    assert!(
+        store
+            .reconciliation_decay_at(&config, 1, &context_present, at)
+            .unwrap()
+            .is_none(),
+        "affirmative current Judge inventory must keep decay ordinary"
+    );
+    let obs_present = store
+        .bound_next_observation(&config, 1, &context_present, at)
+        .unwrap();
+    assert_eq!(obs_present["scope"], "current");
+    assert_eq!(obs_present["historical_cadence_qualified"], false);
+
     let assessment = json!({
         "source":"validated_assignment_inventory",
         "observed_at":at,"valid_until":at+120,"completeness":"complete",
@@ -2906,8 +2994,6 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
         1
     );
 
-    // 4. Anti-deadlock invariant: when this op blocks strict finite lane admission, retirement
-    //    must NOT suppress polling — normal reconciliation still selects it!
     config.capabilities.mine.participation.mode = ParticipationMode::Strict;
     config
         .capabilities
@@ -2921,6 +3007,85 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
     assert!(
         selected_when_blocked.iter().any(|(id, _)| *id == 1),
         "lane-blocking op must never be starved by 14d+ retirement"
+    );
+    let reads_blocked = store.reads_projection().unwrap();
+    let job_row_blocked = reads_blocked["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["operation_id"] == 1)
+        .expect("job read row when strict-blocked");
+    assert_ne!(
+        job_row_blocked.get("cadence_reason"),
+        Some(&json!("missing_job_retired"))
+    );
+    assert_eq!(job_row_blocked["automatic_eligible"], true);
+    let triage_blocked = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(
+        triage_blocked["buckets"]["historical_bound"]["missing_job_retired_count"],
+        0
+    );
+    let insp_blocked = store.operation_inspection(&config, &[1], at).unwrap();
+    assert_eq!(
+        insp_blocked[0].reconciliation["cadence_reason"],
+        "ordinary_reconciliation"
+    );
+
+    config.capabilities.mine.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.answer.participation.mode = ParticipationMode::Strict;
+    store.runtime_state(&config, false).unwrap();
+    let selected_foreign_strict = store
+        .reconciliation_selection(&config, LaneId::Mine, at)
+        .unwrap();
+    assert!(
+        selected_foreign_strict.iter().any(|(id, _)| *id == 1),
+        "unresolved foreign-lane job blocking an active strict lane must remain selectable"
+    );
+    let reads_foreign_strict = store.reads_projection().unwrap();
+    let job_row_foreign = reads_foreign_strict["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["operation_id"] == 1)
+        .expect("job read row under foreign strict lane");
+    assert_ne!(
+        job_row_foreign.get("cadence_reason"),
+        Some(&json!("missing_job_retired"))
+    );
+    assert_eq!(job_row_foreign["automatic_eligible"], true);
+    let triage_foreign_strict = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(
+        triage_foreign_strict["buckets"]["historical_bound"]["missing_job_retired_count"],
+        0
+    );
+    let insp_foreign = store.operation_inspection(&config, &[1], at).unwrap();
+    assert_eq!(
+        insp_foreign[0].reconciliation["cadence_reason"],
+        "ordinary_reconciliation"
+    );
+
+    store.db.execute("DELETE FROM runtime_policy", []).unwrap();
+    let reads_no_policy = store.reads_projection().unwrap();
+    let job_row_no_policy = reads_no_policy["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["operation_id"] == 1)
+        .expect("job read row without runtime_policy");
+    assert_ne!(
+        job_row_no_policy.get("cadence_reason"),
+        Some(&json!("missing_job_retired"))
+    );
+    let triage_no_policy = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(
+        triage_no_policy["buckets"]["historical_bound"]["missing_job_retired_count"],
+        0
     );
 }
 
@@ -3267,7 +3432,20 @@ fn unusable_reconciliation_2xx_preserves_clocks_failures_and_ingests_restriction
 
 #[test]
 fn scale_equivalence_256_vs_2560_pending_facts_fixed_per_page_statements_and_bounded_compact() {
-    fn run_scale(total_rows: i64) -> (Value, Value, u64, u64) {
+    struct SqlReference {
+        total: u64,
+        current: u64,
+        blocker: u64,
+        retired_404: u64,
+        unbound_unknown: u64,
+        acked_unknown: u64,
+        closed: u64,
+        mine_bg: u64,
+        mine_bound: u64,
+        bg_retained: u64,
+        retained_accounting_ids: usize,
+    }
+    fn run_scale(total_rows: i64) -> (Value, Value, u64, u64, SqlReference) {
         let (_dir, mut config, store) = fixture();
         config.capabilities.mine.mode = Mode::Active;
         config.capabilities.mine.schedule.each_epoch = true;
@@ -3278,7 +3456,17 @@ fn scale_equivalence_256_vs_2560_pending_facts_fixed_per_page_statements_and_bou
             .participation
             .max_unresolved_operations = CountLimit::Unbounded;
         config.capabilities.answer.mode = Mode::Active;
-        config.capabilities.answer.participation.mode = ParticipationMode::Strict;
+        config.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .answer
+            .participation
+            .max_unresolved_operations = CountLimit::Bounded(1);
+        config
+            .capabilities
+            .answer
+            .participation
+            .uncertainty_grace_seconds = 0;
         store.db.execute("UPDATE control SET paused=0", []).unwrap();
         store.set_authority_epoch(1).unwrap();
         let at = now();
@@ -3423,32 +3611,122 @@ fn scale_equivalence_256_vs_2560_pending_facts_fixed_per_page_statements_and_bou
             }
         }
         tx.commit().unwrap();
+        let sql_total: u64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE state IN ('loop_active','generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sql_blocker: u64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE kind='answer' AND state IN ('dispatching','queued','unknown','included_pending')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sql_closed: u64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE state='confirmed' AND txid IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sql_unbound: u64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE kind='mine' AND state='unknown' AND job_id IS NULL AND txid IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sql_acked: u64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM operations o JOIN operation_evidence e ON e.operation_id=o.id
+                 WHERE o.kind='mine' AND o.state='unknown' AND o.job_id IS NULL AND o.txid IS NULL
+                   AND json_extract(e.policy,'$.operator_acknowledged_at') IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sql_retired_404: u64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM operations o JOIN operation_evidence e ON e.operation_id=o.id
+                 WHERE o.kind='mine' AND o.state='queued' AND o.job_id IS NOT NULL AND o.txid IS NULL
+                   AND json_extract(e.policy,'$.reconciliation.consecutive_404')=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sql_mine_bg = sql_closed + sql_unbound + sql_retired_404;
+        let sql_mine_bound = sql_closed + sql_retired_404;
+        let sql_bg_retained = (sql_unbound - sql_acked) + sql_retired_404;
+        let sql_current = sql_total - sql_mine_bg;
+        let retained_accounting_ids = accounting::AccountingReadSnapshot::load(&store.db, &config)
+            .unwrap()
+            .retained_id_count();
+        let reference = SqlReference {
+            total: sql_total,
+            current: sql_current,
+            blocker: sql_blocker,
+            retired_404: sql_retired_404,
+            unbound_unknown: sql_unbound,
+            acked_unknown: sql_acked,
+            closed: sql_closed,
+            mine_bg: sql_mine_bg,
+            mine_bound: sql_mine_bound,
+            bg_retained: sql_bg_retained,
+            retained_accounting_ids,
+        };
         let changes_before = store.db.total_changes();
-        let (full_res, full_stmts) = crate::os::sqlite::count_statements(&store.db, || {
-            store.status_with_mode(&config, None)
-        });
+        let (full_res, full_stmts) =
+            crate::os::sqlite::count_statements(&store.db, || store.status(&config));
         let full = full_res.unwrap();
-        let (compact_res, compact_stmts) = crate::os::sqlite::count_statements(&store.db, || {
-            store.status_with_mode(&config, Some(64))
-        });
+        let (compact_res, compact_stmts) =
+            crate::os::sqlite::count_statements(&store.db, || store.status_compact(&config));
         let compact = compact_res.unwrap();
         assert_eq!(store.db.total_changes(), changes_before);
-        (full, compact, full_stmts, compact_stmts)
+        (full, compact, full_stmts, compact_stmts, reference)
     }
 
-    let (full_256, compact_256, full_stmts_256, compact_stmts_256) = run_scale(256);
-    let (full_2560, compact_2560, full_stmts_2560, compact_stmts_2560) = run_scale(2560);
+    let (full_256, compact_256, full_stmts_256, compact_stmts_256, ref_256) = run_scale(256);
+    let (full_2560, compact_2560, full_stmts_2560, compact_stmts_2560, ref_2560) = run_scale(2560);
 
-    for (expected_total, full, compact) in [
-        (256u64, &full_256, &compact_256),
-        (2560u64, &full_2560, &compact_2560),
+    for (expected_total, full, compact, reference) in [
+        (256u64, &full_256, &compact_256, &ref_256),
+        (2560u64, &full_2560, &compact_2560, &ref_2560),
     ] {
+        assert!(reference.retained_accounting_ids <= LaneId::COUNT * 3 * HISTORICAL_EXAMPLE_LIMIT);
         assert_eq!(full["pending_work_totals"], compact["pending_work_totals"]);
         assert_eq!(
             full["pending_work_required_read_keys"],
             compact["pending_work_required_read_keys"]
         );
-        assert_eq!(full["pending_work_totals"]["total"], expected_total);
+        let totals = &compact["pending_work_totals"];
+        assert_eq!(totals["total"], reference.total);
+        assert_eq!(totals["total"], expected_total);
+        assert_eq!(totals["current"], reference.current);
+        assert_eq!(totals["blocker"], reference.blocker);
+        assert_eq!(totals["historical_retired_404"], reference.retired_404);
+        assert_eq!(
+            totals["historical_unbound_unknown"],
+            reference.unbound_unknown
+        );
+        assert_eq!(
+            totals["historical_acknowledged_unknown"],
+            reference.acked_unknown
+        );
+        assert_eq!(totals["settlement_window_closed"], reference.closed);
+        assert_eq!(totals["nonblocking_background"], reference.mine_bg);
+        assert_eq!(totals["background_retained"], reference.bg_retained);
+        assert_eq!(totals["by_lane"]["mine"]["background"], reference.mine_bg);
+        assert_eq!(totals["by_lane"]["mine"]["bound"], reference.mine_bound);
+        assert_eq!(totals["by_lane"]["mine"]["automatic"], 0);
         assert_eq!(
             full["pending_work"].as_array().unwrap().len() as u64,
             expected_total
@@ -3468,24 +3746,9 @@ fn scale_equivalence_256_vs_2560_pending_facts_fixed_per_page_statements_and_bou
                 .any(|row| row["operation_id"] == expected_total as i64),
             "late current mine witness beyond reads page must never be truncated"
         );
-        assert!(
-            full["pending_work_totals"]["historical_retired_404"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
-        assert!(
-            full["pending_work_totals"]["settlement_window_closed"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
-        assert!(
-            full["pending_work_totals"]["historical_acknowledged_unknown"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
+        assert!(reference.retired_404 > 0);
+        assert!(reference.closed > 0);
+        assert!(reference.acked_unknown > 0);
     }
 
     let extra_pages = 9u64;
@@ -3497,4 +3760,381 @@ fn scale_equivalence_256_vs_2560_pending_facts_fixed_per_page_statements_and_bou
         full_stmts_2560.saturating_sub(full_stmts_256) <= extra_pages * 3,
         "full statement count grew per row instead of per page: 256={full_stmts_256}, 2560={full_stmts_2560}"
     );
+}
+
+#[test]
+fn automatic_receipt_claim_rechecks_settlement_closure_without_blocking_manual_recovery() {
+    let (_dir, mut config, store) = fixture();
+    config.capabilities.answer.mode = Mode::Active;
+    store.db.execute("UPDATE control SET paused=0", []).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&config, false).unwrap();
+    let updated = 1_700_000_000_i64;
+    let generation = store.control().unwrap().generation;
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,?1,1,?2,?2,94,?2,0,'fp-94','{}')",
+            params![generation, updated],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,txid,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES (1,'answer','90:ans','confirmed','{\"solver\":{\"epoch\":90}}','0xdeadbeef01','rev',?1,1,0,?2,?2)",
+            params![generation, updated],
+        )
+        .unwrap();
+    let key = ReadKey::Operation {
+        operation_id: 1,
+        binding_revision: 1,
+        phase: ReadPhase::Receipt,
+    };
+    let mut pass = ReconciliationPass::default();
+    let selected = store
+        .reconciliation_selection_in(&config, LaneId::Answer, updated + 21_599, &mut pass)
+        .unwrap();
+    assert_eq!(selected, vec![(1, ReconciliationService::Recent)]);
+    assert!(
+        !store
+            .reconciliation_claim_with_pass(
+                &config,
+                LaneId::Answer,
+                &key,
+                ReconciliationClaim {
+                    at: updated + 21_600,
+                    service: Some(ReconciliationService::Recent),
+                    flight: Some((1, 1)),
+                },
+                &mut pass,
+            )
+            .unwrap()
+    );
+    assert!(
+        !store
+            .reconciliation_claim_at_stamped(
+                &config,
+                LaneId::Answer,
+                &key,
+                updated + 21_600,
+                None,
+                Some((1, 2)),
+            )
+            .unwrap()
+    );
+    let in_flight: i64 = store
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM read_state WHERE operation_id=1 AND in_flight=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(in_flight, 0);
+    assert!(
+        store
+            .manual_recovery_read_started_at(
+                &config,
+                LaneId::Answer,
+                &key,
+                updated + 21_600,
+                (1, 3),
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn strict_foreign_blockers_beyond_sample_limit_count_exactly_in_totals() {
+    let (_dir, mut config, store) = fixture();
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.mine.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.answer.participation.mode = ParticipationMode::Strict;
+    store.db.execute("UPDATE control SET paused=0", []).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    let at = now();
+    store.runtime_state(&config, false).unwrap();
+    refresh_mine_observation(&store, &config, 100, 1, at);
+    for id in 1..=21_i64 {
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES (?1,'mine',?2,'unknown','{\"solver\":{\"kind\":\"mine\",\"epoch\":90}}','rev',1,1,0,?3,?3)",
+                params![id, format!("90:{id}"), at - 1000],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id,policy,blocked_since) VALUES (?1,'{}',?2)",
+                params![id, at - 1000],
+            )
+            .unwrap();
+    }
+    let compact = store.status_compact(&config).unwrap();
+    let full = store.status(&config).unwrap();
+    assert_eq!(
+        compact["participation"]["lanes"]["answer"]["required_release"],
+        21
+    );
+    assert_eq!(
+        compact["participation"]["lanes"]["answer"]["blocker_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        HISTORICAL_EXAMPLE_LIMIT
+    );
+    assert_eq!(
+        compact["participation"]["lanes"]["answer"]["blocker_ids_truncated"],
+        true
+    );
+    assert_eq!(compact["pending_work_totals"]["blocker"], 21);
+    assert_eq!(full["pending_work_totals"]["blocker"], 21);
+    assert_eq!(compact["pending_work_totals"], full["pending_work_totals"]);
+    assert!(
+        accounting::AccountingReadSnapshot::load(&store.db, &config)
+            .unwrap()
+            .retained_id_count()
+            <= LaneId::COUNT * 3 * HISTORICAL_EXAMPLE_LIMIT
+    );
+}
+
+#[test]
+fn distinct_historical_answer_epochs_batch_retry_policy_per_page() {
+    fn run_distinct_answers(total_rows: i64) -> (Value, Value, u64, u64) {
+        let (_dir, mut config, store) = fixture();
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .answer
+            .participation
+            .max_unresolved_operations = CountLimit::Unbounded;
+        config
+            .capabilities
+            .answer
+            .participation
+            .retry_uncertain_answers = true;
+        config
+            .capabilities
+            .answer
+            .participation
+            .max_answer_attempts_per_epoch = 2;
+        store.db.execute("UPDATE control SET paused=0", []).unwrap();
+        store.set_authority_epoch(1).unwrap();
+        let at = now();
+        store.runtime_state(&config, false).unwrap();
+        let latest_epoch = total_rows as u64 + 100;
+        let tx = store.db.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,1,1,?1,?1,?2,?1,0,'fp-latest','{}')",
+            params![at - 10, latest_epoch as i64],
+        )
+        .unwrap();
+        for id in 1..=total_rows {
+            let epoch = id as u64;
+            tx.execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,payload,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES (?1,'answer',?2,'unknown',?3,'{\"answer\":\"draft\"}','rev',1,1,0,?4,?4)",
+                params![
+                    id,
+                    format!("{epoch}:fp-{id}"),
+                    json!({"solver": {"kind": "answer", "epoch": epoch}}).to_string(),
+                    at - 2 * 86_400
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO operation_evidence(operation_id,dispatch_sequence,policy,blocked_since) VALUES (?1,?1,'{}',?2)",
+                params![id, at - 2 * 86_400],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,txid,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES (?1,'answer','1:accepted','final','{\"solver\":{\"kind\":\"answer\",\"epoch\":1}}','0xabc1','rev',1,1,0,?2,?2)",
+            params![total_rows + 1, at - 86_400],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let (compact_res, compact_stmts) =
+            crate::os::sqlite::count_statements(&store.db, || store.status_compact(&config));
+        let (triage_res, triage_stmts) =
+            crate::os::sqlite::count_statements(&store.db, || store.uncertainty_triage(&config));
+        (
+            compact_res.unwrap(),
+            triage_res.unwrap(),
+            compact_stmts,
+            triage_stmts,
+        )
+    }
+
+    let (compact_256, triage_256, compact_stmts_256, triage_stmts_256) = run_distinct_answers(256);
+    let (compact_2560, triage_2560, compact_stmts_2560, triage_stmts_2560) =
+        run_distinct_answers(2560);
+
+    assert_eq!(
+        compact_256["pending_work_totals"]["historical_unbound_unknown"],
+        1
+    );
+    assert_eq!(
+        compact_2560["pending_work_totals"]["historical_unbound_unknown"],
+        1
+    );
+    assert_eq!(
+        triage_256["buckets"]["historical_unbound_unacknowledged"]["count"],
+        1
+    );
+    assert_eq!(
+        triage_2560["buckets"]["historical_unbound_unacknowledged"]["count"],
+        1
+    );
+    let extra_pages = 9u64;
+    assert!(
+        compact_stmts_2560.saturating_sub(compact_stmts_256) <= extra_pages * 5,
+        "distinct historical Answer epochs grew per row in compact status: 256={compact_stmts_256}, 2560={compact_stmts_2560}"
+    );
+    assert!(
+        triage_stmts_2560.saturating_sub(triage_stmts_256) <= extra_pages * 5,
+        "distinct historical Answer epochs grew per row in triage: 256={triage_stmts_256}, 2560={triage_stmts_2560}"
+    );
+}
+
+#[test]
+fn judge_absent_or_incomplete_inventory_never_marks_bound_404_reads_historical() {
+    let (_dir, mut config, store) = fixture();
+    config.capabilities.judge.mode = Mode::Active;
+    config.capabilities.judge.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .judge
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    store.db.execute("UPDATE control SET paused=0", []).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&config, false).unwrap();
+    let at = now();
+    for id in 1..=4_i64 {
+        seed(&store, LaneId::Judge, id, true);
+        store
+            .db
+            .execute(
+                "UPDATE operations SET created_at=?1, updated_at=?1 WHERE id=?2",
+                params![at - 60, id],
+            )
+            .unwrap();
+    }
+    let assert_unclassified = |status: &Value, reads: &Value| {
+        for id in 1..=4_i64 {
+            let read_row = reads["reads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["operation_id"] == id)
+                .expect("bound read row");
+            assert_eq!(read_row["historical"], false);
+            let status_read = status["reads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["operation_id"] == id)
+                .expect("status bound read row");
+            assert_eq!(status_read["historical"], false);
+            let work_row = status["pending_work"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["operation_id"] == id)
+                .expect("pending_work row");
+            assert_eq!(work_row["historical"], false);
+        }
+    };
+    assert_unclassified(
+        &store.status_compact(&config).unwrap(),
+        &store.reads_projection().unwrap(),
+    );
+    let stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: 0,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
+    };
+    let observed_at = now();
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &stamp,
+            &json!({
+                "source": "validated_assignment_inventory",
+                "observed_at": observed_at,
+                "valid_until": observed_at + 300,
+                "completeness": "bounded_partial",
+                "negative_proof": null,
+                "observed_opportunities": 0,
+                "eligible_candidates": 0,
+                "exclusions": {},
+                "locally_judgeable": false,
+                "excluded_work": [],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+    assert_unclassified(
+        &store.status_compact(&config).unwrap(),
+        &store.reads_projection().unwrap(),
+    );
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &stamp,
+            &json!({
+                "source": "validated_assignment_inventory",
+                "observed_at": observed_at,
+                "valid_until": observed_at + 300,
+                "completeness": "complete",
+                "negative_proof": "single_page_request_start",
+                "observed_opportunities": 0,
+                "eligible_candidates": 0,
+                "exclusions": {},
+                "locally_judgeable": false,
+                "excluded_work": [],
+                "excluded_work_truncated": false
+            }),
+        )
+        .unwrap();
+    let proven_status = store.status_compact(&config).unwrap();
+    let proven_reads = store.reads_projection().unwrap();
+    for id in 1..=4_i64 {
+        let read_row = proven_reads["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation_id"] == id)
+            .expect("proven bound read row");
+        assert_eq!(read_row["historical"], true);
+        assert_eq!(read_row["nonblocking_for_fresh_work"], true);
+        let work_row = proven_status["pending_work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["operation_id"] == id)
+            .expect("proven pending_work row");
+        assert_eq!(work_row["historical"], true);
+        assert_eq!(work_row["nonblocking_for_fresh_work"], true);
+    }
 }

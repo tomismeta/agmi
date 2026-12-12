@@ -28,7 +28,7 @@ pub use host::{
     operations_list_query, pause, preselect_recovery_ack_batch, reads, recover_model, recovery_ack,
     recovery_ack_batch, recovery_adopt, recovery_authorize, recovery_grants, recovery_inspect,
     recovery_resolve, recovery_revoke, recovery_triage, recovery_triage_filtered, resume, run,
-    status,
+    status, status_compact,
 };
 pub(crate) use host::{restore_update_pause, status_evidence};
 use registry::NativeLanes;

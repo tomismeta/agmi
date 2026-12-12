@@ -90,19 +90,24 @@ struct ReconciliationReadCompletion<'a> {
     usable: bool,
 }
 
-/// Synchronous scheduling-pass evidence only; reset after any coordinator work.
-/// Invalidated evidence drops the optional decay, never a preexisting floor.
 #[derive(Default)]
 pub(crate) struct ReconciliationPass {
     finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]>,
     lanes: [Option<ReconciliationLane>; LaneId::COUNT],
     work_revision: Option<i64>,
     policy: Option<(
+        [Mode; LaneId::COUNT],
         [Participation; LaneId::COUNT],
         crate::config::AnswerParticipation,
     )>,
     database_stamp: Option<(u64, i64)>,
     invalidated: bool,
+}
+
+#[derive(Default)]
+struct SelectionDecayTxState {
+    stamps_verified: bool,
+    admission_evaluated: bool,
 }
 
 struct ReconciliationLane {
@@ -137,7 +142,7 @@ fn reconciliation_select_sql() -> String {
             AND rr.target=CASE WHEN o.txid IS NOT NULL THEN 'receipt:'||o.txid ELSE 'job:'||o.job_id END
             AND rr.read_class!=0 AND rr.not_before>?2),
         o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
-        o.decay_epoch,o.created_at,o.updated_at,{prov},{read_cols},o.settlement_epoch
+        o.decay_epoch,o.settlement_epoch,o.created_at,o.updated_at,{prov},{read_cols}
     FROM page o LEFT JOIN operation_evidence e ON e.operation_id=o.id {read_join} ORDER BY o.id DESC"
     )
 }
@@ -1255,10 +1260,11 @@ impl Store {
             return Ok(false);
         };
         let snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
-        self.reconciliation_delayed_fact(config, lane, &fact, &snapshot, at, pass)
+        self.reconciliation_delayed_fact_in(config, lane, &fact, &snapshot, at, pass, None)
     }
 
-    fn reconciliation_delayed_fact(
+    #[allow(clippy::too_many_arguments)]
+    fn reconciliation_delayed_fact_in(
         &self,
         config: &Config,
         lane: LaneId,
@@ -1266,102 +1272,128 @@ impl Store {
         snapshot: &inspection::SnapshotFacts,
         at: i64,
         pass: &mut ReconciliationPass,
+        mut tx_state: Option<&mut SelectionDecayTxState>,
     ) -> Result<bool> {
         if pass.invalidated {
             return Ok(false);
         }
-        match snapshot.eval_decay(fact, None)? {
+        match snapshot.eval_decay_prefilter(fact)? {
             Decay::Ordinary => return Ok(false),
             Decay::Paced(_, due_at) if due_at <= at => return Ok(false),
             Decay::Paced(..) | Decay::Retired => {}
         }
-        self.recheck_reconciliation_database(pass)?;
-        if pass.invalidated {
-            return Ok(false);
-        }
-        let Some(config_revision) = config.lane_revision(lane).ok() else {
-            pass.invalidated = true;
-            return Ok(false);
-        };
-        let stamp: Option<AdmissionStampSnapshot> = self.db.query_row(
-            "SELECT c.generation,l.control_revision,a.authority_epoch FROM control c,lane_control l,runtime_authority a
-             WHERE c.singleton=1 AND a.singleton=1 AND l.lane=?1",
-            [lane.as_str()], |r| Ok(AdmissionStampSnapshot {
-                account_generation: r.get(0)?, lane_control_revision: r.get(1)?, authority_epoch: r.get(2)?,
-                lane_config_revision: config_revision.clone(),
-            })).optional()?;
-        let Some(stamp) = stamp else {
-            pass.invalidated = true;
-            return Ok(false);
-        };
-        let work_revision = self.work_revision()?;
-        let policy = (
-            LaneId::ALL.map(|lane| config.participation(lane)),
-            config.capabilities.answer.participation,
-        );
-        if pass
-            .work_revision
-            .is_some_and(|revision| revision != work_revision)
-            || pass.policy.is_some_and(|captured| captured != policy)
-        {
-            pass.invalidated = true;
-            return Ok(false);
-        }
-        pass.work_revision = Some(work_revision);
-        pass.policy = Some(policy);
         let index = inspection::lane_index(lane);
-        let source = self.reconciliation_source_stamp(lane)?;
-        if let Some(cached) = &pass.lanes[index] {
-            if cached.stamp != stamp || cached.source != source {
+        let already_verified = tx_state.as_ref().is_some_and(|tx| tx.stamps_verified);
+        if !already_verified {
+            self.recheck_reconciliation_database(pass)?;
+            if pass.invalidated {
+                return Ok(false);
+            }
+            let Some(config_revision) = config.lane_revision(lane).ok() else {
+                pass.invalidated = true;
+                return Ok(false);
+            };
+            let stamp: Option<AdmissionStampSnapshot> = self
+                .db
+                .query_row(
+                    "SELECT c.generation,l.control_revision,a.authority_epoch FROM control c,lane_control l,runtime_authority a
+                     WHERE c.singleton=1 AND a.singleton=1 AND l.lane=?1",
+                    [lane.as_str()],
+                    |r| {
+                        Ok(AdmissionStampSnapshot {
+                            account_generation: r.get(0)?,
+                            lane_control_revision: r.get(1)?,
+                            authority_epoch: r.get(2)?,
+                            lane_config_revision: config_revision.clone(),
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(stamp) = stamp else {
+                pass.invalidated = true;
+                return Ok(false);
+            };
+            let work_revision = self.work_revision()?;
+            let policy = (
+                LaneId::ALL.map(|lane| config.mode(lane)),
+                LaneId::ALL.map(|lane| config.participation(lane)),
+                config.capabilities.answer.participation,
+            );
+            if pass
+                .work_revision
+                .is_some_and(|revision| revision != work_revision)
+                || pass.policy.is_some_and(|captured| captured != policy)
+            {
                 pass.invalidated = true;
                 return Ok(false);
             }
-        } else {
-            let context = self.remote_observation_context(config, lane, at, true)?;
-            if !context.has_decay_provenance() || at < context.context_at() {
-                pass.invalidated = true;
-                return Ok(false);
+            pass.work_revision = Some(work_revision);
+            pass.policy = Some(policy);
+            let source = self.reconciliation_source_stamp(lane)?;
+            if let Some(cached) = &pass.lanes[index] {
+                if cached.stamp != stamp || cached.source != source {
+                    pass.invalidated = true;
+                    return Ok(false);
+                }
+            } else {
+                let context = self.remote_observation_context(config, lane, at, true)?;
+                if !context.has_decay_provenance() || at < context.context_at() {
+                    pass.invalidated = true;
+                    return Ok(false);
+                }
+                pass.lanes[index] = Some(ReconciliationLane {
+                    stamp,
+                    source,
+                    context,
+                    totals: None,
+                });
             }
-            pass.lanes[index] = Some(ReconciliationLane {
-                stamp,
-                source,
-                context,
-                totals: None,
-            });
+            if let Some(tx) = tx_state.as_deref_mut() {
+                tx.stamps_verified = true;
+            }
         }
         let cached = pass.lanes[index].as_mut().expect("initialized lane");
         if !cached.context.has_decay_provenance() || at < cached.context.context_at() {
             pass.invalidated = true;
             return Ok(false);
         }
-        cached.context.set_admission_open(true);
-        if snapshot.eval_decay(fact, Some((config, &cached.context)))? == Decay::Ordinary {
-            return Ok(false);
+        let admission_evaluated = tx_state.as_ref().is_some_and(|tx| tx.admission_evaluated);
+        if !admission_evaluated {
+            cached.context.set_admission_open(true);
+            cached.context.set_strict_release_blocked(false);
+            if snapshot.eval_decay(fact, Some((config, &cached.context)))? == Decay::Ordinary {
+                return Ok(false);
+            }
+            if cached.totals.is_none() {
+                let policy = config.participation(lane);
+                cached.totals = Some(
+                    if policy.mode == ParticipationMode::ParticipationFirst
+                        && policy.max_unresolved_operations == CountLimit::Unbounded
+                    {
+                        Self::uncertainty_accounting(&self.db, config, lane, None, None, false)?
+                    } else {
+                        if pass.finite_totals.is_none() {
+                            pass.finite_totals =
+                                Some(accounting::reconciliation_totals(&self.db, config)?);
+                        }
+                        pass.finite_totals.as_ref().expect("initialized totals")[index].clone()
+                    },
+                );
+            }
+            let open = self.fresh_lane_admission_open(
+                config,
+                lane,
+                cached.context.epoch(),
+                at,
+                cached.totals.as_mut().expect("initialized lane totals"),
+            )?;
+            let strict_blocked = self.account_strict_release_blocked(config)?;
+            cached.context.set_admission_open(open);
+            cached.context.set_strict_release_blocked(strict_blocked);
+            if let Some(tx) = tx_state {
+                tx.admission_evaluated = true;
+            }
         }
-        if cached.totals.is_none() {
-            let policy = config.participation(lane);
-            cached.totals = Some(
-                if policy.mode == ParticipationMode::ParticipationFirst
-                    && policy.max_unresolved_operations == CountLimit::Unbounded
-                {
-                    Self::uncertainty_accounting(&self.db, config, lane, None, None, false)?
-                } else {
-                    if pass.finite_totals.is_none() {
-                        pass.finite_totals =
-                            Some(accounting::reconciliation_totals(&self.db, config)?);
-                    }
-                    pass.finite_totals.as_ref().expect("initialized totals")[index].clone()
-                },
-            );
-        }
-        let open = self.fresh_lane_admission_open(
-            config,
-            lane,
-            cached.context.epoch(),
-            at,
-            cached.totals.as_mut().expect("initialized lane totals"),
-        )?;
-        cached.context.set_admission_open(open);
         Ok(snapshot.eval_decay(fact, Some((config, &cached.context)))? != Decay::Ordinary)
     }
 
@@ -1422,6 +1454,7 @@ impl Store {
         let snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
         let reconciliation_sql = reconciliation_select_sql();
         let mut stmt = self.db.prepare(&reconciliation_sql)?;
+        let mut tx_state = SelectionDecayTxState::default();
         let mut select = |cursor: i64, exclude: i64, missing_only: bool| -> Result<_> {
             let mut page = |ceiling| -> Result<(Option<i64>, i64)> {
                 let mut rows = stmt.query(params![
@@ -1444,14 +1477,16 @@ impl Store {
                         continue;
                     }
                     let fact = inspection::PageFact::from_row_with_id(id, row, 3)?;
-                    let settlement_epoch: Option<u64> = row.get(25)?;
-                    if !snapshot.eval_settlement_closed_fields(
-                        fact.state == "confirmed",
-                        fact.txid.is_some(),
-                        settlement_epoch,
-                        fact.updated_at,
-                    ) && !self
-                        .reconciliation_delayed_fact(config, lane, &fact, &snapshot, at, pass)?
+                    if !snapshot.eval_settlement_closed(&fact)
+                        && !self.reconciliation_delayed_fact_in(
+                            config,
+                            lane,
+                            &fact,
+                            &snapshot,
+                            at,
+                            pass,
+                            Some(&mut tx_state),
+                        )?
                     {
                         candidate = Some(id);
                         break;
@@ -1544,8 +1579,108 @@ impl Store {
         Ok(candidates)
     }
 
-    /// Reserve durable lane service before starting the request. Completion,
-    /// cancellation, restart and policy reload do not refund an occupied slot.
+    pub(crate) fn manual_recovery_read_started(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        key: &ReadKey,
+        flight: (u64, u64),
+    ) -> Result<bool> {
+        self.manual_recovery_read_started_at(config, lane, key, now(), flight)
+    }
+
+    fn manual_recovery_read_started_at(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        key: &ReadKey,
+        at: i64,
+        flight: (u64, u64),
+    ) -> Result<bool> {
+        self.continuity()?;
+        let ReadKey::Operation {
+            operation_id,
+            binding_revision,
+            phase,
+        } = key
+        else {
+            bail!("reconciliation requires an operation binding");
+        };
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if !self.read_current(key)? {
+            return Ok(false);
+        }
+        let current: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_authority WHERE singleton=1 AND authority_epoch=?1)",
+            [flight.0],
+            |r| r.get(0),
+        )?;
+        if !current {
+            return Ok(false);
+        }
+        let next_at: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT next_at FROM operations WHERE id=?1 AND kind=?2",
+                params![operation_id, lane.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if next_at.is_none_or(|next| next > at) {
+            return Ok(false);
+        }
+        let (_, purpose, _, remote) = self.read_parts(key)?;
+        let endpoint = if purpose == "receipt" {
+            Endpoint::Receipt
+        } else {
+            Endpoint::Job
+        };
+        if self.request_not_before(config, endpoint, remote.as_deref())? > at {
+            return Ok(false);
+        }
+        if self.read_backoff(key)?.next_at > at {
+            return Ok(false);
+        }
+        if !self.start_read_in(key, at)? {
+            return Ok(false);
+        }
+        self.record_reconciliation_flight_provenance(
+            *operation_id,
+            *binding_revision,
+            *phase,
+            at,
+            Some(flight),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn record_reconciliation_flight_provenance(
+        &self,
+        operation_id: i64,
+        binding_revision: i64,
+        phase: ReadPhase,
+        at: i64,
+        flight: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let mut p = self.binding_provenance_at(operation_id, binding_revision, at)?;
+        if phase == ReadPhase::Receipt {
+            p.bound_since = None;
+            p.last_result_at = None;
+            p.last_status = None;
+        }
+        if phase != ReadPhase::Job
+            || flight.is_none()
+            || p.observer_authority_epoch != flight.map(|f| f.0)
+            || p.active_request_sequence.is_some()
+        {
+            p.consecutive_404 = 0;
+        }
+        p.observer_authority_epoch = flight.map(|f| f.0);
+        p.active_request_sequence = flight.map(|f| f.1);
+        self.save_reconciliation_provenance(operation_id, &p)
+    }
+
     pub(crate) fn reconciliation_read_started(
         &self,
         config: &Config,
@@ -1666,14 +1801,34 @@ impl Store {
                 return Ok(false);
             }
         }
-        let (next_at, missing): (i64, bool) = self.db.query_row(
-            "SELECT o.next_at,COALESCE(o.txid IS NULL AND r.status=404 AND r.failures>=2,0)
-            FROM operations o LEFT JOIN read_state r
-                ON r.operation_id=o.id AND r.binding_revision=o.binding_revision AND r.retired=0
-                AND r.purpose=CASE WHEN o.txid IS NOT NULL THEN 'receipt' ELSE 'job' END
-            WHERE o.id=?1 AND o.kind=?2",
+        let settlement_epoch_sql = sql_strict_solver_epoch_expr("o.request");
+        let (next_at, missing, state, has_tx, updated_at, settlement_epoch): (
+            i64,
+            bool,
+            String,
+            bool,
+            i64,
+            Option<u64>,
+        ) = self.db.query_row(
+            &format!(
+                "SELECT o.next_at,COALESCE(o.txid IS NULL AND r.status=404 AND r.failures>=2,0),
+                        o.state,o.txid IS NOT NULL,o.updated_at,{settlement_epoch_sql}
+                 FROM operations o LEFT JOIN read_state r
+                     ON r.operation_id=o.id AND r.binding_revision=o.binding_revision AND r.retired=0
+                     AND r.purpose=CASE WHEN o.txid IS NOT NULL THEN 'receipt' ELSE 'job' END
+                 WHERE o.id=?1 AND o.kind=?2"
+            ),
             params![operation_id, lane.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )?;
         let recent_name = format!("reconciliation:{}", lane.as_str());
         let fair_name = format!("reconciliation:fair:{}", lane.as_str());
@@ -1707,6 +1862,21 @@ impl Store {
         if self.read_backoff(key)?.next_at > at {
             return Ok(false);
         }
+        if purpose == "receipt" && state == "confirmed" && has_tx {
+            let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
+            if crate::decision::reconciliation::closed(
+                crate::decision::reconciliation::Settlement {
+                    confirmed: true,
+                    tx: true,
+                    epoch: settlement_epoch,
+                    latest: latest_epoch,
+                    updated: updated_at,
+                    now: at,
+                },
+            ) {
+                return Ok(false);
+            }
+        }
         if self.reconciliation_delayed(config, lane, *operation_id, at, pass)? {
             return Ok(false);
         }
@@ -1720,24 +1890,13 @@ impl Store {
             phase,
         } = key
         {
-            let mut p = self.binding_provenance_at(*operation_id, *binding_revision, at)?;
-            if *phase == ReadPhase::Receipt {
-                // Receipt bookkeeping records only the actual first observation,
-                // never an inferred committed age or a job-missing producer.
-                p.bound_since = None;
-                p.last_result_at = None;
-                p.last_status = None;
-            }
-            if *phase != ReadPhase::Job
-                || flight.is_none()
-                || p.observer_authority_epoch != flight.map(|f| f.0)
-                || p.active_request_sequence.is_some()
-            {
-                p.consecutive_404 = 0;
-            }
-            p.observer_authority_epoch = flight.map(|f| f.0);
-            p.active_request_sequence = flight.map(|f| f.1);
-            self.save_reconciliation_provenance(*operation_id, &p)?;
+            self.record_reconciliation_flight_provenance(
+                *operation_id,
+                *binding_revision,
+                *phase,
+                at,
+                flight,
+            )?;
         }
         let schedule = config.schedule(lane);
         let interval = schedule

@@ -337,6 +337,12 @@ pub fn status(config_path: &Path, config: &Config) -> Result<Value> {
     Ok(status)
 }
 
+pub fn status_compact(config_path: &Path, config: &Config) -> Result<Value> {
+    let mut status = crate::health::local_status_compact(config_path, config, now())?;
+    crate::health::enrich_status(&mut status, crate::health::Options::default(), now());
+    Ok(status)
+}
+
 /// Local metadata only: never initializes a journal or contacts the network.
 pub fn reads(config: &Config) -> Result<Value> {
     match Store::read_only(config)? {

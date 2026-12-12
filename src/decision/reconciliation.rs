@@ -181,10 +181,7 @@ pub(crate) fn closed(s: Settlement) -> bool {
     let (Some(epoch), Some(latest)) = (s.epoch, s.latest) else {
         return false;
     };
-    if latest.checked_sub(epoch).is_none_or(|lag| lag < 4) {
-        return false;
-    }
-    s.updated >= 0 && s.now >= s.updated && s.now.saturating_sub(s.updated) >= 21_600
+    latest >= epoch.saturating_add(4) && s.now.saturating_sub(s.updated) >= 21_600
 }
 
 pub(crate) fn child_depth(depth: u8, complete: bool, cycle: bool) -> Option<u8> {
@@ -492,20 +489,45 @@ mod kani_proofs {
     fn r_settlement() {
         let s = any_settlement();
         let out = closed(s);
+        let expected = s.confirmed
+            && s.tx
+            && match (s.epoch, s.latest) {
+                (Some(epoch), Some(latest)) => {
+                    let epoch_ok = if epoch <= u64::MAX - 4 {
+                        latest >= epoch && latest - epoch >= 4
+                    } else {
+                        latest == u64::MAX
+                    };
+                    let time_ok = i128::from(s.now) - i128::from(s.updated) >= 21_600;
+                    epoch_ok && time_ok
+                }
+                _ => false,
+            };
+        assert_eq!(out, expected);
         if out {
             assert!(s.confirmed && s.tx);
             let epoch = s.epoch.unwrap();
             let latest = s.latest.unwrap();
-            assert!(latest >= epoch && latest - epoch >= 4);
-            assert!(s.updated >= 0 && s.now >= s.updated && s.now - s.updated >= 21_600);
+            assert!(latest >= epoch.saturating_add(4));
+            assert!(s.now >= s.updated && s.now.saturating_sub(s.updated) >= 21_600);
         }
-        if !s.confirmed || !s.tx || s.epoch.is_none() || s.latest.is_none() || s.updated < 0 {
+        if !s.confirmed || !s.tx || s.epoch.is_none() || s.latest.is_none() || s.now < s.updated {
             assert!(!out);
         }
         kani::cover!(out);
+        kani::cover!(out && s.epoch == Some(u64::MAX) && s.latest == Some(u64::MAX));
         kani::cover!(
             !out && s.confirmed && s.tx && s.epoch == Some(u64::MAX) && s.latest == Some(u64::MAX)
         );
+        kani::cover!(
+            !out && s.confirmed
+                && s.tx
+                && s.epoch == Some(u64::MAX)
+                && s.latest == Some(u64::MAX - 1)
+                && s.now.saturating_sub(s.updated) >= 21_600
+        );
+        kani::cover!(out && s.updated < 0);
+        kani::cover!(out && s.updated == i64::MIN && s.now == 0);
         kani::cover!(!out && s.confirmed && s.tx && s.updated < 0);
         kani::cover!(!out && s.confirmed && s.tx && s.now < s.updated);
     }

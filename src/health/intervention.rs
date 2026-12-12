@@ -222,6 +222,25 @@ fn no_observation(status: &str) -> Value {
         "binding_revision":null,"not_before":null,"floor_kind":null})
 }
 
+fn automatic_background_eligible(row: &Value, observation: Option<&Value>) -> bool {
+    if row["settlement_status"] == "settlement_window_closed"
+        || row["settlement_window_closed"] == true
+        || row["automatic_eligible"] == false
+    {
+        return false;
+    }
+    if let Some(obs) = observation
+        && (obs["status"] == "retired"
+            || obs["status"] == "settlement_window_closed"
+            || obs["settlement_window_closed"] == true
+            || obs["automatic_eligible"] == false
+            || obs["polling_retired"] == true)
+    {
+        return false;
+    }
+    true
+}
+
 fn bound_observation(work: &Value) -> Option<&Value> {
     let observed = &work["bound_observation"];
     (matches!(
@@ -441,15 +460,15 @@ fn release_path<'a>(
             }
             continue;
         }
-        // Captured HTTP deadline, not the candidate lane's timeout, determines
-        // whether another lane still has a live dispatch.
         let dispatching = row["state"] == "dispatching"
             && row["http_deadline"]
                 .as_i64()
                 .is_some_and(|deadline| at <= deadline.saturating_add(timing.shutdown as i64));
-        if bound || dispatching {
+        let observation = bound_observation(row);
+        let automatic_bound = bound && automatic_background_eligible(row, observation);
+        if automatic_bound || dispatching {
             automatic += 1;
-            if let Some(observation) = bound_observation(row) {
+            if let Some(observation) = observation {
                 if dependency.is_some_and(missing_remote_evidence)
                     || observation["http_status"] == 404
                 {
@@ -747,10 +766,25 @@ fn lane<'a>(
                 .with("next_observation", no_observation("truncated"));
         }
         let observation = bound_observation(work);
+        if work["settlement_status"] == "settlement_window_closed"
+            || work["settlement_window_closed"] == true
+            || work["automatic_eligible"] == false
+            || observation.is_some_and(|obs| {
+                obs["settlement_window_closed"] == true
+                    || obs["automatic_eligible"] == false
+                    || obs["status"] == "settlement_window_closed"
+            })
+        {
+            return Finding {
+                progress: "idle",
+                status: "none_required",
+                reason: "settlement_window_closed",
+                action: "inspect_operations",
+                next_at: None,
+                detail: json!({}),
+            };
+        }
         let due = observation.and_then(|row| future(&row["not_before"], at));
-        // A bound job the server reports as unknown or expired (404) keeps
-        // polling on the reconciliation schedule, but that polling is not a
-        // probable resolution: the remote side may never have the job again.
         let missing = dependency.is_some_and(missing_remote_evidence)
             || observation.is_some_and(|read| read["http_status"] == 404);
         let finding = Finding::automatic("bound_reconciliation_pending", action, due)
@@ -1410,8 +1444,9 @@ pub(super) fn qualify_operational(report: &mut Value, status: &Value) {
             }
             intervention.extend(fields);
         }
-        let mut count = 0_u64;
-        let mut bound = 0_u64;
+        let mut row_count = 0_u64;
+        let mut row_bound = 0_u64;
+        let mut row_automatic = 0_u64;
         let mut selected = None;
         let mut missing = None;
         for row in status["pending_work"]
@@ -1420,29 +1455,50 @@ pub(super) fn qualify_operational(report: &mut Value, status: &Value) {
             .flatten()
             .filter(|row| row["kind"] == name && row["nonblocking_for_fresh_work"] == true)
         {
-            count += 1;
+            row_count += 1;
             if matches!(row["read_key"]["purpose"].as_str(), Some("job" | "receipt")) {
-                bound += 1;
-                if let (Some(at), Some(observation)) = (observed, bound_observation(row)) {
-                    if observation["status"] != "retired" {
+                row_bound += 1;
+                let observation = bound_observation(row);
+                let eligible = automatic_background_eligible(row, observation);
+                if eligible {
+                    row_automatic += 1;
+                }
+                if let (Some(at), Some(observation)) = (observed, observation) {
+                    if eligible {
                         selected = earlier_observation(selected, observation, at);
                     }
-                    if observation["http_status"] == 404 {
+                    if observation["http_status"] == 404
+                        && row["settlement_status"] != "settlement_window_closed"
+                        && row["settlement_window_closed"] != true
+                        && observation["settlement_window_closed"] != true
+                    {
                         missing = earlier_observation(missing, observation, at);
                     }
                 }
             }
         }
+        let lane_totals = &status["pending_work_totals"]["by_lane"][name];
+        let count = lane_totals["background"].as_u64().unwrap_or(row_count);
+        let bound = lane_totals["bound"].as_u64().unwrap_or(row_bound);
+        let automatic = lane_totals["automatic"].as_u64().unwrap_or(row_automatic);
         report["work"][name]["background_recovery"] = json!({
-            "count":count,"bound_count":bound,"unbound_count":count-bound,
-            "required_for_participation":false,
-            "next_action":if bound > 0 {"await_reconciliation"} else if count > 0 {"inspect_operations"} else {"none"},
-            "next_at":selected.and_then(|row| observed.and_then(|at| future(&row["not_before"], at))),
-            "evidence":"retained_outcomes_not_retry_authority",
+            "count": count,
+            "bound_count": bound,
+            "unbound_count": count.saturating_sub(bound),
+            "required_for_participation": false,
+            "next_action": if automatic > 0 {
+                "await_reconciliation"
+            } else if count > 0 {
+                "inspect_operations"
+            } else {
+                "none"
+            },
+            "next_at": selected.and_then(|row| observed.and_then(|at| future(&row["not_before"], at))),
+            "evidence": "retained_outcomes_not_retry_authority",
         });
         if let Some(observation) = selected {
             report["work"][name]["background_recovery"]["next_observation"] = observation.clone();
-        } else if bound > 0 && status["reads_truncated"] == true {
+        } else if automatic > 0 && status["reads_truncated"] == true {
             report["work"][name]["background_recovery"]["next_observation"] =
                 no_observation("truncated");
         }
