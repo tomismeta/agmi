@@ -121,6 +121,10 @@ expected_theorems = [
     "Agmi.Outcome.registration_floor_saturates",
     "Agmi.Outcome.clean_refusal_reachable",
     "Agmi.Outcome.canonical_expiry_reachable",
+    "Agmi.Outcome.usable_iff_authority",
+    "Agmi.Outcome.terminal_markers_block_pending_refusal_expiry",
+    "Agmi.Outcome.duplicate_flight_nonpending_conflict",
+    "Agmi.Outcome.terminal_rejection_strict",
 ]
 check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected_theorems])
 proc = subprocess.run(
@@ -154,13 +158,15 @@ PY
   fi
 fi
 
-if [[ -n "$PRIOR_BIN" ]]; then
-  echo "==> cargo build --locked --bin agmi"
+CAND_BIN="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/agmi"
+
+echo "==> cargo build --locked --bin agmi"
 cargo +1.96.0 build --locked --bin agmi
 
 echo "==> python3 -B tests/transport_fixture.py"
-python3 -B tests/transport_fixture.py --binary "$CARGO_TARGET_DIR/debug/agmi"
-  CAND_BIN="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/agmi"
+python3 -B tests/transport_fixture.py --binary "$CAND_BIN"
+
+if [[ -n "$PRIOR_BIN" ]]; then
   CAND_SHA256="$(python3 -B -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$CAND_BIN")"
   DRILL_ARGS=(--prior "$PRIOR_BIN" --candidate "$CAND_BIN" --candidate-sha256 "$CAND_SHA256")
   if [[ -n "$PRIOR_SHA256" ]]; then

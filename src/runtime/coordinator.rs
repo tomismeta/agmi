@@ -21,7 +21,7 @@ pub(in crate::runtime) struct EffectInFlight {
     dispatch_sequence: i64,
     pub(in crate::runtime) task: tokio::task::JoinHandle<()>,
     completion: oneshot::Receiver<Result<HostedResponse>>,
-    // Effect-long: only dropped after assembled response/unknown bookkeeping.
+    header_restrictions: crate::protocol::HeaderRestrictionsSlot,
     account_gate: AccountAdmissionGuard,
     lane_gate: crate::store::LaneAdmissionGuard,
 }
@@ -219,7 +219,8 @@ impl HostContext {
             Some(next_sequence as u64),
         )?;
         let deadline = EffectDeadline::seconds(self.config.timeouts(selected_lane).http_seconds)?;
-        let prepared = match ready.intent.prepare(
+        let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
+        let prepared = match ready.intent.prepare_with_header_slot(
             &self.protocol,
             ready
                 .op
@@ -228,6 +229,7 @@ impl HostContext {
                 .context("prepared payload missing")?,
             deadline,
             meta,
+            header_restrictions.clone(),
         ) {
             Ok(prepared) => prepared,
             Err(_) => {
@@ -281,6 +283,7 @@ impl HostContext {
             dispatch_sequence,
             task,
             completion,
+            header_restrictions,
             account_gate,
             lane_gate,
         });
@@ -329,7 +332,15 @@ impl HostContext {
                     Some(hosted.response)
                 }
             }
-            Err(_) => None,
+            Err(_) => {
+                let restrictions = effect.header_restrictions.take();
+                if !restrictions.is_empty()
+                    && let Err(error) = self.store.ingest_restrictions(&restrictions)
+                {
+                    deferred_error = Some(error);
+                }
+                None
+            }
         };
         let mut evidence =
             response_evidence(effect.op.kind, ResponseSource::Submit, response.as_ref());

@@ -23,8 +23,8 @@ mod transport;
 use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use transport::HostedIdentityBody;
 pub(crate) use transport::{
-    EffectDeadline, HostedResponse, ReadDeadline, RequestContext, RequestMeta, RestrictionBasis,
-    RestrictionEvidence, RestrictionScope,
+    EffectDeadline, HeaderRestrictionsSlot, HostedResponse, ReadDeadline, RequestContext,
+    RequestMeta, RestrictionBasis, RestrictionEvidence, RestrictionScope,
 };
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -101,14 +101,21 @@ impl EffectIntent {
             Self::Mine(_) => Endpoint::Mine,
         }
     }
-    pub(crate) fn prepare(
+    pub(crate) fn prepare_with_header_slot(
         &self,
         protocol: &Protocol,
         payload: &Value,
         deadline: EffectDeadline,
         meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
-        protocol.prepare_submission(self.lane(), payload, deadline, meta)
+        protocol.prepare_submission_with_slot(
+            self.lane(),
+            payload,
+            deadline,
+            meta,
+            Some(header_slot),
+        )
     }
 }
 const HALT_MIDDLEWARE_ERROR: &str = "endpoint temporarily halted — API hardening in progress";
@@ -431,6 +438,30 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
     ) -> Result<HostedResponse> {
+        self.get_with_slot(endpoint, parameter, deadline, meta, None)
+            .await
+    }
+
+    pub(crate) async fn get_with_header_slot(
+        &self,
+        endpoint: Endpoint,
+        parameter: Option<&str>,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
+    ) -> Result<HostedResponse> {
+        self.get_with_slot(endpoint, parameter, deadline, meta, Some(header_slot))
+            .await
+    }
+
+    async fn get_with_slot(
+        &self,
+        endpoint: Endpoint,
+        parameter: Option<&str>,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: Option<HeaderRestrictionsSlot>,
+    ) -> Result<HostedResponse> {
         ensure!(
             !endpoint.is_effect(),
             "effect endpoint is not a read permission"
@@ -444,17 +475,49 @@ impl Protocol {
                 "read endpoint belongs to a different account"
             );
         }
-        self.request_query(endpoint, parameter, None, None, deadline.0, meta)?
-            .await
+        self.request_query(
+            endpoint,
+            parameter,
+            None,
+            None,
+            deadline.0,
+            meta,
+            header_slot,
+        )?
+        .await
     }
-    /// Pagination is a typed read permission, independent of configured paths.
-    /// moving views, not snapshots; aggregation and coverage belong to the owner.
+
+    #[cfg(test)]
     pub(crate) async fn assignment_page(
         &self,
         offset: u64,
         limit: u64,
         deadline: ReadDeadline,
         meta: RequestMeta,
+    ) -> Result<HostedResponse> {
+        self.assignment_page_with_slot(offset, limit, deadline, meta, None)
+            .await
+    }
+
+    pub(crate) async fn assignment_page_with_header_slot(
+        &self,
+        offset: u64,
+        limit: u64,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
+    ) -> Result<HostedResponse> {
+        self.assignment_page_with_slot(offset, limit, deadline, meta, Some(header_slot))
+            .await
+    }
+
+    async fn assignment_page_with_slot(
+        &self,
+        offset: u64,
+        limit: u64,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: Option<HeaderRestrictionsSlot>,
     ) -> Result<HostedResponse> {
         ensure!((1..=100).contains(&limit), "invalid inventory page bounds");
         self.request_query(
@@ -464,16 +527,29 @@ impl Protocol {
             Some((offset, limit)),
             deadline.0,
             meta,
+            header_slot,
         )?
         .await
     }
-    /// Validate synchronously before the caller journals a possible network effect.
+
+    #[cfg(test)]
     fn prepare_submission(
         &self,
         kind: LaneId,
         payload: &Value,
         deadline: EffectDeadline,
         meta: RequestMeta,
+    ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
+        self.prepare_submission_with_slot(kind, payload, deadline, meta, None)
+    }
+
+    fn prepare_submission_with_slot(
+        &self,
+        kind: LaneId,
+        payload: &Value,
+        deadline: EffectDeadline,
+        meta: RequestMeta,
+        header_slot: Option<HeaderRestrictionsSlot>,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
         ensure!(
             self.key.is_some() && !self.address.is_empty(),
@@ -494,8 +570,10 @@ impl Protocol {
         } else {
             Some(payload)
         };
-        self.request_query(endpoint, None, body, None, deadline.0, meta)
+        self.request_query(endpoint, None, body, None, deadline.0, meta, header_slot)
     }
+
+    #[allow(clippy::too_many_arguments)]
     fn request_query(
         &self,
         endpoint: Endpoint,
@@ -504,6 +582,7 @@ impl Protocol {
         page: Option<(u64, u64)>,
         deadline: Duration,
         meta: RequestMeta,
+        header_slot: Option<HeaderRestrictionsSlot>,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
         let mut url = self
             .api
@@ -518,7 +597,6 @@ impl Protocol {
             "hosted request URL refused"
         );
         let context = RequestContext::capture(self, endpoint, parameter, meta);
-        // The complete request timeout also bounds connect and effectful GET mine.
         let mut request = self
             .client
             .request(endpoint.method(), url)
@@ -545,6 +623,7 @@ impl Protocol {
             context,
             deadline,
             retryable_stale_pool,
+            header_slot,
         ))
     }
 
@@ -590,10 +669,10 @@ impl Protocol {
         context: RequestContext,
         deadline: Duration,
         retryable_stale_pool: bool,
+        header_slot: Option<HeaderRestrictionsSlot>,
     ) -> Result<HostedResponse> {
         let started = std::time::Instant::now();
         let retry_request = retryable_stale_pool.then(|| request.try_clone()).flatten();
-        // Never propagate reqwest errors: they can contain a bearer job URL.
         let mut response = match client.execute(request).await {
             Ok(response) => response,
             Err(error)
@@ -614,13 +693,20 @@ impl Protocol {
         let status = response.status().as_u16();
         let observed_at = context.monotonic_observed_at();
         let (header_delay, _) = parse_retry_after_headers_at(response.headers(), SystemTime::now());
-        // Retain status/backoff even when an upstream error page is empty, broken,
-        // oversized or interrupted. A null body cannot establish a write outcome.
+        if let Some(slot) = &header_slot {
+            slot.record(transport::header_restrictions(
+                &context,
+                status,
+                header_delay,
+                observed_at,
+            ));
+        }
         let assembled = |response| {
             let completed_at = context.monotonic_completed_at();
             HostedResponse {
                 context: context.clone(),
                 response,
+                header_retry_after_seconds: header_delay,
                 observed_at,
                 completed_at,
             }
@@ -709,8 +795,6 @@ pub(crate) struct DecodeOptions<'a> {
 pub(crate) struct UniqueJson {
     pub value: Value,
     pub duplicate_key: bool,
-    pub credential_echo: bool,
-    pub expiry_disputed: bool,
     pub retry_after_seconds: Option<u64>,
     pub retry_after_invalid: bool,
 }
@@ -722,10 +806,10 @@ pub(crate) enum UniqueJsonError {
     NonObject,
 }
 
-pub(crate) fn decode_unique_raw(
+fn decode_raw_parts(
     bytes: &[u8],
     options: DecodeOptions<'_>,
-) -> Result<UniqueJson, ReadFailure> {
+) -> Result<(HostedBody, bool), ReadFailure> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let decoder = HostedBodyDecoder {
         credential: options.credential,
@@ -735,12 +819,21 @@ pub(crate) fn decode_unique_raw(
     };
     let decoded = de::DeserializeSeed::deserialize(decoder, &mut json)
         .map_err(|_| ReadFailure::InvalidJson)?;
-    json.end().map_err(|_| ReadFailure::InvalidJson)?;
+    let trailing = json.end().is_err();
+    Ok((decoded, trailing))
+}
+
+pub(crate) fn decode_unique_raw(
+    bytes: &[u8],
+    options: DecodeOptions<'_>,
+) -> Result<UniqueJson, ReadFailure> {
+    let (decoded, trailing) = decode_raw_parts(bytes, options)?;
+    if trailing {
+        return Err(ReadFailure::InvalidJson);
+    }
     Ok(UniqueJson {
         value: decoded.body,
         duplicate_key: decoded.duplicate_key,
-        credential_echo: decoded.credential_echo,
-        expiry_disputed: decoded.expiry.disputed(),
         retry_after_seconds: decoded.retry_after_seconds,
         retry_after_invalid: decoded.retry_after_invalid,
     })
@@ -774,7 +867,7 @@ fn decode_hosted_body(
     let bound_job_expiry = endpoint == Endpoint::Job
         && status == 408
         && matches!(owner, Some(LaneId::Answer | LaneId::Judge));
-    let decoded = decode_unique_raw(
+    let (decoded, trailing) = decode_raw_parts(
         bytes,
         DecodeOptions {
             credential,
@@ -782,15 +875,14 @@ fn decode_hosted_body(
             track_delay: true,
         },
     )?;
-    if decoded.credential_echo {
-        return Err(ReadFailure::CredentialEchoRedacted);
-    }
-    let body = if decoded.expiry_disputed {
+    let body = if decoded.expiry.disputed() {
         DecodedBody::Discarded(ReadFailure::BoundJobExpiryConflict)
-    } else if decoded.duplicate_key {
+    } else if decoded.credential_echo {
+        DecodedBody::Discarded(ReadFailure::CredentialEchoRedacted)
+    } else if trailing || decoded.duplicate_key {
         DecodedBody::Discarded(ReadFailure::InvalidJson)
     } else {
-        DecodedBody::Value(decoded.value)
+        DecodedBody::Value(decoded.body)
     };
     Ok((body, decoded.retry_after_seconds))
 }
@@ -1340,7 +1432,14 @@ impl ExpiryEvidence {
                 self.opposition |= value != "expired";
             }
             "status" => self.opposition |= value != "expired",
-            "queued" | "accepted" | "ok" | "success" | "processed" => {
+            "queued"
+            | "accepted"
+            | "ok"
+            | "success"
+            | "processed"
+            | "halted"
+            | "checkpoint_covered"
+            | "valid_in_open_window" => {
                 self.opposition |= value != false;
             }
             _ => {}
@@ -1400,10 +1499,10 @@ pub(crate) fn map_flag(body: &Value, key: &str) -> crate::decision::outcome::Fla
     }
 }
 
-fn nested_error_object_opposition(
-    object: &serde_json::Map<String, Value>,
+fn nested_error_object_opposition<'a>(
+    object: &'a serde_json::Map<String, Value>,
     bound_expiry: bool,
-    top_code: Option<&str>,
+    effective_code: &mut Option<&'a str>,
 ) -> bool {
     for (key, value) in object {
         match key.as_str() {
@@ -1411,7 +1510,7 @@ fn nested_error_object_opposition(
                 if nested_error_object_opposition(
                     value.as_object().unwrap(),
                     bound_expiry,
-                    top_code,
+                    effective_code,
                 ) {
                     return true;
                 }
@@ -1420,8 +1519,13 @@ fn nested_error_object_opposition(
                 let Some(text) = value.as_str() else {
                     return true;
                 };
-                if text == "duplicate_in_flight" || top_code.is_some_and(|outer| text != outer) {
+                if text == "duplicate_in_flight" {
                     return true;
+                }
+                match *effective_code {
+                    Some(seen) if seen != text => return true,
+                    Some(_) => {}
+                    None => *effective_code = Some(text),
                 }
             }
             "job_id" | "id" | "challenge_txid" | "txid" | "next_nonce" | "attested" | "address"
@@ -1459,10 +1563,39 @@ fn nested_error_object_opposition(
 }
 
 pub(crate) fn nested_error_opposition(body: &Value, bound_expiry: bool) -> bool {
-    let top_code = body.get("code").and_then(Value::as_str);
+    let mut effective_code = body.get("code").and_then(Value::as_str);
     body.get("error")
         .and_then(Value::as_object)
-        .is_some_and(|object| nested_error_object_opposition(object, bound_expiry, top_code))
+        .is_some_and(|object| {
+            nested_error_object_opposition(object, bound_expiry, &mut effective_code)
+        })
+}
+
+fn nested_error_code_conflict<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    effective_code: &mut Option<&'a str>,
+) -> bool {
+    for (key, value) in object {
+        match key.as_str() {
+            "error" if value.is_object() => {
+                if nested_error_code_conflict(value.as_object().unwrap(), effective_code) {
+                    return true;
+                }
+            }
+            "error" | "code" => {
+                let Some(text) = value.as_str() else {
+                    return true;
+                };
+                match *effective_code {
+                    Some(seen) if seen != text => return true,
+                    Some(_) => {}
+                    None => *effective_code = Some(text),
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn map_state(body: &Value) -> crate::decision::outcome::State {
@@ -1511,7 +1644,12 @@ fn map_code_and_error(body: &Value) -> (crate::decision::outcome::Code, bool, bo
     let dual_conflict = explicit_code
         .zip(explicit_error)
         .is_some_and(|(c, e)| c != e);
-    if code_malformed || error_malformed || dual_conflict {
+    let nested_conflict = explicit_code.is_none()
+        && raw_error.and_then(Value::as_object).is_some_and(|object| {
+            let mut effective_code = None;
+            nested_error_code_conflict(object, &mut effective_code)
+        });
+    if code_malformed || error_malformed || dual_conflict || nested_conflict {
         return (Code::Conflict, has_error, dual_conflict);
     }
     let code = match explicit_code.or(explicit_error) {

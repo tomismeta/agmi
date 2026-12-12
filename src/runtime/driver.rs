@@ -604,6 +604,10 @@ impl HostAccess {
         }
         record(self.collect_identity());
         if let Some(read) = self.identity.take() {
+            let restrictions = read.flight.take_header_restrictions();
+            if !restrictions.is_empty() {
+                record(self.store.ingest_restrictions(&restrictions));
+            }
             record(self.store.cancel_read(&read.flight.key));
         }
         self.permit = None;

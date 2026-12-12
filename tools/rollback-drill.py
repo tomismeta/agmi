@@ -182,7 +182,7 @@ def check_disposable_account(allow_rehearsal: bool):
 
 def run_json(binary: str, args: list[str], expect_ok=None):
     res = subprocess.run([binary, "--json"] + args, capture_output=True, text=True)
-    out = res.stdout.strip()
+    out = res.stdout.strip() or (res.stderr.strip() if res.returncode != 0 else "")
     if not out:
         raise AssertionError(
             f"{binary} {args} produced empty stdout; rc={res.returncode} stderr={res.stderr}"
@@ -280,7 +280,7 @@ def main():
             code = (untouched_chk.get("error") or {}).get("code")
             check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
-            f"PASS [1a/10]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
+            f"PASS [1a/11]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
         )
 
@@ -301,7 +301,7 @@ def main():
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
-        print(f"PASS [1b/10]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
+        print(f"PASS [1b/11]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
@@ -354,7 +354,7 @@ def main():
         check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
         check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
         check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
-        print(f"PASS [2/10]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
+        print(f"PASS [2/11]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
         check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
@@ -366,24 +366,31 @@ def main():
         check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
         check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
-        print(f"PASS [3/10]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
+        print(f"PASS [3/11]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
         check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
-        print(f"PASS [4/10]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
+        print(f"PASS [4/11]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
         addr_live = "poa1" + ("1" * 32)
         lock = threading.Lock()
         phase = {"name": "cand", "epoch": 201}
+        def blank_hits():
+            return {"conflict": 0, "expiry": 0, "challenge": 0, "identity": 0, "authenticated": 0, "submit": 0}
+
         hits = {
-            "cand": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
-            "cand_compat": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
-            "prior_disputed": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
-            "prior_no_pause_compat": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
-            "prior_undisputed": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
-            "prior_slash_floor": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
+            "cand": blank_hits(),
+            "cand_compat": blank_hits(),
+            "prior_disputed": blank_hits(),
+            "prior_no_pause_compat": blank_hits(),
+            "prior_undisputed": blank_hits(),
+            "prior_no_floor_control": blank_hits(),
+            "prior_sealed_before_commit": blank_hits(),
+            "prior_sealed_after_commit": blank_hits(),
+            "prior_writer_open_before_commit": blank_hits(),
+            "prior_slash_floor": blank_hits(),
         }
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -399,10 +406,29 @@ def main():
                 self.wfile.write(body)
 
             def do_GET(self):
+                lower_hdrs = {k.lower(): v for k, v in self.headers.items()}
+                is_identity = (
+                    "/api/hosted/me" in self.path
+                    or "/identity" in self.path
+                    or "/whoami" in self.path
+                    or "/account" in self.path
+                )
+                is_auth = (
+                    is_identity
+                    or "/api/hosted/" in self.path
+                    or "/challenge" in self.path
+                    or "/assignments" in self.path
+                    or "x-api-key" in lower_hdrs
+                    or "authorization" in lower_hdrs
+                )
                 with lock:
                     p = phase["name"]
                     ep = phase["epoch"]
-                if "/identity" in self.path or "/whoami" in self.path or "/account" in self.path:
+                    if is_auth:
+                        hits[p]["authenticated"] += 1
+                    if is_identity:
+                        hits[p]["identity"] += 1
+                if is_identity:
                     self.send_json(200, {"address": addr_live, "chain_id": chain_live})
                 elif "/api/job/job-disputed-201" in self.path:
                     with lock:
@@ -437,6 +463,7 @@ def main():
             def do_POST(self):
                 with lock:
                     hits[phase["name"]]["submit"] += 1
+                    hits[phase["name"]]["authenticated"] += 1
                 self.send_json(500, {"error": "unexpected_submit"})
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -570,7 +597,7 @@ mode = "off"
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
             check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
-            print(f"PASS [5/10]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
+            print(f"PASS [5/11]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET next_at=? WHERE id=20", (int(time.time()) + 3600,))
@@ -655,7 +682,7 @@ mode = "off"
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
             check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
-            print(f"PASS [6/10]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
+            print(f"PASS [6/11]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 22)")
@@ -715,7 +742,7 @@ mode = "off"
             con.close()
             check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
             check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
-            print(f"PASS [7/10]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
+            print(f"PASS [7/11]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -928,7 +955,7 @@ mode = "off"
                 run_complete_epoch(301, "equal_grade_22", cand, prior, c_lbl, p_lbl, 2)
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
                 print(
-                    f"PASS [8/10]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
+                    f"PASS [8/11]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
                 )
 
                 def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False):
@@ -1061,7 +1088,7 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/10]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
+                    f"PASS [9/11]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
@@ -1072,8 +1099,155 @@ mode = "off"
             slash_origin = f"{bare_origin}/"
             foreign_slash_origin = f"http://127.0.0.1:{port + 1}/"
             floor_deadline = int(time.time()) + 180
+
+            def run_prior_until_ready_and_hold(phase_name: str, epoch_num: int, hold_seconds: float):
+                con = sqlite3.connect(live_db)
+                prev_auth = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+                prev_inst = con.execute("SELECT runtime_instance FROM runtime_state WHERE singleton=1").fetchone()
+                con.close()
+                prev_auth_epoch = prev_auth[0] if prev_auth else 0
+                prev_instance = prev_inst[0] if prev_inst else None
+                start_ts = int(time.time())
+                with lock:
+                    phase["name"] = phase_name
+                    phase["epoch"] = epoch_num
+                proc = subprocess.Popen(
+                    [prior, "--config", str(live_cfg), "run"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    def check_ready():
+                        con = sqlite3.connect(live_db)
+                        ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+                        rs = con.execute(
+                            "SELECT runtime_instance, observed_at, controller_stopped FROM runtime_state WHERE singleton=1"
+                        ).fetchone()
+                        con.close()
+                        return bool(
+                            ra
+                            and ra[0] > prev_auth_epoch
+                            and rs
+                            and rs[0]
+                            and rs[0] != prev_instance
+                            and rs[1] >= start_ts
+                            and rs[2] == 0
+                        )
+                    wait_until(check_ready, 10.0, proc, f"{p_lbl} {phase_name} ready", 0.1)
+                    time.sleep(hold_seconds)
+                finally:
+                    stop_clean(proc, f"{p_lbl} {phase_name} writer")
+
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 21, 22)")
+            con.execute("DELETE FROM request_restrictions")
+            con.execute("DELETE FROM read_state")
+            con.execute("UPDATE schedule SET next_at=0")
+            con.commit()
+            con.close()
+
+            with lock:
+                phase["name"] = "prior_no_floor_control"
+                phase["epoch"] = 204
+            pp_ctrl = subprocess.Popen(
+                [prior, "--config", str(live_cfg), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                wait_until(
+                    lambda: hits["prior_no_floor_control"]["authenticated"] >= 1,
+                    12.0,
+                    pp_ctrl,
+                    f"{p_lbl} positive no-floor control",
+                    0.1,
+                )
+            finally:
+                stop_clean(pp_ctrl, f"{p_lbl} positive no-floor control")
+            check(
+                hits["prior_no_floor_control"]["authenticated"] >= 1
+                and (
+                    hits["prior_no_floor_control"]["identity"] >= 1
+                    or hits["prior_no_floor_control"]["challenge"] >= 1
+                ),
+                f"positive no-floor control did not hit authenticated endpoints: {hits['prior_no_floor_control']}",
+            )
+
+            con = sqlite3.connect(live_db)
+            con.execute("DELETE FROM request_restrictions")
+            con.execute("DELETE FROM read_state")
+            con.execute("UPDATE schedule SET next_at=0")
+            con.execute(
+                """CREATE TABLE IF NOT EXISTS capability_migration (
+                       singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                       phase TEXT NOT NULL,
+                       token TEXT NOT NULL,
+                       sealed TEXT NOT NULL
+                   )"""
+            )
+            con.execute("DELETE FROM capability_migration")
+            seal_tok = f"agmi.atomic-migration.v1:{'a' * 64}"
+            con.execute(
+                "INSERT INTO capability_migration(singleton, phase, token, sealed) VALUES (1, 'journal_ready', ?, '{}')",
+                (seal_tok,),
+            )
+            con.execute(
+                """INSERT INTO request_restrictions(
+                       authority, origin, scope, target, basis, not_before, observed_at,
+                       request_id, source, read_class, effect_class, server_minimum_seconds, policy
+                   ) VALUES (?, ?, 'account_authenticated', '*', 'retained_legacy_floor', ?, 0, 'challenge', 'challenge', 1, 1, NULL, 'agmi.atomic-migration.v1')""",
+                (live_authority, slash_origin, floor_deadline),
+            )
+            con.commit()
+            con.close()
+
+            with lock:
+                phase["name"] = "prior_sealed_before_commit"
+                phase["epoch"] = 205
+            pre_seal_res = subprocess.run(
+                [prior, "--config", str(live_cfg), "run"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            check(
+                pre_seal_res.returncode != 0,
+                f"{p_lbl} opened incomplete sealed migration! rc={pre_seal_res.returncode}",
+            )
+            check(
+                hits["prior_sealed_before_commit"]["authenticated"] == 0,
+                f"{p_lbl} sent authenticated requests before sealed commit: {hits['prior_sealed_before_commit']}",
+            )
+
+            con = sqlite3.connect(live_db)
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(
+                """INSERT INTO request_restrictions(
+                       authority, origin, scope, target, basis, not_before, observed_at,
+                       request_id, source, read_class, effect_class, server_minimum_seconds, policy
+                   )
+                   SELECT authority, ?, scope, target, basis, not_before, observed_at,
+                          request_id, source, read_class, effect_class, server_minimum_seconds, policy
+                   FROM request_restrictions WHERE authority=? AND origin=?""",
+                (bare_origin, live_authority, slash_origin),
+            )
+            con.execute(
+                "UPDATE capability_migration SET phase='complete' WHERE singleton=1 AND token=?",
+                (seal_tok,),
+            )
+            con.commit()
+            con.close()
+
+            run_prior_until_ready_and_hold("prior_sealed_after_commit", 205, 2.0)
+            check(
+                hits["prior_sealed_after_commit"]["authenticated"] == 0,
+                f"{p_lbl} bypassed sealed-completion bare floor! hits={hits['prior_sealed_after_commit']}",
+            )
+
+            con = sqlite3.connect(live_db)
+            con.execute("DROP TABLE capability_migration")
             con.execute("DELETE FROM request_restrictions")
             con.execute("DELETE FROM read_state")
             con.execute("UPDATE schedule SET next_at=0")
@@ -1091,6 +1265,45 @@ mode = "off"
                    ) VALUES (?, ?, 'account_authenticated', '*', 'retained_legacy_floor', ?, 0, 'other', 'other', 1, 1, NULL, 'agmi.atomic-migration.v1')""",
                 (live_authority, foreign_slash_origin, floor_deadline + 600),
             )
+            con.commit()
+            con.close()
+
+            run_json(cand, ["--config", str(live_cfg), "reads"], expect_ok=True)
+            con = sqlite3.connect(live_db)
+            bare_before_wo = con.execute(
+                "SELECT COUNT(*) FROM request_restrictions WHERE authority=? AND origin=?",
+                (live_authority, bare_origin),
+            ).fetchone()[0]
+            con.close()
+            check(bare_before_wo == 0, f"read-only cand reads mutated bare origin rows: {bare_before_wo}")
+
+            with lock:
+                phase["name"] = "prior_writer_open_before_commit"
+                phase["epoch"] = 205
+            pp_pre_wo = subprocess.Popen(
+                [prior, "--config", str(live_cfg), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                wait_until(
+                    lambda: hits["prior_writer_open_before_commit"]["authenticated"] >= 1,
+                    12.0,
+                    pp_pre_wo,
+                    f"{p_lbl} pre-writer-open slash-only control",
+                    0.1,
+                )
+            finally:
+                stop_clean(pp_pre_wo, f"{p_lbl} pre-writer-open slash-only control")
+            check(
+                hits["prior_writer_open_before_commit"]["authenticated"] >= 1,
+                f"expected pre-writer-open slash-only bypass before cand materialization: {hits['prior_writer_open_before_commit']}",
+            )
+
+            con = sqlite3.connect(live_db)
+            con.execute("DELETE FROM read_state")
+            con.execute("UPDATE schedule SET next_at=0")
             con.commit()
             con.close()
 
@@ -1116,8 +1329,6 @@ mode = "off"
                    WHERE authority=? AND origin=?""",
                 (live_authority, f"http://127.0.0.1:{port + 1}"),
             ).fetchone()[0]
-            prev_auth_floor = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
-            prev_inst_floor = con.execute("SELECT runtime_instance FROM runtime_state WHERE singleton=1").fetchone()
             con.close()
 
             check(
@@ -1130,43 +1341,181 @@ mode = "off"
             reads_prior = run_json(prior, ["--config", str(live_cfg), "reads"], expect_ok=True)
             check(reads_prior["ok"] is True, f"prior reads failed: {reads_prior}")
 
-            prev_auth_epoch_floor = prev_auth_floor[0] if prev_auth_floor else 0
-            prev_instance_floor = prev_inst_floor[0] if prev_inst_floor else None
-            floor_start_ts = int(time.time())
-            with lock:
-                phase["name"] = "prior_slash_floor"
-                phase["epoch"] = 205
-            pp_floor = subprocess.Popen([prior, "--config", str(live_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                def check_prior_floor_ready():
-                    con = sqlite3.connect(live_db)
-                    ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
-                    rs = con.execute("SELECT runtime_instance, observed_at, controller_stopped FROM runtime_state WHERE singleton=1").fetchone()
-                    con.close()
-                    return bool(
-                        ra
-                        and ra[0] > prev_auth_epoch_floor
-                        and rs
-                        and rs[0]
-                        and rs[0] != prev_instance_floor
-                        and rs[1] >= floor_start_ts
-                        and rs[2] == 0
-                    )
-                wait_until(check_prior_floor_ready, 10.0, pp_floor, f"{p_lbl} slash-floor writer ready", 0.1)
-                time.sleep(2.0)
-            finally:
-                stop_clean(pp_floor, f"{p_lbl} slash-floor writer")
-
+            run_prior_until_ready_and_hold("prior_slash_floor", 205, 2.0)
             check(
-                hits["prior_slash_floor"]["challenge"] == 0 and hits["prior_slash_floor"]["submit"] == 0,
+                hits["prior_slash_floor"]["authenticated"] == 0
+                and hits["prior_slash_floor"]["identity"] == 0
+                and hits["prior_slash_floor"]["challenge"] == 0
+                and hits["prior_slash_floor"]["submit"] == 0,
                 f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
             )
             print(
-                f"PASS [10/10]: {p_lbl} honored materialized bare origin restriction from legacy slash key "
-                f"(challenge=0, submit=0, slash_preserved=1)"
+                f"PASS [10/11]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
+                f"sealed before/after commit auth=0/0, writer-open before/after commit auth="
+                f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
         finally:
             srv.shutdown()
+
+        reg_lock = threading.Lock()
+        reg_hits = {"challenge": 0, "register": 0}
+        dup_ok_body = b'{"ok":true,"ok":false,"retry_after_seconds":0}'
+
+        class RegHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *a):
+                pass
+
+            def do_GET(self):
+                with reg_lock:
+                    reg_hits["challenge"] += 1
+                payload = json.dumps({
+                    "challenge": "rollback-drill-pow",
+                    "bits": 0,
+                    "expires_ts": int(time.time()) + 600,
+                    "algo": "fixture-sha256-bits",
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                with reg_lock:
+                    reg_hits["register"] += 1
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(dup_ok_body)))
+                self.end_headers()
+                self.wfile.write(dup_ok_body)
+
+        reg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RegHandler)
+        reg_port = reg_srv.server_address[1]
+        threading.Thread(target=reg_srv.serve_forever, daemon=True).start()
+        try:
+            reg_chain = f"reg-hold-{run_tag}"
+            reg_url = f"http://127.0.0.1:{reg_port}"
+
+            reg_dir = root / "reg_hold"
+            reg_dir.mkdir(mode=0o700)
+            reg_cfg = reg_dir / "config.toml"
+            prior_create_1 = run_json(
+                prior,
+                [
+                    "--config", str(reg_cfg), "identity", "create",
+                    "--label", "rollback-drill",
+                    "--chain", reg_chain,
+                    "--base-url", reg_url,
+                    "--expected-pow-algo", "fixture-sha256-bits",
+                    "--confirm",
+                ],
+                expect_ok=True,
+            )
+            check(
+                prior_create_1["data"]["stage"] == "rejected",
+                f"{p_lbl} did not classify duplicate-ok 429 as rejected: {prior_create_1}",
+            )
+            cap1_path = reg_dir / "registration-000001.capture.json"
+            check(cap1_path.is_file(), "predecessor canonical capture missing")
+            cap1_bytes = cap1_path.read_bytes()
+
+            with reg_lock:
+                reg_hits["challenge"] = 0
+                reg_hits["register"] = 0
+
+            cand_reg_status = run_json(cand, ["--config", str(reg_cfg), "identity", "status"], expect_ok=True)
+            check(cand_reg_status["data"]["stage"] == "outcome_unknown", f"cand status: {cand_reg_status}")
+            check(cand_reg_status["data"]["retry_allowed"] is False, f"cand retry_allowed: {cand_reg_status}")
+            check(cand_reg_status["data"]["rollback_hold"] is True, f"cand rollback_hold missing: {cand_reg_status}")
+            check(
+                cand_reg_status["data"]["rollback_hold_reason"] == "ambiguous_canonical_registration_capture",
+                f"cand rollback_hold_reason: {cand_reg_status}",
+            )
+
+            cand_resume = run_json(
+                cand,
+                ["--config", str(reg_cfg), "identity", "resume", "--confirm"],
+                expect_ok=False,
+            )
+            check(
+                cand_resume["error"]["code"] == "registration_rollback_hold"
+                and cand_resume["error"]["details"].get("rollback_hold") is True,
+                f"cand resume hold error: {cand_resume}",
+            )
+
+            cand_retry = run_json(
+                cand,
+                [
+                    "--config", str(reg_cfg), "identity", "create",
+                    "--label", "rollback-drill",
+                    "--chain", reg_chain,
+                    "--base-url", reg_url,
+                    "--expected-pow-algo", "fixture-sha256-bits",
+                    "--confirm",
+                    "--retry-rejected",
+                ],
+                expect_ok=False,
+            )
+            check(
+                cand_retry["error"]["code"] == "registration_rollback_hold"
+                and cand_retry["error"]["details"].get("rollback_hold") is True,
+                f"cand retry hold error: {cand_retry}",
+            )
+            check(
+                reg_hits["challenge"] == 0 and reg_hits["register"] == 0,
+                f"cand contacted network under rollback hold: {reg_hits}",
+            )
+            check(cap1_path.read_bytes() == cap1_bytes, "cand mutated canonical predecessor capture bytes")
+            check(not (reg_dir / "registration-000002.intent.json").exists(), "cand created attempt 2 intent")
+
+            reg_prior_dir = root / "reg_prior_isolated"
+            reg_prior_dir.mkdir(mode=0o700)
+            reg_prior_cfg = reg_prior_dir / "config.toml"
+            run_json(
+                prior,
+                [
+                    "--config", str(reg_prior_cfg), "identity", "create",
+                    "--label", "rollback-drill",
+                    "--chain", reg_chain,
+                    "--base-url", reg_url,
+                    "--expected-pow-algo", "fixture-sha256-bits",
+                    "--confirm",
+                ],
+                expect_ok=True,
+            )
+            prior_iso_status = run_json(prior, ["--config", str(reg_prior_cfg), "identity", "status"], expect_ok=True)
+            check(
+                prior_iso_status["data"]["stage"] == "rejected"
+                and prior_iso_status["data"]["retry_allowed"] is True,
+                f"isolated prior status unexpected: {prior_iso_status}",
+            )
+            with reg_lock:
+                reg_hits["challenge"] = 0
+                reg_hits["register"] = 0
+            prior_retry = run_json(
+                prior,
+                [
+                    "--config", str(reg_prior_cfg), "identity", "create",
+                    "--label", "rollback-drill",
+                    "--chain", reg_chain,
+                    "--base-url", reg_url,
+                    "--expected-pow-algo", "fixture-sha256-bits",
+                    "--confirm",
+                    "--retry-rejected",
+                ],
+                expect_ok=True,
+            )
+            check(
+                prior_retry["data"]["attempt"] == 2 and reg_hits["register"] == 1,
+                f"isolated prior retry did not prove downgrade hazard: res={prior_retry} hits={reg_hits}",
+            )
+            print(
+                f"PASS [11/11]: {c_lbl} surfaced & enforced rollback_hold on predecessor duplicate-ok canonical capture "
+                f"(bytes unchanged, 0 network hits), while isolated {p_lbl} proved last-key-wins retry hazard (attempt=2)"
+            )
+        finally:
+            reg_srv.shutdown()
 
 
 if __name__ == "__main__":

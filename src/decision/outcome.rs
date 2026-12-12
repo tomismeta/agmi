@@ -224,6 +224,8 @@ fn pending_common(f: &Facts) -> bool {
         && matches!(f.queued, Flag::Absent | Flag::Yes)
         && matches!(f.processed, Flag::Absent | Flag::No)
         && matches!(f.halted, Flag::Absent | Flag::No)
+        && matches!(f.checkpoint, Flag::Absent | Flag::No)
+        && matches!(f.window, Flag::Absent | Flag::No)
 }
 
 fn pending_job_compatible(f: &Facts) -> bool {
@@ -267,6 +269,8 @@ fn expiry_opposes(f: &Facts) -> bool {
         || !matches!(f.accepted, Flag::Absent | Flag::No)
         || !matches!(f.queued, Flag::Absent | Flag::No)
         || !matches!(f.processed, Flag::Absent | Flag::No)
+        || !matches!(f.checkpoint, Flag::Absent | Flag::No)
+        || !matches!(f.window, Flag::Absent | Flag::No)
         || f.halted == Flag::Yes
         || f.nonce.is_some()
         || f.nonce_bad
@@ -284,6 +288,8 @@ fn clean_refusal_body(f: &Facts) -> bool {
         && matches!(f.accepted, Flag::Absent | Flag::No)
         && matches!(f.queued, Flag::Absent | Flag::No)
         && matches!(f.processed, Flag::Absent | Flag::No)
+        && matches!(f.checkpoint, Flag::Absent | Flag::No)
+        && matches!(f.window, Flag::Absent | Flag::No)
         && !any_flag_invalid(f)
         && !f.nested_opposition
         && f.nonce.is_none()
@@ -327,26 +333,36 @@ fn decide_receipt(f: &Facts) -> (Decision, bool) {
         || any_flag_invalid(f)
         || f.ok == Flag::No
         || f.success == Flag::No
+        || f.accepted == Flag::No
+        || f.processed == Flag::No
+        || f.queued == Flag::Yes
         || f.halted == Flag::Yes
+        || !matches!(f.state, State::Absent | State::Done)
     {
         return (Decision::Conflict, false);
     }
     let positive_nonce = f.nonce.is_some_and(|n| n > 0);
     if !positive_nonce {
-        return (Decision::Unknown, true);
+        return (Decision::Unknown, false);
     }
     match f.status {
-        Status::Rejected => (Decision::ReceiptRejected, true),
+        Status::Rejected => {
+            if f.checkpoint == Flag::Yes || f.window == Flag::Yes {
+                (Decision::Conflict, false)
+            } else {
+                (Decision::ReceiptRejected, true)
+            }
+        }
         Status::Included => {
             if f.checkpoint == Flag::Yes {
                 (Decision::ReceiptFinal, true)
             } else if f.window == Flag::Yes {
                 (Decision::ReceiptOpen, true)
             } else {
-                (Decision::Unknown, true)
+                (Decision::Unknown, false)
             }
         }
-        _ => (Decision::Unknown, true),
+        _ => (Decision::Unknown, false),
     }
 }
 
@@ -372,15 +388,20 @@ fn decide_registration(f: &Facts, min: Option<u64>) -> (Decision, bool) {
     if f.credential_fields {
         return (Decision::Conflict, false);
     }
-    if f.bad_delay {
-        return (Decision::Unknown, false);
-    }
     if !matches!(f.ok, Flag::Absent | Flag::No)
         || !matches!(f.success, Flag::Absent | Flag::No)
         || !matches!(f.accepted, Flag::Absent | Flag::No)
         || !matches!(f.queued, Flag::Absent | Flag::No)
         || !matches!(f.processed, Flag::Absent | Flag::No)
+        || !matches!(f.checkpoint, Flag::Absent | Flag::No)
+        || !matches!(f.window, Flag::Absent | Flag::No)
         || f.halted == Flag::Yes
+        || f.state != State::Absent
+        || !matches!(
+            f.status,
+            Status::Absent | Status::Rejected | Status::Refused
+        )
+        || f.code == Code::DuplicateFlight
         || f.tx != Tx::None
         || f.job != Binding::Absent
         || f.nonce.is_some()
@@ -389,6 +410,9 @@ fn decide_registration(f: &Facts, min: Option<u64>) -> (Decision, bool) {
         || f.attested_bad
     {
         return (Decision::Conflict, false);
+    }
+    if f.bad_delay {
+        return (Decision::Unknown, false);
     }
     if (f.http == Http::H403 && f.proof_fields) || (f.http == Http::H429 && f.body.is_some()) {
         return (Decision::RegistrationRejected(min.unwrap_or(0)), true);
@@ -438,20 +462,21 @@ fn decide_wallet(f: &Facts, min: Option<u64>) -> (Decision, bool) {
         return (Decision::Queue, true);
     }
     if f.http == Http::H202 || f.code == Code::DuplicateFlight {
-        if f.tx != Tx::None
+        if f.code == Code::DuplicateFlight
+            || f.tx != Tx::None
             || f.ok == Flag::No
             || f.success == Flag::No
             || f.accepted == Flag::No
             || f.queued == Flag::No
             || f.processed == Flag::Yes
             || f.halted == Flag::Yes
+            || f.checkpoint == Flag::Yes
+            || f.window == Flag::Yes
             || f.nonce.is_some()
             || f.nonce_bad
             || f.attested.is_some()
             || f.attested_bad
-            || (f.http == Http::H202
-                && f.code != Code::DuplicateFlight
-                && (f.has_error || f.code != Code::None))
+            || (f.http == Http::H202 && (f.has_error || f.code != Code::None))
             || f.job == Binding::Invalid
             || f.job == Binding::Mismatch
         {
@@ -483,7 +508,21 @@ fn decide_wallet(f: &Facts, min: Option<u64>) -> (Decision, bool) {
     {
         return (Decision::Conflict, false);
     }
-    if (f.code != Code::None || f.has_error) && (f.ok == Flag::Yes || f.success == Flag::Yes) {
+    if (f.code != Code::None || f.has_error)
+        && (f.ok == Flag::Yes
+            || f.success == Flag::Yes
+            || f.processed == Flag::Yes
+            || f.checkpoint == Flag::Yes
+            || f.window == Flag::Yes
+            || f.tx != Tx::None
+            || f.attested.is_some()
+            || f.attested_bad
+            || f.nonce_bad
+            || matches!(
+                f.status,
+                Status::Included | Status::Pending | Status::Processing
+            ))
+    {
         return (Decision::Conflict, false);
     }
     if f.lane != Lane::Mine
@@ -493,6 +532,9 @@ fn decide_wallet(f: &Facts, min: Option<u64>) -> (Decision, bool) {
         && f.attested.is_none()
         && f.ok != Flag::Yes
         && f.success != Flag::Yes
+        && matches!(f.processed, Flag::Absent | Flag::No)
+        && f.checkpoint != Flag::Yes
+        && f.window != Flag::Yes
         && (f.state == State::Absent || (f.source == Source::Bound && f.state == State::Done))
     {
         let rejected = match f.lane {
@@ -503,7 +545,16 @@ fn decide_wallet(f: &Facts, min: Option<u64>) -> (Decision, bool) {
             }
             Lane::Mine => false,
         };
-        if rejected && matches!(f.processed, Flag::Absent | Flag::No) {
+        if rejected {
+            if f.nonce.is_some()
+                || f.halted == Flag::Yes
+                || !matches!(
+                    f.status,
+                    Status::Absent | Status::Rejected | Status::Refused
+                )
+            {
+                return (Decision::Conflict, false);
+            }
             return (Decision::Reject, true);
         }
         if f.source == Source::Bound
@@ -516,6 +567,14 @@ fn decide_wallet(f: &Facts, min: Option<u64>) -> (Decision, bool) {
                 Lane::Mine => false,
             };
             if terminal {
+                if f.halted == Flag::Yes
+                    || !matches!(
+                        f.status,
+                        Status::Absent | Status::Rejected | Status::Refused
+                    )
+                {
+                    return (Decision::Conflict, false);
+                }
                 if f.nonce.is_some_and(|n| n > 0) {
                     return (Decision::Processed, true);
                 }
@@ -774,6 +833,7 @@ mod kani_proofs {
     fn o_refusal() {
         let f = any_facts();
         let res = decide(&f);
+        let p = pending(&f);
         let is_retry = matches!(res.decision, Decision::Retry(_));
         kani::cover!(is_retry && f.http == Http::H429);
         kani::cover!(is_retry && f.http == Http::H503 && res.scope == Scope::AnswerJudgeEffects);
@@ -781,6 +841,19 @@ mod kani_proofs {
             !is_retry
                 && f.source == Source::Submit
                 && f.http == Http::H429
+                && res.decision == Decision::Conflict
+        );
+        kani::cover!(
+            f.source == Source::Submit
+                && f.http == Http::H429
+                && f.checkpoint == Flag::Yes
+                && res.decision == Decision::Conflict
+        );
+        kani::cover!(
+            f.source == Source::Submit
+                && f.http == Http::H429
+                && f.code == Code::DuplicateFlight
+                && !p
                 && res.decision == Decision::Conflict
         );
         kani::cover!(!is_retry && f.decode != Decode::Object);
@@ -792,6 +865,20 @@ mod kani_proofs {
             assert!(!is_retry);
             assert!(!res.usable);
         }
+        if f.checkpoint == Flag::Yes || f.window == Flag::Yes {
+            assert!(!is_retry);
+        }
+        if matches!(f.source, Source::Submit | Source::Bound)
+            && f.decode == Decode::Object
+            && f.code == Code::DuplicateFlight
+            && !p
+        {
+            assert!(matches!(
+                res.decision,
+                Decision::Conflict | Decision::Mismatch
+            ));
+            assert!(!res.usable);
+        }
         if let Decision::Retry(after) = res.decision {
             assert!(after >= 1);
             assert!(res.usable);
@@ -801,6 +888,8 @@ mod kani_proofs {
             assert_eq!(f.tx, Tx::None);
             assert_eq!(f.state, State::Absent);
             assert!(matches!(f.status, Status::Absent | Status::Refused));
+            assert!(matches!(f.checkpoint, Flag::Absent | Flag::No));
+            assert!(matches!(f.window, Flag::Absent | Flag::No));
             assert!(!f.nested_opposition);
             assert!(f.nonce.is_none() && !f.nonce_bad);
             assert!(f.attested.is_none() && !f.attested_bad);
@@ -834,6 +923,29 @@ mod kani_proofs {
         kani::cover!(p && res.decision == Decision::PendingBound && res.scope == Scope::Resource);
         kani::cover!(p && res.decision == Decision::Queue && res.scope == Scope::Account);
         kani::cover!(!p && f.http == Http::H202 && res.scope == Scope::Account);
+        kani::cover!(
+            f.source == Source::Submit
+                && f.http == Http::H202
+                && f.job == Binding::NewSafe
+                && f.checkpoint == Flag::Yes
+                && res.decision == Decision::Conflict
+                && res.scope == Scope::Account
+        );
+        kani::cover!(
+            f.source == Source::Bound
+                && f.http == Http::H202
+                && f.window == Flag::Yes
+                && res.decision == Decision::Conflict
+                && res.scope == Scope::Account
+        );
+        if f.checkpoint == Flag::Yes || f.window == Flag::Yes {
+            assert!(!p);
+            assert!(!matches!(
+                res.decision,
+                Decision::Queue | Decision::PendingBound
+            ));
+            assert_ne!(res.scope, Scope::Resource);
+        }
         if matches!(res.decision, Decision::Queue | Decision::PendingBound) {
             assert!(p);
             assert!(res.usable);
@@ -868,6 +980,22 @@ mod kani_proofs {
                 && res.decision == Decision::Conflict
         );
         kani::cover!(
+            f.source == Source::Bound
+                && f.http == Http::H408
+                && f.state == State::Expired
+                && f.code == Code::Expired
+                && f.checkpoint == Flag::Yes
+                && res.decision == Decision::Conflict
+        );
+        kani::cover!(
+            f.source == Source::Bound
+                && f.http == Http::H408
+                && f.state == State::Expired
+                && f.code == Code::Expired
+                && f.window == Flag::Yes
+                && res.decision == Decision::Conflict
+        );
+        kani::cover!(
             f.source == Source::Bound && f.http == Http::H408 && res.decision == Decision::Unknown
         );
         if res.decision == Decision::Expire {
@@ -883,7 +1011,23 @@ mod kani_proofs {
             assert_eq!(f.code, Code::Expired);
             assert_eq!(f.job, Binding::Absent);
             assert_eq!(f.tx, Tx::None);
+            assert!(matches!(f.checkpoint, Flag::Absent | Flag::No));
+            assert!(matches!(f.window, Flag::Absent | Flag::No));
             assert!(!f.nested_opposition);
+        }
+        if f.checkpoint == Flag::Yes || f.window == Flag::Yes {
+            assert_ne!(res.decision, Decision::Expire);
+        }
+        if f.source == Source::Bound
+            && f.lane != Lane::Mine
+            && f.http == Http::H408
+            && f.decode == Decode::Object
+            && f.bound_current
+            && (f.state == State::Expired || f.code == Code::Expired)
+            && (f.checkpoint == Flag::Yes || f.window == Flag::Yes)
+        {
+            assert_eq!(res.decision, Decision::Conflict);
+            assert!(!res.usable);
         }
         if f.disputed {
             assert_ne!(res.decision, Decision::Expire);
@@ -905,6 +1049,37 @@ mod kani_proofs {
         kani::cover!(res.decision == Decision::Conflict);
         kani::cover!(res.decision == Decision::Mismatch);
         kani::cover!(res.decision == Decision::Unknown);
+        kani::cover!(
+            f.http == Http::H200
+                && f.status == Status::Included
+                && f.checkpoint == Flag::Yes
+                && f.accepted == Flag::No
+                && res.decision == Decision::Conflict
+                && !res.usable
+        );
+        kani::cover!(
+            f.http == Http::H200
+                && f.status == Status::Included
+                && f.checkpoint == Flag::Yes
+                && f.processed == Flag::No
+                && res.decision == Decision::Conflict
+                && !res.usable
+        );
+        kani::cover!(
+            f.http == Http::H200
+                && f.status == Status::Included
+                && f.checkpoint == Flag::Yes
+                && f.state == State::Processing
+                && res.decision == Decision::Conflict
+                && !res.usable
+        );
+        kani::cover!(
+            f.http == Http::H200
+                && f.status == Status::Other
+                && f.nonce.is_some_and(|n| n > 0)
+                && res.decision == Decision::Unknown
+                && !res.usable
+        );
         assert!(matches!(
             res.decision,
             Decision::ReceiptFinal
@@ -915,6 +1090,13 @@ mod kani_proofs {
                 | Decision::Unknown
         ));
         assert!(matches!(res.scope, Scope::None | Scope::Account));
+        assert_eq!(
+            res.usable,
+            matches!(
+                res.decision,
+                Decision::ReceiptFinal | Decision::ReceiptOpen | Decision::ReceiptRejected
+            )
+        );
         if res.decision == Decision::ReceiptFinal {
             assert!(res.usable);
             assert_eq!(f.http, Http::H200);
@@ -923,6 +1105,7 @@ mod kani_proofs {
             assert!(f.address_matches);
             assert_eq!(f.tx, Tx::ExactReceipt);
             assert_eq!(f.status, Status::Included);
+            assert!(matches!(f.state, State::Absent | State::Done));
             assert_eq!(f.checkpoint, Flag::Yes);
             assert!(f.nonce.is_some_and(|n| n > 0));
             assert!(!f.nonce_bad);
@@ -931,10 +1114,16 @@ mod kani_proofs {
             assert_eq!(f.code, Code::None);
             assert_ne!(f.ok, Flag::No);
             assert_ne!(f.success, Flag::No);
+            assert_ne!(f.accepted, Flag::No);
+            assert_ne!(f.processed, Flag::No);
+            assert_ne!(f.queued, Flag::Yes);
             assert_ne!(f.halted, Flag::Yes);
             assert!(!any_flag_invalid(&f));
         }
-        if res.decision == Decision::Mismatch {
+        if matches!(
+            res.decision,
+            Decision::Unknown | Decision::Conflict | Decision::Mismatch
+        ) {
             assert!(!res.usable);
         }
     }
@@ -949,6 +1138,28 @@ mod kani_proofs {
         kani::cover!(matches!(res.decision, Decision::RegistrationRejected(_)));
         kani::cover!(res.decision == Decision::Conflict);
         kani::cover!(res.decision == Decision::Unknown);
+        kani::cover!(
+            f.http == Http::H429
+                && f.body.is_some()
+                && f.state == State::Processing
+                && f.status == Status::Included
+                && res.decision == Decision::Conflict
+                && !res.usable
+        );
+        kani::cover!(
+            f.http == Http::H403
+                && f.proof_fields
+                && f.checkpoint == Flag::Yes
+                && res.decision == Decision::Conflict
+                && !res.usable
+        );
+        kani::cover!(
+            f.http == Http::H429
+                && f.body.is_some()
+                && f.code == Code::DuplicateFlight
+                && res.decision == Decision::Conflict
+                && !res.usable
+        );
         assert_eq!(res.scope, Scope::None);
         assert!(!matches!(res.decision, Decision::Retry(_)));
         assert!(matches!(
@@ -971,9 +1182,29 @@ mod kani_proofs {
         if let Decision::RegistrationRejected(delay) = res.decision {
             assert!(res.usable);
             assert_eq!(f.decode, Decode::Object);
+            assert_eq!(f.state, State::Absent);
+            assert!(matches!(
+                f.status,
+                Status::Absent | Status::Rejected | Status::Refused
+            ));
+            assert!(matches!(f.checkpoint, Flag::Absent | Flag::No));
+            assert!(matches!(f.window, Flag::Absent | Flag::No));
+            assert_ne!(f.code, Code::DuplicateFlight);
+            assert_ne!(f.code, Code::Conflict);
+            assert!(matches!(f.ok, Flag::Absent | Flag::No));
+            assert!(matches!(f.success, Flag::Absent | Flag::No));
+            assert!(matches!(f.accepted, Flag::Absent | Flag::No));
+            assert!(matches!(f.queued, Flag::Absent | Flag::No));
+            assert!(matches!(f.processed, Flag::Absent | Flag::No));
+            assert_ne!(f.halted, Flag::Yes);
+            assert_eq!(f.tx, Tx::None);
+            assert_eq!(f.job, Binding::Absent);
+            assert!(f.nonce.is_none() && !f.nonce_bad);
+            assert!(f.attested.is_none() && !f.attested_bad);
             assert!(!f.credential_fields);
             assert!(!f.bad_delay);
             assert!(!f.nested_opposition);
+            assert!(!any_flag_invalid(&f));
             assert_eq!(delay, minimum(f.header, f.body).unwrap_or(0));
             assert!(
                 (f.http == Http::H403 && f.proof_fields)
@@ -1026,8 +1257,25 @@ mod kani_proofs {
     fn o_processed() {
         let f = any_facts();
         let res = decide(&f);
+        kani::cover!(res.decision == Decision::Reject);
         kani::cover!(res.decision == Decision::Processed);
         kani::cover!(res.decision == Decision::ProcessedUncertain);
+        kani::cover!(
+            f.lane == Lane::Answer
+                && f.source == Source::Submit
+                && f.http == Http::H409
+                && f.code == Code::AnswerDuplicate
+                && f.status == Status::Included
+                && res.decision == Decision::Conflict
+        );
+        kani::cover!(
+            f.lane == Lane::Answer
+                && f.source == Source::Bound
+                && f.state == State::Done
+                && f.code == Code::StaleSeed
+                && f.processed == Flag::Yes
+                && res.decision == Decision::Conflict
+        );
         kani::cover!(
             f.source == Source::Bound
                 && f.state == State::Done
@@ -1036,14 +1284,51 @@ mod kani_proofs {
                     Decision::Processed | Decision::ProcessedUncertain
                 )
         );
-        if res.decision == Decision::Processed {
+        if res.decision == Decision::Reject {
+            assert!(res.usable);
+            assert_ne!(f.lane, Lane::Mine);
+            assert_eq!(f.tx, Tx::None);
+            assert!(matches!(
+                f.status,
+                Status::Absent | Status::Rejected | Status::Refused
+            ));
+            assert!(matches!(f.processed, Flag::Absent | Flag::No));
+            assert_ne!(f.ok, Flag::Yes);
+            assert_ne!(f.success, Flag::Yes);
+            assert_ne!(f.accepted, Flag::Yes);
+            assert_ne!(f.queued, Flag::Yes);
+            assert_ne!(f.checkpoint, Flag::Yes);
+            assert_ne!(f.window, Flag::Yes);
+            assert_ne!(f.halted, Flag::Yes);
+            assert!(f.nonce.is_none() && !f.nonce_bad);
+            assert!(f.attested.is_none() && !f.attested_bad);
+        }
+        if matches!(
+            res.decision,
+            Decision::Processed | Decision::ProcessedUncertain
+        ) {
             assert!(res.usable);
             assert_eq!(f.source, Source::Bound);
             assert_eq!(f.state, State::Done);
             assert!(matches!(f.http, Http::H200 | Http::H400));
             assert_ne!(f.lane, Lane::Mine);
+            assert_eq!(f.tx, Tx::None);
+            assert!(matches!(
+                f.status,
+                Status::Absent | Status::Rejected | Status::Refused
+            ));
+            assert!(matches!(f.processed, Flag::Absent | Flag::No));
+            assert_ne!(f.ok, Flag::Yes);
+            assert_ne!(f.success, Flag::Yes);
+            assert_ne!(f.accepted, Flag::Yes);
+            assert_ne!(f.queued, Flag::Yes);
+            assert_ne!(f.checkpoint, Flag::Yes);
+            assert_ne!(f.window, Flag::Yes);
+            assert_ne!(f.halted, Flag::Yes);
+            assert!(!f.nonce_bad && f.attested.is_none() && !f.attested_bad);
+        }
+        if res.decision == Decision::Processed {
             assert!(f.nonce.is_some_and(|n| n > 0));
-            assert!(!f.nonce_bad);
         }
         if f.nonce.is_none() || f.nonce == Some(0) || f.nonce_bad {
             assert_ne!(res.decision, Decision::Processed);

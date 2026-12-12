@@ -261,6 +261,47 @@ mod tests {
         let trusted = test_tls_client_with_root(&ca_bytes, Duration::from_secs(5)).unwrap();
         let prod = client(ClientKind::PublicReports).unwrap();
 
+        let assert_tls_error = |err: &reqwest::Error, context: &str, require_cert: bool| {
+            let mut causes = Vec::new();
+            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+            while let Some(cause) = current {
+                if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                    assert_ne!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionRefused,
+                        "{context}: hit connection refused instead of TLS rejection: {err:?}"
+                    );
+                }
+                causes.push(cause.to_string().to_ascii_lowercase());
+                current = cause.source();
+            }
+            let full = causes.join(" | ");
+            assert!(
+                !full.contains("connection refused"),
+                "{context}: hit connection refused instead of TLS rejection: {full}"
+            );
+            if require_cert {
+                assert!(
+                    full.contains("certificate")
+                        || full.contains("unknownissuer")
+                        || full.contains("notvalidforname")
+                        || full.contains("invalid peer"),
+                    "{context}: expected certificate/hostname TLS rejection, got: {full}"
+                );
+            } else {
+                assert!(
+                    full.contains("tls")
+                        || full.contains("ssl")
+                        || full.contains("protocol")
+                        || full.contains("handshake")
+                        || full.contains("alert")
+                        || full.contains("inappropriate")
+                        || full.contains("invalid"),
+                    "{context}: expected TLS protocol rejection, got: {full}"
+                );
+            }
+        };
+
         for tls_flag in ["-tls1_2", "-tls1_3"] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -278,7 +319,7 @@ mod tests {
                     tls_flag,
                     "-www",
                     "-naccept",
-                    "2",
+                    "3",
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -303,15 +344,26 @@ mod tests {
             }
 
             let url = format!("https://127.0.0.1:{port}/");
-            let resp = trusted.get(&url).send().await;
-            let prod_err = prod.get(&url).send().await;
+            let resp = trusted
+                .get(&url)
+                .header(reqwest::header::CONNECTION, "close")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("trusted CA should accept {tls_flag}: {e}"));
+            let _ = resp.bytes().await;
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "openssl s_server exited before untrusted handshake test for {tls_flag}"
+            );
+            let prod_err = prod
+                .get(&url)
+                .header(reqwest::header::CONNECTION, "close")
+                .send()
+                .await;
             let _ = child.kill();
             let _ = child.wait();
-            assert!(resp.is_ok(), "trusted CA should accept {tls_flag}");
-            assert!(
-                prod_err.is_err(),
-                "production client must reject untrusted test CA"
-            );
+            let prod_err = prod_err.expect_err("production client must reject untrusted test CA");
+            assert_tls_error(&prod_err, tls_flag, true);
         }
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -329,28 +381,40 @@ mod tests {
                 "-tls1_2",
                 "-www",
                 "-naccept",
-                "1",
+                "2",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let mut wrong_ready = false;
         for _ in 0..50 {
             if tokio::net::TcpStream::connect(("127.0.0.1", wrong_port))
                 .await
                 .is_ok()
             {
+                wrong_ready = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        if !wrong_ready {
+            let _ = wrong_srv.kill();
+            let _ = wrong_srv.wait();
+            panic!("openssl s_server failed to start for wrong-host test");
+        }
+        assert!(
+            wrong_srv.try_wait().unwrap().is_none(),
+            "openssl s_server exited before wrong-hostname handshake test"
+        );
         let wrong_host_res = trusted
             .get(format!("https://127.0.0.1:{wrong_port}/"))
             .send()
             .await;
         let _ = wrong_srv.kill();
         let _ = wrong_srv.wait();
-        assert!(wrong_host_res.is_err());
+        let wrong_host_err = wrong_host_res.expect_err("client must reject mismatched hostname");
+        assert_tls_error(&wrong_host_err, "wrong-host", true);
 
         let tls11_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tls11_addr = tls11_listener.local_addr().unwrap();
@@ -368,13 +432,12 @@ mod tests {
             let mut resp = [0u8; 64];
             let _ = stream.read(&mut resp).await;
         });
-        assert!(
-            trusted
-                .get(format!("https://{tls11_addr}/"))
-                .send()
-                .await
-                .is_err()
-        );
+        let tls11_err = trusted
+            .get(format!("https://{tls11_addr}/"))
+            .send()
+            .await
+            .expect_err("client must reject TLS 1.1");
+        assert_tls_error(&tls11_err, "tls11", false);
         tls11_server.await.unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

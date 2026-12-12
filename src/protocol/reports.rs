@@ -133,15 +133,16 @@ pub fn now() -> i64 {
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn response(
     source: &ReportSource,
     path: &str,
     deadline: Instant,
-    seconds: u64,
 ) -> Result<reqwest::Response, Failure> {
     let remaining = deadline
         .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(seconds));
+        .min(REQUEST_TIMEOUT);
     if remaining.is_zero() {
         return Err(Failure::new("deadline"));
     }
@@ -173,7 +174,7 @@ async fn body(
     cap: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, Failure> {
-    let mut response = response(source, path, deadline, 5).await?;
+    let mut response = response(source, path, deadline).await?;
     if response.content_length().is_some_and(|n| n > cap as u64) {
         return Err(Failure::new("body_limit"));
     }
@@ -449,7 +450,7 @@ pub async fn fetch_raw(
     {
         return Err(Failure::new("invalid_index_entry"));
     }
-    let mut response = response(source, &format!("/api/epochs/{epoch}"), deadline, 60).await?;
+    let mut response = response(source, &format!("/api/epochs/{epoch}"), deadline).await?;
     if response.content_length().is_some_and(|n| n != entry.bytes) {
         return Err(Failure::new("length_mismatch"));
     }
@@ -805,6 +806,63 @@ mod tests {
         assert_eq!(error.reason, FailureReason::HashOrLengthMismatch);
         assert_eq!(fs_count(dir.path()), 0);
         task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn raw_request_caps_individual_http_timeout_at_five_seconds() {
+        let (interest, body) = raw_fixture();
+        let digest = hash(&body);
+        let index_bytes = index(&body, &digest);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = ReportSource::fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|b| b == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            let headers = format!(
+                "HTTP/1.1 200 fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                index_bytes.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(&index_bytes).await.unwrap();
+            drop(stream);
+
+            let (mut raw_stream, _) = listener.accept().await.unwrap();
+            let mut raw_req = Vec::new();
+            while !raw_req.windows(4).any(|b| b == b"\r\n\r\n") {
+                let n = raw_stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw_req.extend_from_slice(&buf[..n]);
+            }
+            let _ = release_rx.await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let error = fetch_raw(
+            &source,
+            9,
+            &interest,
+            Instant::now() + Duration::from_secs(60),
+            dir.path(),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        task.await.unwrap();
+        assert_eq!(error.reason, FailureReason::Transport);
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(12),
+            "expected ~5s per-request timeout, got {elapsed:?}"
+        );
+        assert_eq!(fs_count(dir.path()), 0);
     }
     #[tokio::test]
     async fn invalid_index_path_prevents_body_request() {

@@ -609,7 +609,10 @@ fn parse_phase(val: Option<&Value>) -> Result<Option<(String, String)>> {
     let Some(Value::String(sig)) = val else {
         return ensure_failure(val.is_none_or(Value::is_null), INVALID_ENVELOPE).map(|()| None);
     };
-    if !sig.starts_with('{') {
+    if !sig
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .starts_with('{')
+    {
         return Ok(None);
     }
     let parsed: Value = crate::protocol::decode_unique_object(sig.as_bytes())
@@ -1137,10 +1140,18 @@ mod tests {
             parse_phase(Some(&valid)).unwrap(),
             Some(("msg-1".into(), "final_answer".into()))
         );
+        let spaced = json!(r#"  {"v":1,"id":"msg-2","phase":"final_answer"}"#);
+        assert_eq!(
+            parse_phase(Some(&spaced)).unwrap(),
+            Some(("msg-2".into(), "final_answer".into()))
+        );
+        let opaque = json!("opaque-non-json-signature");
+        assert_eq!(parse_phase(Some(&opaque)).unwrap(), None);
         for malformed in [
             json!(r#"{"v":1,"id":"a","id":"b","phase":"final_answer"}"#),
             json!(r#"{"v":1,"id":"a","\u0069d":"b","phase":"final_answer"}"#),
             json!(r#"{"v":1,"id":"a","phase":"final_answer"} trailing"#),
+            json!(r#" {"v":1,"id":"a","phase":"commentary","phase":"final_answer"}"#),
         ] {
             let err = parse_phase(Some(&malformed)).unwrap_err();
             assert_eq!(failure_code(&err), INVALID_ENVELOPE);

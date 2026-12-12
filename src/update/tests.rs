@@ -1708,3 +1708,302 @@ async fn plain_pinned_recovery_handles_format6_and_marker_only_without_force() {
         "update_drain_check_unavailable"
     );
 }
+
+#[tokio::test]
+async fn redirect_allowlist_bounded_loop_enforces_hops_https_origin_and_no_credentials() {
+    use std::io::BufRead;
+    use std::process::Command;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_key = dir.path().join("ca.key");
+    let ca_pem = dir.path().join("ca.pem");
+    let srv_key = dir.path().join("srv.key");
+    let srv_csr = dir.path().join("srv.csr");
+    let srv_pem = dir.path().join("srv.pem");
+    let ext_cnf = dir.path().join("ext.cnf");
+    let log_path = dir.path().join("requests.jsonl");
+    let srv_script = dir.path().join("redirect_server.py");
+
+    std::fs::write(
+        &ext_cnf,
+        "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:release-assets.githubusercontent.com,DNS:objects.githubusercontent.com,DNS:evil.example\n",
+    )
+    .unwrap();
+
+    let run_openssl = |args: &[&str]| {
+        let status = Command::new("openssl")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl available");
+        assert!(status.success(), "openssl failed: {args:?}");
+    };
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_pem.to_str().unwrap(),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=agmi-update-redirect-ca",
+    ]);
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=github.com",
+    ]);
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_pem.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        srv_pem.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        ext_cnf.to_str().unwrap(),
+    ]);
+
+    std::fs::write(
+        &srv_script,
+        r#"import http.server, json, ssl, sys, threading
+
+cert_path, key_path, log_path = sys.argv[1], sys.argv[2], sys.argv[3]
+log_lock = threading.Lock()
+
+ROUTES = {
+    "/tomismeta/agmi/releases/download/fixture-rel/hop3.bin": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/hop1",
+        b"",
+    ),
+    "/github-production-release-asset/1/hop1": (
+        302,
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/hop2",
+        b"",
+    ),
+    "/github-production-release-asset-2e65be/hop2": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/hop3",
+        b"",
+    ),
+    "/github-production-release-asset/1/hop3": (200, None, b"fixture-release-bytes"),
+    "/tomismeta/agmi/releases/download/fixture-rel/hop4.bin": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/h4-1",
+        b"",
+    ),
+    "/github-production-release-asset/1/h4-1": (
+        302,
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/h4-2",
+        b"",
+    ),
+    "/github-production-release-asset-2e65be/h4-2": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/h4-3",
+        b"",
+    ),
+    "/github-production-release-asset/1/h4-3": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/h4-4",
+        b"",
+    ),
+    "/github-production-release-asset/1/h4-4": (200, None, b"must-not-reach"),
+    "/tomismeta/agmi/releases/download/fixture-rel/downgrade.bin": (
+        302,
+        "http://release-assets.githubusercontent.com/github-production-release-asset/1/plain",
+        b"",
+    ),
+    "/tomismeta/agmi/releases/download/fixture-rel/cross-origin.bin": (
+        302,
+        "https://evil.example/github-production-release-asset/1/steal",
+        b"",
+    ),
+    "/repos/tomismeta/agmi/releases/latest": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/hop3",
+        b"",
+    ),
+}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        entry = {"host": headers.get("host", ""), "path": self.path, "headers": headers}
+        with log_lock:
+            with open(log_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry) + "\n")
+                handle.flush()
+        status, location, body = ROUTES.get(self.path, (404, None, b"not-found"))
+        self.send_response(status)
+        if location is not None:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+sys.stdout.write(json.dumps({"port": server.server_address[1]}) + "\n")
+sys.stdout.flush()
+server.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new("python3")
+        .args([
+            "-B",
+            srv_script.to_str().unwrap(),
+            srv_pem.to_str().unwrap(),
+            srv_key.to_str().unwrap(),
+            log_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("python3 available");
+    let stdout = child.stdout.take().unwrap();
+    let _guard = ChildGuard(child);
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let ready: Value = serde_json::from_str(line.trim()).unwrap();
+    let port = ready["port"].as_u64().unwrap() as u16;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+
+    let ca_bytes = std::fs::read(&ca_pem).unwrap();
+    let test_client = Client::builder()
+        .use_rustls_tls()
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .http1_only()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .https_only(true)
+        .add_root_certificate(reqwest::tls::Certificate::from_pem(&ca_bytes).unwrap())
+        .resolve("github.com", addr)
+        .resolve("api.github.com", addr)
+        .resolve("release-assets.githubusercontent.com", addr)
+        .resolve("objects.githubusercontent.com", addr)
+        .resolve("evil.example", addr)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let ok_bytes = fetch(
+        &test_client,
+        "https://github.com/tomismeta/agmi/releases/download/fixture-rel/hop3.bin",
+        true,
+        1024,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_bytes, b"fixture-release-bytes");
+
+    for (url, asset) in [
+        (
+            "https://github.com/tomismeta/agmi/releases/download/fixture-rel/hop4.bin",
+            true,
+        ),
+        (
+            "https://github.com/tomismeta/agmi/releases/download/fixture-rel/downgrade.bin",
+            true,
+        ),
+        (
+            "https://github.com/tomismeta/agmi/releases/download/fixture-rel/cross-origin.bin",
+            true,
+        ),
+        (
+            "https://api.github.com/repos/tomismeta/agmi/releases/latest",
+            false,
+        ),
+    ] {
+        let err = response(&test_client, url, asset).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "update_redirect_refused",
+            "{url}"
+        );
+    }
+
+    let entries: Vec<Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .collect();
+    assert!(
+        entries.iter().any(|e| {
+            e["host"] == "release-assets.githubusercontent.com"
+                && e["path"] == "/github-production-release-asset/1/hop3"
+        }),
+        "3-hop CDN target must be reached"
+    );
+    assert!(
+        entries.iter().all(|e| {
+            let headers = e["headers"].as_object().unwrap();
+            !headers.contains_key("authorization") && !headers.contains_key("x-api-key")
+        }),
+        "credentials must never be forwarded on any release/CDN hop"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["path"] != "/github-production-release-asset/1/h4-4"),
+        "4th redirect hop must never be requested"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["path"] != "/github-production-release-asset/1/plain"),
+        "HTTP downgrade target must never be requested"
+    );
+    assert!(
+        entries.iter().all(|e| {
+            e["host"] != "evil.example" && e["path"] != "/github-production-release-asset/1/steal"
+        }),
+        "cross-origin non-allowlisted target must never be requested"
+    );
+}

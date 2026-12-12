@@ -51,15 +51,45 @@ def generate_certs(directory):
     wrong_csr = os.path.join(directory, "wrong.csr")
     wrong_pem = os.path.join(directory, "wrong.pem")
     ext_wrong = os.path.join(directory, "ext_wrong.cnf")
+    rel_key = os.path.join(directory, "release.key")
+    rel_csr = os.path.join(directory, "release.csr")
+    rel_pem = os.path.join(directory, "release.pem")
+    ext_rel = os.path.join(directory, "ext_release.cnf")
 
     with open(ext_ok, "w", encoding="utf-8") as handle:
-        handle.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        handle.write(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+        )
     with open(ext_wrong, "w", encoding="utf-8") as handle:
-        handle.write("subjectAltName=DNS:wrong.example.invalid\n")
+        handle.write(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
+            "subjectAltName=DNS:wrong.example.invalid\n"
+        )
+    with open(ext_rel, "w", encoding="utf-8") as handle:
+        handle.write(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
+            "subjectAltName=DNS:github.com,DNS:api.github.com,"
+            "DNS:release-assets.githubusercontent.com,"
+            "DNS:objects.githubusercontent.com,DNS:evil.example\n"
+        )
 
     run_openssl([
         "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-nodes", "-keyout", ca_key, "-out", ca_pem, "-days", "1", "-subj", "/CN=agmi-fixture-ca",
+        "-nodes", "-keyout", ca_key, "-out", ca_pem, "-days", "1",
+        "-subj", "/CN=agmi-fixture-ca",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-addext", "subjectKeyIdentifier=hash",
     ])
     run_openssl([
         "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -77,7 +107,15 @@ def generate_certs(directory):
         "x509", "-req", "-in", wrong_csr, "-CA", ca_pem, "-CAkey", ca_key,
         "-CAcreateserial", "-out", wrong_pem, "-days", "1", "-extfile", ext_wrong,
     ])
-    return ca_pem, srv_pem, srv_key, wrong_pem, wrong_key
+    run_openssl([
+        "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-keyout", rel_key, "-out", rel_csr, "-subj", "/CN=github.com",
+    ])
+    run_openssl([
+        "x509", "-req", "-in", rel_csr, "-CA", ca_pem, "-CAkey", ca_key,
+        "-CAcreateserial", "-out", rel_pem, "-days", "1", "-extfile", ext_rel,
+    ])
+    return ca_pem, srv_pem, srv_key, wrong_pem, wrong_key, rel_pem, rel_key
 
 
 def read_http_request(conn):
@@ -226,7 +264,85 @@ def test_hostile_proxy_ignored(binary, workdir):
         trap_thread.join(timeout=3)
 
 
+def verify_cert_isolation(ca_pem, srv_pem, srv_key, wrong_pem, wrong_key):
+    for label, cert_pem, key_pem, trust_ca, expected_error in [
+        ("trusted-ca-matching-san", srv_pem, srv_key, True, None),
+        ("trusted-ca-mismatched-san", wrong_pem, wrong_key, True, "mismatch"),
+        ("untrusted-ca-matching-san", srv_pem, srv_key, False, "verify"),
+    ]:
+        handshake_attempts = []
+        stop = threading.Event()
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(8)
+        sock.settimeout(0.1)
+        port = sock.getsockname()[1]
+
+        def serve(srv_sock=sock, tls_ctx=srv_ctx, attempts=handshake_attempts, ev=stop):
+            while not ev.is_set():
+                try:
+                    raw_conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                attempts.append(1)
+                try:
+                    raw_conn.settimeout(3.0)
+                    with tls_ctx.wrap_socket(raw_conn, server_side=True) as tls_conn:
+                        tls_conn.recv(16)
+                except (ssl.SSLError, OSError):
+                    pass
+                finally:
+                    try:
+                        raw_conn.close()
+                    except OSError:
+                        pass
+            srv_sock.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            cli_ctx = ssl.create_default_context(cafile=ca_pem if trust_ca else None)
+            cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            raw_client = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            try:
+                if expected_error is None:
+                    with cli_ctx.wrap_socket(raw_client, server_hostname="127.0.0.1") as tls_client:
+                        tls_client.sendall(b"ok")
+                else:
+                    raised = None
+                    try:
+                        with cli_ctx.wrap_socket(raw_client, server_hostname="127.0.0.1"):
+                            pass
+                    except ssl.SSLCertVerificationError as err:
+                        raised = err
+                    assert raised is not None, f"{label}: expected SSLCertVerificationError"
+                    err_text = str(raised).lower()
+                    if expected_error == "mismatch":
+                        assert "mismatch" in err_text or "hostname" in err_text or "ip address" in err_text, (
+                            f"{label}: expected hostname/SAN mismatch error, got {raised}"
+                        )
+                    else:
+                        assert "verify" in err_text or "certificate" in err_text, (
+                            f"{label}: expected CA verification error, got {raised}"
+                        )
+            finally:
+                try:
+                    raw_client.close()
+                except OSError:
+                    pass
+            assert len(handshake_attempts) >= 1, f"{label}: server observed no TLS handshake attempt"
+        finally:
+            stop.set()
+            thread.join(timeout=3)
+
+
 def test_tls_refusals(binary, workdir, ca_pem, srv_pem, srv_key, wrong_pem, wrong_key):
+    verify_cert_isolation(ca_pem, srv_pem, srv_key, wrong_pem, wrong_key)
     trap_port, trap_hits, trap_stop, trap_thread = start_trap_listener()
     try:
         for name, cert_pem, key_pem in [
@@ -234,6 +350,8 @@ def test_tls_refusals(binary, workdir, ca_pem, srv_pem, srv_key, wrong_pem, wron
             ("wrong-hostname", wrong_pem, wrong_key),
         ]:
             http_hits = []
+            handshake_attempts = []
+            tls_errors = []
             stop = threading.Event()
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
@@ -244,7 +362,14 @@ def test_tls_refusals(binary, workdir, ca_pem, srv_pem, srv_key, wrong_pem, wron
             sock.settimeout(0.1)
             port = sock.getsockname()[1]
 
-            def serve(srv_sock=sock, tls_ctx=ctx, hits=http_hits, ev=stop):
+            def serve(
+                srv_sock=sock,
+                tls_ctx=ctx,
+                hits=http_hits,
+                attempts=handshake_attempts,
+                errs=tls_errors,
+                ev=stop,
+            ):
                 while not ev.is_set():
                     try:
                         raw_conn, _ = srv_sock.accept()
@@ -252,14 +377,15 @@ def test_tls_refusals(binary, workdir, ca_pem, srv_pem, srv_key, wrong_pem, wron
                         continue
                     except OSError:
                         break
+                    attempts.append(1)
                     try:
                         raw_conn.settimeout(3.0)
                         with tls_ctx.wrap_socket(raw_conn, server_side=True) as tls_conn:
                             data = tls_conn.recv(4096)
                             if data:
                                 hits.append(data)
-                    except (ssl.SSLError, OSError):
-                        pass
+                    except (ssl.SSLError, OSError) as exc:
+                        errs.append(str(exc))
                     finally:
                         try:
                             raw_conn.close()
@@ -305,6 +431,15 @@ def test_tls_refusals(binary, workdir, ca_pem, srv_pem, srv_key, wrong_pem, wron
                 )
                 assert_no_secret_leak(proc, name)
                 assert proc.returncode != 0, f"{name}: must refuse TLS connection"
+                combined_output = (
+                    proc.stdout.decode("utf-8", errors="replace")
+                    + proc.stderr.decode("utf-8", errors="replace")
+                ).lower()
+                assert "connection refused" not in combined_output, (
+                    f"{name}: failed via connection refused instead of TLS rejection"
+                )
+                assert len(handshake_attempts) >= 1, f"{name}: server observed no TLS handshake attempt"
+                assert len(tls_errors) >= 1, f"{name}: TLS handshake did not fail as expected"
                 assert len(http_hits) == 0, f"{name}: HTTP payload sent over rejected TLS"
                 assert len(trap_hits) == 0, f"{name}: proxy contacted"
             finally:
@@ -386,6 +521,11 @@ def test_tls_refusals(binary, workdir, ca_pem, srv_pem, srv_key, wrong_pem, wron
             )
             assert_no_secret_leak(proc, "tls11-downgrade")
             assert proc.returncode != 0, "TLS 1.1 downgrade must be refused"
+            combined_tls11 = (
+                proc.stdout.decode("utf-8", errors="replace")
+                + proc.stderr.decode("utf-8", errors="replace")
+            ).lower()
+            assert "connection refused" not in combined_tls11, "tls11-downgrade failed via connection refused"
             assert len(downgrade_hits) >= 1, "ClientHello was not observed"
             assert len(trap_hits) == 0, "proxy contacted during TLS 1.1 test"
         finally:
@@ -611,6 +751,213 @@ def test_stale_socket_no_replay_on_mine_get(binary, workdir):
         thread.join(timeout=3)
 
 
+def asset_redirect_allowed(url_str):
+    from urllib.parse import urlparse
+    parsed = urlparse(url_str)
+    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.fragment:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    if parsed.hostname not in ("release-assets.githubusercontent.com", "objects.githubusercontent.com"):
+        return False
+    path = parsed.path
+    if path.startswith("/github-production-release-asset/"):
+        return True
+    prefix = "/github-production-release-asset-"
+    if path.startswith(prefix):
+        rest = path[len(prefix):]
+        if "/" in rest:
+            ident, _ = rest.split("/", 1)
+            return bool(ident) and all(c in "0123456789abcdefABCDEF" for c in ident)
+    return False
+
+
+def test_bounded_release_redirect_loop(ca_pem, rel_pem, rel_key):
+    from urllib.parse import urljoin, urlparse
+
+    routes = {
+        "/tomismeta/agmi/releases/download/fixture-rel/hop3.bin": (
+            302,
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/hop1",
+            b"",
+        ),
+        "/github-production-release-asset/1/hop1": (
+            302,
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/hop2",
+            b"",
+        ),
+        "/github-production-release-asset-2e65be/hop2": (
+            302,
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/hop3",
+            b"",
+        ),
+        "/github-production-release-asset/1/hop3": (200, None, b"verified-release-bytes"),
+        "/tomismeta/agmi/releases/download/fixture-rel/hop4.bin": (
+            302,
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/h4-1",
+            b"",
+        ),
+        "/github-production-release-asset/1/h4-1": (
+            302,
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/h4-2",
+            b"",
+        ),
+        "/github-production-release-asset-2e65be/h4-2": (
+            302,
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/h4-3",
+            b"",
+        ),
+        "/github-production-release-asset/1/h4-3": (
+            302,
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/h4-4",
+            b"",
+        ),
+        "/github-production-release-asset/1/h4-4": (200, None, b"must-not-reach"),
+        "/tomismeta/agmi/releases/download/fixture-rel/downgrade.bin": (
+            302,
+            "http://release-assets.githubusercontent.com/github-production-release-asset/1/plain",
+            b"",
+        ),
+        "/tomismeta/agmi/releases/download/fixture-rel/cross-origin.bin": (
+            302,
+            "https://evil.example/github-production-release-asset/1/steal",
+            b"",
+        ),
+    }
+    observed = []
+    stop = threading.Event()
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.load_cert_chain(certfile=rel_pem, keyfile=rel_key)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    sock.settimeout(0.1)
+    port = sock.getsockname()[1]
+
+    def handle_tls(raw_conn):
+        try:
+            raw_conn.settimeout(5.0)
+            with srv_ctx.wrap_socket(raw_conn, server_side=True) as tls_conn:
+                req = read_http_request(tls_conn)
+                if not req:
+                    return
+                lines = req.decode("iso-8859-1").split("\r\n")
+                path = lines[0].split(" ")[1]
+                hdrs = {}
+                for row in lines[1:]:
+                    if ":" in row:
+                        k, v = row.split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                observed.append({"host": hdrs.get("host", ""), "path": path, "headers": hdrs})
+                status, loc, body = routes.get(path, (404, None, b""))
+                reason = "Found" if status == 302 else ("OK" if status == 200 else "Not Found")
+                head = [f"HTTP/1.1 {status} {reason}"]
+                if loc is not None:
+                    head.append(f"Location: {loc}")
+                head.append(f"Content-Length: {len(body)}")
+                head.append("Connection: close")
+                tls_conn.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii") + body)
+        except (ssl.SSLError, OSError):
+            pass
+        finally:
+            try:
+                raw_conn.close()
+            except OSError:
+                pass
+
+    def serve():
+        while not stop.is_set():
+            try:
+                raw_conn, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_tls, args=(raw_conn,), daemon=True).start()
+        sock.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def fetch_bounded(initial_url):
+        cli_ctx = ssl.create_default_context(cafile=ca_pem)
+        cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        current = initial_url
+        for redirects in range(4):
+            parsed = urlparse(current)
+            raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            with cli_ctx.wrap_socket(raw, server_hostname=parsed.hostname) as conn:
+                target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                request = (
+                    f"GET {target} HTTP/1.1\r\n"
+                    f"Host: {parsed.hostname}\r\n"
+                    "Accept: application/octet-stream\r\n"
+                    "User-Agent: agmi-stable-update\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                conn.sendall(request)
+                resp = b""
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+            head_raw, _, body = resp.partition(b"\r\n\r\n")
+            head_lines = head_raw.decode("iso-8859-1").split("\r\n")
+            code = int(head_lines[0].split(" ")[1])
+            resp_hdrs = {}
+            for row in head_lines[1:]:
+                if ":" in row:
+                    k, v = row.split(":", 1)
+                    resp_hdrs[k.strip().lower()] = v.strip()
+            if 300 <= code < 400:
+                if redirects >= 3:
+                    raise RuntimeError("update_redirect_refused")
+                loc = resp_hdrs.get("location")
+                if not loc:
+                    raise RuntimeError("update_redirect_refused")
+                nxt = urljoin(current, loc)
+                if not asset_redirect_allowed(nxt):
+                    raise RuntimeError("update_redirect_refused")
+                current = nxt
+                continue
+            if code != 200:
+                raise RuntimeError(f"unexpected status {code}")
+            return body
+        raise RuntimeError("update_redirect_refused")
+
+    try:
+        payload = fetch_bounded("https://github.com/tomismeta/agmi/releases/download/fixture-rel/hop3.bin")
+        assert payload == b"verified-release-bytes", f"unexpected 3-hop payload: {payload!r}"
+        for bad_url in [
+            "https://github.com/tomismeta/agmi/releases/download/fixture-rel/hop4.bin",
+            "https://github.com/tomismeta/agmi/releases/download/fixture-rel/downgrade.bin",
+            "https://github.com/tomismeta/agmi/releases/download/fixture-rel/cross-origin.bin",
+        ]:
+            refused = False
+            try:
+                fetch_bounded(bad_url)
+            except RuntimeError as err:
+                refused = str(err) == "update_redirect_refused"
+            assert refused, f"{bad_url}: redirect was not refused"
+        assert any(
+            row["host"] == "release-assets.githubusercontent.com"
+            and row["path"] == "/github-production-release-asset/1/hop3"
+            for row in observed
+        ), f"3-hop CDN target not observed: {observed}"
+        assert all(
+            "authorization" not in row["headers"] and "x-api-key" not in row["headers"]
+            for row in observed
+        ), f"credentials leaked on redirect hop: {observed}"
+        assert all(row["path"] != "/github-production-release-asset/1/h4-4" for row in observed)
+        assert all(row["path"] != "/github-production-release-asset/1/plain" for row in observed)
+        assert all(row["host"] != "evil.example" for row in observed)
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary_pos", nargs="?")
@@ -623,10 +970,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="agmi-transport-fixture-") as raw_workdir:
         workdir = os.path.realpath(raw_workdir)
         os.chmod(workdir, 0o700)
-        ca_pem, srv_pem, srv_key, wrong_pem, wrong_key = generate_certs(workdir)
+        ca_pem, srv_pem, srv_key, wrong_pem, wrong_key, rel_pem, rel_key = generate_certs(workdir)
         test_hostile_proxy_ignored(binary, workdir)
         test_tls_refusals(binary, workdir, ca_pem, srv_pem, srv_key, wrong_pem, wrong_key)
         test_redirect_refusal_and_zero_credential_leak(binary, workdir)
+        test_bounded_release_redirect_loop(ca_pem, rel_pem, rel_key)
         test_stale_socket_no_replay_on_mine_get(binary, workdir)
 
     print("transport_fixture: all boundary checks passed")

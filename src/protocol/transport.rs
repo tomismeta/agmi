@@ -102,8 +102,85 @@ impl RequestContext {
 pub(crate) struct HostedResponse {
     pub context: RequestContext,
     pub response: Response,
+    pub header_retry_after_seconds: Option<u64>,
     pub observed_at: i64,
     pub completed_at: i64,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HeaderRestrictionsSlot {
+    slot: std::sync::Arc<std::sync::Mutex<Vec<RestrictionEvidence>>>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl HeaderRestrictionsSlot {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record(&self, restrictions: Vec<RestrictionEvidence>) {
+        if restrictions.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = restrictions;
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn take(&self) -> Vec<RestrictionEvidence> {
+        self.slot
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_recorded(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.slot.lock().is_ok_and(|guard| !guard.is_empty()) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) fn header_restrictions(
+    context: &RequestContext,
+    status: u16,
+    header_delay: Option<u64>,
+    observed_at: i64,
+) -> Vec<RestrictionEvidence> {
+    if !context.authenticated {
+        return Vec::new();
+    }
+    let mut evidence = Vec::new();
+    if let Some(delay) = header_delay {
+        evidence.push(RestrictionEvidence {
+            context: context.clone(),
+            scope: RestrictionScope::AccountAuthenticated,
+            basis: RestrictionBasis::ServerRetryAfter,
+            observed_at,
+            not_before: observed_at.saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
+            server_minimum_seconds: Some(delay),
+            policy: None,
+            provenance: RestrictionProvenance::Request,
+        });
+    } else if status == 429 {
+        evidence.push(RestrictionEvidence {
+            context: context.clone(),
+            scope: RestrictionScope::AccountAuthenticated,
+            basis: RestrictionBasis::LocalUnscoped429Cooldown,
+            observed_at,
+            not_before: observed_at.saturating_add(30),
+            server_minimum_seconds: None,
+            policy: Some("agmi.local_bare_429_cooldown.v1".to_owned()),
+            provenance: RestrictionProvenance::Request,
+        });
+    }
+    evidence
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
@@ -250,10 +327,7 @@ impl RestrictionEvidence {
 }
 
 impl HostedResponse {
-    pub(crate) fn authenticated_retry_minimum(&self) -> Option<(u64, RestrictionBasis)> {
-        if !self.context.authenticated {
-            return None;
-        }
+    fn server_retry_minimum(&self) -> Option<u64> {
         let body_delay = (self.response.read_failure.is_none() && self.response.body.is_object())
             .then(|| {
                 self.response
@@ -262,37 +336,71 @@ impl HostedResponse {
                     .and_then(serde_json::Value::as_u64)
             })
             .flatten();
-        match crate::decision::outcome::minimum(self.response.retry_after_seconds, body_delay) {
-            Some(delay) => Some((delay, RestrictionBasis::ServerRetryAfter)),
-            None if self.response.status == 429 => {
-                Some((30, RestrictionBasis::LocalUnscoped429Cooldown))
+        crate::decision::outcome::minimum(
+            crate::decision::outcome::minimum(
+                self.header_retry_after_seconds,
+                self.response.retry_after_seconds,
+            ),
+            body_delay,
+        )
+    }
+
+    pub(crate) fn authenticated_retry_minimum(&self) -> Option<(u64, RestrictionBasis)> {
+        if !self.context.authenticated {
+            return None;
+        }
+        let server_minimum = self.server_retry_minimum();
+        let headerless_429 =
+            self.response.status == 429 && self.header_retry_after_seconds.is_none();
+        if headerless_429 {
+            match server_minimum {
+                Some(delay) if delay >= 30 => Some((delay, RestrictionBasis::ServerRetryAfter)),
+                _ => Some((30, RestrictionBasis::LocalUnscoped429Cooldown)),
             }
-            None => None,
+        } else {
+            server_minimum.map(|delay| (delay, RestrictionBasis::ServerRetryAfter))
         }
     }
 
     pub(crate) fn restrictions(&self) -> Vec<RestrictionEvidence> {
-        let Some((delay, basis)) = self.authenticated_retry_minimum() else {
+        if !self.context.authenticated {
             return Vec::new();
-        };
-        let server_minimum = (basis == RestrictionBasis::ServerRetryAfter).then_some(delay);
-        let (scope, provenance) = self.wallet_outcome_scope().unwrap_or((
-            RestrictionScope::AccountAuthenticated,
-            RestrictionProvenance::Request,
-        ));
-        vec![RestrictionEvidence {
-            context: self.context.clone(),
-            scope,
-            basis,
-            observed_at: self.observed_at,
-            not_before: self
-                .observed_at
-                .saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
-            server_minimum_seconds: server_minimum,
-            policy: (basis == RestrictionBasis::LocalUnscoped429Cooldown)
-                .then(|| "agmi.local_bare_429_cooldown.v1".to_owned()),
-            provenance,
-        }]
+        }
+        let server_minimum = self.server_retry_minimum();
+        let headerless_429 =
+            self.response.status == 429 && self.header_retry_after_seconds.is_none();
+        let mut evidence = Vec::new();
+        if let Some(delay) = server_minimum {
+            let (scope, provenance) = self.wallet_outcome_scope().unwrap_or((
+                RestrictionScope::AccountAuthenticated,
+                RestrictionProvenance::Request,
+            ));
+            evidence.push(RestrictionEvidence {
+                context: self.context.clone(),
+                scope,
+                basis: RestrictionBasis::ServerRetryAfter,
+                observed_at: self.observed_at,
+                not_before: self
+                    .observed_at
+                    .saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
+                server_minimum_seconds: Some(delay),
+                policy: None,
+                provenance,
+            });
+        }
+        if headerless_429 {
+            evidence.push(RestrictionEvidence {
+                context: self.context.clone(),
+                scope: RestrictionScope::AccountAuthenticated,
+                basis: RestrictionBasis::LocalUnscoped429Cooldown,
+                observed_at: self.observed_at,
+                not_before: self.observed_at.saturating_add(30),
+                server_minimum_seconds: None,
+                policy: Some("agmi.local_bare_429_cooldown.v1".to_owned()),
+                provenance: RestrictionProvenance::Request,
+            });
+        }
+        evidence
     }
 
     fn wallet_outcome_scope(&self) -> Option<(RestrictionScope, RestrictionProvenance)> {
@@ -428,6 +536,7 @@ mod tests {
                 retry_after_seconds: delay,
                 read_failure: None,
             },
+            header_retry_after_seconds: delay,
             observed_at: 100,
             completed_at: 120,
         }
@@ -520,7 +629,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assembled_body_minimum_suppresses_headerless_429_fallback() {
+    async fn assembled_body_minimum_preserves_headerless_429_local_cooldown() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
@@ -546,11 +655,38 @@ mod tests {
         let observed_through = observed_now();
         assert!(result.context.started_at <= observed_through);
         assert!(result.completed_at <= observed_through);
-        let restriction = result.restrictions().pop().unwrap();
-        assert_eq!(restriction.server_minimum_seconds, Some(7));
-        assert_eq!(restriction.basis, RestrictionBasis::ServerRetryAfter);
-        assert_eq!(restriction.not_before, result.observed_at + 7);
-        assert_eq!(restriction.policy, None);
+        assert_eq!(result.header_retry_after_seconds, None);
+        assert_eq!(result.response.retry_after_seconds, Some(7));
+        assert_eq!(
+            result.authenticated_retry_minimum(),
+            Some((30, RestrictionBasis::LocalUnscoped429Cooldown))
+        );
+        let restrictions = result.restrictions();
+        assert_eq!(restrictions.len(), 2);
+        let server_floor = restrictions
+            .iter()
+            .find(|item| item.basis == RestrictionBasis::ServerRetryAfter)
+            .unwrap();
+        assert_eq!(server_floor.server_minimum_seconds, Some(7));
+        assert_eq!(server_floor.not_before, result.observed_at + 7);
+        assert_eq!(server_floor.policy, None);
+        let local_floor = restrictions
+            .iter()
+            .find(|item| item.basis == RestrictionBasis::LocalUnscoped429Cooldown)
+            .unwrap();
+        assert_eq!(local_floor.scope, RestrictionScope::AccountAuthenticated);
+        assert_eq!(local_floor.server_minimum_seconds, None);
+        assert_eq!(local_floor.not_before, result.observed_at + 30);
+        assert_eq!(
+            local_floor.policy.as_deref(),
+            Some("agmi.local_bare_429_cooldown.v1")
+        );
+        let effective = restrictions
+            .iter()
+            .map(RestrictionEvidence::not_before)
+            .max()
+            .unwrap();
+        assert!(effective >= result.observed_at + 30);
         server.await.unwrap();
     }
 

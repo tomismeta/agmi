@@ -776,7 +776,9 @@ fn is_registration_artifact_name(name: &std::ffi::OsStr) -> bool {
     let lower = name.to_string_lossy().to_ascii_lowercase();
     lower == "registration.json"
         || (lower.starts_with("registration-")
-            && (lower.ends_with(".capture.json") || lower.ends_with(".intent.json")))
+            && (lower.ends_with(".capture.json")
+                || lower.ends_with(".intent.json")
+                || lower.ends_with(".pending-capture")))
 }
 
 #[cfg(unix)]
@@ -1000,7 +1002,7 @@ pub(crate) fn opened_fd_is_reserved_system_namespace(metadata: &fs::Metadata) ->
     let Some(roots) = reserved_system_roots() else {
         return true;
     };
-    let hardlinked = metadata.nlink() > 1;
+    let hardlinked = !metadata.is_dir() && metadata.nlink() > 1;
     for root in &roots {
         let resolved_root = canonicalize_existing_prefix(root);
         let root_id = file_identity(root).or_else(|| file_identity(&resolved_root));
@@ -1470,6 +1472,21 @@ mod tests {
             assert!(is_reserved_target(&config, &cred, &state, &capture));
             assert_eq!(
                 read_bounded_regular_checked(&capture, 4096, false, &ctx),
+                Err(RegularReadError::ReservedTarget)
+            );
+            let pending_capture = dir.path().join("registration-000001.pending-capture");
+            assert!(is_reserved_target(&config, &cred, &state, &pending_capture));
+            fs::write(&pending_capture, r#"{"api_key":"pk_pending_secret"}"#).unwrap();
+            assert!(is_reserved_target(&config, &cred, &state, &pending_capture));
+            assert_eq!(
+                read_bounded_regular_checked(&pending_capture, 4096, false, &ctx),
+                Err(RegularReadError::ReservedTarget)
+            );
+            let pending_hard = dir.path().join("innocent-pending-alias.json");
+            fs::hard_link(&pending_capture, &pending_hard).unwrap();
+            assert!(is_reserved_target(&config, &cred, &state, &pending_hard));
+            assert_eq!(
+                read_bounded_regular_checked(&pending_hard, 4096, false, &ctx),
                 Err(RegularReadError::ReservedTarget)
             );
             if let Ok(home) = crate::store::account_home() {

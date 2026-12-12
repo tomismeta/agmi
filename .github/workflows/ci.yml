@@ -1438,6 +1438,10 @@ jobs:
               "Agmi.Outcome.registration_floor_saturates",
               "Agmi.Outcome.clean_refusal_reachable",
               "Agmi.Outcome.canonical_expiry_reachable",
+              "Agmi.Outcome.usable_iff_authority",
+              "Agmi.Outcome.terminal_markers_block_pending_refusal_expiry",
+              "Agmi.Outcome.duplicate_flight_nonpending_conflict",
+              "Agmi.Outcome.terminal_rejection_strict",
           ]
           check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected])
           proc = subprocess.run(

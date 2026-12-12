@@ -227,6 +227,16 @@ def isWalletSource (s : Source) : Bool :=
   | Source.submit | Source.bound => true
   | _ => false
 
+def isRejectedCompatibleStatus (s : Status) : Bool :=
+  match s with
+  | Status.absent | Status.rejected | Status.refused => true
+  | _ => false
+
+def isAcceptedOrProcessingStatus (s : Status) : Bool :=
+  match s with
+  | Status.included | Status.pending | Status.processing => true
+  | _ => false
+
 def pendingCommon (f : Facts) : Bool :=
   f.decode == Decode.object
     && isWalletSource f.source
@@ -245,6 +255,8 @@ def pendingCommon (f : Facts) : Bool :=
     && isAbsentOrYes f.queued
     && isAbsentOrNo f.processed
     && isAbsentOrNo f.halted
+    && isAbsentOrNo f.checkpoint
+    && isAbsentOrNo f.window
 
 def pendingJobCompatible (f : Facts) : Bool :=
   match f.source with
@@ -282,6 +294,8 @@ def expiryOpposes (f : Facts) : Bool :=
     || !isAbsentOrNo f.accepted
     || !isAbsentOrNo f.queued
     || !isAbsentOrNo f.processed
+    || !isAbsentOrNo f.checkpoint
+    || !isAbsentOrNo f.window
     || f.halted == Flag.yes
     || f.nonce.isSome
     || f.nonceBad
@@ -298,6 +312,8 @@ def cleanRefusalBody (f : Facts) : Bool :=
     && isAbsentOrNo f.accepted
     && isAbsentOrNo f.queued
     && isAbsentOrNo f.processed
+    && isAbsentOrNo f.checkpoint
+    && isAbsentOrNo f.window
     && !anyFlagInvalid f
     && !f.nestedOpposition
     && f.nonce.isNone
@@ -311,6 +327,20 @@ def positiveNonce (n : Option U64) : Bool :=
   match n with
   | some v => v.val > 0
   | none => false
+
+def receiptConflict (f : Facts) : Bool :=
+  f.nestedOpposition
+    || f.code != Code.none
+    || f.hasError
+    || f.nonceBad
+    || anyFlagInvalid f
+    || f.ok == Flag.no
+    || f.success == Flag.no
+    || f.accepted == Flag.no
+    || f.processed == Flag.no
+    || f.queued == Flag.yes
+    || f.halted == Flag.yes
+    || !(f.state == State.absent || f.state == State.done)
 
 def decideReceipt (f : Facts) : Decision × Bool :=
   if f.decode == Decode.expiryOpposition then
@@ -332,28 +362,44 @@ def decideReceipt (f : Facts) : Decision × Bool :=
       (Decision.unknown, false)
   else if f.tx != Tx.exactReceipt then
     (Decision.mismatch, false)
-  else if f.nestedOpposition
-      || f.code != Code.none
-      || f.hasError
-      || f.nonceBad
-      || anyFlagInvalid f
-      || f.ok == Flag.no
-      || f.success == Flag.no
-      || f.halted == Flag.yes then
+  else if receiptConflict f then
     (Decision.conflict, false)
   else if !positiveNonce f.nonce then
-    (Decision.unknown, true)
+    (Decision.unknown, false)
   else
     match f.status with
-    | Status.rejected => (Decision.receiptRejected, true)
+    | Status.rejected =>
+      if f.checkpoint == Flag.yes || f.window == Flag.yes then
+        (Decision.conflict, false)
+      else
+        (Decision.receiptRejected, true)
     | Status.included =>
       if f.checkpoint == Flag.yes then
         (Decision.receiptFinal, true)
       else if f.window == Flag.yes then
         (Decision.receiptOpen, true)
       else
-        (Decision.unknown, true)
-    | _ => (Decision.unknown, true)
+        (Decision.unknown, false)
+    | _ => (Decision.unknown, false)
+
+def registrationConflict (f : Facts) : Bool :=
+  !isAbsentOrNo f.ok
+    || !isAbsentOrNo f.success
+    || !isAbsentOrNo f.accepted
+    || !isAbsentOrNo f.queued
+    || !isAbsentOrNo f.processed
+    || !isAbsentOrNo f.checkpoint
+    || !isAbsentOrNo f.window
+    || f.halted == Flag.yes
+    || f.state != State.absent
+    || !isRejectedCompatibleStatus f.status
+    || f.code == Code.duplicateFlight
+    || f.tx != Tx.none
+    || f.job != Binding.absent
+    || f.nonce.isSome
+    || f.nonceBad
+    || f.attested.isSome
+    || f.attestedBad
 
 def decideRegistration (f : Facts) (min : Option U64) : Decision × Bool :=
   if f.decode == Decode.expiryOpposition then
@@ -374,21 +420,10 @@ def decideRegistration (f : Facts) (min : Option U64) : Decision × Bool :=
       (Decision.registered, true)
   else if f.credentialFields then
     (Decision.conflict, false)
+  else if registrationConflict f then
+    (Decision.conflict, false)
   else if f.badDelay then
     (Decision.unknown, false)
-  else if !isAbsentOrNo f.ok
-      || !isAbsentOrNo f.success
-      || !isAbsentOrNo f.accepted
-      || !isAbsentOrNo f.queued
-      || !isAbsentOrNo f.processed
-      || f.halted == Flag.yes
-      || f.tx != Tx.none
-      || f.job != Binding.absent
-      || f.nonce.isSome
-      || f.nonceBad
-      || f.attested.isSome
-      || f.attestedBad then
-    (Decision.conflict, false)
   else if (f.http == Http.h403 && f.proofFields) || (f.http == Http.h429 && f.body.isSome) then
     (Decision.registrationRejected (min.getD ⟨0, by decide⟩), true)
   else
@@ -457,6 +492,9 @@ def nonMineEligible (f : Facts) : Bool :=
     && f.attested.isNone
     && f.ok != Flag.yes
     && f.success != Flag.yes
+    && isAbsentOrNo f.processed
+    && f.checkpoint != Flag.yes
+    && f.window != Flag.yes
     && (f.state == State.absent || (f.source == Source.bound && f.state == State.done))
 
 def refusalRetryDelay (f : Facts) (min : Option U64) : U64 :=
@@ -465,19 +503,56 @@ def refusalRetryDelay (f : Facts) (min : Option U64) : U64 :=
   if delay.val == 0 then ⟨1, by decide⟩ else delay
 
 def decideWalletTerminal (f : Facts) : Decision × Bool :=
-  if nonMineEligible f && isRejectedLane f && isAbsentOrNo f.processed then
-    (Decision.reject, true)
+  if nonMineEligible f && isRejectedLane f then
+    if f.nonce.isSome || f.halted == Flag.yes || !isRejectedCompatibleStatus f.status then
+      (Decision.conflict, false)
+    else
+      (Decision.reject, true)
   else if nonMineEligible f
       && f.source == Source.bound
       && f.state == State.done
       && (f.http == Http.h200 || f.http == Http.h400)
       && isProcessedLane f then
-    if positiveNonce f.nonce then
+    if f.halted == Flag.yes || !isRejectedCompatibleStatus f.status then
+      (Decision.conflict, false)
+    else if positiveNonce f.nonce then
       (Decision.processed, true)
     else
       (Decision.processedUncertain, true)
   else
     decideWalletSuccess f
+
+def dupFlightOr202Conflict (f : Facts) : Bool :=
+  f.code == Code.duplicateFlight
+    || f.tx != Tx.none
+    || f.ok == Flag.no
+    || f.success == Flag.no
+    || f.accepted == Flag.no
+    || f.queued == Flag.no
+    || f.processed == Flag.yes
+    || f.halted == Flag.yes
+    || f.checkpoint == Flag.yes
+    || f.window == Flag.yes
+    || f.nonce.isSome
+    || f.nonceBad
+    || f.attested.isSome
+    || f.attestedBad
+    || (f.http == Http.h202 && (f.hasError || f.code != Code.none))
+    || f.job == Binding.invalid
+    || f.job == Binding.mismatch
+
+def errorConflict (f : Facts) : Bool :=
+  (f.code != Code.none || f.hasError)
+    && (f.ok == Flag.yes
+      || f.success == Flag.yes
+      || f.processed == Flag.yes
+      || f.checkpoint == Flag.yes
+      || f.window == Flag.yes
+      || f.tx != Tx.none
+      || f.attested.isSome
+      || f.attestedBad
+      || f.nonceBad
+      || isAcceptedOrProcessingStatus f.status)
 
 def decideWalletAfter408 (f : Facts) (min : Option U64) : Decision × Bool :=
   if f.source == Source.bound && (f.job == Binding.mismatch || f.job == Binding.invalid) then
@@ -494,20 +569,7 @@ def decideWalletAfter408 (f : Facts) (min : Option U64) : Decision × Bool :=
     else
       (Decision.queue, true)
   else if f.http == Http.h202 || f.code == Code.duplicateFlight then
-    if f.tx != Tx.none
-        || f.ok == Flag.no
-        || f.success == Flag.no
-        || f.accepted == Flag.no
-        || f.queued == Flag.no
-        || f.processed == Flag.yes
-        || f.halted == Flag.yes
-        || f.nonce.isSome
-        || f.nonceBad
-        || f.attested.isSome
-        || f.attestedBad
-        || (f.http == Http.h202 && f.code != Code.duplicateFlight && (f.hasError || f.code != Code.none))
-        || f.job == Binding.invalid
-        || f.job == Binding.mismatch then
+    if dupFlightOr202Conflict f then
       (Decision.conflict, false)
     else
       (Decision.unknown, false)
@@ -527,7 +589,7 @@ def decideWalletAfter408 (f : Facts) (min : Option U64) : Decision × Bool :=
       || f.queued == Flag.yes
       || isPendingState f.state then
     (Decision.conflict, false)
-  else if (f.code != Code.none || f.hasError) && (f.ok == Flag.yes || f.success == Flag.yes) then
+  else if errorConflict f then
     (Decision.conflict, false)
   else
     decideWalletTerminal f
@@ -683,7 +745,8 @@ private theorem decideReceipt_contradiction (f : Facts)
         · simp [isAuthorityDecision]
         · split
           · exact ⟨rfl, rfl⟩
-          · have hFail : (f.nestedOpposition || f.code != Code.none || f.hasError || f.nonceBad || anyFlagInvalid f || f.ok == Flag.no || f.success == Flag.no || f.halted == Flag.yes) = true := by
+          · have hFail : receiptConflict f = true := by
+              unfold receiptConflict
               rcases h with h | h | h | h
               · simp [h]
               · simp [h]
@@ -817,6 +880,7 @@ private theorem decideWalletSuccess_range (f : Facts) :
       · exact Or.inl rfl
 
 private theorem decideWalletTerminal_range (f : Facts) :
+    (decideWalletTerminal f).1 = Decision.conflict ∨
     (decideWalletTerminal f).1 = Decision.reject ∨
     (decideWalletTerminal f).1 = Decision.processed ∨
     (decideWalletTerminal f).1 = Decision.processedUncertain ∨
@@ -825,15 +889,19 @@ private theorem decideWalletTerminal_range (f : Facts) :
     (decideWalletTerminal f).1 = Decision.include := by
   unfold decideWalletTerminal
   split
-  · exact Or.inl rfl
+  · split
+    · exact Or.inl rfl
+    · exact Or.inr (Or.inl rfl)
   · split
     · split
-      · exact Or.inr (Or.inl rfl)
-      · exact Or.inr (Or.inr (Or.inl rfl))
+      · exact Or.inl rfl
+      · split
+        · exact Or.inr (Or.inr (Or.inl rfl))
+        · exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
     · rcases decideWalletSuccess_range f with h | h | h
-      · exact Or.inr (Or.inr (Or.inr (Or.inl h)))
       · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h))))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h)))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h)))))
 
 private theorem decideWalletAfter408_no_expire (f : Facts) (min : Option U64) :
     (decideWalletAfter408 f min).1 ≠ Decision.expire := by
@@ -848,7 +916,7 @@ private theorem decideWalletAfter408_no_expire (f : Facts) (min : Option U64) :
   split; · split <;> simp
   split; · simp
   split; · simp
-  rcases decideWalletTerminal_range f with h | h | h | h | h | h <;> simp [h]
+  rcases decideWalletTerminal_range f with h | h | h | h | h | h | h <;> simp [h]
 
 private theorem decideWalletAfter408_no_receiptFinal (f : Facts) (min : Option U64) :
     (decideWalletAfter408 f min).1 ≠ Decision.receiptFinal := by
@@ -863,7 +931,7 @@ private theorem decideWalletAfter408_no_receiptFinal (f : Facts) (min : Option U
   split; · split <;> simp
   split; · simp
   split; · simp
-  rcases decideWalletTerminal_range f with h | h | h | h | h | h <;> simp [h]
+  rcases decideWalletTerminal_range f with h | h | h | h | h | h | h <;> simp [h]
 
 private theorem decideReceipt_mismatch_not_usable (f : Facts)
     (h : (decideReceipt f).1 = Decision.mismatch) :
@@ -892,7 +960,7 @@ private theorem decideWalletAfter408_mismatch_not_usable (f : Facts) (min : Opti
     split at h; · split at h <;> cases h
     split at h; · cases h
     split at h; · cases h
-    rcases decideWalletTerminal_range f with ht | ht | ht | ht | ht | ht <;> rw [ht] at h <;> cases h
+    rcases decideWalletTerminal_range f with ht | ht | ht | ht | ht | ht | ht <;> rw [ht] at h <;> cases h
 
 private theorem decideWallet_mismatch_not_usable (f : Facts) (min : Option U64)
     (h : (decideWallet f min).1 = Decision.mismatch) :
@@ -958,7 +1026,7 @@ private theorem decideWalletAfter408_queue_implies_pending (f : Facts) (min : Op
       split at h; · split at h <;> cases h
       split at h; · cases h
       split at h; · cases h
-      rcases decideWalletTerminal_range f with ht | ht | ht | ht | ht | ht <;> rw [ht] at h <;> cases h)
+      rcases decideWalletTerminal_range f with ht | ht | ht | ht | ht | ht | ht <;> rw [ht] at h <;> cases h)
 
 private theorem decideWallet_queue_implies_pending (f : Facts) (min : Option U64)
     (h : (decideWallet f min).1 = Decision.queue ∨ (decideWallet f min).1 = Decision.pendingBound) :
@@ -1160,7 +1228,11 @@ theorem failure_not_receipt_final (f : Facts)
       ∨ f.tx ≠ Tx.exactReceipt
       ∨ f.ok = Flag.no
       ∨ f.success = Flag.no
+      ∨ f.accepted = Flag.no
+      ∨ f.processed = Flag.no
+      ∨ f.queued = Flag.yes
       ∨ f.halted = Flag.yes
+      ∨ (f.state ≠ State.absent ∧ f.state ≠ State.done)
       ∨ f.hasError = true
       ∨ f.nestedOpposition = true
       ∨ f.code ≠ Code.none
@@ -1180,7 +1252,11 @@ theorem failure_not_receipt_final (f : Facts)
       f.tx = Tx.exactReceipt ∧
       f.ok ≠ Flag.no ∧
       f.success ≠ Flag.no ∧
+      f.accepted ≠ Flag.no ∧
+      f.processed ≠ Flag.no ∧
+      f.queued ≠ Flag.yes ∧
       f.halted ≠ Flag.yes ∧
+      (f.state = State.absent ∨ f.state = State.done) ∧
       f.hasError = false ∧
       f.nestedOpposition = false ∧
       f.code = Code.none ∧
@@ -1223,8 +1299,9 @@ theorem failure_not_receipt_final (f : Facts)
                 split at hFinal
                 · cases hFinal
                 · rename_i hNoFail
-                  simp only [Bool.or_eq_true, beq_iff_eq, not_or, Bool.not_eq_true] at hNoFail
-                  have hCodeNone : f.code = Code.none := eq_of_bne_false hNoFail.1.1.1.1.1.1.2
+                  unfold receiptConflict at hNoFail
+                  simp only [Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq, not_or, Bool.not_eq_true, Bool.not_eq_false] at hNoFail
+                  have hCodeNone : f.code = Code.none := eq_of_bne_false hNoFail.1.1.1.1.1.1.1.1.1.1.2
                   split at hFinal
                   · cases hFinal
                   · rename_i hPos
@@ -1236,36 +1313,43 @@ theorem failure_not_receipt_final (f : Facts)
                       · rename_i hCk
                         simp only [beq_iff_eq] at hCk
                         exact ⟨rfl, h200, hObj, hNotMis.1.1.1.1.1.1, hNotMis.1.1.1.1.1.2, hTx,
-                          hNoFail.1.1.2, hNoFail.1.2, hNoFail.2, hNoFail.1.1.1.1.1.2,
-                          hNoFail.1.1.1.1.1.1.1, hCodeNone, hNoFail.1.1.1.1.2,
-                          hNoFail.1.1.1.2, hPos, rfl, hCk⟩
+                          hNoFail.1.1.1.1.1.1.2, hNoFail.1.1.1.1.1.2, hNoFail.1.1.1.1.2,
+                          hNoFail.1.1.1.2, hNoFail.1.1.2, hNoFail.1.2, hNoFail.2,
+                          hNoFail.1.1.1.1.1.1.1.1.1.2, hNoFail.1.1.1.1.1.1.1.1.1.1.1, hCodeNone,
+                          hNoFail.1.1.1.1.1.1.1.1.2, hNoFail.1.1.1.1.1.1.1.2, hPos, rfl, hCk⟩
                       · split at hFinal <;> cases hFinal
+                    | rejected =>
+                      simp only [hSt] at hFinal
+                      split at hFinal <;> cases hFinal
                     | _ => simp [hSt] at hFinal
-  rcases hReq with ⟨r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17⟩
-  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;> simp_all
+  rcases hReq with ⟨r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20, r21⟩
+  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;> simp_all
 
 private theorem decideWalletTerminal_processed_requires_nonce (f : Facts)
     (hw : (decideWalletTerminal f).1 = Decision.processed) :
     f.source = Source.bound ∧ f.state = State.done ∧ f.nonceBad = false ∧ ∃ n, f.nonce = some n ∧ n.val > 0 := by
   unfold decideWalletTerminal at hw
-  split at hw; · cases hw
+  split at hw
+  · split at hw <;> cases hw
   split at hw
   · rename_i hProc
     split at hw
-    · rename_i hPos
-      simp only [Bool.and_eq_true, beq_iff_eq] at hProc
-      have hNm : nonMineEligible f = true := hProc.1.1.1.1
-      have hSrc : f.source = Source.bound := hProc.1.1.1.2
-      have hSt : f.state = State.done := hProc.1.1.2
-      unfold nonMineEligible at hNm
-      simp only [Bool.and_eq_true, Bool.not_eq_true'] at hNm
-      have hNb : f.nonceBad = false := hNm.1.1.1.1.1.2
-      cases hN : f.nonce with
-      | none => simp [positiveNonce, hN] at hPos
-      | some v =>
-        simp only [positiveNonce, hN, decide_eq_true_eq] at hPos
-        exact ⟨hSrc, hSt, hNb, ⟨v, rfl, hPos⟩⟩
     · cases hw
+    · split at hw
+      · rename_i hPos
+        simp only [Bool.and_eq_true, beq_iff_eq] at hProc
+        have hNm : nonMineEligible f = true := hProc.1.1.1.1
+        have hSrc : f.source = Source.bound := hProc.1.1.1.2
+        have hSt : f.state = State.done := hProc.1.1.2
+        unfold nonMineEligible at hNm
+        simp only [Bool.and_eq_true, Bool.not_eq_true'] at hNm
+        have hNb : f.nonceBad = false := hNm.1.1.1.1.1.1.1.1.2
+        cases hN : f.nonce with
+        | none => simp [positiveNonce, hN] at hPos
+        | some v =>
+          simp only [positiveNonce, hN, decide_eq_true_eq] at hPos
+          exact ⟨hSrc, hSt, hNb, ⟨v, rfl, hPos⟩⟩
+      · cases hw
   · rcases decideWalletSuccess_range f with hs | hs | hs <;> rw [hs] at hw <;> cases hw
 
 private theorem decideWalletAfter408_processed_requires_nonce (f : Facts) (min : Option U64)
@@ -1332,6 +1416,12 @@ theorem unknown_registration_no_retry (f : Facts)
       f.credentialFields = false ∧
       f.badDelay = false ∧
       f.nestedOpposition = false ∧
+      f.state = State.absent ∧
+      isRejectedCompatibleStatus f.status = true ∧
+      isAbsentOrNo f.checkpoint = true ∧
+      isAbsentOrNo f.window = true ∧
+      f.code ≠ Code.duplicateFlight ∧
+      f.code ≠ Code.conflict ∧
       d = (minimum f.header f.body).getD ⟨0, by decide⟩ ∧
       ((f.http = Http.h403 ∧ f.proofFields = true) ∨ (f.http = Http.h429 ∧ f.body.isSome = true))) := by
   refine ⟨?_, ?_, ?_⟩
@@ -1352,7 +1442,7 @@ theorem unknown_registration_no_retry (f : Facts)
         split at hRej
         · cases hRej
         · rename_i hNoConf
-          simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hNoConf
+          simp only [Bool.or_eq_true, beq_iff_eq, not_or, Bool.not_eq_true] at hNoConf
           split at hRej
           · repeat (first | split at hRej | cases hRej)
           · split at hRej
@@ -1361,15 +1451,22 @@ theorem unknown_registration_no_retry (f : Facts)
               simp only [Bool.not_eq_true] at hNoCred
               split at hRej
               · cases hRej
-              · rename_i hNoBadDelay
-                simp only [Bool.not_eq_true] at hNoBadDelay
+              · rename_i hClean
+                unfold registrationConflict at hClean
+                simp only [Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq, not_or, Bool.not_eq_false, Bool.not_eq_true] at hClean
+                have hStateAbs : f.state = State.absent := eq_of_bne_false hClean.1.1.1.1.1.1.1.1.2
                 split at hRej
                 · cases hRej
-                · split at hRej
+                · rename_i hNoBadDelay
+                  simp only [Bool.not_eq_true] at hNoBadDelay
+                  split at hRej
                   · rename_i hRejCond
                     injection hRej with hDEq
                     simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hRejCond
-                    exact ⟨hObj, hNoCred, hNoBadDelay, hNoConf.1.1, hDEq.symm, hRejCond⟩
+                    exact ⟨hObj, hNoCred, hNoBadDelay, hNoConf.1.1, hStateAbs,
+                      hClean.1.1.1.1.1.1.1.2, hClean.1.1.1.1.1.1.1.1.1.1.1.2,
+                      hClean.1.1.1.1.1.1.1.1.1.1.2, hClean.1.1.1.1.1.1.2,
+                      hNoConf.1.2, hDEq.symm, hRejCond⟩
                   · cases hRej
 
 def cleanRefusalWitness : Facts := {
@@ -1461,5 +1558,376 @@ theorem canonical_expiry_reachable :
       usable := true
     } := by
   decide
+
+private theorem decideWalletSuccess_usable_iff_authority (f : Facts) :
+    (decideWalletSuccess f).2 = isAuthorityDecision (decideWalletSuccess f).1 := by
+  unfold decideWalletSuccess
+  split
+  · rfl
+  · cases f.lane <;> dsimp only <;> split <;> rfl
+
+private theorem decideWalletTerminal_usable_iff_authority (f : Facts) :
+    (decideWalletTerminal f).2 = isAuthorityDecision (decideWalletTerminal f).1 := by
+  unfold decideWalletTerminal
+  split
+  · split <;> rfl
+  · split
+    · split
+      · rfl
+      · split <;> rfl
+    · exact decideWalletSuccess_usable_iff_authority f
+
+private theorem decideWalletAfter408_usable_iff_authority (f : Facts) (min : Option U64) :
+    (decideWalletAfter408 f min).2 = isAuthorityDecision (decideWalletAfter408 f min).1 := by
+  unfold decideWalletAfter408
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  split; · split <;> rfl
+  split; · split <;> rfl
+  split; · rfl
+  split; · split <;> rfl
+  split; · rfl
+  split; · rfl
+  exact decideWalletTerminal_usable_iff_authority f
+
+theorem usable_iff_authority (f : Facts) :
+    (decide f).usable = isAuthorityDecision (decide f).decision := by
+  unfold decide
+  cases f.source with
+  | receipt =>
+    dsimp only
+    unfold decideReceipt
+    repeat (first | split | rfl)
+  | registration =>
+    dsimp only
+    unfold decideRegistration
+    repeat (first | split | rfl)
+  | submit =>
+    dsimp only
+    unfold decideWallet
+    split; · rfl
+    split
+    · split; · rfl
+      split; · rfl
+      split
+      · split; · rfl
+        split <;> rfl
+      · exact decideWalletAfter408_usable_iff_authority f _
+    · exact decideWalletAfter408_usable_iff_authority f _
+  | bound =>
+    dsimp only
+    unfold decideWallet
+    split; · rfl
+    split
+    · split; · rfl
+      split; · rfl
+      split
+      · split; · rfl
+        split <;> rfl
+      · exact decideWalletAfter408_usable_iff_authority f _
+    · exact decideWalletAfter408_usable_iff_authority f _
+
+private theorem terminal_marker_blocks_pending (f : Facts)
+    (h : f.checkpoint = Flag.yes ∨ f.window = Flag.yes) :
+    pending f = false := by
+  unfold pending pendingCommon
+  rcases h with h | h <;> simp [h, isAbsentOrNo]
+
+private theorem terminal_marker_blocks_cleanRefusal (f : Facts)
+    (h : f.checkpoint = Flag.yes ∨ f.window = Flag.yes) :
+    cleanRefusalBody f = false := by
+  unfold cleanRefusalBody
+  rcases h with h | h <;> simp [h, isAbsentOrNo]
+
+private theorem terminal_marker_opposes_expiry (f : Facts)
+    (h : f.checkpoint = Flag.yes ∨ f.window = Flag.yes) :
+    expiryOpposes f = true := by
+  unfold expiryOpposes
+  rcases h with h | h <;> simp [h, isAbsentOrNo]
+
+private theorem decideWalletAfter408_no_retry_of_terminal_marker (f : Facts) (min : Option U64)
+    (h : f.checkpoint = Flag.yes ∨ f.window = Flag.yes) :
+    isRetry (decideWalletAfter408 f min).1 = false := by
+  have hRef : cleanRefusalBody f = false := terminal_marker_blocks_cleanRefusal f h
+  unfold decideWalletAfter408
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  split; · split <;> rfl
+  split; · split <;> rfl
+  split; · rfl
+  split; · simp [hRef, isRetry]
+  split; · rfl
+  split; · rfl
+  rcases decideWalletTerminal_range f with ht | ht | ht | ht | ht | ht | ht <;> simp [ht, isRetry]
+
+theorem terminal_markers_block_pending_refusal_expiry (f : Facts)
+    (h : f.checkpoint = Flag.yes ∨ f.window = Flag.yes) :
+    pending f = false ∧
+    (decide f).decision ≠ Decision.queue ∧
+    (decide f).decision ≠ Decision.pendingBound ∧
+    isRetry (decide f).decision = false ∧
+    (decide f).decision ≠ Decision.expire ∧
+    (decide f).scope ≠ Scope.resource := by
+  have hPend : pending f = false := terminal_marker_blocks_pending f h
+  have hOpp : expiryOpposes f = true := terminal_marker_opposes_expiry f h
+  refine ⟨hPend, ?_, ?_, ?_, ?_, ?_⟩
+  · intro hQ
+    have hp := queue_implies_pending f (Or.inl hQ)
+    rw [hPend] at hp
+    cases hp
+  · intro hPb
+    have hp := queue_implies_pending f (Or.inr hPb)
+    rw [hPend] at hp
+    cases hp
+  · cases hSrc : f.source with
+    | receipt =>
+      unfold decide
+      simp only [hSrc, decideReceipt]
+      repeat (first | split | rfl)
+    | registration =>
+      exact (unknown_registration_no_retry f hSrc).1
+    | submit =>
+      unfold decide
+      simp only [hSrc, decideWallet]
+      split; · rfl
+      split
+      · split; · rfl
+        split; · rfl
+        split
+        · split; · rfl
+          split <;> rfl
+        · exact decideWalletAfter408_no_retry_of_terminal_marker f _ h
+      · exact decideWalletAfter408_no_retry_of_terminal_marker f _ h
+    | bound =>
+      unfold decide
+      simp only [hSrc, decideWallet]
+      split; · rfl
+      split
+      · split; · rfl
+        split; · rfl
+        split
+        · split; · rfl
+          split <;> rfl
+        · exact decideWalletAfter408_no_retry_of_terminal_marker f _ h
+      · exact decideWalletAfter408_no_retry_of_terminal_marker f _ h
+  · intro hExp
+    have hRes := expiry_only_bound_undisputed f hExp
+    rw [hOpp] at hRes
+    cases hRes.2.2.2.2.2.2.2.2.2
+  · intro hScope
+    have hRes := resource_scope_requires_bound_pending f hScope
+    rw [hPend] at hRes
+    cases hRes.1
+
+private theorem decideWalletAfter408_dup_conflict (f : Facts) (min : Option U64)
+    (hDec : f.decode = Decode.object)
+    (hCode : f.code = Code.duplicateFlight)
+    (hPend : pending f = false) :
+    ((decideWalletAfter408 f min).1 = Decision.conflict ∨ (decideWalletAfter408 f min).1 = Decision.mismatch) ∧
+    (decideWalletAfter408 f min).2 = false := by
+  unfold decideWalletAfter408
+  split
+  · exact ⟨Or.inr rfl, rfl⟩
+  · simp [hDec, hCode, hPend, dupFlightOr202Conflict]
+
+theorem duplicate_flight_nonpending_conflict (f : Facts)
+    (hSrc : f.source = Source.submit ∨ f.source = Source.bound)
+    (hDec : f.decode = Decode.object)
+    (hCode : f.code = Code.duplicateFlight)
+    (hPend : pending f = false) :
+    ((decide f).decision = Decision.conflict ∨ (decide f).decision = Decision.mismatch) ∧
+    (decide f).usable = false := by
+  have hOpp : expiryOpposes f = true := by simp [expiryOpposes, hCode]
+  unfold decide
+  rcases hSrc with hs | hs <;> (
+    simp only [hs, decideWallet]
+    split
+    · exact ⟨Or.inr rfl, rfl⟩
+    · split
+      · split
+        · exact ⟨Or.inl rfl, rfl⟩
+        · split
+          · rename_i hNotObj
+            simp [hDec] at hNotObj
+          · split
+            · simp [hOpp]
+            · exact decideWalletAfter408_dup_conflict f _ hDec hCode hPend
+      · exact decideWalletAfter408_dup_conflict f _ hDec hCode hPend)
+
+private theorem decideWalletTerminal_reject_strict (f : Facts)
+    (h : (decideWalletTerminal f).1 = Decision.reject) :
+    isRejectedCompatibleStatus f.status = true ∧
+    isAbsentOrNo f.processed = true ∧
+    f.checkpoint ≠ Flag.yes ∧
+    f.window ≠ Flag.yes ∧
+    f.halted ≠ Flag.yes ∧
+    f.nonce = none := by
+  unfold decideWalletTerminal at h
+  split at h
+  · rename_i hRej
+    split at h
+    · cases h
+    · rename_i hClean
+      simp only [Bool.and_eq_true] at hRej
+      have hNm := hRej.1
+      unfold nonMineEligible at hNm
+      simp only [Bool.and_eq_true, bne_iff_ne] at hNm
+      simp only [Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq, not_or, Bool.not_eq_false, Bool.not_eq_true] at hClean
+      have hNone : f.nonce = none := by
+        cases hN : f.nonce with
+        | none => rfl
+        | some v => simp [hN] at hClean
+      exact ⟨hClean.2, hNm.1.1.1.2, hNm.1.1.2, hNm.1.2, hClean.1.2, hNone⟩
+  · split at h
+    · split at h
+      · cases h
+      · split at h <;> cases h
+    · rcases decideWalletSuccess_range f with hs | hs | hs <;> rw [hs] at h <;> cases h
+
+private theorem decideWalletTerminal_processed_strict (f : Facts)
+    (h : (decideWalletTerminal f).1 = Decision.processed ∨ (decideWalletTerminal f).1 = Decision.processedUncertain) :
+    isRejectedCompatibleStatus f.status = true ∧
+    isAbsentOrNo f.processed = true ∧
+    f.checkpoint ≠ Flag.yes ∧
+    f.window ≠ Flag.yes ∧
+    f.halted ≠ Flag.yes := by
+  unfold decideWalletTerminal at h
+  split at h
+  · split at h <;> (rcases h with h | h <;> cases h)
+  · split at h
+    · rename_i hProc
+      split at h
+      · rcases h with h | h <;> cases h
+      · rename_i hClean
+        simp only [Bool.and_eq_true] at hProc
+        have hNm := hProc.1.1.1.1
+        unfold nonMineEligible at hNm
+        simp only [Bool.and_eq_true, bne_iff_ne] at hNm
+        simp only [Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq, not_or, Bool.not_eq_false] at hClean
+        exact ⟨hClean.2, hNm.1.1.1.2, hNm.1.1.2, hNm.1.2, hClean.1⟩
+    · rcases decideWalletSuccess_range f with hs | hs | hs <;> (rcases h with h | h <;> rw [hs] at h <;> cases h)
+
+private theorem decideWalletAfter408_reject_strict (f : Facts) (min : Option U64)
+    (h : (decideWalletAfter408 f min).1 = Decision.reject) :
+    isRejectedCompatibleStatus f.status = true ∧
+    isAbsentOrNo f.processed = true ∧
+    f.checkpoint ≠ Flag.yes ∧
+    f.window ≠ Flag.yes ∧
+    f.halted ≠ Flag.yes ∧
+    f.nonce = none := by
+  unfold decideWalletAfter408 at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · split at h <;> cases h
+  split at h; · split at h <;> cases h
+  split at h; · cases h
+  split at h; · split at h <;> cases h
+  split at h; · cases h
+  split at h; · cases h
+  exact decideWalletTerminal_reject_strict f h
+
+private theorem decideWalletAfter408_processed_strict (f : Facts) (min : Option U64)
+    (h : (decideWalletAfter408 f min).1 = Decision.processed ∨ (decideWalletAfter408 f min).1 = Decision.processedUncertain) :
+    isRejectedCompatibleStatus f.status = true ∧
+    isAbsentOrNo f.processed = true ∧
+    f.checkpoint ≠ Flag.yes ∧
+    f.window ≠ Flag.yes ∧
+    f.halted ≠ Flag.yes := by
+  unfold decideWalletAfter408 at h
+  split at h; · rcases h with h | h <;> cases h
+  split at h; · rcases h with h | h <;> cases h
+  split at h; · rcases h with h | h <;> cases h
+  split at h; · rcases h with h | h <;> cases h
+  split at h; · split at h <;> (rcases h with h | h <;> cases h)
+  split at h; · split at h <;> (rcases h with h | h <;> cases h)
+  split at h; · rcases h with h | h <;> cases h
+  split at h; · split at h <;> (rcases h with h | h <;> cases h)
+  split at h; · rcases h with h | h <;> cases h
+  split at h; · rcases h with h | h <;> cases h
+  exact decideWalletTerminal_processed_strict f h
+
+theorem terminal_rejection_strict (f : Facts) :
+    ((decide f).decision = Decision.reject →
+      isRejectedCompatibleStatus f.status = true ∧
+      isAbsentOrNo f.processed = true ∧
+      f.checkpoint ≠ Flag.yes ∧
+      f.window ≠ Flag.yes ∧
+      f.halted ≠ Flag.yes ∧
+      f.nonce = none) ∧
+    (((decide f).decision = Decision.processed ∨ (decide f).decision = Decision.processedUncertain) →
+      isRejectedCompatibleStatus f.status = true ∧
+      isAbsentOrNo f.processed = true ∧
+      f.checkpoint ≠ Flag.yes ∧
+      f.window ≠ Flag.yes ∧
+      f.halted ≠ Flag.yes) := by
+  refine ⟨?_, ?_⟩
+  · intro h
+    unfold decide at h
+    cases hSrc : f.source with
+    | receipt =>
+      simp only [hSrc, decideReceipt] at h
+      repeat (first | split at h | cases h)
+    | registration =>
+      simp only [hSrc, decideRegistration] at h
+      repeat (first | split at h | cases h)
+    | submit =>
+      simp only [hSrc, decideWallet] at h
+      split at h; · cases h
+      split at h
+      · split at h; · cases h
+        split at h; · cases h
+        split at h
+        · split at h; · cases h
+          split at h <;> cases h
+        · exact decideWalletAfter408_reject_strict f _ h
+      · exact decideWalletAfter408_reject_strict f _ h
+    | bound =>
+      simp only [hSrc, decideWallet] at h
+      split at h; · cases h
+      split at h
+      · split at h; · cases h
+        split at h; · cases h
+        split at h
+        · split at h; · cases h
+          split at h <;> cases h
+        · exact decideWalletAfter408_reject_strict f _ h
+      · exact decideWalletAfter408_reject_strict f _ h
+  · intro h
+    unfold decide at h
+    cases hSrc : f.source with
+    | receipt =>
+      simp only [hSrc, decideReceipt] at h
+      rcases h with h | h <;> repeat (first | split at h | cases h)
+    | registration =>
+      simp only [hSrc, decideRegistration] at h
+      rcases h with h | h <;> repeat (first | split at h | cases h)
+    | submit =>
+      simp only [hSrc, decideWallet] at h
+      split at h; · rcases h with h | h <;> cases h
+      split at h
+      · split at h; · rcases h with h | h <;> cases h
+        split at h; · rcases h with h | h <;> cases h
+        split at h
+        · split at h; · rcases h with h | h <;> cases h
+          split at h <;> (rcases h with h | h <;> cases h)
+        · exact decideWalletAfter408_processed_strict f _ h
+      · exact decideWalletAfter408_processed_strict f _ h
+    | bound =>
+      simp only [hSrc, decideWallet] at h
+      split at h; · rcases h with h | h <;> cases h
+      split at h
+      · split at h; · rcases h with h | h <;> cases h
+        split at h; · rcases h with h | h <;> cases h
+        split at h
+        · split at h; · rcases h with h | h <;> cases h
+          split at h <;> (rcases h with h | h <;> cases h)
+        · exact decideWalletAfter408_processed_strict f _ h
+      · exact decideWalletAfter408_processed_strict f _ h
 
 end Agmi.Outcome

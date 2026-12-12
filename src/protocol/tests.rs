@@ -525,14 +525,22 @@ async fn unavailable_bodies_retain_safe_categories_status_and_retry_after() {
     let echoed_duplicate = r#"{"state":"expired","error":{"code":"job_expired"},"processed":true,"retry_after_seconds":900,"detail":["private-test-credenti\u0061l"],"detail":"ordinary"}"#;
     let echoed_throttle =
         r#"{"retry_after_seconds":0,"detail":"private-test-credential","detail":"ordinary"}"#;
-    for (endpoint, status, body, length, failure) in [
-        (Endpoint::Status, 429, "", 0, ReadFailure::InvalidJson),
+    for (endpoint, status, body, length, failure, expected_delay) in [
+        (
+            Endpoint::Status,
+            429,
+            "",
+            0,
+            ReadFailure::InvalidJson,
+            Some(300),
+        ),
         (
             Endpoint::Status,
             503,
             "<html>unavailable</html>",
             24,
             ReadFailure::InvalidJson,
+            Some(300),
         ),
         (
             Endpoint::Status,
@@ -540,6 +548,7 @@ async fn unavailable_bodies_retain_safe_categories_status_and_retry_after() {
             "{",
             100,
             ReadFailure::BodyInterrupted,
+            Some(300),
         ),
         (
             Endpoint::Status,
@@ -547,6 +556,7 @@ async fn unavailable_bodies_retain_safe_categories_status_and_retry_after() {
             "",
             MAX_RESPONSE_BYTES + 1,
             ReadFailure::ResponseTooLarge,
+            Some(300),
         ),
         (
             Endpoint::Status,
@@ -554,13 +564,15 @@ async fn unavailable_bodies_retain_safe_categories_status_and_retry_after() {
             "\"private-test-credential\"",
             25,
             ReadFailure::CredentialEchoRedacted,
+            Some(300),
         ),
         (
             Endpoint::Job,
             408,
             invalid_expiry,
             invalid_expiry.len(),
-            ReadFailure::InvalidJson,
+            ReadFailure::BoundJobExpiryConflict,
+            Some(900),
         ),
         (
             Endpoint::Job,
@@ -568,13 +580,15 @@ async fn unavailable_bodies_retain_safe_categories_status_and_retry_after() {
             echoed_expiry,
             echoed_expiry.len(),
             ReadFailure::CredentialEchoRedacted,
+            Some(900),
         ),
         (
             Endpoint::Job,
             408,
             echoed_duplicate,
             echoed_duplicate.len(),
-            ReadFailure::CredentialEchoRedacted,
+            ReadFailure::BoundJobExpiryConflict,
+            Some(900),
         ),
         (
             Endpoint::Identity,
@@ -582,6 +596,7 @@ async fn unavailable_bodies_retain_safe_categories_status_and_retry_after() {
             echoed_throttle,
             echoed_throttle.len(),
             ReadFailure::CredentialEchoRedacted,
+            Some(0),
         ),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -629,15 +644,25 @@ async fn unavailable_bodies_retain_safe_categories_status_and_retry_after() {
                 hosted.authenticated_retry_minimum(),
                 Some((30, RestrictionBasis::LocalUnscoped429Cooldown))
             );
+            let effective = hosted
+                .restrictions()
+                .iter()
+                .map(RestrictionEvidence::not_before)
+                .max()
+                .unwrap();
+            assert!(effective >= hosted.observed_at + 30);
         }
         let response = hosted.response;
         assert_eq!(response.status, status);
-        assert_eq!(
-            response.retry_after_seconds,
-            (endpoint != Endpoint::Identity).then_some(300)
-        );
+        assert_eq!(response.retry_after_seconds, expected_delay);
         assert_eq!(response.read_failure, Some(failure));
         assert!(response.body.is_null());
+        if failure == ReadFailure::BoundJobExpiryConflict {
+            assert_eq!(
+                classify_source(LaneId::Answer, &response, ResponseSource::BoundJob),
+                unknown(BOUND_JOB_EXPIRY_CONFLICT)
+            );
+        }
         let public = serde_json::to_string(&response).unwrap();
         assert!(!public.contains("private-test-credential"));
         assert!(!public.contains("127.0.0.1"));
@@ -720,7 +745,13 @@ fn echoed_credentials_are_detected_even_when_json_escaped() {
         br#"{"p\u006b_fixture":"value","pk_fixture":"duplicate"}"#,
         br#"{"nested":{"old":"pk_fixture","old":"harmless"}}"#,
     ] {
-        assert_eq!(decode(body), Err(ReadFailure::CredentialEchoRedacted));
+        assert_eq!(
+            decode(body),
+            Ok((
+                DecodedBody::Discarded(ReadFailure::CredentialEchoRedacted),
+                None
+            ))
+        );
     }
     assert_eq!(
         decode(br#"{"ordinary":"value"}"#),
@@ -1019,6 +1050,8 @@ fn bound_expiry_distinguishes_missing_facts_from_contradictions() {
         br#"{"state":"expired","error":{"code":"duplicate_in_flight"}}"#,
         br#"{"state":"expired","error":{"code":"job_expired","processed":true}}"#,
         br#"{"state":"expired","error":"job_expired","status":"running"}"#,
+        br#"{"state":"expired","code":"job_expired","checkpoint_covered":true}"#,
+        br#"{"state":"expired","code":"job_expired","halted":true,"halted":false}"#,
     ] {
         assert_eq!(classify(bytes), unknown(BOUND_JOB_EXPIRY_CONFLICT));
     }
@@ -1509,6 +1542,7 @@ fn refusal_nested_error_and_ill_typed_flags_produce_contradictory_acceptance() {
             json!({"error":{"ok":"false"}}),
             json!({"error":{"error":{"next_nonce":5}}}),
             json!({"error":{"attested":1}}),
+            json!({"error":{"code":"rate_limited","error":"already_answered"}}),
             json!({"ok":"false"}),
             json!({"accepted":1}),
             json!({"queued":null}),
@@ -1599,4 +1633,66 @@ fn bound_pending_and_duplicate_in_flight_share_outcome_predicate_and_scope() {
     assert_eq!(res_mismatch.scope, crate::decision::outcome::Scope::Account);
     assert!(!res_mismatch.usable);
     assert_eq!(outcome_mismatch, unknown("job_binding_mismatch"));
+
+    let mut checkpoint_202 = response(202, json!({"job_id":"q","checkpoint_covered":true}));
+    checkpoint_202.retry_after_seconds = Some(15);
+    let (res_cp, outcome_cp) = classify_wallet(
+        LaneId::Answer,
+        &checkpoint_202,
+        ResponseSource::Submit,
+        None,
+        true,
+        false,
+    );
+    assert!(matches!(outcome_cp, Outcome::Unknown { .. }));
+    assert_eq!(res_cp.scope, crate::decision::outcome::Scope::Account);
+    assert!(!res_cp.usable);
+}
+
+#[test]
+fn contradictory_duplicate_flight_and_terminal_rejections_stay_unknown() {
+    let dup_no_job = response(
+        429,
+        json!({"error":"duplicate_in_flight","state":"processing"}),
+    );
+    let (res_dup, outcome_dup) = classify_wallet(
+        LaneId::Answer,
+        &dup_no_job,
+        ResponseSource::Submit,
+        None,
+        true,
+        false,
+    );
+    assert_eq!(
+        res_dup.decision,
+        crate::decision::outcome::Decision::Conflict
+    );
+    assert_eq!(outcome_dup, unknown("contradictory_acceptance"));
+    let ev = response_evidence(LaneId::Answer, ResponseSource::Submit, Some(&dup_no_job));
+    assert_eq!(ev.reason, "contradictory_acceptance");
+
+    let dup_409_included = response(
+        409,
+        json!({"error":"duplicate_answer","status":"included","next_nonce":7}),
+    );
+    let outcome_409 = classify_source(LaneId::Answer, &dup_409_included, ResponseSource::Submit);
+    assert!(matches!(outcome_409, Outcome::Unknown { .. }));
+
+    for done_stale in [
+        response(
+            200,
+            json!({"state":"done","error":"stale_seed","status":"included","next_nonce":7}),
+        ),
+        response(
+            400,
+            json!({"state":"done","error":"stale_seed","accepted":true,"next_nonce":7}),
+        ),
+        response(
+            200,
+            json!({"state":"done","error":"stale_seed","checkpoint_covered":true,"next_nonce":7}),
+        ),
+    ] {
+        let outcome = classify_source(LaneId::Answer, &done_stale, ResponseSource::BoundJob);
+        assert!(matches!(outcome, Outcome::Unknown { .. }));
+    }
 }

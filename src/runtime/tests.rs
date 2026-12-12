@@ -687,3 +687,175 @@ mode = "off"
         "routing must open ONLY AFTER authoritative final receipt settles the confirmed op"
     );
 }
+
+#[test]
+fn contradictory_duplicate_in_flight_is_excluded_from_legacy_manual_refusal_whitelist() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_path = temp.path().join("config.toml");
+    let state_dir = temp.path().join("state");
+    let cred = temp.path().join("cred.key");
+    std::fs::write(&cred, "pk_fixture_only\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let account_address = format!("poa1{}", "1".repeat(32));
+    let chain = format!(
+        "test-dup-flight-{}",
+        temp.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    let cfg_toml = format!(
+        "state_dir = {state_dir:?}\n\n[network]\nchain = \"{chain}\"\nbase_url = \"http://127.0.0.1:1\"\naddress = \"{account_address}\"\ncredential_file = {cred:?}\n"
+    );
+    std::fs::write(&cfg_path, cfg_toml).unwrap();
+    let cfg = Config::load_metadata(&cfg_path).unwrap();
+    let op_id = {
+        let (_lock, mut store) = AccountLock::acquire(&cfg).unwrap();
+        let gate = crate::store::AccountAdmissionGuard::acquire(&cfg).unwrap();
+        store.set_paused(false, &gate).unwrap();
+        drop(gate);
+        let control = store.control().unwrap();
+        let mut op = store
+            .seed_operation_for_test(
+                LaneId::Answer,
+                "42:dup-flight",
+                "prepared",
+                &json!({"solver":{"epoch":42,"words":["proof"],"min_chars":4,"max_chars":100}}),
+                control,
+                &cfg.lane_revision(LaneId::Answer).unwrap(),
+            )
+            .unwrap();
+        op.state = "dispatching".into();
+        store
+            .seed_transition_for_test(&op, "fixture_dispatch")
+            .unwrap();
+        let mut op = store.operation(op.id).unwrap().unwrap();
+        op.state = "unknown".into();
+        store
+            .seed_transition_for_test(&op, "dispatch_outcome_unknown")
+            .unwrap();
+        let wire = Response {
+            status: 429,
+            body: json!({"error":"duplicate_in_flight","state":"processing"}),
+            retry_after_seconds: None,
+            read_failure: None,
+        };
+        let evidence =
+            crate::protocol::response_evidence(LaneId::Answer, ResponseSource::Submit, Some(&wire));
+        assert_eq!(evidence.reason, "contradictory_acceptance");
+        store
+            .record_submission_evidence(
+                op.id,
+                &serde_json::to_value(evidence).unwrap(),
+                &Value::Null,
+            )
+            .unwrap();
+        op.id
+    };
+    let report = crate::store::doctor_repairs(&cfg_path, None).unwrap();
+    assert!(
+        !report["eligible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["operation_id"] == op_id)
+    );
+    assert!(
+        report["ineligible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["operation_id"] == op_id)
+    );
+}
+
+#[test]
+fn contradictory_done_job_stale_and_409_included_remain_unknown_in_runtime() {
+    let (_temp, mut runtime, _stop) = fixture();
+    let control = runtime.store.control().unwrap();
+    let rev = runtime.config.lane_revision(LaneId::Answer).unwrap();
+
+    let mut op = runtime
+        .store
+        .seed_operation_for_test(
+            LaneId::Answer,
+            "50:stale-conflict",
+            "prepared",
+            &json!({}),
+            control,
+            &rev,
+        )
+        .unwrap();
+    op.state = "dispatching".into();
+    runtime
+        .store
+        .seed_transition_for_test(&op, "fixture_dispatch")
+        .unwrap();
+    op.state = "unknown".into();
+    op.job_id = Some("job-stale-conflict".into());
+    runtime
+        .store
+        .seed_transition_for_test(&op, "fixture_bound_job")
+        .unwrap();
+    let mut op = runtime.store.operation(op.id).unwrap().unwrap();
+    let key = Store::operation_read_key(&op).unwrap();
+    let stale_resp = Response {
+        status: 200,
+        body: json!({"state":"done","error":"stale_seed","status":"included","next_nonce":7}),
+        retry_after_seconds: None,
+        read_failure: None,
+    };
+    runtime
+        .recovery_response(&mut op, &key, &stale_resp)
+        .unwrap();
+    let stored = runtime.store.operation(op.id).unwrap().unwrap();
+    assert_eq!(stored.state, "unknown");
+
+    let (_temp2, mut runtime2, _stop2) = fixture();
+    let control2 = runtime2.store.control().unwrap();
+    let rev2 = runtime2.config.lane_revision(LaneId::Answer).unwrap();
+    let mut submit_op = runtime2
+        .store
+        .seed_operation_for_test(
+            LaneId::Answer,
+            "51:dup-409-included",
+            "prepared",
+            &json!({}),
+            control2,
+            &rev2,
+        )
+        .unwrap();
+    submit_op.state = "dispatching".into();
+    runtime2
+        .store
+        .seed_transition_for_test(&submit_op, "fixture_dispatch")
+        .unwrap();
+    let mut submit_op = runtime2.store.operation(submit_op.id).unwrap().unwrap();
+    let resp_409 = Response {
+        status: 409,
+        body: json!({"error":"duplicate_answer","status":"included","next_nonce":7}),
+        retry_after_seconds: None,
+        read_failure: None,
+    };
+    let outcome = classify_source(LaneId::Answer, &resp_409, ResponseSource::Submit);
+    assert!(matches!(outcome, Outcome::Unknown { .. }));
+    let account_gate = AccountAdmissionGuard::acquire(&runtime2.config).unwrap();
+    let lane_gate =
+        crate::store::LaneAdmissionGuard::try_acquire(&runtime2.config, LaneId::Answer).unwrap();
+    runtime2
+        .outcome(
+            &mut submit_op,
+            outcome,
+            true,
+            None,
+            Some((&account_gate, &lane_gate)),
+        )
+        .unwrap();
+    let stored_submit = runtime2.store.operation(submit_op.id).unwrap().unwrap();
+    assert_eq!(stored_submit.state, "unknown");
+}

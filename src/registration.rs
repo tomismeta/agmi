@@ -94,6 +94,18 @@ fn unknown() -> anyhow::Error {
         json!({"stage":"outcome_unknown","retry_allowed":false}),
     )
 }
+fn unknown_rollback_hold() -> anyhow::Error {
+    error(
+        "registration_rollback_hold",
+        "Downgrade/rollback hold active: an existing canonical registration capture failed strict unique or non-contradictory decoding. Do not downgrade or retry; retain all evidence unmodified.",
+        json!({
+            "stage": "outcome_unknown",
+            "retry_allowed": false,
+            "rollback_hold": true,
+            "rollback_hold_reason": "ambiguous_canonical_registration_capture"
+        }),
+    )
+}
 fn sanitize(error: anyhow::Error) -> anyhow::Error {
     if error.downcast_ref::<RegistrationError>().is_some() {
         error
@@ -585,15 +597,63 @@ enum Outcome {
         code: &'static str,
         retry_not_before: u64,
     },
-    Unknown,
+    Unknown {
+        rollback_hold: bool,
+    },
+}
+fn map_state(body: &Value) -> crate::decision::outcome::State {
+    use crate::decision::outcome::State;
+    match body.get("state") {
+        None => State::Absent,
+        Some(Value::String(s)) => match s.as_str() {
+            "queued" => State::Queued,
+            "running" => State::Running,
+            "processing" => State::Processing,
+            "done" => State::Done,
+            "expired" => State::Expired,
+            _ => State::Other,
+        },
+        Some(_) => State::Other,
+    }
+}
+fn map_status(body: &Value) -> crate::decision::outcome::Status {
+    use crate::decision::outcome::Status;
+    match body.get("status") {
+        None => Status::Absent,
+        Some(Value::String(s)) => match s.as_str() {
+            "pending" | "queued" => Status::Pending,
+            "running" | "processing" => Status::Processing,
+            "included" => Status::Included,
+            "rejected" => Status::Rejected,
+            "expired" => Status::Expired,
+            "refused" => Status::Refused,
+            _ => Status::Other,
+        },
+        Some(_) => Status::Other,
+    }
+}
+fn nested_error_conflict(value: &Value) -> bool {
+    let Some(obj) = value.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    let inner_code = obj.get("code").and_then(Value::as_str);
+    let inner_err = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    inner_code.zip(inner_err).is_some_and(|(a, b)| a != b)
+        || obj
+            .get("error")
+            .is_some_and(|nested| nested.is_object() && nested_error_conflict(nested))
 }
 fn classify(saved: &Saved) -> Outcome {
     use crate::decision::outcome::{
-        Binding as OutcomeBinding, Code, Decision, Decode, Facts, Flag, Lane, Source, State,
-        Status, Tx,
+        Binding as OutcomeBinding, Code, Decision, Decode, Facts, Lane, Source, Tx,
     };
     let Some(capture) = &saved.capture else {
-        return Outcome::Unknown;
+        return Outcome::Unknown {
+            rollback_hold: false,
+        };
     };
     let decoded = protocol::decode_unique_raw(
         &capture.body,
@@ -653,12 +713,21 @@ fn classify(saved: &Saved) -> Outcome {
                 .is_some_and(|v| !v.is_string() && !v.is_object() && !v.is_null() && v != false);
         let explicit_code = raw_code.and_then(Value::as_str);
         let explicit_error = raw_error.and_then(Value::as_str).filter(|s| !s.is_empty());
+        let nested_code = raw_error
+            .and_then(Value::as_object)
+            .and_then(|err| err.get("code").or_else(|| err.get("error")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let dual = explicit_code
             .zip(explicit_error)
-            .is_some_and(|(a, b)| a != b);
-        let code = if malformed || dual {
+            .is_some_and(|(a, b)| a != b)
+            || explicit_code.zip(nested_code).is_some_and(|(a, b)| a != b);
+        let effective = explicit_code.or(explicit_error).or(nested_code);
+        let code = if malformed || dual || nested_error_conflict(&value) {
             Code::Conflict
-        } else if explicit_code.or(explicit_error).is_some() {
+        } else if effective == Some("duplicate_in_flight") {
+            Code::DuplicateFlight
+        } else if effective.is_some() {
             Code::Other
         } else {
             Code::None
@@ -698,8 +767,8 @@ fn classify(saved: &Saved) -> Outcome {
             OutcomeBinding::Absent
         },
         tx: if has_tx { Tx::Other } else { Tx::None },
-        state: State::Absent,
-        status: Status::Absent,
+        state: map_state(&value),
+        status: map_status(&value),
         code,
         ok: protocol::map_flag(&value, "ok"),
         success: protocol::map_flag(&value, "success"),
@@ -721,12 +790,13 @@ fn classify(saved: &Saved) -> Outcome {
         valid_credentials,
         proof_fields,
         bad_delay: capture.retry_after_invalid || body_delay_invalid,
-        checkpoint: Flag::Absent,
-        window: Flag::Absent,
+        checkpoint: protocol::map_flag(&value, "checkpoint_covered"),
+        window: protocol::map_flag(&value, "valid_in_open_window"),
         header: capture.retry_after_seconds,
         body: body_delay,
     };
-    match crate::decision::outcome::decide(&facts).decision {
+    let decision = crate::decision::outcome::decide(&facts).decision;
+    match decision {
         Decision::Registered => Outcome::Created {
             address: address.unwrap().into(),
             key: api_key.unwrap().into(),
@@ -742,7 +812,13 @@ fn classify(saved: &Saved) -> Outcome {
                 delay,
             ),
         },
-        _ => Outcome::Unknown,
+        _ => {
+            let rollback_hold = !saved.capture_staged
+                && (decode != Decode::Object
+                    || matches!(decision, Decision::Conflict)
+                    || matches!(capture.status, 200 | 403 | 429));
+            Outcome::Unknown { rollback_hold }
+        }
     }
 }
 fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
@@ -791,10 +867,17 @@ fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
     let mut saved: Option<Saved> = None;
     for (index, (attempt, (has_intent, has_capture, has_pending))) in files.into_iter().enumerate()
     {
-        if saved.as_ref().is_some_and(|previous| {
-            previous.capture_staged || !matches!(classify(previous), Outcome::Rejected { .. })
-        }) {
-            return Err(unknown());
+        if let Some(previous) = saved.as_ref() {
+            if previous.capture_staged {
+                return Err(unknown());
+            }
+            match classify(previous) {
+                Outcome::Rejected { .. } => {}
+                Outcome::Unknown {
+                    rollback_hold: true,
+                } => return Err(unknown_rollback_hold()),
+                _ => return Err(unknown()),
+            }
         }
         if !has_intent || (has_capture && has_pending) || attempt as usize != index + 1 {
             return Err(unknown());
@@ -1047,9 +1130,29 @@ fn summary(
     mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     match outcome {
-        Outcome::Unknown => Ok(
-            json!({"stage":"outcome_unknown","attempt":saved.intent.attempt,"retry_allowed":false,"credential_saved":false,"note":"Retain all evidence. Another registration POST is forbidden; the remote identity and one-time key may be unrecoverable."}),
-        ),
+        Outcome::Unknown { rollback_hold } => {
+            if rollback_hold {
+                Ok(json!({
+                    "stage": "outcome_unknown",
+                    "attempt": saved.intent.attempt,
+                    "retry_allowed": false,
+                    "credential_saved": false,
+                    "rollback_hold": true,
+                    "rollback_hold_reason": "ambiguous_canonical_registration_capture",
+                    "warnings": ["rollback_hold_ambiguous_canonical_registration_capture"],
+                    "note": "Downgrade/rollback hold active: an existing canonical registration capture failed strict unique or non-contradictory decoding. Do not downgrade or run an older binary against this directory; retain all evidence unmodified. Another registration POST is forbidden."
+                }))
+            } else {
+                Ok(json!({
+                    "stage": "outcome_unknown",
+                    "attempt": saved.intent.attempt,
+                    "retry_allowed": false,
+                    "credential_saved": false,
+                    "rollback_hold": false,
+                    "note": "Retain all evidence. Another registration POST is forbidden; the remote identity and one-time key may be unrecoverable."
+                }))
+            }
+        }
         Outcome::Rejected {
             code,
             retry_not_before,
@@ -1226,7 +1329,11 @@ fn resume_inner(
             }
             summary(&paths, &saved, outcome, true, guard)
         }
-        Outcome::Unknown => Err(unknown()),
+        Outcome::Unknown { rollback_hold } => Err(if rollback_hold {
+            unknown_rollback_hold()
+        } else {
+            unknown()
+        }),
         outcome @ Outcome::Rejected { .. } => {
             sync_private(&paths.intent(saved.intent.attempt))?;
             if saved.capture_staged {
@@ -1324,7 +1431,13 @@ async fn create_inner(
                 }
                 return summary(&paths, last, outcome, true, guard);
             }
-            Outcome::Unknown => return Err(unknown()),
+            Outcome::Unknown { rollback_hold } => {
+                return Err(if rollback_hold {
+                    unknown_rollback_hold()
+                } else {
+                    unknown()
+                });
+            }
             outcome @ Outcome::Rejected {
                 retry_not_before, ..
             } => {
@@ -1464,7 +1577,7 @@ async fn create_inner(
         capture_staged: true,
     };
     let outcome = classify(&saved);
-    if matches!(&outcome, Outcome::Unknown) {
+    if matches!(&outcome, Outcome::Unknown { .. }) {
         return Err(unknown());
     }
     promote_pending_capture(&paths, next_attempt)?;
@@ -1645,6 +1758,26 @@ mod tests {
         for (status, body) in [
             (500, json!({"ok":false})),
             (429, json!({"ok":false})),
+            (
+                429,
+                json!({"ok":false,"state":"processing","status":"included","retry_after_seconds":0}),
+            ),
+            (
+                429,
+                json!({"ok":false,"checkpoint_covered":true,"retry_after_seconds":0}),
+            ),
+            (
+                429,
+                json!({"ok":false,"valid_in_open_window":true,"retry_after_seconds":0}),
+            ),
+            (
+                429,
+                json!({"ok":false,"error":"duplicate_in_flight","retry_after_seconds":0}),
+            ),
+            (
+                429,
+                json!({"ok":false,"error":{"code":"a","error":"b"},"retry_after_seconds":0}),
+            ),
             (403, json!({"error":"forbidden"})),
             (
                 403,
@@ -1653,7 +1786,7 @@ mod tests {
         ] {
             assert!(matches!(
                 classify(&fixture(&paths, body, status, None)),
-                Outcome::Unknown
+                Outcome::Unknown { .. }
             ));
         }
         assert!(matches!(
@@ -1897,5 +2030,65 @@ mod tests {
                 .0,
             "registration_outcome_unknown"
         );
+    }
+
+    #[tokio::test]
+    async fn predecessor_ambiguous_canonical_capture_enforces_rollback_hold_without_mutation() {
+        let root = private_root();
+        let paths = Paths::new(&root.path().join("config.toml")).unwrap();
+        let mut saved = fixture(
+            &paths,
+            json!({"ok":false,"retry_after_seconds":0}),
+            429,
+            None,
+        );
+        let dup_body = br#"{"ok":true,"ok":false,"retry_after_seconds":0}"#.to_vec();
+        let capture = saved.capture.as_mut().unwrap();
+        capture.body_sha256 = digest(&dup_body);
+        capture.body_len = dup_body.len();
+        capture.body = dup_body;
+        let canonical_bytes = serde_json::to_vec(saved.capture.as_ref().unwrap()).unwrap();
+        publish(
+            &paths.intent(1),
+            &serde_json::to_vec(&saved.intent).unwrap(),
+        )
+        .unwrap();
+        publish(&paths.capture(1), &canonical_bytes).unwrap();
+
+        let st = status(&paths.config).unwrap();
+        assert_eq!(st["stage"], "outcome_unknown");
+        assert_eq!(st["retry_allowed"], false);
+        assert_eq!(st["rollback_hold"], true);
+        assert_eq!(
+            st["rollback_hold_reason"],
+            "ambiguous_canonical_registration_capture"
+        );
+        assert!(
+            st["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == "rollback_hold_ambiguous_canonical_registration_capture")
+        );
+
+        let resume_err = resume(&paths.config, true).unwrap_err();
+        let (code, _, details) = error_details(&resume_err).unwrap();
+        assert_eq!(code, "registration_rollback_hold");
+        assert_eq!(details["rollback_hold"], true);
+        assert_eq!(
+            details["rollback_hold_reason"],
+            "ambiguous_canonical_registration_capture"
+        );
+
+        let mut retry_opts = options();
+        retry_opts.retry_rejected = true;
+        let create_err = create(&paths.config, retry_opts, true).await.unwrap_err();
+        let (code, _, details) = error_details(&create_err).unwrap();
+        assert_eq!(code, "registration_rollback_hold");
+        assert_eq!(details["rollback_hold"], true);
+
+        assert_eq!(fs::read(paths.capture(1)).unwrap(), canonical_bytes);
+        assert!(!paths.intent(2).exists());
+        assert!(!paths.pending_capture(1).exists());
     }
 }

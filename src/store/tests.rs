@@ -261,6 +261,47 @@ fn refusal_recovery_excludes_actual_contradictory_response_diagnostics_without_c
             assert_eq!(store.operation(op.id).unwrap().unwrap().state, "unknown");
         }
     }
+    for kind in [LaneId::Answer, LaneId::Judge, LaneId::Mine] {
+        let (_temp, config, mut store) = participation_fixture();
+        let op = dispatched_unknown(&mut store, &config, kind, 1);
+        let response = Response {
+            status: 429,
+            body: json!({"error": "duplicate_in_flight", "state": "processing"}),
+            retry_after_seconds: None,
+            read_failure: None,
+        };
+        assert!(matches!(
+            classify_source(kind, &response, ResponseSource::Submit),
+            Outcome::Unknown { .. },
+        ));
+        let diagnostic = response_evidence(kind, ResponseSource::Submit, Some(&response));
+        assert!(!matches!(
+            diagnostic.reason.as_str(),
+            "route_result_unknown" | "proven_not_accepted",
+        ));
+        let candidates = response_candidates(&response);
+        assert!(candidates.job_id.is_none());
+        assert!(candidates.transaction_ids.is_empty());
+        store
+            .record_candidates(op.id, &serde_json::to_value(candidates).unwrap())
+            .unwrap();
+        store
+            .record_evidence(op.id, &serde_json::to_value(diagnostic).unwrap())
+            .unwrap();
+        let (preview, _) = Store::refusal_preview(&store.db, op.id, "revision").unwrap();
+        assert_eq!(
+            preview["eligible"], false,
+            "{kind:?} 429 duplicate_in_flight"
+        );
+        assert_eq!(preview["reason"], "retained_refusal_not_proven");
+        assert!(preview["preview_token"].is_null());
+        assert!(
+            store
+                .resolve_refusal(op.id, "revision", "unapproved")
+                .is_err()
+        );
+        assert_eq!(store.operation(op.id).unwrap().unwrap().state, "unknown");
+    }
 }
 
 fn age_refusal_evidence(store: &Store, id: i64) {

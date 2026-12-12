@@ -5044,17 +5044,25 @@ mod tests {
         assert_eq!(fail_summary["all_failed"], true);
         assert_eq!(fail_summary["partial"], false);
         assert_eq!(fail_summary["epochs_simulated"], 0);
-        assert_eq!(fail_summary["errors"], 2);
+        assert_eq!(fail_summary["errors"], 1);
+        assert_eq!(fail_summary["halted_after_unknown"], true);
+        assert_eq!(fail_summary["skipped_after_unknown"], 1);
         assert!(fail_summary["total_calls"].is_null());
         assert_eq!(fail_summary["total_calls_used_known"], 0);
-        assert_eq!(fail_summary["total_calls_attempted"], 2);
-        assert_eq!(fail_summary["epochs_with_unknown_calls_used"], 2);
+        assert_eq!(fail_summary["total_calls_attempted"], 1);
+        assert_eq!(fail_summary["epochs_with_unknown_calls_used"], 1);
         assert_eq!(
             fail_summary["runs"][0]["failure_stage"],
             "execution_or_report_failed"
         );
         assert!(fail_summary["runs"][0]["calls_used"].is_null());
         assert_eq!(fail_summary["runs"][0]["calls_attempted"], 1);
+        assert_eq!(fail_summary["runs"][1]["verdict"], "skipped");
+        assert_eq!(
+            fail_summary["runs"][1]["failure_stage"],
+            "halted_after_unknown_slot"
+        );
+        assert_eq!(fail_summary["runs"][1]["calls_attempted"], 0);
         assert!(fail_report.exists());
 
         // 3b. Confirmed batch where EVERY matched epoch returns a REAL native preflight refusal

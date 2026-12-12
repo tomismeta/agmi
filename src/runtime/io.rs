@@ -14,6 +14,7 @@ pub(in crate::runtime) struct ReadFlight {
     cancelled: bool,
     pub(in crate::runtime) task: tokio::task::JoinHandle<()>,
     pub(in crate::runtime) completion: oneshot::Receiver<(Instant, Result<HostedResponse>)>,
+    header_restrictions: crate::protocol::HeaderRestrictionsSlot,
 }
 impl Drop for ReadFlight {
     fn drop(&mut self) {
@@ -45,6 +46,15 @@ impl ReadFlight {
         self.cancelled = true;
         self.task.abort();
         let _ = tokio::time::timeout_at(deadline, &mut self.task).await;
+    }
+    pub(in crate::runtime) fn take_header_restrictions(
+        &self,
+    ) -> Vec<crate::protocol::RestrictionEvidence> {
+        self.header_restrictions.take()
+    }
+    #[cfg(test)]
+    pub(in crate::runtime) async fn wait_header_restrictions(&self) {
+        self.header_restrictions.wait_recorded().await;
     }
 }
 
@@ -177,6 +187,10 @@ impl Recovery {
         }
         self.collect(runtime)?;
         for read in self.reads.drain(..) {
+            let restrictions = read.flight.take_header_restrictions();
+            if !restrictions.is_empty() {
+                runtime.store.ingest_restrictions(&restrictions)?;
+            }
             runtime.store.cancel_reconciliation_read(
                 &read.flight.key,
                 read.flight.authority_epoch,
@@ -298,12 +312,22 @@ impl HostContext {
             Some(self.admission_stamp(kind)?)
         };
         self.heartbeat()?;
+        let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
+        let header_slot = header_restrictions.clone();
         let task = tokio::spawn(async move {
             let result = if let Some(offset) = offset {
-                protocol.assignment_page(offset, 100, deadline, meta).await
+                protocol
+                    .assignment_page_with_header_slot(offset, 100, deadline, meta, header_slot)
+                    .await
             } else {
                 protocol
-                    .get(endpoint, resource.as_deref(), deadline, meta)
+                    .get_with_header_slot(
+                        endpoint,
+                        resource.as_deref(),
+                        deadline,
+                        meta,
+                        header_slot,
+                    )
                     .await
             };
             let _ = sender.send((Instant::now(), result));
@@ -321,6 +345,7 @@ impl HostContext {
             cancelled: false,
             task,
             completion,
+            header_restrictions,
         })
     }
 
@@ -464,6 +489,10 @@ impl HostContext {
                 Ok(Some(hosted.response))
             }
             Err(error) => {
+                let header_evidence = flight.take_header_restrictions();
+                if !header_evidence.is_empty() {
+                    self.store.ingest_restrictions(&header_evidence)?;
+                }
                 if !matches!(flight.key, ReadKey::Operation { .. })
                     && !self.observation_current(flight)?
                 {
@@ -672,9 +701,9 @@ impl HostContext {
             return Ok(());
         }
         if let Some(txid) = op.txid.as_deref() {
-            let (_, evidence) =
+            let (result_facts, evidence) =
                 receipt_facts(op.kind, response, txid, &self.config.network.address, true);
-            self.evaluate_read(key, evidence != Receipt::Unresolved)?;
+            self.evaluate_read(key, result_facts.usable)?;
             op.next_at = not_before(self.retry_delay(op.kind, None));
             self.store.record_evidence(
                 op.id,
@@ -686,7 +715,7 @@ impl HostContext {
                     Receipt::Unresolved => "unresolved",
                 }}),
             )?;
-            if evidence != Receipt::Unresolved {
+            if result_facts.usable {
                 self.store.safety_observed(op.id)?;
             }
             let event = match evidence {
@@ -1174,6 +1203,8 @@ mod recovery_tests {
             json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"error":"failed"}),
             json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"error":{"halted":true}}),
             json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"ok":false}),
+            json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"accepted":false}),
+            json!({"status":42,"next_nonce":4}),
         ] {
             let mut config = Config::default();
             config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -1229,5 +1260,73 @@ mod recovery_tests {
             assert_eq!(http_ok, None);
             assert_eq!(op.state, "included_pending");
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_recovery_flight_persists_header_restriction_after_reopen() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        let reopen_config = runtime.config.clone();
+        let db =
+            rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+        let _op = seed(&mut runtime, &db, "bound-cancel-429");
+        drop(db);
+
+        let before = now();
+        let mut recovery = Recovery::default();
+        recovery.plan(&mut runtime, LaneId::Judge).unwrap();
+        assert_eq!(recovery.reads.len(), 1);
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, path) =
+                tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+                    .await
+                    .unwrap();
+            assert!(path.contains("/api/job/bound-cancel-429"));
+            socket
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 100\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            let _ = release_rx.await;
+            drop(socket);
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            recovery.reads[0].flight.wait_header_restrictions(),
+        )
+        .await
+        .unwrap();
+
+        recovery
+            .cancel(
+                &mut runtime,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(recovery.reads.is_empty());
+        let _ = release_tx.send(());
+        server.await.unwrap();
+        drop(runtime);
+
+        let reopened = Store::read_only(&reopen_config).unwrap().unwrap();
+        let job_floor = reopened
+            .request_not_before(&reopen_config, Endpoint::Job, Some("bound-cancel-429"))
+            .unwrap();
+        let answer_floor = reopened
+            .request_not_before(&reopen_config, Endpoint::Answer, None)
+            .unwrap();
+        assert!(job_floor >= before + 600);
+        assert!(answer_floor >= before + 600);
+        assert_eq!(job_floor, answer_floor);
     }
 }
