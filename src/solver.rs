@@ -4382,10 +4382,22 @@ invocation=${invocation%%\"*}
                 .last_mut()
                 .unwrap()
                 .answer_text;
-            tail.push_str(&"\u{0001}".repeat(gap / 6));
-            tail.push_str(&"a".repeat(gap % 6));
-            assert!(tail.chars().count() <= 2_048);
+            tail.push_str(&"\u{0001}".repeat((gap - 1) / 6));
+            tail.push_str(&"a".repeat((gap - 1) % 6));
+            assert!(tail.chars().count() < 2_048);
         }
+        assert_eq!(grade_task_bytes(&grade_tuned), MAX_TASK_INPUT - 1);
+        assert!(validate_request(&grade_tuned).is_ok());
+        assert!(contract::GradeTask::new(grade_tuned.clone()).is_ok());
+        grade_tuned
+            .author_history
+            .as_mut()
+            .unwrap()
+            .entries
+            .last_mut()
+            .unwrap()
+            .answer_text
+            .push('a');
         assert_eq!(grade_task_bytes(&grade_tuned), MAX_TASK_INPUT);
         assert!(validate_request(&grade_tuned).is_ok());
         assert!(contract::GradeTask::new(grade_tuned.clone()).is_ok());
@@ -4420,8 +4432,12 @@ invocation=${invocation%%\"*}
             + 1
             + json_size(&filler_entry).unwrap();
         let ans_gap = MAX_TASK_INPUT - used;
-        filler_entry.push_str(&"a".repeat(ans_gap));
+        filler_entry.push_str(&"a".repeat(ans_gap - 1));
         ans_req.history = vec![omitted_entry.clone(), filler_entry.clone()];
+        assert!(validate_request(&ans_req).is_ok());
+        let ans_under_cap = contract::AnswerTask::new(ans_req.clone()).unwrap();
+        assert_eq!(ans_under_cap.prompt_history().len(), 2);
+        ans_req.history[1].push('a');
         assert!(validate_request(&ans_req).is_ok());
         let ans_at_cap = contract::AnswerTask::new(ans_req.clone()).unwrap();
         assert_eq!(ans_at_cap.prompt_history().len(), 2);
@@ -4484,10 +4500,14 @@ invocation=${invocation%%\"*}
         let sharpen_gap = MAX_INPUT - sharpen_raw_bytes(&sharpen_req);
         sharpen_req
             .sharpen_guidance
-            .push_str(&"\u{0001}".repeat(sharpen_gap / 6));
+            .push_str(&"\u{0001}".repeat((sharpen_gap - 1) / 6));
         sharpen_req
             .sharpen_guidance
-            .push_str(&"s".repeat(sharpen_gap % 6));
+            .push_str(&"s".repeat((sharpen_gap - 1) % 6));
+        assert_eq!(sharpen_raw_bytes(&sharpen_req), MAX_INPUT - 1);
+        assert!(validate_sharpen_request(&sharpen_req).is_ok());
+        assert!(contract::SharpenTask::new(sharpen_req.clone()).is_ok());
+        sharpen_req.sharpen_guidance.push('s');
         assert_eq!(sharpen_raw_bytes(&sharpen_req), MAX_INPUT);
         assert!(validate_sharpen_request(&sharpen_req).is_ok());
         assert!(contract::SharpenTask::new(sharpen_req.clone()).is_ok());
@@ -4527,10 +4547,14 @@ invocation=${invocation%%\"*}
         let select_gap = MAX_INPUT - select_raw_bytes(&select_raw_req);
         select_raw_req
             .select_guidance
-            .push_str(&"\u{0001}".repeat(select_gap / 6));
+            .push_str(&"\u{0001}".repeat((select_gap - 1) / 6));
         select_raw_req
             .select_guidance
-            .push_str(&"s".repeat(select_gap % 6));
+            .push_str(&"s".repeat((select_gap - 1) % 6));
+        assert_eq!(select_raw_bytes(&select_raw_req), MAX_INPUT - 1);
+        assert!(validate_select_request(&select_raw_req).is_ok());
+        assert!(contract::SelectTask::new(select_raw_req.clone()).is_ok());
+        select_raw_req.select_guidance.push('s');
         assert_eq!(select_raw_bytes(&select_raw_req), MAX_INPUT);
         assert!(validate_select_request(&select_raw_req).is_ok());
         assert!(contract::SelectTask::new(select_raw_req.clone()).is_ok());
@@ -4565,10 +4589,15 @@ invocation=${invocation%%\"*}
         let cand_gap = MAX_TASK_INPUT - select_task_bytes(&select_task_req);
         select_task_req
             .candidate_b
-            .push_str(&"\u{0001}".repeat(cand_gap / 6));
+            .push_str(&"\u{0001}".repeat((cand_gap - 1) / 6));
         select_task_req
             .candidate_b
-            .push_str(&"b".repeat(cand_gap % 6));
+            .push_str(&"b".repeat((cand_gap - 1) % 6));
+        assert!(select_task_req.candidate_b.encode_utf16().count() < 16_384);
+        assert_eq!(select_task_bytes(&select_task_req), MAX_TASK_INPUT - 1);
+        assert!(validate_select_request(&select_task_req).is_ok());
+        assert!(contract::SelectTask::new(select_task_req.clone()).is_ok());
+        select_task_req.candidate_b.push('b');
         assert!(select_task_req.candidate_b.encode_utf16().count() <= 16_384);
         assert_eq!(select_task_bytes(&select_task_req), MAX_TASK_INPUT);
         assert!(validate_select_request(&select_task_req).is_ok());
