@@ -288,14 +288,42 @@ fn restriction(db: &Connection, config: &Config, evidence: RetainedRestriction<'
         effects,
     } = evidence;
     let authority = format!("{}\n{}", config.network.chain, config.network.address);
-    let origin = config.network.origin()?.to_string();
-    db.execute("INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,
+    let origin = canonical_origin(config.network.origin()?.as_str())?;
+    db.execute(
+        "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,
         request_id,source,read_class,effect_class,server_minimum_seconds,policy)
         VALUES(?1,?2,?3,'*','retained_legacy_floor',?4,?5,?6,?6,?7,?8,NULL,?9)
         ON CONFLICT(authority,origin,scope,target,basis) DO UPDATE SET
-        not_before=MAX(not_before,excluded.not_before)",params![authority,origin,scope,floor,at,source,reads,effects,FORMAT])?;
+        not_before=CASE
+            WHEN excluded.not_before > request_restrictions.not_before THEN excluded.not_before
+            ELSE request_restrictions.not_before
+        END,
+        observed_at=CASE
+            WHEN excluded.not_before > request_restrictions.not_before THEN excluded.observed_at
+            ELSE request_restrictions.observed_at
+        END,
+        request_id=CASE
+            WHEN excluded.not_before > request_restrictions.not_before THEN excluded.request_id
+            ELSE request_restrictions.request_id
+        END,
+        source=CASE
+            WHEN excluded.not_before > request_restrictions.not_before THEN excluded.source
+            ELSE request_restrictions.source
+        END,
+        read_class=MAX(request_restrictions.read_class, excluded.read_class),
+        effect_class=MAX(request_restrictions.effect_class, excluded.effect_class),
+        policy=CASE
+            WHEN excluded.not_before > request_restrictions.not_before THEN excluded.policy
+            ELSE request_restrictions.policy
+        END
+        WHERE excluded.not_before > request_restrictions.not_before
+           OR excluded.read_class > request_restrictions.read_class
+           OR excluded.effect_class > request_restrictions.effect_class",
+        params![authority, origin, scope, floor, at, source, reads, effects, FORMAT],
+    )?;
     Ok(())
 }
+
 fn insert_read(
     db: &Connection,
     owner: &str,

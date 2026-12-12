@@ -407,18 +407,11 @@ impl HostContext {
                 op.next_at = 0;
                 "transaction_included_unconfirmed"
             }
-            Outcome::Rejected { code } => {
-                op.state = if matches!(
-                    code.as_str(),
-                    "stale_challenge" | "epoch_mismatch" | "wrong_epoch" | "words_mismatch"
-                ) {
-                    "stale"
-                } else {
-                    "rejected"
-                }
-                .into();
+            Outcome::Rejected { .. } => {
+                op.state = "rejected".into();
                 "submission_rejected"
             }
+
             Outcome::ProcessedRejected { code, next_nonce } => {
                 op.state = if !submitted && op.job_id.is_some() && next_nonce.is_some() {
                     if code == "stale_seed" {

@@ -2636,11 +2636,15 @@ fn finish(
             "adoption witness sequence changed"
         );
     }
+    if table_exists(&tx, "request_restrictions")? {
+        materialize_bare_origin_restrictions(&tx, &installed_config)?;
+    }
     tx.execute(
         "UPDATE capability_migration SET phase='complete' WHERE singleton=1 AND token=?1",
         [token],
     )?;
     tx.commit()?;
+
     Ok(
         json!({"phase":"complete","token":token,"target_journal_format":target,
         "further_migration_required":target != CURRENT_JOURNAL_FORMAT || toml::from_str::<toml::Value>(new)?.get("schema_version").is_some(),

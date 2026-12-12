@@ -280,7 +280,7 @@ def main():
             code = (untouched_chk.get("error") or {}).get("code")
             check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
-            f"PASS [1a/9]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
+            f"PASS [1a/10]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
         )
 
@@ -301,7 +301,7 @@ def main():
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
-        print(f"PASS [1b/9]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
+        print(f"PASS [1b/10]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
@@ -354,7 +354,7 @@ def main():
         check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
         check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
         check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
-        print(f"PASS [2/9]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
+        print(f"PASS [2/10]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
         check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
@@ -366,12 +366,12 @@ def main():
         check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
         check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
-        print(f"PASS [3/9]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
+        print(f"PASS [3/10]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
         check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
-        print(f"PASS [4/9]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
+        print(f"PASS [4/10]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
         addr_live = "poa1" + ("1" * 32)
@@ -383,6 +383,7 @@ def main():
             "prior_disputed": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
             "prior_no_pause_compat": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
             "prior_undisputed": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
+            "prior_slash_floor": {"conflict": 0, "expiry": 0, "challenge": 0, "submit": 0},
         }
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -569,7 +570,7 @@ mode = "off"
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
             check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
-            print(f"PASS [5/9]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
+            print(f"PASS [5/10]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET next_at=? WHERE id=20", (int(time.time()) + 3600,))
@@ -654,7 +655,7 @@ mode = "off"
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
             check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
-            print(f"PASS [6/9]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
+            print(f"PASS [6/10]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 22)")
@@ -714,7 +715,7 @@ mode = "off"
             con.close()
             check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
             check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
-            print(f"PASS [7/9]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
+            print(f"PASS [7/10]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -927,7 +928,7 @@ mode = "off"
                 run_complete_epoch(301, "equal_grade_22", cand, prior, c_lbl, p_lbl, 2)
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
                 print(
-                    f"PASS [8/9]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
+                    f"PASS [8/10]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
                 )
 
                 def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False):
@@ -1060,11 +1061,110 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/9]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
+                    f"PASS [9/10]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
                 al_srv.shutdown()
+
+            live_authority = f"{chain_live}\n{addr_live}"
+            bare_origin = f"http://127.0.0.1:{port}"
+            slash_origin = f"{bare_origin}/"
+            foreign_slash_origin = f"http://127.0.0.1:{port + 1}/"
+            floor_deadline = int(time.time()) + 180
+            con = sqlite3.connect(live_db)
+            con.execute("UPDATE operations SET state='final' WHERE id IN (20, 21, 22)")
+            con.execute("DELETE FROM request_restrictions")
+            con.execute("DELETE FROM read_state")
+            con.execute("UPDATE schedule SET next_at=0")
+            con.execute(
+                """INSERT INTO request_restrictions(
+                       authority, origin, scope, target, basis, not_before, observed_at,
+                       request_id, source, read_class, effect_class, server_minimum_seconds, policy
+                   ) VALUES (?, ?, 'account_authenticated', '*', 'retained_legacy_floor', ?, 0, 'challenge', 'challenge', 1, 1, NULL, 'agmi.atomic-migration.v1')""",
+                (live_authority, slash_origin, floor_deadline),
+            )
+            con.execute(
+                """INSERT INTO request_restrictions(
+                       authority, origin, scope, target, basis, not_before, observed_at,
+                       request_id, source, read_class, effect_class, server_minimum_seconds, policy
+                   ) VALUES (?, ?, 'account_authenticated', '*', 'retained_legacy_floor', ?, 0, 'other', 'other', 1, 1, NULL, 'agmi.atomic-migration.v1')""",
+                (live_authority, foreign_slash_origin, floor_deadline + 600),
+            )
+            con.commit()
+            con.close()
+
+            run_json(cand, ["--config", str(live_cfg), "pause"], expect_ok=True)
+            run_json(cand, ["--config", str(live_cfg), "resume"], expect_ok=True)
+
+            con = sqlite3.connect(live_db)
+            bare_row = con.execute(
+                """SELECT not_before, request_id, source, read_class, effect_class, policy
+                   FROM request_restrictions
+                   WHERE authority=? AND origin=? AND scope='account_authenticated'
+                     AND target='*' AND basis='retained_legacy_floor'""",
+                (live_authority, bare_origin),
+            ).fetchone()
+            slash_row = con.execute(
+                """SELECT not_before FROM request_restrictions
+                   WHERE authority=? AND origin=? AND scope='account_authenticated'
+                     AND target='*' AND basis='retained_legacy_floor'""",
+                (live_authority, slash_origin),
+            ).fetchone()
+            foreign_bare_row = con.execute(
+                """SELECT COUNT(*) FROM request_restrictions
+                   WHERE authority=? AND origin=?""",
+                (live_authority, f"http://127.0.0.1:{port + 1}"),
+            ).fetchone()[0]
+            prev_auth_floor = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+            prev_inst_floor = con.execute("SELECT runtime_instance FROM runtime_state WHERE singleton=1").fetchone()
+            con.close()
+
+            check(
+                bare_row == (floor_deadline, "challenge", "challenge", 1, 1, "agmi.atomic-migration.v1"),
+                f"expected materialized bare origin restriction, got {bare_row}",
+            )
+            check(slash_row == (floor_deadline,), f"legacy slash origin row altered: {slash_row}")
+            check(foreign_bare_row == 0, f"unrelated origin materialized unexpectedly: {foreign_bare_row}")
+
+            reads_prior = run_json(prior, ["--config", str(live_cfg), "reads"], expect_ok=True)
+            check(reads_prior["ok"] is True, f"prior reads failed: {reads_prior}")
+
+            prev_auth_epoch_floor = prev_auth_floor[0] if prev_auth_floor else 0
+            prev_instance_floor = prev_inst_floor[0] if prev_inst_floor else None
+            floor_start_ts = int(time.time())
+            with lock:
+                phase["name"] = "prior_slash_floor"
+                phase["epoch"] = 205
+            pp_floor = subprocess.Popen([prior, "--config", str(live_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                def check_prior_floor_ready():
+                    con = sqlite3.connect(live_db)
+                    ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+                    rs = con.execute("SELECT runtime_instance, observed_at, controller_stopped FROM runtime_state WHERE singleton=1").fetchone()
+                    con.close()
+                    return bool(
+                        ra
+                        and ra[0] > prev_auth_epoch_floor
+                        and rs
+                        and rs[0]
+                        and rs[0] != prev_instance_floor
+                        and rs[1] >= floor_start_ts
+                        and rs[2] == 0
+                    )
+                wait_until(check_prior_floor_ready, 10.0, pp_floor, f"{p_lbl} slash-floor writer ready", 0.1)
+                time.sleep(2.0)
+            finally:
+                stop_clean(pp_floor, f"{p_lbl} slash-floor writer")
+
+            check(
+                hits["prior_slash_floor"]["challenge"] == 0 and hits["prior_slash_floor"]["submit"] == 0,
+                f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
+            )
+            print(
+                f"PASS [10/10]: {p_lbl} honored materialized bare origin restriction from legacy slash key "
+                f"(challenge=0, submit=0, slash_preserved=1)"
+            )
         finally:
             srv.shutdown()
 

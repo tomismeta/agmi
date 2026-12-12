@@ -173,6 +173,10 @@ impl Paths {
         self.parent
             .join(format!("registration-{attempt:06}.capture.json"))
     }
+    fn pending_capture(&self, attempt: u32) -> PathBuf {
+        self.parent
+            .join(format!("registration-{attempt:06}.pending-capture"))
+    }
 }
 fn regular(metadata: &fs::Metadata) -> Result<()> {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -419,6 +423,69 @@ fn publish_derived(path: &Path, bytes: &[u8]) -> Result<()> {
         Err(io_error())
     }
 }
+fn promote_pending_capture(paths: &Paths, attempt: u32) -> Result<()> {
+    let pending = paths.pending_capture(attempt);
+    let canonical = paths.capture(attempt);
+    sync_private(&pending)?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let (dir_file, dst_name) = open_pinned_parent(&canonical)?;
+        let src_name = pending.file_name().ok_or_else(unsafe_file)?;
+        if crate::fs_util::dir_fd_is_reserved_system_namespace(dir_file.as_raw_fd(), src_name) {
+            return Err(unsafe_file());
+        }
+        let src_c = CString::new(src_name.as_bytes()).map_err(|_| unsafe_file())?;
+        let dst_c = CString::new(dst_name.as_bytes()).map_err(|_| unsafe_file())?;
+        let dir_fd = dir_file.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir_fd,
+                src_c.as_ptr(),
+                dir_fd,
+                dst_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe {
+            libc::renameatx_np(
+                dir_fd,
+                src_c.as_ptr(),
+                dir_fd,
+                dst_c.as_ptr(),
+                libc::RENAME_EXCL,
+            ) as libc::c_long
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let rc = unsafe {
+            let linked = libc::linkat(dir_fd, src_c.as_ptr(), dir_fd, dst_c.as_ptr(), 0);
+            if linked == 0 {
+                libc::unlinkat(dir_fd, src_c.as_ptr(), 0);
+            }
+            linked as libc::c_long
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(if err.kind() == std::io::ErrorKind::AlreadyExists {
+                conflict()
+            } else {
+                io_error()
+            });
+        }
+        dir_file.sync_all().map_err(|_| io_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pending, canonical);
+        Err(io_error())
+    }
+}
+
 fn publish_matching(path: &Path, bytes: &[u8]) -> Result<()> {
     match read_private(path, MAX_CAPTURE)? {
         Some(existing) if existing == bytes => sync_private(path),
@@ -507,6 +574,7 @@ struct Saved {
     intent: Intent,
     intent_hash: String,
     capture: Option<Capture>,
+    capture_staged: bool,
 }
 enum Outcome {
     Created {
@@ -520,87 +588,168 @@ enum Outcome {
     Unknown,
 }
 fn classify(saved: &Saved) -> Outcome {
+    use crate::decision::outcome::{
+        Binding as OutcomeBinding, Code, Decision, Decode, Facts, Flag, Lane, Source, State,
+        Status, Tx,
+    };
     let Some(capture) = &saved.capture else {
         return Outcome::Unknown;
     };
-    let Ok(body) = serde_json::from_slice::<Value>(&capture.body) else {
-        return Outcome::Unknown;
+    let decoded = protocol::decode_unique_raw(
+        &capture.body,
+        protocol::DecodeOptions {
+            credential: None,
+            bound_job_expiry: false,
+            track_delay: true,
+        },
+    );
+    let (decode, value, body_delay, body_delay_invalid) = match decoded {
+        Ok(parsed) if !parsed.duplicate_key && parsed.value.is_object() => (
+            Decode::Object,
+            parsed.value,
+            parsed.retry_after_seconds,
+            parsed.retry_after_invalid,
+        ),
+        _ => (Decode::Bad, Value::Null, None, false),
     };
-    let Some(object) = body.as_object() else {
-        return Outcome::Unknown;
-    };
-    if capture.status == 200 && body.get("ok").and_then(Value::as_bool) == Some(true) {
-        let (Some(address), Some(key)) = (
-            body.get("address").and_then(Value::as_str),
-            body.get("api_key").and_then(Value::as_str),
-        ) else {
-            return Outcome::Unknown;
-        };
-        if valid_address(address)
-            && key.starts_with("pk_")
-            && key.len() >= 4
-            && safe_segment(key, 4096)
-            && body
-                .get("chain_id")
-                .is_none_or(|value| value.as_str() == Some(saved.intent.binding.chain.as_str()))
-        {
-            return Outcome::Created {
-                address: address.into(),
-                key: key.into(),
-            };
-        }
-        return Outcome::Unknown;
-    }
-    // Only complete documented rejection shapes grant a fresh-attempt authority.
-    if ["address", "api_key", "join_txid"]
-        .iter()
-        .any(|key| object.contains_key(*key))
-        || body
-            .get("ok")
-            .is_some_and(|value| value.as_bool() != Some(false))
-    {
-        return Outcome::Unknown;
-    }
-    let body_delay = body.get("retry_after_seconds").and_then(Value::as_u64);
-    if capture.retry_after_invalid
-        || (body.get("retry_after_seconds").is_some() && body_delay.is_none())
-    {
-        return Outcome::Unknown;
-    }
-    let delay = capture
-        .retry_after_seconds
-        .unwrap_or(0)
-        .max(body_delay.unwrap_or(0));
-    let code = if capture.status == 403
-        && body
-            .get("required_bits")
+    let object = value.as_object();
+    let address = object
+        .and_then(|obj| obj.get("address"))
+        .and_then(Value::as_str);
+    let api_key = object
+        .and_then(|obj| obj.get("api_key"))
+        .and_then(Value::as_str);
+    let valid_credentials = matches!(
+        (address, api_key),
+        (Some(addr), Some(key))
+            if valid_address(addr)
+                && key.starts_with("pk_")
+                && key.len() >= 4
+                && safe_segment(key, 4096)
+                && object.and_then(|obj| obj.get("chain_id")).is_none_or(|v| {
+                    v.as_str() == Some(saved.intent.binding.chain.as_str())
+                })
+    );
+    let credential_fields = object.is_some_and(|obj| {
+        ["address", "api_key", "join_txid"]
+            .iter()
+            .any(|key| obj.contains_key(*key))
+    });
+    let proof_fields = object.is_some_and(|obj| {
+        obj.get("required_bits")
             .and_then(Value::as_u64)
             .is_some_and(|bits| bits <= 256)
-        && body
-            .get("get_challenge")
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.is_empty())
-    {
-        "proof_rejected"
-    } else if capture.status == 429 && body_delay.is_some() {
-        "rate_limited"
+            && obj
+                .get("get_challenge")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+    });
+    let (has_error, code) = if let Some(obj) = object {
+        let raw_code = obj.get("code");
+        let raw_error = obj.get("error");
+        let has_error = raw_error.is_some_and(|e| !e.is_null() && e != false && e != "");
+        let malformed = raw_code.is_some_and(|v| !v.is_string())
+            || raw_error
+                .is_some_and(|v| !v.is_string() && !v.is_object() && !v.is_null() && v != false);
+        let explicit_code = raw_code.and_then(Value::as_str);
+        let explicit_error = raw_error.and_then(Value::as_str).filter(|s| !s.is_empty());
+        let dual = explicit_code
+            .zip(explicit_error)
+            .is_some_and(|(a, b)| a != b);
+        let code = if malformed || dual {
+            Code::Conflict
+        } else if explicit_code.or(explicit_error).is_some() {
+            Code::Other
+        } else {
+            Code::None
+        };
+        (has_error, code)
     } else {
-        return Outcome::Unknown;
+        (false, Code::None)
     };
-    // Epoch seconds round down; add one second for any nonzero server minimum.
-    Outcome::Rejected {
+    let has_tx = object.is_some_and(|obj| {
+        ["id", "challenge_txid", "txid"]
+            .iter()
+            .any(|field| obj.contains_key(*field))
+    });
+    let has_job = object.is_some_and(|obj| obj.contains_key("job_id"));
+    let (nonce, nonce_bad) = match object.and_then(|obj| obj.get("next_nonce")) {
+        None => (None, false),
+        Some(v) => match v.as_u64() {
+            Some(n) => (Some(n), false),
+            None => (None, true),
+        },
+    };
+    let (attested, attested_bad) = match object.and_then(|obj| obj.get("attested")) {
+        None => (None, false),
+        Some(v) => match v.as_u64() {
+            Some(n) => (Some(n), false),
+            None => (None, true),
+        },
+    };
+    let facts = Facts {
+        lane: Lane::Answer,
+        source: Source::Registration,
+        http: protocol::map_http(capture.status),
+        decode,
+        job: if has_job {
+            OutcomeBinding::Invalid
+        } else {
+            OutcomeBinding::Absent
+        },
+        tx: if has_tx { Tx::Other } else { Tx::None },
+        state: State::Absent,
+        status: Status::Absent,
         code,
-        retry_not_before: capture
-            .received_at
-            .saturating_add(delay)
-            .saturating_add(u64::from(delay != 0)),
+        ok: protocol::map_flag(&value, "ok"),
+        success: protocol::map_flag(&value, "success"),
+        accepted: protocol::map_flag(&value, "accepted"),
+        queued: protocol::map_flag(&value, "queued"),
+        processed: protocol::map_flag(&value, "processed"),
+        halted: protocol::map_flag(&value, "halted"),
+        nonce,
+        attested,
+        nonce_bad,
+        attested_bad,
+        nested_opposition: object.is_some() && protocol::nested_error_opposition(&value, false),
+        has_error,
+        expiry_flat: false,
+        bound_current: false,
+        disputed: false,
+        address_matches: false,
+        credential_fields,
+        valid_credentials,
+        proof_fields,
+        bad_delay: capture.retry_after_invalid || body_delay_invalid,
+        checkpoint: Flag::Absent,
+        window: Flag::Absent,
+        header: capture.retry_after_seconds,
+        body: body_delay,
+    };
+    match crate::decision::outcome::decide(&facts).decision {
+        Decision::Registered => Outcome::Created {
+            address: address.unwrap().into(),
+            key: api_key.unwrap().into(),
+        },
+        Decision::RegistrationRejected(delay) => Outcome::Rejected {
+            code: if capture.status == 403 {
+                "proof_rejected"
+            } else {
+                "rate_limited"
+            },
+            retry_not_before: crate::decision::outcome::registration_floor(
+                capture.received_at,
+                delay,
+            ),
+        },
+        _ => Outcome::Unknown,
     }
 }
 fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
     if !parent_exists(paths)? {
         return Ok(None);
     }
-    let mut files = std::collections::BTreeMap::<u32, (bool, bool)>::new();
+    let mut files = std::collections::BTreeMap::<u32, (bool, bool, bool)>::new();
     for entry in fs::read_dir(&paths.parent).map_err(|_| io_error())? {
         let entry = entry.map_err(|_| io_error())?;
         let name = entry.file_name();
@@ -610,16 +759,21 @@ fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
         if !name.starts_with("registration-") {
             continue;
         }
-        let (number, capture) = if let Some(number) = name
+        let (number, kind) = if let Some(number) = name
             .strip_prefix("registration-")
             .and_then(|name| name.strip_suffix(".intent.json"))
         {
-            (number, false)
+            (number, 0u8)
         } else if let Some(number) = name
             .strip_prefix("registration-")
             .and_then(|name| name.strip_suffix(".capture.json"))
         {
-            (number, true)
+            (number, 1u8)
+        } else if let Some(number) = name
+            .strip_prefix("registration-")
+            .and_then(|name| name.strip_suffix(".pending-capture"))
+        {
+            (number, 2u8)
         } else {
             return Err(unknown());
         };
@@ -628,21 +782,21 @@ fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
             return Err(unknown());
         }
         let presence = files.entry(attempt).or_default();
-        if capture {
-            presence.1 = true;
-        } else {
-            presence.0 = true;
+        match kind {
+            0 => presence.0 = true,
+            1 => presence.1 = true,
+            _ => presence.2 = true,
         }
     }
     let mut saved: Option<Saved> = None;
-    for (index, (attempt, (has_intent, has_capture))) in files.into_iter().enumerate() {
-        if saved
-            .as_ref()
-            .is_some_and(|previous| !matches!(classify(previous), Outcome::Rejected { .. }))
-        {
+    for (index, (attempt, (has_intent, has_capture, has_pending))) in files.into_iter().enumerate()
+    {
+        if saved.as_ref().is_some_and(|previous| {
+            previous.capture_staged || !matches!(classify(previous), Outcome::Rejected { .. })
+        }) {
             return Err(unknown());
         }
-        if !has_intent || attempt as usize != index + 1 {
+        if !has_intent || (has_capture && has_pending) || attempt as usize != index + 1 {
             return Err(unknown());
         }
         let bytes = read_private(&paths.intent(attempt), 65536)?.ok_or_else(unknown)?;
@@ -672,8 +826,13 @@ fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
             return Err(unknown());
         }
         let intent_hash = digest(&bytes);
-        let capture = if has_capture {
-            let bytes = read_private(&paths.capture(attempt), MAX_CAPTURE)?.ok_or_else(unknown)?;
+        let capture = if has_capture || has_pending {
+            let source_path = if has_pending {
+                paths.pending_capture(attempt)
+            } else {
+                paths.capture(attempt)
+            };
+            let bytes = read_private(&source_path, MAX_CAPTURE)?.ok_or_else(unknown)?;
             let capture: Capture = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
             if capture.schema != 1
                 || !capture.complete
@@ -693,6 +852,7 @@ fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
             intent,
             intent_hash,
             capture,
+            capture_staged: has_pending,
         });
     }
     Ok(saved)
@@ -757,7 +917,7 @@ struct Proof {
     algo: String,
 }
 fn proof(body: &[u8], options: &CreateOptions) -> Result<Proof> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| {
+    let value = protocol::decode_unique_object(body).map_err(|_| {
         error(
             "registration_invalid_challenge",
             "Challenge is malformed; no registration was sent.",
@@ -1029,7 +1189,7 @@ pub fn resume_with_guard(
 fn resume_inner(
     config_path: &Path,
     confirm: bool,
-    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     if !confirm {
         let status = status_inner(config_path)?;
@@ -1056,11 +1216,29 @@ fn resume_inner(
     match classify(&saved) {
         outcome @ Outcome::Created { .. } => {
             sync_private(&paths.intent(saved.intent.attempt))?;
-            sync_private(&paths.capture(saved.intent.attempt))?;
+            if saved.capture_staged {
+                if let Some(g) = guard.as_mut() {
+                    g.cancel_before_effect()?;
+                }
+                promote_pending_capture(&paths, saved.intent.attempt)?;
+            } else {
+                sync_private(&paths.capture(saved.intent.attempt))?;
+            }
             summary(&paths, &saved, outcome, true, guard)
         }
         Outcome::Unknown => Err(unknown()),
-        outcome @ Outcome::Rejected { .. } => summary(&paths, &saved, outcome, false, None),
+        outcome @ Outcome::Rejected { .. } => {
+            sync_private(&paths.intent(saved.intent.attempt))?;
+            if saved.capture_staged {
+                if let Some(g) = guard.as_mut() {
+                    g.cancel_before_effect()?;
+                }
+                promote_pending_capture(&paths, saved.intent.attempt)?;
+            } else {
+                sync_private(&paths.capture(saved.intent.attempt))?;
+            }
+            summary(&paths, &saved, outcome, false, None)
+        }
     }
 }
 
@@ -1102,6 +1280,12 @@ async fn create_inner(
         .api
         .url(&origin, &binding.chain, Endpoint::Register, None)
         .map_err(|_| conflict())?;
+    let fixture_allowed = origin.scheme() == "http";
+    if !crate::net::hosted_url_allowed(&challenge_url, fixture_allowed)
+        || !crate::net::hosted_url_allowed(&register_url, fixture_allowed)
+    {
+        return Err(conflict());
+    }
     if !confirmed {
         return Ok(
             json!({"stage":"plan","confirmed":false,"created":false,"credential_saved":false,"risk":RISK,"status":status_inner(config_path)?,"chain":binding.chain,"base_url":binding.base_url,"credential_file":paths.credential,"max_pow_bits":options.max_pow_bits,"max_pow_hashes":options.max_pow_hashes,"pow_seconds":options.pow_seconds,"http_seconds":options.http_seconds,"expected_pow_algo":options.expected_pow_algo,"effects":["one challenge GET and bounded SHA256 search","private durable intent before at most one registration POST per attempt","private complete response capture before parsing","create-only credential and identity metadata; no init or participation"]}),
@@ -1130,7 +1314,14 @@ async fn create_inner(
         match classify(last) {
             outcome @ Outcome::Created { .. } => {
                 sync_private(&paths.intent(last.intent.attempt))?;
-                sync_private(&paths.capture(last.intent.attempt))?;
+                if last.capture_staged {
+                    if let Some(g) = guard.as_mut() {
+                        g.cancel_before_effect()?;
+                    }
+                    promote_pending_capture(&paths, last.intent.attempt)?;
+                } else {
+                    sync_private(&paths.capture(last.intent.attempt))?;
+                }
                 return summary(&paths, last, outcome, true, guard);
             }
             Outcome::Unknown => return Err(unknown()),
@@ -1148,7 +1339,14 @@ async fn create_inner(
                     ));
                 }
                 sync_private(&paths.intent(last.intent.attempt))?;
-                sync_private(&paths.capture(last.intent.attempt))?;
+                if last.capture_staged {
+                    if let Some(g) = guard.as_mut() {
+                        g.cancel_before_effect()?;
+                    }
+                    promote_pending_capture(&paths, last.intent.attempt)?;
+                } else {
+                    sync_private(&paths.capture(last.intent.attempt))?;
+                }
                 last.intent
                     .attempt
                     .checked_add(1)
@@ -1176,7 +1374,8 @@ async fn create_inner(
     }
     ensure_no_journal(&binding.state_dir)?;
     let timeout = Duration::from_secs(options.http_seconds);
-    let client = protocol::private_http_client(timeout, timeout).map_err(|_| io_error())?;
+    let client = crate::net::client(crate::net::ClientKind::Registration(timeout))
+        .map_err(|_| io_error())?;
     let interrupted = || {
         error(
             "registration_interrupted",
@@ -1256,20 +1455,20 @@ async fn create_inner(
         body: raw.bytes,
         complete: true,
     };
-    // The first parse of a registration response occurs only after both fsyncs.
-    publish(
-        &paths.capture(next_attempt),
-        &serde_json::to_vec(&capture).map_err(|_| io_error())?,
-    )?;
-    let saved = Saved {
+    let capture_bytes = serde_json::to_vec(&capture).map_err(|_| io_error())?;
+    publish_derived(&paths.pending_capture(next_attempt), &capture_bytes)?;
+    let mut saved = Saved {
         intent,
         intent_hash: capture.intent_sha256.clone(),
         capture: Some(capture),
+        capture_staged: true,
     };
     let outcome = classify(&saved);
     if matches!(&outcome, Outcome::Unknown) {
         return Err(unknown());
     }
+    promote_pending_capture(&paths, next_attempt)?;
+    saved.capture_staged = false;
     summary(&paths, &saved, outcome, true, None)
 }
 
@@ -1328,6 +1527,7 @@ mod tests {
             intent,
             intent_hash,
             capture: Some(capture),
+            capture_staged: false,
         }
     }
     fn private_root() -> tempfile::TempDir {
@@ -1591,5 +1791,111 @@ mod tests {
         second.binding.state_dir = paths.parent.join("another-state");
         publish(&paths.intent(2), &serde_json::to_vec(&second).unwrap()).unwrap();
         assert!(last_attempt(&paths).is_err());
+    }
+
+    #[test]
+    fn duplicate_key_challenge_and_ambiguous_pending_capture_fail_closed() {
+        let options = options();
+        let dup_challenge = format!(
+            r#"{{"challenge":"a","challen\u0067e":"b","bits":3,"expires_ts":{},"algo":"fixture-sha256-bits"}}"#,
+            now().unwrap() + 60
+        );
+        assert_eq!(
+            error_details(&proof(dup_challenge.as_bytes(), &options).err().unwrap())
+                .unwrap()
+                .0,
+            "registration_invalid_challenge"
+        );
+
+        let root = private_root();
+        let paths = Paths::new(&root.path().join("config.toml")).unwrap();
+        let mut saved = fixture(
+            &paths,
+            json!({"ok":true,"address":format!("poa1{}", "1".repeat(32)),"api_key":"pk_registration_fixture"}),
+            200,
+            None,
+        );
+        let dup_body = format!(
+            r#"{{"ok":true,"ok":false,"address":"poa1{}","api_key":"pk_registration_fixture"}}"#,
+            "1".repeat(32)
+        )
+        .into_bytes();
+        let capture = saved.capture.as_mut().unwrap();
+        capture.body_sha256 = digest(&dup_body);
+        capture.body_len = dup_body.len();
+        capture.body = dup_body;
+        publish(
+            &paths.intent(1),
+            &serde_json::to_vec(&saved.intent).unwrap(),
+        )
+        .unwrap();
+        publish_derived(
+            &paths.pending_capture(1),
+            &serde_json::to_vec(saved.capture.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        let st = status(&paths.config).unwrap();
+        assert_eq!(st["stage"], "outcome_unknown");
+        assert!(paths.pending_capture(1).exists());
+        assert!(!paths.capture(1).exists());
+        assert_eq!(
+            error_details(&resume(&paths.config, true).unwrap_err())
+                .unwrap()
+                .0,
+            "registration_outcome_unknown"
+        );
+        assert!(paths.pending_capture(1).exists());
+        assert!(!paths.capture(1).exists());
+    }
+
+    #[test]
+    fn staged_clean_capture_is_read_only_until_confirmed_resume_and_pair_fails_closed() {
+        let root = private_root();
+        let paths = Paths::new(&root.path().join("config.toml")).unwrap();
+        let saved = fixture(
+            &paths,
+            json!({"ok":true,"address":format!("poa1{}", "1".repeat(32)),"api_key":"pk_staged_fixture"}),
+            200,
+            None,
+        );
+        publish(
+            &paths.intent(1),
+            &serde_json::to_vec(&saved.intent).unwrap(),
+        )
+        .unwrap();
+        publish_derived(
+            &paths.pending_capture(1),
+            &serde_json::to_vec(saved.capture.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        let st = status(&paths.config).unwrap();
+        assert_eq!(st["stage"], "response_captured");
+        assert!(paths.pending_capture(1).exists());
+        assert!(!paths.capture(1).exists());
+
+        let plan = resume(&paths.config, false).unwrap();
+        assert_eq!(plan["confirmed"], false);
+        assert!(paths.pending_capture(1).exists());
+        assert!(!paths.capture(1).exists());
+
+        let done = resume(&paths.config, true).unwrap();
+        assert_eq!(done["stage"], "created");
+        assert!(!paths.pending_capture(1).exists());
+        assert!(paths.capture(1).exists());
+        assert_eq!(fs::read(&paths.credential).unwrap(), b"pk_staged_fixture");
+
+        publish_derived(
+            &paths.pending_capture(1),
+            &serde_json::to_vec(saved.capture.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            error_details(&last_attempt(&paths).err().unwrap())
+                .unwrap()
+                .0,
+            "registration_outcome_unknown"
+        );
     }
 }

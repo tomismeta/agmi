@@ -1238,6 +1238,7 @@ jobs:
       - smoke
       - formal-lean
       - formal-kani
+      - transport-boundaries
       - acceptance-fixture
       - build-rollback-fixture
       - release-musl
@@ -1423,6 +1424,20 @@ jobs:
               "Agmi.Lifecycle.fair_run_eventually_terminal",
               "Agmi.Lifecycle.switch_crash_leaves_unloaded_supported",
               "Agmi.Lifecycle.post_switch_unloaded_recovery_reachable",
+              "Agmi.Outcome.contradiction_no_replay",
+              "Agmi.Outcome.malformed_no_authority",
+              "Agmi.Outcome.mismatch_not_usable",
+              "Agmi.Outcome.queue_implies_pending",
+              "Agmi.Outcome.resource_scope_requires_bound_pending",
+              "Agmi.Outcome.expiry_only_bound_undisputed",
+              "Agmi.Outcome.dispute_survives_clean_expiry",
+              "Agmi.Outcome.failure_not_receipt_final",
+              "Agmi.Outcome.processed_requires_nonce",
+              "Agmi.Outcome.unknown_registration_no_retry",
+              "Agmi.Outcome.minimum_dominates_both",
+              "Agmi.Outcome.registration_floor_saturates",
+              "Agmi.Outcome.clean_refusal_reachable",
+              "Agmi.Outcome.canonical_expiry_reachable",
           ]
           check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected])
           proc = subprocess.run(
@@ -1486,9 +1501,30 @@ jobs:
       - name: Run Kani proof harnesses
         run: |
           set -euo pipefail
-          for h in a_approve a_debit a_comparison33 l_cancel l_startup l_terminal l_migration l_fresh l_progress_action; do
+          for h in a_approve a_debit a_comparison33 l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed; do
             cargo kani --lib --harness "$h"
           done
+
+  transport-boundaries:
+    name: Transport — TLS, proxy, redirect & non-replay boundaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Build binary and run transport boundary tests
+        run: |
+          set -euo pipefail
+          cargo +1.96.0 test --locked --lib -- net:: update::tests::redirect_allowlist
+          cargo +1.96.0 build --locked --bin agmi
+          python3 -B tests/transport_fixture.py --binary target/debug/agmi
 
   acceptance-n-minus-one:
     name: Acceptance — bidirectional N-1 rollback drill (v0.4.4)
@@ -1562,6 +1598,7 @@ jobs:
       - smoke
       - formal-lean
       - formal-kani
+      - transport-boundaries
       - acceptance-fixture
       - build-rollback-fixture
       - release-musl
@@ -1592,7 +1629,7 @@ jobs:
           import json, os, sys
           full = os.environ["FULL_TIER"]
           needs = json.loads(os.environ["NEEDS_JSON"])
-          fast_jobs = ["plan", "rustsec", "core", "smoke", "formal-lean", "formal-kani"]
+          fast_jobs = ["plan", "rustsec", "core", "smoke", "formal-lean", "formal-kani", "transport-boundaries"]
           full_jobs = [
               "acceptance-fixture",
               "build-rollback-fixture",

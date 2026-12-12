@@ -444,7 +444,6 @@ fn grading_refresh_binds_exact_candidate_assignment_and_answer_epoch() {
         epoch: 8,
         answer: "candidate-test".into(),
         words: vec!["burn".into()],
-        expires_at_epoch: None,
         author: None,
         author_prior: Default::default(),
     };

@@ -27,13 +27,7 @@ impl ReportSource {
             FailureReason::UnsupportedSource
         );
         Ok(Self {
-            client: reqwest::Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(5))
-                .build()?,
+            client: crate::net::client(crate::net::ClientKind::PublicReports)?,
             #[cfg(test)]
             test_origin: None,
         })
@@ -41,12 +35,7 @@ impl ReportSource {
     #[cfg(test)]
     pub(crate) fn fixture(origin: String) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .no_proxy()
-                .build()
-                .unwrap(),
+            client: crate::net::test_http_client(Duration::from_secs(5)).unwrap(),
             test_origin: Some(origin),
         }
     }
@@ -166,23 +155,14 @@ async fn response(
     if !response.status().is_success() {
         let mut failure = Failure::new("http_status");
         if matches!(response.status().as_u16(), 429 | 503) {
-            failure.retry_not_before = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| {
-                    s.parse::<u64>()
-                        .ok()
-                        .and_then(|s| i64::try_from(s).ok())
-                        .map(|s| now().saturating_add(s))
-                        .or_else(|| {
-                            httpdate::parse_http_date(s)
-                                .ok()
-                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .and_then(|d| i64::try_from(d.as_secs()).ok())
-                        })
-                });
+            let observed = SystemTime::now();
+            let (delay, _) = super::parse_retry_after_headers_at(response.headers(), observed);
+            failure.retry_not_before = delay.map(|seconds| {
+                super::retry_observed_at(observed)
+                    .saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
+            });
         }
+
         return Err(failure);
     }
     Ok(response)

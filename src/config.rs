@@ -2577,23 +2577,12 @@ pub fn validate_origin_with_trust(value: &str, trusted_origins: &[String]) -> Re
     for origin in trusted_origins {
         trusted |= parse_origin(origin)?.origin() == url.origin();
     }
-    // Explicit loopback URLs remain the isolated development/fixture boundary.
-    let loopback = url.scheme() == "http" && is_loopback(&url);
+    let loopback = url.scheme() == "http" && crate::net::is_loopback(&url);
     ensure!(
         trusted || loopback,
         "network origin is not explicitly trusted"
     );
     Ok(url)
-}
-
-fn is_loopback(url: &reqwest::Url) -> bool {
-    url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
 }
 
 fn parse_origin(value: &str) -> Result<reqwest::Url> {
@@ -2623,9 +2612,10 @@ fn parse_origin(value: &str) -> Result<reqwest::Url> {
         "base_url must be an origin without a path"
     );
     ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)),
+        url.scheme() == "https" || (url.scheme() == "http" && crate::net::is_loopback(&url)),
         "network origin requires HTTPS or an explicit loopback HTTP development origin"
     );
+
     Ok(url)
 }
 

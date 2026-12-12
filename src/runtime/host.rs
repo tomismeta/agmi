@@ -726,53 +726,30 @@ enum Receipt {
     Rejected,
     Unresolved,
 }
-fn receipt(response: &Response, txid: &str, address: &str) -> Receipt {
-    if response.status != 200
-        || ["ok", "success"].iter().any(|field| {
-            response
-                .body
-                .get(field)
-                .is_some_and(|value| value.as_bool() != Some(true))
-        })
-    {
-        return Receipt::Unresolved;
-    }
-    let body = &response.body;
-    if body.get("txid").is_some_and(|value| {
-        !value
-            .as_str()
-            .is_some_and(|id| id.eq_ignore_ascii_case(txid))
-    }) || ["address", "sender"].iter().any(|field| {
-        body.get(field)
-            .is_some_and(|value| value.as_str() != Some(address))
-    }) {
-        return Receipt::Unresolved;
-    }
-    match body.get("status").and_then(Value::as_str) {
-        Some("rejected")
-            if body
-                .get("next_nonce")
-                .and_then(Value::as_u64)
-                .is_some_and(|n| n > 0) =>
-        {
-            Receipt::Rejected
-        }
-        Some("included")
-            if body
-                .get("next_nonce")
-                .and_then(Value::as_u64)
-                .is_some_and(|n| n > 0) =>
-        {
-            if body.get("checkpoint_covered").and_then(Value::as_bool) == Some(true) {
-                Receipt::Final
-            } else if body.get("valid_in_open_window").and_then(Value::as_bool) == Some(true) {
-                Receipt::Included
-            } else {
-                Receipt::Unresolved
-            }
-        }
+
+fn receipt_facts(
+    kind: LaneId,
+    response: &Response,
+    txid: &str,
+    address: &str,
+    bound_current: bool,
+) -> (crate::decision::outcome::ResultFacts, Receipt) {
+    use crate::decision::outcome::Decision;
+    let facts =
+        crate::protocol::project_receipt_facts(kind, response, txid, address, bound_current);
+    let result = crate::decision::outcome::decide(&facts);
+    let receipt = match result.decision {
+        Decision::ReceiptFinal => Receipt::Final,
+        Decision::ReceiptOpen => Receipt::Included,
+        Decision::ReceiptRejected => Receipt::Rejected,
         _ => Receipt::Unresolved,
-    }
+    };
+    (result, receipt)
+}
+
+#[cfg(test)]
+fn receipt(response: &Response, txid: &str, address: &str) -> Receipt {
+    receipt_facts(LaneId::Answer, response, txid, address, true).1
 }
 
 #[cfg(test)]

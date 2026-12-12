@@ -916,8 +916,8 @@ fn pending_grade_binds_candidate_history_and_waits_on_observation_expiry() {
         epoch: 8,
         answer: "burning candidate".into(),
         words: vec!["burn".into()],
-        expires_at_epoch: Some(12),
         author: Some("author".into()),
+
         author_prior: Default::default(),
     };
     let task = GradeTask::new(SolverRequest {

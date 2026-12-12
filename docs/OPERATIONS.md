@@ -180,7 +180,7 @@ challenge = "/api/hosted/challenge"
 job = "/api/job/{id}"
 ```
 
-Omitted routes inherit shipped defaults. Templates are origin-relative paths, not arbitrary URLs; required placeholders are exact path segments (`{chain}`, `{address}` or `{id}` as appropriate). Methods, authentication requirements and effect classification remain fixed by endpoint type: changing a path cannot make mining read-only. Redirects are not followed.
+Omitted routes inherit shipped defaults. Templates are origin-relative paths, not arbitrary URLs; required placeholders are exact path segments (`{chain}`, `{address}` or `{id}` as appropriate). Methods, authentication requirements and effect classification remain fixed by endpoint type: changing a path cannot make mining read-only. All outbound HTTP clients share one rustls-only TLS 1.2+ HTTP/1.1 transport that ignores ambient proxy variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`), disables automatic redirects, disables transport retries, and enforces HTTPS for all non-loopback origins; stale pooled socket recovery is limited to one retry on eligible non-effect GET reads and never replays Mine GET, Answer/Judge POST, or registration POST.
 
 **Adding an origin to `trusted_origins` explicitly authorizes delivering the hosted API key there.** Trust is not inferred merely from changing `base_url`. Use only an origin whose operator you trust with that credential; a profile is security-sensitive even when it contains no secret.
 

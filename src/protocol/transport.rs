@@ -1,4 +1,4 @@
-use super::{Outcome, Protocol, Response, ResponseSource, classify_source};
+use super::{Protocol, Response, ResponseSource, project_wallet_facts};
 use crate::{capability::LaneId, endpoints::Endpoint};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -60,7 +60,7 @@ pub(crate) struct RequestContext {
     started_monotonic: Instant,
 }
 impl RequestContext {
-    pub(super) fn capture(
+    pub(crate) fn capture(
         protocol: &Protocol,
         endpoint: Endpoint,
         parameter: Option<&str>,
@@ -250,14 +250,19 @@ impl RestrictionEvidence {
 }
 
 impl HostedResponse {
-    /// Account-associated retry evidence also applies to an in-memory
-    /// onboarding check, which has no journal. Anonymous public responses do
-    /// not establish an account restriction, even if they have a retry hint.
     pub(crate) fn authenticated_retry_minimum(&self) -> Option<(u64, RestrictionBasis)> {
         if !self.context.authenticated {
             return None;
         }
-        match self.response.retry_after_seconds {
+        let body_delay = (self.response.read_failure.is_none() && self.response.body.is_object())
+            .then(|| {
+                self.response
+                    .body
+                    .get("retry_after_seconds")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .flatten();
+        match crate::decision::outcome::minimum(self.response.retry_after_seconds, body_delay) {
             Some(delay) => Some((delay, RestrictionBasis::ServerRetryAfter)),
             None if self.response.status == 429 => {
                 Some((30, RestrictionBasis::LocalUnscoped429Cooldown))
@@ -266,41 +271,15 @@ impl HostedResponse {
         }
     }
 
-    /// Only assembled bodies establish the queued-response exception. Invalid
-    /// or interrupted bodies retain headers but never invent narrower scope.
     pub(crate) fn restrictions(&self) -> Vec<RestrictionEvidence> {
-        let response = &self.response;
         let Some((delay, basis)) = self.authenticated_retry_minimum() else {
             return Vec::new();
         };
-        let queued_resource = self.queued_resource();
-        let provenance = if queued_resource.is_some() && self.context.endpoint.is_effect() {
-            RestrictionProvenance::QueuedSubmission
-        } else {
-            RestrictionProvenance::Request
-        };
-        let scope = queued_resource.map_or_else(
-            || {
-                let kind = self.context.meta.owner;
-                if response.status == 503
-                    && matches!(self.context.endpoint, Endpoint::Answer | Endpoint::Grade)
-                    && matches!(kind, Some(LaneId::Answer | LaneId::Judge))
-                    && super::error_code(&response.body) == Some(super::HALT_MIDDLEWARE_ERROR)
-                    && matches!(
-                        classify_source(kind.unwrap(), response, ResponseSource::Submit),
-                        Outcome::Retry { .. }
-                    )
-                {
-                    RestrictionScope::AnswerJudgeEffects
-                } else {
-                    RestrictionScope::AccountAuthenticated
-                }
-            },
-            |resource| RestrictionScope::Resource {
-                endpoint: Endpoint::Job,
-                resource,
-            },
-        );
+        let server_minimum = (basis == RestrictionBasis::ServerRetryAfter).then_some(delay);
+        let (scope, provenance) = self.wallet_outcome_scope().unwrap_or((
+            RestrictionScope::AccountAuthenticated,
+            RestrictionProvenance::Request,
+        ));
         vec![RestrictionEvidence {
             context: self.context.clone(),
             scope,
@@ -309,23 +288,16 @@ impl HostedResponse {
             not_before: self
                 .observed_at
                 .saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
-            server_minimum_seconds: response.retry_after_seconds,
+            server_minimum_seconds: server_minimum,
             policy: (basis == RestrictionBasis::LocalUnscoped429Cooldown)
                 .then(|| "agmi.local_bare_429_cooldown.v1".to_owned()),
             provenance,
         }]
     }
 
-    fn queued_resource(&self) -> Option<String> {
-        let response = &self.response;
-        if response.status != 202 || response.read_failure.is_some() || !response.body.is_object() {
-            return None;
-        }
-        if response.body.get("state").is_some_and(|state| {
-            !matches!(state.as_str(), Some("queued" | "running" | "processing"))
-        }) {
-            return None;
-        }
+    fn wallet_outcome_scope(&self) -> Option<(RestrictionScope, RestrictionProvenance)> {
+        use crate::decision::outcome::Scope;
+        let kind = self.context.meta.owner?;
         let source = if self.context.endpoint == Endpoint::Job {
             ResponseSource::BoundJob
         } else if self.context.endpoint.is_effect() {
@@ -333,37 +305,48 @@ impl HostedResponse {
         } else {
             return None;
         };
-        let kind = self.context.meta.owner?;
-        match classify_source(kind, response, source) {
-            Outcome::Queued { job_id } => {
-                if source == ResponseSource::BoundJob
-                    && self.context.resource.as_deref() != Some(&job_id)
-                {
-                    None
+        let expected_job = (source == ResponseSource::BoundJob)
+            .then_some(self.context.resource.as_deref())
+            .flatten();
+        let bound_current = source == ResponseSource::Submit || expected_job.is_some();
+        let (facts, _, _) = project_wallet_facts(
+            kind,
+            &self.response,
+            source,
+            expected_job,
+            bound_current,
+            false,
+        );
+        let result = crate::decision::outcome::decide(&facts);
+        match result.scope {
+            Scope::Resource => {
+                let resource = match source {
+                    ResponseSource::Submit => self
+                        .response
+                        .body
+                        .get("job_id")
+                        .and_then(serde_json::Value::as_str)?
+                        .to_owned(),
+                    ResponseSource::BoundJob => expected_job?.to_owned(),
+                };
+                let provenance = if self.context.endpoint.is_effect() {
+                    RestrictionProvenance::QueuedSubmission
                 } else {
-                    Some(job_id)
-                }
+                    RestrictionProvenance::Request
+                };
+                Some((
+                    RestrictionScope::Resource {
+                        endpoint: Endpoint::Job,
+                        resource,
+                    },
+                    provenance,
+                ))
             }
-            // A bound queued response may omit its redundant capability, but
-            // must explicitly establish a pending state without failure/tx hints.
-            Outcome::Unknown { .. } if source == ResponseSource::BoundJob => {
-                let body = &response.body;
-                let pending = matches!(
-                    body.get("state").and_then(serde_json::Value::as_str),
-                    Some("queued" | "running" | "processing")
-                );
-                if pending
-                    && !super::failed(body)
-                    && ["id", "txid", "challenge_txid", "job_id", "code", "error"]
-                        .iter()
-                        .all(|key| body.get(key).is_none())
-                {
-                    self.context.resource.clone()
-                } else {
-                    None
-                }
-            }
-            _ => None,
+            Scope::AnswerJudgeEffects => Some((
+                RestrictionScope::AnswerJudgeEffects,
+                RestrictionProvenance::Request,
+            )),
+            Scope::Account | Scope::None => None,
         }
     }
 }
@@ -413,6 +396,7 @@ async fn receive_headers(stream: &mut tokio::net::TcpStream) {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::classify_source;
     use super::*;
     use crate::{config::Config, protocol::ReadFailure};
     use serde_json::{Value, json};
@@ -742,6 +726,7 @@ mod tests {
 
 #[cfg(test)]
 mod authority_tests {
+    use super::super::{Outcome, classify_source};
     use super::*;
     use crate::config::Config;
 

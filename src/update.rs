@@ -551,13 +551,7 @@ fn asset_redirect(url: &Url) -> bool {
         && valid_path
 }
 fn client() -> Result<Client> {
-    Client::builder()
-        .user_agent("agmi-stable-update")
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    crate::net::client(crate::net::ClientKind::Release)
         .map_err(|_| failure("update_transport_unavailable"))
 }
 

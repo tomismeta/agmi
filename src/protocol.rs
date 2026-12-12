@@ -168,21 +168,6 @@ fn request_failure(error: &reqwest::Error) -> ReadFailure {
     }
 }
 
-/// Shared transport policy for hosted and explicitly unauthenticated onboarding.
-/// Callers must still validate and pin the origin and endpoint before use.
-pub(crate) fn private_http_client(timeout: Duration, connect_timeout: Duration) -> Result<Client> {
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .timeout(timeout)
-        .connect_timeout(connect_timeout)
-        .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| anyhow::anyhow!("HTTP client initialization failed"))
-}
-
-// Never Debug or serialize this into public diagnostics: registration contains a key.
 pub(crate) struct RawResponse {
     pub status: u16,
     pub retry_after_seconds: Option<u64>,
@@ -190,23 +175,14 @@ pub(crate) struct RawResponse {
     pub bytes: Vec<u8>,
 }
 
-/// Consume a complete bounded body without interpreting it. Registration persists
-/// these bytes privately before JSON parsing; interrupted bodies establish nothing.
 pub(crate) async fn complete_raw_response(request: reqwest::RequestBuilder) -> Result<RawResponse> {
     let mut response = request
         .send()
         .await
         .map_err(|error| anyhow::Error::new(request_failure(&error)))?;
     let status = response.status().as_u16();
-    let mut retry_after_seconds = None;
-    let mut retry_after_invalid = false;
-    for value in response.headers().get_all(RETRY_AFTER) {
-        if let Some(delay) = value.to_str().ok().and_then(parse_retry_after) {
-            retry_after_seconds = max_delay(retry_after_seconds, Some(delay));
-        } else {
-            retry_after_invalid = true;
-        }
-    }
+    let (retry_after_seconds, retry_after_invalid) =
+        parse_retry_after_headers_at(response.headers(), SystemTime::now());
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -361,10 +337,7 @@ pub(crate) struct Assignment {
     pub id: String,
     pub epoch: u64,
     pub answer: String,
-    /// Empty means the provider did not expose the answer's original words.
     pub words: Vec<String>,
-    #[serde(default)]
-    pub expires_at_epoch: Option<u64>,
     #[serde(default)]
     pub author: Option<String>,
     #[serde(default)]
@@ -432,22 +405,9 @@ impl Protocol {
         existing_client: Option<Client>,
     ) -> Result<Self> {
         static NEXT_CREDENTIAL_INSTANCE: AtomicU64 = AtomicU64::new(1);
-        // Bounded TCP connect/keepalive + idle pool eviction prevent half-open NAT sockets
-        // from hanging for minutes; no client-wide total timeout so per-request deadlines own total duration.
         let client = match existing_client {
             Some(client) => client,
-            None => Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(15))
-                .tcp_keepalive(Duration::from_secs(30))
-                .tcp_keepalive_interval(Duration::from_secs(10))
-                .tcp_keepalive_retries(3)
-                .pool_idle_timeout(Duration::from_secs(45))
-                .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .map_err(|_| anyhow::anyhow!("HTTP client initialization failed"))?,
+            None => crate::net::client(crate::net::ClientKind::Hosted)?,
         };
         Ok(Self {
             client,
@@ -553,6 +513,10 @@ impl Protocol {
                 .append_pair("offset", &offset.to_string())
                 .append_pair("limit", &limit.to_string());
         }
+        ensure!(
+            crate::net::hosted_url_allowed(&url, self.origin.scheme() == "http"),
+            "hosted request URL refused"
+        );
         let context = RequestContext::capture(self, endpoint, parameter, meta);
         // The complete request timeout also bounds connect and effectful GET mine.
         let mut request = self
@@ -649,12 +613,7 @@ impl Protocol {
         };
         let status = response.status().as_u16();
         let observed_at = context.monotonic_observed_at();
-        let header_delay = response
-            .headers()
-            .get_all(RETRY_AFTER)
-            .iter()
-            .filter_map(|value| value.to_str().ok().and_then(parse_retry_after))
-            .max();
+        let (header_delay, _) = parse_retry_after_headers_at(response.headers(), SystemTime::now());
         // Retain status/backoff even when an upstream error page is empty, broken,
         // oversized or interrupted. A null body cannot establish a write outcome.
         let assembled = |response| {
@@ -740,6 +699,71 @@ impl DecodedBody {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DecodeOptions<'a> {
+    pub credential: Option<&'a str>,
+    pub bound_job_expiry: bool,
+    pub track_delay: bool,
+}
+
+pub(crate) struct UniqueJson {
+    pub value: Value,
+    pub duplicate_key: bool,
+    pub credential_echo: bool,
+    pub expiry_disputed: bool,
+    pub retry_after_seconds: Option<u64>,
+    pub retry_after_invalid: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UniqueJsonError {
+    InvalidJson,
+    DuplicateKey,
+    NonObject,
+}
+
+pub(crate) fn decode_unique_raw(
+    bytes: &[u8],
+    options: DecodeOptions<'_>,
+) -> Result<UniqueJson, ReadFailure> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let decoder = HostedBodyDecoder {
+        credential: options.credential,
+        bound_job_expiry: options.bound_job_expiry,
+        track_delay: options.track_delay,
+        top_level: true,
+    };
+    let decoded = de::DeserializeSeed::deserialize(decoder, &mut json)
+        .map_err(|_| ReadFailure::InvalidJson)?;
+    json.end().map_err(|_| ReadFailure::InvalidJson)?;
+    Ok(UniqueJson {
+        value: decoded.body,
+        duplicate_key: decoded.duplicate_key,
+        credential_echo: decoded.credential_echo,
+        expiry_disputed: decoded.expiry.disputed(),
+        retry_after_seconds: decoded.retry_after_seconds,
+        retry_after_invalid: decoded.retry_after_invalid,
+    })
+}
+
+pub(crate) fn decode_unique(bytes: &[u8]) -> Result<Value, UniqueJsonError> {
+    let decoded = decode_unique_raw(bytes, DecodeOptions::default())
+        .map_err(|_| UniqueJsonError::InvalidJson)?;
+    if decoded.duplicate_key {
+        return Err(UniqueJsonError::DuplicateKey);
+    }
+    Ok(decoded.value)
+}
+
+pub(crate) fn decode_unique_object(bytes: &[u8]) -> Result<Value, UniqueJsonError> {
+    let value = decode_unique(bytes)?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err(UniqueJsonError::NonObject)
+    }
+}
+
 fn decode_hosted_body(
     bytes: &[u8],
     endpoint: Endpoint,
@@ -747,29 +771,27 @@ fn decode_hosted_body(
     status: u16,
     credential: Option<&str>,
 ) -> Result<(DecodedBody, Option<u64>), ReadFailure> {
-    let mut json = serde_json::Deserializer::from_slice(bytes);
     let bound_job_expiry = endpoint == Endpoint::Job
         && status == 408
         && matches!(owner, Some(LaneId::Answer | LaneId::Judge));
-    let decoder = HostedBodyDecoder {
-        credential,
-        bound_job_expiry,
-    };
-    let decoded = de::DeserializeSeed::deserialize(decoder, &mut json)
-        .map_err(|_| ReadFailure::InvalidJson)?;
-    json.end().map_err(|_| ReadFailure::InvalidJson)?;
+    let decoded = decode_unique_raw(
+        bytes,
+        DecodeOptions {
+            credential,
+            bound_job_expiry,
+            track_delay: true,
+        },
+    )?;
     if decoded.credential_echo {
         return Err(ReadFailure::CredentialEchoRedacted);
     }
-    let body = if decoded.expiry.disputed() {
+    let body = if decoded.expiry_disputed {
         DecodedBody::Discarded(ReadFailure::BoundJobExpiryConflict)
     } else if decoded.duplicate_key {
-        // Duplicate delay hints may supply a maximum, but never outcome authority.
         DecodedBody::Discarded(ReadFailure::InvalidJson)
     } else {
-        DecodedBody::Value(decoded.body)
+        DecodedBody::Value(decoded.value)
     };
-    // Top-level retry minima are independent of outcome authority.
     Ok((body, decoded.retry_after_seconds))
 }
 
@@ -779,6 +801,7 @@ struct HostedBody {
     expiry: ExpiryEvidence,
     credential_echo: bool,
     retry_after_seconds: Option<u64>,
+    retry_after_invalid: bool,
 }
 
 impl HostedBody {
@@ -789,6 +812,7 @@ impl HostedBody {
             expiry: ExpiryEvidence::default(),
             credential_echo: false,
             retry_after_seconds: None,
+            retry_after_invalid: false,
         }
     }
 }
@@ -797,11 +821,20 @@ impl HostedBody {
 struct HostedBodyDecoder<'a> {
     credential: Option<&'a str>,
     bound_job_expiry: bool,
+    track_delay: bool,
+    top_level: bool,
 }
 
 impl HostedBodyDecoder<'_> {
     fn echoes(self, value: &str) -> bool {
         self.credential.is_some_and(|secret| value.contains(secret))
+    }
+
+    fn nested(self) -> Self {
+        Self {
+            top_level: false,
+            ..self
+        }
     }
 }
 
@@ -829,15 +862,18 @@ impl<'de> de::Visitor<'de> for HostedBodyDecoder<'_> {
         let mut expiry = ExpiryEvidence::default();
         let mut credential_echo = false;
         let mut retry_after_seconds = None;
+        let mut retry_after_invalid = false;
+        let child = self.nested();
         while let Some(key) = map.next_key::<String>()? {
-            let member = map.next_value_seed(self)?;
-            // Check decoded occurrences before overwriting or normalizing them.
+            let member = map.next_value_seed(child)?;
             credential_echo |= self.echoes(&key) || member.credential_echo;
             if self.bound_job_expiry {
                 expiry.observe(&key, &member.body, member.expiry);
             }
-            if key == "retry_after_seconds" {
-                retry_after_seconds = max_delay(retry_after_seconds, member.body.as_u64());
+            if self.top_level && self.track_delay && key == "retry_after_seconds" {
+                let parsed = member.body.as_u64();
+                retry_after_seconds = max_delay(retry_after_seconds, parsed);
+                retry_after_invalid |= parsed.is_none();
             }
             duplicate_key |= member.duplicate_key | body.insert(key, member.body).is_some();
         }
@@ -847,6 +883,7 @@ impl<'de> de::Visitor<'de> for HostedBodyDecoder<'_> {
             expiry,
             credential_echo,
             retry_after_seconds,
+            retry_after_invalid,
         })
     }
 
@@ -854,7 +891,8 @@ impl<'de> de::Visitor<'de> for HostedBodyDecoder<'_> {
         let mut body = Vec::new();
         let mut duplicate_key = false;
         let mut credential_echo = false;
-        while let Some(member) = seq.next_element_seed(self)? {
+        let child = self.nested();
+        while let Some(member) = seq.next_element_seed(child)? {
             duplicate_key |= member.duplicate_key;
             credential_echo |= member.credential_echo;
             body.push(member.body);
@@ -1149,7 +1187,7 @@ fn validate_payload(kind: LaneId, payload: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn parse_retry_after(value: &str) -> Option<u64> {
+pub(crate) fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<u64> {
     let value = value.trim();
     if !value.is_empty()
         && let Some(seconds) = value.bytes().try_fold(0_u64, |seconds, byte| {
@@ -1163,17 +1201,49 @@ fn parse_retry_after(value: &str) -> Option<u64> {
         return Some(seconds);
     }
     httpdate::parse_http_date(value).ok().map(|time| {
-        let delay = time.duration_since(SystemTime::now()).unwrap_or_default();
+        let delay = time.duration_since(now).unwrap_or_default();
         delay
             .as_secs()
             .saturating_add(u64::from(delay.subsec_nanos() != 0))
     })
 }
-fn max_delay(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
+
+#[cfg(test)]
+pub(crate) fn parse_retry_after(value: &str) -> Option<u64> {
+    parse_retry_after_at(value, SystemTime::now())
+}
+
+pub(crate) fn parse_retry_after_headers_at(
+    headers: &reqwest::header::HeaderMap,
+    now: SystemTime,
+) -> (Option<u64>, bool) {
+    let mut delay = None;
+    let mut invalid = false;
+    for value in headers.get_all(RETRY_AFTER) {
+        if let Some(parsed) = value
+            .to_str()
+            .ok()
+            .and_then(|raw| parse_retry_after_at(raw, now))
+        {
+            delay = max_delay(delay, Some(parsed));
+        } else {
+            invalid = true;
+        }
     }
+    (delay, invalid)
+}
+
+pub(crate) fn retry_observed_at(time: SystemTime) -> i64 {
+    let elapsed = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_secs())
+        .unwrap_or(i64::MAX)
+        .saturating_add(i64::from(elapsed.subsec_nanos() != 0))
+}
+
+fn max_delay(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    crate::decision::outcome::minimum(a, b)
 }
 pub(crate) fn valid_txid(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1240,29 +1310,6 @@ fn unknown(reason: &str) -> Outcome {
     }
 }
 
-fn processing_evidence(body: &Value) -> bool {
-    body.get("ok") == Some(&Value::Bool(true))
-        || body.get("success") == Some(&Value::Bool(true))
-        || body.get("next_nonce").is_some()
-        || body.get("attested").is_some()
-        || body.get("processed").is_some_and(|value| value != false)
-        || matches!(
-            body.get("status").and_then(Value::as_str),
-            Some(
-                "accepted"
-                    | "queued"
-                    | "running"
-                    | "processing"
-                    | "processed"
-                    | "done"
-                    | "included"
-                    | "confirmed"
-                    | "final"
-                    | "completed"
-            )
-        )
-}
-
 #[derive(Clone, Copy, Default)]
 struct ExpiryEvidence {
     code: bool,
@@ -1320,23 +1367,625 @@ impl ExpiryEvidence {
     }
 }
 
-fn bound_expiry(body: &Value) -> Option<Outcome> {
-    let evidence = ExpiryEvidence::from_body(body);
-    if !evidence.code && !evidence.expired_state {
-        return None;
+pub(crate) fn map_lane(kind: LaneId) -> crate::decision::outcome::Lane {
+    match kind {
+        LaneId::Answer => crate::decision::outcome::Lane::Answer,
+        LaneId::Judge => crate::decision::outcome::Lane::Judge,
+        LaneId::Mine => crate::decision::outcome::Lane::Mine,
     }
-    if evidence.disputed() {
-        return Some(unknown(BOUND_JOB_EXPIRY_CONFLICT));
+}
+
+pub(crate) fn map_http(status: u16) -> crate::decision::outcome::Http {
+    use crate::decision::outcome::Http;
+    match status {
+        200 => Http::H200,
+        202 => Http::H202,
+        400 => Http::H400,
+        403 => Http::H403,
+        408 => Http::H408,
+        409 => Http::H409,
+        429 => Http::H429,
+        503 => Http::H503,
+        _ => Http::Other,
     }
-    // Missing facts are not contradictions, and a noncanonical shape does not
-    // establish that the engine never processed the operation.
-    let flat = body.get("error").is_none_or(|value| value == "job_expired");
-    let state_expired = body.get("state").is_some_and(|value| value == "expired");
-    Some(if state_expired && evidence.code && flat {
-        Outcome::Expired
+}
+
+pub(crate) fn map_flag(body: &Value, key: &str) -> crate::decision::outcome::Flag {
+    use crate::decision::outcome::Flag;
+    match body.get(key) {
+        None => Flag::Absent,
+        Some(Value::Bool(false)) => Flag::No,
+        Some(Value::Bool(true)) => Flag::Yes,
+        Some(_) => Flag::Invalid,
+    }
+}
+
+fn nested_error_object_opposition(
+    object: &serde_json::Map<String, Value>,
+    bound_expiry: bool,
+    top_code: Option<&str>,
+) -> bool {
+    for (key, value) in object {
+        match key.as_str() {
+            "error" if value.is_object() => {
+                if nested_error_object_opposition(
+                    value.as_object().unwrap(),
+                    bound_expiry,
+                    top_code,
+                ) {
+                    return true;
+                }
+            }
+            "error" | "code" => {
+                let Some(text) = value.as_str() else {
+                    return true;
+                };
+                if text == "duplicate_in_flight" || top_code.is_some_and(|outer| text != outer) {
+                    return true;
+                }
+            }
+            "job_id" | "id" | "challenge_txid" | "txid" | "next_nonce" | "attested" | "address"
+            | "api_key" | "join_txid" => return true,
+            "state" => {
+                if !bound_expiry || value != "expired" {
+                    return true;
+                }
+            }
+            "status" => {
+                if bound_expiry {
+                    if value != "expired" {
+                        return true;
+                    }
+                } else if value != "refused" {
+                    return true;
+                }
+            }
+            "ok"
+            | "success"
+            | "accepted"
+            | "queued"
+            | "processed"
+            | "halted"
+            | "checkpoint_covered"
+            | "valid_in_open_window"
+                if value != &Value::Bool(false) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn nested_error_opposition(body: &Value, bound_expiry: bool) -> bool {
+    let top_code = body.get("code").and_then(Value::as_str);
+    body.get("error")
+        .and_then(Value::as_object)
+        .is_some_and(|object| nested_error_object_opposition(object, bound_expiry, top_code))
+}
+
+fn map_state(body: &Value) -> crate::decision::outcome::State {
+    use crate::decision::outcome::State;
+    match body.get("state") {
+        None => State::Absent,
+        Some(Value::String(s)) => match s.as_str() {
+            "queued" => State::Queued,
+            "running" => State::Running,
+            "processing" => State::Processing,
+            "done" => State::Done,
+            "expired" => State::Expired,
+            _ => State::Other,
+        },
+        Some(_) => State::Other,
+    }
+}
+
+fn map_status(body: &Value) -> crate::decision::outcome::Status {
+    use crate::decision::outcome::Status;
+    match body.get("status") {
+        None => Status::Absent,
+        Some(Value::String(s)) => match s.as_str() {
+            "pending" | "queued" => Status::Pending,
+            "running" | "processing" => Status::Processing,
+            "included" => Status::Included,
+            "rejected" => Status::Rejected,
+            "expired" => Status::Expired,
+            "refused" => Status::Refused,
+            _ => Status::Other,
+        },
+        Some(_) => Status::Other,
+    }
+}
+
+fn map_code_and_error(body: &Value) -> (crate::decision::outcome::Code, bool, bool) {
+    use crate::decision::outcome::Code;
+    let raw_code = body.get("code");
+    let raw_error = body.get("error");
+    let has_error = raw_error.is_some_and(|e| !e.is_null() && e != "");
+    let code_malformed = raw_code.is_some_and(|v| !v.is_string());
+    let error_malformed =
+        raw_error.is_some_and(|v| !v.is_string() && !v.is_object() && !v.is_null());
+    let explicit_code = raw_code.and_then(Value::as_str);
+    let explicit_error = raw_error.and_then(Value::as_str).filter(|s| !s.is_empty());
+    let dual_conflict = explicit_code
+        .zip(explicit_error)
+        .is_some_and(|(c, e)| c != e);
+    if code_malformed || error_malformed || dual_conflict {
+        return (Code::Conflict, has_error, dual_conflict);
+    }
+    let code = match explicit_code.or(explicit_error) {
+        None => Code::None,
+        Some("duplicate_in_flight") => Code::DuplicateFlight,
+        Some("epoch_closing") => Code::Closing,
+        Some(HALT_MIDDLEWARE_ERROR) => Code::ExactHalt,
+        Some("job_expired") => Code::Expired,
+        Some("already_answered" | "duplicate_answer") => Code::AnswerDuplicate,
+        Some("off_panel" | "duplicate_grade") => Code::JudgeDenied,
+        Some("stale_seed") => Code::StaleSeed,
+        Some("challenge answer length out of bounds") => Code::Length,
+        Some("duplicate sealed grade") => Code::SealedGrade,
+        Some(_) => Code::Other,
+    };
+    (code, has_error, false)
+}
+
+fn map_wallet_tx(body: &Value) -> crate::decision::outcome::Tx {
+    use crate::decision::outcome::Tx;
+    let present = ["id", "challenge_txid", "txid"]
+        .iter()
+        .filter(|field| body.get(**field).is_some())
+        .count();
+    if present == 0 {
+        return Tx::None;
+    }
+    if present > 1 {
+        return Tx::Other;
+    }
+    if let Some(value) = body.get("challenge_txid") {
+        if value.as_str().is_some_and(valid_txid) {
+            return Tx::Answer;
+        }
+        return Tx::Other;
+    }
+    if let Some(value) = body.get("id") {
+        if value.as_str().is_some_and(valid_txid) {
+            return Tx::Judge;
+        }
+        return Tx::Other;
+    }
+    Tx::Other
+}
+
+fn map_job_binding(
+    body: &Value,
+    source: ResponseSource,
+    expected_job: Option<&str>,
+) -> crate::decision::outcome::Binding {
+    use crate::decision::outcome::Binding;
+    match body.get("job_id") {
+        None => Binding::Absent,
+        Some(Value::String(id)) if safe_segment(id, 128) => match source {
+            ResponseSource::Submit => Binding::NewSafe,
+            ResponseSource::BoundJob => match expected_job {
+                Some(expected) if id == expected => Binding::Exact,
+                Some(_) => Binding::Mismatch,
+                None => Binding::Exact,
+            },
+        },
+        Some(_) => Binding::Invalid,
+    }
+}
+
+fn map_optional_u64(body: &Value, key: &str) -> (Option<u64>, bool) {
+    match body.get(key) {
+        None => (None, false),
+        Some(value) => match value.as_u64() {
+            Some(n) => (Some(n), false),
+            None => (None, true),
+        },
+    }
+}
+
+pub(crate) fn project_wallet_facts(
+    kind: LaneId,
+    response: &Response,
+    source: ResponseSource,
+    expected_job: Option<&str>,
+    bound_current: bool,
+    disputed: bool,
+) -> (crate::decision::outcome::Facts, bool, bool) {
+    use crate::decision::outcome::{Decode, Facts, Source};
+    let bound_job_expiry =
+        kind != LaneId::Mine && source == ResponseSource::BoundJob && response.status == 408;
+    let body = &response.body;
+    let body_is_object = response.read_failure.is_none() && body.is_object();
+    let expiry_evidence = if bound_job_expiry && body_is_object {
+        ExpiryEvidence::from_body(body)
     } else {
-        unknown("bound_job_expiry_incomplete")
-    })
+        ExpiryEvidence::default()
+    };
+    let decode = if bound_job_expiry
+        && (response.read_failure == Some(ReadFailure::BoundJobExpiryConflict)
+            || (body_is_object && expiry_evidence.disputed()))
+    {
+        Decode::ExpiryOpposition
+    } else if !body_is_object {
+        Decode::Bad
+    } else {
+        Decode::Object
+    };
+    let (code, mut has_error, dual_conflict) = if body_is_object {
+        map_code_and_error(body)
+    } else {
+        (crate::decision::outcome::Code::None, false, false)
+    };
+    if body_is_object
+        && source == ResponseSource::BoundJob
+        && response.status == 202
+        && body.get("job_id").is_none()
+        && body.get("error").is_some()
+    {
+        has_error = true;
+    }
+    let (nonce, nonce_bad) = if body_is_object {
+        map_optional_u64(body, "next_nonce")
+    } else {
+        (None, false)
+    };
+    let (attested, attested_bad) = if body_is_object {
+        map_optional_u64(body, "attested")
+    } else {
+        (None, false)
+    };
+    let body_delay_raw = if body_is_object {
+        body.get("retry_after_seconds")
+    } else {
+        None
+    };
+    let body_delay = body_delay_raw.and_then(Value::as_u64);
+    let bad_delay = body_delay_raw.is_some() && body_delay.is_none();
+    let expiry_flat = body_is_object
+        && body.get("error").is_none_or(|value| value == "job_expired")
+        && body.get("code").is_none_or(|value| value == "job_expired");
+    let facts = Facts {
+        lane: map_lane(kind),
+        source: match source {
+            ResponseSource::Submit => Source::Submit,
+            ResponseSource::BoundJob => Source::Bound,
+        },
+        http: map_http(response.status),
+        decode,
+        job: if body_is_object {
+            map_job_binding(body, source, expected_job)
+        } else {
+            crate::decision::outcome::Binding::Absent
+        },
+        tx: if body_is_object {
+            map_wallet_tx(body)
+        } else {
+            crate::decision::outcome::Tx::None
+        },
+        state: if body_is_object {
+            map_state(body)
+        } else {
+            crate::decision::outcome::State::Absent
+        },
+        status: if body_is_object {
+            map_status(body)
+        } else {
+            crate::decision::outcome::Status::Absent
+        },
+        code,
+        ok: if body_is_object {
+            map_flag(body, "ok")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        success: if body_is_object {
+            map_flag(body, "success")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        accepted: if body_is_object {
+            map_flag(body, "accepted")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        queued: if body_is_object {
+            map_flag(body, "queued")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        processed: if body_is_object {
+            map_flag(body, "processed")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        halted: if body_is_object {
+            map_flag(body, "halted")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        nonce,
+        attested,
+        nonce_bad,
+        attested_bad,
+        nested_opposition: body_is_object && nested_error_opposition(body, bound_job_expiry),
+        has_error,
+        expiry_flat,
+        bound_current,
+        disputed,
+        address_matches: false,
+        credential_fields: false,
+        valid_credentials: false,
+        proof_fields: false,
+        bad_delay,
+        checkpoint: if body_is_object {
+            map_flag(body, "checkpoint_covered")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        window: if body_is_object {
+            map_flag(body, "valid_in_open_window")
+        } else {
+            crate::decision::outcome::Flag::Absent
+        },
+        header: response.retry_after_seconds,
+        body: body_delay,
+    };
+    let expiry_hint = expiry_evidence.code || expiry_evidence.expired_state;
+    (facts, dual_conflict, expiry_hint)
+}
+
+pub(crate) fn project_receipt_facts(
+    kind: LaneId,
+    response: &Response,
+    expected_txid: &str,
+    expected_address: &str,
+    bound_current: bool,
+) -> crate::decision::outcome::Facts {
+    use crate::decision::outcome::{Binding, Code, Decode, Facts, Flag, Source, State, Status, Tx};
+    let body = &response.body;
+    let body_is_object = response.read_failure.is_none() && body.is_object();
+    let decode = if body_is_object {
+        Decode::Object
+    } else {
+        Decode::Bad
+    };
+    let (code, has_error, _) = if body_is_object {
+        map_code_and_error(body)
+    } else {
+        (Code::None, false, false)
+    };
+    let (nonce, nonce_bad) = if body_is_object {
+        map_optional_u64(body, "next_nonce")
+    } else {
+        (None, false)
+    };
+    let tx = if !body_is_object {
+        Tx::None
+    } else if body.get("id").is_some() || body.get("challenge_txid").is_some() {
+        Tx::Other
+    } else {
+        match body.get("txid") {
+            None => Tx::ExactReceipt,
+            Some(Value::String(id)) if id.eq_ignore_ascii_case(expected_txid) => Tx::ExactReceipt,
+            Some(_) => Tx::Other,
+        }
+    };
+    let address_matches = body_is_object
+        && ["address", "sender"].iter().all(|field| {
+            body.get(field)
+                .is_none_or(|v| v.as_str() == Some(expected_address))
+        });
+    Facts {
+        lane: map_lane(kind),
+        source: Source::Receipt,
+        http: map_http(response.status),
+        decode,
+        job: if body_is_object && body.get("job_id").is_some() {
+            Binding::Invalid
+        } else {
+            Binding::Absent
+        },
+        tx,
+        state: if body_is_object {
+            map_state(body)
+        } else {
+            State::Absent
+        },
+        status: if body_is_object {
+            map_status(body)
+        } else {
+            Status::Absent
+        },
+        code,
+        ok: if body_is_object {
+            map_flag(body, "ok")
+        } else {
+            Flag::Absent
+        },
+        success: if body_is_object {
+            map_flag(body, "success")
+        } else {
+            Flag::Absent
+        },
+        accepted: if body_is_object {
+            map_flag(body, "accepted")
+        } else {
+            Flag::Absent
+        },
+        queued: if body_is_object {
+            map_flag(body, "queued")
+        } else {
+            Flag::Absent
+        },
+        processed: if body_is_object {
+            map_flag(body, "processed")
+        } else {
+            Flag::Absent
+        },
+        halted: if body_is_object {
+            map_flag(body, "halted")
+        } else {
+            Flag::Absent
+        },
+        nonce,
+        attested: None,
+        nonce_bad,
+        attested_bad: false,
+        nested_opposition: body_is_object && nested_error_opposition(body, false),
+        has_error,
+        expiry_flat: false,
+        bound_current,
+        disputed: false,
+        address_matches,
+        credential_fields: false,
+        valid_credentials: false,
+        proof_fields: false,
+        bad_delay: false,
+        checkpoint: if body_is_object {
+            map_flag(body, "checkpoint_covered")
+        } else {
+            Flag::Absent
+        },
+        window: if body_is_object {
+            map_flag(body, "valid_in_open_window")
+        } else {
+            Flag::Absent
+        },
+        header: response.retry_after_seconds,
+        body: if body_is_object {
+            body.get("retry_after_seconds").and_then(Value::as_u64)
+        } else {
+            None
+        },
+    }
+}
+
+pub(crate) fn classify_wallet(
+    kind: LaneId,
+    response: &Response,
+    source: ResponseSource,
+    expected_job: Option<&str>,
+    bound_current: bool,
+    disputed: bool,
+) -> (crate::decision::outcome::ResultFacts, Outcome) {
+    use crate::decision::outcome::{Code, Decision, Decode, Flag, Http, State, Tx};
+    let (facts, dual_conflict, expiry_hint) = project_wallet_facts(
+        kind,
+        response,
+        source,
+        expected_job,
+        bound_current,
+        disputed,
+    );
+    let result = crate::decision::outcome::decide(&facts);
+    let body = &response.body;
+    let bound_job_expiry =
+        kind != LaneId::Mine && source == ResponseSource::BoundJob && response.status == 408;
+    let refused_submit = source == ResponseSource::Submit
+        && (facts.http == Http::H429
+            || (kind != LaneId::Mine
+                && facts.http == Http::H503
+                && matches!(facts.code, Code::Closing | Code::ExactHalt)));
+    let outcome = match result.decision {
+        Decision::Queue => {
+            let job_id = body
+                .get("job_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Outcome::Queued { job_id }
+        }
+        Decision::PendingBound => unknown("bound_job_pending"),
+        Decision::Include => {
+            let field = if kind == LaneId::Answer {
+                "challenge_txid"
+            } else {
+                "id"
+            };
+            let txid = body
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(|id| canonical_txid(id).ok())
+                .unwrap_or_default();
+            Outcome::Included { txid }
+        }
+        Decision::Reject => {
+            let code = error_code(body).unwrap_or("rejected").to_owned();
+            Outcome::Rejected { code }
+        }
+        Decision::Processed | Decision::ProcessedUncertain => {
+            let code = match facts.code {
+                Code::StaleSeed => "stale_seed",
+                Code::Length => "answer_length",
+                Code::SealedGrade => "duplicate_sealed_grade",
+                _ => "rejected",
+            };
+            let next_nonce = if result.decision == Decision::Processed {
+                facts.nonce.filter(|n| *n > 0)
+            } else {
+                None
+            };
+            Outcome::ProcessedRejected {
+                code: code.into(),
+                next_nonce,
+            }
+        }
+        Decision::Retry(after_seconds) => Outcome::Retry { after_seconds },
+        Decision::Expire => Outcome::Expired,
+        Decision::Mined => Outcome::Completed,
+        Decision::Mismatch => unknown("job_binding_mismatch"),
+        Decision::Conflict => {
+            if bound_job_expiry
+                && (facts.decode == Decode::ExpiryOpposition
+                    || facts.state == State::Expired
+                    || facts.code == Code::Expired)
+            {
+                unknown(BOUND_JOB_EXPIRY_CONFLICT)
+            } else if refused_submit {
+                unknown("contradictory_acceptance")
+            } else if dual_conflict {
+                unknown("conflicting_error_codes")
+            } else {
+                unknown("contradictory_acceptance")
+            }
+        }
+        Decision::Unknown => {
+            if facts.decode == Decode::Bad {
+                unknown("response_shape_unknown")
+            } else if bound_job_expiry && expiry_hint {
+                unknown("bound_job_expiry_incomplete")
+            } else if facts.http == Http::H202 && source == ResponseSource::Submit {
+                unknown("queued_identifier_missing")
+            } else if source == ResponseSource::BoundJob
+                && !matches!(facts.state, State::Done | State::Expired)
+            {
+                unknown("bound_job_state_unknown")
+            } else if facts.http == Http::H200
+                && facts.ok != Flag::Yes
+                && facts.success != Flag::Yes
+            {
+                unknown("route_success_missing")
+            } else if facts.http == Http::H200 && kind == LaneId::Mine {
+                unknown("mine_attestation_count_missing")
+            } else if facts.http == Http::H200 && facts.tx == Tx::Other {
+                unknown("conflicting_transaction_identifiers")
+            } else if facts.http == Http::H200 {
+                unknown("route_transaction_missing")
+            } else {
+                unknown("route_result_unknown")
+            }
+        }
+        Decision::ReceiptOpen
+        | Decision::ReceiptFinal
+        | Decision::ReceiptRejected
+        | Decision::Registered
+        | Decision::RegistrationRejected(_) => unknown("route_result_unknown"),
+    };
+    (result, outcome)
 }
 
 pub(crate) fn classify_source(
@@ -1344,176 +1993,7 @@ pub(crate) fn classify_source(
     response: &Response,
     source: ResponseSource,
 ) -> Outcome {
-    let body = &response.body;
-    let bound_job_expiry =
-        kind != LaneId::Mine && source == ResponseSource::BoundJob && response.status == 408;
-    if bound_job_expiry && response.read_failure == Some(ReadFailure::BoundJobExpiryConflict) {
-        return unknown(BOUND_JOB_EXPIRY_CONFLICT);
-    }
-    if response.read_failure.is_some() || !body.is_object() {
-        return unknown("response_shape_unknown");
-    }
-    if bound_job_expiry && let Some(outcome) = bound_expiry(body) {
-        return outcome;
-    }
-    let explicit_code = body.get("code").and_then(Value::as_str);
-    let explicit_error = body.get("error").and_then(Value::as_str);
-    let code = explicit_code.or(explicit_error);
-    let conflicting_codes = explicit_code
-        .zip(explicit_error)
-        .is_some_and(|(code, error)| code != error);
-    let refused_submit = source == ResponseSource::Submit
-        && (response.status == 429
-            || (kind != LaneId::Mine
-                && response.status == 503
-                && matches!(code, Some("epoch_closing" | HALT_MIDDLEWARE_ERROR))));
-    let state = body.get("state").and_then(Value::as_str);
-    let has_tx = ["id", "challenge_txid", "txid"]
-        .iter()
-        .any(|field| body.get(field).is_some());
-    let has_job = body.get("job_id").is_some();
-    let accepting = ["queued", "accepted"]
-        .iter()
-        .any(|field| body.get(field).is_some_and(|value| value != false))
-        || matches!(state, Some("queued" | "running" | "processing"));
-    if conflicting_codes {
-        return unknown("conflicting_error_codes");
-    }
-    if body.get("state").is_some_and(|state| !state.is_string()) {
-        return unknown(if refused_submit {
-            "contradictory_acceptance"
-        } else {
-            "job_state_unknown"
-        });
-    }
-    // Acceptance evidence wins over refusal hints. Contradictory evidence must
-    // never authorize a new write, even for an otherwise known refusal code.
-    if response.status == 202 || code == Some("duplicate_in_flight") {
-        if has_tx || (failed(body) && code != Some("duplicate_in_flight")) {
-            return unknown("contradictory_acceptance");
-        }
-        return body
-            .get("job_id")
-            .and_then(Value::as_str)
-            .filter(|id| safe_segment(id, 128))
-            .map(|id| Outcome::Queued { job_id: id.into() })
-            .unwrap_or_else(|| {
-                unknown(if source == ResponseSource::BoundJob {
-                    "bound_job_pending"
-                } else {
-                    "queued_identifier_missing"
-                })
-            });
-    }
-    if source == ResponseSource::BoundJob && state != Some("done") && state != Some("expired") {
-        return unknown("bound_job_state_unknown");
-    }
-    if has_job || accepting {
-        return unknown("contradictory_acceptance");
-    }
-    if code.is_some()
-        && (body.get("ok") == Some(&Value::Bool(true))
-            || body.get("success") == Some(&Value::Bool(true)))
-    {
-        return unknown("contradictory_acceptance");
-    }
-    if refused_submit {
-        // Every 429 rejects before enqueue/write, including hosted mining.
-        // The identified halt middleware covers answer/judge routes only;
-        // diagnostic halt flags alone do not identify that middleware.
-        if has_tx || state.is_some() || processing_evidence(body) {
-            return unknown("contradictory_acceptance");
-        }
-        return Outcome::Retry {
-            after_seconds: max_delay(
-                response.retry_after_seconds,
-                body.get("retry_after_seconds").and_then(Value::as_u64),
-            )
-            .unwrap_or(if response.status == 429 { 5 } else { 30 })
-            .max(1),
-        };
-    }
-    if kind != LaneId::Mine && !has_tx {
-        let rejected = match kind {
-            LaneId::Answer => {
-                response.status == 409
-                    && matches!(code, Some("already_answered" | "duplicate_answer"))
-            }
-            LaneId::Judge => {
-                matches!(response.status, 400 | 403 | 409)
-                    && matches!(code, Some("off_panel" | "duplicate_grade"))
-            }
-            LaneId::Mine => false,
-        };
-        if rejected
-            && (state.is_none() || (source == ResponseSource::BoundJob && state == Some("done")))
-        {
-            return Outcome::Rejected {
-                code: code.unwrap().into(),
-            };
-        }
-        // go.md binds a done job to the actual endpoint rejection. These exact
-        // engine reasons establish terminal processing, NOT unchanged nonce.
-        // Direct-submit vocabulary alone does not establish these semantics.
-        if source == ResponseSource::BoundJob
-            && state == Some("done")
-            && matches!(response.status, 200 | 400)
-        {
-            let terminal = match (kind, code) {
-                (LaneId::Answer, Some("stale_seed")) => Some("stale_seed"),
-                (LaneId::Answer, Some("challenge answer length out of bounds")) => {
-                    Some("answer_length")
-                }
-                (LaneId::Judge, Some("duplicate sealed grade")) => Some("duplicate_sealed_grade"),
-                _ => None,
-            };
-            if let Some(code) = terminal {
-                return Outcome::ProcessedRejected {
-                    code: code.into(),
-                    next_nonce: body
-                        .get("next_nonce")
-                        .and_then(Value::as_u64)
-                        .filter(|nonce| *nonce > 0),
-                };
-            }
-        }
-    }
-    if response.status != 200 || failed(body) {
-        return unknown("route_result_unknown");
-    }
-    if state.is_some_and(|state| state != "done") {
-        return unknown("job_state_unknown");
-    }
-    if body.get("ok") != Some(&Value::Bool(true)) && body.get("success") != Some(&Value::Bool(true))
-    {
-        return unknown("route_success_missing");
-    }
-    if kind == LaneId::Mine {
-        return if !has_tx
-            && body.get("ok") == Some(&Value::Bool(true))
-            && body.get("attested").and_then(Value::as_u64).is_some()
-        {
-            Outcome::Completed
-        } else {
-            unknown("mine_attestation_count_missing")
-        };
-    }
-    let field = if kind == LaneId::Answer {
-        "challenge_txid"
-    } else {
-        "id"
-    };
-    if ["id", "challenge_txid", "txid"]
-        .iter()
-        .any(|other| *other != field && body.get(other).is_some())
-    {
-        return unknown("conflicting_transaction_identifiers");
-    }
-    body.get(field)
-        .and_then(Value::as_str)
-        .and_then(|id| canonical_txid(id).ok())
-        .map(|txid| Outcome::Included { txid })
-        .unwrap_or_else(|| unknown("route_transaction_missing"))
+    classify_wallet(kind, response, source, None, true, false).1
 }
 
 /// Sanitized diagnostics, not retry authority or a promise of recovery.
@@ -1911,19 +2391,17 @@ fn parse_assignment(row: &Value) -> Result<Assignment> {
         .saturating_sub(candidate_json_bytes)
         .saturating_sub(words_json_bytes)
         .saturating_sub(author_bytes);
+    if let Some(value) = row.pointer("/pending_meta/expires_at_epoch") {
+        ensure!(
+            value.as_u64().is_some_and(|epoch| epoch <= i64::MAX as u64),
+            "invalid assignment expiry"
+        );
+    }
     Ok(Assignment {
         id: canonical_txid(id)?,
         epoch,
         answer: answer.into(),
         words,
-        expires_at_epoch: row
-            .pointer("/pending_meta/expires_at_epoch")
-            .map(|v| {
-                v.as_u64()
-                    .filter(|epoch| *epoch <= i64::MAX as u64)
-                    .ok_or_else(|| anyhow::anyhow!("invalid assignment expiry"))
-            })
-            .transpose()?,
         author: row
             .get("from")
             .map(|v| {

@@ -206,6 +206,202 @@ private def encodeOption (f : α → Json) : Option α → Json
   | none => Json.arr #[]
   | some v => Json.arr #[f v]
 
+private def parseOption (f : Json → Except String α) (j : Json) : Except String (Option α) := do
+  match j with
+  | Json.arr elems =>
+    if elems.size == 0 then
+      pure none
+    else if elems.size == 1 then
+      let v ← f elems[0]!
+      pure (some v)
+    else
+      throw "option expects 0 or 1 element array"
+  | _ => throw "expected array for option"
+
+private def parseLane (j : Json) : Except String Agmi.Outcome.Lane := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.Outcome.Lane.answer
+  | 1 => pure Agmi.Outcome.Lane.judge
+  | 2 => pure Agmi.Outcome.Lane.mine
+  | _ => throw "invalid Lane ordinal"
+
+private def parseSource (j : Json) : Except String Agmi.Outcome.Source := do
+  match ← parseUnitOrdinal j 4 with
+  | 0 => pure Agmi.Outcome.Source.submit
+  | 1 => pure Agmi.Outcome.Source.bound
+  | 2 => pure Agmi.Outcome.Source.receipt
+  | 3 => pure Agmi.Outcome.Source.registration
+  | _ => throw "invalid Source ordinal"
+
+private def parseHttp (j : Json) : Except String Agmi.Outcome.Http := do
+  match ← parseUnitOrdinal j 9 with
+  | 0 => pure Agmi.Outcome.Http.h200
+  | 1 => pure Agmi.Outcome.Http.h202
+  | 2 => pure Agmi.Outcome.Http.h400
+  | 3 => pure Agmi.Outcome.Http.h403
+  | 4 => pure Agmi.Outcome.Http.h408
+  | 5 => pure Agmi.Outcome.Http.h409
+  | 6 => pure Agmi.Outcome.Http.h429
+  | 7 => pure Agmi.Outcome.Http.h503
+  | 8 => pure Agmi.Outcome.Http.other
+  | _ => throw "invalid Http ordinal"
+
+private def parseDecode (j : Json) : Except String Agmi.Outcome.Decode := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.Outcome.Decode.object
+  | 1 => pure Agmi.Outcome.Decode.bad
+  | 2 => pure Agmi.Outcome.Decode.expiryOpposition
+  | _ => throw "invalid Decode ordinal"
+
+private def parseFlag (j : Json) : Except String Agmi.Outcome.Flag := do
+  match ← parseUnitOrdinal j 4 with
+  | 0 => pure Agmi.Outcome.Flag.absent
+  | 1 => pure Agmi.Outcome.Flag.no
+  | 2 => pure Agmi.Outcome.Flag.yes
+  | 3 => pure Agmi.Outcome.Flag.invalid
+  | _ => throw "invalid Flag ordinal"
+
+private def parseBinding (j : Json) : Except String Agmi.Outcome.Binding := do
+  match ← parseUnitOrdinal j 5 with
+  | 0 => pure Agmi.Outcome.Binding.absent
+  | 1 => pure Agmi.Outcome.Binding.newSafe
+  | 2 => pure Agmi.Outcome.Binding.exact
+  | 3 => pure Agmi.Outcome.Binding.mismatch
+  | 4 => pure Agmi.Outcome.Binding.invalid
+  | _ => throw "invalid Binding ordinal"
+
+private def parseTx (j : Json) : Except String Agmi.Outcome.Tx := do
+  match ← parseUnitOrdinal j 5 with
+  | 0 => pure Agmi.Outcome.Tx.none
+  | 1 => pure Agmi.Outcome.Tx.answer
+  | 2 => pure Agmi.Outcome.Tx.judge
+  | 3 => pure Agmi.Outcome.Tx.exactReceipt
+  | 4 => pure Agmi.Outcome.Tx.other
+  | _ => throw "invalid Tx ordinal"
+
+private def parseOutcomeState (j : Json) : Except String Agmi.Outcome.State := do
+  match ← parseUnitOrdinal j 7 with
+  | 0 => pure Agmi.Outcome.State.absent
+  | 1 => pure Agmi.Outcome.State.queued
+  | 2 => pure Agmi.Outcome.State.running
+  | 3 => pure Agmi.Outcome.State.processing
+  | 4 => pure Agmi.Outcome.State.done
+  | 5 => pure Agmi.Outcome.State.expired
+  | 6 => pure Agmi.Outcome.State.other
+  | _ => throw "invalid Outcome.State ordinal"
+
+private def parseStatus (j : Json) : Except String Agmi.Outcome.Status := do
+  match ← parseUnitOrdinal j 8 with
+  | 0 => pure Agmi.Outcome.Status.absent
+  | 1 => pure Agmi.Outcome.Status.pending
+  | 2 => pure Agmi.Outcome.Status.processing
+  | 3 => pure Agmi.Outcome.Status.included
+  | 4 => pure Agmi.Outcome.Status.rejected
+  | 5 => pure Agmi.Outcome.Status.expired
+  | 6 => pure Agmi.Outcome.Status.refused
+  | 7 => pure Agmi.Outcome.Status.other
+  | _ => throw "invalid Status ordinal"
+
+private def parseCode (j : Json) : Except String Agmi.Outcome.Code := do
+  match ← parseUnitOrdinal j 12 with
+  | 0 => pure Agmi.Outcome.Code.none
+  | 1 => pure Agmi.Outcome.Code.duplicateFlight
+  | 2 => pure Agmi.Outcome.Code.closing
+  | 3 => pure Agmi.Outcome.Code.exactHalt
+  | 4 => pure Agmi.Outcome.Code.expired
+  | 5 => pure Agmi.Outcome.Code.answerDuplicate
+  | 6 => pure Agmi.Outcome.Code.judgeDenied
+  | 7 => pure Agmi.Outcome.Code.staleSeed
+  | 8 => pure Agmi.Outcome.Code.length
+  | 9 => pure Agmi.Outcome.Code.sealedGrade
+  | 10 => pure Agmi.Outcome.Code.other
+  | 11 => pure Agmi.Outcome.Code.conflict
+  | _ => throw "invalid Code ordinal"
+
+private def parseFacts (j : Json) : Except String Agmi.Outcome.Facts := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 33 then
+      throw "O.Facts expects 33 elements"
+    let lane ← parseLane elems[0]!
+    let source ← parseSource elems[1]!
+    let http ← parseHttp elems[2]!
+    let decode ← parseDecode elems[3]!
+    let job ← parseBinding elems[4]!
+    let tx ← parseTx elems[5]!
+    let state ← parseOutcomeState elems[6]!
+    let status ← parseStatus elems[7]!
+    let code ← parseCode elems[8]!
+    let ok ← parseFlag elems[9]!
+    let success ← parseFlag elems[10]!
+    let accepted ← parseFlag elems[11]!
+    let queued ← parseFlag elems[12]!
+    let processed ← parseFlag elems[13]!
+    let halted ← parseFlag elems[14]!
+    let nonce ← parseOption parseU64 elems[15]!
+    let attested ← parseOption parseU64 elems[16]!
+    let nonceBad ← parseBool elems[17]!
+    let attestedBad ← parseBool elems[18]!
+    let nestedOpposition ← parseBool elems[19]!
+    let hasError ← parseBool elems[20]!
+    let expiryFlat ← parseBool elems[21]!
+    let boundCurrent ← parseBool elems[22]!
+    let disputed ← parseBool elems[23]!
+    let addressMatches ← parseBool elems[24]!
+    let credentialFields ← parseBool elems[25]!
+    let validCredentials ← parseBool elems[26]!
+    let proofFields ← parseBool elems[27]!
+    let badDelay ← parseBool elems[28]!
+    let checkpoint ← parseFlag elems[29]!
+    let window ← parseFlag elems[30]!
+    let header ← parseOption parseU64 elems[31]!
+    let body ← parseOption parseU64 elems[32]!
+    pure {
+      lane, source, http, decode, job, tx, state, status, code,
+      ok, success, accepted, queued, processed, halted,
+      nonce, attested, nonceBad, attestedBad, nestedOpposition,
+      hasError, expiryFlat, boundCurrent, disputed, addressMatches,
+      credentialFields, validCredentials, proofFields, badDelay,
+      checkpoint, window, header, body
+    }
+  | _ => throw "expected array for O.Facts"
+
+private def encodeDecision (d : Agmi.Outcome.Decision) : Json :=
+  match d with
+  | Agmi.Outcome.Decision.unknown => Json.arr #[Json.num 0]
+  | Agmi.Outcome.Decision.conflict => Json.arr #[Json.num 1]
+  | Agmi.Outcome.Decision.mismatch => Json.arr #[Json.num 2]
+  | Agmi.Outcome.Decision.pendingBound => Json.arr #[Json.num 3]
+  | Agmi.Outcome.Decision.queue => Json.arr #[Json.num 4]
+  | Agmi.Outcome.Decision.include => Json.arr #[Json.num 5]
+  | Agmi.Outcome.Decision.reject => Json.arr #[Json.num 6]
+  | Agmi.Outcome.Decision.processed => Json.arr #[Json.num 7]
+  | Agmi.Outcome.Decision.processedUncertain => Json.arr #[Json.num 8]
+  | Agmi.Outcome.Decision.retry after => Json.arr #[Json.num 9, encodeU64 after]
+  | Agmi.Outcome.Decision.expire => Json.arr #[Json.num 10]
+  | Agmi.Outcome.Decision.mined => Json.arr #[Json.num 11]
+  | Agmi.Outcome.Decision.receiptOpen => Json.arr #[Json.num 12]
+  | Agmi.Outcome.Decision.receiptFinal => Json.arr #[Json.num 13]
+  | Agmi.Outcome.Decision.receiptRejected => Json.arr #[Json.num 14]
+  | Agmi.Outcome.Decision.registered => Json.arr #[Json.num 15]
+  | Agmi.Outcome.Decision.registrationRejected delay => Json.arr #[Json.num 16, encodeU64 delay]
+
+private def encodeScope (sc : Agmi.Outcome.Scope) : Json :=
+  let ord : Nat := match sc with
+    | Agmi.Outcome.Scope.none => 0
+    | Agmi.Outcome.Scope.account => 1
+    | Agmi.Outcome.Scope.resource => 2
+    | Agmi.Outcome.Scope.answerJudgeEffects => 3
+  Json.arr #[Json.num ord]
+
+private def encodeResultFacts (r : Agmi.Outcome.ResultFacts) : Json :=
+  Json.arr #[
+    encodeDecision r.decision,
+    encodeScope r.scope,
+    encodeOption encodeU64 r.minimum,
+    Json.bool r.usable
+  ]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -261,6 +457,28 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
     let s ← parseLifecycleState args[0]!
     let e ← parseLifecycleEvidence args[1]!
     pure (encodeStep (advance s e))
+  | "O.minimum" =>
+    if args.size != 2 then
+      throw "O.minimum expects 2 arguments"
+    let a ← parseOption parseU64 args[0]!
+    let b ← parseOption parseU64 args[1]!
+    pure (encodeOption encodeU64 (Agmi.Outcome.minimum a b))
+  | "O.pending" =>
+    if args.size != 1 then
+      throw "O.pending expects 1 argument"
+    let f ← parseFacts args[0]!
+    pure (Json.bool (Agmi.Outcome.pending f))
+  | "O.decide" =>
+    if args.size != 1 then
+      throw "O.decide expects 1 argument"
+    let f ← parseFacts args[0]!
+    pure (encodeResultFacts (Agmi.Outcome.decide f))
+  | "O.registration_floor" =>
+    if args.size != 2 then
+      throw "O.registration_floor expects 2 arguments"
+    let received ← parseU64 args[0]!
+    let delay ← parseU64 args[1]!
+    pure (encodeU64 (Agmi.Outcome.registrationFloor received delay))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

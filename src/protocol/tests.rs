@@ -1180,8 +1180,8 @@ fn assignment_ids_and_history_are_candidate_bound() {
     let first = parse_selected_assignment(&page, &txid(), None).unwrap();
     assert_eq!(first.id, txid());
     assert_eq!(first.author.as_deref(), Some("CaseSensitiveAuthor"));
-    assert_eq!(first.expires_at_epoch, Some(58));
     assert_eq!(first.author_prior.coverage, EvidenceCoverage::Supplied);
+
     assert_eq!(first.author_prior.entries[0].answer_txid, "b".repeat(64));
     let other = parse_selected_assignment(&page, &"C".repeat(64), None).unwrap();
     assert!(other.author_prior.entries.is_empty());
@@ -1473,4 +1473,130 @@ fn parse_challenge_enforces_shared_answer_max_chars_ceiling() {
     })
     .expect("B2: constructed GradeTask MUST fit within solver's 128 KiB MAX_TASK_INPUT ceiling");
     assert_eq!(grade_task.request().epoch, 50);
+}
+
+#[test]
+fn decode_unique_rejects_escaped_nested_duplicates_trailing_and_non_objects() {
+    for raw in [
+        &br#"{"ok":true,"\u006fk":false}"#[..],
+        br#"{"nested":{"a":1,"\u0061":2}}"#,
+        br#"{"arr":[{"x":1,"x":2}]}"#,
+        br#"{"ok":true} trailing"#,
+        br#"{"ok":true"#,
+        br#"[1,2,3]"#,
+        br#"true"#,
+    ] {
+        assert!(decode_unique_object(raw).is_err(), "{raw:?}");
+    }
+    let ok = decode_unique_object(br#"{"ok":true,"nested":{"a":1}}"#).unwrap();
+    assert_eq!(ok["ok"], true);
+}
+
+#[test]
+fn refusal_nested_error_and_ill_typed_flags_produce_contradictory_acceptance() {
+    for (kind, status, base_error) in [
+        (LaneId::Answer, 429, None),
+        (LaneId::Judge, 429, None),
+        (LaneId::Mine, 429, None),
+        (LaneId::Answer, 503, Some(HALT_MIDDLEWARE_ERROR)),
+        (LaneId::Judge, 503, Some("epoch_closing")),
+    ] {
+        for body in [
+            json!({"error":{"accepted":true}}),
+            json!({"error":{"processed":true}}),
+            json!({"error":{"job_id":null}}),
+            json!({"error":{"state":"done"}}),
+            json!({"error":{"ok":"false"}}),
+            json!({"error":{"error":{"next_nonce":5}}}),
+            json!({"error":{"attested":1}}),
+            json!({"ok":"false"}),
+            json!({"accepted":1}),
+            json!({"queued":null}),
+            json!({"processed":"no"}),
+        ] {
+            let mut body = body;
+            if let Some(code) = base_error {
+                body["code"] = json!(code);
+            }
+            let classified = classify_source(kind, &response(status, body), ResponseSource::Submit);
+            assert_eq!(
+                classified,
+                Outcome::Unknown {
+                    reason: "contradictory_acceptance".into()
+                }
+            );
+        }
+    }
+    let clean_nested = response(429, json!({"error":{"message":"rate limited"}}));
+    assert_eq!(
+        classify_source(LaneId::Answer, &clean_nested, ResponseSource::Submit),
+        Outcome::Retry { after_seconds: 5 }
+    );
+}
+
+#[test]
+fn bound_pending_and_duplicate_in_flight_share_outcome_predicate_and_scope() {
+    let dup_409 = response(
+        409,
+        json!({"error":"duplicate_in_flight","job_id":"job-1","retry_after_seconds":15}),
+    );
+    assert_eq!(
+        classify_source(LaneId::Answer, &dup_409, ResponseSource::Submit),
+        Outcome::Queued {
+            job_id: "job-1".into()
+        }
+    );
+    let mut dup_429 = response(429, json!({"error":"duplicate_in_flight","job_id":"job-2"}));
+    dup_429.retry_after_seconds = Some(25);
+    assert_eq!(
+        classify_source(LaneId::Judge, &dup_429, ResponseSource::Submit),
+        Outcome::Queued {
+            job_id: "job-2".into()
+        }
+    );
+    let (res_dup, _) = classify_wallet(
+        LaneId::Judge,
+        &dup_429,
+        ResponseSource::Submit,
+        None,
+        true,
+        false,
+    );
+    assert_eq!(res_dup.scope, crate::decision::outcome::Scope::Account);
+
+    let mut omitted = response(202, json!({"state":"queued"}));
+    omitted.retry_after_seconds = Some(10);
+    let (res_bound, outcome_bound) = classify_wallet(
+        LaneId::Answer,
+        &omitted,
+        ResponseSource::BoundJob,
+        Some("job-bound"),
+        true,
+        false,
+    );
+    assert_eq!(
+        res_bound.decision,
+        crate::decision::outcome::Decision::PendingBound
+    );
+    assert_eq!(res_bound.scope, crate::decision::outcome::Scope::Resource);
+    assert!(res_bound.usable);
+    assert_eq!(outcome_bound, unknown("bound_job_pending"));
+
+    let mut mismatched = response(202, json!({"state":"queued","job_id":"other-job"}));
+    mismatched.retry_after_seconds = Some(10);
+    let (res_mismatch, outcome_mismatch) = classify_wallet(
+        LaneId::Answer,
+        &mismatched,
+        ResponseSource::BoundJob,
+        Some("job-bound"),
+        true,
+        false,
+    );
+    assert_eq!(
+        res_mismatch.decision,
+        crate::decision::outcome::Decision::Mismatch
+    );
+    assert_eq!(res_mismatch.scope, crate::decision::outcome::Scope::Account);
+    assert!(!res_mismatch.usable);
+    assert_eq!(outcome_mismatch, unknown("job_binding_mismatch"));
 }

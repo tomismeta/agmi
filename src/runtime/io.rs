@@ -340,12 +340,10 @@ impl HostContext {
                         return Ok(None);
                     }
                 }
-                let category = crate::protocol::failure_category(&hosted.response);
+                let mut category = crate::protocol::failure_category(&hosted.response);
                 if reconciliation {
                     let complete = match hosted.response.read_failure {
                         None => hosted.response.body.is_object(),
-                        // The decoder discarded all outcome candidates, but did
-                        // inspect a complete contradictory response.
                         Some(ReadFailure::BoundJobExpiryConflict) => {
                             hosted.context.endpoint == Endpoint::Job
                                 && hosted.response.status == 408
@@ -356,12 +354,87 @@ impl HostContext {
                         }
                         Some(_) => false,
                     };
+                    let usable = if !complete {
+                        false
+                    } else if let ReadKey::Operation {
+                        operation_id,
+                        binding_revision,
+                        ..
+                    } = &flight.key
+                    {
+                        if let Some(op) = self.store.operation(*operation_id)? {
+                            let context_matches = Store::operation_read_key(&op).as_ref()
+                                == Some(&flight.key)
+                                && op.binding_revision == *binding_revision
+                                && hosted.context.meta.owner == Some(op.kind)
+                                && hosted.context.meta.operation_id.as_deref()
+                                    == Some(operation_id.to_string().as_str())
+                                && hosted.context.meta.binding_revision
+                                    == Some(*binding_revision as u64);
+                            if !context_matches {
+                                false
+                            } else if let Some(tx) = op.txid.as_deref() {
+                                if hosted.context.endpoint == Endpoint::Receipt
+                                    && hosted
+                                        .context
+                                        .resource
+                                        .as_deref()
+                                        .is_some_and(|r| r.eq_ignore_ascii_case(tx))
+                                {
+                                    receipt_facts(
+                                        op.kind,
+                                        &hosted.response,
+                                        tx,
+                                        &self.config.network.address,
+                                        true,
+                                    )
+                                    .0
+                                    .usable
+                                } else {
+                                    false
+                                }
+                            } else if let Some(job) = op.job_id.as_deref() {
+                                if hosted.context.endpoint == Endpoint::Job
+                                    && hosted.context.resource.as_deref() == Some(job)
+                                {
+                                    let disputed = self.store.job_expiry_conflict(&op)?;
+                                    let (facts_res, outcome) = crate::protocol::classify_wallet(
+                                        op.kind,
+                                        &hosted.response,
+                                        ResponseSource::BoundJob,
+                                        Some(job),
+                                        true,
+                                        disputed,
+                                    );
+                                    if hosted.response.status == 408
+                                        && matches!(
+                                            &outcome,
+                                            Outcome::Unknown { reason }
+                                                if reason == BOUND_JOB_EXPIRY_CONFLICT
+                                        )
+                                    {
+                                        category = Some(BOUND_JOB_EXPIRY_CONFLICT);
+                                    }
+                                    facts_res.usable
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
                     if !self.store.finish_reconciliation_read(
                         &flight.key,
                         (flight.authority_epoch, flight.sequence),
                         Some(hosted.response.status),
                         category,
                         complete,
+                        usable,
                         &restrictions,
                     )? {
                         return Ok(None);
@@ -413,6 +486,7 @@ impl HostContext {
                             (flight.authority_epoch, flight.sequence),
                             None,
                             Some(category.as_str()),
+                            false,
                             false,
                             &[],
                         )? {
@@ -576,13 +650,42 @@ impl HostContext {
         if !self.store.read_current(key)? {
             return Ok(());
         }
+        let ReadKey::Operation {
+            operation_id,
+            binding_revision,
+            ..
+        } = key
+        else {
+            return Ok(());
+        };
+        let Some(live) = self.store.operation(*operation_id)? else {
+            return Ok(());
+        };
+        if Store::operation_read_key(&live).as_ref() != Some(key)
+            || live.id != op.id
+            || live.kind != op.kind
+            || live.binding_revision != *binding_revision
+            || live.binding_revision != op.binding_revision
+            || live.job_id != op.job_id
+            || live.txid != op.txid
+        {
+            return Ok(());
+        }
         if let Some(txid) = op.txid.as_deref() {
-            let evidence = receipt(response, txid, &self.config.network.address);
+            let (_, evidence) =
+                receipt_facts(op.kind, response, txid, &self.config.network.address, true);
             self.evaluate_read(key, evidence != Receipt::Unresolved)?;
             op.next_at = not_before(self.retry_delay(op.kind, None));
-            self.store.record_evidence(op.id, &json!({"stage":"receipt","route":op.kind,
-                "status":response.status,"reason":match evidence { Receipt::Final=>"checkpoint_reported",
-                Receipt::Included=>"included",Receipt::Rejected=>"rejected",Receipt::Unresolved=>"unresolved" }}))?;
+            self.store.record_evidence(
+                op.id,
+                &json!({"stage":"receipt","route":op.kind,
+                "status":response.status,"reason":match evidence {
+                    Receipt::Final => "checkpoint_reported",
+                    Receipt::Included => "included",
+                    Receipt::Rejected => "rejected",
+                    Receipt::Unresolved => "unresolved",
+                }}),
+            )?;
             if evidence != Receipt::Unresolved {
                 self.store.safety_observed(op.id)?;
             }
@@ -604,31 +707,27 @@ impl HostContext {
             let binding = self.store.operation_binding(op)?;
             self.store.complete_reconciliation(&binding, op, event)?;
         } else if op.job_id.is_some() {
-            let mut outcome = classify_source(op.kind, response, ResponseSource::BoundJob);
-            if outcome == Outcome::Expired && self.store.job_expiry_conflict(op)? {
-                outcome = Outcome::Unknown {
-                    reason: BOUND_JOB_EXPIRY_CONFLICT.into(),
-                };
-            }
-            let expiry_conflict = matches!(&outcome, Outcome::Unknown { reason } if reason == BOUND_JOB_EXPIRY_CONFLICT);
+            let disputed = self.store.job_expiry_conflict(op)?;
+            let (result_facts, outcome) = crate::protocol::classify_wallet(
+                op.kind,
+                response,
+                ResponseSource::BoundJob,
+                op.job_id.as_deref(),
+                true,
+                disputed,
+            );
+            let expiry_conflict = matches!(
+                &outcome,
+                Outcome::Unknown { reason } if reason == BOUND_JOB_EXPIRY_CONFLICT
+            );
             if !expiry_conflict {
                 self.store.record_candidates(
                     op.id,
                     &serde_json::to_value(crate::protocol::response_candidates(response))?,
                 )?;
             }
-            // Only the known 202 pending shape may omit its already-bound job ID.
-            // A malformed identifier or contradictory evidence is not a pending poll.
-            let pending = response.status == 202
-                && matches!(&outcome, Outcome::Unknown { reason } if reason == "bound_job_pending")
-                && matches!(
-                    response.body.get("state").and_then(Value::as_str),
-                    Some("queued" | "running" | "processing")
-                )
-                && ["job_id", "code", "error"]
-                    .iter()
-                    .all(|field| response.body.get(field).is_none());
-            self.evaluate_read(key, pending || !matches!(outcome, Outcome::Unknown { .. }))?;
+            let pending = result_facts.decision == crate::decision::outcome::Decision::PendingBound;
+            self.evaluate_read(key, result_facts.usable)?;
             if pending {
                 self.store.safety_observed(op.id)?;
                 op.next_at = self.queued_job_next_at(op, false)?;
@@ -639,12 +738,12 @@ impl HostContext {
             } else {
                 let mut evidence =
                     response_evidence(op.kind, ResponseSource::BoundJob, Some(response));
-                if expiry_conflict {
-                    evidence.reason = BOUND_JOB_EXPIRY_CONFLICT.into();
+                if let Outcome::Unknown { reason } = &outcome {
+                    evidence.reason = reason.clone();
                 }
                 self.store
                     .record_evidence(op.id, &serde_json::to_value(evidence)?)?;
-                if !matches!(outcome, Outcome::Unknown { .. }) {
+                if result_facts.usable {
                     self.store.safety_observed(op.id)?;
                 }
                 self.outcome(op, outcome, false, response.retry_after_seconds, None)?;
@@ -1005,6 +1104,130 @@ mod recovery_tests {
                 .await
                 .unwrap();
             drop((occupied_stream, historical_stream));
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_and_unusable_2xx_reconciliation_reads_do_not_advance_http_success_clock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (status, body) in [
+            (202u16, json!({"state":"queued","job_id":"different-job"})),
+            (200u16, json!({"state":"done","ok":true})),
+        ] {
+            let mut config = Config::default();
+            config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+            let (_temp, mut runtime, _stop) = fixture_with(config);
+            let db =
+                rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+            let mut op = seed(&mut runtime, &db, "bound-job-1");
+            let key = Store::operation_read_key(&op).unwrap();
+            let mut flight = runtime
+                .launch_read(
+                    LaneId::Judge,
+                    key.clone(),
+                    Endpoint::Job,
+                    Some("bound-job-1"),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+                .await
+                .unwrap();
+            reply(socket, status, None, body).await;
+            let completion = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(result) = flight.take() {
+                        break result.unwrap();
+                    }
+                    runtime.wake.notified().await;
+                }
+            })
+            .await
+            .unwrap();
+            let resp = runtime
+                .finish_read(&flight, Ok(completion))
+                .unwrap()
+                .unwrap();
+            runtime.recovery_response(&mut op, &key, &resp).unwrap();
+            let (http_ok, last_ok): (Option<i64>, Option<i64>) = db
+                .query_row(
+                    "SELECT last_http_success_at, last_success_at FROM read_state
+                     WHERE operation_id=?1 AND binding_revision=?2 AND retired=0",
+                    rusqlite::params![op.id, op.binding_revision],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(http_ok, None);
+            assert_eq!(last_ok, None);
+            assert_eq!(op.job_id.as_deref(), Some("bound-job-1"));
+            assert_eq!(op.state, "unknown");
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_failure_markers_block_finality_and_usable_clock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tx = "a".repeat(64);
+        for body in [
+            json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"halted":true}),
+            json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"error":"failed"}),
+            json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"error":{"halted":true}}),
+            json!({"status":"included","checkpoint_covered":true,"next_nonce":4,"ok":false}),
+        ] {
+            let mut config = Config::default();
+            config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+            let (_temp, mut runtime, _stop) = fixture_with(config);
+            let db =
+                rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+            let mut op = seed(&mut runtime, &db, "receipt-job");
+            op.txid = Some(tx.clone());
+            op.state = "included_pending".into();
+            runtime
+                .store
+                .seed_transition_for_test(&op, "fixture_tx")
+                .unwrap();
+            let mut op = runtime.store.operation(op.id).unwrap().unwrap();
+            let key = Store::operation_read_key(&op).unwrap();
+            let mut flight = runtime
+                .launch_read(
+                    LaneId::Judge,
+                    key.clone(),
+                    Endpoint::Receipt,
+                    Some(&tx),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+                .await
+                .unwrap();
+            reply(socket, 200, None, body).await;
+            let completion = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(result) = flight.take() {
+                        break result.unwrap();
+                    }
+                    runtime.wake.notified().await;
+                }
+            })
+            .await
+            .unwrap();
+            let resp = runtime
+                .finish_read(&flight, Ok(completion))
+                .unwrap()
+                .unwrap();
+            runtime.recovery_response(&mut op, &key, &resp).unwrap();
+            let http_ok: Option<i64> = db
+                .query_row(
+                    "SELECT last_http_success_at FROM read_state
+                     WHERE operation_id=?1 AND binding_revision=?2 AND retired=0",
+                    rusqlite::params![op.id, op.binding_revision],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(http_ok, None);
+            assert_eq!(op.state, "included_pending");
         }
     }
 }

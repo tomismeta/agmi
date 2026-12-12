@@ -207,15 +207,12 @@ fn write_readonly_scratch_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Bounded-read a verified private broker account pool file from a single `O_NOFOLLOW`
-/// descriptor, validate it as a UTF-8 JSON object, and stage an immutable `0400` copy
-/// inside the invocation scratch directory so `omp` reads those exact validated bytes.
 fn stage_broker_pool_file(raw_path: &std::ffi::OsStr, scratch: &Path) -> Result<PathBuf> {
     let bytes = read_trusted_private_file_bounded(Path::new(raw_path), 256 * 1024)?;
     let text = std::str::from_utf8(&bytes)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let parsed: Value = serde_json::from_str(trimmed)?;
-    ensure!(parsed.is_object(), "invalid broker account pool file");
+    crate::protocol::decode_unique_object(trimmed.as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid broker account pool file"))?;
     let staged = scratch.join("omp-account-pool.json");
     write_readonly_scratch_file(&staged, &bytes)?;
     Ok(staged)
@@ -459,8 +456,8 @@ pub(super) async fn preflight(
     }
     let op = async {
         let ready_line = session.read_line(64 * 1024, API_UNSUPPORTED).await?;
-        let ready: Value =
-            serde_json::from_slice(&ready_line).map_err(|_| native_failure(API_UNSUPPORTED))?;
+        let ready: Value = crate::protocol::decode_unique_object(&ready_line)
+            .map_err(|_| native_failure(API_UNSUPPORTED))?;
         ensure_failure(ready["ready"] == Value::Bool(true), API_UNSUPPORTED)?;
         let stdin = session
             .stdin
@@ -469,8 +466,8 @@ pub(super) async fn preflight(
         let req = b"{\"id\":\"preflight\",\"method\":\"GET\",\"path\":\"/v1/pi/models\"}\n";
         with_stderr(&mut session.stderr, write_line(stdin, req)).await?;
         let raw = session.read_line(16 * 1024 * 1024, API_UNSUPPORTED).await?;
-        let frame: Value =
-            serde_json::from_slice(&raw).map_err(|_| native_failure(INVALID_ENVELOPE))?;
+        let frame: Value = crate::protocol::decode_unique_object(&raw)
+            .map_err(|_| native_failure(INVALID_ENVELOPE))?;
         ensure_failure(frame["id"].as_str() == Some("preflight"), INVALID_ENVELOPE)?;
         ensure_failure(frame["status"].as_u64() == Some(200), API_UNSUPPORTED)?;
         let models = frame["body"]["models"]
@@ -566,7 +563,7 @@ pub(super) async fn dispatch(
                 }
             }
         };
-        let Ok(mut frame) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(mut frame) = crate::protocol::decode_unique_object(&line) else {
             return Ok(DispatchOutcome::ErrorFrame(INVALID_ENVELOPE));
         };
         if frame["id"].as_str() != Some(invocation_id) {
@@ -578,8 +575,6 @@ pub(super) async fn dispatch(
                 if !write_done {
                     with_stderr(&mut session.stderr, write_fut).await?;
                 }
-                // Check latched stderr overflow/pipe failure deterministically without
-                // waiting for stderr EOF (a descendant may legitimately hold stderr open).
                 check_stderr_flag(&session.stderr_failure)?;
                 let Some(body) = frame.get_mut("body").map(Value::take) else {
                     return Ok(DispatchOutcome::ErrorFrame(INVALID_ENVELOPE));
@@ -591,9 +586,6 @@ pub(super) async fn dispatch(
                     invocation_id: invocation_id.to_owned(),
                     reasoning,
                 }))
-            }
-            Some(499) if Instant::now() >= deadline.at => {
-                Ok(DispatchOutcome::ErrorFrame("model_deadline_exceeded"))
             }
             Some(401 | 403) => Ok(DispatchOutcome::ErrorFrame("native_auth_unavailable")),
             Some(_) => Ok(DispatchOutcome::ErrorFrame(STREAM_FAILED)),
@@ -620,7 +612,9 @@ fn parse_phase(val: Option<&Value>) -> Result<Option<(String, String)>> {
     if !sig.starts_with('{') {
         return Ok(None);
     }
-    let parsed: Value = serde_json::from_str(sig).map_err(|_| native_failure(INVALID_ENVELOPE))?;
+    let parsed: Value = crate::protocol::decode_unique_object(sig.as_bytes())
+        .map_err(|_| native_failure(INVALID_ENVELOPE))?;
+
     let id = required_str(&parsed["id"])?;
     ensure_failure(
         parsed["v"].as_u64() == Some(1) && !id.is_empty(),
@@ -1134,5 +1128,23 @@ mod tests {
             reported.usage.as_ref().and_then(|u| u.output_tokens),
             Some(4)
         );
+    }
+
+    #[test]
+    fn parse_phase_rejects_duplicate_keys_and_trailing_data_in_text_signature() {
+        let valid = json!(r#"{"v":1,"id":"msg-1","phase":"final_answer"}"#);
+        assert_eq!(
+            parse_phase(Some(&valid)).unwrap(),
+            Some(("msg-1".into(), "final_answer".into()))
+        );
+        for malformed in [
+            json!(r#"{"v":1,"id":"a","id":"b","phase":"final_answer"}"#),
+            json!(r#"{"v":1,"id":"a","\u0069d":"b","phase":"final_answer"}"#),
+            json!(r#"{"v":1,"id":"a","phase":"final_answer"} trailing"#),
+        ] {
+            let err = parse_phase(Some(&malformed)).unwrap_err();
+            assert_eq!(failure_code(&err), INVALID_ENVELOPE);
+            assert!(execution_may_have_started(&err));
+        }
     }
 }

@@ -661,37 +661,45 @@ fn apply(
     result: Result<Value, reports::Failure>,
     errors: &mut Vec<Value>,
 ) {
+    let current_now = reports::now();
+    let prior_floor = component
+        .last_attempt
+        .as_ref()
+        .and_then(|attempt| attempt.retry_not_before);
+    let active_prior = prior_floor.filter(|at| *at > current_now);
     match result {
         Ok(good) if good["validation_complete"] == false => {
             errors.push(json!({"component":name,"reason":"incomplete_validation"}));
             component.last_attempt = Some(Attempt {
-                at: reports::now(),
+                at: current_now,
                 outcome: "failed".into(),
                 reason: Some("incomplete_validation".into()),
-                retry_not_before: None,
+                retry_not_before: active_prior,
             });
-            // An incomplete attempt cannot renew the last-good component's stamp.
-            // First-ever partial evidence can still retain independently validated positives.
             if component.last_good.is_none() {
                 component.last_good = Some(good);
             }
         }
         Ok(good) => {
             component.last_attempt = Some(Attempt {
-                at: reports::now(),
+                at: current_now,
                 outcome: "success".into(),
                 reason: None,
-                retry_not_before: None,
+                retry_not_before: active_prior,
             });
             component.last_good = Some(good);
         }
         Err(failure) => {
-            errors.push(json!({"component":name,"reason":failure.reason,"retry_not_before":failure.retry_not_before}));
+            let floor = match (prior_floor, failure.retry_not_before) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            errors.push(json!({"component":name,"reason":failure.reason,"retry_not_before":floor}));
             component.last_attempt = Some(Attempt {
-                at: reports::now(),
+                at: current_now,
                 outcome: "failed".into(),
                 reason: Some(failure.reason.code().to_owned()),
-                retry_not_before: failure.retry_not_before,
+                retry_not_before: floor,
             });
         }
     }
@@ -853,6 +861,71 @@ mod tests {
         crate::admin::persist(&path(&config, 9), b"not json").unwrap();
         assert_eq!(view(&config, query()).unwrap()["cache"], "unavailable");
         assert_eq!(fs::read(path(&config, 9)).unwrap(), b"not json");
+    }
+
+    #[tokio::test]
+    async fn public_report_retry_after_uses_max_header_saturation_and_never_shortens_floor() {
+        let (_dir, config) = fixture();
+        let mut replies = compact_replies();
+        replies[0] = (
+            429,
+            "Retry-After: 10\r\nRetry-After: 18446744073709551616x\r\nRetry-After: 120\r\n".into(),
+            Vec::new(),
+        );
+        replies[1] = (
+            503,
+            "Retry-After: 18446744073709551616\r\n".into(),
+            Vec::new(),
+        );
+        let (source, task) = reports::fixture_server(replies).await;
+        let out = refresh_with_source(&config, query(), false, source)
+            .await
+            .unwrap();
+        task.await.unwrap();
+        let cache = read_cache(&config, 9).unwrap().unwrap();
+        let settled_floor = cache.components["settled"]
+            .last_attempt
+            .as_ref()
+            .unwrap()
+            .retry_not_before
+            .unwrap();
+        assert!(settled_floor >= reports::now() + 100);
+        let close_floor = cache.components["close-report"]
+            .last_attempt
+            .as_ref()
+            .unwrap()
+            .retry_not_before
+            .unwrap();
+        assert_eq!(close_floor, i64::MAX);
+        assert_eq!(out["refresh_ok"], false);
+
+        let mut comp = Component {
+            last_attempt: Some(Attempt {
+                at: reports::now(),
+                outcome: "failed".into(),
+                reason: Some("http_status".into()),
+                retry_not_before: Some(reports::now() + 500),
+            }),
+            last_good: None,
+        };
+        let mut errs = Vec::new();
+        apply(
+            &mut comp,
+            "settled",
+            Err(reports::Failure {
+                reason: reports::FailureReason::HttpStatus,
+                retry_not_before: Some(reports::now() + 10),
+            }),
+            &mut errs,
+        );
+        assert!(
+            comp.last_attempt
+                .as_ref()
+                .unwrap()
+                .retry_not_before
+                .unwrap()
+                >= reports::now() + 490
+        );
     }
 }
 

@@ -68,6 +68,7 @@ pub(crate) mod state;
 pub(crate) use reads::{
     DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey, ReconciliationPass,
 };
+
 use schema::initialize_schema;
 pub(crate) use state::OperationState;
 #[cfg(test)]
@@ -435,6 +436,102 @@ fn identity(config: &Config) -> Result<String> {
         "base_url": config.network.base_url,
         "credential_file": config.network.credential_file,
     }))?)
+}
+
+pub(super) fn canonical_origin(raw: &str) -> Result<String> {
+    let origin = reqwest::Url::parse(raw)?.origin().ascii_serialization();
+    if origin == "null" {
+        bail!("non-tuple restriction origin");
+    }
+    Ok(origin)
+}
+
+pub(super) fn canonical_origin_for_config(config: &Config) -> Result<String> {
+    canonical_origin(&config.network.base_url)
+}
+
+pub(super) fn origin_lookup_keys(bare: &str) -> (String, String) {
+    (bare.to_owned(), format!("{bare}/"))
+}
+
+pub(super) fn has_unmaterialized_slash_origin_restrictions(
+    db: &Connection,
+    config: &Config,
+) -> Result<bool> {
+    let authority = format!("{}\n{}", config.network.chain, config.network.address);
+    let bare = canonical_origin_for_config(config)?;
+    let (bare, slash) = origin_lookup_keys(&bare);
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM request_restrictions s
+            WHERE s.authority=?1 AND s.origin=?3
+              AND NOT EXISTS(
+                  SELECT 1 FROM request_restrictions b
+                  WHERE b.authority=s.authority
+                    AND b.origin=?2
+                    AND b.scope=s.scope
+                    AND b.target=s.target
+                    AND b.basis=s.basis
+                    AND b.not_before >= s.not_before
+                    AND b.read_class >= s.read_class
+                    AND b.effect_class >= s.effect_class
+              )
+        )",
+        params![authority, bare, slash],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn materialize_bare_origin_restrictions(
+    tx: &rusqlite::Transaction<'_>,
+    config: &Config,
+) -> Result<()> {
+    let authority = format!("{}\n{}", config.network.chain, config.network.address);
+    let bare = canonical_origin_for_config(config)?;
+    let (bare, slash) = origin_lookup_keys(&bare);
+    tx.execute(
+        "INSERT INTO request_restrictions(
+            authority,origin,scope,target,basis,not_before,observed_at,
+            request_id,source,read_class,effect_class,server_minimum_seconds,policy
+        )
+        SELECT
+            authority,?2,scope,target,basis,not_before,observed_at,
+            request_id,source,read_class,effect_class,server_minimum_seconds,policy
+        FROM request_restrictions
+        WHERE authority=?1 AND origin=?3
+        ON CONFLICT(authority,origin,scope,target,basis) DO UPDATE SET
+            not_before=CASE
+                WHEN excluded.not_before > request_restrictions.not_before THEN excluded.not_before
+                ELSE request_restrictions.not_before
+            END,
+            observed_at=CASE
+                WHEN excluded.not_before > request_restrictions.not_before THEN excluded.observed_at
+                ELSE request_restrictions.observed_at
+            END,
+            request_id=CASE
+                WHEN excluded.not_before > request_restrictions.not_before THEN excluded.request_id
+                ELSE request_restrictions.request_id
+            END,
+            source=CASE
+                WHEN excluded.not_before > request_restrictions.not_before THEN excluded.source
+                ELSE request_restrictions.source
+            END,
+            read_class=MAX(request_restrictions.read_class, excluded.read_class),
+            effect_class=MAX(request_restrictions.effect_class, excluded.effect_class),
+            server_minimum_seconds=CASE
+                WHEN excluded.not_before > request_restrictions.not_before THEN excluded.server_minimum_seconds
+                ELSE request_restrictions.server_minimum_seconds
+            END,
+            policy=CASE
+                WHEN excluded.not_before > request_restrictions.not_before THEN excluded.policy
+                ELSE request_restrictions.policy
+            END
+        WHERE excluded.not_before > request_restrictions.not_before
+           OR excluded.read_class > request_restrictions.read_class
+           OR excluded.effect_class > request_restrictions.effect_class",
+        params![authority, bare, slash],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -1141,11 +1238,21 @@ impl Store {
             database_file: Some((path, post_wal_metadata)),
         };
         store.continuity()?;
-        if !fresh && ensure_query_indexes && !schema::query_indexes_present(&store.db)? {
+        let needs_indexes =
+            !fresh && ensure_query_indexes && !schema::query_indexes_present(&store.db)?;
+        let needs_bare_origin = !fresh
+            && ensure_query_indexes
+            && has_unmaterialized_slash_origin_restrictions(&store.db, config)?;
+        if needs_indexes || needs_bare_origin {
             let tx = store
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            schema::initialize_query_indexes(&tx)?;
+            if needs_indexes {
+                schema::initialize_query_indexes(&tx)?;
+            }
+            if needs_bare_origin {
+                materialize_bare_origin_restrictions(&tx, config)?;
+            }
             Self::continuity_in(
                 &tx,
                 &store.binding,
@@ -1154,6 +1261,7 @@ impl Store {
             )?;
             tx.commit()?;
         }
+
         Ok(store)
     }
 

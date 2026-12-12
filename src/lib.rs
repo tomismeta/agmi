@@ -31,8 +31,10 @@ pub mod journal;
 pub mod lifecycle;
 #[doc(hidden)]
 pub mod logs;
+mod net;
 #[doc(hidden)]
 pub mod protocol;
+
 #[doc(hidden)]
 pub mod registration;
 #[doc(hidden)]

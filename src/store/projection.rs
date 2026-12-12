@@ -1121,13 +1121,12 @@ impl Store {
                 .as_str()
                 .context("journal address missing")?
         );
-        let origin = reqwest::Url::parse(
+        let origin = canonical_origin(
             identity["base_url"]
                 .as_str()
                 .context("journal origin missing")?,
-        )?
-        .origin()
-        .ascii_serialization();
+        )?;
+        let (origin_bare, origin_slash) = origin_lookup_keys(&origin);
         let (shared, shared_server, shared_local, shared_retained): (i64, i64, i64, i64) =
             self.db.query_row(
                 "SELECT COALESCE(MAX(not_before),0),
@@ -1135,8 +1134,8 @@ impl Store {
                 COALESCE(MAX(CASE WHEN basis='local_unscoped_429_cooldown' THEN not_before END),0),
                 COALESCE(MAX(CASE WHEN basis='retained_legacy_floor' THEN not_before END),0)
                 FROM request_restrictions
-                WHERE authority=?1 AND origin=?2 AND scope='account_authenticated' AND read_class=1",
-                params![authority, origin],
+                WHERE authority=?1 AND origin IN (?2,?3) AND scope='account_authenticated' AND read_class!=0",
+                params![authority, origin_bare, origin_slash],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
         let public_prefix = serde_json::to_value(Endpoint::ExplorerTx)?;
@@ -1146,8 +1145,8 @@ impl Store {
             failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,last_failure_at,failure_category,status,
             local_next_at,server_not_before,retained_conservative_floor,
             CASE WHEN purpose='assignment' THEN COALESCE((SELECT MAX(not_before)
-                FROM request_restrictions WHERE authority=?1 AND origin=?2 AND scope='resource'
-                AND target=(?3 || ':' || r.resource) AND read_class=1),0) ELSE 0 END
+                FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource'
+                AND target=(?4 || ':' || r.resource) AND read_class!=0),0) ELSE 0 END
             FROM read_state r WHERE retired=0
             AND (operation_id IS NULL OR EXISTS(SELECT 1 FROM operations o WHERE o.id=r.operation_id
                 AND o.binding_revision=r.binding_revision AND o.state IN ('queued','unknown','included_pending','confirmed')))
@@ -1157,7 +1156,7 @@ impl Store {
                     json_each(s.lane_participation,'$.judge.assessment.excluded_work') e))
             ORDER BY CASE WHEN purpose='identity' THEN 0 WHEN purpose='discovery' THEN 1 ELSE 2 END,
                 in_flight DESC,CASE WHEN operation_id IS NOT NULL THEN 0 ELSE 1 END,owner,purpose,resource LIMIT 257")?;
-        let mut rows=stmt.query_map(params![authority, origin, public_prefix],|r|{
+        let mut rows=stmt.query_map(params![authority, origin_bare, origin_slash, public_prefix],|r|{
             let purpose: String = r.get(1)?;
             let (shared, shared_server, shared_local, shared_retained) = if purpose == "assignment" {
                 // Public ExplorerTx hydration does not inherit authenticated account floors.

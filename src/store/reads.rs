@@ -86,6 +86,7 @@ struct ReconciliationReadCompletion<'a> {
     status: Option<u16>,
     category: Option<&'a str>,
     complete: bool,
+    usable: bool,
 }
 
 /// Synchronous scheduling-pass evidence only; reset after any coordinator work.
@@ -121,20 +122,20 @@ fn reconciliation_select_sql() -> String {
     WHERE kind=?1 AND id<=?3
     AND state IN ('queued','unknown','included_pending','confirmed')
     AND (job_id IS NOT NULL OR txid IS NOT NULL)
-    ORDER BY id DESC LIMIT ?6)
+    ORDER BY id DESC LIMIT ?7)
     SELECT o.id,COALESCE(o.txid IS NULL AND r.status=404 AND r.failures>=2,0),
         o.next_at<=?2 AND COALESCE(r.in_flight,0)=0
         AND MAX(COALESCE(r.local_next_at,0),COALESCE(r.server_not_before,0),
             COALESCE(r.retained_conservative_floor,0))<=?2
         AND NOT EXISTS(SELECT 1 FROM request_restrictions rr
-            WHERE rr.authority=?4 AND rr.origin=?5
+            WHERE rr.authority=?4 AND rr.origin IN (?5,?6)
             AND rr.scope='account_authenticated'
-            AND rr.read_class=1 AND rr.not_before>?2)
+            AND rr.read_class!=0 AND rr.not_before>?2)
         AND NOT EXISTS(SELECT 1 FROM request_restrictions rr
-            WHERE rr.authority=?4 AND rr.origin=?5 AND rr.scope='resource'
+            WHERE rr.authority=?4 AND rr.origin IN (?5,?6) AND rr.scope='resource'
             AND rr.target=CASE WHEN o.txid IS NOT NULL
                 THEN 'receipt:'||o.txid ELSE 'job:'||o.job_id END
-            AND rr.read_class=1 AND rr.not_before>?2),
+            AND rr.read_class!=0 AND rr.not_before>?2),
         o.state='confirmed' AND o.txid IS NOT NULL,
         o.updated_at,
         o.strict_epoch
@@ -275,18 +276,26 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 let identity: Value = serde_json::from_str(&identity)?;
-                let origin = reqwest::Url::parse(
+                let origin = canonical_origin(
                     identity["base_url"]
                         .as_str()
                         .context("journal origin missing")?,
-                )?
-                .origin()
-                .ascii_serialization();
-                self.db.execute("UPDATE read_state SET server_not_before=MAX(server_not_before,
+                )?;
+                let (origin_bare, origin_slash) = origin_lookup_keys(&origin);
+                self.db.execute(
+                    "UPDATE read_state SET server_not_before=MAX(server_not_before,
                     COALESCE((SELECT MAX(not_before) FROM request_restrictions WHERE scope='resource'
-                        AND target=?4 AND origin=?5 AND authority=(SELECT json_extract(identity,'$.chain')||char(10)||json_extract(identity,'$.address') FROM control)),0))
+                        AND target=?4 AND origin IN (?5,?6) AND authority=(SELECT json_extract(identity,'$.chain')||char(10)||json_extract(identity,'$.address') FROM control)),0))
                     WHERE owner=?1 AND purpose=?2 AND resource=?3 AND retired=0",
-                    params![owner,purpose,resource,resource_target(endpoint,remote)?,origin])?;
+                    params![
+                        owner,
+                        purpose,
+                        resource,
+                        resource_target(endpoint, remote)?,
+                        origin_bare,
+                        origin_slash
+                    ],
+                )?;
             }
         }
         Ok(true)
@@ -407,6 +416,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_reconciliation_read(
         &self,
         key: &ReadKey,
@@ -414,6 +424,7 @@ impl Store {
         status: Option<u16>,
         category: Option<&str>,
         complete: bool,
+        usable: bool,
         evidence: &[RestrictionEvidence],
     ) -> Result<bool> {
         self.finish_reconciliation_read_inner(
@@ -423,6 +434,7 @@ impl Store {
                 status,
                 category,
                 complete,
+                usable,
             }),
             evidence,
         )
@@ -515,8 +527,8 @@ impl Store {
             status,
             category,
             complete,
+            usable,
         } = completion.unwrap_or_default();
-        // Receipt flights share only the attempt fence, never job-missing evidence.
         if *phase == ReadPhase::Job {
             p.consecutive_404 =
                 next_consecutive_404(p.consecutive_404, complete, cancel, status, category);
@@ -527,8 +539,6 @@ impl Store {
                 && status == Some(408)
                 && category == Some(BOUND_JOB_EXPIRY_CONFLICT)
             {
-                // Commit the durable retry fence with the exact binding's consumed
-                // read stamp, before replaceable diagnostics or outcome bookkeeping.
                 tx.execute(
                     "INSERT INTO operation_evidence(operation_id,policy)
                      VALUES(?1,json_object('bound_job_expiry_conflict_revision',?2))
@@ -541,9 +551,7 @@ impl Store {
         }
         p.active_request_sequence = None;
         self.save_reconciliation_provenance(*operation_id, &p)?;
-        // The stamp was consumed above under this same transaction. The inner
-        // generic writer is intentionally transaction-aware (identity also uses it).
-        self.write_read_finished(key, status, category, cancel)?;
+        self.write_read_finished(key, status, category, cancel, complete && usable)?;
         Ok(true)
     }
 
@@ -553,14 +561,26 @@ impl Store {
         status: Option<u16>,
         category: Option<&str>,
         cancel: bool,
+        record_http_success: bool,
     ) -> Result<()> {
         let (owner, purpose, resource, _) = self.read_parts(key)?;
-        self.db.execute("UPDATE read_state SET in_flight=0,finished_at=?4,
+        self.db.execute(
+            "UPDATE read_state SET in_flight=0,finished_at=?4,
             status=CASE WHEN ?7 THEN status ELSE ?5 END,
             failure_category=CASE WHEN ?6 IS NOT NULL THEN ?6 WHEN failures>0 THEN failure_category ELSE NULL END,
-            last_http_success_at=CASE WHEN NOT ?7 AND ?5>=200 AND ?5<300 THEN ?4 ELSE last_http_success_at END
+            last_http_success_at=CASE WHEN NOT ?7 AND ?8 AND ?5>=200 AND ?5<300 THEN ?4 ELSE last_http_success_at END
             WHERE owner=?1 AND purpose=?2 AND resource=?3 AND retired=0",
-            params![owner,purpose,resource,now(),status,category.map(safe_read_category),cancel])?;
+            params![
+                owner,
+                purpose,
+                resource,
+                now(),
+                status,
+                category.map(safe_read_category),
+                cancel,
+                record_http_success
+            ],
+        )?;
         Ok(())
     }
 
@@ -619,7 +639,7 @@ impl Store {
             return Ok(());
         }
         self.invalidate_untracked_flight(key)?;
-        self.write_read_finished(key, status, category, false)?;
+        self.write_read_finished(key, status, category, false, true)?;
         Ok(())
     }
 
@@ -842,13 +862,11 @@ impl Store {
                 .as_str()
                 .context("journal address missing")?
         );
-        let current_origin = reqwest::Url::parse(
+        let current_origin = canonical_origin(
             identity["base_url"]
                 .as_str()
                 .context("journal origin missing")?,
-        )?
-        .origin()
-        .ascii_serialization();
+        )?;
         for item in evidence {
             let context = item.context();
             if context.meta.database_id != database_id
@@ -859,9 +877,7 @@ impl Store {
             {
                 bail!("invalid request-bound restriction evidence");
             }
-            let origin = reqwest::Url::parse(&context.origin)?
-                .origin()
-                .ascii_serialization();
+            let origin = canonical_origin(&context.origin)?;
             if origin != context.origin {
                 bail!("noncanonical restriction origin");
             }
@@ -944,17 +960,16 @@ impl ReadRestrictionCache {
         config: &Config,
         targets: &[String],
     ) -> Result<Self> {
-        let origin = reqwest::Url::parse(&config.network.base_url)?
-            .origin()
-            .ascii_serialization();
+        let origin = canonical_origin_for_config(config)?;
+        let (origin_bare, origin_slash) = origin_lookup_keys(&origin);
         let authority = format!("{}\n{}", config.network.chain, config.network.address);
         let account_authenticated: Option<(i64, Option<&'static str>)> = db
             .query_row(
                 "SELECT not_before,basis FROM request_restrictions
-                 WHERE authority=?1 AND origin=?2 AND read_class!=0
+                 WHERE authority=?1 AND origin IN (?2,?3) AND read_class!=0
                    AND scope='account_authenticated'
-                 ORDER BY not_before DESC LIMIT 1",
-                params![authority, origin],
+                 ORDER BY not_before DESC, observed_at DESC, (origin = ?2) DESC LIMIT 1",
+                params![authority, origin_bare, origin_slash],
                 |r| {
                     let not_before: i64 = r.get(0)?;
                     let basis = parse_restriction_basis(r.get_ref(1)?.as_str()?);
@@ -965,18 +980,22 @@ impl ReadRestrictionCache {
         let mut resources: std::collections::HashMap<String, (i64, Option<&'static str>)> =
             std::collections::HashMap::with_capacity(targets.len());
         for chunk in targets.chunks(256) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
+            let placeholders = (4..4 + chunk.len())
+                .map(|index| format!("?{index}"))
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
                 "SELECT target,not_before,basis FROM request_restrictions
-                 WHERE authority=?1 AND origin=?2 AND read_class!=0
-                   AND scope='resource' AND target IN ({placeholders})"
+                 WHERE authority=?1 AND origin IN (?2,?3) AND read_class!=0
+                   AND scope='resource' AND target IN ({placeholders})
+                 ORDER BY not_before DESC, observed_at DESC, (origin = ?2) DESC"
             );
+
             let mut stmt = db.prepare(&sql)?;
-            let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+            let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 3);
             bind_params.push(&authority);
-            bind_params.push(&origin);
+            bind_params.push(&origin_bare);
+            bind_params.push(&origin_slash);
             for target in chunk {
                 bind_params.push(target);
             }
@@ -985,12 +1004,7 @@ impl ReadRestrictionCache {
                 let target: String = r.get(0)?;
                 let not_before: i64 = r.get(1)?;
                 let basis = parse_restriction_basis(r.get_ref(2)?.as_str()?);
-                match resources.get(&target) {
-                    Some((cur, _)) if *cur >= not_before => {}
-                    _ => {
-                        resources.insert(target, (not_before, basis));
-                    }
-                }
+                resources.entry(target).or_insert((not_before, basis));
             }
         }
         Ok(Self {
@@ -1032,9 +1046,8 @@ impl Store {
         endpoint: Endpoint,
         resource: Option<&str>,
     ) -> Result<(i64, Option<&'static str>, Option<String>)> {
-        let origin = reqwest::Url::parse(&config.network.base_url)?
-            .origin()
-            .ascii_serialization();
+        let origin = canonical_origin_for_config(config)?;
+        let (origin_bare, origin_slash) = origin_lookup_keys(&origin);
         let authority = format!("{}\n{}", config.network.chain, config.network.address);
         let target = resource
             .map(|r| resource_target(endpoint, r))
@@ -1045,25 +1058,26 @@ impl Store {
         Ok(db
             .query_row(
                 "SELECT not_before,basis,scope FROM (
-                    SELECT not_before,basis,scope FROM request_restrictions
-                    WHERE authority=?1 AND origin=?2 AND scope='account_authenticated'
-                        AND ?4 AND ((?3 AND effect_class) OR (NOT ?3 AND read_class))
+                    SELECT not_before,basis,scope,observed_at,origin FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND scope='account_authenticated'
+                        AND ?5 AND ((?4 AND effect_class) OR (NOT ?4 AND read_class))
                     UNION ALL
-                    SELECT not_before,basis,scope FROM request_restrictions
-                    WHERE authority=?1 AND origin=?2 AND scope='resource' AND target=?5
-                        AND ((?3 AND effect_class) OR (NOT ?3 AND read_class))
+                    SELECT not_before,basis,scope,observed_at,origin FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource' AND target=?6
+                        AND ((?4 AND effect_class) OR (NOT ?4 AND read_class))
                     UNION ALL
-                    SELECT not_before,basis,scope FROM request_restrictions
-                    WHERE authority=?1 AND origin=?2 AND scope='answer_judge_effects'
-                        AND ?6 AND ((?3 AND effect_class) OR (NOT ?3 AND read_class))
+                    SELECT not_before,basis,scope,observed_at,origin FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND scope='answer_judge_effects'
+                        AND ?7 AND ((?4 AND effect_class) OR (NOT ?4 AND read_class))
                     UNION ALL
-                    SELECT not_before,basis,scope FROM request_restrictions
-                    WHERE authority=?1 AND origin=?2 AND scope='legacy_account_effect'
-                        AND ?3 AND effect_class)
-                ORDER BY not_before DESC LIMIT 1",
+                    SELECT not_before,basis,scope,observed_at,origin FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND scope='legacy_account_effect'
+                        AND ?4 AND effect_class)
+                ORDER BY not_before DESC, observed_at DESC, (origin = ?2) DESC LIMIT 1",
                 params![
                     authority,
-                    origin,
+                    origin_bare,
+                    origin_slash,
                     endpoint.is_effect(),
                     authenticated,
                     target,
@@ -1371,17 +1385,13 @@ impl Store {
             identity["chain"].as_str().unwrap_or_default(),
             identity["address"].as_str().unwrap_or_default()
         );
-        let origin = reqwest::Url::parse(
+        let origin = canonical_origin(
             identity["base_url"]
                 .as_str()
                 .context("journal origin missing")?,
-        )?
-        .origin()
-        .ascii_serialization();
+        )?;
+        let (origin_bare, origin_slash) = origin_lookup_keys(&origin);
         let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
-        // LIMIT belongs to the base ID page, before any eligibility predicate.
-        // Every walk advances past ineligible rows, independently of whether a
-        // request starts. A page with no match must not turn into a history scan.
         let reconciliation_sql = reconciliation_select_sql();
         let mut stmt = self.db.prepare(&reconciliation_sql)?;
         let mut select = |cursor: i64, exclude: i64, missing_only: bool| -> Result<_> {
@@ -1392,7 +1402,8 @@ impl Store {
                         at,
                         ceiling,
                         authority,
-                        origin,
+                        origin_bare,
+                        origin_slash,
                         RECONCILIATION_PAGE_SIZE as i64
                     ],
                     |row| {

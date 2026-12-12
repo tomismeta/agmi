@@ -835,8 +835,8 @@ async fn local_grade_abstention_is_active_only_and_spends_no_model_or_effect_aut
         epoch: 8,
         answer: "Candidate with unavailable required words.".into(),
         words: Vec::new(),
-        expires_at_epoch: None,
         author: None,
+
         author_prior: Default::default(),
     };
     let read_only = observation(&runtime, LaneId::Judge);

@@ -6,6 +6,12 @@ use decision::lifecycle::{
     Conversion, Evidence, Init, Mutation, Phase, Selection, Shift, State, Step, advance, cancel,
     initialize, migration, startup,
 };
+use decision::outcome::{
+    Binding as OBinding, Code as OCode, Decision as ODecision, Decode as ODecode, Facts as OFacts,
+    Flag as OFlag, Http as OHttp, Lane as OLane, ResultFacts as OResultFacts, Scope as OScope,
+    Source as OSource, State as OState, Status as OStatus, Tx as OTx, decide as o_decide,
+    minimum as o_minimum, pending as o_pending, registration_floor as o_registration_floor,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -183,6 +189,415 @@ fn encode_evidence(e: &Evidence) -> Value {
 
 fn encode_step(st: Step) -> Value {
     json!([step_ord(st)])
+}
+
+fn encode_opt_u64(opt: Option<u64>) -> Value {
+    match opt {
+        None => json!([]),
+        Some(v) => json!([encode_u64(v)]),
+    }
+}
+
+fn o_lane_ord(v: OLane) -> usize {
+    match v {
+        OLane::Answer => 0,
+        OLane::Judge => 1,
+        OLane::Mine => 2,
+    }
+}
+
+fn o_source_ord(v: OSource) -> usize {
+    match v {
+        OSource::Submit => 0,
+        OSource::Bound => 1,
+        OSource::Receipt => 2,
+        OSource::Registration => 3,
+    }
+}
+
+fn o_http_ord(v: OHttp) -> usize {
+    match v {
+        OHttp::H200 => 0,
+        OHttp::H202 => 1,
+        OHttp::H400 => 2,
+        OHttp::H403 => 3,
+        OHttp::H408 => 4,
+        OHttp::H409 => 5,
+        OHttp::H429 => 6,
+        OHttp::H503 => 7,
+        OHttp::Other => 8,
+    }
+}
+
+fn o_decode_ord(v: ODecode) -> usize {
+    match v {
+        ODecode::Object => 0,
+        ODecode::Bad => 1,
+        ODecode::ExpiryOpposition => 2,
+    }
+}
+
+fn o_flag_ord(v: OFlag) -> usize {
+    match v {
+        OFlag::Absent => 0,
+        OFlag::No => 1,
+        OFlag::Yes => 2,
+        OFlag::Invalid => 3,
+    }
+}
+
+fn o_binding_ord(v: OBinding) -> usize {
+    match v {
+        OBinding::Absent => 0,
+        OBinding::NewSafe => 1,
+        OBinding::Exact => 2,
+        OBinding::Mismatch => 3,
+        OBinding::Invalid => 4,
+    }
+}
+
+fn o_tx_ord(v: OTx) -> usize {
+    match v {
+        OTx::None => 0,
+        OTx::Answer => 1,
+        OTx::Judge => 2,
+        OTx::ExactReceipt => 3,
+        OTx::Other => 4,
+    }
+}
+
+fn o_state_ord(v: OState) -> usize {
+    match v {
+        OState::Absent => 0,
+        OState::Queued => 1,
+        OState::Running => 2,
+        OState::Processing => 3,
+        OState::Done => 4,
+        OState::Expired => 5,
+        OState::Other => 6,
+    }
+}
+
+fn o_status_ord(v: OStatus) -> usize {
+    match v {
+        OStatus::Absent => 0,
+        OStatus::Pending => 1,
+        OStatus::Processing => 2,
+        OStatus::Included => 3,
+        OStatus::Rejected => 4,
+        OStatus::Expired => 5,
+        OStatus::Refused => 6,
+        OStatus::Other => 7,
+    }
+}
+
+fn o_code_ord(v: OCode) -> usize {
+    match v {
+        OCode::None => 0,
+        OCode::DuplicateFlight => 1,
+        OCode::Closing => 2,
+        OCode::ExactHalt => 3,
+        OCode::Expired => 4,
+        OCode::AnswerDuplicate => 5,
+        OCode::JudgeDenied => 6,
+        OCode::StaleSeed => 7,
+        OCode::Length => 8,
+        OCode::SealedGrade => 9,
+        OCode::Other => 10,
+        OCode::Conflict => 11,
+    }
+}
+
+fn o_decision_ord(v: ODecision) -> usize {
+    match v {
+        ODecision::Unknown => 0,
+        ODecision::Conflict => 1,
+        ODecision::Mismatch => 2,
+        ODecision::PendingBound => 3,
+        ODecision::Queue => 4,
+        ODecision::Include => 5,
+        ODecision::Reject => 6,
+        ODecision::Processed => 7,
+        ODecision::ProcessedUncertain => 8,
+        ODecision::Retry(_) => 9,
+        ODecision::Expire => 10,
+        ODecision::Mined => 11,
+        ODecision::ReceiptOpen => 12,
+        ODecision::ReceiptFinal => 13,
+        ODecision::ReceiptRejected => 14,
+        ODecision::Registered => 15,
+        ODecision::RegistrationRejected(_) => 16,
+    }
+}
+
+fn o_scope_ord(v: OScope) -> usize {
+    match v {
+        OScope::None => 0,
+        OScope::Account => 1,
+        OScope::Resource => 2,
+        OScope::AnswerJudgeEffects => 3,
+    }
+}
+
+fn encode_o_facts(f: &OFacts) -> Value {
+    json!([
+        [o_lane_ord(f.lane)],
+        [o_source_ord(f.source)],
+        [o_http_ord(f.http)],
+        [o_decode_ord(f.decode)],
+        [o_binding_ord(f.job)],
+        [o_tx_ord(f.tx)],
+        [o_state_ord(f.state)],
+        [o_status_ord(f.status)],
+        [o_code_ord(f.code)],
+        [o_flag_ord(f.ok)],
+        [o_flag_ord(f.success)],
+        [o_flag_ord(f.accepted)],
+        [o_flag_ord(f.queued)],
+        [o_flag_ord(f.processed)],
+        [o_flag_ord(f.halted)],
+        encode_opt_u64(f.nonce),
+        encode_opt_u64(f.attested),
+        f.nonce_bad,
+        f.attested_bad,
+        f.nested_opposition,
+        f.has_error,
+        f.expiry_flat,
+        f.bound_current,
+        f.disputed,
+        f.address_matches,
+        f.credential_fields,
+        f.valid_credentials,
+        f.proof_fields,
+        f.bad_delay,
+        [o_flag_ord(f.checkpoint)],
+        [o_flag_ord(f.window)],
+        encode_opt_u64(f.header),
+        encode_opt_u64(f.body)
+    ])
+}
+
+fn encode_o_decision(d: ODecision) -> Value {
+    match d {
+        ODecision::Retry(after) => json!([9, encode_u64(after)]),
+        ODecision::RegistrationRejected(delay) => json!([16, encode_u64(delay)]),
+        other => json!([o_decision_ord(other)]),
+    }
+}
+
+fn encode_o_result_facts(r: OResultFacts) -> Value {
+    json!([
+        encode_o_decision(r.decision),
+        [o_scope_ord(r.scope)],
+        encode_opt_u64(r.minimum),
+        r.usable
+    ])
+}
+
+fn base_o_facts() -> OFacts {
+    OFacts {
+        lane: OLane::Answer,
+        source: OSource::Submit,
+        http: OHttp::H200,
+        decode: ODecode::Object,
+        job: OBinding::Absent,
+        tx: OTx::None,
+        state: OState::Absent,
+        status: OStatus::Absent,
+        code: OCode::None,
+        ok: OFlag::Absent,
+        success: OFlag::Absent,
+        accepted: OFlag::Absent,
+        queued: OFlag::Absent,
+        processed: OFlag::Absent,
+        halted: OFlag::Absent,
+        nonce: None,
+        attested: None,
+        nonce_bad: false,
+        attested_bad: false,
+        nested_opposition: false,
+        has_error: false,
+        expiry_flat: true,
+        bound_current: true,
+        disputed: false,
+        address_matches: true,
+        credential_fields: false,
+        valid_credentials: false,
+        proof_fields: false,
+        bad_delay: false,
+        checkpoint: OFlag::Absent,
+        window: OFlag::Absent,
+        header: None,
+        body: None,
+    }
+}
+
+fn flip_o_bool(f: OFacts, idx: usize) -> OFacts {
+    let mut out = f;
+    match idx {
+        0 => out.nonce_bad = !out.nonce_bad,
+        1 => out.attested_bad = !out.attested_bad,
+        2 => out.nested_opposition = !out.nested_opposition,
+        3 => out.has_error = !out.has_error,
+        4 => out.expiry_flat = !out.expiry_flat,
+        5 => out.bound_current = !out.bound_current,
+        6 => out.disputed = !out.disputed,
+        7 => out.address_matches = !out.address_matches,
+        8 => out.credential_fields = !out.credential_fields,
+        9 => out.valid_credentials = !out.valid_credentials,
+        10 => out.proof_fields = !out.proof_fields,
+        _ => out.bad_delay = !out.bad_delay,
+    }
+    out
+}
+
+fn rand_o_flag(rng: &mut Rng, bias_clean: bool) -> OFlag {
+    if bias_clean {
+        match rng.next_u64() % 6 {
+            0..=2 => OFlag::Absent,
+            3 => OFlag::No,
+            4 => OFlag::Yes,
+            _ => OFlag::Invalid,
+        }
+    } else {
+        match rng.next_u64() % 4 {
+            0 => OFlag::Absent,
+            1 => OFlag::No,
+            2 => OFlag::Yes,
+            _ => OFlag::Invalid,
+        }
+    }
+}
+
+fn rand_o_opt_u64(rng: &mut Rng) -> Option<u64> {
+    match rng.next_u64() % 6 {
+        0..=2 => None,
+        3 => Some(0),
+        4 => Some((rng.next_u64() % 64) + 1),
+        _ => Some(u64::MAX),
+    }
+}
+
+fn rand_o_facts(rng: &mut Rng, bias_clean: bool) -> OFacts {
+    let lanes = [OLane::Answer, OLane::Judge, OLane::Mine];
+    let sources = [
+        OSource::Submit,
+        OSource::Bound,
+        OSource::Receipt,
+        OSource::Registration,
+    ];
+    let https = [
+        OHttp::H200,
+        OHttp::H202,
+        OHttp::H400,
+        OHttp::H403,
+        OHttp::H408,
+        OHttp::H409,
+        OHttp::H429,
+        OHttp::H503,
+        OHttp::Other,
+    ];
+    let decodes = [ODecode::Object, ODecode::Bad, ODecode::ExpiryOpposition];
+    let bindings = [
+        OBinding::Absent,
+        OBinding::NewSafe,
+        OBinding::Exact,
+        OBinding::Mismatch,
+        OBinding::Invalid,
+    ];
+    let txs = [
+        OTx::None,
+        OTx::Answer,
+        OTx::Judge,
+        OTx::ExactReceipt,
+        OTx::Other,
+    ];
+    let states = [
+        OState::Absent,
+        OState::Queued,
+        OState::Running,
+        OState::Processing,
+        OState::Done,
+        OState::Expired,
+        OState::Other,
+    ];
+    let statuses = [
+        OStatus::Absent,
+        OStatus::Pending,
+        OStatus::Processing,
+        OStatus::Included,
+        OStatus::Rejected,
+        OStatus::Expired,
+        OStatus::Refused,
+        OStatus::Other,
+    ];
+    let codes = [
+        OCode::None,
+        OCode::DuplicateFlight,
+        OCode::Closing,
+        OCode::ExactHalt,
+        OCode::Expired,
+        OCode::AnswerDuplicate,
+        OCode::JudgeDenied,
+        OCode::StaleSeed,
+        OCode::Length,
+        OCode::SealedGrade,
+        OCode::Other,
+        OCode::Conflict,
+    ];
+    let rare_true = |r: &mut Rng| {
+        if bias_clean {
+            r.next_u64().is_multiple_of(8)
+        } else {
+            r.next_bool()
+        }
+    };
+    let likely_true = |r: &mut Rng| {
+        if bias_clean {
+            !r.next_u64().is_multiple_of(5)
+        } else {
+            r.next_bool()
+        }
+    };
+    OFacts {
+        lane: lanes[(rng.next_u64() as usize) % 3],
+        source: sources[(rng.next_u64() as usize) % 4],
+        http: https[(rng.next_u64() as usize) % 9],
+        decode: if bias_clean && !rng.next_u64().is_multiple_of(6) {
+            ODecode::Object
+        } else {
+            decodes[(rng.next_u64() as usize) % 3]
+        },
+        job: bindings[(rng.next_u64() as usize) % 5],
+        tx: txs[(rng.next_u64() as usize) % 5],
+        state: states[(rng.next_u64() as usize) % 7],
+        status: statuses[(rng.next_u64() as usize) % 8],
+        code: codes[(rng.next_u64() as usize) % 12],
+        ok: rand_o_flag(rng, bias_clean),
+        success: rand_o_flag(rng, bias_clean),
+        accepted: rand_o_flag(rng, bias_clean),
+        queued: rand_o_flag(rng, bias_clean),
+        processed: rand_o_flag(rng, bias_clean),
+        halted: rand_o_flag(rng, bias_clean),
+        nonce: rand_o_opt_u64(rng),
+        attested: rand_o_opt_u64(rng),
+        nonce_bad: rare_true(rng),
+        attested_bad: rare_true(rng),
+        nested_opposition: rare_true(rng),
+        has_error: rare_true(rng),
+        expiry_flat: likely_true(rng),
+        bound_current: likely_true(rng),
+        disputed: rare_true(rng),
+        address_matches: likely_true(rng),
+        credential_fields: rare_true(rng),
+        valid_credentials: rng.next_bool(),
+        proof_fields: rng.next_bool(),
+        bad_delay: rare_true(rng),
+        checkpoint: rand_o_flag(rng, bias_clean),
+        window: rand_o_flag(rng, bias_clean),
+        header: rand_o_opt_u64(rng),
+        body: rand_o_opt_u64(rng),
+    }
 }
 
 fn all_phases() -> [Phase; 7] {
@@ -408,6 +823,25 @@ struct BranchCoverage {
     l_adv_branches: HashSet<AdvanceBranchKey>,
     l_adv_pair_keys: HashSet<(usize, usize, usize)>,
     l_adv_witness_count: usize,
+    o_min_none_none: usize,
+    o_min_some_none: usize,
+    o_min_none_some: usize,
+    o_min_some_gt: usize,
+    o_min_some_lt: usize,
+    o_min_some_eq: usize,
+    o_floor_zero: usize,
+    o_floor_exact: usize,
+    o_floor_sat_add: usize,
+    o_floor_sat_extra: usize,
+    o_pending_true: usize,
+    o_pending_false: usize,
+    o_pending_branches: HashSet<(usize, usize, usize, bool)>,
+    o_decide_decisions: [usize; 17],
+    o_decide_scopes: [usize; 4],
+    o_decide_usable: [usize; 2],
+    o_decide_branches: HashSet<(usize, usize, usize, bool)>,
+    o_decide_pair_keys: HashSet<(usize, usize, usize)>,
+    o_decide_witness_count: usize,
 }
 
 impl BranchCoverage {
@@ -433,7 +867,78 @@ impl BranchCoverage {
             l_adv_branches: HashSet::new(),
             l_adv_pair_keys: HashSet::new(),
             l_adv_witness_count: 0,
+            o_min_none_none: 0,
+            o_min_some_none: 0,
+            o_min_none_some: 0,
+            o_min_some_gt: 0,
+            o_min_some_lt: 0,
+            o_min_some_eq: 0,
+            o_floor_zero: 0,
+            o_floor_exact: 0,
+            o_floor_sat_add: 0,
+            o_floor_sat_extra: 0,
+            o_pending_true: 0,
+            o_pending_false: 0,
+            o_pending_branches: HashSet::new(),
+            o_decide_decisions: [0; 17],
+            o_decide_scopes: [0; 4],
+            o_decide_usable: [0; 2],
+            o_decide_branches: HashSet::new(),
+            o_decide_pair_keys: HashSet::new(),
+            o_decide_witness_count: 0,
         }
+    }
+
+    fn record_o_min(&mut self, a: Option<u64>, b: Option<u64>) {
+        match (a, b) {
+            (None, None) => self.o_min_none_none += 1,
+            (Some(_), None) => self.o_min_some_none += 1,
+            (None, Some(_)) => self.o_min_none_some += 1,
+            (Some(x), Some(y)) if x > y => self.o_min_some_gt += 1,
+            (Some(x), Some(y)) if x < y => self.o_min_some_lt += 1,
+            (Some(_), Some(_)) => self.o_min_some_eq += 1,
+        }
+    }
+
+    fn record_o_floor(&mut self, received: u64, delay: u64) {
+        if delay == 0 {
+            self.o_floor_zero += 1;
+        } else {
+            match received.checked_add(delay) {
+                None => self.o_floor_sat_add += 1,
+                Some(sum) => {
+                    if sum.checked_add(1).is_none() {
+                        self.o_floor_sat_extra += 1;
+                    } else {
+                        self.o_floor_exact += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_o_pending(&mut self, f: &OFacts, res: bool) {
+        if res {
+            self.o_pending_true += 1;
+        } else {
+            self.o_pending_false += 1;
+        }
+        self.o_pending_branches.insert((
+            o_source_ord(f.source),
+            o_http_ord(f.http),
+            o_binding_ord(f.job),
+            res,
+        ));
+    }
+
+    fn record_o_decide(&mut self, f: &OFacts, res: OResultFacts) {
+        let d_ord = o_decision_ord(res.decision);
+        let sc_ord = o_scope_ord(res.scope);
+        self.o_decide_decisions[d_ord] += 1;
+        self.o_decide_scopes[sc_ord] += 1;
+        self.o_decide_usable[usize::from(res.usable)] += 1;
+        self.o_decide_branches
+            .insert((o_source_ord(f.source), d_ord, sc_ord, res.usable));
     }
 
     fn record_approve(&mut self, a: Allowance, loop_max: u64, comparison: bool, res: bool) {
@@ -1247,12 +1752,228 @@ impl BranchCoverage {
                 }
             }
         }
+
+        assert!(self.o_min_none_none > 0);
+        assert!(self.o_min_some_none > 0);
+        assert!(self.o_min_none_some > 0);
+        assert!(self.o_min_some_gt > 0);
+        assert!(self.o_min_some_lt > 0);
+        assert!(self.o_min_some_eq > 0);
+        assert!(self.o_floor_zero > 0);
+        assert!(self.o_floor_exact > 0);
+        assert!(self.o_floor_sat_add > 0);
+        assert!(self.o_floor_sat_extra > 0);
+        assert!(self.o_pending_true > 0);
+        assert!(self.o_pending_false > 0);
+
+        for req_p in [
+            (
+                o_source_ord(OSource::Submit),
+                o_http_ord(OHttp::H202),
+                o_binding_ord(OBinding::NewSafe),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_http_ord(OHttp::H409),
+                o_binding_ord(OBinding::NewSafe),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_http_ord(OHttp::H429),
+                o_binding_ord(OBinding::NewSafe),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_http_ord(OHttp::H202),
+                o_binding_ord(OBinding::Exact),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_http_ord(OHttp::H202),
+                o_binding_ord(OBinding::Absent),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_http_ord(OHttp::H409),
+                o_binding_ord(OBinding::Exact),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Receipt),
+                o_http_ord(OHttp::H202),
+                o_binding_ord(OBinding::NewSafe),
+                false,
+            ),
+            (
+                o_source_ord(OSource::Registration),
+                o_http_ord(OHttp::H202),
+                o_binding_ord(OBinding::NewSafe),
+                false,
+            ),
+        ] {
+            assert!(
+                self.o_pending_branches.contains(&req_p),
+                "O.pending missing branch key {req_p:?}"
+            );
+        }
+
+        for ord in 0..17usize {
+            assert!(
+                self.o_decide_decisions[ord] > 0,
+                "O.decide missing Decision ordinal {ord}"
+            );
+        }
+        for ord in 0..4usize {
+            assert!(
+                self.o_decide_scopes[ord] > 0,
+                "O.decide missing Scope ordinal {ord}"
+            );
+        }
+        assert!(self.o_decide_usable[0] > 0);
+        assert!(self.o_decide_usable[1] > 0);
+
+        for req_d in [
+            (
+                o_source_ord(OSource::Submit),
+                o_decision_ord(ODecision::Retry(1)),
+                o_scope_ord(OScope::Account),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_decision_ord(ODecision::Retry(1)),
+                o_scope_ord(OScope::AnswerJudgeEffects),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_decision_ord(ODecision::Queue),
+                o_scope_ord(OScope::Resource),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_decision_ord(ODecision::Queue),
+                o_scope_ord(OScope::Account),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_decision_ord(ODecision::PendingBound),
+                o_scope_ord(OScope::Resource),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_decision_ord(ODecision::Expire),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_decision_ord(ODecision::Conflict),
+                o_scope_ord(OScope::None),
+                false,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_decision_ord(ODecision::Mismatch),
+                o_scope_ord(OScope::None),
+                false,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_decision_ord(ODecision::Processed),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Bound),
+                o_decision_ord(ODecision::ProcessedUncertain),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_decision_ord(ODecision::Include),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_decision_ord(ODecision::Mined),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Submit),
+                o_decision_ord(ODecision::Reject),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Receipt),
+                o_decision_ord(ODecision::ReceiptFinal),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Receipt),
+                o_decision_ord(ODecision::ReceiptOpen),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Receipt),
+                o_decision_ord(ODecision::ReceiptRejected),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Registration),
+                o_decision_ord(ODecision::Registered),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+            (
+                o_source_ord(OSource::Registration),
+                o_decision_ord(ODecision::RegistrationRejected(0)),
+                o_scope_ord(OScope::None),
+                true,
+            ),
+        ] {
+            assert!(
+                self.o_decide_branches.contains(&req_d),
+                "O.decide missing branch key {req_d:?}"
+            );
+        }
+
+        assert!(
+            self.o_decide_witness_count >= 20,
+            "O.decide expected at least 20 canonical witnesses"
+        );
+        for w in 0..self.o_decide_witness_count {
+            for b1 in 0..12usize {
+                for b2 in (b1 + 1)..12usize {
+                    assert!(
+                        self.o_decide_pair_keys.contains(&(w, b1, b2)),
+                        "O.decide missing pairwise guard key ({w}, {b1}, {b2})"
+                    );
+                }
+            }
+        }
     }
 
     fn total(&self) -> usize {
         let init_sum: usize = self.l_init_steps.iter().sum();
         let mig_sum: usize = self.l_mig_steps.iter().sum();
         let adv_sum: usize = self.l_adv_steps.iter().sum();
+        let o_dec_sum: usize = self.o_decide_decisions.iter().sum();
         self.approve_ok_no_cmp
             + self.approve_ok_cmp
             + self.approve_err_spent_gt_approved
@@ -1266,6 +1987,19 @@ impl BranchCoverage {
             + init_sum
             + mig_sum
             + adv_sum
+            + self.o_min_none_none
+            + self.o_min_some_none
+            + self.o_min_none_some
+            + self.o_min_some_gt
+            + self.o_min_some_lt
+            + self.o_min_some_eq
+            + self.o_floor_zero
+            + self.o_floor_exact
+            + self.o_floor_sat_add
+            + self.o_floor_sat_extra
+            + self.o_pending_true
+            + self.o_pending_false
+            + o_dec_sum
     }
 }
 
@@ -2101,6 +2835,318 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         cov.record_l_adv(s, ares);
         let areq = json!([1, aid, "L.advance", [encode_state(s), encode_evidence(&e)]]).to_string();
         push(aid, areq, encode_step(ares));
+    }
+
+    let min_vals: [Option<u64>; 6] = [
+        None,
+        Some(0),
+        Some(1),
+        Some(5),
+        Some(u64::MAX - 1),
+        Some(u64::MAX),
+    ];
+    let mut om_seq = 0usize;
+    for a in min_vals {
+        for b in min_vals {
+            om_seq += 1;
+            let id = format!("o.min.{om_seq}");
+            let res = o_minimum(a, b);
+            cov.record_o_min(a, b);
+            let req =
+                json!([1, id, "O.minimum", [encode_opt_u64(a), encode_opt_u64(b)]]).to_string();
+            push(id, req, encode_opt_u64(res));
+        }
+    }
+
+    let floor_rec: [u64; 6] = [0, 1, 100, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+    let floor_del: [u64; 6] = [0, 1, 2, 20, u64::MAX - 1, u64::MAX];
+    let mut of_seq = 0usize;
+    for r in floor_rec {
+        for d in floor_del {
+            of_seq += 1;
+            let id = format!("o.floor.{of_seq}");
+            let res = o_registration_floor(r, d);
+            cov.record_o_floor(r, d);
+            let req = json!([
+                1,
+                id,
+                "O.registration_floor",
+                [encode_u64(r), encode_u64(d)]
+            ])
+            .to_string();
+            push(id, req, encode_u64(res));
+        }
+    }
+
+    let o_witnesses: [OFacts; 24] = [
+        OFacts {
+            source: OSource::Submit,
+            http: OHttp::H429,
+            status: OStatus::Refused,
+            header: Some(12),
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Submit,
+            http: OHttp::H429,
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Answer,
+            source: OSource::Submit,
+            http: OHttp::H503,
+            code: OCode::ExactHalt,
+            header: Some(45),
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Judge,
+            source: OSource::Submit,
+            http: OHttp::H503,
+            code: OCode::Closing,
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Submit,
+            http: OHttp::H202,
+            job: OBinding::NewSafe,
+            state: OState::Queued,
+            header: Some(3),
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Submit,
+            http: OHttp::H409,
+            job: OBinding::NewSafe,
+            code: OCode::DuplicateFlight,
+            has_error: true,
+            header: Some(8),
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Submit,
+            http: OHttp::H429,
+            job: OBinding::NewSafe,
+            code: OCode::DuplicateFlight,
+            has_error: true,
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Bound,
+            http: OHttp::H202,
+            job: OBinding::Exact,
+            state: OState::Running,
+            header: Some(4),
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Bound,
+            http: OHttp::H202,
+            job: OBinding::Absent,
+            state: OState::Processing,
+            header: Some(6),
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Bound,
+            http: OHttp::H409,
+            job: OBinding::Exact,
+            code: OCode::DuplicateFlight,
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Answer,
+            source: OSource::Submit,
+            http: OHttp::H200,
+            ok: OFlag::Yes,
+            tx: OTx::Answer,
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Judge,
+            source: OSource::Bound,
+            http: OHttp::H200,
+            state: OState::Done,
+            success: OFlag::Yes,
+            tx: OTx::Judge,
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Mine,
+            source: OSource::Submit,
+            http: OHttp::H200,
+            ok: OFlag::Yes,
+            attested: Some(2),
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Answer,
+            source: OSource::Submit,
+            http: OHttp::H409,
+            code: OCode::AnswerDuplicate,
+            has_error: true,
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Judge,
+            source: OSource::Bound,
+            http: OHttp::H403,
+            state: OState::Done,
+            code: OCode::JudgeDenied,
+            has_error: true,
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Answer,
+            source: OSource::Bound,
+            http: OHttp::H200,
+            state: OState::Done,
+            code: OCode::StaleSeed,
+            nonce: Some(9),
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Judge,
+            source: OSource::Bound,
+            http: OHttp::H400,
+            state: OState::Done,
+            code: OCode::SealedGrade,
+            nonce: Some(0),
+            ..base_o_facts()
+        },
+        OFacts {
+            lane: OLane::Answer,
+            source: OSource::Bound,
+            http: OHttp::H408,
+            state: OState::Expired,
+            status: OStatus::Expired,
+            code: OCode::Expired,
+            processed: OFlag::No,
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Receipt,
+            http: OHttp::H200,
+            tx: OTx::ExactReceipt,
+            status: OStatus::Included,
+            nonce: Some(5),
+            checkpoint: OFlag::Yes,
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Receipt,
+            http: OHttp::H200,
+            tx: OTx::ExactReceipt,
+            status: OStatus::Included,
+            nonce: Some(5),
+            window: OFlag::Yes,
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Receipt,
+            http: OHttp::H200,
+            tx: OTx::ExactReceipt,
+            status: OStatus::Rejected,
+            nonce: Some(5),
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Registration,
+            http: OHttp::H200,
+            ok: OFlag::Yes,
+            valid_credentials: true,
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Registration,
+            http: OHttp::H403,
+            ok: OFlag::No,
+            proof_fields: true,
+            header: Some(7),
+            ..base_o_facts()
+        },
+        OFacts {
+            source: OSource::Registration,
+            http: OHttp::H429,
+            ok: OFlag::No,
+            header: Some(5),
+            body: Some(30),
+            ..base_o_facts()
+        },
+    ];
+    cov.o_decide_witness_count = o_witnesses.len();
+    let mut od_seq = 0usize;
+    let mut op_seq = 0usize;
+    for (w_idx, w) in o_witnesses.iter().copied().enumerate() {
+        od_seq += 1;
+        let id = format!("o.dec.w.{od_seq}");
+        let res = o_decide(&w);
+        cov.record_o_decide(&w, res);
+        let req = json!([1, id, "O.decide", [encode_o_facts(&w)]]).to_string();
+        push(id, req, encode_o_result_facts(res));
+
+        op_seq += 1;
+        let pid = format!("o.pend.w.{op_seq}");
+        let pres = o_pending(&w);
+        cov.record_o_pending(&w, pres);
+        let preq = json!([1, pid, "O.pending", [encode_o_facts(&w)]]).to_string();
+        push(pid, preq, json!(pres));
+
+        for bit in 0..12usize {
+            let wf = flip_o_bool(w, bit);
+            od_seq += 1;
+            let fid = format!("o.dec.f.{od_seq}");
+            let fres = o_decide(&wf);
+            cov.record_o_decide(&wf, fres);
+            let freq = json!([1, fid, "O.decide", [encode_o_facts(&wf)]]).to_string();
+            push(fid, freq, encode_o_result_facts(fres));
+        }
+
+        for b1 in 0..12usize {
+            for b2 in (b1 + 1)..12usize {
+                let wf = flip_o_bool(flip_o_bool(w, b1), b2);
+                od_seq += 1;
+                let pair_id = format!("o.dec.pair.{od_seq}");
+                let pair_res = o_decide(&wf);
+                cov.record_o_decide(&wf, pair_res);
+                cov.o_decide_pair_keys.insert((w_idx, b1, b2));
+                let pair_req = json!([1, pair_id, "O.decide", [encode_o_facts(&wf)]]).to_string();
+                push(pair_id, pair_req, encode_o_result_facts(pair_res));
+            }
+        }
+    }
+
+    for extra_src in [OSource::Receipt, OSource::Registration] {
+        let f = OFacts {
+            source: extra_src,
+            http: OHttp::H202,
+            job: OBinding::NewSafe,
+            state: OState::Queued,
+            ..base_o_facts()
+        };
+        op_seq += 1;
+        let pid = format!("o.pend.nr.{op_seq}");
+        let pres = o_pending(&f);
+        cov.record_o_pending(&f, pres);
+        let preq = json!([1, pid, "O.pending", [encode_o_facts(&f)]]).to_string();
+        push(pid, preq, json!(pres));
+    }
+
+    for i in 0..4096usize {
+        let bias = (i % 3) != 0;
+        let f = rand_o_facts(&mut rng, bias);
+
+        let pid = format!("o.pend.r.{i}");
+        let pres = o_pending(&f);
+        cov.record_o_pending(&f, pres);
+        let preq = json!([1, pid, "O.pending", [encode_o_facts(&f)]]).to_string();
+        push(pid, preq, json!(pres));
+
+        let did = format!("o.dec.r.{i}");
+        let dres = o_decide(&f);
+        cov.record_o_decide(&f, dres);
+        let dreq = json!([1, did, "O.decide", [encode_o_facts(&f)]]).to_string();
+        push(did, dreq, encode_o_result_facts(dres));
     }
 
     cov.assert_complete();

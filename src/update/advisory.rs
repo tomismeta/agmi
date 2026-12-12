@@ -1006,14 +1006,8 @@ pub(crate) fn diagnostic_view(
 }
 
 async fn discover(context: &LocalUpdateContext) -> Result<Good> {
-    let client = Client::builder()
-        .user_agent("agmi-stable-update")
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(5))
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = crate::net::client(crate::net::ClientKind::Advisory)?;
+
     let publication = super::discover_publication(&client, true).await?;
     let published = &publication.published;
     let compatible = cfg!(all(target_os = "linux", target_arch = "x86_64"))

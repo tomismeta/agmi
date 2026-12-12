@@ -107,6 +107,20 @@ expected_theorems = [
     "Agmi.Lifecycle.fair_run_eventually_terminal",
     "Agmi.Lifecycle.switch_crash_leaves_unloaded_supported",
     "Agmi.Lifecycle.post_switch_unloaded_recovery_reachable",
+    "Agmi.Outcome.contradiction_no_replay",
+    "Agmi.Outcome.malformed_no_authority",
+    "Agmi.Outcome.mismatch_not_usable",
+    "Agmi.Outcome.queue_implies_pending",
+    "Agmi.Outcome.resource_scope_requires_bound_pending",
+    "Agmi.Outcome.expiry_only_bound_undisputed",
+    "Agmi.Outcome.dispute_survives_clean_expiry",
+    "Agmi.Outcome.failure_not_receipt_final",
+    "Agmi.Outcome.processed_requires_nonce",
+    "Agmi.Outcome.unknown_registration_no_retry",
+    "Agmi.Outcome.minimum_dominates_both",
+    "Agmi.Outcome.registration_floor_saturates",
+    "Agmi.Outcome.clean_refusal_reachable",
+    "Agmi.Outcome.canonical_expiry_reachable",
 ]
 check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected_theorems])
 proc = subprocess.run(
@@ -142,7 +156,10 @@ fi
 
 if [[ -n "$PRIOR_BIN" ]]; then
   echo "==> cargo build --locked --bin agmi"
-  cargo +1.96.0 build --locked --bin agmi
+cargo +1.96.0 build --locked --bin agmi
+
+echo "==> python3 -B tests/transport_fixture.py"
+python3 -B tests/transport_fixture.py --binary "$CARGO_TARGET_DIR/debug/agmi"
   CAND_BIN="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/agmi"
   CAND_SHA256="$(python3 -B -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$CAND_BIN")"
   DRILL_ARGS=(--prior "$PRIOR_BIN" --candidate "$CAND_BIN" --candidate-sha256 "$CAND_SHA256")

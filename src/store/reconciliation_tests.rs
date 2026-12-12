@@ -85,7 +85,7 @@ fn inspection_reports_only_recorded_binding_checks_not_reservations_or_cancellat
             if completed {
                 assert!(
                     store
-                        .finish_reconciliation_read(&key, (7, 1), Some(404), None, true, &[])
+                        .finish_reconciliation_read(&key, (7, 1), Some(404), None, true, false, &[])
                         .unwrap()
                 );
                 let checked = inspect();
@@ -1020,14 +1020,22 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
     claim(1, at);
     assert!(
         store
-            .finish_reconciliation_read(&key, (7, 1), Some(404), Some("not_found"), true, &[])
+            .finish_reconciliation_read(
+                &key,
+                (7, 1),
+                Some(404),
+                Some("not_found"),
+                true,
+                false,
+                &[],
+            )
             .unwrap()
     );
     assert_eq!(count(), 1);
     claim(2, at + 1);
     assert!(
         !store
-            .finish_reconciliation_read(&key, (7, 1), Some(202), None, true, &[])
+            .finish_reconciliation_read(&key, (7, 1), Some(202), None, true, true, &[])
             .unwrap()
     );
     assert!(!store.cancel_reconciliation_read(&key, 7, 1).unwrap());
@@ -1040,13 +1048,13 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
     );
     assert!(
         store
-            .finish_reconciliation_read(&key, (7, 2), Some(404), None, true, &[])
+            .finish_reconciliation_read(&key, (7, 2), Some(404), None, true, false, &[])
             .unwrap()
     );
     assert_eq!(count(), 2);
     assert!(
         !store
-            .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, &[])
+            .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, true, &[])
             .unwrap()
     );
     assert_eq!(count(), 2);
@@ -1057,14 +1065,23 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
         (6, None, false, Some("transport")),
     ] {
         claim(sequence, at + sequence as i64);
+        let usable = complete && status == Some(202) && category.is_none();
         store
-            .finish_reconciliation_read(&key, (7, sequence), status, category, complete, &[])
+            .finish_reconciliation_read(
+                &key,
+                (7, sequence),
+                status,
+                category,
+                complete,
+                usable,
+                &[],
+            )
             .unwrap();
         assert_eq!(count(), 0);
     }
     claim(7, at + 7);
     store
-        .finish_reconciliation_read(&key, (7, 7), Some(404), None, true, &[])
+        .finish_reconciliation_read(&key, (7, 7), Some(404), None, true, false, &[])
         .unwrap();
     claim(8, at + 8);
     store.cancel_reconciliation_read(&key, 7, 8).unwrap();
@@ -1073,7 +1090,7 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
     store.set_authority_epoch(8).unwrap();
     assert!(
         !store
-            .finish_reconciliation_read(&key, (7, 9), Some(404), None, true, &[])
+            .finish_reconciliation_read(&key, (7, 9), Some(404), None, true, false, &[])
             .unwrap()
     );
     assert!(!store.cancel_reconciliation_read(&key, 7, 9).unwrap());
@@ -1162,6 +1179,7 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
                     Some(401),
                     Some("unauthorized"),
                     true,
+                    false,
                     &[],
                 )
                 .unwrap()
@@ -1179,13 +1197,13 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
         );
         assert!(
             store
-                .finish_reconciliation_read(&key, (7, 2), Some(404), None, true, &[])
+                .finish_reconciliation_read(&key, (7, 2), Some(404), None, true, false, &[])
                 .unwrap()
         );
         let completed = evidence();
         assert!(
             !store
-                .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, &[])
+                .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, true, &[])
                 .unwrap()
         );
         assert!(!store.cancel_reconciliation_read(&key, 7, 2).unwrap());
@@ -1206,6 +1224,7 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
                     Some(401),
                     Some("unauthorized"),
                     true,
+                    false,
                     &[],
                 )
                 .unwrap()
@@ -1245,7 +1264,7 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
         assert!(!store.cancel_reconciliation_read(&key, 8, 4).unwrap());
         assert!(
             !store
-                .finish_reconciliation_read(&key, (7, 3), Some(401), None, true, &[])
+                .finish_reconciliation_read(&key, (7, 3), Some(401), None, true, false, &[])
                 .unwrap()
         );
         assert!(in_flight());
@@ -1262,6 +1281,7 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
                     Some(408),
                     Some(BOUND_JOB_EXPIRY_CONFLICT),
                     true,
+                    false,
                     &[],
                 )
                 .unwrap()
@@ -1519,7 +1539,7 @@ fn rebound_and_restarted_observers_cannot_inherit_missing_continuity() {
     );
     assert!(
         !store
-            .finish_reconciliation_read(&old, (1, 1), Some(404), None, true, &[])
+            .finish_reconciliation_read(&old, (1, 1), Some(404), None, true, false, &[])
             .unwrap()
     );
     assert_eq!(
@@ -1531,7 +1551,7 @@ fn rebound_and_restarted_observers_cannot_inherit_missing_continuity() {
         Some(2)
     );
     store
-        .finish_reconciliation_read(&new, (1, 2), Some(404), None, true, &[])
+        .finish_reconciliation_read(&new, (1, 2), Some(404), None, true, false, &[])
         .unwrap();
     let mut p = store.reconciliation_provenance(1, 2).unwrap().unwrap();
     p.bound_since = Some(at - 2 * 86_400);
@@ -1559,7 +1579,7 @@ fn rebound_and_restarted_observers_cannot_inherit_missing_continuity() {
     );
     assert_eq!(p.consecutive_404, 0);
     store
-        .finish_reconciliation_read(&new, (2, 3), Some(404), None, true, &[])
+        .finish_reconciliation_read(&new, (2, 3), Some(404), None, true, false, &[])
         .unwrap();
     assert_eq!(
         store
@@ -2180,10 +2200,17 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         )
         .unwrap();
 
-    // A transient 502 must preserve consecutive_404 = 2 AND keep the decay floor active.
     assert!(
         store
-            .finish_reconciliation_read(&key, (1, 10), Some(502), Some("server_error"), true, &[])
+            .finish_reconciliation_read(
+                &key,
+                (1, 10),
+                Some(502),
+                Some("server_error"),
+                true,
+                false,
+                &[],
+            )
             .unwrap()
     );
     let check_at = now().max(at);
@@ -2212,7 +2239,7 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .unwrap();
     assert!(
         store
-            .finish_reconciliation_read(&key, (1, 105), None, Some("timeout"), false, &[])
+            .finish_reconciliation_read(&key, (1, 105), None, Some("timeout"), false, false, &[])
             .unwrap()
     );
     let check_at = now().max(check_at);
@@ -2241,7 +2268,15 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .unwrap();
     assert!(
         store
-            .finish_reconciliation_read(&key, (1, 11), Some(404), Some("not_found"), true, &[])
+            .finish_reconciliation_read(
+                &key,
+                (1, 11),
+                Some(404),
+                Some("not_found"),
+                true,
+                false,
+                &[],
+            )
             .unwrap()
     );
     let after_404 = store.reconciliation_provenance(1, 1).unwrap().unwrap();
@@ -2294,7 +2329,7 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .unwrap();
     assert!(
         store
-            .finish_reconciliation_read(&key, (1, 12), Some(200), None, true, &[])
+            .finish_reconciliation_read(&key, (1, 12), Some(200), None, true, true, &[])
             .unwrap()
     );
     assert_eq!(
@@ -2570,9 +2605,10 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
                 params![at - 10, status.map(i64::from), cat],
             )
             .unwrap();
+        let usable = complete && status.is_some_and(|code| (200..300).contains(&code));
         assert!(
             store
-                .finish_reconciliation_read(&key, (1, seq), status, cat, complete, &[])
+                .finish_reconciliation_read(&key, (1, seq), status, cat, complete, usable, &[])
                 .unwrap()
         );
     };
@@ -2889,4 +2925,345 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
         selected_when_blocked.iter().any(|(id, _)| *id == 1),
         "lane-blocking op must never be starved by 14d+ retirement"
     );
+}
+
+#[test]
+fn slash_origin_restrictions_respected_across_lookup_cache_batch_projection_and_cleanup() {
+    let (_dir, config, mut store) = fixture();
+    let authority = format!("{}\n{}", config.network.chain, config.network.address);
+    let bare = canonical_origin_for_config(&config).unwrap();
+    let (_, slash) = origin_lookup_keys(&bare);
+    let at = now();
+    let active_bare = at + 300;
+    let active_slash = at + 900;
+    let resource_slash = at + 700;
+    let assignment_slash = at + 600;
+    let expired_slash = at - 100_000;
+
+    let key = seed(&store, LaneId::Judge, 1, false);
+    let assignment_key = ReadKey::Assignment {
+        assignment_id: "asgn-1".into(),
+    };
+    assert!(store.ensure_read_row(&assignment_key).unwrap());
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,created_at,updated_at,binding_revision)
+             VALUES (2,'judge','asgn-1','prepared','{}',0,'test',0,0,1)",
+            [],
+        )
+        .unwrap();
+
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',?3,10,'r-bare','challenge',1,1)",
+            params![authority, bare, active_bare],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','retained_legacy_floor',?3,0,'challenge','challenge',1,1)",
+            params![authority, slash, active_slash],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'resource','job:job-1','server_retry_after',?3,20,'r-job','job',1,0)",
+            params![authority, slash, resource_slash],
+        )
+        .unwrap();
+    let public_prefix = serde_json::to_value(Endpoint::ExplorerTx)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'resource',?3,'server_retry_after',?4,25,'r-asgn','explorer_tx',1,0)",
+            params![
+                authority,
+                slash,
+                format!("{public_prefix}:asgn-1"),
+                assignment_slash
+            ],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',?3,30,'r-double','challenge',1,1)",
+            params![authority, format!("{bare}//"), at + 5_000],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',?3,30,'r-path','challenge',1,1)",
+            params![authority, format!("{bare}/v1"), at + 6_000],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'legacy_account_effect','*','retained_legacy_floor',?3,0,'old','old',0,1)",
+            params![authority, slash, expired_slash],
+        )
+        .unwrap();
+
+    let (floor, basis, scope) =
+        Store::request_floor_in(&store.db, &config, Endpoint::Job, Some("job-1")).unwrap();
+    assert_eq!(floor, active_slash);
+    assert_eq!(basis, Some("retained_legacy_floor"));
+    assert_eq!(scope.as_deref(), Some("account_authenticated"));
+
+    let cache = ReadRestrictionCache::load_for_targets(
+        &store.db,
+        &config,
+        &[ReadRestrictionCache::target_key(Endpoint::Job, "job-1").unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        cache.floor(Endpoint::Job, Some("job-1")).unwrap(),
+        (active_slash, Some("retained_legacy_floor"))
+    );
+
+    assert!(store.ensure_read_row(&key).unwrap());
+    let server_not_before: i64 = store
+        .db
+        .query_row(
+            "SELECT server_not_before FROM read_state WHERE operation_id=1 AND purpose='job' AND retired=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(server_not_before, resource_slash);
+
+    let mut pass = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_batch(&config, LaneId::Judge, &mut pass)
+            .unwrap()
+            .is_empty()
+    );
+
+    let proj = store.reads_projection().unwrap();
+    let reads = proj["reads"].as_array().unwrap();
+    let job_row = reads
+        .iter()
+        .find(|row| row["operation_id"] == 1)
+        .expect("job row");
+    assert_eq!(job_row["shared_not_before"], active_slash);
+    assert_eq!(job_row["shared_server_not_before"], active_bare);
+    assert_eq!(job_row["shared_retained_not_before"], active_slash);
+    let assignment_row = reads
+        .iter()
+        .find(|row| row["purpose"] == "assignment" && row["resource"] == "asgn-1")
+        .expect("assignment row");
+    assert_eq!(assignment_row["next_at"], assignment_slash);
+
+    store.prune_retained_observation_tables(at).unwrap();
+    let remaining_expired: i64 = store
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM request_restrictions WHERE scope='legacy_account_effect'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_expired, 0);
+    let remaining_active_slash: i64 = store
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM request_restrictions WHERE origin=?1 AND scope='account_authenticated'",
+            [&slash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_active_slash, 1);
+
+    store
+        .db
+        .execute(
+            "DELETE FROM request_restrictions WHERE scope='account_authenticated'",
+            [],
+        )
+        .unwrap();
+    let cache_resource = ReadRestrictionCache::load_for_targets(
+        &store.db,
+        &config,
+        &[ReadRestrictionCache::target_key(Endpoint::Job, "job-1").unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        cache_resource.floor(Endpoint::Job, Some("job-1")).unwrap(),
+        (resource_slash, Some("server_retry_after"))
+    );
+    let mut pass2 = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_batch(&config, LaneId::Judge, &mut pass2)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn unusable_reconciliation_2xx_preserves_clocks_failures_and_ingests_restrictions() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"job_id":"wrong-job","state":"done"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRetry-After: 450\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cred = dir.path().join("key");
+    crate::admin::persist(&cred, b"pk_test_unusable_key\n").unwrap();
+    let mut config = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    config.network.base_url = format!("http://{addr}");
+    config.network.credential_file = cred;
+    config.capabilities.judge.schedule.retry_seconds = 10;
+    config.capabilities.judge.schedule.backoff_max_seconds = 50;
+    config.capabilities.judge.schedule.jitter_seconds = 0;
+    let store = Store::open(&config).unwrap();
+    let key = seed(&store, LaneId::Judge, 1, false);
+    store.set_authority_epoch(7).unwrap();
+    let at = now();
+    let (database_id, _) = store.database_identity().unwrap();
+
+    assert!(
+        store
+            .reconciliation_claim_at_stamped(&config, LaneId::Judge, &key, at, None, Some((7, 1)))
+            .unwrap()
+    );
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET failures=3, last_http_success_at=100, last_success_at=100 WHERE operation_id=1 AND purpose='job'",
+            [],
+        )
+        .unwrap();
+
+    let protocol = crate::protocol::Protocol::new(&config).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hosted = rt
+        .block_on(protocol.get(
+            Endpoint::Job,
+            Some("job-1"),
+            crate::protocol::ReadDeadline::seconds(5).unwrap(),
+            crate::protocol::RequestMeta {
+                request_id: "req-unusable-200".into(),
+                database_id,
+                authority_epoch: 7,
+                owner: Some(LaneId::Judge),
+                operation_id: Some("1".into()),
+                read_key: Some("job:1:1".into()),
+                binding_revision: Some(1),
+                dispatch_sequence: None,
+            },
+        ))
+        .unwrap();
+    server.join().unwrap();
+    let restrictions = hosted.restrictions();
+    assert_eq!(restrictions.len(), 1);
+    let floor_deadline = restrictions[0].not_before();
+    assert!(floor_deadline >= at + 450);
+
+    assert!(
+        store
+            .finish_reconciliation_read(
+                &key,
+                (7, 1),
+                Some(200),
+                Some("unusable_response"),
+                true,
+                false,
+                &restrictions,
+            )
+            .unwrap()
+    );
+
+    let (status, category, failures, http_ok, ok_at): (
+        Option<u16>,
+        Option<String>,
+        u32,
+        Option<i64>,
+        Option<i64>,
+    ) = store
+        .db
+        .query_row(
+            "SELECT status, failure_category, failures, last_http_success_at, last_success_at
+             FROM read_state WHERE operation_id=1 AND purpose='job' AND retired=0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(status, Some(200));
+    assert_eq!(category.as_deref(), Some("unusable_response"));
+    assert_eq!(failures, 3);
+    assert_eq!(http_ok, Some(100));
+    assert_eq!(ok_at, Some(100));
+    assert_eq!(
+        store
+            .request_not_before(&config, Endpoint::Job, Some("job-1"))
+            .unwrap(),
+        floor_deadline
+    );
+    let op = store.operation(1).unwrap().unwrap();
+    assert_eq!(op.job_id.as_deref(), Some("job-1"));
+    assert_eq!(op.persisted_binding_revision.get(), 1);
+
+    assert!(
+        store
+            .reconciliation_claim_at_stamped(
+                &config,
+                LaneId::Judge,
+                &key,
+                floor_deadline + 100,
+                None,
+                Some((7, 2)),
+            )
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, true, &[])
+            .unwrap()
+    );
+    let updated_http_ok: Option<i64> = store
+        .db
+        .query_row(
+            "SELECT last_http_success_at FROM read_state WHERE operation_id=1 AND purpose='job' AND retired=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(updated_http_ok.is_some_and(|ts| ts >= at && ts > 100));
 }

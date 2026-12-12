@@ -901,4 +901,71 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn accounting_floor_respects_max_of_bare_and_exact_trailing_slash_only() {
+        let (db, config) = fixture();
+        let authority = format!("{}\n{}", config.network.chain, config.network.address);
+        let bare = canonical_origin_for_config(&config).unwrap();
+        let (_, slash) = origin_lookup_keys(&bare);
+
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'legacy_account_effect','*','retained_legacy_floor',500,0,'legacy','legacy',0,1)",
+            params![authority, slash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',400,100,'r1','answer',1,1)",
+            params![authority, bare],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',900,100,'r2','answer',1,1)",
+            params![authority, format!("{bare}//")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',950,100,'r3','answer',1,1)",
+            params![authority, format!("{bare}/api")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',990,100,'r4','answer',1,1)",
+            params![format!("other-chain\n{}", config.network.address), slash],
+        )
+        .unwrap();
+
+        let answer =
+            uncertainty_accounting(&db, &config, LaneId::Answer, None, None, false).unwrap();
+        assert_eq!(answer.retry_not_before, 500);
+        assert_eq!(answer.restriction_basis, Some("retained_legacy_floor"));
+        assert_eq!(
+            answer.restriction_scope.as_deref(),
+            Some("legacy_account_effect")
+        );
+
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES(?1,?2,'answer_judge_effects','*','server_retry_after',650,200,'r5','answer',0,1)",
+            params![authority, bare],
+        )
+        .unwrap();
+        let answer_after =
+            uncertainty_accounting(&db, &config, LaneId::Answer, None, None, false).unwrap();
+        assert_eq!(answer_after.retry_not_before, 650);
+        assert_eq!(answer_after.restriction_basis, Some("server_retry_after"));
+        assert_eq!(
+            answer_after.restriction_scope.as_deref(),
+            Some("answer_judge_effects")
+        );
+
+        let mine = uncertainty_accounting(&db, &config, LaneId::Mine, None, None, false).unwrap();
+        assert_eq!(mine.retry_not_before, 500);
+        assert_eq!(mine.restriction_basis, Some("retained_legacy_floor"));
+    }
 }

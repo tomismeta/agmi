@@ -461,15 +461,18 @@ fn interrupted_adoption_binding_keeps_same_id_and_conflicts_never_overwrite() {
         },
     )
     .unwrap();
+    let pre_conflict_marker = marker(&fixture.config).unwrap();
     crate::admin::persist(&fixture.path, b"operator edit").unwrap();
     assert!(resume(&fixture.path, &fixture.config.state_dir, token).is_err());
     assert_eq!(bytes(&fixture.path).unwrap(), b"operator edit");
-    assert_eq!(marker(&fixture.config).unwrap(), WRITER_MARKER);
+    assert_eq!(marker(&fixture.config).unwrap(), pre_conflict_marker);
     assert!(ensure_no_pending(&fixture.config).is_err());
     fs::remove_file(&fixture.path).unwrap();
     assert!(resume(&fixture.path, &fixture.config.state_dir, token).is_err());
+    assert_eq!(marker(&fixture.config).unwrap(), pre_conflict_marker);
     crate::admin::persist(&fixture.path, &fixture.source).unwrap();
     resume(&fixture.path, &fixture.config.state_dir, token).unwrap();
+    assert_eq!(marker(&fixture.config).unwrap(), WRITER_MARKER);
     assert!(
         read_binding(&fixture.config)
             .unwrap()
@@ -569,10 +572,15 @@ fn missing_binding_after_stable_marker_is_not_interrupted_initial_adoption() {
     let preview = fixture.preview();
     let token = preview["token"].as_str().unwrap();
     fixture.stage(&preview);
+    let pre_conflict_marker = marker(&fixture.config).unwrap();
     crate::admin::persist(&fixture.path, b"conflicting edit").unwrap();
     assert!(resume(&fixture.path, &fixture.config.state_dir, token).is_err());
+    assert_eq!(marker(&fixture.config).unwrap(), pre_conflict_marker);
+    let writer_path = lock_path(&fixture.config, "writer").unwrap();
+    let mut writer = lane_control::opened_file(&writer_path, true, false).unwrap();
+    AccountLock::mark_writer(&mut writer, &writer_path).unwrap();
     assert_eq!(marker(&fixture.config).unwrap(), WRITER_MARKER);
-    fs::remove_file(lock_path(&fixture.config, "binding").unwrap()).unwrap();
+    assert!(!lock_path(&fixture.config, "binding").unwrap().exists());
     crate::admin::persist(&fixture.path, &fixture.source).unwrap();
     assert!(resume(&fixture.path, &fixture.config.state_dir, token).is_err());
     assert!(!lock_path(&fixture.config, "binding").unwrap().exists());
@@ -3170,4 +3178,377 @@ fn unchanged_unmarked_current_format_short_circuits_without_growing_seals() {
 
     fs::remove_file(lock_path(&fixture.config, "binding").unwrap()).unwrap();
     assert!(preview(&fixture.path, &json!({})).is_err());
+}
+
+#[test]
+fn fresh_conversion_writes_canonical_bare_origin_without_trailing_slash() {
+    let fixture = Fixture::new(Some(2));
+    {
+        let db = open_existing(&fixture.config.state_dir, true)
+            .unwrap()
+            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE read_observations(
+                scope TEXT PRIMARY KEY, started_at INTEGER, finished_at INTEGER,
+                last_http_success_at INTEGER, last_success_at INTEGER, last_failure_at INTEGER,
+                failure_category TEXT, status INTEGER, local_next_at INTEGER NOT NULL DEFAULT 0,
+                server_not_before INTEGER NOT NULL DEFAULT 0, retained_conservative_floor INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO read_observations(scope, server_not_before) VALUES ('challenge', 2200);
+            INSERT INTO read_observations(scope, server_not_before) VALUES ('job', 3400);",
+        )
+        .unwrap();
+    }
+    let proposal = fixture.preview();
+    let token = proposal["token"].as_str().unwrap();
+    apply(&fixture.path, &proposal["request"], token, Some(token)).unwrap();
+
+    let bare = canonical_origin_for_config(&fixture.config).unwrap();
+    let (_, slash) = origin_lookup_keys(&bare);
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    let rows: Vec<(String, String, i64, String)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT origin, scope, not_before, source FROM request_restrictions ORDER BY scope, origin",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|(origin, _, _, _)| origin == &bare));
+    assert!(rows.iter().all(|(origin, _, _, _)| origin != &slash));
+    assert!(rows.iter().any(|(_, scope, floor, source)| {
+        scope == "account_authenticated" && *floor == 3400 && source == "job"
+    }));
+    assert!(
+        rows.iter()
+            .any(|(_, scope, floor, _)| scope == "legacy_account_effect" && *floor == 1200)
+    );
+}
+
+#[test]
+fn preexisting_slash_seal_validates_original_bytes_and_materializes_bare_on_complete() {
+    let fixture = Fixture::new(Some(2));
+    {
+        let db = open_existing(&fixture.config.state_dir, true)
+            .unwrap()
+            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE read_observations(
+                scope TEXT PRIMARY KEY, started_at INTEGER, finished_at INTEGER,
+                last_http_success_at INTEGER, last_success_at INTEGER, last_failure_at INTEGER,
+                failure_category TEXT, status INTEGER, local_next_at INTEGER NOT NULL DEFAULT 0,
+                server_not_before INTEGER NOT NULL DEFAULT 0, retained_conservative_floor INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO read_observations(scope, server_not_before) VALUES ('challenge', 4500);",
+        )
+        .unwrap();
+    }
+    let proposal = fixture.preview();
+    let token = proposal["token"].as_str().unwrap();
+    fixture.stage(&proposal);
+
+    let bare = canonical_origin_for_config(&fixture.config).unwrap();
+    let (_, slash) = origin_lookup_keys(&bare);
+    let authority = format!(
+        "{}\n{}",
+        fixture.config.network.chain, fixture.config.network.address
+    );
+
+    let (original_sealed_raw, original_evidence_rows): (String, i64) = {
+        let db = open_existing(&fixture.config.state_dir, true)
+            .unwrap()
+            .unwrap();
+        db.execute(
+            "UPDATE request_restrictions SET origin=?1 WHERE authority=?2 AND origin=?3",
+            params![slash, authority, bare],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',5100,120,'req-slash','job',1,1,90,'slash-policy')",
+            params![authority, slash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+             VALUES(?1,?2,'account_authenticated','*','server_retry_after',4800,110,'req-bare-lower','challenge',1,1,60,'bare-lower')",
+            params![authority, bare],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+             VALUES(?1,?2,'answer_judge_effects','*','server_retry_after',6000,130,'req-bare-higher','answer',0,1,120,'bare-higher')",
+            params![authority, bare],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+             VALUES(?1,?2,'answer_judge_effects','*','server_retry_after',5500,125,'req-slash-lower','answer',0,1,100,'slash-lower')",
+            params![authority, slash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+             VALUES(?1,?2,'account_authenticated','*','retained_legacy_floor',9999,0,'other','other',1,1,NULL,'other')",
+            params![format!("other-chain\n{}", fixture.config.network.address), slash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+             VALUES(?1,?2,'account_authenticated','*','retained_legacy_floor',8888,0,'dbl','dbl',1,1,NULL,'dbl')",
+            params![authority, format!("{bare}//")],
+        )
+        .unwrap();
+
+        let slash_digest = evidence_digest(&db).unwrap();
+        let (_, _, raw) = seals::raw_record(&db, Some(token)).unwrap();
+        let mut sealed_json: Value = serde_json::from_str(&raw).unwrap();
+        sealed_json["post_evidence_digest"] = json!(slash_digest);
+        let updated_raw = serde_json::to_string(&sealed_json).unwrap();
+        db.execute(
+            "UPDATE capability_migration SET sealed=?1 WHERE singleton=1 AND token=?2",
+            params![updated_raw, token],
+        )
+        .unwrap();
+        let evidence_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM capability_migration_evidence",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (updated_raw, evidence_rows)
+    };
+
+    {
+        let db = open_existing(&fixture.config.state_dir, false)
+            .unwrap()
+            .unwrap();
+        assert!(ensure_complete(&db).is_err());
+        let bare_retained_before: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM request_restrictions WHERE authority=?1 AND origin=?2 AND basis='retained_legacy_floor'",
+                params![authority, bare],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bare_retained_before, 0);
+    }
+
+    let resumed = resume(&fixture.path, &fixture.config.state_dir, token).unwrap();
+    assert_eq!(resumed["phase"], "complete");
+
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    ensure_complete(&db).unwrap();
+    let (phase_after, _, raw_after) = seals::raw_record(&db, Some(token)).unwrap();
+    assert_eq!(phase_after, "complete");
+    assert_eq!(raw_after, original_sealed_raw);
+    let evidence_rows_after: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM capability_migration_evidence",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(evidence_rows_after, original_evidence_rows);
+
+    let prior_bare_retained_account: (i64, String) = db
+        .query_row(
+            "SELECT not_before, source FROM request_restrictions
+             WHERE authority=?1 AND origin=?2 AND scope='account_authenticated' AND target='*' AND basis='retained_legacy_floor'",
+            params![authority, bare],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(prior_bare_retained_account, (4500, "challenge".into()));
+
+    let prior_bare_server_account: (i64, i64, String, String, Option<i64>, Option<String>) = db
+        .query_row(
+            "SELECT not_before, observed_at, request_id, source, server_minimum_seconds, policy
+             FROM request_restrictions
+             WHERE authority=?1 AND origin=?2 AND scope='account_authenticated' AND target='*' AND basis='server_retry_after'",
+            params![authority, bare],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prior_bare_server_account,
+        (
+            5100,
+            120,
+            "req-slash".into(),
+            "job".into(),
+            Some(90),
+            Some("slash-policy".into())
+        )
+    );
+
+    let prior_bare_higher: (i64, String, Option<String>) = db
+        .query_row(
+            "SELECT not_before, request_id, policy FROM request_restrictions
+             WHERE authority=?1 AND origin=?2 AND scope='answer_judge_effects' AND target='*' AND basis='server_retry_after'",
+            params![authority, bare],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        prior_bare_higher,
+        (6000, "req-bare-higher".into(), Some("bare-higher".into()))
+    );
+
+    let prior_bare_legacy_effect: i64 = db
+        .query_row(
+            "SELECT not_before FROM request_restrictions
+             WHERE authority=?1 AND origin=?2 AND scope='legacy_account_effect' AND target='*' AND basis='retained_legacy_floor'",
+            params![authority, bare],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(prior_bare_legacy_effect, 1200);
+
+    let slash_preserved: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM request_restrictions WHERE authority=?1 AND origin=?2",
+            params![authority, slash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(slash_preserved, 4);
+
+    let unrelated_bare_copied: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM request_restrictions WHERE authority=?1 AND origin=?2",
+            params![
+                format!("other-chain\n{}", fixture.config.network.address),
+                bare
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unrelated_bare_copied, 0);
+}
+
+#[test]
+fn writer_open_materializes_bare_origin_restrictions_from_slash_key_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    config.network.address = format!("poa1{}", "2".repeat(32));
+    config.network.chain = format!(
+        "open-mat-{}",
+        &digest(dir.path().as_os_str().as_encoded_bytes())[..24]
+    );
+    config.network.credential_file = dir.path().join("key");
+    crate::admin::persist(&config.network.credential_file, b"pk_test_key\n").unwrap();
+
+    let authority = format!("{}\n{}", config.network.chain, config.network.address);
+    let bare = canonical_origin_for_config(&config).unwrap();
+    let (_, slash) = origin_lookup_keys(&bare);
+
+    {
+        let (_lock, store) = AccountLock::acquire_with_migration(&config, false).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+                 VALUES(?1,?2,'account_authenticated','*','retained_legacy_floor',7700,0,'challenge','challenge',1,1,NULL,'legacy')",
+                params![authority, slash],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+                 VALUES(?1,?2,'account_authenticated','*','retained_legacy_floor',9900,0,'other','other',1,1,NULL,'other')",
+                params![format!("foreign\n{}", config.network.address), slash],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class,server_minimum_seconds,policy)
+                 VALUES(?1,?2,'account_authenticated','*','retained_legacy_floor',8800,0,'dbl','dbl',1,1,NULL,'dbl')",
+                params![authority, format!("{bare}//")],
+            )
+            .unwrap();
+    }
+
+    {
+        let ro = Store::read_only(&config).unwrap().unwrap();
+        let bare_before: i64 = ro
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM request_restrictions WHERE authority=?1 AND origin=?2",
+                params![authority, bare],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bare_before, 0);
+        assert!(has_unmaterialized_slash_origin_restrictions(&ro.db, &config).unwrap());
+    }
+
+    {
+        let (_lock, store) = AccountLock::acquire_with_migration(&config, false).unwrap();
+        let materialized: (i64, String, String, Option<String>) = store
+            .db
+            .query_row(
+                "SELECT not_before, request_id, source, policy FROM request_restrictions
+                 WHERE authority=?1 AND origin=?2 AND scope='account_authenticated' AND target='*' AND basis='retained_legacy_floor'",
+                params![authority, bare],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            materialized,
+            (
+                7700,
+                "challenge".into(),
+                "challenge".into(),
+                Some("legacy".into())
+            )
+        );
+        assert!(!has_unmaterialized_slash_origin_restrictions(&store.db, &config).unwrap());
+        let slash_count: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM request_restrictions WHERE authority=?1 AND origin=?2",
+                params![authority, slash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(slash_count, 1);
+        let foreign_bare: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM request_restrictions WHERE authority=?1 AND origin=?2",
+                params![format!("foreign\n{}", config.network.address), bare],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(foreign_bare, 0);
+    }
+
+    {
+        let (_lock, store) = AccountLock::acquire_with_migration(&config, false).unwrap();
+        assert!(!has_unmaterialized_slash_origin_restrictions(&store.db, &config).unwrap());
+    }
 }
