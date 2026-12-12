@@ -406,7 +406,8 @@ struct BranchCoverage {
     l_mig_branches: HashSet<MigrationBranchKey>,
     l_adv_steps: [usize; 20],
     l_adv_branches: HashSet<AdvanceBranchKey>,
-    l_adv_pairwise_flips: usize,
+    l_adv_pair_keys: HashSet<(usize, usize, usize)>,
+    l_adv_witness_count: usize,
 }
 
 impl BranchCoverage {
@@ -430,7 +431,8 @@ impl BranchCoverage {
             l_mig_branches: HashSet::new(),
             l_adv_steps: [0; 20],
             l_adv_branches: HashSet::new(),
-            l_adv_pairwise_flips: 0,
+            l_adv_pair_keys: HashSet::new(),
+            l_adv_witness_count: 0,
         }
     }
 
@@ -1231,7 +1233,20 @@ impl BranchCoverage {
                 "L.advance missing Step ordinal {ord}"
             );
         }
-        assert!(self.l_adv_pairwise_flips >= 5_000);
+        assert!(
+            self.l_adv_witness_count >= 25,
+            "L.advance expected at least 25 canonical witnesses"
+        );
+        for w in 0..self.l_adv_witness_count {
+            for b1 in 0..21usize {
+                for b2 in (b1 + 1)..21usize {
+                    assert!(
+                        self.l_adv_pair_keys.contains(&(w, b1, b2)),
+                        "L.advance missing pairwise guard key ({w}, {b1}, {b2})"
+                    );
+                }
+            }
+        }
     }
 
     fn total(&self) -> usize {
@@ -1926,7 +1941,8 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     ];
 
     let mut la_seq = 0usize;
-    for (s, e) in canonical_adv {
+    cov.l_adv_witness_count = canonical_adv.len();
+    for (w_idx, (s, e)) in canonical_adv.into_iter().enumerate() {
         la_seq += 1;
         let id = format!("l.adv.w.{la_seq}");
         let res = advance(s, &e);
@@ -1952,7 +1968,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                 let pid = format!("l.adv.pair.{la_seq}");
                 let pres = advance(s, &ef);
                 cov.record_l_adv(s, pres);
-                cov.l_adv_pairwise_flips += 1;
+                cov.l_adv_pair_keys.insert((w_idx, b1, b2));
                 let preq = json!([1, pid, "L.advance", [encode_state(s), encode_evidence(&ef)]])
                     .to_string();
                 push(pid, preq, encode_step(pres));

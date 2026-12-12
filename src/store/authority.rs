@@ -826,6 +826,14 @@ impl AccountLock {
     pub(crate) fn acquire_existing_nonmutating(
         config: &Config,
     ) -> Result<(Self, AccountAdmissionGuard, Store)> {
+        Self::acquire_existing_with_precheck(config, None, |_| Ok(()))
+    }
+
+    pub(crate) fn acquire_existing_with_precheck(
+        config: &Config,
+        mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+        precheck: impl FnOnce(&Store) -> Result<()>,
+    ) -> Result<(Self, AccountAdmissionGuard, Store)> {
         migration::ensure_no_pending(config)?;
         let gate = AccountAdmissionGuard::acquire(config)?;
         let mut file = lane_control::opened_file(&lock_path(config, "writer")?, true, false)
@@ -833,6 +841,15 @@ impl AccountLock {
         file.try_lock()
             .map_err(std::io::Error::from)
             .context("another runtime already owns this account")?;
+        {
+            let ro = Store::read_only(config)?.context("journal not initialized")?;
+            migration::ensure_complete(&ro.db)?;
+            ro.check_config_identity(config)?;
+            precheck(&ro)?;
+        }
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         let store = Self::open_bound_store_inner(
             &mut file, config, &gate, false, true, false, false, true, None,
         )?
@@ -967,30 +984,37 @@ impl AccountLock {
             db_id == binding.database_id && db_seq >= binding.dispatch_sequence,
             "bound journal identity or dispatch witness mismatch"
         );
+        if adopt && !existing.routing_matches_config(config)? {
+            bail!("adoption requires matching existing routing evidence");
+        }
         let db_file = existing
             .database_file
             .as_ref()
             .context("bound journal metadata missing")?
             .clone();
-        // Both format-4 and format-5 journals store `lane_control.gate_device`, so refresh
-        // `lane_control` before `.binding` on either format to avoid leaving a half-shifted state.
         let needs_lane_refresh =
             lane_control::lane_devices_need_refresh(&existing.db, old_dev, new_dev)?;
         drop(existing);
 
         lane_control::check_opened_path(&admission_path, &gate.0)?;
         lane_control::check_opened_path(&writer_path, &writer)?;
-        if let Some(g) = guard.as_mut() {
-            g.cancel_before_effect()?;
-        }
         if needs_lane_refresh {
             lane_control::refresh_lane_gate_devices(
-                config, &db_file.0, &db_file.1, &db_id, old_dev, new_dev,
+                config,
+                &db_file.0,
+                &db_file.1,
+                &db_id,
+                old_dev,
+                new_dev,
+                guard.as_deref_mut(),
             )?;
         }
 
         lane_control::check_opened_path(&admission_path, &gate.0)?;
         lane_control::check_opened_path(&writer_path, &writer)?;
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         let mut refreshed = binding;
         refreshed.writer_inode = Some(WriterInode {
             device: new_dev,

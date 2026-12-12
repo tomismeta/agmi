@@ -527,6 +527,7 @@ pub(super) fn refresh_lane_gate_devices(
     database_id: &str,
     old_dev: u64,
     new_dev: u64,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<()> {
     ensure!(
         device_shift_permitted(old_dev, new_dev),
@@ -580,6 +581,9 @@ pub(super) fn refresh_lane_gate_devices(
         stored_id == database_id && stored_identity == identity(config)?,
         LaneControlError::Continuity
     );
+    if let Some(g) = guard.as_mut() {
+        g.cancel_before_effect()?;
+    }
     for (gate, live_ino) in &gates {
         check_opened_path(&gate.path, &gate.file)?;
         let affected = tx.execute(

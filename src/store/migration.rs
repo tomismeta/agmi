@@ -1326,15 +1326,15 @@ fn inspect_pending(
         shift: kernel_shift,
         authority: true,
         approved: true,
-        stopped: true,
+        stopped: false,
         no_seal: false,
         exact_destination: shift.is_none(),
         shift_proven: shift.is_some(),
-        explicit_resume: true,
+        explicit_resume: false,
     });
     ensure!(
-        step == crate::decision::lifecycle::Step::Resume,
-        "sealed migration state cannot resume under verified authority"
+        step == crate::decision::lifecycle::Step::Hold,
+        "read-only pending inspection must not authorize resume without stopped explicit command"
     );
     Ok(())
 }
@@ -2500,11 +2500,6 @@ fn finish(
                 .context(MigrationError::Conflict)?;
         }
         check_current_binding_with_shift(config, s, shift).context(MigrationError::Conflict)?;
-        if let Some(g) = guard.as_mut() {
-            g.cancel_before_effect()?;
-        }
-        install_current_binding_with_shift(config, s, locks, shift)
-            .context(MigrationError::Conflict)?;
     } else if branch != "established_authority" {
         let expected = Binding {
             location: s["location"].as_str().context("location missing")?.into(),
@@ -2529,26 +2524,8 @@ fn finish(
             ),
             None => {
                 ensure!(current_marker == legacy, "stable marker lost binding");
-                if let Some(g) = guard.as_mut() {
-                    g.cancel_before_effect()?;
-                }
-                write_binding(&lock_path(config, "binding")?, &expected)?;
             }
         }
-        if let Some(g) = guard.as_mut() {
-            g.cancel_before_effect()?;
-        }
-        locks.check(config)?;
-        locks.writer.0.rewind()?;
-        locks.writer.0.write_all(WRITER_MARKER)?;
-        locks.writer.0.set_len(WRITER_MARKER.len() as u64)?;
-        locks.writer.0.sync_all()?;
-        File::open(
-            lock_path(config, "writer")?
-                .parent()
-                .context("writer parent missing")?,
-        )?
-        .sync_all()?;
     } else {
         ensure!(
             json!(read_private_bytes(&lock_path(config, "binding")?, 4096)?) == s["binding_bytes"]
@@ -2584,6 +2561,35 @@ fn finish(
         .context(MigrationError::Conflict)?;
     if let Some(g) = guard.as_mut() {
         g.cancel_before_effect()?;
+    }
+    if target >= 4 {
+        install_current_binding_with_shift(config, s, locks, shift)
+            .context(MigrationError::Conflict)?;
+    } else if branch != "established_authority" {
+        let expected = Binding {
+            location: s["location"].as_str().context("location missing")?.into(),
+            identity: digest(identity(config)?),
+            database_id: s["database_id"].as_str().context("ID missing")?.into(),
+            dispatch_sequence: s["dispatch_sequence"]
+                .as_i64()
+                .context("sequence missing")?,
+            writer_inode: None,
+            admission_inode: None,
+        };
+        if read_binding(config)?.is_none() {
+            write_binding(&lock_path(config, "binding")?, &expected)?;
+        }
+        locks.check(config)?;
+        locks.writer.0.rewind()?;
+        locks.writer.0.write_all(WRITER_MARKER)?;
+        locks.writer.0.set_len(WRITER_MARKER.len() as u64)?;
+        locks.writer.0.sync_all()?;
+        File::open(
+            lock_path(config, "writer")?
+                .parent()
+                .context("writer parent missing")?,
+        )?
+        .sync_all()?;
     }
     directory.persist_file(path, new.as_bytes())?;
     let installed_config = sealed_config(path, new).context(MigrationError::Conflict)?;

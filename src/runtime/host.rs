@@ -205,14 +205,13 @@ pub async fn recovery_resolve(
         Protocol::new(&config)
             .map_err(|_| anyhow::anyhow!("cannot initialize recovery protocol"))?,
     );
-    let (_account, gate, mut store) = AccountLock::acquire_existing_nonmutating(&config)?;
+    let (_account, gate, mut store) =
+        AccountLock::acquire_existing_with_precheck(&config, managed_control.as_mut(), |ro| {
+            ro.routing_change_allowed(&config)?;
+            let pre_op = ro.operation(operation)?.context("operation not found")?;
+            check_op(&pre_op)
+        })?;
     drop(config_guard);
-    store.routing_change_allowed(&config)?;
-    let pre_op = store.operation(operation)?.context("operation not found")?;
-    check_op(&pre_op)?;
-    if let Some(g) = managed_control.as_mut() {
-        g.cancel_before_effect()?;
-    }
     store.bind_routing(&config)?;
     store.publish_dispatch_witness()?;
     store.recover()?;

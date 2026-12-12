@@ -2666,9 +2666,9 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             };
             let current = migration::inspect_upgrade(&installation.config)?;
             let raw_seal = migration::status(&current.state_dir).ok();
-            let any_committed_seal = raw_seal
+            let blocking_seal = raw_seal
                 .as_ref()
-                .is_some_and(|seal| !seal_phase_uncommitted(seal["phase"].as_str()));
+                .is_some_and(|seal| seal_blocks_update_cleanup(seal, &record));
             let config_committed = current.kind == UpgradeKind::Compatible
                 && current.journal_format.is_none()
                 && record.payload["database_id"].is_null()
@@ -2680,7 +2680,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                     .map(|rev| json!(rev))
                     .as_ref()
                     == Some(&record.payload["candidate_revision"]);
-            let no_seal = !any_committed_seal && !config_committed;
+            let no_seal = !blocking_seal && !config_committed;
             let authority_verified = serde_json::to_value(&current.database_id).ok().as_ref()
                 == Some(&record.payload["database_id"])
                 && (record.payload["dispatch_sequence"].is_null()
@@ -2926,7 +2926,9 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
         }
         if request.action != "stage" {
             installation.failure = "manager_context_mismatch";
-            installation.recover_update_definitions(selected.as_deref())?;
+            if request.action != "service" {
+                installation.recover_update_definitions(selected.as_deref())?;
+            }
             installation.manager_loaded_context()?;
         }
         if request.expected_token.is_some() {

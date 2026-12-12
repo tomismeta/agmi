@@ -162,6 +162,19 @@ pub(super) fn seal_phase_uncommitted(phase: Option<&str>) -> bool {
     matches!(phase, None | Some("" | "none" | "absent" | "not_started"))
 }
 
+pub(super) fn seal_blocks_update_cleanup(seal: &Value, record: &Record) -> bool {
+    let phase = seal["phase"].as_str();
+    if seal_phase_uncommitted(phase) {
+        return false;
+    }
+    if phase != Some("complete") {
+        return true;
+    }
+    record.payload["token"]
+        .as_str()
+        .is_some_and(|token| seal["token"].as_str() == Some(token))
+}
+
 pub(super) fn boot_identity() -> Result<String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let boot = boot.trim();
@@ -882,7 +895,7 @@ impl Installation {
         );
         if let Ok(seal) = migration::status(&current.state_dir) {
             ensure!(
-                seal_phase_uncommitted(seal["phase"].as_str()),
+                !seal_blocks_update_cleanup(&seal, &record),
                 "cancelled update already committed a sealed conversion; cannot clear source"
             );
         }
@@ -1366,9 +1379,9 @@ impl Installation {
             let current = migration::inspect_upgrade(&self.config)?;
             let config_committed = self.config_only_complete(&current)?;
             let raw_seal = migration::status(&current.state_dir).ok();
-            let any_committed_seal = raw_seal
+            let blocking_seal = raw_seal
                 .as_ref()
-                .is_some_and(|seal| !seal_phase_uncommitted(seal["phase"].as_str()));
+                .is_some_and(|seal| seal_blocks_update_cleanup(seal, &record));
             let seal_state = record.payload["token"].as_str().and_then(|token| {
                 raw_seal
                     .as_ref()
@@ -1376,7 +1389,7 @@ impl Installation {
                     .map(|seal| seal["phase"].as_str().unwrap_or_default().to_owned())
                     .filter(|seal_phase| !seal_phase_uncommitted(Some(seal_phase.as_str())))
             });
-            let no_seal = !any_committed_seal && !config_committed;
+            let no_seal = !blocking_seal && !config_committed;
             let nonce_verified =
                 update_state::read(&self.root)
                     .ok()
