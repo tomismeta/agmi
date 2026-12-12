@@ -518,59 +518,102 @@ pub(crate) fn validate_complete(path: &Path, config: &mut Config) -> Result<()> 
             "State directory cannot target reserved account-lock or managed release namespaces.",
         ));
     }
-    let load = |target: &Option<PathBuf>, core: bool| -> Result<std::sync::Arc<str>> {
+    let mut cached: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut load_role = |target: &Option<PathBuf>,
+                         role: crate::config::GuidanceRoleSpec|
+     -> Result<std::sync::Arc<str>> {
         if let Some(target) = target {
-            let target = guidance_target(&path, config, target)?;
-            let bytes = read_optional_guidance(&path, config, &target, true)?.ok_or_else(|| {
-                error(
-                    "admin_guidance_missing",
-                    "A configured guidance file is missing.",
-                )
-            })?;
-            let text = validate_guidance_bytes(&bytes).map_err(|_| invalid())?;
-            if core && text.trim().is_empty() {
-                return Err(invalid());
+            let resolved = guidance_target(&path, config, target)?;
+            if let Some((_, bytes)) = cached
+                .iter()
+                .find(|(existing, _)| same_canonical_target(existing, &resolved))
+            {
+                return crate::config::validate_guidance_bytes_for_role(bytes, role)
+                    .map_err(|_| invalid());
             }
+            let bytes =
+                read_optional_guidance(&path, config, &resolved, true)?.ok_or_else(|| {
+                    error(
+                        "admin_guidance_missing",
+                        "A configured guidance file is missing.",
+                    )
+                })?;
+            let text = crate::config::validate_guidance_bytes_for_role(&bytes, role)
+                .map_err(|_| invalid())?;
+            cached.push((resolved, bytes));
             Ok(text)
         } else {
             Ok(std::sync::Arc::from(""))
         }
     };
-    let answer = load(&config.capabilities.answer.model.guidance_file, false)?;
-    let judge = load(&config.capabilities.judge.model.guidance_file, false)?;
-    let answer_core = load(&config.capabilities.answer.model.core_guidance_file, true)?;
-    let judge_core = load(&config.capabilities.judge.model.core_guidance_file, true)?;
+    let answer = load_role(
+        &config.capabilities.answer.model.guidance_file,
+        crate::config::GuidanceRoleSpec {
+            kind: LaneId::Answer,
+            layer: "user",
+            max_bytes: crate::config::MAX_GUIDANCE_BYTES,
+            require_nonblank: false,
+        },
+    )?;
+    let judge = load_role(
+        &config.capabilities.judge.model.guidance_file,
+        crate::config::GuidanceRoleSpec {
+            kind: LaneId::Judge,
+            layer: "user",
+            max_bytes: crate::config::MAX_GUIDANCE_BYTES,
+            require_nonblank: false,
+        },
+    )?;
+    let answer_core = load_role(
+        &config.capabilities.answer.model.core_guidance_file,
+        crate::config::GuidanceRoleSpec {
+            kind: LaneId::Answer,
+            layer: "core",
+            max_bytes: crate::config::MAX_GUIDANCE_BYTES,
+            require_nonblank: true,
+        },
+    )?;
+    let judge_core = load_role(
+        &config.capabilities.judge.model.core_guidance_file,
+        crate::config::GuidanceRoleSpec {
+            kind: LaneId::Judge,
+            layer: "core",
+            max_bytes: crate::config::MAX_GUIDANCE_BYTES,
+            require_nonblank: true,
+        },
+    )?;
     let answer_loop_texts = if let Some(loop_cfg) =
         &config.capabilities.answer.preparation.answer_loop
         && loop_cfg.is_effective()
     {
-        let load_al =
-            |target: &Option<PathBuf>, required_nonblank: bool| -> Result<std::sync::Arc<str>> {
-                if let Some(target) = target {
-                    let target = guidance_target(&path, config, target)?;
-                    let bytes =
-                        read_optional_guidance(&path, config, &target, true)?.ok_or_else(|| {
-                            error(
-                                "admin_guidance_missing",
-                                "A configured guidance file is missing.",
-                            )
-                        })?;
-                    if bytes.len() > crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES {
-                        return Err(invalid());
-                    }
-                    let text = validate_guidance_bytes(&bytes).map_err(|_| invalid())?;
-                    if required_nonblank && text.trim().is_empty() {
-                        return Err(invalid());
-                    }
-                    Ok(text)
-                } else {
-                    Ok(std::sync::Arc::from(""))
-                }
-            };
         Some((
-            load_al(&loop_cfg.rubric_file, true)?,
-            load_al(&loop_cfg.sharpen_guidance_file, false)?,
-            load_al(&loop_cfg.select_guidance_file, false)?,
+            load_role(
+                &loop_cfg.rubric_file,
+                crate::config::GuidanceRoleSpec {
+                    kind: LaneId::Answer,
+                    layer: "rubric",
+                    max_bytes: crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    require_nonblank: true,
+                },
+            )?,
+            load_role(
+                &loop_cfg.sharpen_guidance_file,
+                crate::config::GuidanceRoleSpec {
+                    kind: LaneId::Answer,
+                    layer: "sharpen",
+                    max_bytes: crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    require_nonblank: false,
+                },
+            )?,
+            load_role(
+                &loop_cfg.select_guidance_file,
+                crate::config::GuidanceRoleSpec {
+                    kind: LaneId::Answer,
+                    layer: "select",
+                    max_bytes: crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                    require_nonblank: false,
+                },
+            )?,
         ))
     } else {
         None
@@ -984,6 +1027,125 @@ fn conventional_guidance(kind: &str, layer: &str) -> String {
         format!("{kind}-guidance.md")
     }
 }
+fn same_canonical_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if a.parent() == b.parent()
+        && let (Some(na), Some(nb)) = (a.file_name(), b.file_name())
+        && na.to_string_lossy().to_lowercase() == nb.to_string_lossy().to_lowercase()
+    {
+        return true;
+    }
+    false
+}
+
+fn role_path_aliases_target(
+    config_path: &Path,
+    config: &Config,
+    role_path: &Path,
+    target: &Path,
+) -> Result<bool> {
+    if let Ok(meta) = fs::symlink_metadata(role_path) {
+        if meta.file_type().is_symlink() {
+            let link_target = fs::canonicalize(role_path).ok().or_else(|| {
+                fs::read_link(role_path).ok().and_then(|link| {
+                    let joined = if link.is_absolute() {
+                        link
+                    } else {
+                        role_path.parent()?.join(link)
+                    };
+                    absolute_target(&joined).ok()
+                })
+            });
+            if link_target.is_some_and(|canon| same_canonical_target(&canon, target)) {
+                return Err(unsafe_file());
+            }
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file() && meta.nlink() != 1 {
+                if let Ok(target_meta) = fs::symlink_metadata(target)
+                    && meta.dev() == target_meta.dev()
+                    && meta.ino() == target_meta.ino()
+                {
+                    return Err(unsafe_file());
+                }
+                return Ok(false);
+            }
+        }
+    }
+    let Ok(resolved) = absolute_target(role_path) else {
+        return Ok(false);
+    };
+    if !same_canonical_target(&resolved, target) {
+        return Ok(false);
+    }
+    guidance_target(config_path, config, role_path)?;
+    Ok(true)
+}
+
+fn validate_prospective_guidance_write(
+    config_path: &Path,
+    config: &Config,
+    target: &Path,
+    content_bytes: &[u8],
+) -> Result<()> {
+    let mut aliased_answer_loop = false;
+    for (role, role_path) in config.configured_guidance_roles(true) {
+        if role_path_aliases_target(config_path, config, role_path, target)? {
+            crate::config::validate_guidance_bytes_for_role(content_bytes, role)
+                .map_err(|_| invalid())?;
+            if role.kind == LaneId::Answer {
+                aliased_answer_loop = true;
+            }
+        }
+    }
+    if aliased_answer_loop
+        && let Some(loop_cfg) = &config.capabilities.answer.preparation.answer_loop
+        && loop_cfg.is_effective()
+    {
+        let prospective_text = std::str::from_utf8(content_bytes).map_err(|_| invalid())?;
+        let layer_text = |path: &Option<PathBuf>| -> Result<String> {
+            let Some(role_path) = path.as_deref() else {
+                return Ok(String::new());
+            };
+            if role_path_aliases_target(config_path, config, role_path, target)? {
+                return Ok(prospective_text.to_owned());
+            }
+            match read_optional_guidance(config_path, config, role_path, true) {
+                Ok(Some(bytes)) => Ok(String::from_utf8(bytes).map_err(|_| invalid())?),
+                _ => Ok(String::new()),
+            }
+        };
+        let core = layer_text(&config.capabilities.answer.model.core_guidance_file)?;
+        let user = layer_text(&config.capabilities.answer.model.guidance_file)?;
+        let rubric = layer_text(&loop_cfg.rubric_file)?;
+        let sharpen = layer_text(&loop_cfg.sharpen_guidance_file)?;
+        let select = layer_text(&loop_cfg.select_guidance_file)?;
+        let escaped_len = serde_json::to_vec(&(core, user, rubric, sharpen, select))
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if escaped_len > 512 * 1024 {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn selected_target(
     path: &Path,
     config: &Config,
@@ -1102,19 +1264,19 @@ pub fn guidance_set_with_guard(
         RevisionField::GuidanceContent,
         Some((kind, layer)),
     )?;
-    let next_config = if configured {
-        None
+    let (next_config, prospective_config) = if configured {
+        (None, config)
     } else {
         let mut value = raw_config(&bytes)?;
         let mut patch = json!({"capabilities":{}});
         patch["capabilities"][kind] = json!({"model":{(field):conventional_guidance(kind, layer)}});
         merge(&mut value, patch);
         let next = encode(value)?;
-        parse(source_path, &next)?
-            .validate()
-            .map_err(|_| invalid())?;
-        Some(next)
+        let parsed = parse(source_path, &next)?;
+        parsed.validate().map_err(|_| invalid())?;
+        (Some(next), parsed)
     };
+    validate_prospective_guidance_write(&path, &prospective_config, &target, content_bytes)?;
     if !dry_run {
         let target_dir = _guidance_lock.as_ref().unwrap_or(&lock);
         target_dir.check_not_reserved(&target)?;
@@ -1605,5 +1767,133 @@ mod tests {
         .unwrap();
         let err = apply(&path, &rev, &patch, false).unwrap_err();
         assert_eq!(error_code(&err), Some("admin_unsafe_target"));
+    }
+
+    #[test]
+    fn guidance_set_validates_all_aliased_roles_escapes_hardlinks_and_cas_atomicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let shared = dir.path().join("shared.md");
+        let initial = b"Shared guidance content for all aliased roles.";
+        fs::write(&shared, initial).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mut config = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        config.capabilities.answer.model.guidance_file = Some(PathBuf::from("shared.md"));
+        config.capabilities.judge.model.core_guidance_file =
+            Some(PathBuf::from("sub/../shared.md"));
+        config.capabilities.answer.preparation.max_attempts_per_work =
+            crate::config::CountLimit::Bounded(12);
+        config.capabilities.answer.preparation.answer_loop =
+            Some(crate::config::AnswerLoopConfig {
+                enabled: true,
+                pitch_count: 2,
+                max_sharpen_rounds: 1,
+                rubric_file: Some(PathBuf::from("shared.md")),
+                ..crate::config::AnswerLoopConfig::default()
+            });
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+        let show = guidance_show(&path, "answer", "user").unwrap();
+        let cfg_rev = show["config_file_revision"].as_str().unwrap();
+        let guid_rev = show["guidance_revision"].as_str().unwrap();
+
+        assert!(
+            guidance_set(&path, "answer", "user", cfg_rev, guid_rev, b" \n\t ", false).is_err()
+        );
+        assert_eq!(fs::read(&shared).unwrap(), initial);
+
+        let oversized_stage = vec![b'a'; crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES + 1];
+        assert!(
+            guidance_set(
+                &path,
+                "answer",
+                "user",
+                cfg_rev,
+                guid_rev,
+                &oversized_stage,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&shared).unwrap(), initial);
+
+        let within_stage = vec![b'b'; crate::config::MAX_ANSWERLOOP_GUIDANCE_BYTES];
+        assert!(
+            guidance_set(
+                &path,
+                "answer",
+                "user",
+                cfg_rev,
+                "wrong-revision",
+                &within_stage,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&shared).unwrap(), initial);
+
+        guidance_set(
+            &path,
+            "answer",
+            "user",
+            cfg_rev,
+            guid_rev,
+            &within_stage,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&shared).unwrap(), within_stage);
+
+        let show2 = guidance_show(&path, "answer", "user").unwrap();
+        let cfg_rev2 = show2["config_file_revision"].as_str().unwrap();
+        let guid_rev2 = show2["guidance_revision"].as_str().unwrap();
+        let hardlink = dir.path().join("hardlink.md");
+        fs::hard_link(&shared, &hardlink).unwrap();
+        let err = guidance_set(
+            &path, "answer", "user", cfg_rev2, guid_rev2, b"valid", false,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(&err), Some("admin_unsafe_file"));
+        assert_eq!(fs::read(&shared).unwrap(), within_stage);
+        fs::remove_file(&hardlink).unwrap();
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym-rubric.md");
+            std::os::unix::fs::symlink(&shared, &sym).unwrap();
+            let mut sym_cfg = Config::parse_bytes(&path, &fs::read(&path).unwrap(), false).unwrap();
+            sym_cfg
+                .capabilities
+                .answer
+                .preparation
+                .answer_loop
+                .as_mut()
+                .unwrap()
+                .rubric_file = Some(PathBuf::from("sym-rubric.md"));
+            fs::write(&path, toml::to_string(&sym_cfg).unwrap()).unwrap();
+            let show3 = guidance_show(&path, "answer", "user").unwrap();
+            let err = guidance_set(
+                &path,
+                "answer",
+                "user",
+                show3["config_file_revision"].as_str().unwrap(),
+                show3["guidance_revision"].as_str().unwrap(),
+                b"valid update",
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error_code(&err), Some("admin_unsafe_file"));
+            assert_eq!(fs::read(&shared).unwrap(), within_stage);
+        }
     }
 }

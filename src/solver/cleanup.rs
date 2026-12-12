@@ -102,11 +102,11 @@ pub(crate) async fn drain_native_cleanup_until(deadline: tokio::time::Instant) -
             Ok(result) => result.context("native cleanup acknowledgement lost")??,
             Err(_) => return Ok(false),
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(false);
-        }
         if OUTSTANDING.load(Ordering::Acquire) == 0 {
             return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
         }
         // An aborted collector may still own its root when its join budget
         // expires. Do not acknowledge a clean drain ahead of that handoff.

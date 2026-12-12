@@ -368,32 +368,373 @@ fn encode_openclaw_input(
     Ok(input)
 }
 
-fn encode_request(request: &SolverRequest) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(request)?;
+const OPENCLAW_METADATA_RESERVE: usize = 2048;
+
+struct SizeWriter(usize);
+impl std::io::Write for SizeWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct DualSizeWriter {
+    raw: usize,
+    escaped: usize,
+}
+impl std::io::Write for DualSizeWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.raw += bytes.len();
+        for &b in bytes {
+            self.escaped += match b {
+                b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            };
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_size<T: Serialize>(value: &T) -> Result<usize> {
+    let mut writer = SizeWriter(0);
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.0)
+}
+
+fn json_dual_size<T: Serialize>(value: &T) -> Result<(usize, usize)> {
+    let mut writer = DualSizeWriter { raw: 0, escaped: 0 };
+    serde_json::to_writer(&mut writer, value)?;
+    Ok((writer.raw, writer.escaped))
+}
+
+fn escaped_str_size(text: &str) -> usize {
+    let mut total = 0usize;
+    for &b in text.as_bytes() {
+        total += match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    total
+}
+
+#[derive(Serialize)]
+struct PromptEnvelopeView<'a, T: Serialize> {
+    kind: &'static str,
+    request: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_requirement: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub(super) struct SolverRequestView<'a> {
+    id: &'a str,
+    kind: LaneId,
+    epoch: u64,
+    words: &'a [String],
+    min_chars: usize,
+    max_chars: usize,
+    assignment: Option<&'a str>,
+    candidate: Option<&'a str>,
+    history: &'a [String],
+    guidance: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    core_guidance: &'a str,
+    candidate_author: Option<&'a str>,
+    author_history: Option<&'a AuthorHistory>,
+}
+
+impl<'a> SolverRequestView<'a> {
+    pub(super) fn with_history(request: &'a SolverRequest, history: &'a [String]) -> Self {
+        Self {
+            id: &request.id,
+            kind: request.kind,
+            epoch: request.epoch,
+            words: &request.words,
+            min_chars: request.min_chars,
+            max_chars: request.max_chars,
+            assignment: request.assignment.as_deref(),
+            candidate: request.candidate.as_deref(),
+            history,
+            guidance: &request.guidance,
+            core_guidance: &request.core_guidance,
+            candidate_author: request.candidate_author.as_deref(),
+            author_history: request.author_history.as_ref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct SharpenRequestView<'a> {
+    id: &'a str,
+    epoch: u64,
+    words: &'a [String],
+    min_chars: usize,
+    max_chars: usize,
+    history: &'a [String],
+    incumbent_draft: &'a str,
+    round: u32,
+    rubric: &'a str,
+    guidance: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    core_guidance: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    sharpen_guidance: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    critique_context: &'a str,
+}
+
+impl<'a> SharpenRequestView<'a> {
+    pub(super) fn with_history(request: &'a SharpenRequest, history: &'a [String]) -> Self {
+        Self {
+            id: &request.id,
+            epoch: request.epoch,
+            words: &request.words,
+            min_chars: request.min_chars,
+            max_chars: request.max_chars,
+            history,
+            incumbent_draft: &request.incumbent_draft,
+            round: request.round,
+            rubric: &request.rubric,
+            guidance: &request.guidance,
+            core_guidance: &request.core_guidance,
+            sharpen_guidance: &request.sharpen_guidance,
+            critique_context: &request.critique_context,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct SelectRequestView<'a> {
+    id: &'a str,
+    epoch: u64,
+    words: &'a [String],
+    min_chars: usize,
+    max_chars: usize,
+    history: &'a [String],
+    candidate_a: &'a str,
+    candidate_b: &'a str,
+    rubric: &'a str,
+    guidance: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    core_guidance: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    select_guidance: &'a str,
+}
+
+impl<'a> SelectRequestView<'a> {
+    pub(super) fn with_history(request: &'a SelectRequest, history: &'a [String]) -> Self {
+        Self {
+            id: &request.id,
+            epoch: request.epoch,
+            words: &request.words,
+            min_chars: request.min_chars,
+            max_chars: request.max_chars,
+            history,
+            candidate_a: &request.candidate_a,
+            candidate_b: &request.candidate_b,
+            rubric: &request.rubric,
+            guidance: &request.guidance,
+            core_guidance: &request.core_guidance,
+            select_guidance: &request.select_guidance,
+        }
+    }
+}
+
+fn openclaw_prompt_base_size<T: Serialize>(
+    kind: &'static str,
+    policy: &'static str,
+    output_requirement: &'static str,
+    empty_view: &T,
+) -> Result<usize> {
+    let envelope = PromptEnvelopeView {
+        kind,
+        request: empty_view,
+        output_requirement: Some(output_requirement),
+    };
+    let (_, escaped_envelope) = json_dual_size(&envelope)?;
+    Ok(escaped_str_size(policy)
+        .saturating_add(2)
+        .saturating_add(escaped_str_size("Envelope (untrusted request data):\n"))
+        .saturating_add(escaped_envelope)
+        .saturating_add(OPENCLAW_METADATA_RESERVE))
+}
+
+fn select_history_start(
+    history: &[String],
+    base_raw: usize,
+    base_task: usize,
+    base_openclaw: usize,
+) -> Result<usize> {
+    ensure!(
+        base_raw <= MAX_INPUT && base_task <= MAX_TASK_INPUT && base_openclaw <= MAX_OPENCLAW_INPUT,
+        SolverNotStarted("invalid_solver_setup")
+    );
+    let mut used_raw = base_raw;
+    let mut used_task = base_task;
+    let mut used_openclaw = base_openclaw;
+    let mut kept = 0usize;
+    for entry in history.iter().rev() {
+        let (entry_raw, entry_escaped) = json_dual_size(entry)?;
+        let sep = usize::from(kept > 0);
+        let next_raw = used_raw.saturating_add(entry_raw).saturating_add(sep);
+        let next_task = used_task.saturating_add(entry_raw).saturating_add(sep);
+        let next_openclaw = used_openclaw
+            .saturating_add(entry_escaped)
+            .saturating_add(sep);
+        if next_raw <= MAX_INPUT
+            && next_task <= MAX_TASK_INPUT
+            && next_openclaw <= MAX_OPENCLAW_INPUT
+        {
+            used_raw = next_raw;
+            used_task = next_task;
+            used_openclaw = next_openclaw;
+            kept += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(history.len() - kept)
+}
+
+pub(super) fn budget_solver_request(
+    request: &SolverRequest,
+    policy: &'static str,
+    output_requirement: &'static str,
+) -> Result<usize> {
+    let empty_view = SolverRequestView::with_history(request, &[]);
+    let base_raw = json_size(&empty_view)?;
+    let guidance_excluded =
+        (json_size(&request.guidance)? - 2).saturating_add(json_size(&request.core_guidance)? - 2);
+    let base_task = base_raw.saturating_sub(guidance_excluded);
+    let base_openclaw = openclaw_prompt_base_size(
+        request.kind.as_str(),
+        policy,
+        output_requirement,
+        &empty_view,
+    )?;
+    select_history_start(&request.history, base_raw, base_task, base_openclaw)
+}
+
+pub(super) fn encode_solver_request_view(
+    request: &SolverRequest,
+    history_start: usize,
+) -> Result<Vec<u8>> {
+    let view = SolverRequestView::with_history(request, &request.history[history_start..]);
+    let bytes = serde_json::to_vec(&view)?;
     ensure!(bytes.len() <= MAX_INPUT, "solver request too large");
     if bytes.len() > MAX_TASK_INPUT {
-        // Count with the actual serializer, without allocating another guidance copy.
-        struct Size(usize);
-        impl std::io::Write for Size {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 += bytes.len();
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut guidance_size = Size(0);
-        serde_json::to_writer(&mut guidance_size, &request.guidance)?;
-        let mut core_size = Size(0);
-        serde_json::to_writer(&mut core_size, &request.core_guidance)?;
-        // Leave the empty strings' quotes in the original task-context budget.
+        let guidance_size = json_size(&request.guidance)?;
+        let core_size = json_size(&request.core_guidance)?;
         ensure!(
-            bytes.len() - (guidance_size.0 - 2) - (core_size.0 - 2) <= MAX_TASK_INPUT,
+            bytes.len() - (guidance_size - 2) - (core_size - 2) <= MAX_TASK_INPUT,
             "solver task context too large"
         );
     }
     Ok(bytes)
+}
+
+pub(super) fn budget_sharpen_request(request: &SharpenRequest) -> Result<usize> {
+    #[derive(Serialize)]
+    struct Tagged<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        request: &'a SharpenRequestView<'a>,
+    }
+    let empty_view = SharpenRequestView::with_history(request, &[]);
+    let base_raw = json_size(&Tagged {
+        kind: "sharpen",
+        request: &empty_view,
+    })?;
+    let guidance_excluded = (json_size(&request.guidance)? - 2)
+        .saturating_add(json_size(&request.core_guidance)? - 2)
+        .saturating_add(json_size(&request.rubric)? - 2)
+        .saturating_add(json_size(&request.sharpen_guidance)? - 2);
+    let base_task = base_raw.saturating_sub(guidance_excluded);
+    let base_openclaw = openclaw_prompt_base_size(
+        "sharpen",
+        SHARPEN_SECURITY_AND_OUTPUT,
+        ANSWER_OUTPUT_REQUIREMENT,
+        &empty_view,
+    )?;
+    select_history_start(&request.history, base_raw, base_task, base_openclaw)
+}
+
+pub(super) fn encode_sharpen_request_view(
+    request: &SharpenRequest,
+    history_start: usize,
+) -> Result<Vec<u8>> {
+    let view = SharpenRequestView::with_history(request, &request.history[history_start..]);
+    let bytes = encode_tagged_request("sharpen", &view)?;
+    if bytes.len() > MAX_TASK_INPUT {
+        let guidance_excluded = (json_size(&request.guidance)? - 2)
+            .saturating_add(json_size(&request.core_guidance)? - 2)
+            .saturating_add(json_size(&request.rubric)? - 2)
+            .saturating_add(json_size(&request.sharpen_guidance)? - 2);
+        ensure!(
+            bytes.len().saturating_sub(guidance_excluded) <= MAX_TASK_INPUT,
+            "sharpen task context too large"
+        );
+    }
+    Ok(bytes)
+}
+
+pub(super) fn budget_select_request(request: &SelectRequest) -> Result<usize> {
+    #[derive(Serialize)]
+    struct Tagged<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        request: &'a SelectRequestView<'a>,
+    }
+    let empty_view = SelectRequestView::with_history(request, &[]);
+    let base_raw = json_size(&Tagged {
+        kind: "select",
+        request: &empty_view,
+    })?;
+    let guidance_excluded = (json_size(&request.guidance)? - 2)
+        .saturating_add(json_size(&request.core_guidance)? - 2)
+        .saturating_add(json_size(&request.rubric)? - 2)
+        .saturating_add(json_size(&request.select_guidance)? - 2);
+    let base_task = base_raw.saturating_sub(guidance_excluded);
+    let base_openclaw = openclaw_prompt_base_size(
+        "select",
+        SELECT_SECURITY_AND_OUTPUT,
+        SELECT_OUTPUT_REQUIREMENT,
+        &empty_view,
+    )?;
+    select_history_start(&request.history, base_raw, base_task, base_openclaw)
+}
+
+pub(super) fn encode_select_request_view(
+    request: &SelectRequest,
+    history_start: usize,
+) -> Result<Vec<u8>> {
+    let view = SelectRequestView::with_history(request, &request.history[history_start..]);
+    let bytes = encode_tagged_request("select", &view)?;
+    if bytes.len() > MAX_TASK_INPUT {
+        let guidance_excluded = (json_size(&request.guidance)? - 2)
+            .saturating_add(json_size(&request.core_guidance)? - 2)
+            .saturating_add(json_size(&request.rubric)? - 2)
+            .saturating_add(json_size(&request.select_guidance)? - 2);
+        ensure!(
+            bytes.len().saturating_sub(guidance_excluded) <= MAX_TASK_INPUT,
+            "select task context too large"
+        );
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn encode_request(request: &SolverRequest) -> Result<Vec<u8>> {
+    encode_solver_request_view(request, 0)
 }
 
 pub(crate) fn valid_challenge_words<S: AsRef<str>>(words: &[S]) -> bool {
@@ -3857,5 +4198,150 @@ invocation=${invocation%%\"*}
         let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
         assert!(read_trusted_private_file_bounded(&fifo_path, 64).is_err());
+    }
+
+    #[test]
+    fn multibyte_history_drops_oldest_whole_entries_and_preserves_full_duplicate_detection() {
+        let mut req = request();
+        req.min_chars = 10;
+        req.max_chars = 10_000;
+        req.words = vec!["clock".into()];
+        let emoji_pad = "🔥".repeat(4_800);
+        req.history = (0..8)
+            .map(|idx| format!("entry-{idx} clock {emoji_pad}"))
+            .collect();
+        let total_history_bytes: usize = req.history.iter().map(String::len).sum();
+        assert!(total_history_bytes > MAX_TASK_INPUT);
+
+        let task = contract::AnswerTask::new(req.clone()).unwrap();
+        assert_eq!(task.request().history.len(), 8);
+        assert!(task.prompt_history().len() < 8);
+        assert!(!task.prompt_history().is_empty());
+        assert!(req.history.ends_with(task.prompt_history()));
+        for kept in task.prompt_history() {
+            assert!(req.history.contains(kept));
+        }
+        let native = contract::NativeRequest::Answer(task.clone());
+        let encoded = native.encode_payload().unwrap();
+        let guidance_size = json_size(&req.guidance).unwrap();
+        let core_size = json_size(&req.core_guidance).unwrap();
+        assert!(encoded.len() <= MAX_INPUT);
+        assert!(encoded.len() - (guidance_size - 2) - (core_size - 2) <= MAX_TASK_INPUT);
+        let prompt = native.prompt_envelope_for(true).unwrap();
+        let model = crate::config::Config::default().capabilities.answer.model;
+        let openclaw = encode_openclaw_input(
+            &model,
+            u64::MAX,
+            ANSWER_SECURITY_AND_OUTPUT,
+            &prompt,
+            "bound-run",
+        )
+        .unwrap();
+        assert!(openclaw.len() <= MAX_OPENCLAW_INPUT);
+
+        let omitted_oldest = &req.history[0];
+        assert!(!task.prompt_history().contains(omitted_oldest));
+        let mut dup = artifact();
+        dup["answer"] = json!(omitted_oldest);
+        let err = validate_answer_artifact(&dup.to_string(), task.request(), false)
+            .err()
+            .unwrap();
+        assert_eq!(failure_code(&err), "answer_duplicate_history");
+        assert!(completed_artifact_invalid(&err));
+
+        let sharpen = contract::SharpenTask::new(SharpenRequest {
+            id: "sharpen-1".into(),
+            epoch: 52,
+            words: req.words.clone(),
+            min_chars: req.min_chars,
+            max_chars: req.max_chars,
+            history: req.history.clone(),
+            incumbent_draft: "A fresh clock explanation with distinct wording.".into(),
+            round: 1,
+            rubric: "Grade precision and clarity.".into(),
+            guidance: req.guidance.clone(),
+            core_guidance: req.core_guidance.clone(),
+            sharpen_guidance: "Strengthen the mechanism.".into(),
+            critique_context: String::new(),
+        })
+        .unwrap();
+        assert_eq!(sharpen.request().history.len(), 8);
+        assert!(sharpen.prompt_history().len() < 8);
+        assert!(req.history.ends_with(sharpen.prompt_history()));
+        let sharpen_err = validate_sharpen_artifact(&dup.to_string(), sharpen.request())
+            .err()
+            .unwrap();
+        assert_eq!(failure_code(&sharpen_err), "answer_duplicate_history");
+
+        let select = contract::SelectTask::new(SelectRequest {
+            id: "select-1".into(),
+            epoch: 52,
+            words: req.words.clone(),
+            min_chars: req.min_chars,
+            max_chars: req.max_chars,
+            history: req.history.clone(),
+            candidate_a: "Candidate A explains clock invariants.".into(),
+            candidate_b: "Candidate B explains clock bounds.".into(),
+            rubric: "Compare mechanism clarity.".into(),
+            guidance: req.guidance.clone(),
+            core_guidance: req.core_guidance.clone(),
+            select_guidance: "Pick the stronger draft.".into(),
+        })
+        .unwrap();
+        assert_eq!(select.request().history.len(), 8);
+        assert!(select.prompt_history().len() < 8);
+        assert!(req.history.ends_with(select.prompt_history()));
+    }
+
+    #[test]
+    fn empty_history_exceeding_cap_fails_cleanly_as_not_started() {
+        let huge_candidate = "🔥".repeat(8_192);
+        assert!(huge_candidate.encode_utf16().count() == 16_384);
+        assert!(huge_candidate.len() == 32_768);
+        let huge_escaped = "\"".repeat(16_384);
+        assert!(huge_escaped.encode_utf16().count() == 16_384);
+        let sel_err = contract::SelectTask::new(SelectRequest {
+            id: "select-oversize".into(),
+            epoch: 52,
+            words: vec!["clock".into()],
+            min_chars: 5,
+            max_chars: 500,
+            history: Vec::new(),
+            candidate_a: "🔥".repeat(8_192),
+            candidate_b: "🔥".repeat(8_192),
+            rubric: "Compare.".into(),
+            guidance: String::new(),
+            core_guidance: "Evaluate.".into(),
+            select_guidance: String::new(),
+        });
+        assert!(sel_err.is_ok());
+
+        let mut grade_req = request();
+        grade_req.kind = LaneId::Judge;
+        grade_req.min_chars = 0;
+        grade_req.max_chars = 0;
+        grade_req.assignment = Some("a".repeat(64));
+        grade_req.candidate = Some("🔥".repeat(8_192));
+        grade_req.candidate_author = Some("author".into());
+        grade_req.author_history = Some(AuthorHistory {
+            entries: (0..16)
+                .map(|idx| crate::protocol::AuthorPrior {
+                    epoch: idx,
+                    answer_txid: format!("{:064x}", idx + 1),
+                    answer_text: "🔥".repeat(4_000),
+                    seed_words: vec!["clock".into()],
+                    text_truncated: false,
+                })
+                .collect(),
+            coverage: EvidenceCoverage::Supplied,
+        });
+        let err = contract::GradeTask::new(grade_req).unwrap_err();
+        assert!(!execution_may_have_started(&err));
+        assert_eq!(failure_code(&err), "invalid_solver_setup");
+
+        let huge_empty =
+            select_history_start(&[], MAX_TASK_INPUT + 1, MAX_TASK_INPUT + 1, 1024).unwrap_err();
+        assert!(!execution_may_have_started(&huge_empty));
+        assert_eq!(failure_code(&huge_empty), "invalid_solver_setup");
     }
 }

@@ -551,6 +551,7 @@ pub(super) struct HostContext {
     last_table_prune_at: Option<Instant>,
     last_runtime_state: Option<(RuntimeStateKey, Instant)>,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
+    fresh_pace: [Option<(i64, FreshTarget, Instant)>; LaneId::COUNT],
 }
 
 /// Top-level runtime owner separating shared host context from per-lane actors
@@ -688,9 +689,15 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
 }
 #[cfg(test)]
 use crate::runtime::judge::assignment_matches;
-fn payload(request: &SolverRequest, result: &SolverResult) -> Result<Value> {
-    match request.kind {
-        LaneId::Answer => {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelRole {
+    Answer,
+    Judge,
+}
+
+fn model_payload(role: ModelRole, request: &SolverRequest, result: &SolverResult) -> Result<Value> {
+    match role {
+        ModelRole::Answer => {
             let answer = result.answer.as_deref().context("missing model answer")?;
             let length = answer.encode_utf16().count();
             if length < request.min_chars || length > request.max_chars || answer.trim().is_empty()
@@ -702,7 +709,7 @@ fn payload(request: &SolverRequest, result: &SolverResult) -> Result<Value> {
             }
             Ok(json!({"answer":answer}))
         }
-        LaneId::Judge => {
+        ModelRole::Judge => {
             let score = result.score.context("missing judgment score")?;
             let reasoning = result
                 .reasoning
@@ -715,7 +722,15 @@ fn payload(request: &SolverRequest, result: &SolverResult) -> Result<Value> {
                 json!({"assignment":request.assignment.as_deref().context("missing assignment")?,"score":score,"reasoning":reasoning}),
             )
         }
-        LaneId::Mine => Ok(json!({})),
+    }
+}
+
+#[cfg(test)]
+fn payload(request: &SolverRequest, result: &SolverResult) -> Result<Value> {
+    match request.kind {
+        LaneId::Answer => model_payload(ModelRole::Answer, request, result),
+        LaneId::Judge => model_payload(ModelRole::Judge, request, result),
+        LaneId::Mine => bail!("mining has no model payload"),
     }
 }
 

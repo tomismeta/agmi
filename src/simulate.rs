@@ -14,14 +14,15 @@ use crate::config::{
     Config, Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, MAX_GUIDANCE_BYTES, ModelConfig,
 };
 use crate::solver::contract::{
-    AnswerTask, ModelSelection, NativeArtifact, NativeCompletion, NativeExecution, NativeOutcome,
-    NativeReasonCode, NativeRequest, SelectTask, SharpenTask,
+    AnswerTask, ModelSelection, NativeArtifact, NativeAttemptCompletion, NativeCompletion,
+    NativeExecution, NativeOutcome, NativePhase, NativeReasonCode, NativeRequest, SelectTask,
+    SharpenTask,
 };
 use crate::solver::{
-    InferenceStart, PreflightCompletion, PreflightStart, SelectRequest, SharpenRequest,
-    SolverRequest, new_invocation_id, start_preflight,
+    ExecutionDeadline, InferenceStart, PreflightCompletion, PreflightStart, SelectRequest,
+    SharpenRequest, SolverRequest, new_invocation_id, start_preflight,
 };
-use crate::store::{OperationState, Store, now};
+use crate::store::{HistoricalPayloadStatus, Store, classify_historical_answer_payload, now};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -145,55 +146,6 @@ pub struct SimulateAnswerBatchOptions {
     pub max_total_calls: Option<u64>,
     pub output: Option<PathBuf>,
     pub confirm: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HistoricalPayloadStatus {
-    None,
-    PreparedOnly,
-    PossiblySent,
-    ConfirmedSubmitted,
-}
-
-impl HistoricalPayloadStatus {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::PreparedOnly => "prepared_only",
-            Self::PossiblySent => "possibly_sent",
-            Self::ConfirmedSubmitted => "confirmed_submitted",
-        }
-    }
-
-    const fn baseline_label(self) -> &'static str {
-        match self {
-            Self::ConfirmedSubmitted => "historical_submitted",
-            Self::PossiblySent => "historical_possibly_sent",
-            Self::PreparedOnly | Self::None => "historical_prepared",
-        }
-    }
-
-    fn classify(op: &crate::store::Operation, has_answer: bool) -> Self {
-        if !has_answer {
-            return Self::None;
-        }
-        match OperationState::parse(&op.state) {
-            Some(
-                OperationState::Queued
-                | OperationState::IncludedPending
-                | OperationState::Confirmed
-                | OperationState::Completed
-                | OperationState::Final,
-            ) => Self::ConfirmedSubmitted,
-            Some(OperationState::Rejected | OperationState::Refused | OperationState::Expired)
-                if op.job_id.is_some() || op.txid.is_some() =>
-            {
-                Self::ConfirmedSubmitted
-            }
-            Some(OperationState::Dispatching | OperationState::Unknown) => Self::PossiblySent,
-            _ => Self::PreparedOnly,
-        }
-    }
 }
 
 struct ReconstructedInputs {
@@ -922,7 +874,7 @@ fn reconstruct_inputs_pinned(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let payload_status = HistoricalPayloadStatus::classify(&op, submitted_answer.is_some());
+    let payload_status = classify_historical_answer_payload(&op, submitted_answer.is_some());
     if opts.start_from == StartFrom::Submitted {
         ensure!(
             submitted_answer.is_some()
@@ -1364,13 +1316,63 @@ fn reconstruct_inputs_pinned(
     })
 }
 
-async fn execute_native_slot(
+const SIMULATE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct SlotBudget {
+    slot_timeout: Duration,
+    run_deadline_at: i64,
+    run_deadline_instant: tokio::time::Instant,
+}
+
+impl SlotBudget {
+    fn launch_deadline(self) -> Option<ExecutionDeadline> {
+        ExecutionDeadline::from_run_deadlines(
+            self.slot_timeout,
+            self.run_deadline_at,
+            self.run_deadline_instant,
+        )
+    }
+
+    fn remaining_budget(self) -> Option<Duration> {
+        let deadline = self.launch_deadline()?;
+        deadline
+            .at
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+    }
+}
+
+fn not_started_deadline_completion(preflight_started_at: Option<i64>) -> NativeCompletion {
+    NativeCompletion {
+        result: Err(NativeReasonCode::ModelDeadlineExceeded),
+        evidence: NativeAttemptCompletion {
+            phase: NativePhase::Preflight,
+            execution: NativeExecution::NotStarted,
+            outcome: NativeOutcome::NotStarted,
+            reason_code: NativeReasonCode::ModelDeadlineExceeded,
+            grade_failure: None,
+            select_failure: None,
+            process_failure: None,
+            collected_at: Some(now()),
+            preflight_started_at,
+            inference_spawned_at: None,
+            reported: Default::default(),
+            cancellation: Default::default(),
+        },
+    }
+}
+
+async fn execute_native_slot_bounded(
     request: NativeRequest,
     model: ModelConfig,
-    timeout: Duration,
+    budget: SlotBudget,
 ) -> Result<NativeCompletion> {
+    let Some(preflight_budget) = budget.remaining_budget() else {
+        return Ok(not_started_deadline_completion(None));
+    };
     let selection = ModelSelection::new(&model)?;
-    let preflight = match start_preflight(request, selection, timeout) {
+    let preflight = match start_preflight(request, selection, preflight_budget) {
         PreflightStart::Started(flight) => flight.collect().await,
         PreflightStart::Finished(done) => return Ok(done),
     };
@@ -1378,12 +1380,48 @@ async fn execute_native_slot(
         PreflightCompletion::Pending(pending) => pending,
         PreflightCompletion::Finished(done) => return Ok(done),
     };
-    let deadline = pending.execution_deadline();
-    let flight = match pending.start(deadline) {
+    let Some(deadline) = budget.launch_deadline() else {
+        let started_at = pending.preflight_started_at();
+        drop(pending);
+        return Ok(not_started_deadline_completion(Some(started_at)));
+    };
+    let flight = match pending.start_with_launch_deadline(deadline) {
         InferenceStart::Started(flight) => flight,
         InferenceStart::Finished(done) => return Ok(*done),
     };
     Ok(flight.receive().await.finish())
+}
+
+async fn with_confirmed_cleanup<T, Fut>(
+    confirm: bool,
+    cleanup_timeout: Duration,
+    body: Fut,
+) -> Result<T>
+where
+    Fut: Future<Output = Result<T>>,
+{
+    let result = body.await;
+    if !confirm {
+        return result;
+    }
+    let deadline = tokio::time::Instant::now() + cleanup_timeout;
+    let cleanup = crate::solver::drain_native_cleanup_until(deadline).await;
+    match (result, cleanup) {
+        (Ok(value), Ok(true)) => Ok(value),
+        (Ok(_), Ok(false)) => bail!(
+            "native solver cleanup timed out after {}ms",
+            cleanup_timeout.as_millis()
+        ),
+        (Ok(_), Err(err)) => Err(err.context("native solver cleanup failed")),
+        (Err(err), Ok(true)) => Err(err),
+        (Err(err), Ok(false)) => Err(err.context(format!(
+            "native solver cleanup timed out after {}ms",
+            cleanup_timeout.as_millis()
+        ))),
+        (Err(err), Err(cleanup_err)) => {
+            Err(err.context(format!("native solver cleanup failed: {cleanup_err}")))
+        }
+    }
 }
 
 fn map_execution(exec: NativeExecution) -> SlotExecution {
@@ -1441,19 +1479,26 @@ async fn run_counted_slot<F, Fut>(
     runner: &mut F,
     req: NativeRequest,
     model: ModelConfig,
-    timeout: Duration,
+    budget: SlotBudget,
 ) -> Result<(NativeCompletion, SlotExecution, SlotOutcome)>
 where
-    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    F: FnMut(NativeRequest, ModelConfig, SlotBudget) -> Fut,
     Fut: Future<Output = Result<NativeCompletion>>,
 {
+    if budget.launch_deadline().is_none() {
+        return Ok((
+            not_started_deadline_completion(None),
+            SlotExecution::NotStarted,
+            SlotOutcome::NotStarted,
+        ));
+    }
     if let Some(cur) = *allowance {
         *allowance = Some(
             crate::decision::answer_loop::debit(cur)
                 .context("approved simulation call allowance exhausted")?,
         );
     }
-    let comp = runner(req, model, timeout).await?;
+    let comp = runner(req, model, budget).await?;
     let exec = map_execution(comp.evidence.execution);
     let outcome = map_outcome(comp.evidence.outcome);
     if exec == SlotExecution::NotStarted {
@@ -1471,9 +1516,63 @@ pub async fn simulate_answer(
     config: &Config,
     opts: &SimulateAnswerOptions,
 ) -> Result<Value> {
-    simulate_answer_with_runner(config_path, config, opts, execute_native_slot).await
+    with_confirmed_cleanup(opts.confirm, SIMULATE_CLEANUP_TIMEOUT, async {
+        Ok(simulate_answer_with_budget_runner_in_dir(
+            config_path,
+            config,
+            opts,
+            None,
+            None,
+            execute_native_slot_bounded,
+        )
+        .await?
+        .data)
+    })
+    .await
 }
 
+#[cfg(test)]
+async fn simulate_answer_with_cleanup_timeout<F, Fut>(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerOptions,
+    cleanup_timeout: Duration,
+    mut runner: F,
+) -> Result<Value>
+where
+    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    Fut: Future<Output = Result<NativeCompletion>>,
+{
+    with_confirmed_cleanup(opts.confirm, cleanup_timeout, async {
+        Ok(simulate_answer_with_budget_runner_in_dir(
+            config_path,
+            config,
+            opts,
+            None,
+            None,
+            |req, model, budget| {
+                let fut = budget
+                    .remaining_budget()
+                    .map(|timeout| runner(req, model, timeout));
+                async move {
+                    match fut {
+                        Some(f) => f.await,
+                        None => Ok(not_started_deadline_completion(None)),
+                    }
+                }
+            },
+        )
+        .await?
+        .data)
+    })
+    .await
+}
+
+#[cfg(test)]
+static CLEANUP_TEST_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
+#[cfg(test)]
 async fn simulate_answer_with_runner<F, Fut>(
     config_path: &Path,
     config: &Config,
@@ -1484,14 +1583,18 @@ where
     F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
     Fut: Future<Output = Result<NativeCompletion>>,
 {
-    Ok(
-        simulate_answer_with_runner_in_dir(config_path, config, opts, None, None, runner)
-            .await?
-            .data,
+    let _cleanup_shared = CLEANUP_TEST_LOCK.read().await;
+    simulate_answer_with_cleanup_timeout(
+        config_path,
+        config,
+        opts,
+        SIMULATE_CLEANUP_TIMEOUT,
+        runner,
     )
+    .await
 }
 
-async fn simulate_answer_with_runner_in_dir<F, Fut>(
+async fn simulate_answer_with_budget_runner_in_dir<F, Fut>(
     config_path: &Path,
     config: &Config,
     opts: &SimulateAnswerOptions,
@@ -1500,7 +1603,7 @@ async fn simulate_answer_with_runner_in_dir<F, Fut>(
     mut runner: F,
 ) -> Result<SimulateSingleOutcome>
 where
-    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    F: FnMut(NativeRequest, ModelConfig, SlotBudget) -> Fut,
     Fut: Future<Output = Result<NativeCompletion>>,
 {
     let owned_pinned_dir = if pinned_dir_override.is_some() {
@@ -1638,7 +1741,11 @@ where
         });
     }
 
-    let started_at = now();
+    let started_tokio = tokio::time::Instant::now();
+    let wall_started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let started_at = i64::try_from(wall_started.as_secs()).unwrap_or(i64::MAX);
     let started_instant = Instant::now();
     let nonce = new_invocation_id()?;
     let run_id = format!(
@@ -1659,13 +1766,13 @@ where
     );
     let run_deadline_at =
         started_at.saturating_add(inputs.run_timeout_seconds.min(i64::MAX as u64) as i64);
-    let clamped_stage_timeout = || {
-        crate::answerloop::clamped_slot_budget(
-            inputs.slot_timeout_seconds,
-            run_deadline_at.saturating_sub(now()),
-            None,
-        )
-        .unwrap_or_else(|| Duration::from_secs(1))
+    let run_deadline_instant = started_tokio
+        .checked_add(Duration::from_secs(inputs.run_timeout_seconds))
+        .unwrap_or(started_tokio);
+    let slot_budget = SlotBudget {
+        slot_timeout: Duration::from_secs(inputs.slot_timeout_seconds),
+        run_deadline_at,
+        run_deadline_instant,
     };
     let plan_max_calls = if opts.start_from == StartFrom::Submitted {
         // The seeded historical incumbent occupies one Completed slot in the pure
@@ -1737,7 +1844,17 @@ where
 
     let (winner_slot_id, stop_reason) = loop {
         let remaining_budget = inputs.max_calls.saturating_sub(calls_used);
-        match next_directive(&plan, &observed_slots, u64::from(remaining_budget), now()) {
+        let effective_now = if tokio::time::Instant::now() >= run_deadline_instant {
+            now().max(run_deadline_at)
+        } else {
+            now()
+        };
+        match next_directive(
+            &plan,
+            &observed_slots,
+            u64::from(remaining_budget),
+            effective_now,
+        ) {
             LoopDirective::Wait => bail!("unexpected Wait in sequential simulator"),
             LoopDirective::CommitWinner {
                 slot_id,
@@ -1768,7 +1885,7 @@ where
                     &mut runner,
                     req,
                     inputs.pitch_model.clone(),
-                    clamped_stage_timeout(),
+                    slot_budget,
                 )
                 .await?;
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
@@ -1883,7 +2000,7 @@ where
                     &mut runner,
                     req,
                     inputs.sharpen_model.clone(),
-                    clamped_stage_timeout(),
+                    slot_budget,
                 )
                 .await?;
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
@@ -2001,7 +2118,7 @@ where
                     &mut runner,
                     req,
                     inputs.select_model.clone(),
-                    clamped_stage_timeout(),
+                    slot_budget,
                 )
                 .await?;
                 let mut fallback_run_id: Option<String> = None;
@@ -2138,6 +2255,8 @@ where
         }
     };
 
+    let winner_slot_id =
+        winner_slot_id.filter(|id| crate::answerloop::winner_eligible(&observed_slots, *id));
     let winner_answer = winner_slot_id.and_then(|id| drafts.get(&id).cloned());
     let mut simulated_local_comparison = Value::Null;
     let mut comparison_native_execution: Option<NativeExecution> = None;
@@ -2172,7 +2291,7 @@ where
                 "basis": "skipped_after_unknown_slot",
                 "preferred": "undecided",
             });
-        } else if now() >= run_deadline_at {
+        } else if tokio::time::Instant::now() >= run_deadline_instant || now() >= run_deadline_at {
             simulated_local_comparison = json!({
                 "official_grade": false,
                 "eligibility_assessed": false,
@@ -2211,7 +2330,7 @@ where
                 &mut runner,
                 req,
                 inputs.select_model.clone(),
-                clamped_stage_timeout(),
+                slot_budget,
             )
             .await?;
             comparison_native_execution = Some(comp.evidence.execution);
@@ -2631,17 +2750,82 @@ pub async fn simulate_answer_batch(
     config: &Config,
     opts: &SimulateAnswerBatchOptions,
 ) -> Result<Value> {
-    simulate_answer_batch_with_runner(config_path, config, opts, execute_native_slot).await
+    with_confirmed_cleanup(opts.confirm, SIMULATE_CLEANUP_TIMEOUT, async {
+        simulate_answer_batch_with_budget_runner_inner(
+            config_path,
+            config,
+            opts,
+            execute_native_slot_bounded,
+        )
+        .await
+    })
+    .await
 }
 
+#[cfg(test)]
+async fn simulate_answer_batch_with_cleanup_timeout<F, Fut>(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerBatchOptions,
+    cleanup_timeout: Duration,
+    mut runner: F,
+) -> Result<Value>
+where
+    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    Fut: Future<Output = Result<NativeCompletion>>,
+{
+    with_confirmed_cleanup(opts.confirm, cleanup_timeout, async {
+        simulate_answer_batch_with_budget_runner_inner(
+            config_path,
+            config,
+            opts,
+            |req, model, budget| {
+                let fut = budget
+                    .remaining_budget()
+                    .map(|timeout| runner(req, model, timeout));
+                async move {
+                    match fut {
+                        Some(f) => f.await,
+                        None => Ok(not_started_deadline_completion(None)),
+                    }
+                }
+            },
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg(test)]
 async fn simulate_answer_batch_with_runner<F, Fut>(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerBatchOptions,
+    runner: F,
+) -> Result<Value>
+where
+    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    Fut: Future<Output = Result<NativeCompletion>>,
+{
+    let _cleanup_shared = CLEANUP_TEST_LOCK.read().await;
+    simulate_answer_batch_with_cleanup_timeout(
+        config_path,
+        config,
+        opts,
+        SIMULATE_CLEANUP_TIMEOUT,
+        runner,
+    )
+    .await
+}
+
+async fn simulate_answer_batch_with_budget_runner_inner<F, Fut>(
     config_path: &Path,
     config: &Config,
     opts: &SimulateAnswerBatchOptions,
     mut runner: F,
 ) -> Result<Value>
 where
-    F: FnMut(NativeRequest, ModelConfig, Duration) -> Fut,
+    F: FnMut(NativeRequest, ModelConfig, SlotBudget) -> Fut,
     Fut: Future<Output = Result<NativeCompletion>>,
 {
     ensure!(
@@ -2854,7 +3038,7 @@ where
                 epoch: *epoch,
                 preloaded: Some(preloaded_guidance.clone()),
             };
-            match simulate_answer_with_runner_in_dir(
+            match simulate_answer_with_budget_runner_in_dir(
                 config_path,
                 config,
                 &op_opts,
@@ -3044,15 +3228,15 @@ where
         };
         let epoch_started = Instant::now();
         let attempted_calls = std::sync::atomic::AtomicU64::new(0);
-        let res = simulate_answer_with_runner_in_dir(
+        let res = simulate_answer_with_budget_runner_in_dir(
             config_path,
             config,
             &op_opts,
             Some(child_dir_fd),
             Some(&pin),
-            |req, model, timeout| {
+            |req, model, budget| {
                 attempted_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                runner(req, model, timeout)
+                runner(req, model, budget)
             },
         )
         .await;
@@ -3567,7 +3751,6 @@ mod tests {
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: "inv-sim-0",
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -5867,7 +6050,11 @@ mod tests {
             .unwrap();
             let ro = Store::read_only(&config).unwrap().unwrap();
             assert_eq!(
-                ro.canonical_answer_operation_for_epoch(55).unwrap(),
+                ro.canonical_answer_operation_for_epoch_with_overrides(
+                    55,
+                    crate::store::SimulationSelectionOverrides::default()
+                )
+                .unwrap(),
                 Some(bound_rej_id),
                 "bound rejected valid answer must outrank newer prepared-only and Unicode-whitespace-only rows"
             );
@@ -6347,5 +6534,224 @@ mod tests {
             json!("incumbent_kept_after_slot_unknown")
         );
         assert_eq!(seq.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qualification_delay_exhausting_run_deadline_returns_not_started_without_one_second_fallback()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let expired_budget = SlotBudget {
+            slot_timeout: Duration::from_secs(30),
+            run_deadline_at: now() + 30,
+            run_deadline_instant: tokio::time::Instant::now(),
+        };
+        assert!(expired_budget.launch_deadline().is_none());
+
+        let mut allowance = Some(crate::decision::answer_loop::Allowance {
+            approved: 2,
+            spent: 0,
+        });
+        let mut calls_used = 0u32;
+        let invoked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let invoked_ref = std::sync::Arc::clone(&invoked);
+        let task = AnswerTask::new_answerloop_pitch(SolverRequest {
+            id: "qual-expired-1".into(),
+            kind: LaneId::Answer,
+            epoch: 52,
+            words: vec!["state".into()],
+            min_chars: 10,
+            max_chars: 200,
+            assignment: None,
+            candidate: None,
+            history: Vec::new(),
+            guidance: String::new(),
+            core_guidance: "Write a clear answer.".into(),
+            candidate_author: None,
+            author_history: None,
+        })
+        .unwrap();
+        let (comp, exec, outcome) = run_counted_slot(
+            &mut allowance,
+            &mut calls_used,
+            &mut move |_, _, _| {
+                invoked_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(fake_ok_answer("never called")) }
+            },
+            NativeRequest::Answer(task.clone()),
+            ModelConfig::default(),
+            expired_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec, SlotExecution::NotStarted);
+        assert_eq!(outcome, SlotOutcome::NotStarted);
+        assert_eq!(
+            comp.evidence.reason_code,
+            NativeReasonCode::ModelDeadlineExceeded
+        );
+        assert_eq!(calls_used, 0);
+        assert_eq!(allowance.unwrap().spent, 0);
+        assert_eq!(invoked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let launched_marker = tmp.path().join("inference-launched");
+        let interpreter = tmp.path().join("fake-interp");
+        std::fs::write(
+            &interpreter,
+            format!(
+                "#!/bin/sh\nprintf launched > '{}'\nexit 0\n",
+                launched_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let command =
+            serde_json::to_string(&vec![interpreter.to_str().unwrap(), "-I", "-c", "fixture"])
+                .unwrap();
+        let executable = tmp.path().join("slow-qual-hermes");
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\nsleep 0.25\nprintf '%s' '{command}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let model = ModelConfig {
+            executable,
+            ..ModelConfig::default()
+        };
+        let budget = SlotBudget {
+            slot_timeout: Duration::from_secs(30),
+            run_deadline_at: now() + 60,
+            run_deadline_instant: tokio::time::Instant::now() + Duration::from_millis(120),
+        };
+        let comp = execute_native_slot_bounded(NativeRequest::Answer(task), model, budget)
+            .await
+            .unwrap();
+        assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
+        assert_eq!(comp.evidence.outcome, NativeOutcome::NotStarted);
+        assert_eq!(
+            comp.evidence.reason_code,
+            NativeReasonCode::ModelDeadlineExceeded
+        );
+        assert!(!launched_marker.exists());
+    }
+
+    #[tokio::test]
+    async fn confirmed_simulate_single_and_batch_fail_when_cleanup_times_out() {
+        struct ReleaseGuard(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        assert_eq!(SIMULATE_CLEANUP_TIMEOUT, Duration::from_secs(2));
+        let (tmp, config, _native_op_id, al_op_id) = sim_fixture();
+        let config_path = tmp.path().join("config.toml");
+
+        let dry_opts = SimulateAnswerOptions {
+            operation_id: al_op_id,
+            pitch_count: Some(1),
+            max_sharpen_rounds: Some(0),
+            model: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            user_guidance_file: None,
+            rubric_file: None,
+            sharpen_guidance_file: None,
+            select_guidance_file: None,
+            start_from: StartFrom::Fresh,
+            max_total_calls: None,
+            output: None,
+            confirm: false,
+        };
+        let confirmed_opts = SimulateAnswerOptions {
+            confirm: true,
+            output: Some(tmp.path().join("cleanup-timeout-single.json")),
+            ..dry_opts.clone()
+        };
+        let batch_opts = SimulateAnswerBatchOptions {
+            start_epoch: 52,
+            end_epoch: 52,
+            pitch_count: Some(1),
+            max_sharpen_rounds: Some(0),
+            model: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            user_guidance_file: None,
+            rubric_file: None,
+            sharpen_guidance_file: None,
+            select_guidance_file: None,
+            start_from: StartFrom::Fresh,
+            max_total_calls: None,
+            output: Some(tmp.path().join("cleanup-timeout-batch.json")),
+            confirm: true,
+        };
+
+        let _cleanup_exclusive = CLEANUP_TEST_LOCK.write().await;
+        let guard = ReleaseGuard(Some(crate::solver::pause_native_cleanup_for_test().await));
+
+        let dry_ok = simulate_answer_with_cleanup_timeout(
+            &config_path,
+            &config,
+            &dry_opts,
+            Duration::from_millis(40),
+            |_, _, _| async { unreachable!() },
+        )
+        .await;
+        assert!(dry_ok.is_ok());
+
+        let single_err = simulate_answer_with_cleanup_timeout(
+            &config_path,
+            &config,
+            &confirmed_opts,
+            Duration::from_millis(40),
+            |req, _, _| async move {
+                match req {
+                    NativeRequest::Answer(_) => Ok(fake_ok_answer(
+                        "Durable state machine journals preserve proof.",
+                    )),
+                    NativeRequest::Select(_) => Ok(fake_ok_select(SelectChoice::A)),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{single_err:#}").contains("cleanup timed out"));
+
+        let batch_err = simulate_answer_batch_with_cleanup_timeout(
+            &config_path,
+            &config,
+            &batch_opts,
+            Duration::from_millis(40),
+            |req, _, _| async move {
+                match req {
+                    NativeRequest::Answer(_) => Ok(fake_ok_answer(
+                        "Durable state machine journals preserve proof.",
+                    )),
+                    NativeRequest::Select(_) => Ok(fake_ok_select(SelectChoice::A)),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{batch_err:#}").contains("cleanup timed out"));
+        drop(guard);
+        assert!(
+            crate::solver::drain_native_cleanup_until(
+                tokio::time::Instant::now() + Duration::from_secs(2)
+            )
+            .await
+            .unwrap()
+        );
     }
 }

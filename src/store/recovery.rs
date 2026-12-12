@@ -78,6 +78,63 @@ pub fn parse_since_timestamp(raw: &str, reference_now: i64) -> Result<i64> {
     Ok(ts)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoricalPayloadStatus {
+    None,
+    PreparedOnly,
+    PossiblySent,
+    ConfirmedSubmitted,
+}
+
+impl HistoricalPayloadStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PreparedOnly => "prepared_only",
+            Self::PossiblySent => "possibly_sent",
+            Self::ConfirmedSubmitted => "confirmed_submitted",
+        }
+    }
+
+    pub(crate) const fn baseline_label(self) -> &'static str {
+        match self {
+            Self::ConfirmedSubmitted => "historical_submitted",
+            Self::PossiblySent => "historical_possibly_sent",
+            Self::PreparedOnly | Self::None => "historical_prepared",
+        }
+    }
+
+    pub(crate) fn classify(op: &Operation, has_answer: bool) -> Self {
+        if !has_answer {
+            return Self::None;
+        }
+        match OperationState::parse(&op.state) {
+            Some(
+                OperationState::Queued
+                | OperationState::IncludedPending
+                | OperationState::Confirmed
+                | OperationState::Completed
+                | OperationState::Final,
+            ) => Self::ConfirmedSubmitted,
+            Some(
+                OperationState::Rejected
+                | OperationState::Refused
+                | OperationState::Expired
+                | OperationState::Stale,
+            ) if op.job_id.is_some() || op.txid.is_some() => Self::ConfirmedSubmitted,
+            Some(OperationState::Dispatching | OperationState::Unknown) => Self::PossiblySent,
+            _ => Self::PreparedOnly,
+        }
+    }
+}
+
+pub(crate) fn classify_historical_answer_payload(
+    op: &Operation,
+    has_answer: bool,
+) -> HistoricalPayloadStatus {
+    HistoricalPayloadStatus::classify(op, has_answer)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OperationsFilter<'a> {
     pub kind: Option<LaneId>,
@@ -504,18 +561,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Select the canonical historical Answer operation for a given epoch (read-only),
-    /// aligning tier 0 with `HistoricalPayloadStatus::ConfirmedSubmitted` (including bound
-    /// `rejected`/`refused`/`expired` answers with captured payloads) and matching Rust
-    /// `str::trim()` non-blank validation so whitespace-only rows never mask a valid baseline.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn canonical_answer_operation_for_epoch(&self, epoch: u64) -> Result<Option<i64>> {
-        self.canonical_answer_operation_for_epoch_with_overrides(
-            epoch,
-            SimulationSelectionOverrides::default(),
-        )
-    }
-
     /// Returns true if any answer operation in `start_epoch..=end_epoch` might reconstruct
     /// via the non-AnswerLoop native path (needing configured/bundled rubric & sharpen fallbacks).
     pub(crate) fn epoch_range_has_native_answer_candidate(
@@ -580,14 +625,11 @@ impl Store {
                 .and_then(|p| p.get("answer"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty());
-            let has_usable_answer = submitted_answer.is_some();
-            let confirmed_submitted_state =
-                matches!(
-                    op.state.as_str(),
-                    "final" | "completed" | "confirmed" | "included_pending" | "queued"
-                ) || (matches!(op.state.as_str(), "rejected" | "refused" | "expired")
-                    && (op.job_id.is_some() || op.txid.is_some()));
-            if overrides.require_submitted && !(has_usable_answer && confirmed_submitted_state) {
+            let payload_status =
+                classify_historical_answer_payload(&op, submitted_answer.is_some());
+            if overrides.require_submitted
+                && payload_status != HistoricalPayloadStatus::ConfirmedSubmitted
+            {
                 continue;
             }
             let Ok(origin_id) = self.payload_origin_operation_id(id) else {
@@ -771,12 +813,11 @@ impl Store {
             if !task_eligible {
                 continue;
             }
-            let tier = if has_usable_answer && confirmed_submitted_state {
-                0
-            } else if has_usable_answer {
-                1
-            } else {
-                2
+            let tier = match payload_status {
+                HistoricalPayloadStatus::ConfirmedSubmitted => 0,
+                HistoricalPayloadStatus::PossiblySent => 1,
+                HistoricalPayloadStatus::PreparedOnly => 2,
+                HistoricalPayloadStatus::None => 3,
             };
             if best.is_none_or(|(best_tier, _)| tier < best_tier) {
                 best = Some((tier, id));

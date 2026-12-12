@@ -54,6 +54,7 @@ impl HostAccess {
                 last_table_prune_at: None,
                 last_runtime_state: None,
                 last_admission_observations: std::array::from_fn(|_| None),
+                fresh_pace: std::array::from_fn(|_| None),
             },
             lanes: NativeLanes::default(),
         })
@@ -311,14 +312,47 @@ impl HostContext {
         if !self.effect_allowed(kind) {
             return false;
         }
-        self.once
-            .as_ref()
-            .is_none_or(|plan| !plan.lane(kind).fresh.contains(&(id, target)))
+        if let Some(plan) = self.once.as_ref()
+            && plan.lane(kind).fresh.contains(&(id, target))
+        {
+            return false;
+        }
+        if let Some((paced_id, paced_target, until)) =
+            self.fresh_pace[crate::runtime::registry::lane_index(kind)]
+            && paced_id == id
+            && paced_target == target
+            && Instant::now() < until
+        {
+            return false;
+        }
+        true
     }
 
     pub(in crate::runtime) fn consume_fresh(&mut self, kind: LaneId, id: i64, target: FreshTarget) {
         if let Some(plan) = self.once.as_mut() {
             plan.lane_mut(kind).fresh.insert((id, target));
+        }
+    }
+
+    pub(in crate::runtime) fn pace_fresh(&mut self, kind: LaneId, id: i64, target: FreshTarget) {
+        let delay = self
+            .config
+            .discovery_poll_seconds(kind, self.jitter(kind, "poll"))
+            .max(1);
+        self.fresh_pace[crate::runtime::registry::lane_index(kind)] =
+            Some((id, target, Instant::now() + Duration::from_secs(delay)));
+    }
+
+    pub(in crate::runtime) fn clear_fresh_pace(
+        &mut self,
+        kind: LaneId,
+        id: i64,
+        target: FreshTarget,
+    ) {
+        let slot = &mut self.fresh_pace[crate::runtime::registry::lane_index(kind)];
+        if matches!(*slot, Some((paced_id, paced_target, _)) if paced_id == id && paced_target == target)
+        {
+            *slot = None;
         }
     }
 

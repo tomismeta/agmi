@@ -573,7 +573,14 @@ impl ModelSlot {
                     op.state = "discarded".into();
                     "late_model_result_discarded"
                 } else {
-                    match payload(work.request.request(), &result) {
+                    let role = match &work.request {
+                        NativeRequest::Answer(_) => ModelRole::Answer,
+                        NativeRequest::Grade(_) => ModelRole::Judge,
+                        NativeRequest::Sharpen(_) | NativeRequest::Select(_) => {
+                            unreachable!("AnswerLoop slots use AnswerLoop executor")
+                        }
+                    };
+                    match model_payload(role, work.request.request(), &result) {
                         Ok(payload) => {
                             op.payload = Some(payload);
                             op.state = "generated".into();

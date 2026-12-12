@@ -831,7 +831,6 @@ async fn answerloop_once_refuses_fresh_multicall_run_and_dispatches_existing_win
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-once-precommitted",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -995,7 +994,6 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
                             presentation_order: None,
                             requested_route_json: "{}",
                             invocation_id: &format!("inv-disq-{order:?}-{slot_index}"),
-                            input_material_id: None,
                         },
                     )
                     .unwrap()
@@ -1056,7 +1054,6 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
                     presentation_order: Some(order),
                     requested_route_json: "{}",
                     invocation_id: &sel_inv,
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -2289,7 +2286,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
                 presentation_order: None,
                 requested_route_json: "{\"harness\":\"omp\",\"model\":\"test\"}",
                 invocation_id: "inv-c9-0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -2338,7 +2334,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
                 presentation_order: None,
                 requested_route_json: "{\"harness\":\"omp\",\"model\":\"test\"}",
                 invocation_id: "inv-c9-1",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -2382,7 +2377,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-c9-2",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -2559,7 +2553,6 @@ async fn commit_pending_winner_retries_exact_winner_after_real_sqlite_busy_lock(
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-busy-0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -2765,7 +2758,6 @@ async fn cancel_commits_pending_winner_and_failed_close_retains_run() {
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: inv_id,
-                    input_material_id: None,
                 },
             )
             .unwrap()

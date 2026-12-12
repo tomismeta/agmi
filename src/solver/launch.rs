@@ -40,27 +40,56 @@ pub(crate) struct ExecutionDeadline {
 }
 
 impl ExecutionDeadline {
+    #[cfg(test)]
     pub(crate) fn from_budget_capped(budget: Duration, max_unix_seconds: i64) -> Option<Self> {
         if budget.is_zero() || max_unix_seconds <= 0 {
             return None;
         }
-        // Capture monotonic instant before wall clock so `at` never overshoots `max_unix_seconds`.
         let now_instant = tokio::time::Instant::now();
         let wall_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let cap_wall = Duration::from_secs(u64::try_from(max_unix_seconds).ok()?);
         let remaining_cap = cap_wall.checked_sub(wall_now)?;
-        if remaining_cap.is_zero() {
-            return None;
-        }
-        let effective = budget.min(remaining_cap);
+        let slot_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+        let wall_ns = u64::try_from(remaining_cap.as_nanos()).unwrap_or(u64::MAX);
+        let effective_ns = crate::decision::answer_loop::clamp(slot_ns, wall_ns, u64::MAX)?;
+        let effective = Duration::from_nanos(effective_ns);
         let at = now_instant.checked_add(effective)?;
         let target_wall = wall_now.saturating_add(effective);
         let unix_seconds = i64::try_from(target_wall.as_secs())
             .unwrap_or(i64::MAX)
             .saturating_add(i64::from(target_wall.subsec_nanos() != 0))
             .min(max_unix_seconds);
+        Some(Self { at, unix_seconds })
+    }
+
+    pub(crate) fn from_run_deadlines(
+        slot_timeout: Duration,
+        run_deadline_at: i64,
+        run_deadline_instant: tokio::time::Instant,
+    ) -> Option<Self> {
+        if run_deadline_at <= 0 {
+            return None;
+        }
+        let now_instant = tokio::time::Instant::now();
+        let wall_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let remaining_mono = run_deadline_instant.checked_duration_since(now_instant)?;
+        let cap_wall = Duration::from_secs(u64::try_from(run_deadline_at).ok()?);
+        let remaining_wall = cap_wall.checked_sub(wall_now)?;
+        let slot_ns = u64::try_from(slot_timeout.as_nanos()).unwrap_or(u64::MAX);
+        let wall_ns = u64::try_from(remaining_wall.as_nanos()).unwrap_or(u64::MAX);
+        let mono_ns = u64::try_from(remaining_mono.as_nanos()).unwrap_or(u64::MAX);
+        let effective_ns = crate::decision::answer_loop::clamp(slot_ns, wall_ns, mono_ns)?;
+        let effective = Duration::from_nanos(effective_ns);
+        let at = now_instant.checked_add(effective)?;
+        let target_wall = wall_now.saturating_add(effective);
+        let unix_seconds = i64::try_from(target_wall.as_secs())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::from(target_wall.subsec_nanos() != 0))
+            .min(run_deadline_at);
         Some(Self { at, unix_seconds })
     }
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct AnswerTask {
     request: Arc<SolverRequest>,
+    prompt_history_start: usize,
     allow_prose_invalid: bool,
 }
 impl AnswerTask {
@@ -20,10 +21,17 @@ impl AnswerTask {
             !request.core_guidance.trim().is_empty(),
             SolverNotStarted("core_guidance_missing")
         );
-        encode_request(&request)
+        let prompt_history_start = budget_solver_request(
+            &request,
+            ANSWER_SECURITY_AND_OUTPUT,
+            ANSWER_OUTPUT_REQUIREMENT,
+        )
+        .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        encode_solver_request_view(&request, prompt_history_start)
             .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
         Ok(Self {
             request: Arc::new(request),
+            prompt_history_start,
             allow_prose_invalid,
         })
     }
@@ -36,41 +44,48 @@ impl AnswerTask {
     pub fn request(&self) -> &SolverRequest {
         &self.request
     }
+    pub fn prompt_history(&self) -> &[String] {
+        &self.request.history[self.prompt_history_start..]
+    }
     pub fn allow_prose_invalid(&self) -> bool {
         self.allow_prose_invalid
     }
 }
 #[derive(Clone, Debug)]
 pub(crate) struct GradeTask(Arc<SolverRequest>);
-macro_rules! task {
-    ($name:ident, $kind:ident) => {
-        impl $name {
-            pub fn new(request: SolverRequest) -> Result<Self> {
-                ensure!(request.kind == LaneId::$kind, "task role mismatch");
-                ensure!(
-                    safe_identifier(&request.id),
-                    SolverNotStarted("invalid_solver_setup")
-                );
-                validate_request(&request)
-                    .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
-                ensure!(
-                    !request.core_guidance.trim().is_empty(),
-                    SolverNotStarted("core_guidance_missing")
-                );
-                encode_request(&request)
-                    .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
-                Ok(Self(Arc::new(request)))
-            }
-            pub fn request(&self) -> &SolverRequest {
-                &self.0
-            }
-        }
-    };
+impl GradeTask {
+    pub fn new(request: SolverRequest) -> Result<Self> {
+        ensure!(request.kind == LaneId::Judge, "task role mismatch");
+        ensure!(
+            safe_identifier(&request.id),
+            SolverNotStarted("invalid_solver_setup")
+        );
+        validate_request(&request)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        ensure!(
+            !request.core_guidance.trim().is_empty(),
+            SolverNotStarted("core_guidance_missing")
+        );
+        let _ = budget_solver_request(
+            &request,
+            JUDGE_SECURITY_AND_OUTPUT,
+            JUDGE_OUTPUT_REQUIREMENT,
+        )
+        .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        encode_solver_request_view(&request, 0)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        Ok(Self(Arc::new(request)))
+    }
+    pub fn request(&self) -> &SolverRequest {
+        &self.0
+    }
 }
-task!(GradeTask, Judge);
 
 #[derive(Clone, Debug)]
-pub(crate) struct SharpenTask(Arc<SharpenRequest>);
+pub(crate) struct SharpenTask {
+    request: Arc<SharpenRequest>,
+    prompt_history_start: usize,
+}
 impl SharpenTask {
     pub fn new(mut request: SharpenRequest) -> Result<Self> {
         ensure!(
@@ -83,24 +98,47 @@ impl SharpenTask {
             !request.core_guidance.trim().is_empty(),
             SolverNotStarted("core_guidance_missing")
         );
-        if encode_tagged_request("sharpen", &request).is_err() {
-            if !request.critique_context.is_empty() {
-                request.critique_context.clear();
-                encode_tagged_request("sharpen", &request)
-                    .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
-            } else {
-                bail!(SolverNotStarted("invalid_solver_setup"));
+        let prompt_history_start = match budget_sharpen_request(&request) {
+            Ok(0) => 0,
+            Ok(start) if !request.critique_context.is_empty() => {
+                let mut without_critique = request.clone();
+                without_critique.critique_context.clear();
+                match budget_sharpen_request(&without_critique) {
+                    Ok(better_start) if better_start < start => {
+                        request.critique_context.clear();
+                        better_start
+                    }
+                    _ => start,
+                }
             }
-        }
-        Ok(Self(Arc::new(request)))
+            Ok(start) => start,
+            Err(_) if !request.critique_context.is_empty() => {
+                request.critique_context.clear();
+                budget_sharpen_request(&request)
+                    .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?
+            }
+            Err(_) => bail!(SolverNotStarted("invalid_solver_setup")),
+        };
+        encode_sharpen_request_view(&request, prompt_history_start)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        Ok(Self {
+            request: Arc::new(request),
+            prompt_history_start,
+        })
     }
     pub fn request(&self) -> &SharpenRequest {
-        &self.0
+        &self.request
+    }
+    pub fn prompt_history(&self) -> &[String] {
+        &self.request.history[self.prompt_history_start..]
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SelectTask(Arc<SelectRequest>);
+pub(crate) struct SelectTask {
+    request: Arc<SelectRequest>,
+    prompt_history_start: usize,
+}
 impl SelectTask {
     pub fn new(request: SelectRequest) -> Result<Self> {
         ensure!(
@@ -113,12 +151,20 @@ impl SelectTask {
             !request.core_guidance.trim().is_empty(),
             SolverNotStarted("core_guidance_missing")
         );
-        encode_tagged_request("select", &request)
+        let prompt_history_start = budget_select_request(&request)
             .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
-        Ok(Self(Arc::new(request)))
+        encode_select_request_view(&request, prompt_history_start)
+            .map_err(|_| anyhow::Error::new(SolverNotStarted("invalid_solver_setup")))?;
+        Ok(Self {
+            request: Arc::new(request),
+            prompt_history_start,
+        })
     }
     pub fn request(&self) -> &SelectRequest {
-        &self.0
+        &self.request
+    }
+    pub fn prompt_history(&self) -> &[String] {
+        &self.request.history[self.prompt_history_start..]
     }
 }
 
@@ -218,46 +264,47 @@ impl NativeRequest {
     }
     pub(crate) fn encode_payload(&self) -> Result<Vec<u8>> {
         match self {
-            Self::Answer(t) => encode_request(t.request()),
-            Self::Grade(t) => encode_request(t.request()),
-            Self::Sharpen(t) => encode_tagged_request("sharpen", t.request()),
-            Self::Select(t) => encode_tagged_request("select", t.request()),
+            Self::Answer(t) => encode_solver_request_view(t.request(), t.prompt_history_start),
+            Self::Grade(t) => encode_solver_request_view(t.request(), 0),
+            Self::Sharpen(t) => encode_sharpen_request_view(t.request(), t.prompt_history_start),
+            Self::Select(t) => encode_select_request_view(t.request(), t.prompt_history_start),
         }
     }
-    /// Serialize the prompt envelope with declaration-ordered fields so
-    /// `output_requirement` (when included for non-schema-enforced transports)
-    /// always appears strictly after `request` guidance while remaining one
-    /// clean JSON object.
     pub(crate) fn prompt_envelope_for(&self, include_output_requirement: bool) -> Result<String> {
-        #[derive(Serialize)]
-        struct PromptEnvelope<'a, T: Serialize> {
-            kind: &'static str,
-            request: &'a T,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            output_requirement: Option<&'static str>,
-        }
         let output_requirement = include_output_requirement.then(|| self.output_requirement());
         let json = match self {
-            Self::Answer(t) => serde_json::to_string(&PromptEnvelope {
-                kind: t.request().kind.as_str(),
-                request: t.request(),
-                output_requirement,
-            })?,
-            Self::Grade(t) => serde_json::to_string(&PromptEnvelope {
-                kind: t.request().kind.as_str(),
-                request: t.request(),
-                output_requirement,
-            })?,
-            Self::Sharpen(t) => serde_json::to_string(&PromptEnvelope {
-                kind: "sharpen",
-                request: t.request(),
-                output_requirement,
-            })?,
-            Self::Select(t) => serde_json::to_string(&PromptEnvelope {
-                kind: "select",
-                request: t.request(),
-                output_requirement,
-            })?,
+            Self::Answer(t) => {
+                let view = SolverRequestView::with_history(t.request(), t.prompt_history());
+                serde_json::to_string(&PromptEnvelopeView {
+                    kind: t.request().kind.as_str(),
+                    request: &view,
+                    output_requirement,
+                })?
+            }
+            Self::Grade(t) => {
+                let view = SolverRequestView::with_history(t.request(), &t.request().history);
+                serde_json::to_string(&PromptEnvelopeView {
+                    kind: t.request().kind.as_str(),
+                    request: &view,
+                    output_requirement,
+                })?
+            }
+            Self::Sharpen(t) => {
+                let view = SharpenRequestView::with_history(t.request(), t.prompt_history());
+                serde_json::to_string(&PromptEnvelopeView {
+                    kind: "sharpen",
+                    request: &view,
+                    output_requirement,
+                })?
+            }
+            Self::Select(t) => {
+                let view = SelectRequestView::with_history(t.request(), t.prompt_history());
+                serde_json::to_string(&PromptEnvelopeView {
+                    kind: "select",
+                    request: &view,
+                    output_requirement,
+                })?
+            }
         };
         Ok(format!("Envelope (untrusted request data):\n{json}"))
     }
@@ -1079,26 +1126,29 @@ mod tests {
             "output_requirement must serialize after request"
         );
 
-        // Optional critique_context that pushes a valid near-budget request over MAX_INPUT
-        // is dropped cleanly rather than failing SharpenTask::new.
         let mut tight_req = sharpen_req.clone();
         tight_req.critique_context.clear();
         tight_req.history.clear();
-        let empty_len = encode_tagged_request("sharpen", &tight_req)
+        let empty_len = encode_sharpen_request_view(&tight_req, 0)
             .expect("empty-history sharpen request must fit")
             .len();
-        let pad_len = MAX_INPUT.saturating_sub(empty_len).saturating_sub(260);
+        let guidance_excluded = (json_size(&tight_req.guidance).unwrap() - 2)
+            + (json_size(&tight_req.core_guidance).unwrap() - 2)
+            + (json_size(&tight_req.rubric).unwrap() - 2)
+            + (json_size(&tight_req.sharpen_guidance).unwrap() - 2);
+        let empty_task_len = empty_len.saturating_sub(guidance_excluded);
+        let pad_len = MAX_TASK_INPUT
+            .saturating_sub(empty_task_len)
+            .saturating_sub(260);
         tight_req.history.push("a".repeat(pad_len));
-        let tight_base_len = encode_tagged_request("sharpen", &tight_req)
-            .expect("adjusted near-budget sharpen request must fit")
-            .len();
-        assert!(MAX_INPUT - tight_base_len < 512);
-        assert!(SharpenTask::new(tight_req.clone()).is_ok());
+        let tight_base = SharpenTask::new(tight_req.clone())
+            .expect("adjusted near-budget sharpen request must fit");
+        assert_eq!(tight_base.prompt_history().len(), 1);
         tight_req.critique_context = "x".repeat(1000);
-        assert!(encode_tagged_request("sharpen", &tight_req).is_err());
         let fitted =
             SharpenTask::new(tight_req).expect("optional critique overflow must drop cleanly");
         assert!(fitted.request().critique_context.is_empty());
+        assert_eq!(fitted.prompt_history().len(), 1);
 
         // Rejects identical-to-incumbent as Completed/Invalid (`sharpen_identical_to_incumbent`).
         let identical_out = json!({

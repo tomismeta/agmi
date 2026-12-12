@@ -262,6 +262,12 @@ impl AnswerServices<'_> {
     }
 }
 impl GradeServices<'_> {
+    pub(super) fn pace_fresh(&mut self, id: i64, target: crate::runtime::host::FreshTarget) {
+        self.host.pace_fresh(LaneId::Judge, id, target)
+    }
+    pub(super) fn clear_fresh_pace(&mut self, id: i64, target: crate::runtime::host::FreshTarget) {
+        self.host.clear_fresh_pace(LaneId::Judge, id, target)
+    }
     pub(super) fn config(&self) -> &JudgeConfig {
         self.host.grade_config()
     }

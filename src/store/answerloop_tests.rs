@@ -266,7 +266,6 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
                 presentation_order: None,
                 requested_route_json: "{\"model\":\"openai/test\"}",
                 invocation_id: "inv-0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -333,7 +332,6 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
                 presentation_order: None,
                 requested_route_json: "{\"model\":\"openai/test\"}",
                 invocation_id: "inv-1",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -389,7 +387,6 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
                     presentation_order: None,
                     requested_route_json: "{\"model\":\"openai/test\"}",
                     invocation_id: "inv-2",
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -459,7 +456,6 @@ fn crash_cuts_at_every_boundary_never_leave_unselected_draft_sendable() {
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-b0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -498,7 +494,6 @@ fn crash_cuts_at_every_boundary_never_leave_unselected_draft_sendable() {
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-c0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -548,7 +543,6 @@ fn crash_cuts_at_every_boundary_never_leave_unselected_draft_sendable() {
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-d0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -621,7 +615,6 @@ fn off_restart_on_cannot_revive_direct_or_payload_reused_winners_and_late_slot_c
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-r0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -750,7 +743,6 @@ fn off_restart_on_cannot_revive_direct_or_payload_reused_winners_and_late_slot_c
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-inflight",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -829,7 +821,6 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-p0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -883,7 +874,6 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: "inv-p1-bad-round",
-                    input_material_id: None,
                 },
             )
             .is_err()
@@ -905,7 +895,6 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-p1",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -961,7 +950,6 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                         presentation_order: None,
                         requested_route_json: "{}",
                         invocation_id: inv,
-                        input_material_id: None,
                     },
                 )
                 .is_err()
@@ -984,7 +972,6 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-sh0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -1050,7 +1037,6 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
                 presentation_order: Some(sel0_order),
                 requested_route_json: "{}",
                 invocation_id: "inv-sel0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -1393,7 +1379,6 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-u0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -1470,7 +1455,6 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: "inv-after-not-started",
-                    input_material_id: None,
                 },
             )
             .is_err()
@@ -1500,7 +1484,6 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-u1",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -1571,7 +1554,6 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: "inv-u2",
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -1606,7 +1588,6 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
                 presentation_order: None,
                 requested_route_json: "{}",
                 invocation_id: "inv-w0",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -1832,7 +1813,6 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: "inv-p0",
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -1885,7 +1865,6 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: "inv-p1",
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -1960,7 +1939,6 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
                     presentation_order: Some(order),
                     requested_route_json: "{}",
                     invocation_id: "inv-sel1",
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -2013,7 +1991,6 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: "inv-p2-clone",
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -2163,7 +2140,6 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
                     presentation_order: None,
                     requested_route_json: "{}",
                     invocation_id: &format!("inv-p-{slot_index}"),
-                    input_material_id: None,
                 },
             )
             .unwrap()
@@ -2247,7 +2223,6 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
                 presentation_order: Some(ord2),
                 requested_route_json: "{}",
                 invocation_id: "inv-sel-2",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -2309,7 +2284,6 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
                 presentation_order: Some(ord4),
                 requested_route_json: "{}",
                 invocation_id: "inv-sel-4",
-                input_material_id: None,
             },
         )
         .unwrap()
@@ -2537,5 +2511,495 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
             .unwrap()
             .is_none(),
         "redacted select_rationale must return None without failing"
+    );
+}
+
+#[test]
+fn payload_reuse_lineage_allows_63_to_64_and_refuses_64_to_65_with_retry_lineage_limit() {
+    let (_dir, mut config, _writer, mut store) = answerloop_fixture(CountLimit::Bounded(32));
+    config.capabilities.answer.participation.mode = ParticipationMode::Manual;
+    config
+        .capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    config
+        .capabilities
+        .answer
+        .participation
+        .uncertain_answer_retry_seconds = 0;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_answer_attempts_per_epoch = 100;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    config.capabilities.answer.preparation.answer_loop = None;
+    let account = AccountAdmissionGuard::try_acquire(&config).unwrap();
+    let gate = LaneAdmissionGuard::try_acquire(&config, LaneId::Answer).unwrap();
+    let stamp = current_stamp(&store, &config);
+    let epoch = 777u64;
+    let key = format!("{epoch}:lineage");
+    let request = json!({
+        "epoch": epoch,
+        "challenge_fingerprint": "lineage",
+        "solver": {
+            "epoch": epoch,
+            "words": ["state", "journal"],
+            "min_chars": 10,
+            "max_chars": 500,
+            "history": [],
+            "core_guidance": "Answer cleanly.",
+            "guidance": ""
+        }
+    });
+    let raw_request = serde_json::to_string(&request).unwrap();
+    let raw_payload = json!({"answer": "Valid state journal lineage answer."}).to_string();
+    let control = store.control().unwrap();
+    let rev = config.lane_revision(LaneId::Answer).unwrap();
+
+    let (root_id, depth_63_id) = {
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer',?1,'discarded',?2,?3,?4,?5,0,1,1)",
+            params![key, raw_request, raw_payload, control.generation, rev],
+        )
+        .unwrap();
+        let root_id = tx.last_insert_rowid();
+        let mut prev_id = root_id;
+        for step in 1..=63u8 {
+            let state = if step == 63 { "unknown" } else { "discarded" };
+            tx.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+                 VALUES('answer',?1,?2,?3,?4,?5,?6,0,1,1)",
+                params![key, state, raw_request, raw_payload, control.generation, rev],
+            )
+            .unwrap();
+            let next_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES(?1,?2,1)",
+                params![next_id, prev_id],
+            )
+            .unwrap();
+            prev_id = next_id;
+        }
+        tx.commit().unwrap();
+        (root_id, prev_id)
+    };
+
+    let lineage_63 = Store::payload_reuse_lineage_in(&store.db, depth_63_id).unwrap();
+    assert_eq!(lineage_63.root_id, root_id);
+    assert_eq!(lineage_63.depth, 63);
+    assert!(lineage_63.complete && !lineage_63.cycle);
+    assert_eq!(
+        Store::reuse_child_depth_in(&store.db, depth_63_id).unwrap(),
+        Some(64)
+    );
+    assert!(
+        store
+            .can_reuse_answer_payload(&config, depth_63_id)
+            .unwrap()
+    );
+
+    let grant_64 = store.authorize(&config, epoch, LaneId::Answer).unwrap()["grant_id"]
+        .as_i64()
+        .unwrap();
+    let op_63 = store.operation(depth_63_id).unwrap().unwrap();
+    assert!(store.answer_retry_allowed(&config, &op_63).unwrap());
+    assert_eq!(store.answer_retry_blocker(&config, &op_63).unwrap(), None);
+
+    let op_64 = store
+        .begin_preparation(
+            &config,
+            &account,
+            &gate,
+            &stamp,
+            PreparationInputs {
+                lane: LaneId::Answer,
+                key: &key,
+                request: &request,
+                retry: Some((&op_63, true)),
+                policy: &json!({"lane_revision": rev}),
+            },
+        )
+        .unwrap()
+        .expect("63->64 reused child must succeed");
+
+    let lineage_64 = Store::payload_reuse_lineage_in(&store.db, op_64.id).unwrap();
+    assert_eq!(lineage_64.root_id, root_id);
+    assert_eq!(lineage_64.depth, 64);
+    assert!(lineage_64.complete && !lineage_64.cycle);
+    assert_eq!(
+        store.payload_origin_operation_id(op_64.id).unwrap(),
+        root_id
+    );
+    assert!(
+        Store::verify_answerloop_origin_in(&store.db, &config, op_64.id, op_64.payload.as_ref())
+            .unwrap()
+    );
+
+    let horizon = Instant::now() + Duration::from_secs(3600);
+    let candidate_64 = [EffectCandidate {
+        operation: &op_64,
+        stamp: &stamp,
+        observation_admit_before: horizon,
+        observation_admit_before_unix: now() + 3600,
+        identity_permit_admit_before: horizon,
+        due_at: 0,
+        coordinator_exclusion: None,
+    }];
+    assert_eq!(
+        store
+            .select_ready_effect(
+                &config,
+                &account,
+                std::slice::from_ref(&gate),
+                &candidate_64
+            )
+            .unwrap(),
+        Some(0)
+    );
+    assert!(
+        store
+            .admit_effect(
+                &config,
+                &account,
+                std::slice::from_ref(&gate),
+                &candidate_64,
+                0,
+            )
+            .unwrap()
+            .is_some()
+    );
+    let consumed_by_64: Option<i64> = store
+        .db
+        .query_row(
+            "SELECT consumed_by FROM manual_grants WHERE id=?1",
+            [grant_64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(consumed_by_64, Some(op_64.id));
+
+    let mut op_64_unknown = store.operation(op_64.id).unwrap().unwrap();
+    let binding_64 = store.operation_binding(&op_64_unknown).unwrap();
+    op_64_unknown.state = "unknown".into();
+    store
+        .complete_effect(
+            &account,
+            &gate,
+            &binding_64,
+            &op_64_unknown,
+            "dispatch_outcome_unknown",
+        )
+        .unwrap();
+    let op_64_unknown = store.operation(op_64.id).unwrap().unwrap();
+
+    let grant_65 = store.authorize(&config, epoch, LaneId::Answer).unwrap()["grant_id"]
+        .as_i64()
+        .unwrap();
+
+    assert_eq!(
+        Store::reuse_child_depth_in(&store.db, op_64_unknown.id).unwrap(),
+        None
+    );
+    assert!(
+        !store
+            .can_reuse_answer_payload(&config, op_64_unknown.id)
+            .unwrap()
+    );
+    assert!(!store.answer_retry_allowed(&config, &op_64_unknown).unwrap());
+    assert_eq!(
+        store.answer_retry_blocker(&config, &op_64_unknown).unwrap(),
+        Some(("retry_lineage_limit", None))
+    );
+
+    store.runtime_state(&config, false).unwrap();
+    assert!(
+        store
+            .observe_lane(
+                LaneId::Answer,
+                LaneObservationStamp {
+                    authority_epoch: stamp.authority_epoch,
+                    generation: stamp.account_generation,
+                    request_sequence: 1,
+                    started_at: now(),
+                    completed_at: now(),
+                },
+                LaneObservation {
+                    epoch,
+                    answered: false,
+                    fingerprint: "lineage",
+                    challenge: &json!({"epoch": epoch, "answered": false}),
+                },
+                &stamp,
+            )
+            .unwrap()
+    );
+    let status = store.status(&config).unwrap();
+    assert_eq!(
+        status["work"]["answer"]["retry"]["reason"],
+        "retry_lineage_limit"
+    );
+    assert_eq!(status["work"]["answer"]["retry"]["policy_eligible"], false);
+
+    let ops_before: i64 = store
+        .db
+        .query_row("SELECT COUNT(*) FROM operations", [], |r| r.get(0))
+        .unwrap();
+    let refused = store
+        .begin_preparation(
+            &config,
+            &account,
+            &gate,
+            &stamp,
+            PreparationInputs {
+                lane: LaneId::Answer,
+                key: &key,
+                request: &request,
+                retry: Some((&op_64_unknown, true)),
+                policy: &json!({"lane_revision": rev}),
+            },
+        )
+        .unwrap();
+    assert!(refused.is_none());
+    let ops_after: i64 = store
+        .db
+        .query_row("SELECT COUNT(*) FROM operations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ops_after, ops_before);
+    let grant_65_consumer: Option<i64> = store
+        .db
+        .query_row(
+            "SELECT consumed_by FROM manual_grants WHERE id=?1",
+            [grant_65],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(grant_65_consumer, None);
+}
+
+#[test]
+fn payload_reuse_lineage_fails_closed_on_cycle_missing_parent_and_truncated_chain() {
+    let (_dir, config, _writer, store) = answerloop_fixture(CountLimit::Bounded(12));
+    let control = store.control().unwrap();
+    let rev = config.lane_revision(LaneId::Answer).unwrap();
+    let req = json!({
+        "epoch": 888,
+        "solver": {
+            "epoch": 888,
+            "words": ["state", "journal"],
+            "min_chars": 10,
+            "max_chars": 500,
+            "history": [],
+            "core_guidance": "Answer cleanly.",
+            "guidance": ""
+        }
+    });
+    let raw_req = serde_json::to_string(&req).unwrap();
+    let raw_payload = json!({"answer": "Cycle state journal answer."}).to_string();
+
+    store.db.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer','888:cyc-a','final',?1,?2,?3,?4,0,1,1)",
+            params![raw_req, raw_payload, control.generation, rev],
+        )
+        .unwrap();
+    let cyc_a = store.db.last_insert_rowid();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer','888:cyc-b','final',?1,?2,?3,?4,0,1,1)",
+            params![raw_req, raw_payload, control.generation, rev],
+        )
+        .unwrap();
+    let cyc_b = store.db.last_insert_rowid();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES(?1,?2,1)",
+            params![cyc_a, cyc_b],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES(?1,?2,1)",
+            params![cyc_b, cyc_a],
+        )
+        .unwrap();
+
+    let cyc_lineage = Store::payload_reuse_lineage_in(&store.db, cyc_a).unwrap();
+    assert!(cyc_lineage.cycle);
+    assert!(!cyc_lineage.complete);
+    assert_eq!(Store::reuse_child_depth_in(&store.db, cyc_a).unwrap(), None);
+    assert!(store.payload_origin_operation_id(cyc_a).is_err());
+    assert!(Store::answerloop_origin_root_in(&store.db, cyc_a).is_err());
+    assert!(!Store::verify_answerloop_origin_in(&store.db, &config, cyc_a, None).unwrap());
+
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer','888:orphan','final',?1,?2,?3,?4,0,1,1)",
+            params![raw_req, raw_payload, control.generation, rev],
+        )
+        .unwrap();
+    let orphan = store.db.last_insert_rowid();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES(?1,999999,1)",
+            [orphan],
+        )
+        .unwrap();
+
+    let orphan_lineage = Store::payload_reuse_lineage_in(&store.db, orphan).unwrap();
+    assert!(!orphan_lineage.complete);
+    assert!(!orphan_lineage.cycle);
+    assert_eq!(
+        Store::reuse_child_depth_in(&store.db, orphan).unwrap(),
+        None
+    );
+    assert!(store.payload_origin_operation_id(orphan).is_err());
+    assert!(!Store::verify_answerloop_origin_in(&store.db, &config, orphan, None).unwrap());
+
+    assert_eq!(
+        store
+            .canonical_answer_operation_for_epoch_with_overrides(
+                888,
+                SimulationSelectionOverrides::default(),
+            )
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn historical_payload_status_unifies_processed_stale_seed_and_unsent_stale_draft() {
+    let (_dir, config, _writer, store) = answerloop_fixture(CountLimit::Bounded(12));
+    let control = store.control().unwrap();
+    let rev = config.lane_revision(LaneId::Answer).unwrap();
+    let req = json!({
+        "epoch": 901,
+        "solver": {
+            "epoch": 901,
+            "words": ["state", "journal"],
+            "min_chars": 10,
+            "max_chars": 500,
+            "history": [],
+            "core_guidance": "Answer cleanly.",
+            "guidance": ""
+        }
+    });
+    let raw_req = serde_json::to_string(&req).unwrap();
+
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,job_id,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer','901:bound-stale','stale',?1,?2,'job-stale-seed',?3,?4,0,1,1)",
+            params![
+                raw_req,
+                json!({"answer": "Bound stale_seed state journal answer."}).to_string(),
+                control.generation,
+                rev
+            ],
+        )
+        .unwrap();
+    let bound_stale_id = store.db.last_insert_rowid();
+
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer','901:unsent-stale','stale',?1,?2,?3,?4,0,2,2)",
+            params![
+                raw_req,
+                json!({"answer": "Unsent stale draft state journal answer."}).to_string(),
+                control.generation,
+                rev
+            ],
+        )
+        .unwrap();
+    let unsent_stale_id = store.db.last_insert_rowid();
+
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+             VALUES('answer','901:unknown','unknown',?1,?2,?3,?4,0,3,3)",
+            params![
+                raw_req,
+                json!({"answer": "Possibly sent state journal answer."}).to_string(),
+                control.generation,
+                rev
+            ],
+        )
+        .unwrap();
+    let unknown_id = store.db.last_insert_rowid();
+
+    let bound_stale = store.operation(bound_stale_id).unwrap().unwrap();
+    let unsent_stale = store.operation(unsent_stale_id).unwrap().unwrap();
+    let unknown_op = store.operation(unknown_id).unwrap().unwrap();
+
+    assert_eq!(
+        classify_historical_answer_payload(&bound_stale, true),
+        HistoricalPayloadStatus::ConfirmedSubmitted
+    );
+    assert_eq!(
+        classify_historical_answer_payload(&bound_stale, false),
+        HistoricalPayloadStatus::None
+    );
+    assert_eq!(
+        classify_historical_answer_payload(&unsent_stale, true),
+        HistoricalPayloadStatus::PreparedOnly
+    );
+    assert_eq!(
+        classify_historical_answer_payload(&unknown_op, true),
+        HistoricalPayloadStatus::PossiblySent
+    );
+
+    let require_submitted = SimulationSelectionOverrides {
+        require_submitted: true,
+        ..SimulationSelectionOverrides::default()
+    };
+    assert_eq!(
+        store
+            .canonical_answer_operation_for_epoch_with_overrides(901, require_submitted)
+            .unwrap(),
+        Some(bound_stale_id)
+    );
+
+    store
+        .db
+        .execute("DELETE FROM operations WHERE id=?1", [bound_stale_id])
+        .unwrap();
+    assert_eq!(
+        store
+            .canonical_answer_operation_for_epoch_with_overrides(901, require_submitted)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .canonical_answer_operation_for_epoch_with_overrides(
+                901,
+                SimulationSelectionOverrides::default(),
+            )
+            .unwrap(),
+        Some(unknown_id)
     );
 }

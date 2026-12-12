@@ -22,6 +22,14 @@ pub(crate) fn default_hermes_api_url() -> String {
 pub(crate) const MAX_GUIDANCE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_ANSWERLOOP_GUIDANCE_BYTES: usize = 16 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuidanceRoleSpec {
+    pub kind: LaneId,
+    pub layer: &'static str,
+    pub max_bytes: usize,
+    pub require_nonblank: bool,
+}
+
 /// Only source-defined selectors and messages may cross the CLI error boundary.
 /// Parser errors, file paths and configuration values are deliberately excluded.
 #[derive(Debug, Serialize)]
@@ -1381,63 +1389,103 @@ impl Config {
                 credential_file: &cred_file,
                 state_dir: &state_dir,
             };
+            let mut cached: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            let mut load_role = |path: &Path, role: GuidanceRoleSpec| -> Result<Arc<str>> {
+                let canonical = std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|meta| {
+                        if meta.file_type().is_symlink() {
+                            return false;
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if meta.is_file() && meta.nlink() != 1 {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .and_then(|_| std::fs::canonicalize(path).ok());
+                if let Some(canon) = canonical.as_ref()
+                    && let Some((_, bytes)) = cached.iter().find(|(p, _)| p == canon)
+                {
+                    return validate_guidance_bytes_for_role(bytes, role);
+                }
+                let bytes = read_guidance_raw_bounded_checked(
+                    path,
+                    role.kind,
+                    role.layer,
+                    role.max_bytes,
+                    &reserved,
+                )?;
+                let text = validate_guidance_bytes_for_role(&bytes, role)?;
+                if let Some(canon) = canonical {
+                    cached.push((canon, bytes));
+                }
+                Ok(text)
+            };
             for (kind, model) in [
                 (LaneId::Answer, &mut config.capabilities.answer.model),
                 (LaneId::Judge, &mut config.capabilities.judge.model),
             ] {
                 if let Some(path) = &model.guidance_file {
-                    model.guidance = read_guidance_checked(path, kind, "user", &reserved)?;
+                    model.guidance = load_role(
+                        path,
+                        GuidanceRoleSpec {
+                            kind,
+                            layer: "user",
+                            max_bytes: MAX_GUIDANCE_BYTES,
+                            require_nonblank: false,
+                        },
+                    )?;
                 }
                 if let Some(path) = &model.core_guidance_file {
-                    model.core_guidance = read_guidance_checked(path, kind, "core", &reserved)?;
-                    ensure!(
-                        !model.core_guidance.trim().is_empty(),
-                        ConfigDiagnostic::guidance(
-                            "guidance_empty",
+                    model.core_guidance = load_role(
+                        path,
+                        GuidanceRoleSpec {
                             kind,
-                            "core",
-                            "Core guidance must not be empty."
-                        )
-                    );
+                            layer: "core",
+                            max_bytes: MAX_GUIDANCE_BYTES,
+                            require_nonblank: true,
+                        },
+                    )?;
                 }
             }
             if let Some(loop_cfg) = &mut config.capabilities.answer.preparation.answer_loop
                 && loop_cfg.is_effective()
             {
                 if let Some(path) = &loop_cfg.rubric_file {
-                    loop_cfg.rubric = read_guidance_bounded_checked(
+                    loop_cfg.rubric = load_role(
                         path,
-                        LaneId::Answer,
-                        "rubric",
-                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
-                        &reserved,
+                        GuidanceRoleSpec {
+                            kind: LaneId::Answer,
+                            layer: "rubric",
+                            max_bytes: MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                            require_nonblank: true,
+                        },
                     )?;
-                    ensure!(
-                        !loop_cfg.rubric.trim().is_empty(),
-                        ConfigDiagnostic::guidance(
-                            "guidance_empty",
-                            LaneId::Answer,
-                            "rubric",
-                            "AnswerLoop rubric must not be empty."
-                        )
-                    );
                 }
                 if let Some(path) = &loop_cfg.sharpen_guidance_file {
-                    loop_cfg.sharpen_guidance = read_guidance_bounded_checked(
+                    loop_cfg.sharpen_guidance = load_role(
                         path,
-                        LaneId::Answer,
-                        "sharpen",
-                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
-                        &reserved,
+                        GuidanceRoleSpec {
+                            kind: LaneId::Answer,
+                            layer: "sharpen",
+                            max_bytes: MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                            require_nonblank: false,
+                        },
                     )?;
                 }
                 if let Some(path) = &loop_cfg.select_guidance_file {
-                    loop_cfg.select_guidance = read_guidance_bounded_checked(
+                    loop_cfg.select_guidance = load_role(
                         path,
-                        LaneId::Answer,
-                        "select",
-                        MAX_ANSWERLOOP_GUIDANCE_BYTES,
-                        &reserved,
+                        GuidanceRoleSpec {
+                            kind: LaneId::Answer,
+                            layer: "select",
+                            max_bytes: MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                            require_nonblank: false,
+                        },
                     )?;
                 }
             }
@@ -1915,6 +1963,62 @@ impl Config {
         }
         Ok(())
     }
+    pub(crate) fn configured_guidance_roles(
+        &self,
+        include_inactive_answer_loop: bool,
+    ) -> Vec<(GuidanceRoleSpec, &Path)> {
+        let mut roles = Vec::new();
+        for (kind, model) in [
+            (LaneId::Answer, &self.capabilities.answer.model),
+            (LaneId::Judge, &self.capabilities.judge.model),
+        ] {
+            if let Some(path) = model.guidance_file.as_deref() {
+                roles.push((
+                    GuidanceRoleSpec {
+                        kind,
+                        layer: "user",
+                        max_bytes: MAX_GUIDANCE_BYTES,
+                        require_nonblank: false,
+                    },
+                    path,
+                ));
+            }
+            if let Some(path) = model.core_guidance_file.as_deref() {
+                roles.push((
+                    GuidanceRoleSpec {
+                        kind,
+                        layer: "core",
+                        max_bytes: MAX_GUIDANCE_BYTES,
+                        require_nonblank: true,
+                    },
+                    path,
+                ));
+            }
+        }
+        if let Some(loop_cfg) = &self.capabilities.answer.preparation.answer_loop
+            && (include_inactive_answer_loop || loop_cfg.is_effective())
+        {
+            for (layer, path, require_nonblank) in [
+                ("rubric", loop_cfg.rubric_file.as_deref(), true),
+                ("sharpen", loop_cfg.sharpen_guidance_file.as_deref(), false),
+                ("select", loop_cfg.select_guidance_file.as_deref(), false),
+            ] {
+                if let Some(path) = path {
+                    roles.push((
+                        GuidanceRoleSpec {
+                            kind: LaneId::Answer,
+                            layer,
+                            max_bytes: MAX_ANSWERLOOP_GUIDANCE_BYTES,
+                            require_nonblank,
+                        },
+                        path,
+                    ));
+                }
+            }
+        }
+        roles
+    }
+
     pub(crate) fn validate_core_guidance(&self) -> Result<()> {
         for (kind, model) in [
             (LaneId::Answer, &self.capabilities.answer.model),
@@ -2440,64 +2544,108 @@ fn validate_duration(field: &'static str, seconds: u64, allow_zero: bool) -> Res
     Ok(())
 }
 
+#[cfg(test)]
 fn read_guidance_checked(
     path: &Path,
     kind: LaneId,
     layer: &'static str,
     reserved: &crate::fs_util::ReservedContext<'_>,
 ) -> Result<Arc<str>> {
-    read_guidance_bounded_checked(path, kind, layer, MAX_GUIDANCE_BYTES, reserved)
+    let bytes = read_guidance_raw_bounded_checked(path, kind, layer, MAX_GUIDANCE_BYTES, reserved)?;
+    validate_guidance_bytes_for_role(
+        &bytes,
+        GuidanceRoleSpec {
+            kind,
+            layer,
+            max_bytes: MAX_GUIDANCE_BYTES,
+            require_nonblank: false,
+        },
+    )
 }
 
-fn read_guidance_bounded_checked(
+fn read_guidance_raw_bounded_checked(
     path: &Path,
     kind: LaneId,
     layer: &'static str,
     max_bytes: usize,
     reserved: &crate::fs_util::ReservedContext<'_>,
+) -> Result<Vec<u8>> {
+    crate::fs_util::read_bounded_regular_checked(path, max_bytes, false, reserved).map_err(
+        |error| {
+            match error {
+                crate::fs_util::RegularReadError::NotFound => ConfigDiagnostic::guidance(
+                    "guidance_missing",
+                    kind,
+                    layer,
+                    "Cannot open model guidance; inspect the configured file and its access permissions.",
+                ),
+                crate::fs_util::RegularReadError::UnsafeFile => ConfigDiagnostic::guidance(
+                    "guidance_not_regular",
+                    kind,
+                    layer,
+                    "Model guidance must be a regular file.",
+                ),
+                crate::fs_util::RegularReadError::ReservedTarget => ConfigDiagnostic::guidance(
+                    "guidance_reserved_target",
+                    kind,
+                    layer,
+                    "Guidance cannot target configuration, credentials, or durable state files.",
+                ),
+                crate::fs_util::RegularReadError::TooLarge => ConfigDiagnostic::guidance(
+                    "guidance_too_large",
+                    kind,
+                    layer,
+                    "Model guidance exceeds its allowed size limit.",
+                ),
+                crate::fs_util::RegularReadError::Io => ConfigDiagnostic::guidance(
+                    "guidance_unreadable",
+                    kind,
+                    layer,
+                    "Cannot read model guidance file.",
+                ),
+            }
+            .into()
+        },
+    )
+}
+
+pub(crate) fn validate_guidance_bytes_for_role(
+    bytes: &[u8],
+    role: GuidanceRoleSpec,
 ) -> Result<Arc<str>> {
-    let bytes = crate::fs_util::read_bounded_regular_checked(path, max_bytes, false, reserved)
-        .map_err(|error| match error {
-            crate::fs_util::RegularReadError::NotFound => ConfigDiagnostic::guidance(
-                "guidance_missing",
-                kind,
-                layer,
-                "Cannot open model guidance; inspect the configured file and its access permissions.",
-            ),
-            crate::fs_util::RegularReadError::UnsafeFile => ConfigDiagnostic::guidance(
-                "guidance_not_regular",
-                kind,
-                layer,
-                "Model guidance must be a regular file.",
-            ),
-            crate::fs_util::RegularReadError::ReservedTarget => ConfigDiagnostic::guidance(
-                "guidance_reserved_target",
-                kind,
-                layer,
-                "Guidance cannot target configuration, credentials, or durable state files.",
-            ),
-            crate::fs_util::RegularReadError::TooLarge => ConfigDiagnostic::guidance(
-                "guidance_too_large",
-                kind,
-                layer,
-                "Model guidance exceeds its allowed size limit.",
-            ),
-            crate::fs_util::RegularReadError::Io => ConfigDiagnostic::guidance(
-                "guidance_unreadable",
-                kind,
-                layer,
-                "Cannot read model guidance file.",
-            ),
-        })?;
-    validate_guidance_bytes(&bytes).map_err(|_| {
+    ensure!(
+        bytes.len() <= role.max_bytes,
+        ConfigDiagnostic::guidance(
+            "guidance_too_large",
+            role.kind,
+            role.layer,
+            "Model guidance exceeds its allowed size limit."
+        )
+    );
+    let text = validate_guidance_bytes(bytes).map_err(|_| {
         ConfigDiagnostic::guidance(
             "guidance_not_utf8",
-            kind,
-            layer,
+            role.kind,
+            role.layer,
             "Model guidance must be UTF-8.",
         )
-        .into()
-    })
+    })?;
+    if role.require_nonblank {
+        ensure!(
+            !text.trim().is_empty(),
+            ConfigDiagnostic::guidance(
+                "guidance_empty",
+                role.kind,
+                role.layer,
+                if role.layer == "rubric" {
+                    "AnswerLoop rubric must not be empty."
+                } else {
+                    "Core guidance must not be empty."
+                }
+            )
+        );
+    }
+    Ok(text)
 }
 
 pub(crate) fn validate_guidance_bytes(bytes: &[u8]) -> Result<Arc<str>> {
@@ -4021,5 +4169,73 @@ mod tests {
         // Zero is rejected.
         config.identity.permit_ttl_seconds = Some(0);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn load_enforces_strictest_role_rules_across_aliased_guidance_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let sub = dir.path().join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        let shared = dir.path().join("shared.md");
+        std::fs::write(&shared, "Valid shared guidance.").unwrap();
+
+        let mut config = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        config.capabilities.answer.model.guidance_file = Some(PathBuf::from("shared.md"));
+
+        config.capabilities.judge.model.core_guidance_file =
+            Some(PathBuf::from("nested/../shared.md"));
+        config.capabilities.answer.preparation.max_attempts_per_work = CountLimit::Bounded(12);
+        config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+            enabled: true,
+            pitch_count: 2,
+            max_sharpen_rounds: 1,
+            rubric_file: Some(PathBuf::from("shared.md")),
+            sharpen_guidance_file: Some(PathBuf::from("nested/../shared.md")),
+            select_guidance_file: Some(PathBuf::from("shared.md")),
+            ..AnswerLoopConfig::default()
+        });
+        std::fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+
+        let loaded = Config::load(&cfg_path).unwrap();
+        assert_eq!(
+            &*loaded.capabilities.answer.model.guidance,
+            "Valid shared guidance."
+        );
+        assert_eq!(
+            &*loaded.capabilities.judge.model.core_guidance,
+            "Valid shared guidance."
+        );
+        let raw_al = loaded
+            .capabilities
+            .answer
+            .preparation
+            .answer_loop
+            .as_ref()
+            .unwrap();
+        assert_eq!(&*raw_al.rubric, "Valid shared guidance.");
+        assert_eq!(&*raw_al.sharpen_guidance, "Valid shared guidance.");
+        assert_eq!(&*raw_al.select_guidance, "Valid shared guidance.");
+        let al = loaded.effective_answer_loop().unwrap();
+        assert_eq!(&*al.rubric, "Valid shared guidance.");
+        assert!(al.sharpen_guidance.contains("Valid shared guidance."));
+        assert!(al.select_guidance.contains("Valid shared guidance."));
+
+        std::fs::write(&shared, "   \n").unwrap();
+        let blank_err = Config::load(&cfg_path).unwrap_err();
+        let diag = blank_err.downcast_ref::<ConfigDiagnostic>().unwrap();
+        assert_eq!(diag.reason, "guidance_empty");
+
+        std::fs::write(&shared, vec![b'x'; MAX_ANSWERLOOP_GUIDANCE_BYTES + 1]).unwrap();
+        let size_err = Config::load(&cfg_path).unwrap_err();
+        let diag = size_err.downcast_ref::<ConfigDiagnostic>().unwrap();
+        assert_eq!(diag.reason, "guidance_too_large");
+        assert_eq!(diag.layer, Some("rubric"));
+
+        std::fs::write(&shared, vec![b'x'; MAX_ANSWERLOOP_GUIDANCE_BYTES]).unwrap();
+        assert!(Config::load(&cfg_path).is_ok());
     }
 }

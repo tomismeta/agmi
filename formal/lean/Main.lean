@@ -33,6 +33,86 @@ private def parseU64 (j : Json) : Except String U64 := do
   | Json.str s => parseStrictU64Str s
   | _ => throw "expected decimal string for u64"
 
+private def parseStrictU32Str (s : String) : Except String Agmi.Fairness.U32 := do
+  let cs := s.toList
+  if cs.isEmpty then
+    throw "empty integer string"
+  if cs.length > 1 && cs.head? == some '0' then
+    throw "leading zero in integer string"
+  if !cs.all Char.isDigit then
+    throw "non-digit in integer string"
+  let n := cs.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0
+  if h : n < 2 ^ 32 then
+    pure ⟨n, h⟩
+  else
+    throw "u32 overflow"
+
+private def parseU32 (j : Json) : Except String Agmi.Fairness.U32 := do
+  match j with
+  | Json.str s => parseStrictU32Str s
+  | _ => throw "expected decimal string for u32"
+
+private def parseStrictU8Str (s : String) : Except String Agmi.AnswerLoop.U8 := do
+  let cs := s.toList
+  if cs.isEmpty then
+    throw "empty integer string"
+  if cs.length > 1 && cs.head? == some '0' then
+    throw "leading zero in integer string"
+  if !cs.all Char.isDigit then
+    throw "non-digit in integer string"
+  let n := cs.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0
+  if h : n < 256 then
+    pure ⟨n, h⟩
+  else
+    throw "u8 overflow"
+
+private def parseU8 (j : Json) : Except String Agmi.AnswerLoop.U8 := do
+  match j with
+  | Json.str s => parseStrictU8Str s
+  | _ => throw "expected decimal string for u8"
+
+private def parseStrictI64Str (s : String) : Except String Agmi.Fairness.I64 := do
+  let cs := s.toList
+  if cs.isEmpty then
+    throw "empty integer string"
+  match cs with
+  | '-' :: rest =>
+    if rest.isEmpty then
+      throw "lone minus in integer string"
+    if rest.head? == some '0' then
+      throw "leading zero or negative zero in integer string"
+    if !rest.all Char.isDigit then
+      throw "non-digit in integer string"
+    let mag := rest.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0
+    if mag > Agmi.Fairness.i64Bias then
+      throw "i64 underflow"
+    let biased := Agmi.Fairness.i64Bias - mag
+    if h : biased < u64Bound then
+      pure ⟨biased, h⟩
+    else
+      throw "i64 range error"
+  | _ =>
+    if cs.length > 1 && cs.head? == some '0' then
+      throw "leading zero in integer string"
+    if !cs.all Char.isDigit then
+      throw "non-digit in integer string"
+    let mag := cs.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0
+    if mag ≥ Agmi.Fairness.i64Bias then
+      throw "i64 overflow"
+    let biased := Agmi.Fairness.i64Bias + mag
+    if h : biased < u64Bound then
+      pure ⟨biased, h⟩
+    else
+      throw "i64 range error"
+
+private def parseI64 (j : Json) : Except String Agmi.Fairness.I64 := do
+  match j with
+  | Json.str s => parseStrictI64Str s
+  | _ => throw "expected decimal string for i64"
+
+private def encodeU8 (v : Fin 256) : Json :=
+  Json.str (toString v.val)
+
 private def parseBool (j : Json) : Except String Bool := do
   match j with
   | Json.bool b => pure b
@@ -402,6 +482,194 @@ private def encodeResultFacts (r : Agmi.Outcome.ResultFacts) : Json :=
     Json.bool r.usable
   ]
 
+private def parseExec (j : Json) : Except String Agmi.AnswerLoop.Exec := do
+  match ← parseUnitOrdinal j 4 with
+  | 0 => pure Agmi.AnswerLoop.Exec.reserved
+  | 1 => pure Agmi.AnswerLoop.Exec.notStarted
+  | 2 => pure Agmi.AnswerLoop.Exec.completed
+  | 3 => pure Agmi.AnswerLoop.Exec.unknown
+  | _ => throw "invalid Exec ordinal"
+
+private def parseOrder (j : Json) : Except String Agmi.AnswerLoop.Order := do
+  match ← parseUnitOrdinal j 2 with
+  | 0 => pure Agmi.AnswerLoop.Order.incumbentFirst
+  | 1 => pure Agmi.AnswerLoop.Order.challengerFirst
+  | _ => throw "invalid Order ordinal"
+
+private def parsePick (j : Json) : Except String Agmi.AnswerLoop.Pick := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.AnswerLoop.Pick.a
+  | 1 => pure Agmi.AnswerLoop.Pick.b
+  | 2 => pure Agmi.AnswerLoop.Pick.tie
+  | _ => throw "invalid Pick ordinal"
+
+private def parseReason (j : Json) : Except String Agmi.AnswerLoop.Reason := do
+  match ← parseUnitOrdinal j 7 with
+  | 0 => pure Agmi.AnswerLoop.Reason.strongerMechanism
+  | 1 => pure Agmi.AnswerLoop.Reason.betterConstraintFit
+  | 2 => pure Agmi.AnswerLoop.Reason.higherOriginality
+  | 3 => pure Agmi.AnswerLoop.Reason.clearerPrecision
+  | 4 => pure Agmi.AnswerLoop.Reason.tieEquivalent
+  | 5 => pure Agmi.AnswerLoop.Reason.challengerRegression
+  | 6 => pure Agmi.AnswerLoop.Reason.insufficientEvidence
+  | _ => throw "invalid Reason ordinal"
+
+private def parseVerdict (j : Json) : Except String Agmi.AnswerLoop.Verdict := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 8 then
+      throw "A.Verdict expects 8 elements"
+    let order ← parseOrder elems[0]!
+    let pick ← parsePick elems[1]!
+    let reason ← parseReason elems[2]!
+    let gradeA ← parseU8 elems[3]!
+    let gradeB ← parseU8 elems[4]!
+    let rulesA ← parseBool elems[5]!
+    let rulesB ← parseBool elems[6]!
+    let strict ← parseBool elems[7]!
+    pure { order, pick, reason, gradeA, gradeB, rulesA, rulesB, strict }
+  | _ => throw "expected array for A.Verdict"
+
+private def parseExposure (j : Json) : Except String Agmi.AnswerLoop.Exposure := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 4 then
+      throw "A.Exposure expects 4 elements"
+    let runCap ← parseU64 elems[0]!
+    let workCap ← parseU64 elems[1]!
+    let runUsed ← parseU64 elems[2]!
+    let workUsed ← parseU64 elems[3]!
+    pure { runCap, workCap, runUsed, workUsed }
+  | _ => throw "expected array for A.Exposure"
+
+private def parseProgress (j : Json) : Except String Agmi.AnswerLoop.Progress := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 13 then
+      throw "A.Progress expects 13 elements"
+    let reserved ← parseBool elems[0]!
+    let unknown ← parseBool elems[1]!
+    let expired ← parseBool elems[2]!
+    let incumbent ← parseBool elems[3]!
+    let challenger ← parseBool elems[4]!
+    let selectNotStarted ← parseBool elems[5]!
+    let pitchNotStarted ← parseBool elems[6]!
+    let sharpenNotStarted ← parseBool elems[7]!
+    let pitches ← parseU8 elems[8]!
+    let pitchLimit ← parseU8 elems[9]!
+    let sharpens ← parseU8 elems[10]!
+    let sharpenLimit ← parseU8 elems[11]!
+    let exposure ← parseExposure elems[12]!
+    pure {
+      reserved, unknown, expired, incumbent, challenger,
+      selectNotStarted, pitchNotStarted, sharpenNotStarted,
+      pitches, pitchLimit, sharpens, sharpenLimit, exposure
+    }
+  | _ => throw "expected array for A.Progress"
+
+private def encodeStage (st : Agmi.AnswerLoop.Stage) : Json :=
+  let ord : Nat := match st with
+    | Agmi.AnswerLoop.Stage.pitch => 0
+    | Agmi.AnswerLoop.Stage.sharpen => 1
+    | Agmi.AnswerLoop.Stage.select => 2
+  Json.arr #[Json.num ord]
+
+private def encodeReason (r : Agmi.AnswerLoop.Reason) : Json :=
+  let ord : Nat := match r with
+    | Agmi.AnswerLoop.Reason.strongerMechanism => 0
+    | Agmi.AnswerLoop.Reason.betterConstraintFit => 1
+    | Agmi.AnswerLoop.Reason.higherOriginality => 2
+    | Agmi.AnswerLoop.Reason.clearerPrecision => 3
+    | Agmi.AnswerLoop.Reason.tieEquivalent => 4
+    | Agmi.AnswerLoop.Reason.challengerRegression => 5
+    | Agmi.AnswerLoop.Reason.insufficientEvidence => 6
+  Json.arr #[Json.num ord]
+
+private def encodeRuling (r : Agmi.AnswerLoop.Ruling) : Json :=
+  match r with
+  | Agmi.AnswerLoop.Ruling.promote reason => Json.arr #[Json.num 0, encodeReason reason]
+  | Agmi.AnswerLoop.Ruling.disqualify => Json.arr #[Json.num 1]
+  | Agmi.AnswerLoop.Ruling.keep reason => Json.arr #[Json.num 2, encodeReason reason]
+  | Agmi.AnswerLoop.Ruling.tie => Json.arr #[Json.num 3]
+  | Agmi.AnswerLoop.Ruling.contradictory => Json.arr #[Json.num 4]
+  | Agmi.AnswerLoop.Ruling.rules => Json.arr #[Json.num 5]
+  | Agmi.AnswerLoop.Ruling.noImprovement => Json.arr #[Json.num 6]
+  | Agmi.AnswerLoop.Ruling.lower => Json.arr #[Json.num 7]
+
+private def encodeStop (s : Agmi.AnswerLoop.Stop) : Json :=
+  let ord : Nat := match s with
+    | Agmi.AnswerLoop.Stop.planCompleted => 0
+    | Agmi.AnswerLoop.Stop.budgetHeadroomExhausted => 1
+    | Agmi.AnswerLoop.Stop.deadlineReachedWithIncumbent => 2
+    | Agmi.AnswerLoop.Stop.incumbentKeptAfterSlotUnknown => 3
+    | Agmi.AnswerLoop.Stop.prelaunchStoppedSelect => 4
+    | Agmi.AnswerLoop.Stop.prelaunchStoppedAdditionalPitches => 5
+    | Agmi.AnswerLoop.Stop.prelaunchStoppedSharpen => 6
+    | Agmi.AnswerLoop.Stop.noValidCandidate => 7
+    | Agmi.AnswerLoop.Stop.abortedBudget => 8
+    | Agmi.AnswerLoop.Stop.abortedDeadline => 9
+    | Agmi.AnswerLoop.Stop.abortedUnknown => 10
+    | Agmi.AnswerLoop.Stop.abortedPrelaunch => 11
+  Json.arr #[Json.num ord]
+
+private def encodeDirective (d : Agmi.AnswerLoop.Directive) : Json :=
+  match d with
+  | Agmi.AnswerLoop.Directive.wait => Json.arr #[Json.num 0]
+  | Agmi.AnswerLoop.Directive.run st => Json.arr #[Json.num 1, encodeStage st]
+  | Agmi.AnswerLoop.Directive.commit stop => Json.arr #[Json.num 2, encodeStop stop]
+  | Agmi.AnswerLoop.Directive.close stop => Json.arr #[Json.num 3, encodeStop stop]
+
+private def parseBid (j : Json) : Except String Agmi.Fairness.Bid := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 4 then
+      throw "F.Bid expects 4 elements"
+    let served ← parseBool elems[0]!
+    let remainingS ← parseU64 elems[1]!
+    let subsecNs ← parseU32 elems[2]!
+    let dueAt ← parseI64 elems[3]!
+    pure { served, remainingS, subsecNs, dueAt }
+  | _ => throw "expected array for F.Bid"
+
+private def parseBids (j : Json) : Except String Agmi.Fairness.Bids := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 3 then
+      throw "F.Bids expects 3 elements"
+    let b0 ← parseOption parseBid elems[0]!
+    let b1 ← parseOption parseBid elems[1]!
+    let b2 ← parseOption parseBid elems[2]!
+    pure { b0, b1, b2 }
+  | _ => throw "expected array for F.Bids"
+
+private def encodeChoice (c : Agmi.Fairness.Choice) : Json :=
+  Json.arr #[encodeU8 c.winner, encodeU8 c.resetMask]
+
+private def parseTarget (j : Json) : Except String Agmi.Reconciliation.Target := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.Reconciliation.Target.none
+  | 1 => pure Agmi.Reconciliation.Target.pending
+  | 2 => pure Agmi.Reconciliation.Target.prepared
+  | _ => throw "invalid Target ordinal"
+
+private def parsePage (j : Json) : Except String Agmi.Reconciliation.Page := do
+  match ← parseUnitOrdinal j 5 with
+  | 0 => pure Agmi.Reconciliation.Page.none
+  | 1 => pure Agmi.Reconciliation.Page.found
+  | 2 => pure Agmi.Reconciliation.Page.completeAbsent
+  | 3 => pure Agmi.Reconciliation.Page.partialPage
+  | 4 => pure Agmi.Reconciliation.Page.invalid
+  | _ => throw "invalid Page ordinal"
+
+private def encodeJudgeAction (a : Agmi.Reconciliation.JudgeAction) : Json :=
+  let ord : Nat := match a with
+    | Agmi.Reconciliation.JudgeAction.idle => 0
+    | Agmi.Reconciliation.JudgeAction.consume => 1
+    | Agmi.Reconciliation.JudgeAction.confirmAbsent => 2
+    | Agmi.Reconciliation.JudgeAction.pace => 3
+    | Agmi.Reconciliation.JudgeAction.refresh => 4
+  Json.arr #[Json.num ord]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -425,6 +693,61 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       throw "A.debit expects 1 argument"
     let a ← parseAllowance args[0]!
     pure (encodeOption encodeAllowance (debit a))
+  | "A.resolve_verdict" =>
+    if args.size != 1 then
+      throw "A.resolve_verdict expects 1 argument"
+    let v ← parseVerdict args[0]!
+    pure (encodeRuling (Agmi.AnswerLoop.resolveVerdict v))
+  | "A.eligible" =>
+    if args.size != 3 then
+      throw "A.eligible expects 3 arguments"
+    let valid ← parseBool args[0]!
+    let slotVeto ← parseBool args[1]!
+    let digestVeto ← parseBool args[2]!
+    pure (Json.bool (Agmi.AnswerLoop.eligible valid slotVeto digestVeto))
+  | "A.charged" =>
+    if args.size != 2 then
+      throw "A.charged expects 2 arguments"
+    let exec ← parseExec args[0]!
+    let launched ← parseBool args[1]!
+    pure (Json.bool (Agmi.AnswerLoop.charged exec launched))
+  | "A.remaining" =>
+    if args.size != 1 then
+      throw "A.remaining expects 1 argument"
+    let x ← parseExposure args[0]!
+    pure (encodeU64 (Agmi.AnswerLoop.remaining x))
+  | "A.next_directive" =>
+    if args.size != 1 then
+      throw "A.next_directive expects 1 argument"
+    let p ← parseProgress args[0]!
+    pure (encodeDirective (Agmi.AnswerLoop.nextDirective p))
+  | "A.clamp" =>
+    if args.size != 3 then
+      throw "A.clamp expects 3 arguments"
+    let slotNs ← parseU64 args[0]!
+    let wallNs ← parseU64 args[1]!
+    let monoNs ← parseU64 args[2]!
+    pure (encodeOption encodeU64 (Agmi.AnswerLoop.clamp slotNs wallNs monoNs))
+  | "F.choose" =>
+    if args.size != 1 then
+      throw "F.choose expects 1 argument"
+    let bids ← parseBids args[0]!
+    pure (encodeOption encodeChoice (Agmi.Fairness.choose bids))
+  | "R.child_depth" =>
+    if args.size != 3 then
+      throw "R.child_depth expects 3 arguments"
+    let depth ← parseU8 args[0]!
+    let complete ← parseBool args[1]!
+    let cycle ← parseBool args[2]!
+    pure (encodeOption encodeU8 (Agmi.Reconciliation.childDepth depth complete cycle))
+  | "R.judge" =>
+    if args.size != 4 then
+      throw "R.judge expects 4 arguments"
+    let target ← parseTarget args[0]!
+    let page ← parsePage args[1]!
+    let current ← parseBool args[2]!
+    let due ← parseBool args[3]!
+    pure (encodeJudgeAction (Agmi.Reconciliation.judge target page current due))
   | "L.cancel" =>
     if args.size != 4 then
       throw "L.cancel expects 4 arguments"

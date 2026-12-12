@@ -36,11 +36,24 @@ pub(crate) struct EffectCandidate<'a> {
     pub coordinator_exclusion: Option<&'static str>,
 }
 
+const _: [LaneId; 3] = LaneId::ALL;
+const _: () = assert!(matches!(
+    LaneId::ALL,
+    [LaneId::Answer, LaneId::Judge, LaneId::Mine]
+));
+
+const fn lane_slot(lane: LaneId) -> usize {
+    match lane {
+        LaneId::Answer => 0,
+        LaneId::Judge => 1,
+        LaneId::Mine => 2,
+    }
+}
+
 struct FairSelection {
     index: usize,
-    reset_round: bool,
-    eligible: [bool; LaneId::COUNT],
-    served: [bool; LaneId::COUNT],
+    reset_mask: u8,
+    bids: [Option<crate::decision::fairness::Bid>; 3],
     exclusions: [Option<&'static str>; LaneId::COUNT],
 }
 
@@ -178,7 +191,8 @@ impl Store {
         }
         if let Some((original, true)) = retry
             && lane == LaneId::Answer
-            && !Self::verify_answerloop_origin_in(&tx, config, original.id, None)?
+            && (Self::reuse_child_depth_in(&tx, original.id)?.is_none()
+                || !Self::verify_answerloop_origin_in(&tx, config, original.id, None)?)
         {
             return Ok(None);
         }
@@ -383,13 +397,11 @@ impl Store {
             "more than one candidate per registered lane"
         );
         account.validate(config)?;
-        let mut eligible = [false; LaneId::COUNT];
-        let mut served = [false; LaneId::COUNT];
+        let mut bids = [None; 3];
+        let mut slot_candidate = [None; 3];
         let mut exclusions = [None; LaneId::COUNT];
         let current = Instant::now();
         let cutoff = AdmissionCutoff::current();
-        let mut any = false;
-        let mut all_served = true;
         for (index, candidate) in candidates.iter().enumerate() {
             ensure!(
                 !candidates[..index]
@@ -463,33 +475,28 @@ impl Store {
                 |r| r.get(0),
             )?;
             ensure!(matches!(value, 0 | 1), LaneControlError::MissingState);
-            eligible[index] = true;
-            served[index] = value == 1;
-            any = true;
-            all_served &= served[index];
+            let remaining = candidate.observation_admit_before.duration_since(current);
+            let slot = lane_slot(op.kind);
+            bids[slot] = Some(crate::decision::fairness::Bid {
+                served: value == 1,
+                remaining_s: remaining.as_secs(),
+                subsec_ns: remaining.subsec_nanos(),
+                due_at: candidate.due_at,
+            });
+            slot_candidate[slot] = Some(index);
         }
-        if !any {
+        let Some(choice) = crate::decision::fairness::choose(&bids) else {
             return Ok(None);
-        }
-        let index = candidates
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| eligible[*index] && (all_served || !served[*index]))
-            .min_by_key(|(_, candidate)| {
-                (
-                    candidate.observation_admit_before,
-                    candidate.due_at,
-                    candidate.operation.kind.as_str(),
-                    candidate.operation.id,
-                )
-            })
-            .map(|(index, _)| index)
-            .context("eligible fairness set unexpectedly empty")?;
+        };
+        let index = slot_candidate
+            .get(usize::from(choice.winner))
+            .copied()
+            .flatten()
+            .context("fairness winner missing candidate mapping")?;
         Ok(Some(FairSelection {
             index,
-            reset_round: all_served,
-            eligible,
-            served,
+            reset_mask: choice.reset_mask,
+            bids,
             exclusions,
         }))
     }
@@ -531,15 +538,12 @@ impl Store {
         }
         let candidate = &candidates[selected];
         let op = candidate.operation;
-        if selection.reset_round {
-            for (index, candidate) in candidates.iter().enumerate() {
-                if !selection.eligible[index] {
-                    continue;
-                }
+        for (slot, lane) in LaneId::ALL.into_iter().enumerate() {
+            if (selection.reset_mask & (1u8 << slot)) != 0 {
                 ensure!(
                     tx.execute(
                         "UPDATE schedule SET served_in_round=0 WHERE kind=?1",
-                        [candidate.operation.kind.as_str()]
+                        [lane.as_str()]
                     )? == 1,
                     LaneControlError::MissingState
                 );
@@ -561,16 +565,25 @@ impl Store {
         )?;
         let mut policy: Value = serde_json::from_str(&encoded)?;
         policy["dispatch_admission"] = serde_json::to_value(candidate.stamp)?;
-        let offered: Vec<Value> = candidates.iter().enumerate().map(|(index, candidate)| json!({
-            "lane":candidate.operation.kind,"operation_id":candidate.operation.id,
-            "eligible":selection.eligible[index],"exclusion":selection.exclusions[index],
-            "served_in_round":selection.eligible[index].then_some(selection.served[index]),
-            "local_observation_admit_before":candidate.observation_admit_before_unix,"due_at":candidate.due_at
-        })).collect();
-        policy["arbitration"] = json!({"policy":"unserved_round_local_freshness","round_reset":selection.reset_round,
+        let offered: Vec<Value> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let bid = selection.bids[lane_slot(candidate.operation.kind)];
+                json!({
+                    "lane":candidate.operation.kind,"operation_id":candidate.operation.id,
+                    "eligible":bid.is_some(),"exclusion":selection.exclusions[index],
+                    "served_in_round":bid.map(|b| b.served),
+                    "local_observation_admit_before":candidate.observation_admit_before_unix,"due_at":candidate.due_at
+                })
+            })
+            .collect();
+        let round_reset = selection.reset_mask != 0;
+        policy["arbitration"] = json!({"policy":"unserved_round_local_freshness","round_reset":round_reset,
             "local_observation_admit_before":candidate.observation_admit_before_unix,"due_at":candidate.due_at,
             "deadline_basis":"local_observation_freshness","remote_deadline_known":false,
             "eligibility_basis":"guarded_store_admission_with_coordinator_exclusions","offered":offered});
+
         tx.execute(
             "UPDATE operation_evidence SET policy=?1 WHERE operation_id=?2",
             params![serde_json::to_string(&policy)?, op.id],

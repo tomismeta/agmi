@@ -39,7 +39,10 @@ pub use recovery::{
     parse_since_timestamp, parse_since_timestamp_now, recovery_refusal,
     recovery_refusal_with_guard,
 };
-pub(crate) use recovery::{SimulationSelectionOverrides, doctor_repairs, skipped_doctor_repair};
+pub(crate) use recovery::{
+    HistoricalPayloadStatus, SimulationSelectionOverrides, classify_historical_answer_payload,
+    doctor_repairs, skipped_doctor_repair,
+};
 mod admission;
 pub(crate) mod answerloop;
 mod lane_control;
@@ -2007,6 +2010,9 @@ impl Store {
             if !eligible {
                 bail!("retry origin is no longer an uncertain answer");
             }
+            if reuse && Self::reuse_child_depth_in(tx, original.id)?.is_none() {
+                bail!("retry_lineage_limit");
+            }
             tx.execute(
                 "INSERT INTO operation_links VALUES (?1,?2,?3)",
                 params![id, original.id, reuse],
@@ -2472,12 +2478,16 @@ impl Store {
         }
     }
 
-    fn has_table(&self, name: &str) -> Result<bool> {
-        Ok(self.db.query_row(
+    fn has_table_in(db: &Connection, name: &str) -> Result<bool> {
+        Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
             [name],
             |r| r.get(0),
         )?)
+    }
+
+    fn has_table(&self, name: &str) -> Result<bool> {
+        Self::has_table_in(&self.db, name)
     }
 
     /// Shared by preparation, transactional admission, and read-only status.
@@ -2769,6 +2779,20 @@ impl Store {
         {
             return Ok(Some("answer_attempt_budget_exhausted"));
         }
+        let latest_uncertain: Option<i64> = db
+            .query_row(
+                "SELECT id FROM operations WHERE kind='answer' AND work_key LIKE ?1
+                 AND state IN ('queued','unknown') AND txid IS NULL AND payload IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                [format!("{epoch}:%")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(original_id) = latest_uncertain
+            && Self::reuse_child_depth_in(db, original_id)?.is_none()
+        {
+            return Ok(Some("retry_lineage_limit"));
+        }
         Ok(None)
     }
 
@@ -2783,7 +2807,7 @@ impl Store {
             .is_none())
     }
 
-    fn answer_retry_blocker(
+    pub(crate) fn answer_retry_blocker(
         &self,
         config: &Config,
         original: &Operation,
@@ -2800,6 +2824,9 @@ impl Store {
         let epoch = original.strict_epoch.context("answer epoch missing")?;
         if let Some(blocker) = Self::answer_retry_policy_blocker(&self.db, config, epoch, None)? {
             return Ok(Some((blocker, None)));
+        }
+        if Self::reuse_child_depth_in(&self.db, original.id)?.is_none() {
+            return Ok(Some(("retry_lineage_limit", None)));
         }
         let accounting = Self::uncertainty_accounting(
             &self.db,

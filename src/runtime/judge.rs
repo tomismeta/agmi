@@ -27,6 +27,21 @@ impl Target {
             Self::Pending(_, id) => id,
         }
     }
+    fn fresh_key(&self) -> (i64, crate::runtime::host::FreshTarget) {
+        match self {
+            Self::Prepared(op) => (op.id, crate::runtime::host::FreshTarget::Prepared),
+            Self::Pending(key, _) => (
+                key.operation.operation_id,
+                crate::runtime::host::FreshTarget::Pending,
+            ),
+        }
+    }
+    fn kernel_kind(&self) -> crate::decision::reconciliation::Target {
+        match self {
+            Self::Prepared(_) => crate::decision::reconciliation::Target::Prepared,
+            Self::Pending(_, _) => crate::decision::reconciliation::Target::Pending,
+        }
+    }
 }
 struct InventorySource {
     observation: Observation,
@@ -145,6 +160,14 @@ impl JudgeLane {
         let response = services.finish_read(&read.flight, result)?;
         let observation = services.observation(&read.flight)?;
         if !services.observation_current(&observation)? {
+            if let Some(target) = read
+                .target
+                .as_ref()
+                .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
+            {
+                let (id, kind) = target.fresh_key();
+                services.pace_fresh(id, kind);
+            }
             self.inventory = None;
             self.sweep = None;
             return Ok(());
@@ -152,6 +175,14 @@ impl JudgeLane {
         match read.kind {
             JudgeReadKind::Page { offset } => {
                 let Some(mut response) = response else {
+                    if let Some(target) = read
+                        .target
+                        .as_ref()
+                        .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
+                    {
+                        let (id, kind) = target.fresh_key();
+                        services.pace_fresh(id, kind);
+                    }
                     if let Some(inventory) = self.inventory.as_mut() {
                         inventory.more = false;
                         inventory.usable = false;
@@ -159,16 +190,20 @@ impl JudgeLane {
                     self.sweep = None;
                     return Ok(());
                 };
-                // Validate optional echoed `offset` BEFORE parsing `assignments` so a
-                // contradictory or clamped page (even with malformed assignments) rejects
-                // cleanly, resets any stale nonzero cursor to 0 without wedging pagination,
-                // and never qualifies as an offset-0 complete absence proof.
                 if let Some(echoed_offset) = response.body.get("offset")
                     && !echoed_offset.is_null()
                     && echoed_offset.as_u64() != Some(offset)
                 {
                     services.set_inventory_offset(0)?;
                     services.evaluate_inventory(false)?;
+                    if let Some(target) = read
+                        .target
+                        .as_ref()
+                        .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
+                    {
+                        let (id, kind) = target.fresh_key();
+                        services.pace_fresh(id, kind);
+                    }
                     if let Some(inventory) = self.inventory.as_mut() {
                         inventory.more = false;
                         inventory.usable = false;
@@ -178,6 +213,14 @@ impl JudgeLane {
                 }
                 let Ok(mut ids) = assignment_ids(&response) else {
                     services.evaluate_inventory(false)?;
+                    if let Some(target) = read
+                        .target
+                        .as_ref()
+                        .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
+                    {
+                        let (id, kind) = target.fresh_key();
+                        services.pace_fresh(id, kind);
+                    }
                     if let Some(inventory) = self.inventory.as_mut() {
                         inventory.more = false;
                         inventory.usable = false;
@@ -388,16 +431,86 @@ impl JudgeLane {
         }
         Ok(())
     }
-    fn inventory_current(&self, services: &GradeServices<'_>) -> Result<bool> {
-        if let Some(inventory) = &self.inventory {
-            for source in inventory.sources.iter().flatten() {
-                if services.observation_current(&source.observation)? {
-                    return Ok(true);
-                }
+    fn inventory_any_current(inventory: &Inventory, services: &GradeServices<'_>) -> Result<bool> {
+        for source in inventory.sources.iter().flatten() {
+            if services.observation_current(&source.observation)? {
+                return Ok(true);
             }
         }
         Ok(false)
     }
+
+    fn inventory_current(&self, services: &GradeServices<'_>) -> Result<bool> {
+        if let Some(inventory) = &self.inventory {
+            return Self::inventory_any_current(inventory, services);
+        }
+        Ok(false)
+    }
+
+    fn classify_target_page(
+        inventory: &Inventory,
+        target: &Target,
+        services: &GradeServices<'_>,
+    ) -> Result<(crate::decision::reconciliation::Page, bool)> {
+        use crate::decision::reconciliation::Page;
+        if !inventory.usable {
+            return Ok((
+                Page::Invalid,
+                Self::inventory_any_current(inventory, services)?,
+            ));
+        }
+        if let Some(index) = inventory.ids.iter().position(|id| id == target.id()) {
+            let current = services.observation_current(&inventory.source(index).observation)?;
+            if inventory.skipped_ungradable.contains(target.id()) {
+                return Ok((Page::Invalid, current));
+            }
+            return Ok((Page::Found, current));
+        }
+        if inventory.more {
+            return Ok((
+                Page::Partial,
+                Self::inventory_any_current(inventory, services)?,
+            ));
+        }
+        let mut all_current = true;
+        let mut has_source = false;
+        for source in inventory.sources.iter().flatten() {
+            has_source = true;
+            all_current &= services.observation_current(&source.observation)?;
+        }
+        let complete_absent = has_source
+            && inventory.complete
+            && inventory.usable
+            && inventory.pages == 1
+            && inventory.start_offset == 0
+            && !inventory.overlapping_pages
+            && all_current;
+        if complete_absent {
+            Ok((Page::CompleteAbsent, true))
+        } else {
+            Ok((
+                Page::Partial,
+                Self::inventory_any_current(inventory, services)?,
+            ))
+        }
+    }
+
+    fn continue_inventory_page(&mut self, services: &mut GradeServices<'_>) -> Result<bool> {
+        let Some(offset) = self.inventory.as_ref().filter(|i| i.more).map(|i| i.offset) else {
+            return Ok(false);
+        };
+        if let Some(flight) = services.begin_discovery(Some(offset))? {
+            self.read = Some(JudgeRead {
+                flight,
+                kind: JudgeReadKind::Page { offset },
+                target: None,
+            });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn start_inventory(
         &mut self,
         services: &mut GradeServices<'_>,
@@ -420,7 +533,9 @@ impl JudgeLane {
             Ok(false)
         }
     }
+
     pub(super) fn plan(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
+        use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget, judge};
         services.poll_reconciliation()?;
         if let Some(ready) = self.ready.as_ref()
             && !services.ready_current(ready)?
@@ -428,6 +543,10 @@ impl JudgeLane {
             self.ready = None;
         }
         if !self.inventory_current(services)? && self.read.is_none() {
+            if let Some(target) = self.inventory.as_ref().and_then(|inv| inv.target.as_ref()) {
+                let (id, kind) = target.fresh_key();
+                services.pace_fresh(id, kind);
+            }
             self.inventory = None;
             self.selected = None;
         }
@@ -453,13 +572,7 @@ impl JudgeLane {
                 PendingInputDecision::Wait(_reason) => {}
             }
         }
-        let retain_targeted_inventory = self.inventory.as_ref().is_some_and(|inventory| {
-            inventory.more
-                || inventory
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| inventory.ids.iter().any(|id| id == target.id()))
-        }) || !services.discovery_allowed()?;
+        let mut targeted_handled = false;
         if let Some(pending) = self.model.pending_work() {
             let key = pending.key;
             let id = pending
@@ -471,51 +584,161 @@ impl JudgeLane {
                 .clone();
             if services.config().mode == Mode::Off || services.assignment_excluded(&id) {
                 services.retire_pending(&mut self.model, &key, "model_lane_closed")?;
-            } else if services.active()?
-                && self.read.is_none()
-                && self.selected.is_none()
-                && !self
-                    .inventory
-                    .as_ref()
-                    .and_then(|i| i.target.as_ref())
-                    .is_some_and(|target| {
-                        retain_targeted_inventory
-                            && matches!(target,Target::Pending(existing,_) if existing == &key)
-                    })
-                && services.can_fresh(
-                    key.operation.operation_id,
-                    crate::runtime::host::FreshTarget::Pending,
-                )
-            {
+                targeted_handled = true;
+            } else if services.active()? && self.read.is_none() && self.selected.is_none() {
                 let op_id = key.operation.operation_id;
-                if self.start_inventory(services, Some(Target::Pending(key, id)))? {
-                    services.consume_fresh(op_id, crate::runtime::host::FreshTarget::Pending);
-                    services.start_identity()?;
+                let fresh_kind = crate::runtime::host::FreshTarget::Pending;
+                let (matched, page, current, more) = match self.inventory.as_ref() {
+                    Some(inv)
+                        if matches!(
+                            inv.target.as_ref(),
+                            Some(Target::Pending(existing, _)) if existing == &key
+                        ) =>
+                    {
+                        let target = inv.target.as_ref().expect("matching pending target");
+                        let (page, current) = Self::classify_target_page(inv, target, services)?;
+                        (true, page, current, inv.more)
+                    }
+                    _ => (false, Page::None, false, false),
+                };
+                if matched && matches!(page, Page::Partial | Page::Invalid) && !more {
+                    services.pace_fresh(op_id, fresh_kind);
+                }
+                let due = services.can_fresh(op_id, fresh_kind);
+                match judge(KTarget::Pending, page, current, due) {
+                    JudgeAction::Consume => {
+                        targeted_handled = true;
+                        services.clear_fresh_pace(op_id, fresh_kind);
+                        self.select(services)?;
+                    }
+                    JudgeAction::ConfirmAbsent => {
+                        targeted_handled = true;
+                        services.clear_fresh_pace(op_id, fresh_kind);
+                        services.retire_pending(
+                            &mut self.model,
+                            &key,
+                            "request_no_longer_current",
+                        )?;
+                        self.inventory = None;
+                    }
+                    JudgeAction::Pace => {
+                        targeted_handled = true;
+                        if matched && more && current {
+                            self.continue_inventory_page(services)?;
+                        } else {
+                            services.pace_fresh(op_id, fresh_kind);
+                            self.inventory = None;
+                        }
+                    }
+                    JudgeAction::Refresh => {
+                        if matched && more && current && page == Page::Partial {
+                            targeted_handled = true;
+                            self.continue_inventory_page(services)?;
+                        } else if self.start_inventory(services, Some(Target::Pending(key, id)))? {
+                            targeted_handled = true;
+                            services.consume_fresh(op_id, fresh_kind);
+                            services.start_identity()?;
+                        }
+                    }
+                    JudgeAction::Idle => {
+                        if matched && !current {
+                            services.pace_fresh(op_id, fresh_kind);
+                            self.inventory = None;
+                        }
+                    }
                 }
             }
         }
-        if let Some(op) = services.preparation()?
+        if !targeted_handled
             && self.read.is_none()
             && self.ready.is_none()
+            && services.active()?
+            && let Some(op) = services.preparation()?
         {
-            let targeted = self
-                .inventory
-                .as_ref()
-                .and_then(|i| i.target.as_ref())
-                .is_some_and(|target| {
-                    retain_targeted_inventory
-                        && matches!(target,Target::Prepared(current) if current.id == op.id)
-                });
-            if !targeted
-                && services.active()?
-                && op.next_at <= services.deadline_now()
-                && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
-            {
-                let op_id = op.id;
-                if self.start_inventory(services, Some(Target::Prepared(Box::new(op))))? {
-                    services.consume_fresh(op_id, crate::runtime::host::FreshTarget::Prepared);
-                    services.start_identity()?;
+            let op_id = op.id;
+            let fresh_kind = crate::runtime::host::FreshTarget::Prepared;
+            let (matched, page, current, more) = match self.inventory.as_ref() {
+                Some(inv)
+                    if matches!(
+                        inv.target.as_ref(),
+                        Some(Target::Prepared(existing)) if existing.id == op_id
+                    ) =>
+                {
+                    let target = inv.target.as_ref().expect("matching prepared target");
+                    let (page, current) = Self::classify_target_page(inv, target, services)?;
+                    (true, page, current, inv.more)
                 }
+                _ => (false, Page::None, false, false),
+            };
+            if matched && matches!(page, Page::Partial | Page::Invalid) && !more {
+                services.pace_fresh(op_id, fresh_kind);
+            }
+            let due =
+                op.next_at <= services.deadline_now() && services.can_fresh(op_id, fresh_kind);
+            match judge(KTarget::Prepared, page, current, due) {
+                JudgeAction::Consume => {
+                    targeted_handled = true;
+                    services.clear_fresh_pace(op_id, fresh_kind);
+                    self.select(services)?;
+                }
+                JudgeAction::ConfirmAbsent => {
+                    targeted_handled = true;
+                    services.clear_fresh_pace(op_id, fresh_kind);
+                    services.retire_unsent(&services.binding(&op)?, "request_no_longer_current")?;
+                    self.inventory = None;
+                }
+                JudgeAction::Pace => {
+                    targeted_handled = true;
+                    if matched && more && current {
+                        self.continue_inventory_page(services)?;
+                    } else {
+                        services.pace_fresh(op_id, fresh_kind);
+                        self.inventory = None;
+                    }
+                }
+                JudgeAction::Refresh => {
+                    if matched && more && current && page == Page::Partial {
+                        targeted_handled = true;
+                        self.continue_inventory_page(services)?;
+                    } else if self
+                        .start_inventory(services, Some(Target::Prepared(Box::new(op))))?
+                    {
+                        targeted_handled = true;
+                        services.consume_fresh(op_id, fresh_kind);
+                        services.start_identity()?;
+                    }
+                }
+                JudgeAction::Idle => {
+                    if matched && !current {
+                        services.pace_fresh(op_id, fresh_kind);
+                        self.inventory = None;
+                    }
+                }
+            }
+        }
+        if !targeted_handled
+            && self.read.is_none()
+            && let Some(target) = self.inventory.as_ref().and_then(|inv| inv.target.clone())
+        {
+            let inv = self.inventory.as_ref().expect("targeted inventory");
+            let (page, current) = Self::classify_target_page(inv, &target, services)?;
+            let more = inv.more;
+            let action = judge(target.kernel_kind(), page, current, false);
+            if more && current && page == Page::Partial {
+                targeted_handled = true;
+                self.continue_inventory_page(services)?;
+            } else if action == JudgeAction::Pace {
+                let (id, kind) = target.fresh_key();
+                services.pace_fresh(id, kind);
+                self.inventory = None;
+                targeted_handled = true;
+            } else if !services.active()?
+                && matches!(action, JudgeAction::Consume | JudgeAction::ConfirmAbsent)
+            {
+                self.select(services)?;
+                targeted_handled = true;
+            } else {
+                self.inventory = None;
             }
         }
         if let Some(selected) = self.selected.as_ref()
@@ -527,33 +750,33 @@ impl JudgeLane {
         {
             self.selected = None;
         }
-        // Consume completed inventory before an overdue poll can replace it.
-        // Assessment and bounded hydration are read-only in every non-off mode.
         if self.read.is_none()
             && self.selected.is_none()
             && services.config().mode != Mode::Off
-            && (!self.model.occupied()
-                || self.inventory.as_ref().is_some_and(|inventory| {
-                    matches!(inventory.target.as_ref(), Some(Target::Pending(..)))
-                }))
+            && self.inventory.as_ref().is_some_and(|i| i.target.is_none())
+            && !self.model.occupied()
         {
             self.select(services)?;
         }
         self.prepare(services)?;
-        if self.read.is_none() && self.inventory.as_ref().is_some_and(|i| i.more) {
-            let offset = self.inventory.as_ref().expect("paged inventory").offset;
-            if let Some(flight) = services.begin_discovery(Some(offset))? {
-                self.read = Some(JudgeRead {
-                    flight,
-                    kind: JudgeReadKind::Page { offset },
-                    target: None,
-                });
-            }
-        }
         if self.read.is_none()
-            && services.discovery_allowed()?
+            && self
+                .inventory
+                .as_ref()
+                .is_some_and(|i| i.more && i.target.is_none())
+        {
+            self.continue_inventory_page(services)?;
+        }
+        if !targeted_handled
+            && self.read.is_none()
             && self.inventory.as_ref().is_none_or(|i| i.target.is_none())
             && (!services.active()? || (self.selected.is_none() && !self.model.occupied()))
+            && judge(
+                KTarget::None,
+                Page::None,
+                false,
+                services.discovery_allowed()?,
+            ) == JudgeAction::Refresh
         {
             self.start_inventory(services, None)?;
         }
@@ -685,18 +908,18 @@ impl JudgeLane {
         inventory.exclusions = exclusions;
         inventory.excluded_work = excluded_work;
         if candidates.is_empty() {
-            if let Some(target) = inventory.target.clone() {
-                // Multi-page offset/limit traversal cannot retire a target as absent without a
-                // snapshot cursor; require a single-page complete offset-0 inventory.
-                let mut complete = inventory.complete
-                    && inventory.usable
-                    && inventory.pages == 1
-                    && inventory.start_offset == 0
-                    && !inventory.overlapping_pages;
-                for source in inventory.sources.iter().flatten() {
-                    complete &= services.observation_current(&source.observation)?;
-                }
-                if complete {
+            let target = inventory.target.clone();
+            let more = inventory.more;
+            if let Some(target) = target {
+                let inv = self.inventory.as_ref().expect("targeted inventory");
+                let (page, current) = Self::classify_target_page(inv, &target, services)?;
+                if crate::decision::reconciliation::judge(
+                    target.kernel_kind(),
+                    page,
+                    current,
+                    false,
+                ) == crate::decision::reconciliation::JudgeAction::ConfirmAbsent
+                {
                     match target {
                         Target::Prepared(op) => services
                             .retire_unsent(&services.binding(&op)?, "request_no_longer_current")?,
@@ -708,7 +931,7 @@ impl JudgeLane {
                     }
                     self.inventory = None;
                 }
-            } else if !inventory.more {
+            } else if !more {
                 self.report(services, Some(false), Some("excluded_or_unavailable"), None)?;
             }
             return Ok(());

@@ -141,14 +141,11 @@ impl AnswerLoopSlot {
     }
 
     fn slot_launch_deadline(run: &ActiveRun) -> Option<crate::solver::ExecutionDeadline> {
-        let remaining_monotonic = run
-            .run_deadline_instant
-            .checked_duration_since(tokio::time::Instant::now())?;
-        if remaining_monotonic.is_zero() {
-            return None;
-        }
-        let budget = Duration::from_secs(run.eff.slot_timeout_seconds).min(remaining_monotonic);
-        crate::solver::ExecutionDeadline::from_budget_capped(budget, run.run_deadline_at)
+        crate::solver::ExecutionDeadline::from_run_deadlines(
+            Duration::from_secs(run.eff.slot_timeout_seconds),
+            run.run_deadline_at,
+            run.run_deadline_instant,
+        )
     }
 
     fn begin(
@@ -300,10 +297,18 @@ impl AnswerLoopSlot {
             .store
             .answerloop_run(op.id)?
             .context("created answerloop run missing")?;
-        let run_deadline_instant = tokio::time::Instant::now()
-            + Duration::from_secs(
-                u64::try_from(run_rec.run_deadline_at.saturating_sub(now())).unwrap_or(0),
-            );
+        let now_instant = tokio::time::Instant::now();
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let remaining_wall = u64::try_from(run_rec.run_deadline_at)
+            .ok()
+            .map(Duration::from_secs)
+            .and_then(|cap| cap.checked_sub(wall_now))
+            .unwrap_or(Duration::ZERO);
+        let run_deadline_instant = now_instant
+            .checked_add(remaining_wall)
+            .unwrap_or(now_instant);
         self.run = Some(ActiveRun {
             op,
             binding,
@@ -649,6 +654,10 @@ impl AnswerLoopSlot {
         let Some((slot_id, stop_reason)) = self.run.as_ref().and_then(|r| r.pending_winner) else {
             return Ok(true);
         };
+        anyhow::ensure!(
+            crate::answerloop::winner_eligible(slots, slot_id),
+            "winner slot failed final eligibility revalidation"
+        );
         let executed_count = slots.iter().filter(|s| s.charges_budget()).count();
         loop {
             let (binding, winner_model) = {
@@ -921,7 +930,6 @@ impl AnswerLoopSlot {
                 presentation_order: plan.presentation_order,
                 requested_route_json: &requested_route_json,
                 invocation_id: &invocation_id,
-                input_material_id: None,
             },
         )?
         else {
@@ -957,18 +965,24 @@ impl AnswerLoopSlot {
             preflight_started_at: None,
             inference_spawned_at: None,
         };
-        // Compute preflight budget right before launch from the remaining monotonic and
-        // wall-clock deadlines so reservation latency never stretches past the run deadline.
-        let remaining_run_secs = run.run_deadline_at.saturating_sub(now());
-        let remaining_monotonic = run
-            .run_deadline_instant
+        let Some(preflight_deadline) = Self::slot_launch_deadline(run) else {
+            drop(lane);
+            drop(account);
+            let run = self.run.as_ref().expect("active loop run");
+            Self::finish_not_started_slot(
+                host,
+                run,
+                &active_slot,
+                NativeReasonCode::ModelDeadlineExceeded.as_str(),
+            )?;
+            self.clear_if_closed(host)?;
+            return Ok(false);
+        };
+        let Some(slot_budget) = preflight_deadline
+            .at
             .checked_duration_since(tokio::time::Instant::now())
-            .unwrap_or(Duration::ZERO);
-        let Some(slot_budget) = crate::answerloop::clamped_slot_budget(
-            run.eff.slot_timeout_seconds,
-            remaining_run_secs,
-            Some(remaining_monotonic),
-        ) else {
+            .filter(|d| !d.is_zero())
+        else {
             drop(lane);
             drop(account);
             let run = self.run.as_ref().expect("active loop run");

@@ -4,6 +4,7 @@
 //! non-winner close from frozen plan settings and observed slot outcomes.
 //! Never accesses SQLite, spawns processes, reads credentials, or submits work.
 
+use crate::decision::answer_loop as kernel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -73,6 +74,15 @@ impl SlotExecution {
             "completed" => Some(Self::Completed),
             "unknown" => Some(Self::Unknown),
             _ => None,
+        }
+    }
+
+    const fn into_kernel(self) -> kernel::Exec {
+        match self {
+            Self::Reserved => kernel::Exec::Reserved,
+            Self::NotStarted => kernel::Exec::NotStarted,
+            Self::Completed => kernel::Exec::Completed,
+            Self::Unknown => kernel::Exec::Unknown,
         }
     }
 }
@@ -585,99 +595,56 @@ impl PresentationOrder {
         }
     }
 
-    /// Map a validated pairwise `Select` verdict into `(SlotDecision, &'static str)`
-    /// relative to incumbent vs challenger.
-    ///
-    /// - A candidate explicitly found to violate rules (`!preserves_rules`) can NEVER
-    ///   win or be kept as incumbent. If the incumbent itself fails rule preservation
-    ///   and no qualifying challenger replaces it, returns
-    ///   `(SlotDecision::NoDecision, INCUMBENT_DISQUALIFIED_REASON)` so the incumbent
-    ///   is durably disqualified and cannot become dispatchable.
-    /// - When `require_strict_upgrade` is `true` (Sharpen promotion) and the incumbent
-    ///   preserves rules, the challenger is promoted ONLY when it preserves rules AND
-    ///   achieves a strictly higher local rubric grade (`challenger_grade > incumbent_grade`),
-    ///   or matches a passing incumbent grade (`incumbent_grade >= 2 && challenger_grade == incumbent_grade`,
-    ///   i.e. `2 vs 2` or `3 vs 3`) with an explicit non-tie blind Select victory. Weak drafts
-    ///   (`0/1`) still require a strict grade upgrade, and ties/regressions always keep the incumbent.
+    const fn into_kernel(self) -> kernel::Order {
+        match self {
+            Self::IncumbentFirst => kernel::Order::IncumbentFirst,
+            Self::ChallengerFirst => kernel::Order::ChallengerFirst,
+        }
+    }
+
     pub(crate) fn resolve_verdict(
         self,
         verdict: SelectVerdict,
         require_strict_upgrade: bool,
     ) -> (SlotDecision, &'static str) {
-        let reason_is_tie = matches!(
-            verdict.reason_code,
-            SelectReasonCode::TieEquivalent | SelectReasonCode::InsufficientEvidence
-        );
-        let (incumbent_grade, challenger_grade, incumbent_preserves, challenger_preserves) =
-            match self {
-                Self::IncumbentFirst => (
-                    verdict.grade_a,
-                    verdict.grade_b,
-                    verdict.preserves_rules_a,
-                    verdict.preserves_rules_b,
-                ),
-                Self::ChallengerFirst => (
-                    verdict.grade_b,
-                    verdict.grade_a,
-                    verdict.preserves_rules_b,
-                    verdict.preserves_rules_a,
-                ),
-            };
-        let picks_challenger = matches!(
-            (self, verdict.choice),
-            (Self::IncumbentFirst, SelectChoice::B) | (Self::ChallengerFirst, SelectChoice::A)
-        );
-
-        // Rule eligibility precedes numeric grade: if the incumbent itself violates hard
-        // rules, any rule-preserving challenger chosen by Select replaces it regardless of
-        // numeric grade; otherwise the incumbent is durably disqualified.
-        if !incumbent_preserves {
-            if picks_challenger && !reason_is_tie && challenger_preserves {
-                return (
-                    SlotDecision::PromoteChallenger,
-                    verdict.reason_code.as_str(),
-                );
-            }
-            return (SlotDecision::NoDecision, INCUMBENT_DISQUALIFIED_REASON);
-        }
-
-        if verdict.choice == SelectChoice::Tie {
-            return (SlotDecision::KeepIncumbent, "incumbent_kept_tie");
-        }
-        if reason_is_tie {
-            return (
+        let ruling = kernel::resolve_verdict(kernel::Verdict {
+            order: self.into_kernel(),
+            pick: verdict.choice.into_kernel(),
+            reason: verdict.reason_code.into_kernel(),
+            grade_a: verdict.grade_a,
+            grade_b: verdict.grade_b,
+            rules_a: verdict.preserves_rules_a,
+            rules_b: verdict.preserves_rules_b,
+            strict: require_strict_upgrade,
+        });
+        match ruling {
+            kernel::Ruling::Promote(reason) => (
+                SlotDecision::PromoteChallenger,
+                SelectReasonCode::from_kernel(reason).as_str(),
+            ),
+            kernel::Ruling::Disqualify => (SlotDecision::NoDecision, INCUMBENT_DISQUALIFIED_REASON),
+            kernel::Ruling::Keep(reason) => (
+                SlotDecision::KeepIncumbent,
+                SelectReasonCode::from_kernel(reason).as_str(),
+            ),
+            kernel::Ruling::Tie => (SlotDecision::KeepIncumbent, "incumbent_kept_tie"),
+            kernel::Ruling::Contradictory => (
                 SlotDecision::KeepIncumbent,
                 "incumbent_kept_contradictory_reason",
-            );
-        }
-        if !picks_challenger {
-            return (SlotDecision::KeepIncumbent, verdict.reason_code.as_str());
-        }
-        if !challenger_preserves {
-            return (
+            ),
+            kernel::Ruling::Rules => (
                 SlotDecision::KeepIncumbent,
                 "incumbent_kept_rules_not_preserved",
-            );
-        }
-        if require_strict_upgrade
-            && challenger_grade <= incumbent_grade
-            && !(incumbent_grade >= 2 && challenger_grade == incumbent_grade)
-        {
-            return (
+            ),
+            kernel::Ruling::NoImprovement => (
                 SlotDecision::KeepIncumbent,
                 "incumbent_kept_no_grade_improvement",
-            );
-        }
-        if challenger_grade < incumbent_grade {
-            return (
+            ),
+            kernel::Ruling::Lower => (
                 SlotDecision::KeepIncumbent,
                 "incumbent_kept_lower_grade_challenger",
-            );
+            ),
         }
-        (
-            SlotDecision::PromoteChallenger,
-            verdict.reason_code.as_str(),
-        )
     }
 }
 
@@ -687,6 +654,16 @@ pub(crate) enum SelectChoice {
     B,
     #[serde(rename = "tie")]
     Tie,
+}
+
+impl SelectChoice {
+    const fn into_kernel(self) -> kernel::Pick {
+        match self {
+            Self::A => kernel::Pick::A,
+            Self::B => kernel::Pick::B,
+            Self::Tie => kernel::Pick::Tie,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -733,6 +710,30 @@ impl SelectReasonCode {
             Self::TieEquivalent => "tie_equivalent",
             Self::ChallengerRegression => "challenger_regression",
             Self::InsufficientEvidence => "insufficient_evidence",
+        }
+    }
+
+    const fn into_kernel(self) -> kernel::Reason {
+        match self {
+            Self::StrongerMechanism => kernel::Reason::StrongerMechanism,
+            Self::BetterConstraintFit => kernel::Reason::BetterConstraintFit,
+            Self::HigherOriginality => kernel::Reason::HigherOriginality,
+            Self::ClearerPrecision => kernel::Reason::ClearerPrecision,
+            Self::TieEquivalent => kernel::Reason::TieEquivalent,
+            Self::ChallengerRegression => kernel::Reason::ChallengerRegression,
+            Self::InsufficientEvidence => kernel::Reason::InsufficientEvidence,
+        }
+    }
+
+    const fn from_kernel(reason: kernel::Reason) -> Self {
+        match reason {
+            kernel::Reason::StrongerMechanism => Self::StrongerMechanism,
+            kernel::Reason::BetterConstraintFit => Self::BetterConstraintFit,
+            kernel::Reason::HigherOriginality => Self::HigherOriginality,
+            kernel::Reason::ClearerPrecision => Self::ClearerPrecision,
+            kernel::Reason::TieEquivalent => Self::TieEquivalent,
+            kernel::Reason::ChallengerRegression => Self::ChallengerRegression,
+            kernel::Reason::InsufficientEvidence => Self::InsufficientEvidence,
         }
     }
 }
@@ -790,6 +791,25 @@ impl StopReason {
             _ => "completed_no_winner",
         }
     }
+
+    const fn from_kernel(stop: kernel::Stop) -> Self {
+        match stop {
+            kernel::Stop::PlanCompleted => Self::PlanCompleted,
+            kernel::Stop::BudgetHeadroomExhausted => Self::BudgetHeadroomExhausted,
+            kernel::Stop::DeadlineReachedWithIncumbent => Self::DeadlineReachedWithIncumbent,
+            kernel::Stop::IncumbentKeptAfterSlotUnknown => Self::IncumbentKeptAfterSlotUnknown,
+            kernel::Stop::PrelaunchStoppedSelect => Self::PrelaunchStoppedSelect,
+            kernel::Stop::PrelaunchStoppedAdditionalPitches => {
+                Self::PrelaunchStoppedAdditionalPitches
+            }
+            kernel::Stop::PrelaunchStoppedSharpen => Self::PrelaunchStoppedSharpen,
+            kernel::Stop::NoValidCandidate => Self::NoValidCandidate,
+            kernel::Stop::AbortedBudget => Self::AbortedBudget,
+            kernel::Stop::AbortedDeadline => Self::AbortedDeadline,
+            kernel::Stop::AbortedUnknown => Self::AbortedUnknown,
+            kernel::Stop::AbortedPrelaunch => Self::AbortedPrelaunch,
+        }
+    }
 }
 
 fn default_plan_retention_days() -> u32 {
@@ -830,10 +850,7 @@ pub(crate) struct ObservedSlot {
 
 impl ObservedSlot {
     pub(crate) fn charges_budget(&self) -> bool {
-        matches!(
-            self.execution,
-            SlotExecution::Completed | SlotExecution::Unknown
-        ) || (self.execution == SlotExecution::Reserved && self.launch_at.is_some())
+        kernel::charged(self.execution.into_kernel(), self.launch_at.is_some())
     }
 }
 
@@ -908,7 +925,8 @@ pub(crate) fn candidate_rejection_reason(
     if !matches!(stage, Stage::Pitch | Stage::Sharpen) {
         return None;
     }
-    if disqualified_answer_digests(prior_slots).contains(draft_digest) {
+    let digest_veto = disqualified_answer_digests(prior_slots).contains(draft_digest);
+    if !kernel::eligible(true, false, digest_veto) {
         return Some("draft_matches_disqualified_answer");
     }
     if incumbent_digest == Some(draft_digest) {
@@ -921,29 +939,19 @@ pub(crate) fn candidate_rejection_reason(
     None
 }
 
-/// Shared pure per-slot timeout clamp bounding a slot by `slot_timeout_seconds`,
-/// remaining wall-clock seconds until `run_deadline_at`, and optional remaining
-/// monotonic budget. Returns `None` when no positive budget remains.
+#[cfg(test)]
 pub(crate) fn clamped_slot_budget(
     slot_timeout_seconds: u64,
     remaining_wall_seconds: i64,
     remaining_monotonic: Option<std::time::Duration>,
 ) -> Option<std::time::Duration> {
-    if remaining_wall_seconds <= 0 {
-        return None;
-    }
-    if remaining_monotonic.is_some_and(|d| d.is_zero()) {
-        return None;
-    }
-    let wall_cap = std::time::Duration::from_secs(
-        slot_timeout_seconds
-            .min(remaining_wall_seconds as u64)
-            .max(1),
-    );
-    Some(match remaining_monotonic {
-        Some(m) => wall_cap.min(m),
-        None => wall_cap,
-    })
+    let wall_secs = u64::try_from(remaining_wall_seconds).ok()?;
+    let slot_ns = slot_timeout_seconds.saturating_mul(1_000_000_000);
+    let wall_ns = wall_secs.saturating_mul(1_000_000_000);
+    let mono_ns = remaining_monotonic.map_or(u64::MAX, |d| {
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+    });
+    kernel::clamp(slot_ns, wall_ns, mono_ns).map(std::time::Duration::from_nanos)
 }
 
 /// Collect answer digests permanently vetoed by ANY rule-violation `Select` verdict
@@ -988,12 +996,18 @@ pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
     let mut disqualified = std::collections::HashSet::new();
     let mut digests_by_slot = std::collections::HashMap::<i64, &str>::new();
     let mut vetoed_digests = std::collections::HashSet::<&str>::new();
+    let mut valid_candidates = std::collections::HashSet::<i64>::new();
     for slot in slots {
         if let Some(d) = slot.answer_digest.as_deref() {
             digests_by_slot.insert(slot.id, d);
         }
         if slot.execution != SlotExecution::Completed || slot.outcome != SlotOutcome::Captured {
             continue;
+        }
+        if matches!(slot.stage, Stage::Pitch | Stage::Sharpen)
+            && slot.decision == Some(SlotDecision::CandidateValid)
+        {
+            valid_candidates.insert(slot.id);
         }
         if slot.stage == Stage::Select {
             if slot.incumbent_disqualified
@@ -1019,107 +1033,107 @@ pub(crate) fn derive_incumbent(slots: &[ObservedSlot]) -> Option<i64> {
                 }
             }
         }
-        let digest_vetoed = slot
-            .answer_digest
-            .as_deref()
-            .is_some_and(|d| vetoed_digests.contains(d));
         match (slot.stage, slot.decision) {
-            (Stage::Pitch, Some(SlotDecision::CandidateValid))
-                if incumbent.is_none() && !disqualified.contains(&slot.id) && !digest_vetoed =>
-            {
-                incumbent = Some(slot.id);
+            (Stage::Pitch, Some(SlotDecision::CandidateValid)) if incumbent.is_none() => {
+                let slot_veto = disqualified.contains(&slot.id);
+                let digest_veto = slot
+                    .answer_digest
+                    .as_deref()
+                    .is_some_and(|d| vetoed_digests.contains(d));
+                if kernel::eligible(true, slot_veto, digest_veto) {
+                    incumbent = Some(slot.id);
+                }
             }
             (Stage::Select, Some(SlotDecision::PromoteChallenger)) => {
-                if let Some(challenger) = slot.challenger_slot_id
-                    && !slot.challenger_disqualified
-                    && !disqualified.contains(&challenger)
-                    && !digests_by_slot
+                if let Some(challenger) = slot.challenger_slot_id {
+                    let valid = valid_candidates.contains(&challenger);
+                    let slot_veto =
+                        slot.challenger_disqualified || disqualified.contains(&challenger);
+                    let digest_veto = digests_by_slot
                         .get(&challenger)
-                        .is_some_and(|d| vetoed_digests.contains(d))
-                {
-                    incumbent = Some(challenger);
+                        .is_some_and(|d| vetoed_digests.contains(d));
+                    if kernel::eligible(valid, slot_veto, digest_veto) {
+                        incumbent = Some(challenger);
+                    }
                 }
             }
             _ => {}
         }
     }
-    incumbent
+    incumbent.filter(|id| {
+        let valid = valid_candidates.contains(id);
+        let slot_veto = disqualified.contains(id);
+        let digest_veto = digests_by_slot
+            .get(id)
+            .is_some_and(|d| vetoed_digests.contains(d));
+        kernel::eligible(valid, slot_veto, digest_veto)
+    })
 }
 
-/// Pure-Rust deterministic transition function for an active AnswerLoop run.
+pub(crate) fn winner_eligible(slots: &[ObservedSlot], slot_id: i64) -> bool {
+    let mut disqualified = std::collections::HashSet::new();
+    let mut digests_by_slot = std::collections::HashMap::<i64, &str>::new();
+    let mut vetoed_digests = std::collections::HashSet::<&str>::new();
+    let mut valid = false;
+    for slot in slots {
+        if let Some(d) = slot.answer_digest.as_deref() {
+            digests_by_slot.insert(slot.id, d);
+        }
+        if slot.execution != SlotExecution::Completed || slot.outcome != SlotOutcome::Captured {
+            continue;
+        }
+        if slot.id == slot_id
+            && matches!(slot.stage, Stage::Pitch | Stage::Sharpen)
+            && slot.decision == Some(SlotDecision::CandidateValid)
+        {
+            valid = true;
+        }
+        if slot.stage == Stage::Select {
+            if slot.incumbent_disqualified
+                && let Some(inc) = slot.incumbent_slot_id
+            {
+                disqualified.insert(inc);
+                if let Some(d) = digests_by_slot.get(&inc) {
+                    vetoed_digests.insert(*d);
+                }
+            }
+            if slot.challenger_disqualified
+                && let Some(chal) = slot.challenger_slot_id
+            {
+                disqualified.insert(chal);
+                if let Some(d) = digests_by_slot.get(&chal) {
+                    vetoed_digests.insert(*d);
+                }
+            }
+        }
+    }
+    let slot_veto = disqualified.contains(&slot_id);
+    let digest_veto = digests_by_slot
+        .get(&slot_id)
+        .is_some_and(|d| vetoed_digests.contains(d));
+    kernel::eligible(valid, slot_veto, digest_veto)
+}
+
 pub(crate) fn next_directive(
     plan: &FrozenPlan,
     slots: &[ObservedSlot],
     remaining_work_budget: u64,
     now_at: i64,
 ) -> LoopDirective {
-    // Rule 1: Never launch two slots concurrently in one run.
-    if slots.iter().any(|s| s.execution == SlotExecution::Reserved) {
-        return LoopDirective::Wait;
-    }
-
+    let reserved = slots.iter().any(|s| s.execution == SlotExecution::Reserved);
     let incumbent = derive_incumbent(slots);
     let next_slot_index = slots
         .last()
         .map_or(0, |slot| slot.slot_index.saturating_add(1));
-    let used_calls = slots.iter().filter(|s| s.charges_budget()).count() as u32;
-    let remaining_run_calls = plan.max_calls_per_run.saturating_sub(used_calls);
-    let remaining_calls =
-        remaining_run_calls.min(remaining_work_budget.min(u64::from(u32::MAX)) as u32);
-
-    // Rule 2: Any Unknown slot stops all further inference in this run.
-    // A proven incumbent may stand; an uncompared or select_unknown challenger is never promoted.
-    if slots.iter().any(|s| s.execution == SlotExecution::Unknown) {
-        return match incumbent {
-            Some(slot_id) => LoopDirective::CommitWinner {
-                slot_id,
-                stop_reason: StopReason::IncumbentKeptAfterSlotUnknown,
-            },
-            None => LoopDirective::CloseNoWinner {
-                stop_reason: StopReason::AbortedUnknown,
-            },
-        };
-    }
-
-    // Rule 3: Run wall-clock deadline reached.
-    if now_at >= plan.run_deadline_at {
-        return match incumbent {
-            Some(slot_id) => LoopDirective::CommitWinner {
-                slot_id,
-                stop_reason: StopReason::DeadlineReachedWithIncumbent,
-            },
-            None => LoopDirective::CloseNoWinner {
-                stop_reason: StopReason::AbortedDeadline,
-            },
-        };
-    }
-
-    // Rule 5 (checked before Rule 4): If any Select failed prelaunch (NotStarted),
-    // halt immediately so broken select_model routes cannot burn paid calls.
-    if slots
-        .iter()
-        .any(|s| s.stage == Stage::Select && s.execution == SlotExecution::NotStarted)
-    {
-        return match incumbent {
-            Some(slot_id) => LoopDirective::CommitWinner {
-                slot_id,
-                stop_reason: StopReason::PrelaunchStoppedSelect,
-            },
-            None => LoopDirective::CloseNoWinner {
-                stop_reason: StopReason::AbortedPrelaunch,
-            },
-        };
-    }
-
-    // Rule 4: Pending pairwise comparison for the most recent valid challenger.
-    if let Some(inc) = incumbent
-        && let Some(challenger) = slots
+    let used_calls = slots.iter().filter(|s| s.charges_budget()).count() as u64;
+    let pending_challenger = incumbent.and_then(|inc| {
+        let challenger = slots
             .iter()
             .rev()
-            .find(|s| matches!(s.stage, Stage::Pitch | Stage::Sharpen))
-        && challenger.decision == Some(SlotDecision::CandidateValid)
-        && challenger.id != inc
-    {
+            .find(|s| matches!(s.stage, Stage::Pitch | Stage::Sharpen))?;
+        if challenger.decision != Some(SlotDecision::CandidateValid) || challenger.id == inc {
+            return None;
+        }
         let already_compared = slots.iter().any(|s| {
             s.stage == Stage::Select
                 && s.incumbent_slot_id == Some(inc)
@@ -1129,101 +1143,75 @@ pub(crate) fn next_directive(
                     Some(SlotDecision::KeepIncumbent | SlotDecision::PromoteChallenger)
                 )
         });
-        if !already_compared {
-            if remaining_calls >= 1 {
-                return LoopDirective::RunSelect {
-                    slot_index: next_slot_index,
-                    round: challenger.round,
-                    incumbent_slot_id: inc,
-                    challenger_slot_id: challenger.id,
-                    presentation_order: deterministic_presentation_order(
-                        &plan.database_id,
-                        plan.operation_id,
-                        next_slot_index,
-                    ),
-                };
-            }
-            return LoopDirective::CommitWinner {
-                slot_id: inc,
-                stop_reason: StopReason::BudgetHeadroomExhausted,
-            };
-        }
-    }
-
-    // Rule 6: Phase 1 — Pitching.
+        (!already_compared).then_some(challenger)
+    });
     let pitches_attempted = slots.iter().filter(|s| s.stage == Stage::Pitch).count() as u32;
-    if pitches_attempted < plan.pitch_count {
-        if slots
+    let sharpen_rounds_attempted =
+        slots.iter().filter(|s| s.stage == Stage::Sharpen).count() as u32;
+    let progress = kernel::Progress {
+        reserved,
+        unknown: slots.iter().any(|s| s.execution == SlotExecution::Unknown),
+        expired: now_at >= plan.run_deadline_at,
+        incumbent: incumbent.is_some(),
+        challenger: pending_challenger.is_some(),
+        select_not_started: slots
+            .iter()
+            .any(|s| s.stage == Stage::Select && s.execution == SlotExecution::NotStarted),
+        pitch_not_started: slots
             .iter()
             .rev()
             .find(|s| s.stage == Stage::Pitch)
-            .is_some_and(|s| s.execution == SlotExecution::NotStarted)
-        {
-            return match incumbent {
-                Some(slot_id) => LoopDirective::CommitWinner {
-                    slot_id,
-                    stop_reason: StopReason::PrelaunchStoppedAdditionalPitches,
-                },
-                None => LoopDirective::CloseNoWinner {
-                    stop_reason: StopReason::AbortedPrelaunch,
-                },
-            };
-        }
-        if let Some(inc) = incumbent {
-            if remaining_calls < 2 {
-                return LoopDirective::CommitWinner {
-                    slot_id: inc,
-                    stop_reason: StopReason::BudgetHeadroomExhausted,
-                };
-            }
-        } else if remaining_calls < 1 {
-            return LoopDirective::CloseNoWinner {
-                stop_reason: StopReason::AbortedBudget,
-            };
-        }
-        return LoopDirective::RunPitch {
-            slot_index: next_slot_index,
-            pitch_index: pitches_attempted,
-        };
-    }
-
-    // Rule 7: Phase 2 — Sharpening.
-    let Some(inc) = incumbent else {
-        return LoopDirective::CloseNoWinner {
-            stop_reason: StopReason::NoValidCandidate,
-        };
-    };
-    let sharpen_rounds_attempted =
-        slots.iter().filter(|s| s.stage == Stage::Sharpen).count() as u32;
-    if sharpen_rounds_attempted < plan.max_sharpen_rounds {
-        if slots
+            .is_some_and(|s| s.execution == SlotExecution::NotStarted),
+        sharpen_not_started: slots
             .iter()
             .rev()
             .find(|s| s.stage == Stage::Sharpen)
-            .is_some_and(|s| s.execution == SlotExecution::NotStarted)
-        {
-            return LoopDirective::CommitWinner {
-                slot_id: inc,
-                stop_reason: StopReason::PrelaunchStoppedSharpen,
-            };
+            .is_some_and(|s| s.execution == SlotExecution::NotStarted),
+        pitches: u8::try_from(pitches_attempted).unwrap_or(u8::MAX),
+        pitch_limit: u8::try_from(plan.pitch_count).unwrap_or(u8::MAX),
+        sharpens: u8::try_from(sharpen_rounds_attempted).unwrap_or(u8::MAX),
+        sharpen_limit: u8::try_from(plan.max_sharpen_rounds).unwrap_or(u8::MAX),
+        exposure: kernel::Exposure {
+            run_cap: u64::from(plan.max_calls_per_run),
+            work_cap: remaining_work_budget,
+            run_used: used_calls,
+            work_used: 0,
+        },
+    };
+    let _ = kernel::remaining(progress.exposure);
+    match kernel::next_directive(&progress) {
+        kernel::Directive::Wait => LoopDirective::Wait,
+        kernel::Directive::Run(kernel::Stage::Select) => {
+            let inc = incumbent.expect("incumbent required for select");
+            let ch = pending_challenger.expect("challenger required for select");
+            LoopDirective::RunSelect {
+                slot_index: next_slot_index,
+                round: ch.round,
+                incumbent_slot_id: inc,
+                challenger_slot_id: ch.id,
+                presentation_order: deterministic_presentation_order(
+                    &plan.database_id,
+                    plan.operation_id,
+                    next_slot_index,
+                ),
+            }
         }
-        if remaining_calls < 2 {
-            return LoopDirective::CommitWinner {
-                slot_id: inc,
-                stop_reason: StopReason::BudgetHeadroomExhausted,
-            };
-        }
-        return LoopDirective::RunSharpen {
+        kernel::Directive::Run(kernel::Stage::Pitch) => LoopDirective::RunPitch {
+            slot_index: next_slot_index,
+            pitch_index: pitches_attempted,
+        },
+        kernel::Directive::Run(kernel::Stage::Sharpen) => LoopDirective::RunSharpen {
             slot_index: next_slot_index,
             round: sharpen_rounds_attempted + 1,
-            parent_slot_id: inc,
-        };
-    }
-
-    // Rule 8: Normal completion with verified incumbent.
-    LoopDirective::CommitWinner {
-        slot_id: inc,
-        stop_reason: StopReason::PlanCompleted,
+            parent_slot_id: incumbent.expect("incumbent required for sharpen"),
+        },
+        kernel::Directive::Commit(stop) => LoopDirective::CommitWinner {
+            slot_id: incumbent.expect("incumbent required for winner commit"),
+            stop_reason: StopReason::from_kernel(stop),
+        },
+        kernel::Directive::Close(stop) => LoopDirective::CloseNoWinner {
+            stop_reason: StopReason::from_kernel(stop),
+        },
     }
 }
 

@@ -369,15 +369,21 @@ impl AnswerLane {
                 &observed.observation,
             )?
         } else {
-            let task = services.task(challenge)?;
-            services.begin_model(
-                &mut self.model,
-                task,
-                challenge.fingerprint.clone(),
-                &key,
-                retry.as_ref(),
-                &observed.observation,
-            )?
+            match services.task(challenge) {
+                Ok(task) => services.begin_model(
+                    &mut self.model,
+                    task,
+                    challenge.fingerprint.clone(),
+                    &key,
+                    retry.as_ref(),
+                    &observed.observation,
+                )?,
+                Err(error) if !crate::solver::execution_may_have_started(&error) => {
+                    self.observed = None;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         };
         // M1: Preserve exact single-shot launch parity by consuming the cached hint once
         // single-shot preparation starts; AnswerLoop retains `self.observed` across outages.

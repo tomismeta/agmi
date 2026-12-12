@@ -1,7 +1,14 @@
 #[path = "../src/decision/mod.rs"]
 mod decision;
 
-use decision::answer_loop::{Allowance, approve, debit};
+use decision::answer_loop::{
+    Allowance, Directive as ADirective, Exec as AExec, Exposure as AExposure, Order as AOrder,
+    Pick as APick, Progress as AProgress, Reason as AReason, Ruling as ARuling, Stage as AStage,
+    Stop as AStop, Verdict as AVerdict, approve, charged as a_charged, clamp as a_clamp, debit,
+    eligible as a_eligible, next_directive as a_next_directive, remaining as a_remaining,
+    resolve_verdict as a_resolve_verdict,
+};
+use decision::fairness::{Bid as FBid, Choice as FChoice, choose as f_choose};
 use decision::lifecycle::{
     Conversion, Evidence, Init, Mutation, Phase, Selection, Shift, State, Step, advance, cancel,
     initialize, migration, startup,
@@ -11,6 +18,10 @@ use decision::outcome::{
     Flag as OFlag, Http as OHttp, Lane as OLane, ResultFacts as OResultFacts, Scope as OScope,
     Source as OSource, State as OState, Status as OStatus, Tx as OTx, decide as o_decide,
     minimum as o_minimum, pending as o_pending, registration_floor as o_registration_floor,
+};
+use decision::reconciliation::{
+    JudgeAction as RJudgeAction, Page as RPage, Target as RTarget, child_depth as r_child_depth,
+    judge as r_judge,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -47,6 +58,220 @@ impl Rng {
 
 fn encode_u64(v: u64) -> Value {
     json!(v.to_string())
+}
+
+fn encode_u32(v: u32) -> Value {
+    json!(v.to_string())
+}
+
+fn encode_u8(v: u8) -> Value {
+    json!(v.to_string())
+}
+
+fn encode_i64(v: i64) -> Value {
+    json!(v.to_string())
+}
+
+fn encode_opt_u8(opt: Option<u8>) -> Value {
+    match opt {
+        None => json!([]),
+        Some(v) => json!([encode_u8(v)]),
+    }
+}
+
+fn a_stage_ord(s: AStage) -> usize {
+    match s {
+        AStage::Pitch => 0,
+        AStage::Sharpen => 1,
+        AStage::Select => 2,
+    }
+}
+
+fn a_exec_ord(e: AExec) -> usize {
+    match e {
+        AExec::Reserved => 0,
+        AExec::NotStarted => 1,
+        AExec::Completed => 2,
+        AExec::Unknown => 3,
+    }
+}
+
+fn a_order_ord(o: AOrder) -> usize {
+    match o {
+        AOrder::IncumbentFirst => 0,
+        AOrder::ChallengerFirst => 1,
+    }
+}
+
+fn a_pick_ord(p: APick) -> usize {
+    match p {
+        APick::A => 0,
+        APick::B => 1,
+        APick::Tie => 2,
+    }
+}
+
+fn a_reason_ord(r: AReason) -> usize {
+    match r {
+        AReason::StrongerMechanism => 0,
+        AReason::BetterConstraintFit => 1,
+        AReason::HigherOriginality => 2,
+        AReason::ClearerPrecision => 3,
+        AReason::TieEquivalent => 4,
+        AReason::ChallengerRegression => 5,
+        AReason::InsufficientEvidence => 6,
+    }
+}
+
+fn a_stop_ord(s: AStop) -> usize {
+    match s {
+        AStop::PlanCompleted => 0,
+        AStop::BudgetHeadroomExhausted => 1,
+        AStop::DeadlineReachedWithIncumbent => 2,
+        AStop::IncumbentKeptAfterSlotUnknown => 3,
+        AStop::PrelaunchStoppedSelect => 4,
+        AStop::PrelaunchStoppedAdditionalPitches => 5,
+        AStop::PrelaunchStoppedSharpen => 6,
+        AStop::NoValidCandidate => 7,
+        AStop::AbortedBudget => 8,
+        AStop::AbortedDeadline => 9,
+        AStop::AbortedUnknown => 10,
+        AStop::AbortedPrelaunch => 11,
+    }
+}
+
+fn encode_a_verdict(v: AVerdict) -> Value {
+    json!([
+        [a_order_ord(v.order)],
+        [a_pick_ord(v.pick)],
+        [a_reason_ord(v.reason)],
+        encode_u8(v.grade_a),
+        encode_u8(v.grade_b),
+        v.rules_a,
+        v.rules_b,
+        v.strict
+    ])
+}
+
+fn encode_a_ruling(r: ARuling) -> Value {
+    match r {
+        ARuling::Promote(reason) => json!([0, [a_reason_ord(reason)]]),
+        ARuling::Disqualify => json!([1]),
+        ARuling::Keep(reason) => json!([2, [a_reason_ord(reason)]]),
+        ARuling::Tie => json!([3]),
+        ARuling::Contradictory => json!([4]),
+        ARuling::Rules => json!([5]),
+        ARuling::NoImprovement => json!([6]),
+        ARuling::Lower => json!([7]),
+    }
+}
+
+fn encode_a_exposure(x: AExposure) -> Value {
+    json!([
+        encode_u64(x.run_cap),
+        encode_u64(x.work_cap),
+        encode_u64(x.run_used),
+        encode_u64(x.work_used)
+    ])
+}
+
+fn encode_a_progress(p: &AProgress) -> Value {
+    json!([
+        p.reserved,
+        p.unknown,
+        p.expired,
+        p.incumbent,
+        p.challenger,
+        p.select_not_started,
+        p.pitch_not_started,
+        p.sharpen_not_started,
+        encode_u8(p.pitches),
+        encode_u8(p.pitch_limit),
+        encode_u8(p.sharpens),
+        encode_u8(p.sharpen_limit),
+        encode_a_exposure(p.exposure)
+    ])
+}
+
+fn encode_a_directive(d: ADirective) -> Value {
+    match d {
+        ADirective::Wait => json!([0]),
+        ADirective::Run(st) => json!([1, [a_stage_ord(st)]]),
+        ADirective::Commit(stop) => json!([2, [a_stop_ord(stop)]]),
+        ADirective::Close(stop) => json!([3, [a_stop_ord(stop)]]),
+    }
+}
+
+fn encode_f_bid(b: FBid) -> Value {
+    json!([
+        b.served,
+        encode_u64(b.remaining_s),
+        encode_u32(b.subsec_ns),
+        encode_i64(b.due_at)
+    ])
+}
+
+fn encode_f_bids(bids: &[Option<FBid>; 3]) -> Value {
+    let enc = |ob: Option<FBid>| match ob {
+        None => json!([]),
+        Some(b) => json!([encode_f_bid(b)]),
+    };
+    json!([enc(bids[0]), enc(bids[1]), enc(bids[2])])
+}
+
+fn encode_f_opt_choice(c: Option<FChoice>) -> Value {
+    match c {
+        None => json!([]),
+        Some(ch) => json!([[encode_u8(ch.winner), encode_u8(ch.reset_mask)]]),
+    }
+}
+
+fn r_target_ord(t: RTarget) -> usize {
+    match t {
+        RTarget::None => 0,
+        RTarget::Pending => 1,
+        RTarget::Prepared => 2,
+    }
+}
+
+fn r_page_ord(p: RPage) -> usize {
+    match p {
+        RPage::None => 0,
+        RPage::Found => 1,
+        RPage::CompleteAbsent => 2,
+        RPage::Partial => 3,
+        RPage::Invalid => 4,
+    }
+}
+
+fn r_judge_action_ord(a: RJudgeAction) -> usize {
+    match a {
+        RJudgeAction::Idle => 0,
+        RJudgeAction::Consume => 1,
+        RJudgeAction::ConfirmAbsent => 2,
+        RJudgeAction::Pace => 3,
+        RJudgeAction::Refresh => 4,
+    }
+}
+
+fn swap_a_verdict(v: AVerdict) -> AVerdict {
+    AVerdict {
+        order: match v.order {
+            AOrder::IncumbentFirst => AOrder::ChallengerFirst,
+            AOrder::ChallengerFirst => AOrder::IncumbentFirst,
+        },
+        pick: match v.pick {
+            APick::A => APick::B,
+            APick::B => APick::A,
+            APick::Tie => APick::Tie,
+        },
+        reason: v.reason,
+        grade_a: v.grade_b,
+        grade_b: v.grade_a,
+        rules_a: v.rules_b,
+        rules_b: v.rules_a,
+        strict: v.strict,
+    }
 }
 
 fn encode_allowance(a: Allowance) -> Value {
@@ -1070,6 +1295,25 @@ struct BranchCoverage {
     o_witness_sigs: Vec<(usize, usize, usize, [u8; O_GUARD_DIM_COUNT])>,
     o_pending_witness_indices: Vec<usize>,
     o_decide_witness_count: usize,
+    a_verdict_rulings: [usize; 8],
+    a_eligible_counts: [usize; 2],
+    a_charged_counts: [usize; 2],
+    a_remaining_zero: usize,
+    a_remaining_run_min: usize,
+    a_remaining_work_min: usize,
+    a_remaining_tie_pos: usize,
+    a_dir_wait: usize,
+    a_dir_run: [usize; 3],
+    a_dir_commit: [usize; 12],
+    a_dir_close: [usize; 12],
+    a_clamp_none: usize,
+    a_clamp_some: usize,
+    f_choose_none: usize,
+    f_choose_winners: [usize; 3],
+    f_choose_resets: [usize; 8],
+    r_child_some: usize,
+    r_child_none: usize,
+    r_judge_actions: [usize; 5],
 }
 
 impl BranchCoverage {
@@ -1124,7 +1368,101 @@ impl BranchCoverage {
             o_witness_sigs: Vec::new(),
             o_pending_witness_indices: Vec::new(),
             o_decide_witness_count: 0,
+            a_verdict_rulings: [0; 8],
+            a_eligible_counts: [0; 2],
+            a_charged_counts: [0; 2],
+            a_remaining_zero: 0,
+            a_remaining_run_min: 0,
+            a_remaining_work_min: 0,
+            a_remaining_tie_pos: 0,
+            a_dir_wait: 0,
+            a_dir_run: [0; 3],
+            a_dir_commit: [0; 12],
+            a_dir_close: [0; 12],
+            a_clamp_none: 0,
+            a_clamp_some: 0,
+            f_choose_none: 0,
+            f_choose_winners: [0; 3],
+            f_choose_resets: [0; 8],
+            r_child_some: 0,
+            r_child_none: 0,
+            r_judge_actions: [0; 5],
         }
+    }
+
+    fn record_a_verdict(&mut self, r: ARuling) {
+        let idx = match r {
+            ARuling::Promote(_) => 0,
+            ARuling::Disqualify => 1,
+            ARuling::Keep(_) => 2,
+            ARuling::Tie => 3,
+            ARuling::Contradictory => 4,
+            ARuling::Rules => 5,
+            ARuling::NoImprovement => 6,
+            ARuling::Lower => 7,
+        };
+        self.a_verdict_rulings[idx] += 1;
+    }
+
+    fn record_a_eligible(&mut self, res: bool) {
+        self.a_eligible_counts[usize::from(res)] += 1;
+    }
+
+    fn record_a_charged(&mut self, res: bool) {
+        self.a_charged_counts[usize::from(res)] += 1;
+    }
+
+    fn record_a_remaining(&mut self, x: AExposure, res: u64) {
+        let rr = x.run_cap.saturating_sub(x.run_used);
+        let wr = x.work_cap.saturating_sub(x.work_used);
+        if res == 0 {
+            self.a_remaining_zero += 1;
+        } else if rr < wr {
+            self.a_remaining_run_min += 1;
+        } else if wr < rr {
+            self.a_remaining_work_min += 1;
+        } else {
+            self.a_remaining_tie_pos += 1;
+        }
+    }
+
+    fn record_a_directive(&mut self, d: ADirective) {
+        match d {
+            ADirective::Wait => self.a_dir_wait += 1,
+            ADirective::Run(st) => self.a_dir_run[a_stage_ord(st)] += 1,
+            ADirective::Commit(stop) => self.a_dir_commit[a_stop_ord(stop)] += 1,
+            ADirective::Close(stop) => self.a_dir_close[a_stop_ord(stop)] += 1,
+        }
+    }
+
+    fn record_a_clamp(&mut self, res: Option<u64>) {
+        if res.is_some() {
+            self.a_clamp_some += 1;
+        } else {
+            self.a_clamp_none += 1;
+        }
+    }
+
+    fn record_f_choose(&mut self, res: Option<FChoice>) {
+        match res {
+            None => self.f_choose_none += 1,
+            Some(c) => {
+                self.f_choose_winners[usize::from(c.winner)] += 1;
+                self.f_choose_resets[usize::from(c.reset_mask)] += 1;
+            }
+        }
+    }
+
+    fn record_r_child(&mut self, res: Option<u8>) {
+        if res.is_some() {
+            self.r_child_some += 1;
+        } else {
+            self.r_child_none += 1;
+        }
+    }
+
+    fn record_r_judge(&mut self, res: RJudgeAction) {
+        self.r_judge_actions[r_judge_action_ord(res)] += 1;
     }
 
     fn register_o_witnesses(&mut self, witnesses: &[OFacts]) {
@@ -2825,6 +3163,58 @@ impl BranchCoverage {
                 "O.decide missing semantic coverage key {key}"
             );
         }
+
+        for (i, &cnt) in self.a_verdict_rulings.iter().enumerate() {
+            assert!(cnt > 0, "A.resolve_verdict missing ruling ordinal {i}");
+        }
+        assert!(self.a_eligible_counts[0] > 0 && self.a_eligible_counts[1] > 0);
+        assert!(self.a_charged_counts[0] > 0 && self.a_charged_counts[1] > 0);
+        assert!(self.a_remaining_zero > 0);
+        assert!(self.a_remaining_run_min > 0);
+        assert!(self.a_remaining_work_min > 0);
+        assert!(self.a_remaining_tie_pos > 0);
+        assert!(self.a_dir_wait > 0);
+        for (i, &cnt) in self.a_dir_run.iter().enumerate() {
+            assert!(cnt > 0, "A.next_directive missing Run stage ordinal {i}");
+        }
+        for stop in [
+            AStop::PlanCompleted,
+            AStop::BudgetHeadroomExhausted,
+            AStop::DeadlineReachedWithIncumbent,
+            AStop::IncumbentKeptAfterSlotUnknown,
+            AStop::PrelaunchStoppedSelect,
+            AStop::PrelaunchStoppedAdditionalPitches,
+            AStop::PrelaunchStoppedSharpen,
+        ] {
+            assert!(
+                self.a_dir_commit[a_stop_ord(stop)] > 0,
+                "A.next_directive missing Commit({stop:?})"
+            );
+        }
+        for stop in [
+            AStop::NoValidCandidate,
+            AStop::AbortedBudget,
+            AStop::AbortedDeadline,
+            AStop::AbortedUnknown,
+            AStop::AbortedPrelaunch,
+        ] {
+            assert!(
+                self.a_dir_close[a_stop_ord(stop)] > 0,
+                "A.next_directive missing Close({stop:?})"
+            );
+        }
+        assert!(self.a_clamp_none > 0 && self.a_clamp_some > 0);
+        assert!(self.f_choose_none > 0);
+        for (i, &cnt) in self.f_choose_winners.iter().enumerate() {
+            assert!(cnt > 0, "F.choose missing winner {i}");
+        }
+        for (m, &cnt) in self.f_choose_resets.iter().enumerate() {
+            assert!(cnt > 0, "F.choose missing reset_mask {m}");
+        }
+        assert!(self.r_child_some > 0 && self.r_child_none > 0);
+        for (i, &cnt) in self.r_judge_actions.iter().enumerate() {
+            assert!(cnt > 0, "R.judge missing action ordinal {i}");
+        }
     }
 
     fn total(&self) -> usize {
@@ -2832,6 +3222,13 @@ impl BranchCoverage {
         let mig_sum: usize = self.l_mig_steps.iter().sum();
         let adv_sum: usize = self.l_adv_steps.iter().sum();
         let o_dec_sum: usize = self.o_decide_decisions.iter().sum();
+        let a_verdict_sum: usize = self.a_verdict_rulings.iter().sum();
+        let a_dir_sum: usize = self.a_dir_wait
+            + self.a_dir_run.iter().sum::<usize>()
+            + self.a_dir_commit.iter().sum::<usize>()
+            + self.a_dir_close.iter().sum::<usize>();
+        let f_sum: usize = self.f_choose_none + self.f_choose_winners.iter().sum::<usize>();
+        let r_judge_sum: usize = self.r_judge_actions.iter().sum();
         self.approve_ok_no_cmp
             + self.approve_ok_cmp
             + self.approve_err_spent_gt_approved
@@ -2858,6 +3255,22 @@ impl BranchCoverage {
             + self.o_pending_true
             + self.o_pending_false
             + o_dec_sum
+            + a_verdict_sum
+            + self.a_eligible_counts[0]
+            + self.a_eligible_counts[1]
+            + self.a_charged_counts[0]
+            + self.a_charged_counts[1]
+            + self.a_remaining_zero
+            + self.a_remaining_run_min
+            + self.a_remaining_work_min
+            + self.a_remaining_tie_pos
+            + a_dir_sum
+            + self.a_clamp_none
+            + self.a_clamp_some
+            + f_sum
+            + self.r_child_some
+            + self.r_child_none
+            + r_judge_sum
     }
 }
 
@@ -4398,6 +4811,554 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         cov.record_o_decide(&f, dres);
         let dreq = json!([1, did, "O.decide", [encode_o_facts(&f)]]).to_string();
         push(did, dreq, encode_o_result_facts(dres));
+    }
+
+    let all_a_orders = [AOrder::IncumbentFirst, AOrder::ChallengerFirst];
+    let all_a_picks = [APick::A, APick::B, APick::Tie];
+    let all_a_reasons = [
+        AReason::StrongerMechanism,
+        AReason::BetterConstraintFit,
+        AReason::HigherOriginality,
+        AReason::ClearerPrecision,
+        AReason::TieEquivalent,
+        AReason::ChallengerRegression,
+        AReason::InsufficientEvidence,
+    ];
+    let mut av_seq = 0usize;
+    for order in all_a_orders {
+        for pick in all_a_picks {
+            for reason in all_a_reasons {
+                for grade_a in 0u8..=3 {
+                    for grade_b in 0u8..=3 {
+                        for rules_a in [false, true] {
+                            for rules_b in [false, true] {
+                                for strict in [false, true] {
+                                    let v = AVerdict {
+                                        order,
+                                        pick,
+                                        reason,
+                                        grade_a,
+                                        grade_b,
+                                        rules_a,
+                                        rules_b,
+                                        strict,
+                                    };
+                                    let res = a_resolve_verdict(v);
+                                    assert_eq!(res, a_resolve_verdict(swap_a_verdict(v)));
+                                    av_seq += 1;
+                                    let id = format!("a.verdict.e.{av_seq}");
+                                    cov.record_a_verdict(res);
+                                    let req =
+                                        json!([1, id, "A.resolve_verdict", [encode_a_verdict(v)]])
+                                            .to_string();
+                                    push(id, req, encode_a_ruling(res));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (idx, (ga, gb)) in [(0u8, 255u8), (255, 0), (255, 255), (4, 4), (2, 255)]
+        .into_iter()
+        .enumerate()
+    {
+        for strict in [false, true] {
+            let v = AVerdict {
+                order: AOrder::IncumbentFirst,
+                pick: APick::B,
+                reason: AReason::StrongerMechanism,
+                grade_a: ga,
+                grade_b: gb,
+                rules_a: true,
+                rules_b: true,
+                strict,
+            };
+            let sw = swap_a_verdict(v);
+            for (tag, cand) in [("f", v), ("s", sw)] {
+                let res = a_resolve_verdict(cand);
+                let id = format!("a.verdict.b.{idx}.{strict}.{tag}");
+                cov.record_a_verdict(res);
+                let req = json!([1, id, "A.resolve_verdict", [encode_a_verdict(cand)]]).to_string();
+                push(id, req, encode_a_ruling(res));
+            }
+        }
+    }
+
+    let mut ae_seq = 0usize;
+    for valid in [false, true] {
+        for slot_veto in [false, true] {
+            for digest_veto in [false, true] {
+                ae_seq += 1;
+                let id = format!("a.eligible.{ae_seq}");
+                let res = a_eligible(valid, slot_veto, digest_veto);
+                cov.record_a_eligible(res);
+                let req = json!([1, id, "A.eligible", [valid, slot_veto, digest_veto]]).to_string();
+                push(id, req, json!(res));
+            }
+        }
+    }
+
+    let mut ac_seq = 0usize;
+    for exec in [
+        AExec::Reserved,
+        AExec::NotStarted,
+        AExec::Completed,
+        AExec::Unknown,
+    ] {
+        for launched in [false, true] {
+            ac_seq += 1;
+            let id = format!("a.charged.{ac_seq}");
+            let res = a_charged(exec, launched);
+            cov.record_a_charged(res);
+            let req = json!([1, id, "A.charged", [[a_exec_ord(exec)], launched]]).to_string();
+            push(id, req, json!(res));
+        }
+    }
+
+    let rem_vals = [0u64, 1, 2, 32, u64::MAX - 1, u64::MAX];
+    let mut ar_seq = 0usize;
+    for &rc in &rem_vals {
+        for &ru in &[0u64, 1, rc.saturating_sub(1), rc, rc.saturating_add(1)] {
+            for &wc in &[0u64, 1, 2, u64::MAX] {
+                for &wu in &[0u64, 1, wc] {
+                    let x = AExposure {
+                        run_cap: rc,
+                        work_cap: wc,
+                        run_used: ru,
+                        work_used: wu,
+                    };
+                    ar_seq += 1;
+                    let id = format!("a.remaining.{ar_seq}");
+                    let res = a_remaining(x);
+                    cov.record_a_remaining(x, res);
+                    let req = json!([1, id, "A.remaining", [encode_a_exposure(x)]]).to_string();
+                    push(id, req, encode_u64(res));
+                }
+            }
+        }
+    }
+
+    let mut ad_seq = 0usize;
+    let base_progress = |rem: u64| AProgress {
+        reserved: false,
+        unknown: false,
+        expired: false,
+        incumbent: false,
+        challenger: false,
+        select_not_started: false,
+        pitch_not_started: false,
+        sharpen_not_started: false,
+        pitches: 0,
+        pitch_limit: 2,
+        sharpens: 0,
+        sharpen_limit: 2,
+        exposure: AExposure {
+            run_cap: rem,
+            work_cap: rem,
+            run_used: 0,
+            work_used: 0,
+        },
+    };
+    let mut dir_cases: Vec<AProgress> = Vec::new();
+    for reserved in [false, true] {
+        for unknown in [false, true] {
+            for expired in [false, true] {
+                for incumbent in [false, true] {
+                    for challenger in [false, true] {
+                        for select_not_started in [false, true] {
+                            for rem in [0u64, 1, 2] {
+                                let mut p = base_progress(rem);
+                                p.reserved = reserved;
+                                p.unknown = unknown;
+                                p.expired = expired;
+                                p.incumbent = incumbent;
+                                p.challenger = challenger;
+                                p.select_not_started = select_not_started;
+                                dir_cases.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for incumbent in [false, true] {
+        for pitch_not_started in [false, true] {
+            for sharpen_not_started in [false, true] {
+                for (pitches, pitch_limit) in [(0u8, 0u8), (0, 2), (1, 2), (2, 2), (255, 255)] {
+                    for (sharpens, sharpen_limit) in [(0u8, 0u8), (0, 2), (1, 2), (2, 2)] {
+                        for rem in [0u64, 1, 2, 10] {
+                            let mut p = base_progress(rem);
+                            p.incumbent = incumbent;
+                            p.pitch_not_started = pitch_not_started;
+                            p.sharpen_not_started = sharpen_not_started;
+                            p.pitches = pitches;
+                            p.pitch_limit = pitch_limit;
+                            p.sharpens = sharpens;
+                            p.sharpen_limit = sharpen_limit;
+                            dir_cases.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..512usize {
+        let p = AProgress {
+            reserved: (rng.next_u64() & 7) == 0,
+            unknown: (rng.next_u64() & 7) == 0,
+            expired: (rng.next_u64() & 7) == 0,
+            incumbent: rng.next_bool(),
+            challenger: rng.next_bool(),
+            select_not_started: (rng.next_u64() & 7) == 0,
+            pitch_not_started: (rng.next_u64() & 7) == 0,
+            sharpen_not_started: (rng.next_u64() & 7) == 0,
+            pitches: (rng.next_u64() % 5) as u8,
+            pitch_limit: (rng.next_u64() % 5) as u8,
+            sharpens: (rng.next_u64() % 5) as u8,
+            sharpen_limit: (rng.next_u64() % 5) as u8,
+            exposure: AExposure {
+                run_cap: rng.next_u64() % 8,
+                work_cap: rng.next_u64() % 8,
+                run_used: rng.next_u64() % 6,
+                work_used: rng.next_u64() % 6,
+            },
+        };
+        let _ = i;
+        dir_cases.push(p);
+    }
+    for p in dir_cases {
+        ad_seq += 1;
+        let id = format!("a.directive.{ad_seq}");
+        let res = a_next_directive(&p);
+        cov.record_a_directive(res);
+        let req = json!([1, id, "A.next_directive", [encode_a_progress(&p)]]).to_string();
+        push(id, req, encode_a_directive(res));
+    }
+
+    let clamp_vals = [0u64, 1, 2, 1_000, u64::MAX - 1, u64::MAX];
+    let mut acl_seq = 0usize;
+    for &s in &clamp_vals {
+        for &w in &clamp_vals {
+            for &m in &clamp_vals {
+                acl_seq += 1;
+                let id = format!("a.clamp.{acl_seq}");
+                let res = a_clamp(s, w, m);
+                cov.record_a_clamp(res);
+                let req = json!([
+                    1,
+                    id,
+                    "A.clamp",
+                    [encode_u64(s), encode_u64(w), encode_u64(m)]
+                ])
+                .to_string();
+                push(id, req, encode_opt_u64(res));
+            }
+        }
+    }
+
+    let weak_orders: [[u8; 3]; 13] = [
+        [0, 0, 0],
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+        [0, 0, 1],
+        [0, 1, 0],
+        [1, 0, 0],
+        [0, 1, 1],
+        [1, 0, 1],
+        [1, 1, 0],
+    ];
+    let due_levels: [i64; 3] = [i64::MIN, 0, i64::MAX];
+    let mut f_seq = 0usize;
+    for cfg in 0usize..27 {
+        let st = [cfg % 3, (cfg / 3) % 3, (cfg / 9) % 3];
+        for (di, &d_ord) in weak_orders.iter().enumerate() {
+            for (ti, &t_ord) in weak_orders.iter().enumerate() {
+                let use_ns = ((cfg + di + ti) & 1) == 1;
+                let mut bids: [Option<FBid>; 3] = [None, None, None];
+                for lane in 0usize..3 {
+                    if st[lane] != 0 {
+                        let (rem_s, ns) = if use_ns {
+                            (
+                                10u64,
+                                match d_ord[lane] {
+                                    0 => 0u32,
+                                    1 => 500_000_000u32,
+                                    _ => 999_999_999u32,
+                                },
+                            )
+                        } else {
+                            (u64::from(d_ord[lane]), 0u32)
+                        };
+                        bids[lane] = Some(FBid {
+                            served: st[lane] == 2,
+                            remaining_s: rem_s,
+                            subsec_ns: ns,
+                            due_at: due_levels[usize::from(t_ord[lane])],
+                        });
+                    }
+                }
+                f_seq += 1;
+                let id = format!("f.choose.g.{f_seq}");
+                let res = f_choose(&bids);
+                cov.record_f_choose(res);
+                let req = json!([1, id, "F.choose", [encode_f_bids(&bids)]]).to_string();
+                push(id, req, encode_f_opt_choice(res));
+            }
+        }
+    }
+
+    let edge_bids: [[Option<FBid>; 3]; 5] = [
+        [
+            Some(FBid {
+                served: false,
+                remaining_s: 1,
+                subsec_ns: 999_999_999,
+                due_at: i64::MAX,
+            }),
+            Some(FBid {
+                served: false,
+                remaining_s: 2,
+                subsec_ns: 0,
+                due_at: i64::MIN,
+            }),
+            None,
+        ],
+        [
+            Some(FBid {
+                served: true,
+                remaining_s: u64::MAX,
+                subsec_ns: 999_999_999,
+                due_at: i64::MAX,
+            }),
+            Some(FBid {
+                served: true,
+                remaining_s: u64::MAX,
+                subsec_ns: 999_999_999,
+                due_at: i64::MIN,
+            }),
+            Some(FBid {
+                served: true,
+                remaining_s: u64::MAX,
+                subsec_ns: 999_999_999,
+                due_at: -1,
+            }),
+        ],
+        [
+            Some(FBid {
+                served: false,
+                remaining_s: 0,
+                subsec_ns: 0,
+                due_at: 0,
+            }),
+            Some(FBid {
+                served: false,
+                remaining_s: 0,
+                subsec_ns: 0,
+                due_at: 0,
+            }),
+            Some(FBid {
+                served: false,
+                remaining_s: 0,
+                subsec_ns: 0,
+                due_at: 0,
+            }),
+        ],
+        [
+            Some(FBid {
+                served: true,
+                remaining_s: 0,
+                subsec_ns: 0,
+                due_at: i64::MIN,
+            }),
+            Some(FBid {
+                served: false,
+                remaining_s: u64::MAX,
+                subsec_ns: 999_999_999,
+                due_at: i64::MAX,
+            }),
+            None,
+        ],
+        [
+            None,
+            Some(FBid {
+                served: true,
+                remaining_s: 5,
+                subsec_ns: 999_999_999,
+                due_at: -1,
+            }),
+            Some(FBid {
+                served: true,
+                remaining_s: 5,
+                subsec_ns: 0,
+                due_at: 1,
+            }),
+        ],
+    ];
+    for (idx, bids) in edge_bids.iter().enumerate() {
+        let id = format!("f.choose.edge.{idx}");
+        let res = f_choose(bids);
+        cov.record_f_choose(res);
+        let req = json!([1, id, "F.choose", [encode_f_bids(bids)]]).to_string();
+        push(id, req, encode_f_opt_choice(res));
+    }
+
+    let tight_rems: [[u64; 3]; 5] = [[10, 1, 2], [10, 10, 2], [10, 5, 1], [10, 1, 1], [10, 1, 1]];
+    let tight_expected: [(u8, u8); 5] = [(1, 0), (2, 0), (2, 7), (1, 0), (0, 0)];
+    let mut tight_mask: u8 = 1;
+    for step in 0usize..5 {
+        let bids = [
+            Some(FBid {
+                served: (tight_mask & 1) != 0,
+                remaining_s: tight_rems[step][0],
+                subsec_ns: 0,
+                due_at: 0,
+            }),
+            Some(FBid {
+                served: (tight_mask & 2) != 0,
+                remaining_s: tight_rems[step][1],
+                subsec_ns: 0,
+                due_at: 0,
+            }),
+            Some(FBid {
+                served: (tight_mask & 4) != 0,
+                remaining_s: tight_rems[step][2],
+                subsec_ns: 0,
+                due_at: 0,
+            }),
+        ];
+        let res = f_choose(&bids);
+        let ch = res.expect("tight trace choice");
+        assert_eq!((ch.winner, ch.reset_mask), tight_expected[step]);
+        tight_mask = (tight_mask & !ch.reset_mask) | (1u8 << ch.winner);
+        let id = format!("f.choose.tight.{step}");
+        cov.record_f_choose(res);
+        let req = json!([1, id, "F.choose", [encode_f_bids(&bids)]]).to_string();
+        push(id, req, encode_f_opt_choice(res));
+    }
+
+    let mut sub_mask: u8 = 0b101;
+    let sub_offers: [([bool; 3], [u64; 3]); 5] = [
+        ([true, true, false], [5, 1, 9]),
+        ([true, true, false], [5, 1, 9]),
+        ([true, false, true], [5, 9, 1]),
+        ([true, true, true], [5, 1, 2]),
+        ([true, false, true], [5, 9, 1]),
+    ];
+    let mut answer_won_sub = false;
+    for (step, (present, rems)) in sub_offers.iter().enumerate() {
+        let mut bids: [Option<FBid>; 3] = [None, None, None];
+        for lane in 0usize..3 {
+            if present[lane] {
+                bids[lane] = Some(FBid {
+                    served: (sub_mask & (1u8 << lane)) != 0,
+                    remaining_s: rems[lane],
+                    subsec_ns: 0,
+                    due_at: 0,
+                });
+            }
+        }
+        let res = f_choose(&bids);
+        let ch = res.expect("changing subset trace choice");
+        if ch.winner == 0 {
+            answer_won_sub = true;
+        }
+        sub_mask = (sub_mask & !ch.reset_mask) | (1u8 << ch.winner);
+        let id = format!("f.choose.subset.{step}");
+        cov.record_f_choose(res);
+        let req = json!([1, id, "F.choose", [encode_f_bids(&bids)]]).to_string();
+        push(id, req, encode_f_opt_choice(res));
+    }
+    assert!(answer_won_sub);
+
+    for i in 0..4096usize {
+        let mut bids: [Option<FBid>; 3] = [None, None, None];
+        for slot in &mut bids {
+            if !rng.next_u64().is_multiple_of(4) {
+                let remaining_s = match rng.next_u64() % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => u64::MAX,
+                    3 => rng.next_u64() % 16,
+                    _ => rng.next_u64(),
+                };
+                let subsec_ns = match rng.next_u64() % 5 {
+                    0 => 0,
+                    1 => 999_999_999,
+                    2 => u32::MAX,
+                    3 => (rng.next_u64() % 16) as u32,
+                    _ => (rng.next_u64() % 1_000_000_000) as u32,
+                };
+                let due_at = match rng.next_u64() % 6 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => 0,
+                    3 => -1,
+                    4 => 1,
+                    _ => rng.next_u64() as i64,
+                };
+                *slot = Some(FBid {
+                    served: rng.next_bool(),
+                    remaining_s,
+                    subsec_ns,
+                    due_at,
+                });
+            }
+        }
+        let id = format!("f.choose.r.{i}");
+        let res = f_choose(&bids);
+        cov.record_f_choose(res);
+        let req = json!([1, id, "F.choose", [encode_f_bids(&bids)]]).to_string();
+        push(id, req, encode_f_opt_choice(res));
+    }
+
+    let mut rc_seq = 0usize;
+    for depth in 0u8..=255 {
+        for complete in [false, true] {
+            for cycle in [false, true] {
+                rc_seq += 1;
+                let id = format!("r.child.{rc_seq}");
+                let res = r_child_depth(depth, complete, cycle);
+                cov.record_r_child(res);
+                let req = json!([1, id, "R.child_depth", [encode_u8(depth), complete, cycle]])
+                    .to_string();
+                push(id, req, encode_opt_u8(res));
+            }
+        }
+    }
+
+    let mut rj_seq = 0usize;
+    for target in [RTarget::None, RTarget::Pending, RTarget::Prepared] {
+        for page in [
+            RPage::None,
+            RPage::Found,
+            RPage::CompleteAbsent,
+            RPage::Partial,
+            RPage::Invalid,
+        ] {
+            for current in [false, true] {
+                for due in [false, true] {
+                    rj_seq += 1;
+                    let id = format!("r.judge.{rj_seq}");
+                    let res = r_judge(target, page, current, due);
+                    cov.record_r_judge(res);
+                    let req = json!([
+                        1,
+                        id,
+                        "R.judge",
+                        [[r_target_ord(target)], [r_page_ord(page)], current, due]
+                    ])
+                    .to_string();
+                    push(id, req, json!([r_judge_action_ord(res)]));
+                }
+            }
+        }
     }
 
     cov.assert_complete();

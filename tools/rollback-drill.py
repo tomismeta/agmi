@@ -280,7 +280,7 @@ def main():
             code = (untouched_chk.get("error") or {}).get("code")
             check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
-            f"PASS [1a/11]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
+            f"PASS [1a/12]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
         )
 
@@ -301,7 +301,7 @@ def main():
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
-        print(f"PASS [1b/11]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
+        print(f"PASS [1b/12]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
@@ -354,7 +354,7 @@ def main():
         check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
         check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
         check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
-        print(f"PASS [2/11]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
+        print(f"PASS [2/12]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
         check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
@@ -366,12 +366,12 @@ def main():
         check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
         check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
-        print(f"PASS [3/11]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
+        print(f"PASS [3/12]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
         check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
-        print(f"PASS [4/11]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
+        print(f"PASS [4/12]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
         addr_live = "poa1" + ("1" * 32)
@@ -598,7 +598,7 @@ mode = "off"
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
             check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
-            print(f"PASS [5/11]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
+            print(f"PASS [5/12]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET next_at=? WHERE id=20", (int(time.time()) + 3600,))
@@ -683,7 +683,7 @@ mode = "off"
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
             check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
-            print(f"PASS [6/11]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
+            print(f"PASS [6/12]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 22)")
@@ -743,7 +743,7 @@ mode = "off"
             con.close()
             check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
             check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
-            print(f"PASS [7/11]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
+            print(f"PASS [7/12]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -956,7 +956,7 @@ mode = "off"
                 run_complete_epoch(301, "equal_grade_22", cand, prior, c_lbl, p_lbl, 2)
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
                 print(
-                    f"PASS [8/11]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
+                    f"PASS [8/12]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
                 )
 
                 def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False):
@@ -1089,7 +1089,7 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/11]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
+                    f"PASS [9/12]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
@@ -1423,7 +1423,7 @@ mode = "off"
                 f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
             )
             print(
-                f"PASS [10/11]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
+                f"PASS [10/12]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
                 f"real sealed-apply before/after commit auth=0/0, single writer-open before/after commit auth="
                 f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
@@ -1584,11 +1584,263 @@ mode = "off"
                 f"isolated prior retry did not prove downgrade hazard: res={prior_retry} hits={reg_hits}",
             )
             print(
-                f"PASS [11/11]: {c_lbl} surfaced & enforced rollback_hold on predecessor duplicate-ok canonical capture "
+                f"PASS [11/12]: {c_lbl} surfaced & enforced rollback_hold on predecessor duplicate-ok canonical capture "
                 f"(bytes unchanged, 0 network hits), while isolated {p_lbl} proved last-key-wins retry hazard (attempt=2)"
             )
         finally:
             reg_srv.shutdown()
+
+        sched_lock = threading.Lock()
+        sched_state = {"epoch": 399, "mine_status": 500, "mine_dispatches": 0, "answer_dispatches": 0}
+        addr_sched = "poa1" + ("1" * 31) + "3"
+        chain_sched = f"test-rollback-sched-{run_tag}"
+
+        class SchedHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *a):
+                pass
+
+            def send_j(self, code, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                with sched_lock:
+                    ep = sched_state["epoch"]
+                    mine_status = sched_state["mine_status"]
+                if "/api/hosted/me" in self.path:
+                    self.send_j(200, {"address": addr_sched, "next_nonce": 1})
+                elif "/challenge" in self.path:
+                    self.send_j(200, {
+                        "epoch": ep,
+                        "words": ["burn"],
+                        "answered": True,
+                        "min_chars": 10,
+                        "max_chars": 500,
+                    })
+                elif "/mine" in self.path:
+                    if mine_status == 200:
+                        with sched_lock:
+                            sched_state["mine_dispatches"] += 1
+                        self.send_j(200, {"ok": True, "attested": 1})
+                    else:
+                        self.send_j(500, {"error": "bootstrap_unknown"})
+                else:
+                    self.send_j(200, {"ok": True})
+
+            def do_POST(self):
+                with sched_lock:
+                    sched_state["answer_dispatches"] += 1
+                self.send_j(500, {"error": "unexpected_answer_post"})
+
+        sched_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SchedHandler)
+        sched_port = sched_srv.server_address[1]
+        threading.Thread(target=sched_srv.serve_forever, daemon=True).start()
+        try:
+            sched_dir = root / "sched_case12"
+            sched_dir.mkdir(mode=0o700)
+            sched_state_dir = sched_dir / "state"
+            sched_db = sched_state_dir / "state.sqlite3"
+            sched_cfg = sched_dir / "config.toml"
+            sched_cfg.write_text(f"""state_dir = "{sched_state_dir}"
+
+[network]
+base_url = "http://127.0.0.1:{sched_port}"
+chain = "{chain_sched}"
+address = "{addr_sched}"
+credential_file = "{cred}"
+
+[runtime]
+shutdown_seconds = 2
+
+[identity]
+read_http_seconds = 2
+retry_seconds = 1
+backoff_max_seconds = 900
+jitter_seconds = 0
+
+[capabilities.answer]
+mode = "off"
+
+[capabilities.judge]
+mode = "off"
+
+[capabilities.mine]
+mode = "active"
+
+[capabilities.mine.schedule]
+poll_seconds = 1
+retry_seconds = 1
+jitter_seconds = 0
+interval_seconds = 1
+each_epoch = true
+
+[capabilities.mine.timeouts]
+http_seconds = 2
+read_http_seconds = 2
+
+[capabilities.mine.participation]
+mode = "manual"
+""")
+            os.chmod(sched_cfg, 0o600)
+
+            p_init = subprocess.Popen(
+                [prior, "--config", str(sched_cfg), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                def sched_init_ready():
+                    if not sched_db.exists():
+                        return False
+                    con = sqlite3.connect(sched_db)
+                    try:
+                        ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+                        return bool(ra and ra[0] >= 1)
+                    except sqlite3.OperationalError:
+                        return False
+                    finally:
+                        con.close()
+                wait_until(sched_init_ready, 10.0, p_init, f"{p_lbl} sched init", 0.1)
+            finally:
+                stop_clean(p_init, f"{p_lbl} sched init")
+
+            run_json(prior, ["--config", str(sched_cfg), "resume"], expect_ok=True)
+            p_boot = subprocess.Popen(
+                [prior, "--config", str(sched_cfg), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                def sched_boot_ready():
+                    con = sqlite3.connect(sched_db)
+                    try:
+                        row = con.execute("SELECT COUNT(*) FROM operations WHERE kind='mine' AND state='unknown'").fetchone()
+                        return bool(row and row[0] >= 1)
+                    finally:
+                        con.close()
+                wait_until(sched_boot_ready, 15.0, p_boot, f"{p_lbl} sched bootstrap unknown", 0.1)
+            finally:
+                stop_clean(p_boot, f"{p_lbl} sched bootstrap unknown")
+
+            with sched_lock:
+                sched_state["mine_status"] = 200
+            con = sqlite3.connect(sched_db)
+            con.execute("UPDATE schedule SET served_in_round=1 WHERE kind IN ('answer', 'judge')")
+            con.execute("UPDATE schedule SET served_in_round=0, next_at=0 WHERE kind='mine'")
+            con.execute("DELETE FROM read_state")
+            con.commit()
+            con.close()
+
+            g1 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "400", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            g2 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            run_json(prior, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g2)], expect_ok=True)
+            cand_grants = run_json(cand, ["--config", str(sched_cfg), "recover", "grants"], expect_ok=True)["data"]["grants"]
+            by_id = {g["grant_id"]: g for g in cand_grants}
+            check(by_id[g1]["state"] == "pending" and by_id[g2]["state"] == "revoked", f"unexpected grant inventory: {by_id}")
+
+            with sched_lock:
+                sched_state["epoch"] = 400
+                sched_state["mine_dispatches"] = 0
+            c_400 = subprocess.Popen([cand, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                def mine_400_done():
+                    con = sqlite3.connect(sched_db)
+                    row = con.execute("SELECT id, state FROM operations WHERE kind='mine' AND work_key LIKE '400:%'").fetchone()
+                    con.close()
+                    return bool(row and row[1] == "completed")
+                wait_until(mine_400_done, 15.0, c_400, f"{c_lbl} epoch 400 mine", 0.1)
+                time.sleep(0.4)
+            finally:
+                stop_clean(c_400, f"{c_lbl} epoch 400 mine")
+
+            con = sqlite3.connect(sched_db)
+            sched_400 = dict(con.execute("SELECT kind, served_in_round FROM schedule WHERE kind IN ('answer','judge','mine')").fetchall())
+            op_400 = con.execute("SELECT id, state, revision FROM operations WHERE kind='mine' AND work_key LIKE '400:%'").fetchone()
+            seq_400 = con.execute("SELECT dispatch_sequence FROM operation_evidence WHERE operation_id=?", (op_400[0],)).fetchone()[0]
+            risk_400 = con.execute("SELECT manual_grant_id FROM risk_admissions WHERE operation_id=?", (op_400[0],)).fetchone()
+            g1_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g1,)).fetchone()[0]
+            g2_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g2,)).fetchone()[0]
+            con.close()
+            check(sched_400 == {"answer": 1, "judge": 1, "mine": 1}, f"unexpected ep400 schedule: {sched_400}")
+            check(op_400[1] == "completed" and op_400[2] and seq_400 == 2, f"unexpected ep400 op/seq: {(op_400, seq_400)}")
+            check(risk_400 == (g1,) and g1_consumed == op_400[0] and g2_consumed is None, f"unexpected ep400 grants: {(risk_400, g1_consumed, g2_consumed)}")
+            check(sched_state["mine_dispatches"] == 1, f"expected 1 mine dispatch on ep400, got {sched_state}")
+
+            g3 = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            with sched_lock:
+                sched_state["epoch"] = 401
+            p_401 = subprocess.Popen([prior, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                def mine_401_done():
+                    con = sqlite3.connect(sched_db)
+                    row = con.execute("SELECT id, state FROM operations WHERE kind='mine' AND work_key LIKE '401:%'").fetchone()
+                    con.close()
+                    return bool(row and row[1] == "completed")
+                wait_until(mine_401_done, 15.0, p_401, f"{p_lbl} epoch 401 subset reset mine", 0.1)
+                time.sleep(0.4)
+            finally:
+                stop_clean(p_401, f"{p_lbl} epoch 401 subset reset mine")
+
+            con = sqlite3.connect(sched_db)
+            sched_401 = dict(con.execute("SELECT kind, served_in_round FROM schedule WHERE kind IN ('answer','judge','mine')").fetchall())
+            op_401 = con.execute("SELECT id, state, revision FROM operations WHERE kind='mine' AND work_key LIKE '401:%'").fetchone()
+            seq_401 = con.execute("SELECT dispatch_sequence FROM operation_evidence WHERE operation_id=?", (op_401[0],)).fetchone()[0]
+            risk_401 = con.execute("SELECT manual_grant_id FROM risk_admissions WHERE operation_id=?", (op_401[0],)).fetchone()
+            g3_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g3,)).fetchone()[0]
+            con.close()
+            check(sched_401 == {"answer": 1, "judge": 1, "mine": 1}, f"subset reset failed to preserve hidden lanes: {sched_401}")
+            check(op_401[1] == "completed" and op_401[2] and seq_401 == 3, f"unexpected ep401 op/seq: {(op_401, seq_401)}")
+            check(risk_401 == (g3,) and g3_consumed == op_401[0], f"unexpected ep401 grant: {(risk_401, g3_consumed)}")
+            check(sched_state["mine_dispatches"] == 2, f"expected 2 mine dispatches after ep401, got {sched_state}")
+
+            g4 = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "402", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            run_json(cand, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g4)], expect_ok=True)
+            with sched_lock:
+                sched_state["epoch"] = 402
+            p_402_rev = subprocess.Popen([prior, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                time.sleep(2.0)
+            finally:
+                stop_clean(p_402_rev, f"{p_lbl} epoch 402 revoked-grant check")
+            check(sched_state["mine_dispatches"] == 2, f"{p_lbl} dispatched on revoked cand grant G4! {sched_state}")
+
+            g5 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "402", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            c_402 = subprocess.Popen([cand, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                def mine_402_done():
+                    con = sqlite3.connect(sched_db)
+                    row = con.execute("SELECT id, state FROM operations WHERE kind='mine' AND work_key LIKE '402:%'").fetchone()
+                    con.close()
+                    return bool(row and row[1] == "completed")
+                wait_until(mine_402_done, 15.0, c_402, f"{c_lbl} epoch 402 subset reset mine", 0.1)
+                time.sleep(0.4)
+            finally:
+                stop_clean(c_402, f"{c_lbl} epoch 402 subset reset mine")
+
+            con = sqlite3.connect(sched_db)
+            sched_402 = dict(con.execute("SELECT kind, served_in_round FROM schedule WHERE kind IN ('answer','judge','mine')").fetchall())
+            op_402 = con.execute("SELECT id, state, revision FROM operations WHERE kind='mine' AND work_key LIKE '402:%'").fetchone()
+            seq_402 = con.execute("SELECT dispatch_sequence FROM operation_evidence WHERE operation_id=?", (op_402[0],)).fetchone()[0]
+            risk_402 = con.execute("SELECT manual_grant_id FROM risk_admissions WHERE operation_id=?", (op_402[0],)).fetchone()
+            g4_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g4,)).fetchone()[0]
+            g5_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g5,)).fetchone()[0]
+            con.close()
+            check(sched_402 == {"answer": 1, "judge": 1, "mine": 1}, f"cand subset reset failed to preserve hidden lanes: {sched_402}")
+            check(op_402[1] == "completed" and op_402[2] and seq_402 == 4, f"unexpected ep402 op/seq: {(op_402, seq_402)}")
+            check(risk_402 == (g5,) and g4_consumed is None and g5_consumed == op_402[0], f"unexpected ep402 grants: {(risk_402, g4_consumed, g5_consumed)}")
+            check(sched_state["mine_dispatches"] == 3 and sched_state["answer_dispatches"] == 0, f"unexpected dispatch totals: {sched_state}")
+            print(
+                f"PASS [12/12]: bidirectional {p_lbl}<->{c_lbl} incomplete round, subset reset (hidden answer/judge preserved), "
+                f"and pending/consumed/revoked manual grant conservation (dispatches=3, seq=2..4)"
+            )
+        finally:
+            sched_srv.shutdown()
 
 
 if __name__ == "__main__":

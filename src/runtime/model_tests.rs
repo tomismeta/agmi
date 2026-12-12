@@ -1031,3 +1031,37 @@ async fn unbounded_once_still_reserves_at_most_one_model_attempt_per_lane() {
         0
     );
 }
+
+#[test]
+fn model_payload_routes_only_answer_and_judge_and_rejects_mine() {
+    let (_temp, host, _stop) = fixture_with(Config::default());
+    let answer_req = task_request(&host, LaneId::Answer);
+    let answer_res = SolverResult {
+        answer: Some("burning answer with clock".into()),
+        score: None,
+        reasoning: None,
+        provider: "openai-codex".into(),
+        model: "m".into(),
+        run_id: "r1".into(),
+    };
+    assert_eq!(
+        model_payload(ModelRole::Answer, &answer_req, &answer_res).unwrap(),
+        json!({"answer": "burning answer with clock"})
+    );
+    let judge_req = task_request(&host, LaneId::Judge);
+    let judge_res = SolverResult {
+        answer: None,
+        score: Some(2),
+        reasoning: Some("Grounded reasoning for test grade.".into()),
+        provider: "openai-codex".into(),
+        model: "m".into(),
+        run_id: "r2".into(),
+    };
+    assert_eq!(
+        model_payload(ModelRole::Judge, &judge_req, &judge_res).unwrap()["score"],
+        json!(2)
+    );
+    let mut mine_req = answer_req;
+    mine_req.kind = LaneId::Mine;
+    assert!(payload(&mine_req, &answer_res).is_err());
+}

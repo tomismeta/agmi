@@ -765,7 +765,7 @@ async fn overlapping_zero_offset_pages_cannot_retire_an_unseen_preparation() {
         )
         .unwrap()
     );
-    for _ in 0..3 {
+    for page in 0..3 {
         tokio::time::timeout(
             Duration::from_secs(5),
             &mut lane.read.as_mut().unwrap().flight.task,
@@ -774,10 +774,13 @@ async fn overlapping_zero_offset_pages_cannot_retire_an_unseen_preparation() {
         .unwrap()
         .unwrap();
         lane.collect(&mut GradeServices::new(&mut runtime)).unwrap();
+        if page == 2 {
+            assert!(!lane.inventory.as_ref().unwrap().complete);
+        }
         lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
     }
     server.await.unwrap();
-    assert!(!lane.inventory.as_ref().unwrap().complete);
+    assert!(lane.inventory.is_none());
     assert_eq!(
         tests::store(&mut runtime)
             .operation(op.id)
@@ -2012,4 +2015,376 @@ async fn ungradable_skip_preserves_inventory_index_alignment() {
     let inv_ref = lane.inventory.as_ref().unwrap();
     assert_eq!(inv_ref.ids.len(), 2);
     assert_eq!(inv_ref.candidate_source(&good_id).unwrap().rows, 1..2);
+}
+
+#[cfg(unix)]
+async fn verify_judge_identity(
+    runtime: &mut HostAccess,
+    listener: &tokio::net::TcpListener,
+    temp: &tempfile::TempDir,
+) {
+    let loaded = Config::load(&temp.path().join("config.toml")).unwrap();
+    GradeServices::new(runtime).start_identity().unwrap();
+    let (stream, _) = tests::accept(listener).await;
+    tests::reply(
+        stream,
+        200,
+        None,
+        json!({"address": loaded.network.address, "chain_id": loaded.network.chain}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !runtime.permit_current().unwrap() {
+            runtime.collect().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_targeted_inventory_consumed_before_overdue_refresh_for_pending_and_prepared() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for absent in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.judge.mode = Mode::Active;
+        let (temp, mut runtime, _stop) = tests::fixture_with(config);
+        verify_judge_identity(&mut runtime, &listener, &temp).await;
+        let revision = GradeServices::new(&mut runtime).lane_revision().unwrap();
+        let target_id = format!("{:064x}", 1);
+        let input = serde_json::to_value(Input {
+            challenge_fingerprint: None,
+            solver: SolverRequest {
+                id: "prepared-judge".into(),
+                kind: LaneId::Judge,
+                epoch: 8,
+                words: vec!["burn".into()],
+                min_chars: 0,
+                max_chars: 0,
+                assignment: Some(target_id.clone()),
+                candidate: Some("burning candidate".into()),
+                history: Vec::new(),
+                guidance: String::new(),
+                core_guidance: "Judge.".into(),
+                candidate_author: None,
+                author_history: Some(Default::default()),
+            },
+        })
+        .unwrap();
+        let store = tests::store(&mut runtime);
+        let mut op = store
+            .seed_operation_for_test(
+                LaneId::Judge,
+                &target_id,
+                "prepared",
+                &input,
+                store.control().unwrap(),
+                &revision,
+            )
+            .unwrap();
+        op.payload = Some(json!({
+            "assignment": target_id,
+            "score": 2,
+            "reasoning": "Grounded grade reasoning."
+        }));
+        store
+            .seed_transition_for_test(&op, "fixture_prepared_target")
+            .unwrap();
+
+        let mut inv = paged_inventory(&runtime, 1);
+        inv.complete = true;
+        inv.more = false;
+        inv.response.body["has_more"] = json!(false);
+        if absent {
+            inv.ids.clear();
+            inv.response.body["assignments"] = json!([]);
+            inv.sources[0].as_mut().unwrap().rows = 0..0;
+        }
+        inv.target = Some(Target::Prepared(Box::new(op.clone())));
+        let mut lane = JudgeLane {
+            inventory: Some(inv),
+            ..Default::default()
+        };
+        assert!(
+            GradeServices::new(&mut runtime)
+                .discovery_allowed()
+                .unwrap()
+        );
+        lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+        assert!(lane.read.is_none());
+        assert!(lane.inventory.is_none());
+        if absent {
+            assert!(lane.ready.is_none());
+            assert_eq!(
+                tests::store(&mut runtime)
+                    .operation(op.id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "discarded"
+            );
+        } else {
+            assert!(lane.ready.is_some());
+            assert_eq!(
+                tests::store(&mut runtime)
+                    .operation(op.id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "prepared"
+            );
+        }
+        runtime.shutdown().await.unwrap();
+    }
+
+    for absent in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.judge.mode = Mode::Active;
+        config.capabilities.judge.timeouts.model_seconds = 10;
+        let solver_dir = tempfile::tempdir().unwrap();
+        let interpreter = solver_dir.path().join("fake-judge-interp");
+        let executable = solver_dir.path().join("fake-judge-hermes");
+        std::fs::write(&interpreter, "#!/bin/sh\nsleep 2\n").unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cmd =
+            serde_json::to_string(&vec![interpreter.to_str().unwrap(), "-I", "-c", "fixture"])
+                .unwrap();
+        std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s' '{cmd}'\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        config.capabilities.judge.model.executable = executable;
+        let (temp, mut runtime, _stop) = tests::fixture_with(config);
+        verify_judge_identity(&mut runtime, &listener, &temp).await;
+
+        let target_id = format!("{:064x}", 1);
+        let assignment = Assignment {
+            id: target_id.clone(),
+            epoch: 8,
+            answer: "burning candidate".into(),
+            words: vec!["burn".into()],
+            author: None,
+            author_prior: Default::default(),
+        };
+        let obs = tests::observation(&runtime, LaneId::Judge);
+        let mut lane = JudgeLane::default();
+        let task = GradeServices::new(&mut runtime)
+            .task(&assignment)
+            .unwrap()
+            .unwrap();
+        assert!(
+            GradeServices::new(&mut runtime)
+                .begin_model(&mut lane.model, task, &target_id, &obs)
+                .unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lane.model.pending_work().is_none() {
+                GradeServices::new(&mut runtime)
+                    .collect_model(&mut lane.model)
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let key = lane.model.pending_work().unwrap().key;
+        let op_id = key.operation.operation_id;
+
+        let mut inv = paged_inventory(&runtime, 1);
+        inv.complete = true;
+        inv.more = false;
+        inv.response.body["has_more"] = json!(false);
+        if absent {
+            inv.ids.clear();
+            inv.response.body["assignments"] = json!([]);
+            inv.sources[0].as_mut().unwrap().rows = 0..0;
+        }
+        inv.target = Some(Target::Pending(key, target_id.clone()));
+        lane.inventory = Some(inv);
+        assert!(
+            GradeServices::new(&mut runtime)
+                .discovery_allowed()
+                .unwrap()
+        );
+        lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+        assert!(lane.read.is_none());
+        assert!(lane.inventory.is_none());
+        assert!(lane.model.pending_work().is_none());
+        if absent {
+            assert!(!lane.model.occupied());
+            assert_eq!(
+                tests::store(&mut runtime)
+                    .operation(op_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "discarded"
+            );
+        } else {
+            assert!(lane.model.busy());
+        }
+        lane.cancel(
+            &mut GradeServices::new(&mut runtime),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        runtime.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_and_invalid_targeted_inventory_paces_without_busy_spin_when_cadence_elapsed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for invalid in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.judge.mode = Mode::Active;
+        config.capabilities.judge.schedule.poll_seconds = 60;
+        let (temp, mut runtime, _stop) = tests::fixture_with(config);
+        verify_judge_identity(&mut runtime, &listener, &temp).await;
+        let revision = GradeServices::new(&mut runtime).lane_revision().unwrap();
+        let target_id = "f".repeat(64);
+        let store = tests::store(&mut runtime);
+        let op = store
+            .seed_operation_for_test(
+                LaneId::Judge,
+                &target_id,
+                "prepared",
+                &json!({}),
+                store.control().unwrap(),
+                &revision,
+            )
+            .unwrap();
+        let mut inv = paged_inventory(&runtime, 2);
+        inv.complete = false;
+        inv.more = false;
+        inv.usable = !invalid;
+        inv.target = Some(Target::Prepared(Box::new(op.clone())));
+        let mut lane = JudgeLane {
+            inventory: Some(inv),
+            ..Default::default()
+        };
+        assert!(
+            GradeServices::new(&mut runtime)
+                .discovery_allowed()
+                .unwrap()
+        );
+        lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+        assert!(lane.inventory.is_none());
+        assert!(lane.read.is_none());
+        assert_eq!(
+            tests::store(&mut runtime)
+                .operation(op.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "prepared"
+        );
+        assert!(
+            !GradeServices::new(&mut runtime)
+                .can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
+        );
+        lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+        assert!(lane.read.as_ref().is_none_or(|read| read.target.is_none()));
+        lane.cancel(
+            &mut GradeServices::new(&mut runtime),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        runtime.shutdown().await.unwrap();
+    }
+
+    for invalid in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.judge.mode = Mode::Active;
+        config.capabilities.judge.schedule.poll_seconds = 60;
+        config.capabilities.judge.timeouts.model_seconds = 10;
+        let solver_dir = tempfile::tempdir().unwrap();
+        let interpreter = solver_dir.path().join("fake-judge-interp");
+        let executable = solver_dir.path().join("fake-judge-hermes");
+        std::fs::write(&interpreter, "#!/bin/sh\nsleep 2\n").unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cmd =
+            serde_json::to_string(&vec![interpreter.to_str().unwrap(), "-I", "-c", "fixture"])
+                .unwrap();
+        std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s' '{cmd}'\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        config.capabilities.judge.model.executable = executable;
+        let (temp, mut runtime, _stop) = tests::fixture_with(config);
+        verify_judge_identity(&mut runtime, &listener, &temp).await;
+
+        let target_id = "f".repeat(64);
+        let assignment = Assignment {
+            id: target_id.clone(),
+            epoch: 8,
+            answer: "burning candidate".into(),
+            words: vec!["burn".into()],
+            author: None,
+            author_prior: Default::default(),
+        };
+        let obs = tests::observation(&runtime, LaneId::Judge);
+        let mut lane = JudgeLane::default();
+        let task = GradeServices::new(&mut runtime)
+            .task(&assignment)
+            .unwrap()
+            .unwrap();
+        assert!(
+            GradeServices::new(&mut runtime)
+                .begin_model(&mut lane.model, task, &target_id, &obs)
+                .unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lane.model.pending_work().is_none() {
+                GradeServices::new(&mut runtime)
+                    .collect_model(&mut lane.model)
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let key = lane.model.pending_work().unwrap().key;
+        let op_id = key.operation.operation_id;
+
+        let mut inv = paged_inventory(&runtime, 2);
+        inv.complete = false;
+        inv.more = false;
+        inv.usable = !invalid;
+        inv.target = Some(Target::Pending(key, target_id.clone()));
+        lane.inventory = Some(inv);
+        assert!(
+            GradeServices::new(&mut runtime)
+                .discovery_allowed()
+                .unwrap()
+        );
+        lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+        assert!(lane.inventory.is_none());
+        assert!(lane.read.is_none());
+        assert!(lane.model.pending_work().is_some());
+        assert!(
+            !GradeServices::new(&mut runtime)
+                .can_fresh(op_id, crate::runtime::host::FreshTarget::Pending)
+        );
+        lane.plan(&mut GradeServices::new(&mut runtime)).unwrap();
+        assert!(lane.read.is_none());
+        lane.cancel(
+            &mut GradeServices::new(&mut runtime),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        runtime.shutdown().await.unwrap();
+    }
 }

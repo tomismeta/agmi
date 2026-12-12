@@ -39,7 +39,14 @@ pub(crate) struct AnswerLoopSlotReservation<'a> {
     pub presentation_order: Option<PresentationOrder>,
     pub requested_route_json: &'a str,
     pub invocation_id: &'a str,
-    pub input_material_id: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PayloadReuseLineage {
+    pub root_id: i64,
+    pub depth: u8,
+    pub complete: bool,
+    pub cycle: bool,
 }
 
 pub(crate) struct AnswerLoopSlotOutcome<'a> {
@@ -565,64 +572,97 @@ impl Store {
         }))
     }
 
-    /// Follow `operation_links` (`payload_reused = 1` ONLY) back to the root origin
-    /// operation ID (failing closed if depth exceeds 64).
-    pub(crate) fn payload_origin_operation_id(&self, operation_id: i64) -> Result<i64> {
-        let root_id: i64 = self.db.query_row(
-            "WITH RECURSIVE chain(id, depth) AS (
-                SELECT ?1, 0
-                UNION ALL
-                SELECT l.retry_of, c.depth + 1
-                FROM chain c
-                JOIN operation_links l ON l.operation_id = c.id AND l.payload_reused = 1
-                WHERE c.depth < 64
-             )
-             SELECT id FROM chain ORDER BY depth DESC LIMIT 1",
-            [operation_id],
-            |row| row.get(0),
-        )?;
-        let truncated: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operation_links WHERE operation_id=?1 AND payload_reused=1)",
-            [root_id],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            !truncated,
-            "payload_reused retry chain exceeded depth limit"
-        );
-        Ok(root_id)
+    pub(crate) fn payload_reuse_lineage_in(
+        db: &Connection,
+        operation_id: i64,
+    ) -> Result<PayloadReuseLineage> {
+        if !Self::has_table_in(db, "operation_links")? {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1)",
+                [operation_id],
+                |row| row.get(0),
+            )?;
+            return Ok(PayloadReuseLineage {
+                root_id: operation_id,
+                depth: 0,
+                complete: exists,
+                cycle: false,
+            });
+        }
+        let (root_id, depth, cycle, missing_parent, has_parent): (i64, u8, bool, bool, bool) = db
+            .query_row(
+                "WITH RECURSIVE chain(id, depth, path, cycle, missing_parent) AS (
+                    SELECT ?1, 0, ',' || CAST(?1 AS TEXT) || ',', 0,
+                           CASE WHEN EXISTS(SELECT 1 FROM operations WHERE id=?1) THEN 0 ELSE 1 END
+                    UNION ALL
+                    SELECT
+                        l.retry_of,
+                        c.depth + 1,
+                        c.path || CAST(l.retry_of AS TEXT) || ',',
+                        CASE WHEN instr(c.path, ',' || CAST(l.retry_of AS TEXT) || ',') > 0 THEN 1 ELSE 0 END,
+                        CASE WHEN EXISTS(SELECT 1 FROM operations WHERE id=l.retry_of) THEN 0 ELSE 1 END
+                    FROM chain c
+                    JOIN operation_links l ON l.operation_id = c.id AND l.payload_reused = 1
+                    WHERE c.depth < 64 AND c.cycle = 0 AND c.missing_parent = 0
+                 )
+                 SELECT
+                     id,
+                     depth,
+                     cycle,
+                     missing_parent,
+                     EXISTS(SELECT 1 FROM operation_links WHERE operation_id=chain.id AND payload_reused=1)
+                 FROM chain
+                 ORDER BY depth DESC
+                 LIMIT 1",
+                [operation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+        Ok(PayloadReuseLineage {
+            root_id,
+            depth,
+            complete: !cycle && !missing_parent && !has_parent,
+            cycle,
+        })
     }
 
-    /// Follow `operation_links` (`payload_reused = 1` ONLY) back to the root origin.
-    /// Fails closed (`Err`) if the chain exceeds depth 64 (or cycles) while still
-    /// having another `payload_reused = 1` parent. Returns `Ok(Some(root_id))` if
-    /// the root is an `answerloop_run`, or `Ok(None)` for pure native origins.
+    pub(crate) fn reuse_child_depth_in(db: &Connection, parent_id: i64) -> Result<Option<u8>> {
+        let lineage = Self::payload_reuse_lineage_in(db, parent_id)?;
+        Ok(crate::decision::reconciliation::child_depth(
+            lineage.depth,
+            lineage.complete,
+            lineage.cycle,
+        ))
+    }
+
+    pub(crate) fn payload_origin_operation_id_in(
+        db: &Connection,
+        operation_id: i64,
+    ) -> Result<i64> {
+        let lineage = Self::payload_reuse_lineage_in(db, operation_id)?;
+        ensure!(
+            lineage.complete && !lineage.cycle,
+            "payload_reused retry chain is incomplete, cyclic, or exceeded depth limit"
+        );
+        Ok(lineage.root_id)
+    }
+
+    pub(crate) fn payload_origin_operation_id(&self, operation_id: i64) -> Result<i64> {
+        Self::payload_origin_operation_id_in(&self.db, operation_id)
+    }
+
     pub(crate) fn answerloop_origin_root_in(
         db: &Connection,
         operation_id: i64,
     ) -> Result<Option<i64>> {
-        let root_id: i64 = db.query_row(
-            "WITH RECURSIVE chain(id, depth) AS (
-                SELECT ?1, 0
-                UNION ALL
-                SELECT l.retry_of, c.depth + 1
-                FROM chain c
-                JOIN operation_links l ON l.operation_id = c.id AND l.payload_reused = 1
-                WHERE c.depth < 64
-             )
-             SELECT id FROM chain ORDER BY depth DESC LIMIT 1",
-            [operation_id],
-            |row| row.get(0),
-        )?;
-        let truncated: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operation_links WHERE operation_id=?1 AND payload_reused=1)",
-            [root_id],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            !truncated,
-            "payload_reused retry chain exceeded depth limit"
-        );
+        let root_id = Self::payload_origin_operation_id_in(db, operation_id)?;
         let is_loop = Self::is_answerloop_operation_in(db, root_id)?;
         Ok(is_loop.then_some(root_id))
     }
@@ -738,6 +778,9 @@ impl Store {
         original_id: i64,
     ) -> Result<bool> {
         self.continuity()?;
+        if Self::reuse_child_depth_in(&self.db, original_id)?.is_none() {
+            return Ok(false);
+        }
         Self::verify_answerloop_origin_in(&self.db, config, original_id, None)
     }
 
@@ -993,7 +1036,7 @@ impl Store {
                 operation_id,slot_index,stage,round,parent_slot_id,incumbent_slot_id,
                 challenger_slot_id,presentation_order,requested_route_json,invocation_id,
                 execution,outcome,input_material_id,created_at,updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'reserved','pending',?11,?12,?12)",
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'reserved','pending',NULL,?11,?11)",
             params![
                 binding.operation_id,
                 i64::from(reservation.slot_index),
@@ -1007,10 +1050,10 @@ impl Store {
                     .map(PresentationOrder::as_str),
                 reservation.requested_route_json,
                 reservation.invocation_id,
-                reservation.input_material_id,
                 at
             ],
         )?;
+
         let slot_id = tx.last_insert_rowid();
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;

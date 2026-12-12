@@ -1240,3 +1240,239 @@ fn admission_only_config_change_without_producer_proof_stays_fenced() {
         "prepared"
     );
 }
+
+#[test]
+fn fairness_adapter_is_invariant_to_candidate_order_and_preserves_hidden_served_bits() {
+    let mut fixture = Fixture::new();
+    let base = Instant::now() + Duration::from_secs(3600);
+    let mut answer = fixture.prepare(LaneId::Answer, 10);
+    let mut judge = fixture.prepare(LaneId::Judge, 11);
+    let mut mine = fixture.prepare(LaneId::Mine, 12);
+    answer.deadline = base;
+    judge.deadline = base;
+    mine.deadline = base;
+    answer.due_at = 50;
+    judge.due_at = 50;
+    mine.due_at = 50;
+
+    let orders = [
+        [LaneId::Answer, LaneId::Judge, LaneId::Mine],
+        [LaneId::Answer, LaneId::Mine, LaneId::Judge],
+        [LaneId::Judge, LaneId::Answer, LaneId::Mine],
+        [LaneId::Judge, LaneId::Mine, LaneId::Answer],
+        [LaneId::Mine, LaneId::Answer, LaneId::Judge],
+        [LaneId::Mine, LaneId::Judge, LaneId::Answer],
+    ];
+    for order in orders {
+        let offered: Vec<Ready> = order
+            .into_iter()
+            .map(|lane| match lane {
+                LaneId::Answer => answer.clone(),
+                LaneId::Judge => judge.clone(),
+                LaneId::Mine => mine.clone(),
+            })
+            .collect();
+        let selected = fixture.select(&offered).unwrap();
+        assert_eq!(offered[selected].operation.kind, LaneId::Answer);
+    }
+
+    let reversed = [mine.clone(), judge.clone(), answer.clone()];
+    let selected = fixture.select(&reversed).unwrap();
+    assert_eq!(selected, 2);
+    assert_eq!(fixture.admit(&reversed, selected).unwrap(), Some(1));
+    fixture.assert_round(&[LaneId::Answer]);
+    let policy = fixture.policy(answer.operation.id);
+    assert_eq!(policy["arbitration"]["round_reset"], false);
+    assert_eq!(policy["arbitration"]["offered"][0]["lane"], "mine");
+    assert_eq!(policy["arbitration"]["offered"][1]["lane"], "judge");
+    assert_eq!(policy["arbitration"]["offered"][2]["lane"], "answer");
+    fixture.outcome(answer.operation.id, "completed");
+
+    let mut mine_first = fixture.prepare(LaneId::Answer, 13);
+    mine_first.deadline = base;
+    mine_first.due_at = 50;
+    mine.deadline = base + Duration::from_secs(10);
+    judge.deadline = base + Duration::from_secs(20);
+    let offered = [mine.clone(), judge.clone(), mine_first.clone()];
+    let selected = fixture.select(&offered).unwrap();
+    assert_eq!(offered[selected].operation.kind, LaneId::Mine);
+    assert_eq!(fixture.admit(&offered, selected).unwrap(), Some(2));
+    fixture.assert_round(&[LaneId::Answer, LaneId::Mine]);
+    fixture.outcome(mine.operation.id, "completed");
+
+    let mut mine2 = fixture.prepare(LaneId::Mine, 14);
+    mine2.deadline = base + Duration::from_secs(5);
+    mine2.due_at = 50;
+    let judge_excluded_ready = [mine2.clone(), judge.clone(), mine_first.clone()];
+    let mut judge_excluded = candidates(&judge_excluded_ready);
+    judge_excluded[1].coordinator_exclusion = Some("judge_paused_by_coordinator");
+    let selected = fixture
+        .store
+        .select_ready_effect(
+            &fixture.config,
+            &fixture.account,
+            &fixture.gates,
+            &judge_excluded,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(judge_excluded[selected].operation.kind, LaneId::Answer);
+    assert_eq!(
+        fixture
+            .store
+            .admit_effect(
+                &fixture.config,
+                &fixture.account,
+                &fixture.gates,
+                &judge_excluded,
+                selected,
+            )
+            .unwrap(),
+        Some(3)
+    );
+    let reset_policy = fixture.policy(mine_first.operation.id);
+    assert_eq!(reset_policy["arbitration"]["round_reset"], true);
+    assert_eq!(reset_policy["arbitration"]["offered"][1]["eligible"], false);
+    assert_eq!(
+        reset_policy["arbitration"]["offered"][1]["exclusion"],
+        "judge_paused_by_coordinator"
+    );
+    assert_eq!(
+        reset_policy["arbitration"]["offered"][1]["served_in_round"],
+        Value::Null
+    );
+    fixture.assert_round(&[LaneId::Answer]);
+    fixture.outcome(mine_first.operation.id, "completed");
+
+    fixture
+        .store
+        .db
+        .execute(
+            "UPDATE schedule SET served_in_round=1 WHERE kind='judge'",
+            [],
+        )
+        .unwrap();
+    fixture
+        .store
+        .db
+        .execute(
+            "UPDATE schedule SET served_in_round=1 WHERE kind='mine'",
+            [],
+        )
+        .unwrap();
+    let mut answer2 = fixture.prepare(LaneId::Answer, 15);
+    answer2.deadline = base + Duration::from_secs(1);
+    let mine_excluded_ready = [answer2.clone(), mine2.clone()];
+    let mut mine_excluded = candidates(&mine_excluded_ready);
+    mine_excluded[1].coordinator_exclusion = Some("mine_excluded");
+    let selected = fixture
+        .store
+        .select_ready_effect(
+            &fixture.config,
+            &fixture.account,
+            &fixture.gates,
+            &mine_excluded,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected, 0);
+    assert_eq!(
+        fixture
+            .store
+            .admit_effect(
+                &fixture.config,
+                &fixture.account,
+                &fixture.gates,
+                &mine_excluded,
+                selected,
+            )
+            .unwrap(),
+        Some(4)
+    );
+    let hidden_policy = fixture.policy(answer2.operation.id);
+    assert_eq!(hidden_policy["arbitration"]["round_reset"], true);
+    fixture.assert_round(&[LaneId::Answer, LaneId::Judge, LaneId::Mine]);
+}
+
+#[test]
+fn fairness_adapter_reproduces_tight_five_opportunity_starvation_trace_against_sql() {
+    let mut fixture = Fixture::new();
+    fixture
+        .store
+        .db
+        .execute(
+            "UPDATE schedule SET served_in_round=1 WHERE kind='answer'",
+            [],
+        )
+        .unwrap();
+    fixture.assert_round(&[LaneId::Answer]);
+
+    let base = Instant::now() + Duration::from_secs(3600);
+    let mut epoch = 100u64;
+    let mut ready = vec![
+        fixture.prepare(LaneId::Mine, epoch),
+        fixture.prepare(LaneId::Judge, epoch + 1),
+        fixture.prepare(LaneId::Answer, epoch + 2),
+    ];
+    epoch += 3;
+
+    let plan: [([u64; 3], LaneId, bool, &[LaneId]); 5] = [
+        (
+            [30, 10, 20],
+            LaneId::Judge,
+            false,
+            &[LaneId::Answer, LaneId::Judge],
+        ),
+        (
+            [10, 30, 20],
+            LaneId::Mine,
+            false,
+            &[LaneId::Answer, LaneId::Judge, LaneId::Mine],
+        ),
+        ([10, 20, 30], LaneId::Mine, true, &[LaneId::Mine]),
+        (
+            [30, 10, 20],
+            LaneId::Judge,
+            false,
+            &[LaneId::Mine, LaneId::Judge],
+        ),
+        (
+            [10, 20, 30],
+            LaneId::Answer,
+            false,
+            &[LaneId::Mine, LaneId::Judge, LaneId::Answer],
+        ),
+    ];
+
+    for (step, (offsets, expected_winner, expected_reset, expected_round)) in
+        plan.into_iter().enumerate()
+    {
+        for item in &mut ready {
+            let offset = match item.operation.kind {
+                LaneId::Mine => offsets[0],
+                LaneId::Judge => offsets[1],
+                LaneId::Answer => offsets[2],
+            };
+            item.deadline = base + Duration::from_secs(offset);
+            item.due_at = 0;
+        }
+        let selected = fixture.select(&ready).unwrap();
+        assert_eq!(
+            ready[selected].operation.kind, expected_winner,
+            "step {step} winner mismatch"
+        );
+        assert_eq!(
+            fixture.admit(&ready, selected).unwrap(),
+            Some((step + 1) as i64)
+        );
+        assert_eq!(
+            fixture.policy(ready[selected].operation.id)["arbitration"]["round_reset"],
+            expected_reset,
+            "step {step} reset flag mismatch"
+        );
+        fixture.assert_round(expected_round);
+        fixture.outcome(ready[selected].operation.id, "completed");
+        ready[selected] = fixture.prepare(expected_winner, epoch);
+        epoch += 1;
+    }
+}
