@@ -176,8 +176,8 @@ def check_disposable_account(allow_rehearsal: bool):
     if os.geteuid() == 0:
         raise SystemExit("release acceptance must run as a non-root disposable UID")
     env_home = os.environ.get("HOME", "")
-    if env_home and os.path.realpath(env_home) != os.path.realpath(pw.pw_dir):
-        raise SystemExit(f"HOME ({env_home}) disagrees with passwd home ({pw.pw_dir})")
+    if not env_home or os.path.realpath(env_home) != os.path.realpath(pw.pw_dir):
+        raise SystemExit(f"HOME ({env_home!r}) must be set and match passwd home ({pw.pw_dir!r})")
 
 
 def run_json(binary: str, args: list[str], expect_ok=None):

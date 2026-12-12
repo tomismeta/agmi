@@ -371,19 +371,28 @@ def main():
             hard_failures.append(f"preview op #{op_id} failed: {env}")
             continue
         data = env["data"]
+        if data.get("operation_id") != op_id:
+            hard_failures.append(f"preview op #{op_id} returned mismatched operation_id={data.get('operation_id')!r}")
+            continue
         calls = int(data.get("planned_max_calls") or 0)
         if calls < 1:
             hard_failures.append(f"preview op #{op_id} returned invalid planned_max_calls={calls}")
             continue
+        missing_preview = [
+            f for f in ("epoch", "work_key", "start_from", "historical_payload_status") if data.get(f) is None
+        ]
+        if missing_preview:
+            hard_failures.append(f"preview op #{op_id} missing required fields: {missing_preview}")
+            continue
         planned_total += calls
         previews.append(
             {
-                "operation_id": op_id,
+                "operation_id": data["operation_id"],
                 "planned_max_calls": calls,
-                "epoch": data.get("epoch"),
-                "work_key": data.get("work_key"),
-                "start_from": data.get("start_from"),
-                "historical_payload_status": data.get("historical_payload_status"),
+                "epoch": data["epoch"],
+                "work_key": data["work_key"],
+                "start_from": data["start_from"],
+                "historical_payload_status": data["historical_payload_status"],
             }
         )
 
@@ -536,9 +545,9 @@ def main():
                     )
                     op_terminal = True
             for preview_field in ("epoch", "work_key", "start_from", "historical_payload_status"):
-                if preview.get(preview_field) is not None and full_report.get(preview_field) != preview.get(preview_field):
+                if full_report.get(preview_field) != preview[preview_field]:
                     hard_failures.append(
-                        f"op #{op_id}: preview drift on {preview_field}: {preview.get(preview_field)!r} != {full_report.get(preview_field)!r}"
+                        f"op #{op_id}: preview drift on {preview_field}: {preview[preview_field]!r} != {full_report.get(preview_field)!r}"
                     )
                     op_terminal = True
             if full_report.get("operation_id") != op_id:

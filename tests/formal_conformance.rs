@@ -370,7 +370,19 @@ fn lockstep() {
     if failure.is_some() {
         let _ = child.kill();
     }
-    let status = child.wait().expect("wait agmi-oracle");
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait agmi-oracle") {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            if failure.is_none() {
+                failure = Some("timeout waiting for agmi-oracle process exit".into());
+            }
+            break child.wait().expect("wait killed agmi-oracle");
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
     let _ = reader_handle.join();
     let err_out = stderr_handle.join().unwrap_or_default();
 
