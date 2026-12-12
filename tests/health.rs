@@ -2955,3 +2955,50 @@ fn compact_diagnostics_keeps_prerequisite_with_authorized_command_and_updates_li
     );
     assert_eq!(paired["presentation"]["truncated"], true);
 }
+
+#[test]
+fn reads_projection_tags_exact_operation_and_binding_revision_dependency() {
+    use agmi::config::CountLimit;
+    let (_dir, mut config, db, at) = initialized_health_fixture();
+    diagnostic_lane(&mut config, &db, "answer", CountLimit::Bounded(4), at);
+    retained_remote(&db, "answer", "queued", 1, at);
+    db.execute(
+        "UPDATE operations SET binding_revision=1,work_key='1:old',request='{\"solver\":{\"kind\":\"answer\",\"epoch\":1}}' WHERE id=1",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE read_state SET operation_id=1,binding_revision=1,status=404,failures=5,last_failure_at=?1 WHERE owner='answer' AND purpose='job'",
+        [at - 10],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operations(id,kind,work_key,state,request,job_id,binding_revision,generation,revision,created_at,updated_at)
+         VALUES(2,'answer','99:cur','queued','{\"solver\":{\"kind\":\"answer\",\"epoch\":99}}','job-cur',2,0,'rev',?1,?1)",
+        [at - 10],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,status,last_failure_at,local_next_at)
+         VALUES('answer','job','2:2',2,2,'job-cur',0,2,0,404,?1,?2)",
+        rusqlite::params![at - 5, at + 30],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE lane_observations SET epoch=99,answered=0,observed_at=?1,first_observed_at=?1 WHERE lane='answer'",
+        [at - 5],
+    )
+    .unwrap();
+    let projected = agmi::health::reads_projection(&config).unwrap();
+    let rows = projected["reads"].as_array().unwrap();
+    let old_row = rows
+        .iter()
+        .find(|r| r["operation_id"] == 1 && r["binding_revision"] == 1)
+        .unwrap();
+    let cur_row = rows
+        .iter()
+        .find(|r| r["operation_id"] == 2 && r["binding_revision"] == 2)
+        .unwrap();
+    assert_eq!(old_row["dependency"], "background_remote_work");
+    assert_eq!(cur_row["dependency"], "current_or_unclassified");
+}

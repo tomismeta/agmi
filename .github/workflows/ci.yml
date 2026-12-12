@@ -1394,7 +1394,8 @@ jobs:
           for p in sorted(lean_dir.rglob("*.lean")):
               if ".lake" in p.parts:
                   continue
-              if forbidden_re.search(p.read_text(encoding="utf-8")):
+              code_only = re.sub(r'"(?:\\.|[^"\\])*"', '""', p.read_text(encoding="utf-8"))
+              if forbidden_re.search(code_only):
                   raise SystemExit(f"forbidden Lean construct in {p}")
           expected = [
               "Agmi.AnswerLoop.reservation_unique",
@@ -1426,9 +1427,20 @@ jobs:
               "Agmi.Fairness.continuous_within_five",
               "Agmi.Fairness.five_bound_tight",
               "Agmi.Fairness.infinite_opportunities_recur",
+              "Agmi.Reconciliation.streak_bounded",
+              "Agmi.Reconciliation.complete_404_advances",
+              "Agmi.Reconciliation.transient_preserves_only_two",
+              "Agmi.Reconciliation.other_resets",
+              "Agmi.Reconciliation.retirement_requires_provenance_age_and_relevance",
+              "Agmi.Reconciliation.blocking_never_decays",
+              "Agmi.Reconciliation.retirement_no_replay_or_certainty_change",
+              "Agmi.Reconciliation.closed_not_automatic",
+              "Agmi.Reconciliation.cadence_floor_monotone",
               "Agmi.Reconciliation.child_depth_bounded",
               "Agmi.Reconciliation.complete_target_before_refresh",
               "Agmi.Reconciliation.partial_never_absent",
+              "Agmi.Reconciliation.dispatch_requires_all_live_fences",
+              "Agmi.Reconciliation.send_requires_commit_and_witness",
               "Agmi.Lifecycle.cancel_monotone",
               "Agmi.Lifecycle.rejected_preserves_restoration",
               "Agmi.Lifecycle.inherited_never_self_cancels",
@@ -1534,7 +1546,7 @@ jobs:
       - name: Run Kani proof harnesses
         run: |
           set -euo pipefail
-          for h in a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit a_run32 a_comparison33 f_choice f_priority f_reset f_rank f_bound5 r_child r_target l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed; do
+          for h in a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit a_run32 a_comparison33 f_choice f_priority f_reset f_rank f_bound5 r_streak r_retired r_cadence r_settlement r_child r_target r_send l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed; do
             cargo kani --lib --harness "$h"
           done
 

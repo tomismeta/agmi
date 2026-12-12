@@ -1525,7 +1525,7 @@ fn trusted_parent_chain(path: &Path, euid: u32, unmapped_root: Option<u32>) -> b
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        let euid = unsafe { libc::geteuid() };
+        let euid = crate::os::account::euid();
         let unmapped_root = unmapped_root_overflow_uid();
         is_executable_file_with_context(path, euid, unmapped_root)
     }
@@ -1537,7 +1537,6 @@ fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(unix)]
 fn is_executable_file_with_context(path: &Path, euid: u32, unmapped_root: Option<u32>) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -1553,8 +1552,7 @@ fn is_executable_file_with_context(path: &Path, euid: u32, unmapped_root: Option
     if !trusted_parent_chain(path, euid, unmapped_root) {
         return false;
     }
-    std::ffi::CString::new(path.as_os_str().as_bytes())
-        .is_ok_and(|cstr| unsafe { libc::access(cstr.as_ptr(), libc::X_OK) == 0 })
+    crate::os::account::is_executable(path)
 }
 
 #[cfg(unix)]
@@ -1662,7 +1660,7 @@ fn resolve_executable_in_path(
     search_path: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
     #[cfg(unix)]
-    let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
+    let (euid, unmapped_root) = (crate::os::account::euid(), unmapped_root_overflow_uid());
     if path.components().count() > 1 || path.is_absolute() {
         #[cfg(unix)]
         let resolved = validate_symlink_chain(path, euid, unmapped_root)?;
@@ -1717,7 +1715,7 @@ fn sanitized_child_path_with_fallback(
     fallbacks: &[PathBuf],
 ) -> Result<std::ffi::OsString> {
     #[cfg(unix)]
-    let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
+    let (euid, unmapped_root) = (crate::os::account::euid(), unmapped_root_overflow_uid());
     let collect_trusted = |candidates: Vec<PathBuf>| -> Vec<PathBuf> {
         let mut trusted = Vec::new();
         for dir in candidates {
@@ -1791,7 +1789,7 @@ pub(super) fn read_trusted_private_file_bounded(path: &Path, max_bytes: usize) -
     let file = {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         ensure!(is_clean_absolute(path), "untrusted file path");
-        let (euid, unmapped_root) = (unsafe { libc::geteuid() }, unmapped_root_overflow_uid());
+        let (euid, unmapped_root) = (crate::os::account::euid(), unmapped_root_overflow_uid());
         let parent = path.parent().context("untrusted file path")?;
         let file_name = path.file_name().context("untrusted file path")?;
         let resolved_parent = validate_symlink_chain(parent, euid, unmapped_root)?;
@@ -1852,10 +1850,7 @@ impl OwnedChild {
         {
             let pgid = self.group.swap(0, std::sync::atomic::Ordering::AcqRel);
             if pgid > 0 {
-                // SAFETY: this is the private group created for our unreaped child.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
+                let _ = crate::os::process::kill_group(pgid as u32, libc::SIGKILL);
             }
         }
     }
@@ -1881,28 +1876,8 @@ impl OwnedChild {
             .child
             .id()
             .context(NativeFailure("native_process_failed"))?;
-        loop {
-            // Keep the exited leader unreaped so its PID/group cannot be reused
-            // before we terminate descendants. Tokio remains the sole reaper.
-            // SAFETY: siginfo_t is a plain C output record; zero means not ready.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: pid belongs to our unreaped child and info is writable.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(NativeFailure("native_process_failed").into());
-            }
-            return Ok(info.si_signo != 0);
-        }
+        crate::os::process::wait_exited_nowait(pid)
+            .map_err(|_| NativeFailure("native_process_failed").into())
     }
 
     #[cfg(not(unix))]
@@ -1944,11 +1919,7 @@ fn kill_process_group(group: Option<&std::sync::Arc<std::sync::atomic::AtomicI32
     if let Some(group) = group {
         let pgid = group.swap(0, std::sync::atomic::Ordering::AcqRel);
         if pgid > 0 {
-            // SAFETY: pgid is swapped to 0 before self.child.wait() reaps the leader,
-            // so a pipe overflow can never signal a reused process group.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
+            let _ = crate::os::process::kill_group(pgid as u32, libc::SIGKILL);
         }
     }
     #[cfg(not(unix))]
@@ -4137,7 +4108,7 @@ invocation=${invocation%%\"*}
         // even when every checked path must be clean-absolute.
         let rel_link = bin_dir.join("omp");
         std::os::unix::fs::symlink("../libexec/omp", &rel_link).unwrap();
-        let euid = unsafe { libc::geteuid() };
+        let euid = crate::os::account::euid();
         let resolved = validate_symlink_chain(&rel_link, euid, None).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(&target).unwrap());
         assert!(is_clean_absolute(&resolved));
@@ -4203,8 +4174,7 @@ invocation=${invocation%%\"*}
         std::os::unix::fs::symlink(&pool, &pool_link).unwrap();
         assert!(read_trusted_private_file_bounded(&pool_link, 64).is_err());
         let fifo_path = bin_dir.join("pool.fifo");
-        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        crate::os::files::mkfifo(&fifo_path, 0o600).unwrap();
         assert!(read_trusted_private_file_bounded(&fifo_path, 64).is_err());
     }
 

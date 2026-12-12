@@ -25,7 +25,7 @@ pub(super) fn validate_private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        if metadata.uid() != crate::os::account::euid() || metadata.mode() & 0o077 != 0 {
             bail!("state and lock directories must be owned by this user and private (0700)");
         }
     }
@@ -57,7 +57,7 @@ pub(super) fn validate_private_file(metadata: &fs::Metadata) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() }
+        if metadata.uid() != crate::os::account::euid()
             || metadata.mode() & 0o077 != 0
             || metadata.nlink() != 1
         {
@@ -68,25 +68,12 @@ pub(super) fn validate_private_file(metadata: &fs::Metadata) -> Result<()> {
 }
 
 pub(super) fn check_sqlite_has_moved(db: &Connection) -> Result<()> {
-    let mut moved: std::ffi::c_int = 0;
-    let rc = unsafe {
-        rusqlite::ffi::sqlite3_file_control(
-            db.handle(),
-            c"main".as_ptr(),
-            rusqlite::ffi::SQLITE_FCNTL_HAS_MOVED,
-            (&mut moved as *mut std::ffi::c_int).cast(),
-        )
-    };
-    if rc == rusqlite::ffi::SQLITE_OK {
-        if moved != 0 {
-            bail!("bound journal file moved or unlinked");
-        }
-        return Ok(());
+    if crate::os::sqlite::db_has_moved(db)
+        .context("cannot verify SQLite journal file continuity")?
+    {
+        bail!("bound journal file moved or unlinked");
     }
-    if rc == rusqlite::ffi::SQLITE_NOTFOUND {
-        return Ok(());
-    }
-    bail!("cannot verify SQLite journal file continuity (rc={rc})");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -202,57 +189,12 @@ pub(super) fn publish_new_file_in_dir(
 ) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::OpenOptionsExt;
-
         validate_private_dir(dir_path)?;
-        let dir_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dir_path)
+        let dir_file = crate::os::files::open_dir_nofollow(dir_path)
             .context("cannot open private state directory for atomic publication")?;
         validate_private_dir(dir_path)?;
-        let dir_fd = dir_file.as_raw_fd();
-        let temp_c =
-            CString::new(temp_name.as_bytes()).context("invalid temporary database filename")?;
-        let final_c =
-            CString::new(final_name.as_bytes()).context("invalid final database filename")?;
-        #[cfg(target_os = "linux")]
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                dir_fd,
-                temp_c.as_ptr(),
-                dir_fd,
-                final_c.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let rc = unsafe {
-            libc::renameatx_np(
-                dir_fd,
-                temp_c.as_ptr(),
-                dir_fd,
-                final_c.as_ptr(),
-                libc::RENAME_EXCL,
-            ) as libc::c_long
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let rc = unsafe {
-            let linked = libc::linkat(dir_fd, temp_c.as_ptr(), dir_fd, final_c.as_ptr(), 0);
-            if linked == 0 {
-                libc::unlinkat(dir_fd, temp_c.as_ptr(), 0);
-            }
-            linked as libc::c_long
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(err)
-                .context("cannot atomically publish initialized database without replacement");
-        }
+        crate::os::files::rename_noreplace_in_dir(&dir_file, temp_name, final_name)
+            .context("cannot atomically publish initialized database without replacement")?;
         dir_file
             .sync_all()
             .context("cannot sync private state directory after database publication")?;
@@ -272,29 +214,8 @@ pub(super) fn publish_new_file_in_dir(
 
 #[cfg(unix)]
 pub(crate) fn account_home() -> Result<PathBuf> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut result = std::ptr::null_mut();
-    let mut buffer = vec![0_u8; 65536];
-    let error = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            record.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if error != 0 || result.is_null() {
-        bail!("cannot resolve canonical OS account home");
-    }
-    let record = unsafe { record.assume_init() };
-    if record.pw_dir.is_null() {
-        bail!("OS account has no home directory");
-    }
-    let bytes = unsafe { CStr::from_ptr(record.pw_dir) }.to_bytes();
-    let home = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    let home = crate::os::account::account_home_for_uid(crate::os::account::euid())
+        .context("cannot resolve canonical OS account home")?;
     if !home.is_absolute() {
         bail!("OS account home must be absolute");
     }
@@ -611,7 +532,7 @@ fn check_private_binding_metadata(meta: &fs::Metadata) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.nlink() > 1
+        if meta.uid() != crate::os::account::euid() || meta.mode() & 0o077 != 0 || meta.nlink() > 1
         {
             bail!("state and lock files must be private, owned by this user, and not hardlinked");
         }

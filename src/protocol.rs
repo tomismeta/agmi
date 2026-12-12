@@ -1148,9 +1148,8 @@ fn read_credential(path: &Path) -> Result<HeaderValue> {
             metadata.nlink() == 1,
             "credential file must not have multiple hard links"
         );
-        // SAFETY: geteuid has no preconditions and only reads process identity.
         ensure!(
-            metadata.uid() == unsafe { libc::geteuid() },
+            metadata.uid() == crate::os::account::euid(),
             "credential file must be owned by the current user"
         );
     }

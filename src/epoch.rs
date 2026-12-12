@@ -230,7 +230,7 @@ fn private_metadata(path: &Path, directory: bool) -> Result<fs::Metadata> {
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            metadata.uid() == unsafe { libc::geteuid() }
+            metadata.uid() == crate::os::account::euid()
                 && metadata.mode() & 0o077 == 0
                 && (directory || metadata.nlink() == 1),
             "unsafe_report_cache"
@@ -513,13 +513,10 @@ async fn refresh_with_source(
     let initial_directory = private_metadata(&directory, true)?;
     let lease = open_private(&directory.join("refresh.lock"), true)?;
     #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        ensure!(
-            unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "report_refresh_in_progress"
-        );
-    }
+    ensure!(
+        crate::os::files::try_lock_exclusive(&lease).unwrap_or(false),
+        "report_refresh_in_progress"
+    );
     let (mut cache, cache_error) = match read_cache(config, close_epoch) {
         Ok(Some(cache)) => (cache, false),
         Ok(None) => (Cache::new(config, close_epoch), false),
@@ -614,7 +611,7 @@ async fn refresh_with_source(
                 let current = dir_file.metadata()?;
                 ensure!(
                     current.is_dir()
-                        && current.uid() == unsafe { libc::geteuid() }
+                        && current.uid() == crate::os::account::euid()
                         && current.mode() & 0o077 == 0
                         && initial_directory.dev() == current.dev()
                         && initial_directory.ino() == current.ino(),

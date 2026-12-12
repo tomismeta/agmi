@@ -146,7 +146,7 @@ pub(super) fn observed_unit(
     let current_link = fs::symlink_metadata(&current)?;
     for link in [&unit_link, &current_link] {
         ensure!(
-            link.file_type().is_symlink() && link.uid() == unsafe { libc::geteuid() },
+            link.file_type().is_symlink() && link.uid() == crate::os::account::euid(),
             "foreign managed link"
         );
     }
@@ -243,7 +243,7 @@ pub(super) fn live_process(policy: &Value) -> Option<(u32, u64, ImageObservation
         .ok()
         .filter(|pid| *pid > 0)?;
     let path = PathBuf::from(format!("/proc/{pid}"));
-    if fs::metadata(&path).ok()?.uid() != unsafe { libc::geteuid() } {
+    if fs::metadata(&path).ok()?.uid() != crate::os::account::euid() {
         return None;
     }
     let start = process_start(&bounded_bytes(&path.join("stat")).ok()?).ok()?;
@@ -427,69 +427,42 @@ pub(super) fn observation_properties(
     deadline: std::time::Instant,
     remaining: &mut usize,
 ) -> Result<std::collections::BTreeMap<String, String>> {
-    use std::os::unix::process::CommandExt;
+    let timeout = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|d| !d.is_zero())
+        .context("observation deadline")?
+        .min(Duration::from_secs(5));
     let mut command = Command::new("systemctl");
     command
-        .args(["--user", "show", "agmi.service", "--no-pager",
-            "--property=MainPID,InvocationID,ActiveState,SubState,LoadState,FragmentPath,DropInPaths,User"])
-        .env("SYSTEMD_PAGER", "").stdin(Stdio::null())
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+        .args([
+            "--user",
+            "show",
+            "agmi.service",
+            "--no-pager",
+            "--property=MainPID,InvocationID,ActiveState,SubState,LoadState,FragmentPath,DropInPaths,User",
+        ])
+        .env("SYSTEMD_PAGER", "");
     super::apply_verified_user_dbus_env(&mut command);
-    let mut child = command.spawn()?;
-    let mut reaped = false;
-    let result = (|| -> Result<Vec<u8>> {
-        let mut stdout = child.stdout.take().context("missing stdout")?;
-        let mut stderr = child.stderr.take().context("missing stderr")?;
-        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
-            ensure!(
-                unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } >= 0,
-                "cannot bound manager output"
-            );
-        }
-        let mut output = Vec::new();
-        let mut eof = [false; 2];
-        let mut buffer = [0u8; 4096];
-        loop {
-            ensure!(std::time::Instant::now() < deadline, "observation deadline");
-            for (index, pipe) in [&mut stdout as &mut dyn Read, &mut stderr as &mut dyn Read]
-                .into_iter()
-                .enumerate()
-            {
-                match pipe.read(&mut buffer) {
-                    Ok(0) => eof[index] = true,
-                    Ok(n) => {
-                        ensure!(n <= *remaining, "manager output limit");
-                        *remaining -= n;
-                        if index == 0 {
-                            output.extend_from_slice(&buffer[..n]);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if let Some(status) = child.try_wait()? {
-                reaped = true;
-                ensure!(status.success(), "manager unavailable");
-                if eof == [true, true] {
-                    return Ok(output);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    })();
-    // Also terminate descendants retaining pipe handles, but never signal a
-    // process group after its leader PID has been reaped and could be reused.
-    if result.is_err() && !reaped {
-        unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-        }
-        let _ = child.kill();
-    }
-    if !reaped {
-        let _ = child.wait();
-    }
-    let text = String::from_utf8(result?)?;
+    let output = crate::os::process::run_bounded_probe(
+        command,
+        crate::os::process::ProbeOptions {
+            timeout,
+            max_bytes: *remaining,
+            capture_stderr: true,
+            fail_on_truncation: true,
+            cancel: None,
+        },
+    )
+    .map_err(|err| match err {
+        crate::os::process::ProbeError::Timeout => anyhow::anyhow!("observation deadline"),
+        crate::os::process::ProbeError::Truncated => anyhow::anyhow!("manager output limit"),
+        _ => anyhow::anyhow!("manager unavailable"),
+    })?;
+    let consumed = output.stdout.len().saturating_add(output.stderr.len());
+    ensure!(consumed <= *remaining, "manager output limit");
+    *remaining -= consumed;
+    ensure!(output.status.success(), "manager unavailable");
+    let text = String::from_utf8(output.stdout)?;
     let mut properties = std::collections::BTreeMap::new();
     for line in text.lines() {
         let (key, value) = line.split_once('=').context("invalid manager properties")?;
@@ -689,7 +662,7 @@ pub(in super::super) fn observe_process_into(
         result.invocation_id = Some(before["InvocationID"].clone());
         let process = PathBuf::from(format!("/proc/{pid}"));
         ensure!(
-            fs::metadata(&process)?.uid() == unsafe { libc::geteuid() },
+            fs::metadata(&process)?.uid() == crate::os::account::euid(),
             "foreign process owner"
         );
         let start = process_start(&bounded_bytes(&process.join("stat"))?)?;
@@ -725,7 +698,7 @@ pub(in super::super) fn observe_process_into(
                 && image == image_metadata(&executable.metadata()?)
                 && image == image_metadata(&File::open(process.join("exe"))?.metadata()?)
                 && command == bounded_bytes(&process.join("cmdline"))?
-                && fs::metadata(&process)?.uid() == unsafe { libc::geteuid() }
+                && fs::metadata(&process)?.uid() == crate::os::account::euid()
                 && tuple == runtime_tuple(&config)?,
             "snapshot rollover"
         );

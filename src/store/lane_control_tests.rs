@@ -1227,48 +1227,30 @@ fn global_pause_gate_replacement_during_sqlite_wait_rolls_back() {
 
 #[test]
 fn global_pause_postcommit_gate_loss_reports_uncertainty_not_acknowledgment() {
-    struct Replacement {
-        path: PathBuf,
-        result: Option<Result<()>>,
-    }
-    unsafe extern "C" fn after_commit(
-        context: *mut std::ffi::c_void,
-        _: *mut rusqlite::ffi::sqlite3,
-        _: *const std::ffi::c_char,
-        _: std::ffi::c_int,
-    ) -> std::ffi::c_int {
-        let replacement = unsafe { &mut *context.cast::<Replacement>() };
-        replacement.result = Some((|| {
-            let next = replacement.path.with_extension("gate-replacement");
-            let file = opened_file(&next, true, true)?;
-            file.sync_all()?;
-            fs::rename(next, &replacement.path)?;
-            Ok(())
-        })());
-        rusqlite::ffi::SQLITE_OK
-    }
     let mut fixture = fixture();
     let account = AccountAdmissionGuard::acquire(&fixture.config).unwrap();
     let generation = fixture.store.control().unwrap().generation;
     let binding_path = lock_path(&fixture.config, "binding").unwrap();
     let binding = fs::read(&binding_path).unwrap();
-    let mut replacement = Replacement {
-        path: lock_path(&fixture.config, "admission").unwrap(),
-        result: None,
-    };
-    // SQLite invokes the WAL hook after the commit, before returning to Store.
-    unsafe {
-        rusqlite::ffi::sqlite3_wal_hook(
-            fixture.store.db.handle(),
-            Some(after_commit),
-            (&mut replacement as *mut Replacement).cast(),
-        );
-    }
+    let gate_path = lock_path(&fixture.config, "admission").unwrap();
+    let outcome = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<()>>));
+    let hook_outcome = std::sync::Arc::clone(&outcome);
+    crate::os::sqlite::install_wal_hook(
+        &fixture.store.db,
+        Box::new(move || {
+            let res = (|| {
+                let next = gate_path.with_extension("gate-replacement");
+                let file = opened_file(&next, true, true)?;
+                file.sync_all()?;
+                fs::rename(next, &gate_path)?;
+                Ok(())
+            })();
+            *hook_outcome.lock().unwrap() = Some(res);
+        }),
+    );
     let result = fixture.store.set_paused(true, &account);
-    unsafe {
-        rusqlite::ffi::sqlite3_wal_hook(fixture.store.db.handle(), None, std::ptr::null_mut());
-    }
-    replacement.result.unwrap().unwrap();
+    crate::os::sqlite::clear_wal_hook(&fixture.store.db);
+    outcome.lock().unwrap().take().unwrap().unwrap();
     assert!(result.is_err());
     assert_eq!(
         fixture.store.control().unwrap(),
@@ -1283,44 +1265,24 @@ fn global_pause_postcommit_gate_loss_reports_uncertainty_not_acknowledgment() {
 
 #[test]
 fn lane_pause_postcommit_witness_regression_reports_uncertainty() {
-    struct Rollback {
-        path: PathBuf,
-        binding: Binding,
-        result: Option<Result<()>>,
-    }
-    unsafe extern "C" fn after_commit(
-        context: *mut std::ffi::c_void,
-        _: *mut rusqlite::ffi::sqlite3,
-        _: *const std::ffi::c_char,
-        _: std::ffi::c_int,
-    ) -> std::ffi::c_int {
-        let rollback = unsafe { &mut *context.cast::<Rollback>() };
-        rollback.result = Some(write_binding(&rollback.path, &rollback.binding));
-        rusqlite::ffi::SQLITE_OK
-    }
     let mut fixture = fixture();
     let config = &fixture.config;
     let control = ExistingLaneControlStore::open(config, true, Duration::from_millis(250)).unwrap();
     let old_binding = read_bound_binding(config).unwrap();
-    // A genuine sibling dispatch advances the witness after control opened.
     let answer = prepared(&mut fixture.store, config, LaneId::Answer, 8);
     let sequence = dispatch(&mut fixture.store, config, &answer);
     assert!(sequence > old_binding.dispatch_sequence);
     let expected = token(config, LaneId::Judge);
-    let mut rollback = Rollback {
-        path: lock_path(config, "binding").unwrap(),
-        binding: old_binding,
-        result: None,
-    };
-    // This connection-local hook runs after durable commit, before ACK validation.
-    // commit_lane_control owns and closes the connection before rollback is dropped.
-    unsafe {
-        rusqlite::ffi::sqlite3_wal_hook(
-            control.db.handle(),
-            Some(after_commit),
-            (&mut rollback as *mut Rollback).cast(),
-        );
-    }
+    let path = lock_path(config, "binding").unwrap();
+    let outcome = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<()>>));
+    let hook_outcome = std::sync::Arc::clone(&outcome);
+    crate::os::sqlite::install_wal_hook(
+        &control.db,
+        Box::new(move || {
+            let res = write_binding(&path, &old_binding);
+            *hook_outcome.lock().unwrap() = Some(res);
+        }),
+    );
     let result = commit_lane_control(
         control,
         config,
@@ -1329,7 +1291,7 @@ fn lane_pause_postcommit_witness_regression_reports_uncertainty() {
         &expected,
         Instant::now() + Duration::from_secs(5),
     );
-    rollback.result.unwrap().unwrap();
+    outcome.lock().unwrap().take().unwrap().unwrap();
     assert!(matches!(
         result.unwrap_err().downcast_ref::<LaneControlError>(),
         Some(LaneControlError::CommitUncertain)

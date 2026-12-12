@@ -483,64 +483,36 @@ pub(crate) struct ActiveAnswerLoopSummary {
 }
 
 impl Store {
-    /// Return strictly numeric metadata for the active `loop_active` AnswerLoop operation,
-    /// if any. Read-only and payload-free.
     pub(crate) fn active_answerloop_operation_summary(
         &self,
     ) -> Result<Option<ActiveAnswerLoopSummary>> {
-        let has_run_table = self.has_table("answerloop_run")?;
         let strict_epoch = sql_strict_solver_epoch_expr("o.request");
-        if has_run_table {
-            Ok(self
-                .db
-                .query_row(
-                    &format!(
-                        "SELECT o.id,
-                                COALESCE(r.epoch, {strict_epoch}),
-                                r.run_deadline_at
-                         FROM operations o
-                         LEFT JOIN answerloop_run r ON r.operation_id = o.id
-                         WHERE o.state = 'loop_active'
-                         ORDER BY o.id DESC
-                         LIMIT 1"
-                    ),
-                    [],
-                    |row| {
-                        let id: i64 = row.get(0)?;
-                        let epoch: Option<i64> = row.get(1)?;
-                        let deadline: Option<i64> = row.get(2)?;
-                        Ok(ActiveAnswerLoopSummary {
-                            operation_id: id,
-                            epoch: epoch.and_then(|e| u64::try_from(e).ok()),
-                            run_deadline_at: deadline,
-                        })
-                    },
-                )
-                .optional()?)
-        } else {
-            Ok(self
-                .db
-                .query_row(
-                    &format!(
-                        "SELECT o.id, {strict_epoch}
-                         FROM operations o
-                         WHERE o.state = 'loop_active'
-                         ORDER BY o.id DESC
-                         LIMIT 1"
-                    ),
-                    [],
-                    |row| {
-                        let id: i64 = row.get(0)?;
-                        let epoch: Option<i64> = row.get(1)?;
-                        Ok(ActiveAnswerLoopSummary {
-                            operation_id: id,
-                            epoch: epoch.and_then(|e| u64::try_from(e).ok()),
-                            run_deadline_at: None,
-                        })
-                    },
-                )
-                .optional()?)
-        }
+        Ok(self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT o.id,
+                            COALESCE(r.epoch, {strict_epoch}),
+                            r.run_deadline_at
+                     FROM operations o
+                     LEFT JOIN answerloop_run r ON r.operation_id = o.id
+                     WHERE o.state = 'loop_active'
+                     ORDER BY o.id DESC
+                     LIMIT 1"
+                ),
+                [],
+                |row| {
+                    let id: i64 = row.get(0)?;
+                    let epoch: Option<i64> = row.get(1)?;
+                    let deadline: Option<i64> = row.get(2)?;
+                    Ok(ActiveAnswerLoopSummary {
+                        operation_id: id,
+                        epoch: epoch.and_then(|e| u64::try_from(e).ok()),
+                        run_deadline_at: deadline,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub(crate) fn is_answerloop_operation_in(db: &Connection, operation_id: i64) -> Result<bool> {

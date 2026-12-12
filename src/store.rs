@@ -849,7 +849,7 @@ impl Store {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.uid() != unsafe { libc::geteuid() }
+            if metadata.uid() != crate::os::account::euid()
                 || metadata.mode() & 0o077 != 0
                 || metadata.nlink() != 1
             {
@@ -1280,12 +1280,6 @@ impl Store {
     }
 }
 
-/// Minimum epoch lag and wall-clock grace past confirmation before a `confirmed`
-/// operation stops indefinite receipt polling and projects as `settlement_window_closed`
-/// (ledger state stays immutable `'confirmed'`, never fabricated `'final'`).
-pub(crate) const SETTLEMENT_WINDOW_EPOCH_LAG: u64 = 4;
-pub(crate) const SETTLEMENT_WINDOW_GRACE_SECONDS: i64 = 6 * 3600;
-/// Age threshold separating historical closed-epoch nonblocking `unknown`s from active ones.
 pub(crate) const HISTORICAL_UNCERTAINTY_AGE_SECONDS: i64 = 24 * 3600;
 
 pub(crate) fn confirmed_settlement_window_closed(
@@ -1294,11 +1288,14 @@ pub(crate) fn confirmed_settlement_window_closed(
     updated_at: i64,
     at: i64,
 ) -> bool {
-    let (Some(op_ep), Some(latest_ep)) = (op_epoch, latest_observed_epoch) else {
-        return false;
-    };
-    latest_ep >= op_ep.saturating_add(SETTLEMENT_WINDOW_EPOCH_LAG)
-        && at.saturating_sub(updated_at) >= SETTLEMENT_WINDOW_GRACE_SECONDS
+    crate::decision::reconciliation::closed(crate::decision::reconciliation::Settlement {
+        confirmed: true,
+        tx: true,
+        epoch: op_epoch,
+        latest: latest_observed_epoch,
+        updated: updated_at,
+        now: at,
+    })
 }
 
 /// Returns true only when an unbound `unknown` operation is positively proven
@@ -1395,7 +1392,7 @@ impl Store {
     pub(crate) fn is_historical_unbound_unknown_op(
         &self,
         config: Option<&Config>,
-        op_id: i64,
+        _op_id: i64,
         kind: &str,
         work_key: &str,
         op_epoch: Option<u64>,
@@ -1403,6 +1400,32 @@ impl Store {
         latest_observed_epoch: Option<u64>,
         judge_assessment: &Value,
         at: i64,
+    ) -> Result<bool> {
+        self.is_historical_unbound_unknown_cached(
+            config,
+            kind,
+            work_key,
+            op_epoch,
+            op_updated_at,
+            latest_observed_epoch,
+            judge_assessment,
+            at,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn is_historical_unbound_unknown_cached(
+        &self,
+        config: Option<&Config>,
+        kind: &str,
+        work_key: &str,
+        op_epoch: Option<u64>,
+        op_updated_at: i64,
+        latest_observed_epoch: Option<u64>,
+        judge_assessment: &Value,
+        at: i64,
+        answer_cache: Option<&mut std::collections::HashMap<u64, bool>>,
     ) -> Result<bool> {
         if !is_strictly_historical_unbound_unknown(
             kind,
@@ -1415,17 +1438,23 @@ impl Store {
         ) {
             return Ok(false);
         }
-        if kind == "answer" {
-            let (Some(policy), Some(op_ep)) = (config, op_epoch) else {
-                return Ok(false);
-            };
-            let _ = op_id;
-            return Ok(
-                Self::answer_retry_permanent_policy_blocker(&self.db, policy, op_ep, None)?
-                    .is_some(),
-            );
+        if kind != "answer" {
+            return Ok(true);
         }
-        Ok(true)
+        let (Some(policy), Some(op_ep)) = (config, op_epoch) else {
+            return Ok(false);
+        };
+        if let Some(cache) = answer_cache {
+            if let Some(&blocked) = cache.get(&op_ep) {
+                return Ok(blocked);
+            }
+            let blocked =
+                Self::answer_retry_permanent_policy_blocker(&self.db, policy, op_ep, None)?
+                    .is_some();
+            cache.insert(op_ep, blocked);
+            return Ok(blocked);
+        }
+        Ok(Self::answer_retry_permanent_policy_blocker(&self.db, policy, op_ep, None)?.is_some())
     }
 
     pub(crate) fn latest_observed_epoch_in(db: &Connection) -> Result<Option<u64>> {

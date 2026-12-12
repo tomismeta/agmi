@@ -77,7 +77,8 @@ forbidden_re = re.compile(r"\b(sorry|admit|native_decide|axiom|unsafe)\b")
 for p in sorted(lean_dir.rglob("*.lean")):
     if ".lake" in p.parts:
         continue
-    if forbidden_re.search(p.read_text(encoding="utf-8")):
+    code_only = re.sub(r'"(?:\\.|[^"\\])*"', '""', p.read_text(encoding="utf-8"))
+    if forbidden_re.search(code_only):
         raise SystemExit(f"forbidden Lean construct in {p}")
 expected_theorems = [
     "Agmi.AnswerLoop.reservation_unique",
@@ -109,9 +110,20 @@ expected_theorems = [
     "Agmi.Fairness.continuous_within_five",
     "Agmi.Fairness.five_bound_tight",
     "Agmi.Fairness.infinite_opportunities_recur",
+    "Agmi.Reconciliation.streak_bounded",
+    "Agmi.Reconciliation.complete_404_advances",
+    "Agmi.Reconciliation.transient_preserves_only_two",
+    "Agmi.Reconciliation.other_resets",
+    "Agmi.Reconciliation.retirement_requires_provenance_age_and_relevance",
+    "Agmi.Reconciliation.blocking_never_decays",
+    "Agmi.Reconciliation.retirement_no_replay_or_certainty_change",
+    "Agmi.Reconciliation.closed_not_automatic",
+    "Agmi.Reconciliation.cadence_floor_monotone",
     "Agmi.Reconciliation.child_depth_bounded",
     "Agmi.Reconciliation.complete_target_before_refresh",
     "Agmi.Reconciliation.partial_never_absent",
+    "Agmi.Reconciliation.dispatch_requires_all_live_fences",
+    "Agmi.Reconciliation.send_requires_commit_and_witness",
     "Agmi.Lifecycle.cancel_monotone",
     "Agmi.Lifecycle.rejected_preserves_restoration",
     "Agmi.Lifecycle.inherited_never_self_cancels",

@@ -1807,9 +1807,20 @@ def main():
         # three-start burst inside five minutes. Reset only their accounting;
         # do not alter the installed unit's restart/start-limit policy.
         systemctl('reset-failed', 'agmi.service')
-        cli('service', 'start')
+        start_out = cli('service', 'start')
+        assert start_out['manager']['controller']['active'] == 'active', start_out
+        assert start_out['manager']['health_timer']['active'] == 'active', start_out
         ever_started = True
         selected(first, runtime=True, timer=True)
+        systemctl('mask', '--runtime', 'agmi-health.timer')
+        try:
+            masked_status = cli('service', 'status')
+            assert not any(
+                a.get('argv') == ['agmi', 'service', 'enable']
+                for a in masked_status.get('next_actions', [])
+            ), masked_status
+        finally:
+            systemctl('unmask', '--runtime', 'agmi-health.timer')
         scratch_marker = scratch / 'fixture-before-native-update'
         scratch_marker.write_text('must disappear with the old invocation')
         install('update', second)

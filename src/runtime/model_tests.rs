@@ -650,14 +650,13 @@ exec sleep 60
             })
             .await
             .expect("omp worker did not publish terminal before cleanup");
-            let pid: i32 = std::fs::read_to_string(&marker)
+            let pid: u32 = std::fs::read_to_string(&marker)
                 .unwrap()
                 .trim()
                 .parse()
                 .unwrap();
-            // For delivered frames (200/401), prove publication happened BEFORE child exit/reap!
             if mode != "stderr_overflow" {
-                assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+                assert!(crate::os::process::process_alive(pid));
             }
             host.cancel_answer_model(&mut slot, tokio::time::Instant::now())
                 .await
@@ -700,14 +699,13 @@ exec sleep 60
                 1
             );
         }
-        let pid: i32 = std::fs::read_to_string(&marker)
+        let pid: u32 = std::fs::read_to_string(&marker)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            // SAFETY: this PID is the test's own child, and signal 0 only probes it.
-            while unsafe { libc::kill(pid, 0) } == 0 {
+            while crate::os::process::process_alive(pid) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -958,8 +956,7 @@ async fn shutdown_native_cleanup_keeps_original_deadline_and_effect_gates() {
                 scratch.exists(),
                 "blocked deletion was reported as completed"
             );
-            // SAFETY: this PID came from this test's owned native process.
-            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert!(!crate::os::process::process_alive(pid as u32));
             release.send(()).unwrap();
             assert!(
                 crate::solver::drain_native_cleanup_until(

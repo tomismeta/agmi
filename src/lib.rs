@@ -7,6 +7,8 @@
 //! [operating guide](https://github.com/tomismeta/agmi/blob/main/docs/OPERATIONS.md)
 //! for installation, configuration, and upgrades.
 
+#![deny(unsafe_code)]
+
 #[doc(hidden)]
 pub mod admin;
 mod answerloop;
@@ -32,6 +34,7 @@ pub mod lifecycle;
 #[doc(hidden)]
 pub mod logs;
 mod net;
+pub(crate) mod os;
 #[doc(hidden)]
 pub mod protocol;
 

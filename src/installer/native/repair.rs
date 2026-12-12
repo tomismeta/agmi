@@ -64,7 +64,7 @@ pub(in super::super) fn with_advisory_owner<T>(work: impl FnOnce() -> Result<T>)
             );
             let process = PathBuf::from(format!("/proc/{pid}"));
             ensure!(
-                fs::metadata(&process)?.uid() == unsafe { libc::geteuid() },
+                fs::metadata(&process)?.uid() == crate::os::account::euid(),
                 "advisory_adoption_deferred"
             );
             ensure!(
@@ -559,7 +559,7 @@ impl Installation {
         let proc_root = Path::new("/proc");
         let process = proc_root.join(&pid);
         ensure!(
-            fs::metadata(&process)?.uid() == unsafe { libc::geteuid() },
+            fs::metadata(&process)?.uid() == crate::os::account::euid(),
             "runtime process belongs to another account"
         );
         let binary = self.root.join(id).join("agmi");

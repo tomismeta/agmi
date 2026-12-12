@@ -154,6 +154,17 @@ fn compact_evidence_is_bounded_private_and_never_recalculates_risk() {
     assert_eq!(full["pending_work"].as_array().unwrap().len(), 256);
 }
 
+fn evaluate_managed(config: &Config, options: Options, status: &Value, at: i64) -> Value {
+    let mut status = status.clone();
+    if status["process_observation"].is_null() {
+        status["process_observation"] =
+            json!({"state":"observed_match","owner":"managed","run_mode":"continuous"});
+    }
+    let mut report = evaluate(config, options, &status, at);
+    assessment::attach(&mut report, &status);
+    report
+}
+
 #[test]
 fn managed_health_wait_bounds_transient_upstream_outages_and_rejects_sustained_outages() {
     let at = 10_000_i64;
@@ -167,7 +178,7 @@ fn managed_health_wait_bounds_transient_upstream_outages_and_rejects_sustained_o
         status["reads"][0]["status"] = json!(503);
         status["reads"][0]["next_at"] = json!(next_at);
         let (config, options, _) = super::tests::fixture();
-        evaluate(&config, options, &status, at)
+        evaluate_managed(&config, options, &status, at)
     };
     // Transient blip (last success 240s ago <= 2 * 180s, next retry in 60s <= 180s): accepted as managed wait (exit 3).
     let transient = make_report(Some(at - 240), at + 60);
@@ -245,7 +256,7 @@ fn managed_health_wait_bounds_transient_upstream_outages_and_rejects_sustained_o
             "last_failure_at": at - 5,
             "next_at": at + 30
         }));
-        let report = evaluate(&config, options, &status, at);
+        let report = evaluate_managed(&config, options, &status, at);
         assert_eq!(
             managed_health_wait(&report),
             expected_exit_3,
@@ -333,7 +344,7 @@ fn managed_health_wait_bounds_transient_upstream_outages_and_rejects_sustained_o
         status["reads"][idx]["failures"] = json!(1);
         status["reads"][idx]["status"] = json!(503);
         status["reads"][idx]["failure_category"] = json!("transport");
-        let report = evaluate(&config, options, &status, at);
+        let report = evaluate_managed(&config, options, &status, at);
         assert_eq!(
             report["healthy"], false,
             "{lane}: transient read failure should fail healthy"
@@ -455,7 +466,7 @@ fn two_judge_assignments_select_one_canonical_witness_through_store_status_and_h
         "Store::status must pick future wait B, not elapsed wait A"
     );
     let eval_fresh_at = crate::store::now().max(now_ts);
-    let report_b_fresh = evaluate(&cfg, Options::default(), &status_b_fresh, eval_fresh_at);
+    let report_b_fresh = evaluate_managed(&cfg, Options::default(), &status_b_fresh, eval_fresh_at);
     assert!(
         managed_health_wait(&report_b_fresh),
         "fresh assignment B through real Store::status -> health::evaluate must exit 3: {report_b_fresh}"
@@ -525,7 +536,7 @@ fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_id
         "locally_judgeable": null,
         "assessment_reason": "assessment_pending"
     });
-    let report = evaluate(&config, options, &status, at);
+    let report = evaluate_managed(&config, options, &status, at);
     assert_eq!(report["healthy"], false, "{report}");
     assert_eq!(
         report["intervention"]["unattended"],
@@ -541,7 +552,7 @@ fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_id
         "degraded_waiting_automatically"
     );
     status["work"]["judge"]["assessment"]["valid_until"] = json!(at - 1);
-    let expired = evaluate(&config, options, &status, at);
+    let expired = evaluate_managed(&config, options, &status, at);
     assert!(
         !managed_health_wait(&expired),
         "expired assessment_pending must exit 1: {expired}"
@@ -570,7 +581,7 @@ fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_id
         "status": 503,
         "next_at": at + 60
     }));
-    let id_report = evaluate(&config2, options2, &id_status, at);
+    let id_report = evaluate_managed(&config2, options2, &id_status, at);
     assert_eq!(id_report["healthy"], false, "{id_report}");
     assert_eq!(
         id_report["components"]["controller"]["state"], "unknown",
@@ -630,7 +641,7 @@ fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_id
             "failures": 0,
             "status": 200
         }));
-    let id_inflight_report = evaluate(&config3, options3, &id_inflight_status, at);
+    let id_inflight_report = evaluate_managed(&config3, options3, &id_inflight_status, at);
     assert!(
         managed_health_wait(&id_inflight_report),
         "in-flight real-evaluate hosted_identity_unavailable must exit 3: {id_inflight_report}"
@@ -657,7 +668,7 @@ fn managed_health_wait_handles_bounded_judge_assessment_pending_and_transient_id
             }
         }
     }
-    let mine_inflight_report = evaluate(&config4, options4, &mine_inflight_status, at);
+    let mine_inflight_report = evaluate_managed(&config4, options4, &mine_inflight_status, at);
     assert_eq!(
         mine_inflight_report["components"]["mine"]["state"], "unknown",
         "{mine_inflight_report}"
@@ -703,7 +714,7 @@ fn in_flight_identity_discovery_and_effect_waits_fail_closed_past_timeout() {
         "failures": 0,
         "status": 200
     }));
-    let fresh_id = evaluate(&config, options, &id_status, at);
+    let fresh_id = evaluate_managed(&config, options, &id_status, at);
     assert_eq!(classify_managed_wait(&fresh_id), WaitClass::ActiveInFlight);
     assert_eq!(
         summary_report(&fresh_id)["participation"]["wait_kind"],
@@ -767,24 +778,23 @@ fn in_flight_identity_discovery_and_effect_waits_fail_closed_past_timeout() {
     eff_status["work"]["answer"]["admission"]["allowed"] = json!(false);
     eff_status["work"]["answer"]["admission"]["reason"] = json!("effect_in_flight");
     eff_status["work"]["answer"]["admission"]["state"] = json!("fenced");
-    let active_eff = evaluate(&config3, options3, &eff_status, at);
+    let active_eff = evaluate_managed(&config3, options3, &eff_status, at);
     assert_eq!(
         classify_managed_wait(&active_eff),
         WaitClass::ActiveInFlight,
         "fresh dispatch with old created_at (180s prep) and valid http_deadline must be ActiveInFlight: {active_eff}"
     );
     eff_status["pending_work"][0]["http_deadline"] = json!(at - 5);
-    let overdue_deadline = evaluate(&config3, options3, &eff_status, at);
+    let overdue_deadline = evaluate_managed(&config3, options3, &eff_status, at);
     assert_eq!(
         classify_managed_wait(&overdue_deadline),
         WaitClass::None,
         "overdue effect_in_flight past http_deadline must fail closed: {overdue_deadline}"
     );
-    // Fallback without http_deadline uses updated_at vs write_http_seconds (90s), failing closed if absent.
     eff_status["pending_work"][0]["http_deadline"] = Value::Null;
     eff_status["pending_work"][0]["updated_at"] = json!(at - 10);
     assert_eq!(
-        classify_managed_wait(&evaluate(&config3, options3, &eff_status, at)),
+        classify_managed_wait(&evaluate_managed(&config3, options3, &eff_status, at)),
         WaitClass::ActiveInFlight
     );
     eff_status["pending_work"][0]["updated_at"] = json!(at - 95);
@@ -868,7 +878,7 @@ fn effect_in_flight_end_to_end_uses_dispatch_deadline_not_creation_age() {
     }
     let status = store.status(&cfg).unwrap();
     let eval_at = crate::store::now().max(at);
-    let health_ok = evaluate(&cfg, Options::default(), &status, eval_at);
+    let health_ok = evaluate_managed(&cfg, Options::default(), &status, eval_at);
     assert_eq!(
         classify_managed_wait(&health_ok),
         WaitClass::ActiveInFlight,
@@ -974,4 +984,123 @@ fn canonical_uncertainty_summary_matches_across_status_health_summary_and_triage
         triage["actionable_count"].as_u64().unwrap() + triage["retained_count"].as_u64().unwrap(),
         6
     );
+}
+
+#[test]
+fn managed_health_wait_rejects_unattributed_or_rollover_controller_on_every_wait_path() {
+    let at = 10_000_i64;
+    let bad_observations = [
+        ("missing", Value::Null),
+        (
+            "rollover",
+            json!({"state":"unavailable","reason":"snapshot_rollover","owner":"unknown","run_mode":"unknown"}),
+        ),
+        (
+            "unavailable",
+            json!({"state":"unavailable","reason":"observation_budget_exceeded","owner":"unknown","run_mode":"unknown"}),
+        ),
+        (
+            "foreground_continuous",
+            json!({"state":"observed_match","owner":"foreground","run_mode":"continuous"}),
+        ),
+        (
+            "managed_once",
+            json!({"state":"observed_match","owner":"managed","run_mode":"once"}),
+        ),
+        (
+            "unknown_owner",
+            json!({"state":"observed_match","owner":"unknown","run_mode":"continuous"}),
+        ),
+    ];
+
+    let (config, options, mut judge_pending) = super::tests::fixture();
+    judge_pending["work"]["judge"]["assessment"] = json!({
+        "observed_at": at - 20,
+        "valid_until": at + 90,
+        "observed_opportunities": 1,
+        "completeness": "complete",
+        "locally_judgeable": null,
+        "assessment_reason": "assessment_pending"
+    });
+    assert!(managed_health_wait(&evaluate_managed(
+        &config,
+        options,
+        &judge_pending,
+        at
+    )));
+
+    let (config_id, options_id, mut id_transient) = super::tests::fixture();
+    id_transient["hosted_identity"] = json!({
+        "status": "unavailable",
+        "observed_at": at - 5,
+        "last_verified_at": at - 600,
+        "rejection": null,
+        "legacy_failure": false
+    });
+    id_transient["reads"].as_array_mut().unwrap().push(json!({
+        "owner": "account",
+        "purpose": "identity",
+        "resource": "identity",
+        "state": "idle",
+        "last_success_at": at - 600,
+        "last_failure_at": at - 5,
+        "failures": 2,
+        "failure_category": "server_error",
+        "status": 503,
+        "next_at": at + 60
+    }));
+    assert!(managed_health_wait(&evaluate_managed(
+        &config_id,
+        options_id,
+        &id_transient,
+        at
+    )));
+
+    for (label, obs) in bad_observations {
+        for (case, cfg, opts, base) in [
+            ("judge_assessment_pending", &config, options, &judge_pending),
+            ("transient_identity", &config_id, options_id, &id_transient),
+        ] {
+            let mut status = base.clone();
+            status["process_observation"] = obs.clone();
+            let mut report = evaluate(cfg, opts, &status, at);
+            assessment::attach(&mut report, &status);
+            assert!(
+                !managed_health_wait(&report),
+                "{case}/{label} must never exit 3: {report}"
+            );
+        }
+    }
+
+    let mut missing_counts = super::tests::fixture().2;
+    missing_counts
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_work");
+    missing_counts.as_object_mut().unwrap().remove("operations");
+    let evaluated = evaluate(&config, options, &missing_counts, at);
+    assert!(evaluated["risk"]["background_remote_work"].is_null());
+    assert!(evaluated["risk"]["unresolved_model_attempts"].is_null());
+    let summary = summary_report(&evaluated);
+    assert!(summary["historical_reconciliation"]["background_remote_work"].is_null());
+    assert!(summary["historical_reconciliation"]["unresolved_model_attempts"].is_null());
+
+    let mut reads = json!([
+        {"owner": "answer", "purpose": "job", "resource": "1:1", "operation_id": 1, "binding_revision": 1},
+        {"owner": "answer", "purpose": "job", "resource": "1:2", "operation_id": 1, "binding_revision": 2},
+        {"owner": "answer", "purpose": "job", "resource": "2:1", "operation_id": 2}
+    ]);
+    api::annotate_read_dependencies(
+        &mut reads,
+        &json!({
+            "pending_work": [
+                {"operation_id": 1, "binding_revision": 1, "nonblocking_for_fresh_work": true},
+                {"operation_id": 1, "binding_revision": 2, "nonblocking_for_fresh_work": false},
+                {"operation_id": 2, "binding_revision": 1, "nonblocking_for_fresh_work": true}
+            ]
+        }),
+    );
+    assert_eq!(reads[0]["dependency"], "background_remote_work");
+    assert_eq!(reads[1]["dependency"], "current_or_unclassified");
+    assert_eq!(reads[2]["dependency"], "current_or_unclassified");
 }

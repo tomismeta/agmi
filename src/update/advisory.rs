@@ -259,7 +259,7 @@ fn safe_metadata(path: &Path, directory: bool) -> Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            metadata.uid() == unsafe { libc::geteuid() }
+            metadata.uid() == crate::os::account::euid()
                 && metadata.mode() & 0o777 == if directory { 0o700 } else { 0o600 },
             "unsafe record ownership"
         );
@@ -296,7 +296,7 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>> {
         ensure!(
             opened.dev() == named.dev()
                 && opened.ino() == named.ino()
-                && opened.uid() == unsafe { libc::geteuid() }
+                && opened.uid() == crate::os::account::euid()
                 && opened.mode() & 0o077 == 0
                 && opened.nlink() == 1,
             "cache changed"
@@ -395,7 +395,7 @@ fn safe_base(parent: &Path) -> Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
+            metadata.uid() == crate::os::account::euid() && metadata.mode() & 0o022 == 0,
             "unsafe record base"
         );
     }
@@ -438,7 +438,7 @@ fn account_ancestors(path: &Path, home: &Path) -> Result<()> {
                 let metadata = fs::symlink_metadata(&current)?;
                 ensure!(
                     metadata.is_dir()
-                        && metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.uid() == crate::os::account::euid()
                         && metadata.mode() & 0o022 == 0,
                     "unsafe record ancestor"
                 );

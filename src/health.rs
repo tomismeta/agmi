@@ -347,27 +347,35 @@ pub fn local_status(config_path: &Path, config: &Config, at: i64) -> Result<Valu
     Ok(status)
 }
 
+pub fn reads_projection(config: &Config) -> Result<Value> {
+    match runtime::status_evidence(config) {
+        Ok(status) => {
+            let mut reads = status["reads"].clone();
+            api::annotate_read_dependencies(&mut reads, &status);
+            Ok(json!({
+                "reads": reads,
+                "reads_truncated": status["reads_truncated"] == true
+            }))
+        }
+        Err(_) => {
+            let mut data = runtime::reads(config)?;
+            api::annotate_read_dependencies(&mut data["reads"], &json!({}));
+            Ok(data)
+        }
+    }
+}
+
 #[cfg(unix)]
 fn available_mib(path: &std::path::Path) -> Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    // Before initialization, inspect the closest existing ancestor without
-    // creating it. statvfs follows the filesystem actually containing state.
     let mut existing = path;
     while !existing.exists() {
         existing = existing
             .parent()
             .ok_or_else(|| anyhow!("state filesystem unavailable"))?;
     }
-    let path = std::ffi::CString::new(existing.as_os_str().as_bytes())
+    let bytes = crate::os::account::available_bytes(existing)
         .map_err(|_| anyhow!("state filesystem unavailable"))?;
-    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: path is NUL-terminated; statvfs initializes info on success.
-    if unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
-        return Err(anyhow!("state filesystem unavailable"));
-    }
-    let info = unsafe { info.assume_init() };
-    let bytes = (info.f_bavail as u128).saturating_mul(info.f_frsize as u128);
-    Ok((bytes / (1024 * 1024)).min(u64::MAX as u128) as u64)
+    Ok(bytes / (1024 * 1024))
 }
 
 #[cfg(not(unix))]
@@ -686,20 +694,19 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
             issues.push("answer_evidence_unavailable");
         }
     }
-    let unresolved_models = status["operations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            row["state"]
-                .as_str()
-                .and_then(OperationState::parse)
-                .is_some_and(OperationState::is_unresolved_model)
-        })
-        .fold(0_u64, |total, row| {
-            total.saturating_add(row["count"].as_u64().unwrap_or(0))
-        });
-    if unresolved_models > 0 {
+    let unresolved_models = status["operations"].as_array().map(|rows| {
+        rows.iter()
+            .filter(|row| {
+                row["state"]
+                    .as_str()
+                    .and_then(OperationState::parse)
+                    .is_some_and(OperationState::is_unresolved_model)
+            })
+            .fold(0_u64, |total, row| {
+                total.saturating_add(row["count"].as_u64().unwrap_or(0))
+            })
+    });
+    if unresolved_models.is_some_and(|count| count > 0) {
         warnings.push("model_execution_unresolved");
     }
     if status["participation"]["unresolved_count"]
@@ -838,14 +845,12 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "uncertainty_summary":status["uncertainty_summary"].clone(),
         "retained_uncertainty_nonblocking_lanes":LANES.into_iter().filter(|lane|status["participation"]["lanes"][*lane]["retained_uncertainty_nonblocking"]==true).collect::<Vec<_>>(),
     });
-    result["risk"]["background_remote_work"] = json!(
-        status["pending_work"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|work| work["nonblocking_for_fresh_work"] == true)
-            .count()
-    );
+    result["risk"]["background_remote_work"] =
+        json!(status["pending_work"].as_array().map(|rows| {
+            rows.iter()
+                .filter(|work| work["nonblocking_for_fresh_work"] == true)
+                .count()
+        }));
     result["components"] = components(status, &result, at, stale, options);
     qualify_components(&mut result, status, options);
     finalize_readiness(&mut result);
@@ -964,10 +969,10 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
         && report["intervention"]["status"] == "undetermined"
         && report["intervention"]["reason"] == "hosted_identity_unavailable";
 
-    if (report["intervention"]["unattended"] != true
-        && !judge_pending_unattended
-        && !identity_pending_unattended)
-        || report["intervention"]["controller"]["ready"] != true
+    if !assessment::managed_controller_ready(report)
+        || (report["intervention"]["unattended"] != true
+            && !judge_pending_unattended
+            && !identity_pending_unattended)
         || !controller_ok_for_wait
         || (report["hosted_identity_verified"] != true && !transient_identity_wait)
     {

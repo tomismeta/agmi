@@ -57,13 +57,9 @@ pub(super) fn write_owned_file(
 pub(super) fn sync_directory(path: &Path) -> Result<()> {
     let file = File::open(path)?;
     file.sync_all()?;
-    // Preserve sync -f's filesystem-wide durability, in addition to explicit
-    // file/directory fsyncs. macOS filesystem tests exercise the latter.
     #[cfg(target_os = "linux")]
-    ensure!(
-        unsafe { libc::syncfs(file.as_raw_fd()) } == 0,
-        "cannot sync installer filesystem"
-    );
+    crate::os::files::syncfs(&file)
+        .map_err(|_| anyhow::anyhow!("cannot sync installer filesystem"))?;
     Ok(())
 }
 pub(super) fn copy_candidate(

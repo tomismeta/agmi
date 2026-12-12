@@ -71,6 +71,28 @@ private def parseU8 (j : Json) : Except String Agmi.AnswerLoop.U8 := do
   | Json.str s => parseStrictU8Str s
   | _ => throw "expected decimal string for u8"
 
+private def parseStrictU16Str (s : String) : Except String Agmi.Reconciliation.U16 := do
+  let cs := s.toList
+  if cs.isEmpty then
+    throw "empty integer string"
+  if cs.length > 1 && cs.head? == some '0' then
+    throw "leading zero in integer string"
+  if !cs.all Char.isDigit then
+    throw "non-digit in integer string"
+  let n := cs.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0
+  if h : n < 2 ^ 16 then
+    pure ⟨n, h⟩
+  else
+    throw "u16 overflow"
+
+private def parseU16 (j : Json) : Except String Agmi.Reconciliation.U16 := do
+  match j with
+  | Json.str s => parseStrictU16Str s
+  | _ => throw "expected decimal string for u16"
+
+private def encodeI64 (v : Agmi.Reconciliation.I64) : Json :=
+  Json.str (toString (Agmi.Reconciliation.i64ToInt v))
+
 private def parseStrictI64Str (s : String) : Except String Agmi.Fairness.I64 := do
   let cs := s.toList
   if cs.isEmpty then
@@ -670,6 +692,122 @@ private def encodeJudgeAction (a : Agmi.Reconciliation.JudgeAction) : Json :=
     | Agmi.Reconciliation.JudgeAction.refresh => 4
   Json.arr #[Json.num ord]
 
+private def parseStreak (j : Json) : Except String Agmi.Reconciliation.Streak := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.Reconciliation.Streak.zero
+  | 1 => pure Agmi.Reconciliation.Streak.one
+  | 2 => pure Agmi.Reconciliation.Streak.two
+  | _ => throw "invalid Streak ordinal"
+
+private def encodeStreak (s : Agmi.Reconciliation.Streak) : Json :=
+  let ord : Nat := match s with
+    | Agmi.Reconciliation.Streak.zero => 0
+    | Agmi.Reconciliation.Streak.one => 1
+    | Agmi.Reconciliation.Streak.two => 2
+  Json.arr #[Json.num ord]
+
+private def parseResponse (j : Json) : Except String Agmi.Reconciliation.Response := do
+  match ← parseUnitOrdinal j 5 with
+  | 0 => pure Agmi.Reconciliation.Response.missing404
+  | 1 => pure Agmi.Reconciliation.Response.other404
+  | 2 => pure Agmi.Reconciliation.Response.server5xx
+  | 3 => pure Agmi.Reconciliation.Response.transport
+  | 4 => pure Agmi.Reconciliation.Response.other
+  | _ => throw "invalid Response ordinal"
+
+private def parseObservation (j : Json) : Except String Agmi.Reconciliation.Observation := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 3 then
+      throw "R.Observation expects 3 elements"
+    let response ← parseResponse elems[0]!
+    let complete ← parseBool elems[1]!
+    let cancelled ← parseBool elems[2]!
+    pure { response, complete, cancelled }
+  | _ => throw "expected array for R.Observation"
+
+private def parseJob (j : Json) : Except String Agmi.Reconciliation.Job := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 22 then
+      throw "R.Job expects 22 elements"
+    let pendingJob ← parseBool elems[0]!
+    let noTx ← parseBool elems[1]!
+    let revisionMatch ← parseBool elems[2]!
+    let authorityMatch ← parseBool elems[3]!
+    let trustedClock ← parseBool elems[4]!
+    let currentEvidence ← parseBool elems[5]!
+    let historical ← parseBool elems[6]!
+    let nonblocking ← parseBool elems[7]!
+    let openCapacity ← parseBool elems[8]!
+    let inFlight ← parseBool elems[9]!
+    let activeSequence ← parseBool elems[10]!
+    let obsPreserves ← parseBool elems[11]!
+    let readPreserves ← parseBool elems[12]!
+    let streak ← parseStreak elems[13]!
+    let boundSince ← parseOption parseI64 elems[14]!
+    let first ← parseI64 elems[15]!
+    let lastResult ← parseI64 elems[16]!
+    let started ← parseI64 elems[17]!
+    let now ← parseI64 elems[18]!
+    let lastJobOk ← parseOption parseI64 elems[19]!
+    let lastOriginOk ← parseOption parseI64 elems[20]!
+    let jitter ← parseU16 elems[21]!
+    pure {
+      pendingJob, noTx, revisionMatch, authorityMatch, trustedClock,
+      currentEvidence, historical, nonblocking, openCapacity, inFlight,
+      activeSequence, obsPreserves, readPreserves, streak, boundSince,
+      first, lastResult, started, now, lastJobOk, lastOriginOk, jitter
+    }
+  | _ => throw "expected array for R.Job"
+
+private def encodeDecay (d : Agmi.Reconciliation.Decay) : Json :=
+  match d with
+  | Agmi.Reconciliation.Decay.ordinary => Json.arr #[Json.num 0]
+  | Agmi.Reconciliation.Decay.paced cadence dueAt =>
+    Json.arr #[Json.num 1, encodeI64 cadence, encodeI64 dueAt]
+  | Agmi.Reconciliation.Decay.retired => Json.arr #[Json.num 2]
+
+private def parseSettlement (j : Json) : Except String Agmi.Reconciliation.Settlement := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 6 then
+      throw "R.Settlement expects 6 elements"
+    let confirmed ← parseBool elems[0]!
+    let tx ← parseBool elems[1]!
+    let epoch ← parseOption parseU64 elems[2]!
+    let latest ← parseOption parseU64 elems[3]!
+    let updated ← parseI64 elems[4]!
+    let now ← parseI64 elems[5]!
+    pure { confirmed, tx, epoch, latest, updated, now }
+  | _ => throw "expected array for R.Settlement"
+
+private def parseDispatch (j : Json) : Except String Agmi.Reconciliation.Dispatch := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 15 then
+      throw "R.Dispatch expects 15 elements"
+    let authority ← parseBool elems[0]!
+    let account ← parseBool elems[1]!
+    let lane ← parseBool elems[2]!
+    let generation ← parseBool elems[3]!
+    let revision ← parseBool elems[4]!
+    let workCurrent ← parseBool elems[5]!
+    let enabled ← parseBool elems[6]!
+    let permit ← parseBool elems[7]!
+    let deadline ← parseBool elems[8]!
+    let cadence ← parseBool elems[9]!
+    let floor ← parseBool elems[10]!
+    let capacity ← parseBool elems[11]!
+    let risk ← parseBool elems[12]!
+    let committed ← parseBool elems[13]!
+    let witness ← parseBool elems[14]!
+    pure {
+      authority, account, lane, generation, revision, workCurrent, enabled,
+      permit, deadline, cadence, floor, capacity, risk, committed, witness
+    }
+  | _ => throw "expected array for R.Dispatch"
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -748,6 +886,32 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
     let current ← parseBool args[2]!
     let due ← parseBool args[3]!
     pure (encodeJudgeAction (Agmi.Reconciliation.judge target page current due))
+  | "R.streak" =>
+    if args.size != 2 then
+      throw "R.streak expects 2 arguments"
+    let before ← parseStreak args[0]!
+    let obs ← parseObservation args[1]!
+    pure (encodeStreak (Agmi.Reconciliation.streak before obs))
+  | "R.decay" =>
+    if args.size != 1 then
+      throw "R.decay expects 1 argument"
+    let job ← parseJob args[0]!
+    pure (encodeDecay (Agmi.Reconciliation.decay job))
+  | "R.closed" =>
+    if args.size != 1 then
+      throw "R.closed expects 1 argument"
+    let s ← parseSettlement args[0]!
+    pure (Json.bool (Agmi.Reconciliation.closed s))
+  | "R.admit" =>
+    if args.size != 1 then
+      throw "R.admit expects 1 argument"
+    let d ← parseDispatch args[0]!
+    pure (Json.bool (Agmi.Reconciliation.eligibleDispatch d))
+  | "R.send" =>
+    if args.size != 1 then
+      throw "R.send expects 1 argument"
+    let d ← parseDispatch args[0]!
+    pure (Json.bool (Agmi.Reconciliation.send d))
   | "L.cancel" =>
     if args.size != 4 then
       throw "L.cancel expects 4 arguments"

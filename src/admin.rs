@@ -182,7 +182,7 @@ impl DirectoryLock {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            if metadata.uid() != crate::os::account::euid() || metadata.mode() & 0o022 != 0 {
                 return Err(unsafe_file());
             }
         }
@@ -240,12 +240,9 @@ impl DirectoryLock {
         }
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
+            use std::os::fd::AsFd;
             let file_name = target.file_name().ok_or_else(unsafe_file)?;
-            if crate::fs_util::dir_fd_is_reserved_system_namespace(
-                self._file.as_raw_fd(),
-                file_name,
-            ) {
+            if crate::fs_util::dir_fd_is_reserved_system_namespace(self._file.as_fd(), file_name) {
                 return Err(error(
                     "admin_unsafe_target",
                     "Administration cannot target reserved account-lock or managed release namespaces.",

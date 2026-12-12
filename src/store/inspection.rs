@@ -1,8 +1,8 @@
 use super::projection::RemoteWorkContext;
 use super::*;
+use crate::decision::reconciliation::{Decay, Job, Settlement};
 use crate::endpoints::Endpoint;
 
-/// Sanitized retained evidence, never an effect or replay authorization.
 #[derive(serde::Serialize)]
 pub(crate) struct OperationInspection {
     pub(crate) operation_id: i64,
@@ -10,36 +10,167 @@ pub(crate) struct OperationInspection {
     pub(crate) reconciliation: Value,
 }
 
-struct InspectionOperation {
-    kind: LaneId,
-    key: String,
-    state: String,
-    job_id: Option<String>,
-    txid: Option<String>,
-    next_at: i64,
-    binding_revision: i64,
-    epoch: Option<u64>,
-    created_at: i64,
-    updated_at: i64,
+pub(super) const SQL_RECONCILIATION_PROVENANCE_EXPR: &str = "CASE WHEN e.policy IS NOT NULL AND json_valid(e.policy) AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END)='object' AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.reconciliation')='object' THEN json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.reconciliation') END";
+pub(super) const SQL_PAGE_FACT_READ_COLUMNS: &str = "r.operation_id IS NOT NULL,r.started_at,r.finished_at,r.status,r.last_success_at,r.last_http_success_at,COALESCE(r.in_flight,0),COALESCE(r.local_next_at,0),COALESCE(r.server_not_before,0),COALESCE(r.retained_conservative_floor,0),COALESCE(r.failures,0)";
+pub(super) const SQL_READ_STATE_JOIN: &str = "LEFT JOIN read_state r ON (o.job_id IS NOT NULL OR o.txid IS NOT NULL) AND r.owner=o.kind AND r.purpose=CASE WHEN o.txid IS NOT NULL THEN 'receipt' ELSE 'job' END AND r.resource=(o.id || ':' || o.binding_revision) AND r.operation_id=o.id AND r.binding_revision=o.binding_revision AND r.retired=0";
+
+pub(super) const fn lane_index(lane: LaneId) -> usize {
+    match lane {
+        LaneId::Answer => 0,
+        LaneId::Judge => 1,
+        LaneId::Mine => 2,
+    }
 }
 
-impl InspectionOperation {
-    fn read_key(&self, operation_id: i64) -> Option<ReadKey> {
-        Some(ReadKey::Operation {
-            operation_id,
-            binding_revision: self.binding_revision,
-            phase: if self.txid.is_some() {
-                reads::ReadPhase::Receipt
-            } else if self.job_id.is_some() {
-                reads::ReadPhase::Job
-            } else {
-                return None;
-            },
+pub(super) fn load_page_restrictions<'a>(
+    db: &Connection,
+    config: &Config,
+    facts: impl Iterator<Item = &'a PageFact>,
+) -> Result<Option<reads::ReadRestrictionCache>> {
+    let mut targets = Vec::new();
+    for fact in facts {
+        if let Some(job_id) = fact.job_id.as_deref()
+            && let Ok(key) = reads::ReadRestrictionCache::target_key(Endpoint::Job, job_id)
+        {
+            targets.push(key);
+        }
+        if let Some(txid) = fact.txid.as_deref()
+            && let Ok(key) = reads::ReadRestrictionCache::target_key(Endpoint::Receipt, txid)
+        {
+            targets.push(key);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(Some(reads::ReadRestrictionCache::load_for_targets(
+        db, config, &targets,
+    )?))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SnapshotFacts {
+    pub(super) at: i64,
+    pub(super) database_uuid: String,
+    pub(super) authority_epoch: Option<u64>,
+    pub(super) last_origin_ok: Option<i64>,
+    pub(super) latest_epoch: Option<u64>,
+    pub(super) schedules: [(i64, i64, i64); LaneId::COUNT],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PageReadState {
+    pub(super) started_at: Option<i64>,
+    pub(super) finished_at: Option<i64>,
+    pub(super) status: Option<u16>,
+    pub(super) usable_at: Option<i64>,
+    pub(super) last_http_success_at: Option<i64>,
+    pub(super) in_flight: bool,
+    pub(super) local: i64,
+    pub(super) server: i64,
+    pub(super) retained: i64,
+    pub(super) failures: u32,
+}
+
+impl PageReadState {
+    pub(super) fn from_row(
+        row: &rusqlite::Row<'_>,
+        offset: usize,
+    ) -> rusqlite::Result<Option<Self>> {
+        if !row.get::<_, bool>(offset)? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            started_at: row.get(offset + 1)?,
+            finished_at: row.get(offset + 2)?,
+            status: row.get(offset + 3)?,
+            usable_at: row.get(offset + 4)?,
+            last_http_success_at: row.get(offset + 5)?,
+            in_flight: row.get(offset + 6)?,
+            local: row.get(offset + 7)?,
+            server: row.get(offset + 8)?,
+            retained: row.get(offset + 9)?,
+            failures: row.get(offset + 10)?,
+        }))
+    }
+}
+
+pub(super) struct PageFact {
+    pub(super) id: i64,
+    pub(super) kind: LaneId,
+    pub(super) key: String,
+    pub(super) state: String,
+    pub(super) job_id: Option<String>,
+    pub(super) txid: Option<String>,
+    pub(super) next_at: i64,
+    pub(super) binding_revision: i64,
+    pub(super) epoch: Option<u64>,
+    pub(super) created_at: i64,
+    pub(super) updated_at: i64,
+    pub(super) provenance: Option<ReconciliationProvenance>,
+    pub(super) read: Option<PageReadState>,
+}
+
+impl PageFact {
+    pub(super) fn from_row_with_id(
+        id: i64,
+        row: &rusqlite::Row<'_>,
+        offset: usize,
+    ) -> Result<Self> {
+        let kind_str = row.get_ref(offset)?.as_str()?;
+        let kind = LaneId::ALL
+            .into_iter()
+            .find(|lane| lane.as_str() == kind_str)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let binding_revision: i64 = row.get(offset + 6)?;
+        let raw_provenance: Option<String> = row.get(offset + 10)?;
+        let provenance =
+            parse_reconciliation_provenance(raw_provenance.as_deref(), binding_revision)?;
+        Ok(Self {
+            id,
+            kind,
+            key: row.get(offset + 1)?,
+            state: row.get(offset + 2)?,
+            job_id: row.get(offset + 3)?,
+            txid: row.get(offset + 4)?,
+            next_at: row.get(offset + 5)?,
+            binding_revision,
+            epoch: row.get(offset + 7)?,
+            created_at: row.get(offset + 8)?,
+            updated_at: row.get(offset + 9)?,
+            provenance,
+            read: PageReadState::from_row(row, offset + 11)?,
         })
     }
 
-    fn pollable(&self) -> bool {
+    pub(super) fn read_key(&self) -> Option<ReadKey> {
+        let phase = if self.txid.is_some() {
+            reads::ReadPhase::Receipt
+        } else if self.job_id.is_some() {
+            reads::ReadPhase::Job
+        } else {
+            return None;
+        };
+        Some(ReadKey::Operation {
+            operation_id: self.id,
+            binding_revision: self.binding_revision,
+            phase,
+        })
+    }
+
+    pub(super) fn pollable(&self) -> bool {
         OperationState::parse(&self.state).is_some_and(OperationState::is_pollable)
+    }
+
+    pub(super) fn valid_provenance(&self, at: i64) -> Option<&ReconciliationProvenance> {
+        self.provenance.as_ref().filter(|p| {
+            p.first_observed_at >= 0
+                && p.first_observed_at <= at
+                && p.bound_since
+                    .is_none_or(|since| since >= 0 && since <= p.first_observed_at)
+        })
     }
 }
 
@@ -71,34 +202,177 @@ pub(super) const fn status_preserves_missing_decay(status: Option<u16>) -> bool 
     matches!(status, Some(404) | None | Some(500..))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MissingJobDecay {
-    /// Background polling delayed until `due_at` on `cadence` seconds (6h / 24h).
-    Decayed { due_at: i64, cadence: i64 },
-    /// 14d+ missing job with proven recent strict-2xx origin reachability: automatic
-    /// background polling retired to 0 polls while admission is open (ledger remains
-    /// immutable `'queued'`/`'unknown'`; explicit `agmi recover resolve` still works).
-    Retired,
+pub(super) fn parse_reconciliation_provenance(
+    raw: Option<&str>,
+    revision: i64,
+) -> Result<Option<ReconciliationProvenance>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return Ok(None);
+    };
+    if let Some(count) = value.get("consecutive_404") {
+        let Some(n) = count.as_i64() else {
+            bail!("invalid stored consecutive_404 count");
+        };
+        let _ = reads::streak_from_i64(n)?;
+    }
+    let Ok(p) = serde_json::from_value::<ReconciliationProvenance>(value) else {
+        return Ok(None);
+    };
+    let _ = reads::streak_from_i64(i64::from(p.consecutive_404))?;
+    Ok((p.binding_revision == revision).then_some(p))
 }
 
-impl MissingJobDecay {
-    pub(super) const fn due_at(self) -> Option<i64> {
-        match self {
-            Self::Decayed { due_at, .. } => Some(due_at),
-            Self::Retired => None,
+impl SnapshotFacts {
+    pub(super) fn load(db: &Connection, at: i64) -> Result<Self> {
+        let database_uuid: String = db.query_row(
+            "SELECT database_id FROM authority WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        let authority_epoch: Option<u64> = db
+            .query_row(
+                "SELECT authority_epoch FROM runtime_authority WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let last_origin_ok: Option<i64> = db
+            .query_row(
+                "SELECT MAX(ts) FROM (
+                    SELECT last_http_success_at AS ts FROM read_state WHERE retired=0 AND owner='account' AND purpose='identity' AND last_http_success_at IS NOT NULL AND last_http_success_at<=?1
+                    UNION ALL SELECT last_http_success_at FROM read_state WHERE retired=0 AND owner='answer' AND purpose='discovery' AND last_http_success_at IS NOT NULL AND last_http_success_at<=?1
+                    UNION ALL SELECT last_http_success_at FROM read_state WHERE retired=0 AND owner='judge' AND purpose='discovery' AND last_http_success_at IS NOT NULL AND last_http_success_at<=?1
+                    UNION ALL SELECT last_http_success_at FROM read_state WHERE retired=0 AND owner='mine' AND purpose='discovery' AND last_http_success_at IS NOT NULL AND last_http_success_at<=?1)",
+                [at],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let latest_epoch = Store::latest_observed_epoch_in(db)?;
+        let mut schedules = [(0_i64, 0_i64, 0_i64); LaneId::COUNT];
+        let mut stmt = db.prepare(
+            "SELECT kind,next_at FROM schedule WHERE kind IN (
+               'reconciliation:answer','reconciliation:fair:answer','reconciliation:missing:answer',
+               'reconciliation:judge','reconciliation:fair:judge','reconciliation:missing:judge',
+               'reconciliation:mine','reconciliation:fair:mine','reconciliation:missing:mine')",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let next_at: i64 = row.get(1)?;
+            match row.get_ref(0)?.as_str()? {
+                "reconciliation:answer" => schedules[0].0 = next_at,
+                "reconciliation:fair:answer" => schedules[0].1 = next_at,
+                "reconciliation:missing:answer" => schedules[0].2 = next_at,
+                "reconciliation:judge" => schedules[1].0 = next_at,
+                "reconciliation:fair:judge" => schedules[1].1 = next_at,
+                "reconciliation:missing:judge" => schedules[1].2 = next_at,
+                "reconciliation:mine" => schedules[2].0 = next_at,
+                "reconciliation:fair:mine" => schedules[2].1 = next_at,
+                "reconciliation:missing:mine" => schedules[2].2 = next_at,
+                _ => {}
+            }
         }
+        Ok(Self {
+            at,
+            database_uuid,
+            authority_epoch,
+            last_origin_ok,
+            latest_epoch,
+            schedules,
+        })
     }
 
-    #[cfg(test)]
-    pub(super) const fn cadence(self) -> Option<i64> {
-        match self {
-            Self::Decayed { cadence, .. } => Some(cadence),
-            Self::Retired => None,
-        }
+    pub(super) fn eval_settlement_closed_fields(
+        &self,
+        confirmed: bool,
+        tx: bool,
+        epoch: Option<u64>,
+        updated: i64,
+    ) -> bool {
+        crate::decision::reconciliation::closed(Settlement {
+            confirmed,
+            tx,
+            epoch,
+            latest: self.latest_epoch,
+            updated,
+            now: self.at,
+        })
     }
 
-    pub(super) const fn is_retired(self) -> bool {
-        matches!(self, Self::Retired)
+    pub(super) fn eval_decay(
+        &self,
+        fact: &PageFact,
+        relevance: Option<(&Config, &RemoteWorkContext)>,
+    ) -> Result<Decay> {
+        let pending_job = OperationState::parse(&fact.state)
+            .is_some_and(OperationState::is_decay_candidate)
+            && fact.job_id.is_some();
+        let no_tx = fact.txid.is_none();
+        if !pending_job || !no_tx {
+            return Ok(Decay::Ordinary);
+        }
+        let Some(p) = fact.provenance.as_ref() else {
+            return Ok(Decay::Ordinary);
+        };
+        let streak = reads::streak_from_i64(i64::from(p.consecutive_404))?;
+        let (Some(last_result), Some(read)) = (p.last_result_at, fact.read) else {
+            return Ok(Decay::Ordinary);
+        };
+        let Some(started) = read.started_at else {
+            return Ok(Decay::Ordinary);
+        };
+        let (trusted_clock, current_evidence, historical, nonblocking, open_capacity) =
+            match relevance {
+                None => (true, true, true, true, true),
+                Some((config, context)) => {
+                    let trusted = context.has_decay_provenance() && self.at >= context.context_at();
+                    let open = context.admission_open();
+                    if context.monotone_historical_epoch(fact.epoch) {
+                        (trusted, true, true, true, open)
+                    } else {
+                        (
+                            trusted,
+                            context.decay_current_at(config, self.at),
+                            context.historical(fact.epoch, &fact.key, fact.updated_at),
+                            context.nonblocking(&fact.state, fact.epoch, &fact.key) == Some(true),
+                            open,
+                        )
+                    }
+                }
+            };
+        let mut hash = Sha256::new();
+        hash.update(self.database_uuid.as_bytes());
+        hash.update(fact.id.to_be_bytes());
+        hash.update(fact.binding_revision.to_be_bytes());
+        let digest = hash.finalize();
+        let jitter =
+            (u64::from_be_bytes(digest[..8].try_into().expect("SHA256 prefix")) % 301) as u16;
+        Ok(crate::decision::reconciliation::decay(&Job {
+            pending_job,
+            no_tx,
+            revision_match: p.binding_revision == fact.binding_revision,
+            authority_match: self.authority_epoch.is_some()
+                && p.observer_authority_epoch == self.authority_epoch,
+            trusted_clock,
+            current_evidence,
+            historical,
+            nonblocking,
+            open_capacity,
+            in_flight: read.in_flight,
+            active_sequence: p.active_request_sequence.is_some(),
+            obs_preserves: status_preserves_missing_decay(p.last_status),
+            read_preserves: status_preserves_missing_decay(read.status),
+            streak,
+            bound_since: p.bound_since,
+            first: p.first_observed_at,
+            last_result,
+            started,
+            now: self.at,
+            last_job_ok: read.last_http_success_at,
+            last_origin_ok: self.last_origin_ok,
+            jitter,
+        }))
     }
 }
 
@@ -108,16 +382,15 @@ impl Store {
         id: i64,
         revision: i64,
     ) -> Result<Option<ReconciliationProvenance>> {
-        let raw: Option<String> = self.db.query_row(
-            "SELECT CASE WHEN policy IS NOT NULL AND json_valid(policy)
-                          AND json_type(CASE WHEN json_valid(policy) THEN policy ELSE '{}' END)='object'
-                          AND json_type(CASE WHEN json_valid(policy) THEN policy ELSE '{}' END,'$.reconciliation')='object'
-                     THEN json_extract(CASE WHEN json_valid(policy) THEN policy ELSE '{}' END,'$.reconciliation') END
-             FROM operation_evidence WHERE operation_id=?1",
-            [id], |r| r.get(0)).optional()?.flatten();
-        Ok(raw
-            .and_then(|raw| serde_json::from_str::<ReconciliationProvenance>(&raw).ok())
-            .filter(|p| p.binding_revision == revision && p.consecutive_404 <= 2))
+        let sql = format!(
+            "SELECT {SQL_RECONCILIATION_PROVENANCE_EXPR} FROM operation_evidence e WHERE e.operation_id=?1"
+        );
+        let raw: Option<String> = self
+            .db
+            .query_row(&sql, [id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        parse_reconciliation_provenance(raw.as_deref(), revision)
     }
 
     pub(super) fn save_reconciliation_provenance(
@@ -125,15 +398,24 @@ impl Store {
         id: i64,
         value: &ReconciliationProvenance,
     ) -> Result<()> {
-        let object:bool=self.db.query_row(
-            "SELECT policy IS NULL OR json_type(policy)='object' FROM operation_evidence WHERE operation_id=?1",
-            [id],|r|r.get(0)).optional()?.unwrap_or(true);
+        let _ = reads::streak_from_i64(i64::from(value.consecutive_404))?;
+        let object: bool = self
+            .db
+            .query_row(
+                "SELECT policy IS NULL OR json_type(policy)='object' FROM operation_evidence WHERE operation_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(true);
         if !object {
             bail!("captured operation policy is not an object");
         }
-        self.db.execute("INSERT INTO operation_evidence(operation_id,policy) VALUES (?1,json_object('reconciliation',json(?2)))
+        self.db.execute(
+            "INSERT INTO operation_evidence(operation_id,policy) VALUES (?1,json_object('reconciliation',json(?2)))
             ON CONFLICT(operation_id) DO UPDATE SET policy=json_set(COALESCE(operation_evidence.policy,'{}'),'$.reconciliation',json(?2))",
-            params![id, serde_json::to_string(value)?])?;
+            params![id, serde_json::to_string(value)?],
+        )?;
         Ok(())
     }
 
@@ -163,276 +445,70 @@ impl Store {
             }))
     }
 
-    pub(super) fn reconciliation_decay_at(
-        &self,
-        config: &Config,
-        id: i64,
-        context: &RemoteWorkContext,
-        at: i64,
-    ) -> Result<Option<MissingJobDecay>> {
-        if !self.reconciliation_decay_relevant_at(config, id, context, at)? {
-            return Ok(None);
-        }
-        self.reconciliation_decay_binding_at(id, at)
-    }
-
-    /// Single authoritative decay relevance predicate shared by the reconciliation
-    /// scheduler (`reads.rs`) and read-only inspection (`inspection.rs`).
-    pub(super) fn reconciliation_decay_relevant_at(
-        &self,
-        config: &Config,
-        id: i64,
-        context: &RemoteWorkContext,
-        at: i64,
-    ) -> Result<bool> {
-        if !context.has_decay_provenance() || at < context.context_at() {
-            return Ok(false);
-        }
-        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("request", "kind");
-        let (state, epoch, key, job, tx, updated_at): (String, Option<u64>, String, bool, bool, i64) =
-            self.db.query_row(
-                &format!(
-                    "SELECT state,{strict_epoch},work_key,job_id IS NOT NULL,txid IS NOT NULL,updated_at
-                     FROM operations WHERE id=?1"
-                ),
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )?;
-        if !(OperationState::parse(&state).is_some_and(OperationState::is_decay_candidate)
-            && job
-            && !tx)
-        {
-            return Ok(false);
-        }
-        if context.monotone_historical_epoch(epoch) {
-            return Ok(context.admission_open());
-        }
-        Ok(context.decay_current_at(config, at)
-            && context.nonblocking(&state, epoch, &key) == Some(true)
-            && context.historical(epoch, &key, updated_at))
-    }
-
-    pub(super) fn reconciliation_decay_binding_at(
-        &self,
-        id: i64,
-        at: i64,
-    ) -> Result<Option<MissingJobDecay>> {
-        let revision: Option<i64> = self.db.query_row(
-            "SELECT binding_revision FROM operations WHERE id=?1 AND state IN ('queued','unknown')
-             AND job_id IS NOT NULL AND txid IS NULL", [id], |r|r.get(0)).optional()?;
-        let Some(revision) = revision else {
-            return Ok(None);
-        };
-        let Some(p) = self.reconciliation_provenance(id, revision)? else {
-            return Ok(None);
-        };
-        let authority: Option<u64> = self
-            .db
-            .query_row(
-                "SELECT authority_epoch FROM runtime_authority WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let since = p.bound_since.unwrap_or(p.first_observed_at);
-        if since < 0
-            || since > at
-            || p.first_observed_at < since
-            || p.first_observed_at > at
-            || at.saturating_sub(since) < 86_400
-            || p.consecutive_404 < 2
-            || p.active_request_sequence.is_some()
-            || p.last_result_at
-                .is_none_or(|result| result < 0 || result > at)
-            || authority.is_none()
-            || p.observer_authority_epoch != authority
-            || !status_preserves_missing_decay(p.last_status)
-        {
-            return Ok(None);
-        }
-        struct DecayJobRead {
-            started: Option<i64>,
-            status: Option<u16>,
-            in_flight: bool,
-            last_http_success_at: Option<i64>,
-        }
-        let read = self
-            .db
-            .query_row(
-                "SELECT started_at,status,in_flight,last_http_success_at FROM read_state WHERE operation_id=?1 AND binding_revision=?2 AND purpose='job' AND retired=0",
-                params![id, revision],
-                |r| {
-                    Ok(DecayJobRead {
-                        started: r.get(0)?,
-                        status: r.get(1)?,
-                        in_flight: r.get(2)?,
-                        last_http_success_at: r.get(3)?,
-                    })
-                },
-            )
-            .optional()?;
-        let Some(DecayJobRead {
-            started: Some(started),
-            status,
-            in_flight: false,
-            last_http_success_at: read_last_ok,
-        }) = read
-        else {
-            return Ok(None);
-        };
-        if !status_preserves_missing_decay(status) {
-            return Ok(None);
-        }
-        if started < 0 || started > at {
-            return Ok(None);
-        }
-        let age = at.saturating_sub(since);
-        let has_recent_origin_2xx = age >= 14 * 86_400
-            && self.db.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM read_state
-                    WHERE retired=0
-                      AND ((owner='account' AND purpose='identity')
-                           OR (owner IN ('answer','judge','mine') AND purpose='discovery'))
-                      AND last_http_success_at IS NOT NULL
-                      AND last_http_success_at <= ?1
-                      AND (?1 - last_http_success_at) <= 86400
-                )",
-                [at],
-                |r| r.get::<_, bool>(0),
-            )?;
-        // Never retire a 14d-old job that actually returned HTTP 2xx within the last 7 days.
-        let job_not_recently_2xx = read_last_ok.is_none_or(|ok_at| {
-            ok_at >= 0 && ok_at <= at && at.saturating_sub(ok_at) >= 7 * 86_400
-        });
-        if has_recent_origin_2xx && job_not_recently_2xx {
-            return Ok(Some(MissingJobDecay::Retired));
-        }
-        let cadence = if age >= 7 * 86_400 { 86_400 } else { 21_600 };
-        let (uuid, _) = self.database_identity()?;
-        let mut hash = Sha256::new();
-        hash.update(uuid.as_bytes());
-        hash.update(id.to_be_bytes());
-        hash.update(revision.to_be_bytes());
-        let hash = hash.finalize();
-        let jitter = u64::from_be_bytes(hash[..8].try_into().expect("SHA256 prefix")) % 301;
-        Ok(Some(MissingJobDecay::Decayed {
-            due_at: started
-                .saturating_add(cadence)
-                .saturating_add(jitter as i64),
-            cadence,
-        }))
-    }
-
-    fn inspection_operation(&self, id: i64) -> Result<Option<InspectionOperation>> {
-        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("request", "kind");
-        Ok(self.db.query_row(
-            &format!(
-                "SELECT kind,work_key,state,job_id,txid,next_at,binding_revision,{strict_epoch},created_at,updated_at
-                 FROM operations WHERE id=?1"
-            ),
-            [id], |r| {
-                let kind = r.get_ref(0)?.as_str()?;
-                Ok(InspectionOperation {
-                    kind: LaneId::ALL.into_iter().find(|lane| lane.as_str() == kind)
-                        .ok_or(rusqlite::Error::InvalidQuery)?,
-                    key:r.get(1)?,state:r.get(2)?,job_id:r.get(3)?,txid:r.get(4)?,next_at:r.get(5)?,
-                    binding_revision:r.get(6)?,epoch:r.get(7)?,created_at:r.get(8)?,updated_at:r.get(9)?,
-                })
-            },
-        ).optional()?)
-    }
-
-    fn exact_poll_read(&self, key: &ReadKey) -> Result<Value> {
-        let ReadKey::Operation {
-            operation_id,
-            binding_revision,
-            ..
-        } = key
-        else {
-            unreachable!("poll inspection requires an operation binding");
-        };
-        let (owner, purpose, resource, _) = self.read_parts(key)?;
-        let row = self.db.query_row(
-            "SELECT started_at,finished_at,status,last_success_at,in_flight,local_next_at,server_not_before,retained_conservative_floor,failures
-             FROM read_state WHERE owner=?1 AND purpose=?2 AND resource=?3 AND retired=0
-             AND operation_id=?4 AND binding_revision=?5",
-            params![owner, purpose, resource, operation_id, binding_revision],
-            |r| Ok(json!({"started_at":r.get::<_,Option<i64>>(0)?,"checked_at":r.get::<_,Option<i64>>(1)?,
-                "status":r.get::<_,Option<u16>>(2)?,"usable_at":r.get::<_,Option<i64>>(3)?,
-                "in_flight":r.get::<_,bool>(4)?,"local":r.get::<_,i64>(5)?,"server":r.get::<_,i64>(6)?,
-                "retained":r.get::<_,i64>(7)?,"failures":r.get::<_,u32>(8)?})),
-        ).optional()?;
-        Ok(row.unwrap_or(Value::Null))
-    }
-
-    /// Read-only mirror of the persisted reconciliation claim gates. Page
-    /// traversal, live slot availability and successful settlement are not forecast.
-    fn poll_floors(
-        &self,
-        config: &Config,
-        op: &InspectionOperation,
-        read: &Value,
-        decay: Option<MissingJobDecay>,
-    ) -> Result<PollFloors> {
-        let schedule = (
-            self.reconciliation_schedule(&format!("reconciliation:{}", op.kind.as_str()))?
-                .0,
-            self.reconciliation_schedule(&format!("reconciliation:fair:{}", op.kind.as_str()))?
-                .0,
-            self.reconciliation_schedule(&format!("reconciliation:missing:{}", op.kind.as_str()))?
-                .0,
+    pub(super) fn load_page_fact_by_id(&self, id: i64) -> Result<Option<PageFact>> {
+        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let sql = format!(
+            "SELECT o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
+                    {strict_epoch},o.created_at,o.updated_at,{SQL_RECONCILIATION_PROVENANCE_EXPR},
+                    {SQL_PAGE_FACT_READ_COLUMNS}
+             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id {SQL_READ_STATE_JOIN}
+             WHERE o.id=?1"
         );
-        self.poll_floors_with_schedule(config, op, read, decay, schedule, None)
+        let mut stmt = self.db.prepare(&sql)?;
+        let mut rows = stmt.query([id])?;
+        rows.next()?
+            .map(|row| PageFact::from_row_with_id(id, row, 0))
+            .transpose()
     }
 
     fn poll_floors_with_schedule(
         &self,
         config: &Config,
-        op: &InspectionOperation,
-        read: &Value,
-        decay: Option<MissingJobDecay>,
+        fact: &PageFact,
+        decay: Decay,
         (recent, fair, missing_schedule): (i64, i64, i64),
         cached_restrictions: Option<&reads::ReadRestrictionCache>,
     ) -> Result<PollFloors> {
-        let local = read["local"].as_i64().unwrap_or(0);
-        let server = read["server"].as_i64().unwrap_or(0);
-        let retained = read["retained"].as_i64().unwrap_or(0);
-        let (source, service, basis) =
-            if let Some(remote) = op.txid.as_deref().or(op.job_id.as_deref()) {
-                let endpoint = if op.txid.is_some() {
-                    Endpoint::Receipt
-                } else {
-                    Endpoint::Job
-                };
-                let (source, basis) = if let Some(cache) = cached_restrictions {
-                    cache.floor(endpoint, Some(remote))?
-                } else {
-                    let (source, basis, _) =
-                        Self::request_floor_in(&self.db, config, endpoint, Some(remote))?;
-                    (source, basis)
-                };
-                let missing = op.txid.is_none()
-                    && read["status"] == 404
-                    && read["failures"].as_u64().is_some_and(|count| count >= 2);
-                let service = if missing {
-                    fair.max(missing_schedule)
-                } else {
-                    recent.min(fair)
-                };
-                (Some(source), Some(service), basis)
+        let (local, server, retained, read_status, read_failures) =
+            fact.read.map_or((0, 0, 0, None, 0), |r| {
+                (r.local, r.server, r.retained, r.status, r.failures)
+            });
+        let (source, service, basis) = if let Some(remote) =
+            fact.txid.as_deref().or(fact.job_id.as_deref())
+        {
+            let endpoint = if fact.txid.is_some() {
+                Endpoint::Receipt
             } else {
-                (None, None, None)
+                Endpoint::Job
             };
+            let (source, basis) = if let Some(cache) = cached_restrictions {
+                cache.floor(endpoint, Some(remote))?
+            } else {
+                let (source, basis, _) =
+                    Self::request_floor_in(&self.db, config, endpoint, Some(remote))?;
+                (source, basis)
+            };
+            let service = if fact.txid.is_none() && read_status == Some(404) && read_failures >= 2 {
+                fair.max(missing_schedule)
+            } else {
+                recent.min(fair)
+            };
+            (Some(source), Some(service), basis)
+        } else {
+            (None, None, None)
+        };
         let source_kind = match basis {
             Some("server_retry_after") => "server_restriction",
             Some("local_unscoped_429_cooldown") => "local_backoff",
             Some("retained_legacy_floor") => "retained_floor",
             _ => "shared_restriction",
         };
-        let decay_due = decay.and_then(MissingJobDecay::due_at);
-        let (kind, time) = [
-            ("operation_poll", op.next_at),
+        let decay_due = match decay {
+            Decay::Paced(_, due_at) => Some(due_at),
+            Decay::Ordinary | Decay::Retired => None,
+        };
+        let (kind, gate) = [
+            ("operation_poll", fact.next_at),
             ("local_backoff", local),
             ("retained_floor", retained),
             ("reconciliation_service", service.unwrap_or(0)),
@@ -444,7 +520,7 @@ impl Store {
         .max_by_key(|(_, time)| *time)
         .expect("poll floors");
         Ok(PollFloors {
-            operation: op.next_at,
+            operation: fact.next_at,
             local,
             server,
             retained,
@@ -452,32 +528,33 @@ impl Store {
             service,
             historical_missing: decay_due,
             kind,
-            gate: time,
+            gate,
         })
     }
 
-    pub(super) fn bound_next_observation(
+    pub(super) fn bound_next_observation_from_fact(
         &self,
+        snapshot: &SnapshotFacts,
         config: &Config,
-        id: i64,
+        fact: &PageFact,
         context: &RemoteWorkContext,
-        at: i64,
+        restrictions: Option<&reads::ReadRestrictionCache>,
     ) -> Result<Value> {
-        let Some(op) = self.inspection_operation(id)? else {
-            return Ok(Value::Null);
-        };
-        let Some(key) = op.read_key(id) else {
-            return Ok(Value::Null);
-        };
-        if !op.pollable() {
+        if fact.read_key().is_none() || !fact.pollable() {
             return Ok(Value::Null);
         }
-        let read = self.exact_poll_read(&key)?;
-        let decay = self.reconciliation_decay_at(config, id, context, at)?;
-        let retired = decay.is_some_and(MissingJobDecay::is_retired);
-        let floors = self.poll_floors(config, &op, &read, decay)?;
-        let in_flight = read["in_flight"] == true;
-        let not_before = (!in_flight && !retired && floors.gate > at).then_some(floors.gate);
+        let decay = snapshot.eval_decay(fact, Some((config, context)))?;
+        let retired = decay == Decay::Retired;
+        let floors = self.poll_floors_with_schedule(
+            config,
+            fact,
+            decay,
+            snapshot.schedules[lane_index(fact.kind)],
+            restrictions,
+        )?;
+        let in_flight = fact.read.is_some_and(|r| r.in_flight);
+        let not_before =
+            (!in_flight && !retired && floors.gate > snapshot.at).then_some(floors.gate);
         let floor_kind = if retired && !in_flight {
             Some("missing_job_retired")
         } else {
@@ -492,60 +569,48 @@ impl Store {
         } else {
             "eligible"
         };
-        let mut observation = json!({
-            "owner":op.kind, "purpose":if op.txid.is_some() {"receipt"} else {"job"},
-            "operation_id":id, "binding_revision":op.binding_revision,
-            "not_before":not_before, "floor_kind":floor_kind,
-            "status":obs_status,
-        });
-        let read_status = read["status"]
-            .as_u64()
-            .and_then(|code| u16::try_from(code).ok());
+        let mut observation = json!({"owner":fact.kind,"purpose":if fact.txid.is_some(){"receipt"}else{"job"},
+            "operation_id":fact.id,"binding_revision":fact.binding_revision,
+            "not_before":not_before,"floor_kind":floor_kind,"status":obs_status});
+        let read_status = fact.read.and_then(|r| r.status);
         let provenance = status_preserves_missing_decay(read_status)
-            .then(|| self.reconciliation_provenance(id, op.binding_revision))
-            .transpose()?
-            .flatten()
-            .filter(|p| {
-                p.first_observed_at >= 0
-                    && p.first_observed_at <= at
-                    && p.bound_since
-                        .is_none_or(|since| since >= 0 && since <= p.first_observed_at)
-            });
-        let show_missing_cadence = read_status == Some(404)
+            .then(|| fact.valid_provenance(snapshot.at))
+            .flatten();
+        if read_status == Some(404)
             || (status_preserves_missing_decay(read_status)
-                && provenance.as_ref().is_some_and(|p| p.consecutive_404 >= 2));
-        if show_missing_cadence {
+                && provenance.is_some_and(|p| p.consecutive_404 >= 2))
+        {
             if let Some(code) = read_status {
                 observation["http_status"] = json!(code);
             }
-            let scope = if context.monotone_historical_epoch(op.epoch) && context.admission_open() {
+            let scope = if context.monotone_historical_epoch(fact.epoch) && context.admission_open()
+            {
                 "background"
             } else {
-                match context.nonblocking(&op.state, op.epoch, &op.key) {
+                match context.nonblocking(&fact.state, fact.epoch, &fact.key) {
                     Some(false) => "current",
                     Some(true) => "background",
                     None => "unassessed",
                 }
             };
             observation["scope"] = json!(scope);
-            observation["historical_cadence_qualified"] = json!(decay.is_some());
+            observation["historical_cadence_qualified"] = json!(decay != Decay::Ordinary);
             observation["cadence_seconds"] = json!(match decay {
-                Some(MissingJobDecay::Decayed { cadence, .. }) => Some(cadence),
-                Some(MissingJobDecay::Retired) => Some(0),
-                None => None,
+                Decay::Paced(cadence, _) => Some(cadence),
+                Decay::Retired => Some(0),
+                Decay::Ordinary => None,
             });
             observation["polling_retired"] = json!(retired);
-            observation["binding_age_seconds"] = json!(
-                provenance
-                    .as_ref()
-                    .map(|p| at.saturating_sub(p.bound_since.unwrap_or(p.first_observed_at)))
-            );
+            observation["binding_age_seconds"] = json!(provenance.map(|p| {
+                snapshot
+                    .at
+                    .saturating_sub(p.bound_since.unwrap_or(p.first_observed_at))
+            }));
             observation["consecutive_404"] = json!(provenance.map(|p| p.consecutive_404));
         }
         Ok(observation)
     }
 
-    /// One caller-selected page; stable caller order, no raw remote/work identifiers.
     pub(crate) fn operation_inspection(
         &self,
         config: &Config,
@@ -556,19 +621,21 @@ impl Store {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        // Ensure one consistent read snapshot even if called directly outside a transaction.
         let _own_snapshot = if self.db.is_autocommit() {
             Some(self.db.unchecked_transaction()?)
         } else {
             None
         };
+        let snapshot = SnapshotFacts::load(&self.db, at)?;
         let policy = self.diagnostic_runtime_policy()?;
-        let applied = if let Some(policy) = policy.as_ref() {
-            let (_, stored) = self.diagnostic_journal_identity()?;
-            Self::diagnostic_applied_config(config, &stored, Some(policy))?
-        } else {
-            None
-        };
+        let applied = policy
+            .as_ref()
+            .map(|policy| -> Result<Option<Config>> {
+                let (_, stored) = self.diagnostic_journal_identity()?;
+                Self::diagnostic_applied_config(config, &stored, Some(policy))
+            })
+            .transpose()?
+            .flatten();
         let lane_revisions = policy
             .as_ref()
             .filter(|_| applied.is_some())
@@ -577,144 +644,47 @@ impl Store {
         let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
         let mut contexts: [Option<RemoteWorkContext>; LaneId::COUNT] =
             std::array::from_fn(|_| None);
-        // Preload lane schedules, operations/evidence, and live poll reads for the whole page;
-        // defer read-restriction loading unless at least one row has a remote identifier.
-        let mut schedules = [(0_i64, 0_i64, 0_i64); LaneId::COUNT];
-        for (index, lane) in LaneId::ALL.into_iter().enumerate() {
-            schedules[index] = (
-                self.reconciliation_schedule(&format!("reconciliation:{}", lane.as_str()))?
-                    .0,
-                self.reconciliation_schedule(&format!("reconciliation:fair:{}", lane.as_str()))?
-                    .0,
-                self.reconciliation_schedule(&format!("reconciliation:missing:{}", lane.as_str()))?
-                    .0,
-            );
-        }
         let ids_json = serde_json::to_string(ids)?;
-        let mut ops_by_id: std::collections::HashMap<
-            i64,
-            (InspectionOperation, Option<String>, Option<String>),
-        > = std::collections::HashMap::with_capacity(ids.len());
+        let mut ops_by_id: std::collections::HashMap<i64, (PageFact, Option<String>)> =
+            std::collections::HashMap::with_capacity(ids.len());
         {
             let strict_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
             let mut stmt = self.db.prepare(&format!(
                 "SELECT o.id,o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
-                 {strict_epoch},
-                 o.created_at,o.updated_at,
-                 CASE WHEN e.policy IS NOT NULL AND json_valid(e.policy)
-                       AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END)='object'
-                       AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.reconciliation')='object'
-                      THEN json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.reconciliation') END,
-                 e.evidence
-                 FROM json_each(?1) j
-                 JOIN operations o ON o.id=j.value
-                 LEFT JOIN operation_evidence e ON e.operation_id=o.id"
+                 {strict_epoch},o.created_at,o.updated_at,{SQL_RECONCILIATION_PROVENANCE_EXPR},
+                 {SQL_PAGE_FACT_READ_COLUMNS},e.evidence
+                 FROM json_each(?1) j JOIN operations o ON o.id=j.value
+                 LEFT JOIN operation_evidence e ON e.operation_id=o.id {SQL_READ_STATE_JOIN}"
             ))?;
             let mut rows = stmt.query([&ids_json])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
-                let kind = r.get_ref(1)?.as_str()?;
-                let kind = LaneId::ALL
-                    .into_iter()
-                    .find(|lane| lane.as_str() == kind)
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
-                let op = InspectionOperation {
-                    kind,
-                    key: r.get(2)?,
-                    state: r.get(3)?,
-                    job_id: r.get(4)?,
-                    txid: r.get(5)?,
-                    next_at: r.get(6)?,
-                    binding_revision: r.get(7)?,
-                    epoch: r.get(8)?,
-                    created_at: r.get(9)?,
-                    updated_at: r.get(10)?,
-                };
-                ops_by_id.insert(id, (op, r.get(11)?, r.get(12)?));
+                ops_by_id.insert(id, (PageFact::from_row_with_id(id, r, 1)?, r.get(23)?));
             }
         }
-        let mut reads_by_key: std::collections::HashMap<(i64, i64, String, String, String), Value> =
-            std::collections::HashMap::new();
-        {
-            let mut stmt = self.db.prepare(
-                "SELECT r.operation_id,r.binding_revision,r.owner,r.purpose,r.resource,
-                 r.started_at,r.finished_at,r.status,r.last_success_at,r.in_flight,
-                 r.local_next_at,r.server_not_before,r.retained_conservative_floor,r.failures
-                 FROM json_each(?1) j
-                 JOIN read_state r ON r.operation_id=j.value AND r.retired=0
-                 WHERE r.purpose IN ('job','receipt')",
-            )?;
-            let mut rows = stmt.query([&ids_json])?;
-            while let Some(r) = rows.next()? {
-                let op_id: i64 = r.get(0)?;
-                let rev: i64 = r.get(1)?;
-                let owner: String = r.get(2)?;
-                let purpose: String = r.get(3)?;
-                let resource: String = r.get(4)?;
-                reads_by_key.insert(
-                    (op_id, rev, owner, purpose, resource),
-                    json!({
-                        "started_at":r.get::<_,Option<i64>>(5)?,
-                        "checked_at":r.get::<_,Option<i64>>(6)?,
-                        "status":r.get::<_,Option<u16>>(7)?,
-                        "usable_at":r.get::<_,Option<i64>>(8)?,
-                        "in_flight":r.get::<_,bool>(9)?,
-                        "local":r.get::<_,i64>(10)?,
-                        "server":r.get::<_,i64>(11)?,
-                        "retained":r.get::<_,i64>(12)?,
-                        "failures":r.get::<_,u32>(13)?,
-                    }),
-                );
-            }
-        }
-        let mut restriction_targets: Vec<String> = Vec::new();
-        for (op, _, _) in ops_by_id.values() {
-            if let Some(job_id) = op.job_id.as_deref()
-                && let Ok(key) = reads::ReadRestrictionCache::target_key(Endpoint::Job, job_id)
-            {
-                restriction_targets.push(key);
-            }
-            if let Some(txid) = op.txid.as_deref()
-                && let Ok(key) = reads::ReadRestrictionCache::target_key(Endpoint::Receipt, txid)
-            {
-                restriction_targets.push(key);
-            }
-        }
-        let restrictions = if !restriction_targets.is_empty() {
-            restriction_targets.sort();
-            restriction_targets.dedup();
-            Some(reads::ReadRestrictionCache::load_for_targets(
-                &self.db,
-                config,
-                &restriction_targets,
-            )?)
-        } else {
-            None
-        };
+        let restrictions =
+            load_page_restrictions(&self.db, config, ops_by_id.values().map(|(f, _)| f))?;
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {
-            let Some((op, raw_provenance, diagnostic)) = ops_by_id.get(id) else {
+            let Some((fact, diagnostic)) = ops_by_id.get(id) else {
                 continue;
             };
-            let index = LaneId::ALL
-                .iter()
-                .position(|lane| *lane == op.kind)
-                .expect("known lane");
+            let index = lane_index(fact.kind);
             if contexts[index].is_none()
                 && let Some(lane_revisions) = lane_revisions
             {
                 let mut context = self.remote_observation_context_with_revision(
                     config,
-                    op.kind,
+                    fact.kind,
                     at,
                     true,
-                    lane_revisions[op.kind.as_str()].as_str(),
+                    lane_revisions[fact.kind.as_str()].as_str(),
                 )?;
-                let policy = config.participation(op.kind);
+                let policy = config.participation(fact.kind);
                 let mut totals = if policy.mode == ParticipationMode::ParticipationFirst
                     && policy.max_unresolved_operations == CountLimit::Unbounded
                 {
-                    Self::uncertainty_accounting(&self.db, config, op.kind, None, None, false)?
+                    Self::uncertainty_accounting(&self.db, config, fact.kind, None, None, false)?
                 } else {
                     if finite_totals.is_none() {
                         finite_totals = Some(accounting::reconciliation_totals(&self.db, config)?);
@@ -723,7 +693,7 @@ impl Store {
                 };
                 let open = self.fresh_lane_admission_open(
                     config,
-                    op.kind,
+                    fact.kind,
                     context.epoch(),
                     at,
                     &mut totals,
@@ -732,102 +702,54 @@ impl Store {
                 contexts[index] = Some(context);
             }
             let context = contexts[index].as_ref();
-            let epoch = op.epoch;
-            let historical =
-                context.is_some_and(|context| context.historical(epoch, &op.key, op.updated_at));
-            let scope = if historical {
-                "historical"
-            } else if context
-                .and_then(|context| context.nonblocking(&op.state, epoch, &op.key))
-                .is_some()
-            {
-                "current"
-            } else {
-                "not_assessed"
-            };
-            let provenance = raw_provenance
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<ReconciliationProvenance>(raw).ok())
-                .filter(|p| {
-                    p.binding_revision == op.binding_revision
-                        && p.consecutive_404 <= 2
-                        && p.first_observed_at >= 0
-                        && p.first_observed_at <= at
-                        && p.bound_since
-                            .is_none_or(|since| since >= 0 && since <= p.first_observed_at)
-                });
+            let scope =
+                if context.is_some_and(|c| c.historical(fact.epoch, &fact.key, fact.updated_at)) {
+                    "historical"
+                } else if context
+                    .and_then(|c| c.nonblocking(&fact.state, fact.epoch, &fact.key))
+                    .is_some()
+                {
+                    "current"
+                } else {
+                    "not_assessed"
+                };
+            let provenance = fact.valid_provenance(at);
             let since = provenance
-                .as_ref()
                 .map(|p| p.bound_since.unwrap_or(p.first_observed_at))
                 .filter(|since| *since >= 0 && *since <= at);
             let age_source = if since.is_none() {
                 "unknown"
-            } else if provenance.as_ref().is_some_and(|p| p.bound_since.is_some()) {
+            } else if provenance.is_some_and(|p| p.bound_since.is_some()) {
                 "committed_binding"
             } else {
                 "first_observed_binding"
             };
-            let created = op.created_at;
-            let key = op.read_key(*id);
-            let read = match &key {
-                Some(ReadKey::Operation {
-                    operation_id,
-                    binding_revision,
-                    phase,
-                }) => {
-                    let purpose = if *phase == reads::ReadPhase::Receipt {
-                        "receipt"
-                    } else {
-                        "job"
-                    };
-                    let resource = format!("{operation_id}:{binding_revision}");
-                    reads_by_key
-                        .get(&(
-                            *operation_id,
-                            *binding_revision,
-                            op.kind.as_str().to_owned(),
-                            purpose.to_owned(),
-                            resource,
-                        ))
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                }
-                _ => Value::Null,
+            let key = fact.read_key();
+            let parsed_state = OperationState::parse(&fact.state);
+            let decay = match context {
+                Some(context) => snapshot.eval_decay(fact, Some((config, context)))?,
+                None => Decay::Ordinary,
             };
-            let parsed_state = OperationState::parse(&op.state);
-            let decay = if parsed_state.is_some_and(OperationState::is_decay_candidate)
-                && op.job_id.is_some()
-                && op.txid.is_none()
-            {
-                context
-                    .map(|context| self.reconciliation_decay_at(config, *id, context, at))
-                    .transpose()?
-                    .flatten()
-            } else {
-                None
-            };
-            let retired = decay.is_some_and(MissingJobDecay::is_retired);
+            let retired = decay == Decay::Retired;
             let poll = self.poll_floors_with_schedule(
                 config,
-                op,
-                &read,
+                fact,
                 decay,
-                schedules[index],
+                snapshot.schedules[index],
                 restrictions.as_ref(),
             )?;
-            let floors = poll.projection();
-            let next = (key.is_some() && op.pollable() && !retired).then_some(poll.gate);
+            let read_status = fact.read.and_then(|r| r.status);
             let reason = if parsed_state.is_some_and(OperationState::is_terminal) {
                 "terminal_evidence"
             } else if parsed_state == Some(OperationState::ModelUnknown) {
                 "model_uncertain"
             } else if key.is_none() {
                 "no_safe_binding"
-            } else if op.txid.is_some() {
+            } else if fact.txid.is_some() {
                 "receipt_pending"
-            } else if read["status"] == 404 {
+            } else if read_status == Some(404) {
                 "job_missing"
-            } else if read["status"] == 202 {
+            } else if read_status == Some(202) {
                 "job_pending"
             } else {
                 "not_assessed"
@@ -836,7 +758,7 @@ impl Store {
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                 .and_then(|d| {
-                    (op.kind == LaneId::Mine
+                    (fact.kind == LaneId::Mine
                         && matches!(d["stage"].as_str(), Some("submit" | "bound_job"))
                         && d["route"] == "mine"
                         && d["status"] == 200
@@ -849,52 +771,145 @@ impl Store {
                     || json!({"status":"not_recorded"}),
                     |count| json!({"status":"recorded","ok":true,"attested":count}),
                 );
+            let read_usable_at = fact.read.and_then(|r| r.usable_at);
             let last_actual_check_at = provenance
-                .as_ref()
                 .and_then(|p| p.last_result_at)
-                .map_or_else(|| read["checked_at"].clone(), Value::from);
+                .or_else(|| fact.read.and_then(|r| r.finished_at));
             let last_status = provenance
-                .as_ref()
                 .filter(|p| p.last_result_at.is_some())
-                .map_or_else(|| read["status"].clone(), |p| json!(p.last_status));
-            let last_check_source = if last_actual_check_at.is_null() || last_status.is_null() {
+                .map_or(read_status, |p| p.last_status);
+            let last_check_source = if last_actual_check_at.is_none() || last_status.is_none() {
                 "not_recorded"
+            } else if matches!(
+                key,
+                Some(ReadKey::Operation {
+                    phase: reads::ReadPhase::Receipt,
+                    ..
+                })
+            ) {
+                "bound_receipt"
+            } else if key.is_some() {
+                "bound_job"
             } else {
-                match &key {
-                    Some(ReadKey::Operation {
-                        phase: reads::ReadPhase::Job,
-                        ..
-                    }) => "bound_job",
-                    Some(ReadKey::Operation {
-                        phase: reads::ReadPhase::Receipt,
-                        ..
-                    }) => "bound_receipt",
-                    _ => "not_recorded",
-                }
+                "not_recorded"
             };
-            result.push(OperationInspection { operation_id:*id, mining, reconciliation: json!({
-                "scope":scope,"operation_age_seconds":(created >= 0 && created <= at).then(||at.saturating_sub(created)),
-                "job_bound":op.job_id.is_some(),"transaction_bound":op.txid.is_some(),"binding_age_source":age_source,
-                "binding_age_seconds":since.map(|since|at.saturating_sub(since)),
-                "last_actual_check_at":last_actual_check_at,"last_status":last_status,
-                "last_check_source":last_check_source,
-                "last_usable_evidence_at":read["usable_at"],"missing_streak":provenance.as_ref().map(|p|p.consecutive_404),
-                "in_flight":read["in_flight"].as_bool().unwrap_or(false),"next_eligible_at":next,"floors":floors,
-                "cadence_reason":match decay {
-                    Some(MissingJobDecay::Retired) => "missing_job_retired",
-                    Some(MissingJobDecay::Decayed { .. }) => "historical_missing_binding",
-                    None => "ordinary_reconciliation",
-                },
-                "cadence_seconds":match decay {
-                    Some(MissingJobDecay::Decayed { cadence, .. }) => Some(cadence),
-                    Some(MissingJobDecay::Retired) => Some(0),
-                    None => None,
-                },"service_time":"not_promised_bounded_page",
-                "reason":reason,"evidence_missing":read["usable_at"].is_null(),
-                "safe_next_action":if reason=="terminal_evidence"{"none"}else if reason=="model_uncertain"{"recover_model"}else if retired{"inspect_authoritative_recovery"}else if key.is_some(){"await_authoritative_read"}else{"inspect_authoritative_recovery"},
-                "replay_authorized":false
-            }) });
+            result.push(OperationInspection {
+                operation_id: *id,
+                mining,
+                reconciliation: json!({
+                    "scope":scope,"operation_age_seconds":(fact.created_at >= 0 && fact.created_at <= at).then(||at.saturating_sub(fact.created_at)),
+                    "job_bound":fact.job_id.is_some(),"transaction_bound":fact.txid.is_some(),"binding_age_source":age_source,
+                    "binding_age_seconds":since.map(|since|at.saturating_sub(since)),
+                    "last_actual_check_at":last_actual_check_at,"last_status":last_status,
+                    "last_check_source":last_check_source,"last_usable_evidence_at":read_usable_at,
+                    "missing_streak":provenance.map(|p|p.consecutive_404),
+                    "in_flight":fact.read.is_some_and(|r|r.in_flight),
+                    "next_eligible_at":(key.is_some() && fact.pollable() && !retired).then_some(poll.gate),
+                    "floors":poll.projection(),
+                    "cadence_reason":match decay { Decay::Retired => "missing_job_retired", Decay::Paced(..) => "historical_missing_binding", Decay::Ordinary => "ordinary_reconciliation" },
+                    "cadence_seconds":match decay { Decay::Paced(cadence, _) => Some(cadence), Decay::Retired => Some(0), Decay::Ordinary => None },
+                    "service_time":"not_promised_bounded_page","reason":reason,"evidence_missing":read_usable_at.is_none(),
+                    "safe_next_action":if reason=="terminal_evidence"{"none"}else if reason=="model_uncertain"{"recover_model"}else if retired{"inspect_authoritative_recovery"}else if key.is_some(){"await_authoritative_read"}else{"inspect_authoritative_recovery"},
+                    "replay_authorized":false
+                }),
+            });
         }
         Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn bound_next_observation(
+        &self,
+        config: &Config,
+        id: i64,
+        context: &RemoteWorkContext,
+        at: i64,
+    ) -> Result<Value> {
+        let Some(fact) = self.load_page_fact_by_id(id)? else {
+            return Ok(Value::Null);
+        };
+        self.bound_next_observation_from_fact(
+            &SnapshotFacts::load(&self.db, at)?,
+            config,
+            &fact,
+            context,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn reconciliation_decay_at(
+        &self,
+        config: &Config,
+        id: i64,
+        context: &RemoteWorkContext,
+        at: i64,
+    ) -> Result<Option<TestDecay>> {
+        let Some(fact) = self.load_page_fact_by_id(id)? else {
+            return Ok(None);
+        };
+        Ok(TestDecay::from_decay(
+            SnapshotFacts::load(&self.db, at)?.eval_decay(&fact, Some((config, context)))?,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn reconciliation_decay_relevant_at(
+        &self,
+        config: &Config,
+        id: i64,
+        context: &RemoteWorkContext,
+        at: i64,
+    ) -> Result<bool> {
+        let Some(fact) = self.load_page_fact_by_id(id)? else {
+            return Ok(false);
+        };
+        Ok(
+            SnapshotFacts::load(&self.db, at)?.eval_decay(&fact, Some((config, context)))?
+                != Decay::Ordinary,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn reconciliation_decay_binding_at(
+        &self,
+        id: i64,
+        at: i64,
+    ) -> Result<Option<TestDecay>> {
+        let Some(fact) = self.load_page_fact_by_id(id)? else {
+            return Ok(None);
+        };
+        Ok(TestDecay::from_decay(
+            SnapshotFacts::load(&self.db, at)?.eval_decay(&fact, None)?,
+        ))
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TestDecay(pub(super) Decay);
+
+#[cfg(test)]
+impl TestDecay {
+    fn from_decay(d: Decay) -> Option<Self> {
+        match d {
+            Decay::Ordinary => None,
+            other => Some(Self(other)),
+        }
+    }
+    pub(super) const fn due_at(self) -> Option<i64> {
+        match self.0 {
+            Decay::Paced(_, due_at) => Some(due_at),
+            _ => None,
+        }
+    }
+    pub(super) const fn cadence(self) -> Option<i64> {
+        match self.0 {
+            Decay::Paced(cadence, _) => Some(cadence),
+            _ => None,
+        }
+    }
+    pub(super) const fn is_retired(self) -> bool {
+        matches!(self.0, Decay::Retired)
     }
 }

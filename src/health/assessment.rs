@@ -237,14 +237,18 @@ fn from_intervention<'a>(work: &'a Value, admission: &str) -> Step<'a> {
             ..Step::unknown(reason)
         };
     }
-    let scheduled = status == Some("automatic_recovery")
+    let scheduled = (status == Some("automatic_recovery")
         && ((matches!(target, Target::Submission)
             && finding["next_at"].as_i64().is_some()
             && action == "await_retry_eligibility")
             || (matches!(target, Target::Reconciliation)
                 && finding["next_observation"]["operation_id"]
                     .as_i64()
-                    .is_some()));
+                    .is_some())))
+        || (matches!(status, Some("automatic_recovery" | "none_required"))
+            && matches!(target, Target::Submission)
+            && action == "await_effect"
+            && reason == "effect_in_flight");
     if matches!(admission, "fenced" | "unknown") && !scheduled {
         // Observing or preparing through a write fence is not an unattended submit path.
         return Step {
@@ -292,8 +296,6 @@ fn from_intervention<'a>(work: &'a Value, admission: &str) -> Step<'a> {
     }
 }
 
-/// Attach to all three public views after local checks, before presentation.
-/// The v1 operation and exit facts remain in their original fields.
 pub(super) fn attach(report: &mut Value, status: &Value) {
     let process = &status["process_observation"];
     let observed = &report["intervention"]["controller"];
@@ -308,8 +310,12 @@ pub(super) fn attach(report: &mut Value, status: &Value) {
         (Some("observed_match"), _) => "running",
         _ => "unknown",
     };
-    let continuous =
-        process_state == "running" && run_mode == "continuous" && observed["ready"] == true;
+    let continuous = process["state"] == "observed_match"
+        && process_state == "running"
+        && run_mode == "continuous"
+        && matches!(owner, "managed" | "foreground")
+        && observed["ready"] == true
+        && observed["evidence_fresh"] == true;
     report["intervention"]["controller"]["owner"] = json!(owner);
     report["intervention"]["controller"]["run_mode"] = json!(run_mode);
     report["intervention"]["controller"]["state"] = json!(process_state);
@@ -496,12 +502,29 @@ pub(super) fn attach(report: &mut Value, status: &Value) {
     qualify_unattended(report);
 }
 
-pub(super) fn qualify_unattended(report: &mut Value) {
+pub(super) fn controller_continuous(report: &Value) -> bool {
+    let process = &report["process_observation"];
     let controller = &report["intervention"]["controller"];
+    process["state"] == "observed_match"
+        && controller["state"] == "running"
+        && controller["run_mode"] == "continuous"
+        && matches!(controller["owner"].as_str(), Some("managed" | "foreground"))
+        && controller["ready"] == true
+        && controller["evidence_fresh"] == true
+}
+
+pub(super) fn managed_controller_ready(report: &Value) -> bool {
+    let process = &report["process_observation"];
+    let controller = &report["intervention"]["controller"];
+    controller_continuous(report)
+        && process["owner"] == "managed"
+        && process["run_mode"] == "continuous"
+        && controller["owner"] == "managed"
+}
+
+pub(super) fn qualify_unattended(report: &mut Value) {
     if report["intervention"]["unattended"] == true
-        && (controller["state"] != "running"
-            || controller["run_mode"] != "continuous"
-            || controller["ready"] != true
+        && (!controller_continuous(report)
             || LANES.iter().any(|lane| {
                 let work = &report["work"][*lane];
                 work["continuation"]["state"] == "unknown"

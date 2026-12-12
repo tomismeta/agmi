@@ -244,9 +244,13 @@ impl HostContext {
         if !self.permit_current()? {
             return Ok(());
         }
-        let Some(dispatch_sequence) =
-            self.store
-                .admit_effect(&self.config, &account_gate, &gates, &candidates, selected)?
+        let Some((dispatch_sequence, dispatch)) = self.store.admit_effect_dispatch(
+            &self.config,
+            &account_gate,
+            &gates,
+            &candidates,
+            selected,
+        )?
         else {
             return Ok(());
         };
@@ -264,13 +268,16 @@ impl HostContext {
             .position(|gate| gate.lane_id() == selected_lane)
             .context("selected lane gate missing")?;
         let lane_gate = gates.remove(gate_index);
-        // Unselected gates never survive into an HTTP wait or even its first poll.
         drop(gates);
         self.permit = None;
         if let Some(plan) = self.once.as_mut() {
             plan.lane_mut(selected_lane).effect = false;
         }
         self.store.continuity()?;
+        anyhow::ensure!(
+            crate::decision::reconciliation::send(&dispatch),
+            "dispatch send fence closed"
+        );
         let (sender, completion) = oneshot::channel();
         let wake = Arc::clone(&self.wake);
         let task = tokio::spawn(async move {

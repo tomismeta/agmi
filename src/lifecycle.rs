@@ -160,7 +160,7 @@ pub(crate) fn acquire_update_drain_fence(state_dir: &Path) -> Result<Option<Upda
             .open(&path)?;
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.nlink() == 1,
+            meta.is_file() && meta.uid() == crate::os::account::euid() && meta.nlink() == 1,
             "update drain lock is not a private account-owned regular file"
         );
         file
@@ -296,30 +296,11 @@ fn prompt_credential() -> Result<crate::fs_util::ScrubBytes> {
 
 #[cfg(unix)]
 fn hidden_line(prompt: &str) -> Result<crate::fs_util::ScrubBytes> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
     extern "C" fn interrupted(_: libc::c_int) {
         INTERRUPTED.store(true, Ordering::Relaxed);
-    }
-    struct Terminal {
-        file: fs::File,
-        original: libc::termios,
-        signals: Vec<(libc::c_int, libc::sigaction)>,
-    }
-    impl Drop for Terminal {
-        fn drop(&mut self) {
-            unsafe {
-                libc::tcsetattr(self.file.as_raw_fd(), libc::TCSAFLUSH, &self.original);
-            }
-            for (signal, action) in &self.signals {
-                unsafe {
-                    libc::sigaction(*signal, action, std::ptr::null_mut());
-                }
-            }
-            let _ = self.file.write_all(b"\n");
-        }
     }
     let file = fs::OpenOptions::new()
         .read(true)
@@ -327,48 +308,22 @@ fn hidden_line(prompt: &str) -> Result<crate::fs_util::ScrubBytes> {
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open("/dev/tty")
         .context("hidden input requires a controlling terminal; use --key-stdin for automation")?;
-    let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
-    ensure!(
-        unsafe { libc::tcgetattr(file.as_raw_fd(), &mut original) } == 0,
-        "cannot inspect terminal settings"
-    );
-    ensure!(
-        file.as_raw_fd() >= 0 && (file.as_raw_fd() as usize) < libc::FD_SETSIZE,
-        "credential terminal descriptor exceeds the portable select limit"
-    );
-    let mut terminal = Terminal {
-        file,
-        original,
-        signals: Vec::new(),
-    };
     INTERRUPTED.store(false, Ordering::Relaxed);
-    for signal in [
-        libc::SIGINT,
-        libc::SIGTERM,
-        libc::SIGHUP,
-        libc::SIGQUIT,
-        libc::SIGTSTP,
-    ] {
-        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
-        let mut previous = unsafe { std::mem::zeroed::<libc::sigaction>() };
-        action.sa_sigaction = interrupted as *const () as usize;
-        unsafe {
-            libc::sigemptyset(&mut action.sa_mask);
-        }
-        ensure!(
-            unsafe { libc::sigaction(signal, &action, &mut previous) } == 0,
-            "cannot protect hidden terminal input"
-        );
-        terminal.signals.push((signal, previous));
-    }
-    let mut hidden = original;
-    hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
-    ensure!(
-        unsafe { libc::tcsetattr(terminal.file.as_raw_fd(), libc::TCSAFLUSH, &hidden) } == 0,
-        "cannot disable credential echo"
-    );
-    terminal.file.write_all(prompt.as_bytes())?;
-    terminal.file.flush()?;
+    let _signals = crate::os::terminal::SignalGuard::install(
+        &[
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGTSTP,
+        ],
+        interrupted,
+    )
+    .context("cannot protect hidden terminal input")?;
+    let mut terminal = crate::os::terminal::NoEchoGuard::disable_echo(file)
+        .context("cannot disable credential echo")?;
+    terminal.file_mut().write_all(prompt.as_bytes())?;
+    terminal.file_mut().flush()?;
     let mut bytes = crate::fs_util::ScrubBytes::with_capacity(4097);
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) {
@@ -378,38 +333,14 @@ fn hidden_line(prompt: &str) -> Result<crate::fs_util::ScrubBytes> {
             }
             .into());
         }
-        // macOS can reject polling the /dev/tty alias even while its underlying
-        // controlling terminal is connected. select supports this descriptor on
-        // both supported Unix platforms and still bounds signal-flag latency.
-        let mut readable = unsafe { std::mem::zeroed::<libc::fd_set>() };
-        unsafe {
-            libc::FD_ZERO(&mut readable);
-            libc::FD_SET(terminal.file.as_raw_fd(), &mut readable);
-        }
-        let mut timeout = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 100_000,
-        };
-        let ready = unsafe {
-            libc::select(
-                terminal.file.as_raw_fd() + 1,
-                &mut readable,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut timeout,
-            )
-        };
-        if ready == 0 {
-            continue;
-        }
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            anyhow::bail!("cannot read hidden credential");
+        match terminal.wait_readable(std::time::Duration::from_millis(100)) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => anyhow::bail!("cannot read hidden credential"),
         }
         let mut byte = [0];
-        let count = match terminal.file.read(&mut byte) {
+        let count = match terminal.file_mut().read(&mut byte) {
             Ok(count) => count,
             Err(error)
                 if matches!(
@@ -1597,9 +1528,7 @@ mod repair_tests {
     fn update_drain_active_rejects_fifo_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join(UPDATE_DRAIN_LOCK);
-        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-        assert_eq!(rc, 0, "mkfifo failed");
+        crate::os::files::mkfifo(&fifo, 0o600).expect("mkfifo failed");
         let start = std::time::Instant::now();
         assert!(
             update_drain_active(dir.path()),

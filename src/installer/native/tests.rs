@@ -2055,7 +2055,7 @@ fn dbus_auto_detect_verifies_uid_mode_symlinks_and_socket() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    let euid = unsafe { libc::geteuid() };
+    let euid = crate::os::account::euid();
     if euid == 0 {
         // Root must always be refused regardless of directory contents.
         let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-dbus-root")?;
@@ -2063,8 +2063,13 @@ fn dbus_auto_detect_verifies_uid_mode_symlinks_and_socket() -> Result<()> {
         return Ok(());
     }
 
-    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-dbus-test")?;
-    let base = temp.path.join("run-user");
+    let tmp_root = if std::env::temp_dir().as_os_str().len() > 32 {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let temp = OwnedPath::directory(&tmp_root, "agmi-dbus")?;
+    let base = temp.path.join("ru");
     fs::create_dir_all(&base)?;
 
     // Root euid=0 is always refused.
@@ -3192,4 +3197,167 @@ fn finish_cancelled_preconversion_accepts_retained_format4_source() -> Result<()
     assert!(update_state::read(&inst.root)?.is_none());
     assert_eq!(fs::read_link(inst.root.join("current"))?, Path::new(&f4_id));
     Ok(())
+}
+
+#[test]
+fn service_start_and_restart_verify_controller_and_timer_independently_and_preserve_partial_state()
+-> Result<()> {
+    let _serial = TEST_SERIAL.lock().unwrap();
+    let temporary = OwnedPath::directory(&std::env::temp_dir(), "agmi-service-indep")?;
+    let home = temporary.path.join("home");
+    fs::create_dir_all(&home)?;
+    let mut inst = Installation::new(home.clone())?;
+    let id = format!("r-{}", "c".repeat(64));
+    let rel_dir = inst.root.join(&id);
+    fs::create_dir_all(&rel_dir)?;
+    fs::create_dir_all(&inst.bin)?;
+    fs::create_dir_all(&inst.units)?;
+    for (unit, _, _) in UNITS {
+        fs::write(
+            rel_dir.join(unit),
+            format!("[Unit]\nDescription=agmi [release={id}]\n"),
+        )?;
+    }
+    symlink(Path::new(&id), inst.root.join("current"))?;
+    for (unit, _, _) in UNITS {
+        symlink(inst.root.join("current").join(unit), inst.units.join(unit))?;
+    }
+    let state_file = temporary.path.join("unit-states");
+    let fake_ctl = temporary.path.join("systemctl");
+    let mut owner = OwnedPath::directory(&temporary.path, "scripts")?;
+    let script = format!(
+        "#!/bin/sh\n\
+        [ \"$1\" = --user ] || exit 99\n\
+        shift\n\
+        cmd=\"$1\"; shift\n\
+        state_of() {{ awk -v u=\"$1\" '$1==u {{print $2}}' {}; }}\n\
+        case \"$cmd\" in\n\
+          start|restart) exit 0 ;;\n\
+          is-active)\n\
+            [ \"$1\" = --quiet ] && shift\n\
+            any_active=1\n\
+            for u in \"$@\"; do\n\
+              if [ \"$(state_of \"$u\")\" = active ]; then any_active=0; fi\n\
+            done\n\
+            exit \"$any_active\" ;;\n\
+          show)\n\
+            unit=\"$1\"; shift\n\
+            act=\"$(state_of \"$unit\")\"\n\
+            [ -n \"$act\" ] || act=inactive\n\
+            sub=dead; [ \"$act\" = active ] && sub=running\n\
+            if [ \"$2\" = --value ]; then\n\
+              case \"$1\" in\n\
+                --property=FragmentPath) printf '%s\\n' \"{}/$unit\" ;;\n\
+                --property=Description) printf 'agmi [release={id}]\\n' ;;\n\
+                --property=DropInPaths) printf '\\n' ;;\n\
+                --property=TimeoutStopUSec) printf 'infinity\\n' ;;\n\
+                --property=LoadState) printf 'loaded\\n' ;;\n\
+                --property=ActiveState) printf '%s\\n' \"$act\" ;;\n\
+                *) printf '\\n' ;;\n\
+              esac\n\
+            else\n\
+              printf 'LoadState=loaded\\nActiveState=%s\\nSubState=%s\\nUnitFileState=enabled\\nMainPID=0\\nDescription=agmi [release={id}]\\n' \"$act\" \"$sub\"\n\
+            fi ;;\n\
+          *) exit 96 ;;\n\
+        esac\n",
+        quoted(&state_file),
+        inst.units.display(),
+    );
+    write_owned_file(&mut owner, &fake_ctl, script.as_bytes(), 0o700)?;
+    inst.systemctl = fake_ctl;
+
+    for action in ["start", "restart"] {
+        fs::write(
+            &state_file,
+            "agmi.service active\nagmi-health.timer inactive\n",
+        )?;
+        assert!(inst.service(action, Some(Path::new(&id))).is_err());
+        assert_eq!(inst.manager["controller"]["active"], "active");
+        assert_eq!(inst.manager["health_timer"]["active"], "inactive");
+        assert_eq!(inst.manager["installed_release"], id);
+        assert_ne!(inst.service, "command_completed");
+
+        fs::write(
+            &state_file,
+            "agmi.service failed\nagmi-health.timer active\n",
+        )?;
+        assert!(inst.service(action, Some(Path::new(&id))).is_err());
+        assert_eq!(inst.manager["controller"]["active"], "failed");
+        assert_eq!(inst.manager["health_timer"]["active"], "active");
+        assert_ne!(inst.service, "command_completed");
+
+        fs::write(
+            &state_file,
+            "agmi.service active\nagmi-health.timer active\n",
+        )?;
+        inst.service(action, Some(Path::new(&id)))?;
+        assert_eq!(inst.service, "command_completed");
+        assert_eq!(inst.manager["controller"]["active"], "active");
+        assert_eq!(inst.manager["health_timer"]["active"], "active");
+    }
+    Ok(())
+}
+
+#[test]
+fn completed_migration_evidence_requires_affirmative_current_facts() {
+    let id = format!("r-{}", "a".repeat(64));
+    let tok = json!(format!("agmi.atomic-migration.v1:{}", "b".repeat(64)));
+    let current_insp = crate::store::migration::UpgradeInspection {
+        kind: UpgradeKind::Compatible,
+        source_sha256: "0".repeat(64),
+        state_dir: PathBuf::from("/tmp/state"),
+        journal_format: Some(CURRENT_JOURNAL_FORMAT),
+        paused: Some(true),
+        generation: Some(2),
+        database_id: Some("1".repeat(32)),
+        dispatch_sequence: Some(0),
+        pending: None,
+    };
+    let verified = completed_migration_evidence(
+        &id,
+        tok.clone(),
+        Some(false),
+        &current_insp,
+        Some(&json!({
+            "phase": "complete",
+            "pending": false,
+            "target_journal_format": CURRENT_JOURNAL_FORMAT,
+            "further_migration_required": false,
+            "recovery_prerequisite": null
+        })),
+    );
+    assert_eq!(verified["phase"], "complete");
+    assert_eq!(verified["pending"], false);
+    assert_eq!(verified["target_journal_format"], CURRENT_JOURNAL_FORMAT);
+    assert_eq!(verified["further_migration_required"], false);
+    assert_eq!(verified.get("recovery_prerequisite"), Some(&Value::Null));
+
+    let older = completed_migration_evidence(
+        &id,
+        tok.clone(),
+        Some(false),
+        &current_insp,
+        Some(&json!({
+            "phase": "complete",
+            "pending": false,
+            "target_journal_format": 4,
+            "further_migration_required": true,
+            "recovery_prerequisite": "authority_adoption"
+        })),
+    );
+    assert_eq!(older["target_journal_format"], 4);
+    assert_eq!(older["further_migration_required"], true);
+    assert_eq!(older["recovery_prerequisite"], "authority_adoption");
+
+    let foreign = completed_migration_evidence(
+        &id,
+        tok,
+        Some(false),
+        &current_insp,
+        Some(&json!({"phase": "complete"})),
+    );
+    assert!(foreign.get("target_journal_format").is_none());
+    assert!(foreign.get("further_migration_required").is_none());
+    assert!(foreign.get("recovery_prerequisite").is_none());
+    assert!(foreign.get("pending").is_none());
 }

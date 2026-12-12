@@ -135,53 +135,30 @@ pub(crate) fn read_bounded_regular_checked(
     }
     #[cfg(unix)]
     let file = {
-        use std::ffi::CString;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::MetadataExt;
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let name = path.file_name().ok_or(RegularReadError::UnsafeFile)?;
-        let parent_c = CString::new(parent.as_os_str().as_bytes())
-            .map_err(|_| RegularReadError::UnsafeFile)?;
-        let name_c = CString::new(name.as_bytes()).map_err(|_| RegularReadError::UnsafeFile)?;
-
-        let dir_fd = unsafe {
-            libc::open(
-                parent_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if dir_fd < 0 {
-            return Err(map_open_error(io::Error::last_os_error()));
-        }
-        let dir_file = unsafe { File::from_raw_fd(dir_fd) };
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)
+            .map_err(map_open_error)?;
         let dir_meta = dir_file.metadata().map_err(|_| RegularReadError::Io)?;
         let dir_id = (dir_meta.dev(), dir_meta.ino());
-        if dir_fd_is_reserved_system_namespace(dir_fd, name) {
+        if dir_fd_is_reserved_system_namespace(dir_file.as_fd(), name) {
             return Err(RegularReadError::ReservedTarget);
         }
         if let Some(state_id) = reserved_state_identity(reserved.state_dir)
-            && dir_fd_is_inside_state(dir_fd, dir_id, state_id).unwrap_or(true)
+            && dir_fd_is_inside_state(dir_file.as_fd(), dir_id, state_id).unwrap_or(true)
         {
             return Err(RegularReadError::ReservedTarget);
         }
-
-        let fd = unsafe {
-            libc::openat(
-                dir_fd,
-                name_c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        drop(dir_file);
-        if fd < 0 {
-            return Err(map_open_error(io::Error::last_os_error()));
-        }
-        unsafe { File::from_raw_fd(fd) }
+        crate::os::files::openat_nofollow_rdonly(&dir_file, name, true).map_err(map_open_error)?
     };
     #[cfg(not(unix))]
     let file = {
@@ -227,44 +204,23 @@ pub(crate) fn read_bounded_regular_scrubbed(
     }
     #[cfg(unix)]
     let file = {
-        use std::ffi::CString;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::OpenOptionsExt;
 
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let name = path.file_name().ok_or(RegularReadError::UnsafeFile)?;
-        let parent_c = CString::new(parent.as_os_str().as_bytes())
-            .map_err(|_| RegularReadError::UnsafeFile)?;
-        let name_c = CString::new(name.as_bytes()).map_err(|_| RegularReadError::UnsafeFile)?;
-
-        let dir_fd = unsafe {
-            libc::open(
-                parent_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if dir_fd < 0 {
-            return Err(map_open_error(io::Error::last_os_error()));
-        }
-        let dir_file = unsafe { File::from_raw_fd(dir_fd) };
-        if dir_fd_is_reserved_system_namespace(dir_fd, name) {
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)
+            .map_err(map_open_error)?;
+        if dir_fd_is_reserved_system_namespace(dir_file.as_fd(), name) {
             return Err(RegularReadError::ReservedTarget);
         }
-        let fd = unsafe {
-            libc::openat(
-                dir_fd,
-                name_c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        drop(dir_file);
-        if fd < 0 {
-            return Err(map_open_error(io::Error::last_os_error()));
-        }
-        unsafe { File::from_raw_fd(fd) }
+        crate::os::files::openat_nofollow_rdonly(&dir_file, name, true).map_err(map_open_error)?
     };
     #[cfg(not(unix))]
     let file = {
@@ -343,7 +299,7 @@ pub(crate) fn validate_regular_metadata(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() }
+        if metadata.uid() != crate::os::account::euid()
             || metadata.nlink() != 1
             || (require_private && metadata.mode() & 0o077 != 0)
         {
@@ -414,66 +370,45 @@ pub(crate) fn atomic_write_in_dir(
     bytes: &[u8],
     prefix: &str,
 ) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
+    use std::ffi::OsStr;
+    use std::os::fd::AsFd;
 
-    let dir_fd = dir_file.as_raw_fd();
-    if dir_fd_is_reserved_system_namespace(dir_fd, file_name) {
+    if dir_fd_is_reserved_system_namespace(dir_file.as_fd(), file_name) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "reserved system namespace",
         ));
     }
-    let target_c = CString::new(file_name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid filename"))?;
-    let (tmp_c, mut file) = loop {
+    let (tmp_name, mut file) = loop {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{prefix}-{}-{serial}.tmp", std::process::id());
-        let tmp_c = CString::new(tmp_name.as_bytes()).expect("ascii temp filename");
-        let fd = unsafe {
-            libc::openat(
-                dir_fd,
-                tmp_c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd >= 0 {
-            break (tmp_c, unsafe { File::from_raw_fd(fd) });
+        match crate::os::files::openat_create_new(dir_file, OsStr::new(&tmp_name), 0o600, false) {
+            Ok(file) => break (tmp_name, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            continue;
-        }
-        return Err(err);
     };
     struct UnlinkAt<'a> {
-        dir_fd: libc::c_int,
-        name: &'a CString,
+        dir: &'a File,
+        name: &'a str,
         armed: bool,
     }
     impl Drop for UnlinkAt<'_> {
         fn drop(&mut self) {
             if self.armed {
-                unsafe {
-                    libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
-                }
+                let _ = crate::os::files::unlink_in_dir(self.dir, OsStr::new(self.name), false);
             }
         }
     }
     let mut guard = UnlinkAt {
-        dir_fd,
-        name: &tmp_c,
+        dir: dir_file,
+        name: &tmp_name,
         armed: true,
     };
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    let rc = unsafe { libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, target_c.as_ptr()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::os::files::rename_in_dir(dir_file, OsStr::new(&tmp_name), file_name)?;
     guard.armed = false;
     dir_file.sync_all()?;
     Ok(())
@@ -542,62 +477,40 @@ pub(crate) fn atomic_write_new_in_dir(
     bytes: &[u8],
     prefix: &str,
 ) -> Result<PublishedFile, AtomicWriteNewError> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
+    use std::ffi::OsStr;
+    use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
 
-    let dir_fd = dir_file.as_raw_fd();
-    if dir_fd_is_reserved_system_namespace(dir_fd, file_name) {
+    if dir_fd_is_reserved_system_namespace(dir_file.as_fd(), file_name) {
         return Err(AtomicWriteNewError::NotCreated(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "reserved system namespace",
         )));
     }
-    let target_c = CString::new(file_name.as_bytes()).map_err(|_| {
-        AtomicWriteNewError::NotCreated(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid filename",
-        ))
-    })?;
-    let (tmp_c, mut file) = loop {
+    let (tmp_name, mut file) = loop {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{prefix}-{}-{serial}.tmp", std::process::id());
-        let tmp_c = CString::new(tmp_name.as_bytes()).expect("ascii temp filename");
-        let fd = unsafe {
-            libc::openat(
-                dir_fd,
-                tmp_c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd >= 0 {
-            break (tmp_c, unsafe { File::from_raw_fd(fd) });
+        match crate::os::files::openat_create_new(dir_file, OsStr::new(&tmp_name), 0o600, false) {
+            Ok(file) => break (tmp_name, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(AtomicWriteNewError::NotCreated(err)),
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            continue;
-        }
-        return Err(AtomicWriteNewError::NotCreated(err));
     };
     struct UnlinkAt<'a> {
-        dir_fd: libc::c_int,
-        name: &'a CString,
+        dir: &'a File,
+        name: &'a str,
         armed: bool,
     }
     impl Drop for UnlinkAt<'_> {
         fn drop(&mut self) {
             if self.armed {
-                unsafe {
-                    libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
-                }
+                let _ = crate::os::files::unlink_in_dir(self.dir, OsStr::new(self.name), false);
             }
         }
     }
     let mut guard = UnlinkAt {
-        dir_fd,
-        name: &tmp_c,
+        dir: dir_file,
+        name: &tmp_name,
         armed: true,
     };
     file.write_all(bytes)
@@ -605,38 +518,8 @@ pub(crate) fn atomic_write_new_in_dir(
     file.sync_all().map_err(AtomicWriteNewError::NotCreated)?;
     let created_meta = file.metadata().map_err(AtomicWriteNewError::NotCreated)?;
     let created_identity = (created_meta.dev(), created_meta.ino());
-    #[cfg(target_os = "linux")]
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            dir_fd,
-            tmp_c.as_ptr(),
-            dir_fd,
-            target_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let rc = unsafe {
-        libc::renameatx_np(
-            dir_fd,
-            tmp_c.as_ptr(),
-            dir_fd,
-            target_c.as_ptr(),
-            libc::RENAME_EXCL,
-        ) as libc::c_long
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let rc = unsafe {
-        let linked = libc::linkat(dir_fd, tmp_c.as_ptr(), dir_fd, target_c.as_ptr(), 0);
-        if linked == 0 {
-            libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0);
-        }
-        linked as libc::c_long
-    };
-    if rc != 0 {
-        return Err(AtomicWriteNewError::NotCreated(io::Error::last_os_error()));
-    }
+    crate::os::files::rename_noreplace_in_dir(dir_file, OsStr::new(&tmp_name), file_name)
+        .map_err(AtomicWriteNewError::NotCreated)?;
     guard.armed = false;
     let published = PublishedFile {
         file,
@@ -732,29 +615,20 @@ fn path_ancestors_match_id(path: &Path, state_id: (u64, u64)) -> bool {
 /// or has `state_id` as any ancestor directory.
 #[cfg(unix)]
 fn dir_fd_is_inside_state(
-    dir_fd: libc::c_int,
+    dir_fd: std::os::fd::BorrowedFd<'_>,
     dir_id: (u64, u64),
     state_id: (u64, u64),
 ) -> io::Result<bool> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
     if dir_id == state_id {
         return Ok(true);
     }
-    #[cfg(target_os = "linux")]
-    let parent_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let parent_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let dotdot = c"..";
     let mut cur_id = dir_id;
-    let mut cur_fd = dir_fd;
     let mut owned: Option<File> = None;
     for _ in 0..256 {
-        let next_fd = unsafe { libc::openat(cur_fd, dotdot.as_ptr(), parent_flags) };
-        if next_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let next_file = unsafe { File::from_raw_fd(next_fd) };
+        let cur = owned.as_ref().map_or(dir_fd, File::as_fd);
+        let next_file = crate::os::files::openat_parent_dir(cur)?;
         let meta = next_file.metadata()?;
         let next_id = (meta.dev(), meta.ino());
         if next_id == state_id {
@@ -764,11 +638,9 @@ fn dir_fd_is_inside_state(
             return Ok(false);
         }
         cur_id = next_id;
-        cur_fd = next_file.as_raw_fd();
         owned = Some(next_file);
     }
     drop(owned);
-    // Depth cap exceeded: fail closed.
     Ok(true)
 }
 
@@ -906,18 +778,15 @@ fn directory_contains_matching_id(
 
 #[cfg(unix)]
 pub(crate) fn dir_fd_is_reserved_system_namespace(
-    dir_fd: libc::c_int,
+    dir_fd: std::os::fd::BorrowedFd<'_>,
     file_name: &std::ffi::OsStr,
 ) -> bool {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
 
-    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(dir_fd, stat_buf.as_mut_ptr()) } != 0 {
+    let Ok(dir_id) = crate::os::files::fstat_identity(dir_fd) else {
         return true;
-    }
-    let stat = unsafe { stat_buf.assume_init() };
-    let dir_id = (stat.st_dev as u64, stat.st_ino);
+    };
     let Some(roots) = reserved_system_roots() else {
         return true;
     };
@@ -956,20 +825,13 @@ pub(crate) fn dir_fd_is_reserved_system_namespace(
     if root_ids.is_empty() && sib_ids.is_empty() {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    let parent_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let parent_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let dotdot = c"..";
     let mut cur_id = dir_id;
-    let mut cur_fd = dir_fd;
     let mut owned: Option<File> = None;
     for _ in 0..256 {
-        let next_fd = unsafe { libc::openat(cur_fd, dotdot.as_ptr(), parent_flags) };
-        if next_fd < 0 {
+        let cur = owned.as_ref().map_or(dir_fd, File::as_fd);
+        let Ok(next_file) = crate::os::files::openat_parent_dir(cur) else {
             return true;
-        }
-        let next_file = unsafe { File::from_raw_fd(next_fd) };
+        };
         let Ok(meta) = next_file.metadata() else {
             return true;
         };
@@ -988,7 +850,6 @@ pub(crate) fn dir_fd_is_reserved_system_namespace(
             return false;
         }
         cur_id = next_id;
-        cur_fd = next_file.as_raw_fd();
         owned = Some(next_file);
     }
     drop(owned);
@@ -1352,7 +1213,7 @@ mod tests {
             let unreadable = dir.path().join("unreadable.txt");
             fs::write(&unreadable, b"secret").unwrap();
             fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-            if unsafe { libc::geteuid() } != 0 {
+            if crate::os::account::euid() != 0 {
                 assert_eq!(
                     read_bounded_regular(&unreadable, 64, false).unwrap_err(),
                     RegularReadError::Io

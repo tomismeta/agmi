@@ -3,11 +3,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::os::{
-    fd::{AsRawFd, FromRawFd},
-    unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
+    fd::AsRawFd,
+    unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -61,7 +58,7 @@ fn private(file: &File) -> Result<()> {
     let m = file.metadata()?;
     ensure!(
         m.is_file()
-            && m.uid() == unsafe { libc::geteuid() }
+            && m.uid() == crate::os::account::euid()
             && m.mode() & 0o777 == 0o600
             && m.nlink() == 1,
         "update state is not a private account-owned regular file"
@@ -217,34 +214,28 @@ impl Lease {
                 std::env::var(CHILD_NONCE).ok().as_deref() == Some(&record.header.nonce),
                 "inherited lease transaction changed"
             );
-            let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-            ensure!(duplicate >= 0, "inherited lease descriptor unavailable");
-            let inherited_file = unsafe { File::from_raw_fd(duplicate) };
+            let inherited_file = crate::os::files::dup_cloexec(fd, 3)
+                .map_err(|_| anyhow::anyhow!("inherited lease descriptor unavailable"))?;
             let im = inherited_file.metadata()?;
             ensure!(
                 (im.dev(), im.ino()) == (m.dev(), m.ino()),
                 "inherited lease inode mismatch"
             );
             ensure!(
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0,
+                !crate::os::files::try_lock_exclusive(&file).unwrap_or(false),
                 "inherited lease is not held"
             );
             ensure!(
-                unsafe { libc::flock(inherited_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
-                    == 0,
+                crate::os::files::try_lock_exclusive(&inherited_file).unwrap_or(false),
                 "inherited lease is not its owner"
             );
-            // Close the non-CLOEXEC inherited copy before this CLI can launch any children,
-            // and mark it consumed so later threads never re-dup a recycled fd number.
-            unsafe {
-                libc::close(fd);
-            }
+            crate::os::files::close_raw_fd(fd);
             CHILD_FD_CONSUMED.store(true, Ordering::Release);
             inherited = true;
             inherited_file
         } else {
             ensure!(
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+                crate::os::files::try_lock_exclusive(&file).unwrap_or(false),
                 super::installer_preflight_error("update_in_progress")
             );
             file
@@ -264,15 +255,7 @@ impl Lease {
         command
             .env(CHILD_FD, fd.to_string())
             .env(CHILD_NONCE, nonce);
-        // Only the forked control child clears CLOEXEC. Parent/runtime descriptors remain private.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        crate::os::process::configure_inherit_fd(command, fd);
         Ok(())
     }
 }

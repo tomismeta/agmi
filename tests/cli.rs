@@ -2094,3 +2094,146 @@ fn guidance_set_cli_rejects_escaped_budget_overflow_with_bundled_answerloop_laye
     assert_eq!(overflow_err["error"]["code"], "admin_validation");
     assert_eq!(fs::read(&shared).unwrap(), original);
 }
+
+#[test]
+fn reads_cli_preserves_current_404_visibility_and_exact_dependency_in_json_and_human() {
+    use agmi::config::{Config, CountLimit, ParticipationMode};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let mut config = Config::default();
+    config.state_dir = dir.path().join("state");
+    config.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .answer
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = CountLimit::Bounded(10);
+    config.network.chain = format!(
+        "test-reads-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    config.network.address = format!("poa1{}", "1".repeat(32));
+    config.network.credential_file = dir.path().join("cred");
+    fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+
+    let paused = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "pause"])
+        .output()
+        .unwrap();
+    assert!(paused.status.success(), "{paused:?}");
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    let mut policy = serde_json::to_value(&config).unwrap();
+    policy["capabilities"]["answer"]["mode"] = serde_json::json!("active");
+    policy["lane_revisions"] = serde_json::json!({"answer":"rev","judge":"rev","mine":"rev"});
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute("INSERT OR REPLACE INTO runtime_authority VALUES(1,1)", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_policy VALUES(1,?1)",
+        [policy.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_state(singleton,effective_revision,reload_blocked,capabilities,observed_at)
+         VALUES(1,'rev',0,?1,?2)",
+        rusqlite::params![
+            serde_json::json!({"answer":"active","judge":"off","mine":"off"}).to_string(),
+            at - 5
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO hosted_identity_evidence(singleton,status,observed_at,last_verified_at,rejection,legacy_failure)
+         VALUES(1,'verified',?1,?1,NULL,0)",
+        [at - 5],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO read_state(owner,purpose,resource,last_success_at,status)
+         VALUES('answer','discovery','challenge',?1,200)",
+        [at - 5],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+         SELECT 'answer',1,generation,1,?1,?1,50,?1,0,'fp','{}' FROM control",
+        [at - 5],
+    )
+    .unwrap();
+    for id in 10..=13 {
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,binding_revision,generation,revision,created_at,updated_at)
+             SELECT ?1,'answer',?2,'queued','{\"solver\":{\"kind\":\"answer\",\"epoch\":1}}',?3,1,generation,'rev',?4,?4 FROM control",
+            rusqlite::params![id, format!("1:old-{id}"), format!("job-{id}"), at - 3600],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,status,last_failure_at,local_next_at)
+             VALUES('answer','job',?1,?2,1,?3,0,10,0,404,?4,?5)",
+            rusqlite::params![format!("{id}:1"), id, format!("job-{id}"), at - 60, at + 300],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO operations(id,kind,work_key,state,request,job_id,binding_revision,generation,revision,created_at,updated_at)
+         SELECT 99,'answer','50:cur','queued','{\"solver\":{\"kind\":\"answer\",\"epoch\":50}}','job-99',2,generation,'rev',?1,?1 FROM control",
+        [at - 10],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,status,last_failure_at,local_next_at)
+         VALUES('answer','job','99:2',99,2,'job-99',0,3,0,404,?1,?2)",
+        rusqlite::params![at - 5, at + 60],
+    )
+    .unwrap();
+
+    let json_out = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "reads"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "{json_out:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let rows = envelope["data"]["reads"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().find(|r| r["operation_id"] == 99).unwrap()["dependency"],
+        "current_or_unclassified"
+    );
+    assert_eq!(
+        rows.iter().find(|r| r["operation_id"] == 10).unwrap()["dependency"],
+        "background_remote_work"
+    );
+
+    let human_out = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["reads"])
+        .output()
+        .unwrap();
+    assert!(human_out.status.success(), "{human_out:?}");
+    let text = String::from_utf8(human_out.stdout).unwrap();
+    assert!(
+        text.contains("op #99"),
+        "current 404 must not be collapsed into background: {text}"
+    );
+    assert!(
+        text.contains("Background operation reads: (4 idle:"),
+        "only the 4 historical background reads may be grouped: {text}"
+    );
+}

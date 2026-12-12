@@ -2,6 +2,36 @@ use super::*;
 use crate::endpoints::Endpoint;
 use crate::solver::contract::{NativeAttemptCompletion, NativeOutcome};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PendingWorkTotals {
+    pub total: u64,
+    pub current: u64,
+    pub blocker: u64,
+    pub historical: u64,
+    pub historical_retired_404: u64,
+    pub historical_unbound_unknown: u64,
+    pub historical_acknowledged_unknown: u64,
+    pub historical_uncertainty_aged: u64,
+    pub settlement_window_closed: u64,
+    pub nonblocking_background: u64,
+    pub required_for_current_work: u64,
+    pub by_status: std::collections::BTreeMap<String, u64>,
+    pub oldest_operation_id: Option<i64>,
+    pub oldest_created_at: Option<i64>,
+    pub oldest_blocked_since: Option<i64>,
+    pub earliest_model_deadline: Option<i64>,
+    pub earliest_http_deadline: Option<i64>,
+    pub earliest_pending_execution_deadline: Option<i64>,
+    pub earliest_next_at: Option<i64>,
+    pub earliest_retry_not_before: Option<i64>,
+}
+
+fn min_opt(slot: &mut Option<i64>, candidate: Option<i64>) {
+    if let Some(v) = candidate {
+        *slot = Some(slot.map_or(v, |p| p.min(v)));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JudgeInventory {
     Unresolved,
@@ -1105,13 +1135,11 @@ impl Store {
         Ok(projection)
     }
 
-    fn current_read_projection(&self) -> Result<(Value, bool)> {
-        let identity: String =
-            self.db
-                .query_row("SELECT identity FROM control WHERE singleton=1", [], |r| {
-                    r.get(0)
-                })?;
-        let identity: Value = serde_json::from_str(&identity)?;
+    fn current_read_projection_with(
+        &self,
+        facts_snapshot: &inspection::SnapshotFacts,
+    ) -> Result<(Value, bool)> {
+        let (_, identity) = self.diagnostic_journal_identity()?;
         let authority = format!(
             "{}\n{}",
             identity["chain"]
@@ -1133,85 +1161,114 @@ impl Store {
                 COALESCE(MAX(CASE WHEN basis='server_retry_after' THEN not_before END),0),
                 COALESCE(MAX(CASE WHEN basis='local_unscoped_429_cooldown' THEN not_before END),0),
                 COALESCE(MAX(CASE WHEN basis='retained_legacy_floor' THEN not_before END),0)
-                FROM request_restrictions
-                WHERE authority=?1 AND origin IN (?2,?3) AND scope='account_authenticated' AND read_class!=0",
+                FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='account_authenticated' AND read_class!=0",
                 params![authority, origin_bare, origin_slash],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
         let public_prefix = serde_json::to_value(Endpoint::ExplorerTx)?;
         let public_prefix = public_prefix.as_str().context("unexpected endpoint name")?;
-        let at = now();
-        let mut stmt=self.db.prepare("SELECT owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,
-            failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,last_failure_at,failure_category,status,
-            local_next_at,server_not_before,retained_conservative_floor,
-            CASE WHEN purpose='assignment' THEN COALESCE((SELECT MAX(not_before)
+        let at = facts_snapshot.at;
+        let strict_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let prov = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
+        let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT r.owner,r.purpose,r.resource,r.operation_id,r.binding_revision,r.remote_resource,r.retired,
+            r.last_failure_at,r.failure_category,
+            CASE WHEN r.purpose='assignment' THEN COALESCE((SELECT MAX(not_before)
                 FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource'
-                AND target=(?4 || ':' || r.resource) AND read_class!=0),0) ELSE 0 END
-            FROM read_state r WHERE retired=0
-            AND (operation_id IS NULL OR EXISTS(SELECT 1 FROM operations o WHERE o.id=r.operation_id
-                AND o.binding_revision=r.binding_revision AND o.state IN ('queued','unknown','included_pending','confirmed')))
-            AND (purpose!='assignment' OR in_flight=1 OR EXISTS(SELECT 1 FROM operations o
-                WHERE o.kind='judge' AND o.work_key=r.resource AND o.state IN ('generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed'))
-                OR r.resource IN (SELECT json_extract(e.value,'$.work_key') FROM runtime_state s,
-                    json_each(s.lane_participation,'$.judge.assessment.excluded_work') e))
-            ORDER BY CASE WHEN purpose='identity' THEN 0 WHEN purpose='discovery' THEN 1 ELSE 2 END,
-                in_flight DESC,CASE WHEN operation_id IS NOT NULL THEN 0 ELSE 1 END,owner,purpose,resource LIMIT 257")?;
-        let mut rows=stmt.query_map(params![authority, origin_bare, origin_slash, public_prefix],|r|{
+                AND target=(?4 || ':' || r.resource) AND read_class!=0),0) ELSE 0 END,
+            o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
+            {strict_epoch},o.created_at,o.updated_at,{prov},{read_cols}
+            FROM read_state r
+            LEFT JOIN operations o ON o.id=r.operation_id AND o.binding_revision=r.binding_revision
+            LEFT JOIN operation_evidence e ON e.operation_id=o.id
+            WHERE r.retired=0
+            AND (r.operation_id IS NULL OR (o.id IS NOT NULL AND o.state IN ('queued','unknown','included_pending','confirmed')))
+            AND (r.purpose!='assignment' OR r.in_flight=1 OR EXISTS(SELECT 1 FROM operations jo
+                WHERE jo.kind='judge' AND jo.work_key=r.resource AND jo.state IN ('generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed'))
+                OR r.resource IN (SELECT json_extract(ex.value,'$.work_key') FROM runtime_state s,
+                    json_each(s.lane_participation,'$.judge.assessment.excluded_work') ex))
+            ORDER BY CASE WHEN r.purpose='identity' THEN 0 WHEN r.purpose='discovery' THEN 1 ELSE 2 END,
+                r.in_flight DESC,CASE WHEN r.operation_id IS NOT NULL THEN 0 ELSE 1 END,r.owner,r.purpose,r.resource LIMIT 257"
+        ))?;
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        let mut cursor =
+            stmt.query(params![authority, origin_bare, origin_slash, public_prefix])?;
+        while let Some(r) = cursor.next()? {
+            if rows.len() == 256 {
+                truncated = true;
+                break;
+            }
             let purpose: String = r.get(1)?;
-            let (shared, shared_server, shared_local, shared_retained) = if purpose == "assignment" {
-                // Public ExplorerTx hydration does not inherit authenticated account floors.
+            let (shared, shared_server, shared_local, shared_retained) = if purpose == "assignment"
+            {
                 (0, 0, 0, 0)
             } else {
                 (shared, shared_server, shared_local, shared_retained)
             };
-            let local:i64=r.get(16)?;let server:i64=r.get(17)?;let legacy:i64=r.get(18)?;
-            let resource_floor: i64 = r.get(19)?;
-            let next=local.max(server).max(legacy).max(shared).max(resource_floor);
-            let category:Option<String>=r.get(14)?;
+            let read = inspection::PageReadState {
+                started_at: r.get(22)?,
+                finished_at: r.get(23)?,
+                status: r.get(24)?,
+                usable_at: r.get(25)?,
+                last_http_success_at: r.get(26)?,
+                in_flight: r.get(27)?,
+                local: r.get(28)?,
+                server: r.get(29)?,
+                retained: r.get(30)?,
+                failures: r.get(31)?,
+            };
+            let resource_floor: i64 = r.get(9)?;
+            let next = read
+                .local
+                .max(read.server)
+                .max(read.retained)
+                .max(shared)
+                .max(resource_floor);
+            let category: Option<String> = r.get(8)?;
             let op_id: Option<i64> = r.get(3)?;
-            Ok(json!({"owner":r.get::<_,String>(0)?,"purpose":purpose,"resource":r.get::<_,String>(2)?,
+            let mut row = json!({"owner":r.get::<_,String>(0)?,"purpose":purpose,"resource":r.get::<_,String>(2)?,
                 "operation_id":op_id,"binding_revision":r.get::<_,Option<i64>>(4)?,
                 "remote_resource_digest":r.get::<_,Option<String>>(5)?.map(digest),"retired":r.get::<_,bool>(6)?,
-                "failures":r.get::<_,u32>(7)?,"state":if r.get::<_,bool>(8)?{"in_flight"}else{"idle"},
-                "started_at":r.get::<_,Option<i64>>(9)?,"finished_at":r.get::<_,Option<i64>>(10)?,
-                "last_http_success_at":r.get::<_,Option<i64>>(11)?,"last_success_at":r.get::<_,Option<i64>>(12)?,
-                "last_failure_at":r.get::<_,Option<i64>>(13)?,"failure_category":category.as_deref().map(safe_read_category),
-                "status":r.get::<_,Option<u16>>(15)?,"local_next_at":local,"server_not_before":server,
-                "retained_conservative_floor":legacy,"shared_not_before":shared,
+                "failures":read.failures,"state":if read.in_flight{"in_flight"}else{"idle"},
+                "started_at":read.started_at,"finished_at":read.finished_at,
+                "last_http_success_at":read.last_http_success_at,"last_success_at":read.usable_at,
+                "last_failure_at":r.get::<_,Option<i64>>(7)?,"failure_category":category.as_deref().map(safe_read_category),
+                "status":read.status,"local_next_at":read.local,"server_not_before":read.server,
+                "retained_conservative_floor":read.retained,"shared_not_before":shared,
                 "shared_server_not_before":shared_server,"shared_local_not_before":shared_local,
-                "shared_retained_not_before":shared_retained,
-                "resource_not_before":resource_floor,
-                "next_at":next,"due_in_seconds":next.saturating_sub(at).max(0)}))
-        })?.collect::<std::result::Result<Vec<_>,_>>()?;
-        let truncated = rows.len() > 256;
-        rows.truncate(256);
-        // Binding-evidence cadence projection (read-only; `recover inspect` and `health`
-        // remain authoritative for full admission-gated scheduling eligibility).
-        for row in &mut rows {
-            if row["purpose"] == "job"
-                && row["state"] != "in_flight"
-                && let Some(op_id) = row["operation_id"].as_i64()
-                && let Some(decay) = self.reconciliation_decay_binding_at(op_id, at)?
+                "shared_retained_not_before":shared_retained,"resource_not_before":resource_floor,
+                "next_at":next,"due_in_seconds":next.saturating_sub(at).max(0)});
+            if purpose == "job"
+                && !read.in_flight
+                && let Some(op_id) = op_id
+                && r.get::<_, Option<String>>(10)?.is_some()
             {
-                match decay {
-                    inspection::MissingJobDecay::Retired => {
+                let fact = inspection::PageFact::from_row_with_id(op_id, r, 10)?;
+                match facts_snapshot.eval_decay(&fact, None)? {
+                    crate::decision::reconciliation::Decay::Retired => {
                         row["effective_next_at"] = Value::Null;
                         row["cadence_reason"] = json!("missing_job_retired");
                     }
-                    inspection::MissingJobDecay::Decayed { due_at, cadence } => {
-                        let base_next = row["next_at"].as_i64().unwrap_or(0);
-                        row["effective_next_at"] = json!(base_next.max(due_at));
+                    crate::decision::reconciliation::Decay::Paced(cadence, due_at) => {
+                        row["effective_next_at"] = json!(next.max(due_at));
                         row["cadence_reason"] = json!("historical_missing_binding");
                         row["decay_cadence_seconds"] = json!(cadence);
                     }
+                    crate::decision::reconciliation::Decay::Ordinary => {}
                 }
             }
+            rows.push(row);
         }
         Ok((json!(rows), truncated))
     }
 
     pub(crate) fn reads_projection(&self) -> Result<Value> {
-        let (reads, reads_truncated) = self.current_read_projection()?;
+        let snapshot = self.db.unchecked_transaction()?;
+        let facts_snapshot = inspection::SnapshotFacts::load(&self.db, now())?;
+        let (reads, reads_truncated) = self.current_read_projection_with(&facts_snapshot)?;
+        snapshot.commit()?;
         Ok(json!({"reads":reads,"reads_truncated":reads_truncated}))
     }
 
@@ -1544,7 +1601,6 @@ impl Store {
                 "binding_revision":op.as_ref().map(|o|o.binding_revision),"read_key":read_key,
                 "admission":admission,"manual_authorized":self.manual_authorized(kind,epoch)?});
             if kind == LaneId::Answer
-                && self.has_table("answerloop_run")?
                 && let Some(al) = self.answerloop_progress_summary(id, epoch)?
             {
                 lane["answerloop"] = al;
@@ -1833,6 +1889,14 @@ impl Store {
     }
 
     pub(crate) fn status(&self, config: &Config) -> Result<Value> {
+        self.status_with_mode(config, None)
+    }
+
+    pub(crate) fn status_with_mode(
+        &self,
+        config: &Config,
+        max_witnesses: Option<usize>,
+    ) -> Result<Value> {
         let snapshot = self.db.unchecked_transaction()?;
         let control = self.control()?;
         let (stored_identity, stored) = self.diagnostic_journal_identity()?;
@@ -1852,14 +1916,13 @@ impl Store {
             )
             .optional()?
             .flatten();
-        let authority_epoch: Option<u64> = self
-            .db
-            .query_row(
-                "SELECT authority_epoch FROM runtime_authority WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let accounting = effective_config
+            .as_ref()
+            .map(|config| accounting::AccountingReadSnapshot::load(&self.db, config))
+            .transpose()?;
+        let status_at = accounting.as_ref().map_or_else(now, |a| a.cutoff.at);
+        let facts_snapshot = inspection::SnapshotFacts::load(&self.db, status_at)?;
+        let authority_epoch = facts_snapshot.authority_epoch;
         let effective=runtime.as_ref().map(|(revision,reload,capabilities,at)| -> Result<Value>{
             Ok(json!({"revision":revision,"runtime_instance":runtime_instance,"authority_epoch":authority_epoch,
                 "reload_blocked":reload,"capabilities":serde_json::from_str::<Value>(capabilities)?,"observed_at":at,"policy":policy}))
@@ -1892,10 +1955,6 @@ impl Store {
         } else {
             None
         };
-        let accounting = effective_config
-            .as_ref()
-            .map(|config| accounting::AccountingReadSnapshot::load(&self.db, config))
-            .transpose()?;
         let (mut work, work_scopes) = if let Some(captured) = &effective_config {
             self.work_projection(
                 captured,
@@ -1940,202 +1999,229 @@ impl Store {
                 lanes[kind.as_str()] = Value::Null;
             }
         }
-        let (reads, reads_truncated) = self.current_read_projection()?;
-        // Bounded witnesses only: selected lane operations, canonical blockers
-        // and the existing retained-read page. Never project the whole history.
+        let (reads, reads_truncated) = self.current_read_projection_with(&facts_snapshot)?;
+        let mut read_page_keys: std::collections::HashMap<i64, Value> =
+            std::collections::HashMap::new();
         let mut poll_ids = std::collections::HashSet::new();
-        poll_ids.extend(
-            reads
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| row["operation_id"].as_i64()),
-        );
+        for row in reads.as_array().into_iter().flatten() {
+            if let Some(op_id) = row["operation_id"].as_i64() {
+                poll_ids.insert(op_id);
+                read_page_keys.entry(op_id).or_insert_with(|| {
+                    json!({
+                        "owner": row["owner"],
+                        "purpose": row["purpose"],
+                        "resource": row["resource"],
+                    })
+                });
+            }
+        }
+        let mut blocker_ids = std::collections::HashSet::new();
+        let mut selected_lane_ids = std::collections::HashSet::new();
         for lane in LaneId::NAMES {
-            poll_ids.extend(work[lane]["operation_id"].as_i64());
+            if let Some(id) = work[lane]["operation_id"].as_i64() {
+                poll_ids.insert(id);
+                selected_lane_ids.insert(id);
+            }
             for detail in [&work[lane]["admission"], &lanes[lane]] {
                 if detail["required_release"].as_u64().is_some_and(|n| n > 0) {
-                    poll_ids.extend(
-                        detail["blocker_ids"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_i64),
-                    );
+                    for id in detail["blocker_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64)
+                    {
+                        poll_ids.insert(id);
+                        blocker_ids.insert(id);
+                    }
                 }
             }
         }
-        let latest_observed_epoch = Self::latest_observed_epoch_in(&self.db)?;
-        let status_at = now();
+        let latest_observed_epoch = facts_snapshot.latest_epoch;
         let fallback_judge_assessment = if work_scopes.is_empty() {
             self.judge_assessment_snapshot()?
         } else {
             Value::Null
         };
-        let mut pending_work = Vec::new();
+        let judge_assessment = work_scopes
+            .get(inspection::lane_index(LaneId::Judge))
+            .map(|scope| &scope.assessment)
+            .unwrap_or(&fallback_judge_assessment);
+        let mut pending_work: Vec<(bool, Value)> = Vec::new();
         let mut captured_work = Vec::new();
+        let mut totals = PendingWorkTotals::default();
+        let mut omitted_count = 0_u64;
+        let mut required_read_keys: Vec<Value> = Vec::new();
         let mut extra_missing = [false; LaneId::COUNT];
+        let mut answer_perm_cache: std::collections::HashMap<u64, bool> =
+            std::collections::HashMap::new();
+        let decay_o_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
         let strict_o_epoch = sql_strict_solver_epoch_expr("o.request");
+        let prov = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
+        let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
+        let read_join = inspection::SQL_READ_STATE_JOIN;
         let mut statement = self.db.prepare(&format!(
-            "SELECT o.id,o.kind,o.state,o.created_at,o.updated_at,o.next_at,o.revision,o.generation,o.binding_revision,
-            e.model_deadline,e.http_deadline,e.blocked_since,e.evidence,e.policy,COALESCE(t.retry_not_before,0),
-            e.model_attempt,o.job_id IS NOT NULL,o.txid IS NOT NULL,
-            {strict_o_epoch},
-            o.work_key,
-            missing.status IS NOT NULL
-            FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id LEFT JOIN operation_timing t ON t.operation_id=o.id
-            LEFT JOIN read_state missing ON missing.owner=o.kind
-                AND missing.purpose=CASE WHEN o.txid IS NOT NULL THEN 'receipt' WHEN o.job_id IS NOT NULL THEN 'job' END
-                AND missing.resource=o.id || ':' || o.binding_revision
-                AND missing.operation_id=o.id AND missing.binding_revision=o.binding_revision
-                AND missing.retired=0 AND missing.status=404 AND ?1
-            WHERE o.state IN ('loop_active','generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed') ORDER BY o.id"
+            "SELECT o.id,o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
+            {decay_o_epoch},o.created_at,o.updated_at,{prov},{read_cols},
+            o.revision,o.generation,e.model_deadline,e.http_deadline,e.blocked_since,
+            e.evidence,e.policy,COALESCE(t.retry_not_before,0),e.model_attempt,{strict_o_epoch}
+            FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
+            LEFT JOIN operation_timing t ON t.operation_id=o.id {read_join}
+            WHERE o.id>?1 AND o.state IN ('loop_active','generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed')
+            ORDER BY o.id LIMIT 256"
         ))?;
-        let mut rows = statement.query([reads_truncated])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let kind = match row.get_ref(1)?.as_str()? {
-                "answer" => LaneId::Answer,
-                "judge" => LaneId::Judge,
-                "mine" => LaneId::Mine,
-                _ => bail!("invalid pending operation lane"),
-            };
-            let state: String = row.get(2)?;
-            let candidate = if matches!(state.as_str(), "generated" | "prepared" | "retry") {
-                Some(self.operation(id)?.context("pending operation missing")?)
-            } else {
-                None
-            };
-            let phase = if row.get::<_, bool>(17)? {
-                Some("receipt")
-            } else if row.get::<_, bool>(16)? {
-                Some("job")
-            } else {
-                None
-            };
-            let binding_revision: i64 = row.get(8)?;
-            let read_key = phase.map(|phase| {
-                json!({"owner":kind.as_str(),"purpose":phase,
-                "resource":format!("{id}:{binding_revision}")})
-            });
-            let policy_raw: Option<String> = row.get(13)?;
-            let captured_policy: Option<Value> = policy_raw
-                .as_deref()
-                .and_then(|policy| serde_json::from_str(policy).ok());
-            let updated_at: i64 = row.get(4)?;
-            let mut entry = json!({"operation_id":id,"kind":kind,"state":state,"created_at":row.get::<_,i64>(3)?,"updated_at":updated_at,
-                "next_at":row.get::<_,i64>(5)?,"captured_revision":row.get::<_,String>(6)?,"captured_generation":row.get::<_,i64>(7)?,
-                "binding_revision":row.get::<_,i64>(8)?,"model_deadline":row.get::<_,Option<i64>>(9)?,"http_deadline":row.get::<_,Option<i64>>(10)?,
-                "blocked_since":row.get::<_,Option<i64>>(11)?,"retry_not_before":row.get::<_,i64>(14)?,
-                "read_key":read_key,"reconciliation_scope":phase,
-                "model_attempt":row.get::<_,Option<String>>(15)?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?});
-            entry["pending_execution_deadline"] = captured_policy
-                .as_ref()
-                .and_then(|policy| policy["pending_execution_deadline"].as_i64())
-                .map_or(Value::Null, Value::from);
-            let operator_acknowledged_at = policy_raw
-                .as_deref()
-                .and_then(|raw| crate::store::parse_policy_ack_timestamp(Some(raw), id).ok())
-                .and_then(|(_, ack)| ack);
-            entry["operator_acknowledged_at"] =
-                operator_acknowledged_at.map_or(Value::Null, Value::from);
-            let op_epoch: Option<u64> = row.get(18)?;
-            let has_job: bool = row.get(16)?;
-            let has_tx: bool = row.get(17)?;
-            let settlement_closed = state == "confirmed"
-                && has_tx
-                && crate::store::confirmed_settlement_window_closed(
-                    op_epoch,
-                    latest_observed_epoch,
-                    updated_at,
-                    status_at,
-                );
-            if state == "confirmed" {
-                entry["settlement_status"] = json!(if settlement_closed {
-                    "settlement_window_closed"
-                } else {
-                    "awaiting_checkpoint"
-                });
+        struct PendingRowData {
+            fact: inspection::PageFact,
+            revision: String,
+            generation: i64,
+            model_deadline: Option<i64>,
+            http_deadline: Option<i64>,
+            blocked_since: Option<i64>,
+            evidence: Option<String>,
+            policy_raw: Option<String>,
+            retry_not_before: i64,
+            model_attempt: Option<String>,
+            op_epoch: Option<u64>,
+        }
+        let mut after_id = i64::MIN;
+        loop {
+            let mut page: Vec<PendingRowData> = Vec::new();
+            {
+                let mut rows = statement.query([after_id])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    after_id = id;
+                    page.push(PendingRowData {
+                        fact: inspection::PageFact::from_row_with_id(id, row, 1)?,
+                        revision: row.get(23)?,
+                        generation: row.get(24)?,
+                        model_deadline: row.get(25)?,
+                        http_deadline: row.get(26)?,
+                        blocked_since: row.get(27)?,
+                        evidence: row.get(28)?,
+                        policy_raw: row.get(29)?,
+                        retry_not_before: row.get(30)?,
+                        model_attempt: row.get(31)?,
+                        op_epoch: row.get(32)?,
+                    });
+                }
             }
-            let key = row.get_ref(19)?.as_str()?;
-            let judge_assessment = work_scopes
-                .get(
-                    LaneId::ALL
-                        .iter()
-                        .position(|lane| *lane == LaneId::Judge)
-                        .expect("judge lane"),
-                )
-                .map(|scope| &scope.assessment)
-                .unwrap_or(&fallback_judge_assessment);
-            let historical_unbound_unknown = if state == "unknown" && !has_job && !has_tx {
-                self.is_historical_unbound_unknown_op(
-                    effective_config.as_ref(),
-                    id,
-                    kind.as_str(),
-                    key,
-                    op_epoch,
-                    updated_at,
-                    latest_observed_epoch,
-                    judge_assessment,
-                    status_at,
-                )?
-            } else {
-                false
-            };
-            entry["historical_unbound_unknown"] = json!(historical_unbound_unknown);
-            if let Some(evidence) = row.get::<_, Option<String>>(12)? {
-                entry["diagnostic"] = serde_json::from_str(&evidence)?;
+            let page_len = page.len();
+            if page_len == 0 {
+                break;
             }
-            if let Some(policy) = &effective_config {
-                let accounting = accounting
-                    .as_ref()
-                    .context("effective accounting missing")?;
-                entry["capacity_counted"] = json!(accounting.capacity_counted(policy, kind, id));
-                let epoch = op_epoch;
-                entry["epoch"] = json!(epoch);
-                entry["work_class"] = json!(match state.as_str() {
-                    "unknown" => "retained_uncertainty",
-                    "queued" | "included_pending" | "confirmed" => "pending_remote",
-                    _ => "active_local",
-                });
-                let lane_index = LaneId::ALL
-                    .iter()
-                    .position(|lane| *lane == kind)
-                    .expect("known lane");
-                let context = &work_scopes[lane_index];
-                let nonblocking = if settlement_closed {
-                    Some(true)
+            let page_restrictions = match &effective_config {
+                Some(policy) => inspection::load_page_restrictions(
+                    &self.db,
+                    policy,
+                    page.iter()
+                        .filter(|item| {
+                            poll_ids.contains(&item.fact.id)
+                                || (reads_truncated
+                                    && item.fact.read.is_some_and(|r| r.status == Some(404)))
+                        })
+                        .map(|item| &item.fact),
+                )?,
+                None => None,
+            };
+            for item in page {
+                let fact = &item.fact;
+                let id = fact.id;
+                let kind = fact.kind;
+                let state = fact.state.as_str();
+                let has_job = fact.job_id.is_some();
+                let has_tx = fact.txid.is_some();
+                let phase = if has_tx {
+                    Some("receipt")
+                } else if has_job {
+                    Some("job")
                 } else {
-                    context.nonblocking(&state, epoch, key)
+                    None
                 };
-                entry["nonblocking_for_fresh_work"] = json!(nonblocking);
+                let lane_index = inspection::lane_index(kind);
+                let captured_policy: Option<Value> = item
+                    .policy_raw
+                    .as_deref()
+                    .and_then(|policy| serde_json::from_str(policy).ok());
+                let pending_execution_deadline = captured_policy
+                    .as_ref()
+                    .and_then(|policy| policy["pending_execution_deadline"].as_i64());
+                let operator_acknowledged_at = item
+                    .policy_raw
+                    .as_deref()
+                    .and_then(|raw| crate::store::parse_policy_ack_timestamp(Some(raw), id).ok())
+                    .and_then(|(_, ack)| ack);
+                let op_epoch = item.op_epoch;
+                let settlement_closed = facts_snapshot.eval_settlement_closed_fields(
+                    state == "confirmed",
+                    has_tx,
+                    op_epoch,
+                    fact.updated_at,
+                );
+                let historical_unbound_unknown = if state == "unknown" && !has_job && !has_tx {
+                    self.is_historical_unbound_unknown_cached(
+                        effective_config.as_ref(),
+                        kind.as_str(),
+                        &fact.key,
+                        op_epoch,
+                        fact.updated_at,
+                        latest_observed_epoch,
+                        judge_assessment,
+                        status_at,
+                        Some(&mut answer_perm_cache),
+                    )?
+                } else {
+                    false
+                };
+                let context = work_scopes.get(lane_index);
+                let nonblocking_flat = context.and_then(|ctx| {
+                    if settlement_closed {
+                        Some(true)
+                    } else {
+                        ctx.nonblocking(state, op_epoch, &fact.key)
+                    }
+                });
                 let historical_aged = state == "unknown"
-                    && nonblocking == Some(true)
-                    && epoch
+                    && nonblocking_flat == Some(true)
+                    && op_epoch
                         .zip(latest_observed_epoch)
                         .is_some_and(|(ep, latest)| latest >= ep.saturating_add(2))
-                    && status_at.saturating_sub(updated_at)
+                    && status_at.saturating_sub(fact.updated_at)
                         >= crate::store::HISTORICAL_UNCERTAINTY_AGE_SECONDS;
-                entry["historical_uncertainty_aged"] = json!(historical_aged);
-                let required = || {
-                    policy.mode(kind) == Mode::Active
-                        && context.requires_binding(&state, epoch, key)
-                };
-                // The public read page may omit a required 404. Independently
-                // keep one such exact witness per lane without hydrating all rows.
+                let retired_404 = has_job
+                    && !has_tx
+                    && facts_snapshot.eval_decay(fact, effective_config.as_ref().zip(context))?
+                        == crate::decision::reconciliation::Decay::Retired;
+                let required_flag =
+                    effective_config
+                        .as_ref()
+                        .zip(context)
+                        .is_some_and(|(policy, ctx)| {
+                            policy.mode(kind) == Mode::Active
+                                && ctx.requires_binding(state, op_epoch, &fact.key)
+                        });
                 let on_page = poll_ids.contains(&id);
                 let extra = reads_truncated
                     && !on_page
                     && !extra_missing[lane_index]
-                    && row.get::<_, bool>(20)?
-                    && required();
-                if phase.is_some() && (on_page || extra) {
-                    let observation =
-                        self.bound_next_observation(policy, id, context, accounting.cutoff.at)?;
+                    && fact.read.is_some_and(|r| r.status == Some(404))
+                    && required_flag;
+                let mut bound_observation = Value::Null;
+                let mut required_for_current_work = false;
+                if let (Some(policy), Some(ctx)) = (effective_config.as_ref(), context)
+                    && phase.is_some()
+                    && (on_page || extra)
+                {
+                    let observation = self.bound_next_observation_from_fact(
+                        &facts_snapshot,
+                        policy,
+                        fact,
+                        ctx,
+                        page_restrictions.as_ref(),
+                    )?;
                     if !observation.is_null() {
                         extra_missing[lane_index] |= extra;
-                        if observation["http_status"] == 404 && (extra || required()) {
-                            entry["required_for_current_work"] = json!(true);
+                        if observation["http_status"] == 404 && (extra || required_flag) {
+                            required_for_current_work = true;
                         }
                         if work[kind.as_str()]["operation_id"] == id {
                             let lane = &mut work[kind.as_str()];
@@ -2144,36 +2230,172 @@ impl Store {
                                 Some("read_job" | "read_receipt")
                             ) {
                                 lane["next_at"] = if observation["status"] == "eligible" {
-                                    json!(accounting.cutoff.at)
+                                    json!(status_at)
                                 } else {
                                     observation["not_before"].clone()
                                 };
                             }
                             lane["bound_observation"] = observation.clone();
                         }
-                        entry["bound_observation"] = observation;
+                        bound_observation = observation;
                     }
                 }
-                entry["admission"] = self
-                    .admission_projection_with(policy, kind, epoch, candidate.as_ref(), accounting)?
-                    .value;
-            } else {
-                entry["capacity_counted"] = Value::Null;
-                entry["admission"] = Value::Null;
-            }
-            if matches!(
-                state.as_str(),
-                "loop_active" | "generating" | "generated" | "prepared" | "retry"
-            ) {
-                let mut captured = entry.clone();
-                if let Some(policy) = &captured_policy {
-                    captured["captured_policy"] = json!({"model":policy["model"]["model"],"harness":policy["model"]["harness"],
-                        "reasoning":policy["model"]["reasoning"],"model_seconds":policy["model_seconds"],"attempt":policy["attempt"]});
+                let is_blocker = blocker_ids.contains(&id);
+                let is_selected_lane = selected_lane_ids.contains(&id);
+                let is_active_local = matches!(
+                    state,
+                    "loop_active"
+                        | "generating"
+                        | "generated"
+                        | "prepared"
+                        | "retry"
+                        | "dispatching"
+                );
+                let is_current = !(historical_unbound_unknown
+                    || historical_aged
+                    || settlement_closed
+                    || retired_404
+                    || nonblocking_flat == Some(true));
+                if (is_current || is_blocker || is_selected_lane || required_for_current_work)
+                    && let Some(key_json) = read_page_keys.get(&id)
+                {
+                    required_read_keys.push(key_json.clone());
                 }
-                captured_work.push(captured);
+                totals.total = totals.total.saturating_add(1);
+                totals.current += u64::from(is_current);
+                totals.historical += u64::from(!is_current);
+                totals.blocker += u64::from(is_blocker);
+                totals.historical_retired_404 += u64::from(retired_404);
+                totals.historical_unbound_unknown += u64::from(historical_unbound_unknown);
+                totals.historical_acknowledged_unknown +=
+                    u64::from(historical_unbound_unknown && operator_acknowledged_at.is_some());
+                totals.historical_uncertainty_aged += u64::from(historical_aged);
+                totals.settlement_window_closed += u64::from(settlement_closed);
+                totals.nonblocking_background += u64::from(nonblocking_flat == Some(true));
+                totals.required_for_current_work += u64::from(required_for_current_work);
+                *totals.by_status.entry(state.to_owned()).or_insert(0) += 1;
+                if totals
+                    .oldest_created_at
+                    .is_none_or(|prev| fact.created_at < prev)
+                {
+                    totals.oldest_created_at = Some(fact.created_at);
+                    totals.oldest_operation_id = Some(id);
+                }
+                min_opt(
+                    &mut totals.oldest_blocked_since,
+                    Some(item.blocked_since.unwrap_or(fact.created_at)),
+                );
+                min_opt(&mut totals.earliest_model_deadline, item.model_deadline);
+                min_opt(&mut totals.earliest_http_deadline, item.http_deadline);
+                min_opt(
+                    &mut totals.earliest_pending_execution_deadline,
+                    pending_execution_deadline,
+                );
+                min_opt(
+                    &mut totals.earliest_next_at,
+                    (fact.next_at > 0).then_some(fact.next_at),
+                );
+                min_opt(
+                    &mut totals.earliest_retry_not_before,
+                    (item.retry_not_before > 0).then_some(item.retry_not_before),
+                );
+                let protected = is_blocker
+                    || is_selected_lane
+                    || required_for_current_work
+                    || required_flag
+                    || is_active_local;
+                if let Some(limit) = max_witnesses {
+                    if protected {
+                        if pending_work.len() >= limit
+                            && let Some(evict_idx) =
+                                pending_work.iter().rposition(|(prot, _)| !*prot)
+                        {
+                            pending_work.remove(evict_idx);
+                            omitted_count += 1;
+                        }
+                    } else if pending_work.len() >= limit {
+                        omitted_count += 1;
+                        continue;
+                    }
+                }
+                let candidate = if matches!(state, "generated" | "prepared" | "retry") {
+                    Some(self.operation(id)?.context("pending operation missing")?)
+                } else {
+                    None
+                };
+                let read_key = phase.map(|phase| json!({"owner":kind.as_str(),"purpose":phase,"resource":format!("{id}:{}", fact.binding_revision)}));
+                let mut entry = json!({"operation_id":id,"kind":kind,"state":state,"created_at":fact.created_at,"updated_at":fact.updated_at,
+                    "next_at":fact.next_at,"captured_revision":item.revision,"captured_generation":item.generation,
+                    "binding_revision":fact.binding_revision,"model_deadline":item.model_deadline,"http_deadline":item.http_deadline,
+                    "blocked_since":item.blocked_since,"retry_not_before":item.retry_not_before,
+                    "read_key":read_key,"reconciliation_scope":phase,
+                    "model_attempt":item.model_attempt.as_deref().map(serde_json::from_str::<Value>).transpose()?});
+                entry["pending_execution_deadline"] =
+                    pending_execution_deadline.map_or(Value::Null, Value::from);
+                entry["operator_acknowledged_at"] =
+                    operator_acknowledged_at.map_or(Value::Null, Value::from);
+                if state == "confirmed" {
+                    entry["settlement_status"] = json!(if settlement_closed {
+                        "settlement_window_closed"
+                    } else {
+                        "awaiting_checkpoint"
+                    });
+                }
+                entry["historical_unbound_unknown"] = json!(historical_unbound_unknown);
+                if let Some(evidence) = item.evidence.as_deref() {
+                    entry["diagnostic"] = serde_json::from_str(evidence)?;
+                }
+                if let Some(policy) = &effective_config {
+                    let accounting = accounting
+                        .as_ref()
+                        .context("effective accounting missing")?;
+                    entry["capacity_counted"] =
+                        json!(accounting.capacity_counted(policy, kind, id));
+                    entry["epoch"] = json!(op_epoch);
+                    entry["work_class"] = json!(match state {
+                        "unknown" => "retained_uncertainty",
+                        "queued" | "included_pending" | "confirmed" => "pending_remote",
+                        _ => "active_local",
+                    });
+                    entry["nonblocking_for_fresh_work"] = json!(nonblocking_flat);
+                    entry["historical_uncertainty_aged"] = json!(historical_aged);
+                    if required_for_current_work {
+                        entry["required_for_current_work"] = json!(true);
+                    }
+                    if !bound_observation.is_null() {
+                        entry["bound_observation"] = bound_observation;
+                    }
+                    entry["admission"] = self
+                        .admission_projection_with(
+                            policy,
+                            kind,
+                            op_epoch,
+                            candidate.as_ref(),
+                            accounting,
+                        )?
+                        .value;
+                } else {
+                    entry["capacity_counted"] = Value::Null;
+                    entry["admission"] = Value::Null;
+                }
+                if matches!(
+                    state,
+                    "loop_active" | "generating" | "generated" | "prepared" | "retry"
+                ) {
+                    let mut captured = entry.clone();
+                    if let Some(policy) = &captured_policy {
+                        captured["captured_policy"] = json!({"model":policy["model"]["model"],"harness":policy["model"]["harness"],
+                            "reasoning":policy["model"]["reasoning"],"model_seconds":policy["model_seconds"],"attempt":policy["attempt"]});
+                    }
+                    captured_work.push(captured);
+                }
+                pending_work.push((protected, entry));
             }
-            pending_work.push(entry);
+            if page_len < 256 {
+                break;
+            }
         }
+        let pending_work: Vec<Value> = pending_work.into_iter().map(|(_, entry)| entry).collect();
         let pending = pending_work
             .iter()
             .find(|p| {
@@ -2224,7 +2446,7 @@ impl Store {
             None
         };
         let mut restrictions=self.db.prepare("SELECT scope,basis,not_before,observed_at,source,server_minimum_seconds,policy FROM request_restrictions WHERE not_before>?1 ORDER BY not_before DESC LIMIT 256")?;
-        let restrictions=restrictions.query_map([now()],|r|Ok(json!({"scope":r.get::<_,String>(0)?,"basis":r.get::<_,String>(1)?,"not_before":r.get::<_,i64>(2)?,
+        let restrictions=restrictions.query_map([status_at],|r|Ok(json!({"scope":r.get::<_,String>(0)?,"basis":r.get::<_,String>(1)?,"not_before":r.get::<_,i64>(2)?,
             "observed_at":r.get::<_,i64>(3)?,"source":r.get::<_,String>(4)?,"server_minimum_seconds":r.get::<_,Option<u64>>(5)?,"policy":r.get::<_,Option<String>>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let mut lane_controls = json!({});
         for lane in LaneId::ALL {
@@ -2247,11 +2469,12 @@ impl Store {
             "reads":reads,"reads_truncated":reads_truncated,"request_restrictions":restrictions,
             "work":work,"pending":pending,"pending_work":pending_work});
         status["operations"] = json!(counts);
-        // Identity of the database actually read, from the same connection.
-        // Bracket attribution must match this, never a path heartbeat alone.
         status["journal_identity"] = self.journal_identity()?;
         status["writer_authority"] = self.writer_authority_status()?;
         status["captured_work"] = json!(captured_work);
+        status["pending_work_omitted"] = json!(omitted_count);
+        status["pending_work_totals"] = json!(totals);
+        status["pending_work_required_read_keys"] = json!(required_read_keys);
         status["last_event"] = json!(last_event);
         status["migration"] = json!(migration);
         status["participation"] = participation;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::decision::reconciliation::{Decay, Observation, Response, Streak};
 use crate::endpoints::Endpoint;
 use crate::protocol::{
     BOUND_JOB_EXPIRY_CONFLICT, RestrictionBasis, RestrictionEvidence, RestrictionScope,
@@ -113,57 +114,72 @@ struct ReconciliationLane {
 
 const RECONCILIATION_PAGE_SIZE: usize = 64;
 fn reconciliation_select_sql() -> String {
-    let strict_epoch = sql_strict_solver_epoch_expr("request");
+    let decay_epoch = sql_strict_solver_epoch_for_kind_expr("request", "kind");
+    let settlement_epoch = sql_strict_solver_epoch_expr("request");
+    let prov = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
+    let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
+    let read_join = inspection::SQL_READ_STATE_JOIN;
     format!(
         "WITH page AS MATERIALIZED (
-    SELECT id,binding_revision,txid,job_id,next_at,state,updated_at,
-        CASE WHEN state='confirmed' AND txid IS NOT NULL THEN {strict_epoch} END AS strict_epoch
+    SELECT id,kind,work_key,state,job_id,txid,next_at,binding_revision,
+        {decay_epoch} AS decay_epoch,{settlement_epoch} AS settlement_epoch,created_at,updated_at
     FROM operations INDEXED BY operations_reconciliation
-    WHERE kind=?1 AND id<=?3
-    AND state IN ('queued','unknown','included_pending','confirmed')
-    AND (job_id IS NOT NULL OR txid IS NOT NULL)
-    ORDER BY id DESC LIMIT ?7)
+    WHERE kind=?1 AND id<=?3 AND state IN ('queued','unknown','included_pending','confirmed')
+    AND (job_id IS NOT NULL OR txid IS NOT NULL) ORDER BY id DESC LIMIT ?7)
     SELECT o.id,COALESCE(o.txid IS NULL AND r.status=404 AND r.failures>=2,0),
         o.next_at<=?2 AND COALESCE(r.in_flight,0)=0
-        AND MAX(COALESCE(r.local_next_at,0),COALESCE(r.server_not_before,0),
-            COALESCE(r.retained_conservative_floor,0))<=?2
+        AND MAX(COALESCE(r.local_next_at,0),COALESCE(r.server_not_before,0),COALESCE(r.retained_conservative_floor,0))<=?2
         AND NOT EXISTS(SELECT 1 FROM request_restrictions rr
-            WHERE rr.authority=?4 AND rr.origin IN (?5,?6)
-            AND rr.scope='account_authenticated'
+            WHERE rr.authority=?4 AND rr.origin IN (?5,?6) AND rr.scope='account_authenticated'
             AND rr.read_class!=0 AND rr.not_before>?2)
         AND NOT EXISTS(SELECT 1 FROM request_restrictions rr
             WHERE rr.authority=?4 AND rr.origin IN (?5,?6) AND rr.scope='resource'
-            AND rr.target=CASE WHEN o.txid IS NOT NULL
-                THEN 'receipt:'||o.txid ELSE 'job:'||o.job_id END
+            AND rr.target=CASE WHEN o.txid IS NOT NULL THEN 'receipt:'||o.txid ELSE 'job:'||o.job_id END
             AND rr.read_class!=0 AND rr.not_before>?2),
-        o.state='confirmed' AND o.txid IS NOT NULL,
-        o.updated_at,
-        o.strict_epoch
-    FROM page o LEFT JOIN read_state r
-    ON r.operation_id=o.id AND r.binding_revision=o.binding_revision AND r.retired=0
-    AND r.purpose=CASE WHEN o.txid IS NOT NULL THEN 'receipt' ELSE 'job' END
-    ORDER BY o.id DESC"
+        o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
+        o.decay_epoch,o.created_at,o.updated_at,{prov},{read_cols},o.settlement_epoch
+    FROM page o LEFT JOIN operation_evidence e ON e.operation_id=o.id {read_join} ORDER BY o.id DESC"
     )
 }
 
-/// Pure transition function for `ReconciliationProvenance::consecutive_404` on
-/// job-phase read completion. Once qualified (`prior >= 2`), transient cancellations,
-/// transport timeouts (`status == None`), and 5xx preserve the streak without
-/// fabricating new 404 evidence; HTTP 408/429/2xx/incomplete responses reset to 0.
+pub(super) fn streak_from_i64(value: i64) -> Result<Streak> {
+    match value {
+        0 => Ok(Streak::Zero),
+        1 => Ok(Streak::One),
+        2 => Ok(Streak::Two),
+        _ => bail!("invalid stored consecutive_404 count: {value}"),
+    }
+}
+
 pub(super) fn next_consecutive_404(
-    prior: u8,
+    prior: i64,
     complete: bool,
     cancel: bool,
     status: Option<u16>,
     category: Option<&str>,
-) -> u8 {
-    if complete && !cancel && status == Some(404) && matches!(category, None | Some("not_found")) {
-        prior.saturating_add(1).min(2)
-    } else if prior >= 2 && (cancel || status.is_none() || status.is_some_and(|code| code >= 500)) {
-        prior.min(2)
-    } else {
-        0
-    }
+) -> Result<u8> {
+    let before = streak_from_i64(prior)?;
+    let response = match status {
+        Some(404) if matches!(category, None | Some("not_found")) => Response::Missing404,
+        Some(404) => Response::Other404,
+        Some(code) if code >= 500 => Response::Server5xx,
+        None => Response::Transport,
+        Some(_) => Response::Other,
+    };
+    Ok(
+        match crate::decision::reconciliation::streak(
+            before,
+            Observation {
+                response,
+                complete,
+                cancelled: cancel,
+            },
+        ) {
+            Streak::Zero => 0,
+            Streak::One => 1,
+            Streak::Two => 2,
+        },
+    )
 }
 
 impl Store {
@@ -530,8 +546,13 @@ impl Store {
             usable,
         } = completion.unwrap_or_default();
         if *phase == ReadPhase::Job {
-            p.consecutive_404 =
-                next_consecutive_404(p.consecutive_404, complete, cancel, status, category);
+            p.consecutive_404 = next_consecutive_404(
+                i64::from(p.consecutive_404),
+                complete,
+                cancel,
+                status,
+                category,
+            )?;
             p.last_result_at = Some(now());
             p.last_status = status;
             if complete
@@ -1230,17 +1251,29 @@ impl Store {
         at: i64,
         pass: &mut ReconciliationPass,
     ) -> Result<bool> {
+        let Some(fact) = self.load_page_fact_by_id(id)? else {
+            return Ok(false);
+        };
+        let snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
+        self.reconciliation_delayed_fact(config, lane, &fact, &snapshot, at, pass)
+    }
+
+    fn reconciliation_delayed_fact(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        fact: &inspection::PageFact,
+        snapshot: &inspection::SnapshotFacts,
+        at: i64,
+        pass: &mut ReconciliationPass,
+    ) -> Result<bool> {
         if pass.invalidated {
             return Ok(false);
         }
-        // The age/404 producer chain is a point read, evaluated only once.
-        let Some(decay) = self.reconciliation_decay_binding_at(id, at)? else {
-            return Ok(false);
-        };
-        if let inspection::MissingJobDecay::Decayed { due_at, .. } = decay
-            && due_at <= at
-        {
-            return Ok(false);
+        match snapshot.eval_decay(fact, None)? {
+            Decay::Ordinary => return Ok(false),
+            Decay::Paced(_, due_at) if due_at <= at => return Ok(false),
+            Decay::Paced(..) | Decay::Retired => {}
         }
         self.recheck_reconciliation_database(pass)?;
         if pass.invalidated {
@@ -1276,10 +1309,7 @@ impl Store {
         }
         pass.work_revision = Some(work_revision);
         pass.policy = Some(policy);
-        let index = LaneId::ALL
-            .iter()
-            .position(|candidate| *candidate == lane)
-            .expect("known lane");
+        let index = inspection::lane_index(lane);
         let source = self.reconciliation_source_stamp(lane)?;
         if let Some(cached) = &pass.lanes[index] {
             if cached.stamp != stamp || cached.source != source {
@@ -1304,10 +1334,8 @@ impl Store {
             pass.invalidated = true;
             return Ok(false);
         }
-        // Admission may reopen when a scalar floor expires; never reuse its
-        // previous answer as a source/relevance predicate.
         cached.context.set_admission_open(true);
-        if !self.reconciliation_decay_relevant_at(config, id, &cached.context, at)? {
+        if snapshot.eval_decay(fact, Some((config, &cached.context)))? == Decay::Ordinary {
             return Ok(false);
         }
         if cached.totals.is_none() {
@@ -1334,7 +1362,7 @@ impl Store {
             cached.totals.as_mut().expect("initialized lane totals"),
         )?;
         cached.context.set_admission_open(open);
-        Ok(open)
+        Ok(snapshot.eval_decay(fact, Some((config, &cached.context)))? != Decay::Ordinary)
     }
 
     #[cfg(test)]
@@ -1391,49 +1419,39 @@ impl Store {
                 .context("journal origin missing")?,
         )?;
         let (origin_bare, origin_slash) = origin_lookup_keys(&origin);
-        let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
+        let snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
         let reconciliation_sql = reconciliation_select_sql();
         let mut stmt = self.db.prepare(&reconciliation_sql)?;
         let mut select = |cursor: i64, exclude: i64, missing_only: bool| -> Result<_> {
             let mut page = |ceiling| -> Result<(Option<i64>, i64)> {
-                let rows = stmt.query_map(
-                    params![
-                        lane.as_str(),
-                        at,
-                        ceiling,
-                        authority,
-                        origin_bare,
-                        origin_slash,
-                        RECONCILIATION_PAGE_SIZE as i64
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, bool>(1)?,
-                            row.get::<_, bool>(2)?,
-                            row.get::<_, bool>(3)?,
-                            row.get::<_, i64>(4)?,
-                            row.get::<_, Option<u64>>(5)?,
-                        ))
-                    },
-                )?;
+                let mut rows = stmt.query(params![
+                    lane.as_str(),
+                    at,
+                    ceiling,
+                    authority,
+                    origin_bare,
+                    origin_slash,
+                    RECONCILIATION_PAGE_SIZE as i64
+                ])?;
                 let mut candidate = None;
                 let mut last = 0;
-                for row in rows {
-                    let (id, missing, eligible, is_bound_confirmed, updated_at, op_epoch) = row?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let missing: bool = row.get(1)?;
+                    let eligible: bool = row.get(2)?;
                     last = id;
-                    let window_closed = is_bound_confirmed
-                        && crate::store::confirmed_settlement_window_closed(
-                            op_epoch,
-                            latest_epoch,
-                            updated_at,
-                            at,
-                        );
-                    if id != exclude
-                        && missing == missing_only
-                        && eligible
-                        && !window_closed
-                        && !self.reconciliation_delayed(config, lane, id, at, pass)?
+                    if id == exclude || missing != missing_only || !eligible {
+                        continue;
+                    }
+                    let fact = inspection::PageFact::from_row_with_id(id, row, 3)?;
+                    let settlement_epoch: Option<u64> = row.get(25)?;
+                    if !snapshot.eval_settlement_closed_fields(
+                        fact.state == "confirmed",
+                        fact.txid.is_some(),
+                        settlement_epoch,
+                        fact.updated_at,
+                    ) && !self
+                        .reconciliation_delayed_fact(config, lane, &fact, &snapshot, at, pass)?
                     {
                         candidate = Some(id);
                         break;

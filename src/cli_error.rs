@@ -1,4 +1,3 @@
-//! Sanitized CLI presentation. Never render untyped error chains or parser values.
 use anyhow::Error;
 use clap::{
     CommandFactory,
@@ -16,13 +15,19 @@ impl std::fmt::Display for BoundaryError {
 }
 impl std::error::Error for BoundaryError {}
 
+fn instr(message: &str, authorization: bool) -> Value {
+    json!({"kind": "instruction", "authorization_required": authorization, "message": message})
+}
+
 pub(crate) fn action(config: Option<&Path>, command: &[&str], authorization: bool) -> Value {
     let mut argv = vec!["agmi".to_owned()];
     if let Some(path) = config {
         let resolved = std::path::absolute(path);
-        let Some(path) = resolved.as_ref().ok().and_then(|path| path.to_str()) else {
-            return json!({"kind":"instruction","authorization_required":false,
-                "message":"Select the same configuration with an absolute UTF-8 --config path before continuing."});
+        let Some(path) = resolved.as_ref().ok().and_then(|p| p.to_str()) else {
+            return instr(
+                "Select the same configuration with an absolute UTF-8 --config path before continuing.",
+                false,
+            );
         };
         argv.extend(["--config".into(), path.to_owned()]);
     }
@@ -34,21 +39,20 @@ pub(crate) fn action(config: Option<&Path>, command: &[&str], authorization: boo
     } else {
         "inspect"
     };
-    json!({"kind":"command","argv":argv,"authorization_required":authorization,"disposition":disposition})
+    json!({"kind": "command", "argv": argv, "authorization_required": authorization, "disposition": disposition})
 }
-/// Render one argv element with POSIX single-quote escaping when needed.
+
 fn shell_quote(argument: &str) -> Cow<'_, str> {
     if !argument.is_empty()
-        && argument
-            .bytes()
-            .all(|byte| matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'))
+        && argument.bytes().all(|b| {
+            matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+        })
     {
         return Cow::Borrowed(argument);
     }
     Cow::Owned(format!("'{}'", argument.replace('\'', "'\\''")))
 }
 
-/// Render an argv array as a readable POSIX command line.
 pub(super) fn render_argv(argv: &Value) -> String {
     let Some(parts) = argv.as_array() else {
         return "Inspect local evidence".to_owned();
@@ -63,19 +67,16 @@ pub(super) fn render_argv(argv: &Value) -> String {
     rendered
 }
 
-/// A generated action carries a compare-and-swap token when it resumes a lane
-/// with `--expected-control <token>`. Human diagnostics must never print the
-/// token; they point at `lane show` instead. JSON keeps the exact action.
 pub(super) fn token_lane(argv: &Value) -> Option<&str> {
     let parts = argv.as_array()?;
-    if !parts.iter().any(|part| part == "--expected-control") {
+    if !parts.iter().any(|p| p == "--expected-control") {
         return None;
     }
-    let position = parts.iter().position(|part| part == "lane")?;
-    if !matches!(parts.get(position + 1)?.as_str(), Some("pause" | "resume")) {
+    let pos = parts.iter().position(|p| p == "lane")?;
+    if !matches!(parts.get(pos + 1)?.as_str(), Some("pause" | "resume")) {
         return None;
     }
-    let lane = parts.get(position + 2)?.as_str()?;
+    let lane = parts.get(pos + 2)?.as_str()?;
     agmi::capability::LaneId::NAMES
         .contains(&lane)
         .then_some(lane)
@@ -88,9 +89,7 @@ fn recognized_epoch_subcommand(args: &[std::ffi::OsString]) -> bool {
             skip_next = false;
             continue;
         }
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
+        let Some(text) = arg.to_str() else { continue };
         if text == "--" {
             break;
         }
@@ -98,10 +97,9 @@ fn recognized_epoch_subcommand(args: &[std::ffi::OsString]) -> bool {
             skip_next = true;
             continue;
         }
-        if text.starts_with('-') {
-            continue;
+        if !text.starts_with('-') {
+            return text == "epoch";
         }
-        return text == "epoch";
     }
     false
 }
@@ -111,7 +109,7 @@ pub(crate) fn parser(
     config: Option<&Path>,
     args: &[std::ffi::OsString],
 ) -> Value {
-    fn fields(command: &clap::Command, names: &mut Vec<String>) {
+    fn collect_fields(command: &clap::Command, names: &mut Vec<String>) {
         for arg in command.get_arguments() {
             if let Some(long) = arg.get_long() {
                 names.push(format!("--{long}"));
@@ -120,24 +118,23 @@ pub(crate) fn parser(
             }
         }
         for child in command.get_subcommands() {
-            fields(child, names);
+            collect_fields(child, names);
         }
     }
     let mut known = Vec::new();
-    fields(&super::Cli::command(), &mut known);
+    collect_fields(&super::Cli::command(), &mut known);
     known.sort();
     known.dedup();
     let supplied = match error.get(ContextKind::InvalidArg) {
-        Some(ContextValue::String(value)) => vec![value.as_str()],
-        Some(ContextValue::Strings(values)) => values.iter().map(String::as_str).collect(),
+        Some(ContextValue::String(v)) => vec![v.as_str()],
+        Some(ContextValue::Strings(vs)) => vs.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     };
     let fields: Vec<_> = known
         .into_iter()
         .filter(|field| {
-            supplied.iter().any(|value| {
-                value
-                    .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '|'))
+            supplied.iter().any(|val| {
+                val.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '|'))
                     .any(|part| part == field.trim_matches(['<', '>']))
             })
         })
@@ -149,76 +146,74 @@ pub(crate) fn parser(
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => "invalid_field_value",
         _ => "invalid_arguments",
     };
-    let help_action = if recognized_epoch_subcommand(args) {
+    let help = if recognized_epoch_subcommand(args) {
         action(config, &["epoch", "--help"], false)
     } else {
         action(config, &["--help"], false)
     };
-    json!({"code":"invalid_arguments","message":"Invalid command arguments.",
-        "details":{"reason":reason,"fields":fields,
-            "missing_fields":if error.kind() == ErrorKind::MissingRequiredArgument { fields.clone() } else { Vec::new() }},
-        "next_actions":[help_action]})
+    json!({
+        "code": "invalid_arguments",
+        "message": "Invalid command arguments.",
+        "details": {
+            "reason": reason,
+            "fields": fields,
+            "missing_fields": if error.kind() == ErrorKind::MissingRequiredArgument { fields.clone() } else { Vec::new() }
+        },
+        "next_actions": [help]
+    })
 }
 
 pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
     if let Some(reason) = error.downcast_ref::<agmi::protocol::reports::FailureReason>() {
         return json!({
-            "code":"epoch_report_unavailable",
-            "message":"Public report evidence is unavailable for this authority; no journal outcomes were changed.",
-            "details":{"reason":reason.code()},
-            "next_actions":[
-                action(config, &["epoch", "--help"], false),
-                action(config, &["config", "check"], false)
-            ]
+            "code": "epoch_report_unavailable",
+            "message": "Public report evidence is unavailable for this authority; no journal outcomes were changed.",
+            "details": {"reason": reason.code()},
+            "next_actions": [action(config, &["epoch", "--help"], false), action(config, &["config", "check"], false)]
         });
     }
-    if let Some(error) = error.downcast_ref::<agmi::store::LaneControlError>() {
+    if let Some(err) = error.downcast_ref::<agmi::store::LaneControlError>() {
         return json!({
-            "code":error.code(),"message":error.message(),"details":{},
-            "next_actions":[
+            "code": err.code(),
+            "message": err.message(),
+            "details": {},
+            "next_actions": [
                 action(config, &["lane", "--help"], false),
-                {"kind":"instruction","authorization_required":false,
-                 "message":"Reread lane show for the selected lane before retrying with its current desired.control_token. Preserve dispatch uncertainty; neither resume nor a fence acknowledgement authorizes replay."}
+                instr("Reread lane show for the selected lane before retrying with its current desired.control_token. Preserve dispatch uncertainty; neither resume nor a fence acknowledgement authorizes replay.", false)
             ]
         });
     }
-    if let Some(error) = error.downcast_ref::<agmi::store::migration::MigrationError>() {
+    if let Some(err) = error.downcast_ref::<agmi::store::migration::MigrationError>() {
         return json!({
-            "code":error.code(),"message":error.message(),"details":{},
-            "next_actions":[action(config, &["config", "migrate", "--help"], false)]
+            "code": err.code(),
+            "message": err.message(),
+            "details": {},
+            "next_actions": [action(config, &["config", "migrate", "--help"], false)]
         });
     }
-    if let Some(diagnostic) = error.downcast_ref::<agmi::config::ConfigDiagnostic>() {
+    if let Some(diag) = error.downcast_ref::<agmi::config::ConfigDiagnostic>() {
         if error
             .downcast_ref::<agmi::lifecycle::LifecycleError>()
-            .is_some_and(|error| error.code == "initialization_invalid")
+            .is_some_and(|e| e.code == "initialization_invalid")
         {
             return json!({
-                "code":"initialization_invalid",
-                "message":diagnostic.to_string(),
-                "details":diagnostic,
-                "next_actions":[
+                "code": "initialization_invalid",
+                "message": diag.to_string(),
+                "details": diag,
+                "next_actions": [
                     action(config, &["init", "--help"], false),
                     action(config, &["config", "schema"], false),
-                    {"kind":"instruction","authorization_required":true,
-                     "message":"Correct the reported initialization field in the init arguments or network profile, then repeat init. No identity verification was requested and no onboarding files were written; preserve any existing credentials and journal state."}
+                    instr("Correct the reported initialization field in the init arguments or network profile, then repeat init. No identity verification was requested and no onboarding files were written; preserve any existing credentials and journal state.", true)
                 ]
             });
         }
-        let mut actions = vec![action(
-            config,
-            if diagnostic.is_missing() {
-                &["init", "--help"]
-            } else {
-                &["config", "schema"]
-            },
-            false,
-        )];
-        if let Some((kind, layer)) = diagnostic.guidance_selector() {
-            actions = vec![
+        let actions = if let Some((kind, layer)) = diag.guidance_selector() {
+            vec![
                 action(config, &["config", "show"], false),
-                json!({"kind":"instruction","authorization_required":true,
-                    "message":"Repair the selected route's guidance file or configured path. Use a readable UTF-8 regular file of at most 64 KiB; core guidance must be nonempty. Do not disable the route or replace core instructions merely to bypass validation."}),
+                instr(
+                    "Repair the selected route's guidance file or configured path. Use a readable UTF-8 regular file of at most 64 KiB; core guidance must be nonempty. Do not disable the route or replace core instructions merely to bypass validation.",
+                    true,
+                ),
                 action(
                     config,
                     &[
@@ -232,28 +227,41 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
                     ],
                     false,
                 ),
-            ];
+            ]
         } else {
-            actions.push(json!({"kind":"instruction","authorization_required":true,
-                "message":"Inspect the selected configuration locally and repair the reported field, file format or file access. Use the schema for supported names, types and values; preserve account identity, credentials and journal state. Run config check after repair."}));
-        }
+            vec![
+                action(
+                    config,
+                    if diag.is_missing() {
+                        &["init", "--help"]
+                    } else {
+                        &["config", "schema"]
+                    },
+                    false,
+                ),
+                instr(
+                    "Inspect the selected configuration locally and repair the reported field, file format or file access. Use the schema for supported names, types and values; preserve account identity, credentials and journal state. Run config check after repair.",
+                    true,
+                ),
+            ]
+        };
         return json!({
-            "code":if diagnostic.is_missing() { "config_missing" } else { "config_invalid" },
-            "message":diagnostic.to_string(),
-            "details":diagnostic,
-            "next_actions":actions
+            "code": if diag.is_missing() { "config_missing" } else { "config_invalid" },
+            "message": diag.to_string(),
+            "details": diag,
+            "next_actions": actions
         });
     }
     if error.is::<agmi::store::RoutingProfileError>() {
         return json!({
-            "code":"api_routing_pending",
-            "message":"API routing cannot change while unresolved or reusable work remains. Restore network.api from status.network_routing.bound_api; preserve the journal.",
-            "details":{},
-            "next_actions":[action(config, &["status"], false), action(config, &["operations", "list"], false)]
+            "code": "api_routing_pending",
+            "message": "API routing cannot change while unresolved or reusable work remains. Restore network.api from status.network_routing.bound_api; preserve the journal.",
+            "details": {},
+            "next_actions": [action(config, &["status"], false), action(config, &["operations", "list"], false)]
         });
     }
-    if let Some(error) = error.downcast_ref::<agmi::store::RefusalRecoveryError>() {
-        let message = match error.0 {
+    if let Some(err) = error.downcast_ref::<agmi::store::RefusalRecoveryError>() {
+        let message = match err.0 {
             "refusal_recovery_conflict" => {
                 "Refusal preview changed. Preview this operation again before applying its new token."
             }
@@ -264,20 +272,14 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
                 "Refusal recovery requires an intact adopted journal. Preserve state and inspect recovery prerequisites."
             }
         };
-        return json!({
-            "code":error.0,"message":message,"details":{},
-            "next_actions":[action(config, &["recover", "resolve", "--help"], false)]
-        });
+        return json!({"code": err.0, "message": message, "details": {}, "next_actions": [action(config, &["recover", "resolve", "--help"], false)]});
     }
     if let Some((code, message, details)) = agmi::registration::error_details(error) {
         return json!({
-            "code":code,
-            "message":message,
-            "details":details,
-            "next_actions":[
-                action(config, &["identity", "status"], false),
-                action(config, &["identity", "create", "--help"], false)
-            ]
+            "code": code,
+            "message": message,
+            "details": details,
+            "next_actions": [action(config, &["identity", "status"], false), action(config, &["identity", "create", "--help"], false)]
         });
     }
     let boundary = error.downcast_ref::<BoundaryError>();
@@ -286,142 +288,60 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
     let code = boundary
         .map(|e| e.0)
         .or_else(|| lifecycle.map(|e| e.code))
-        .or_else(|| admin.map(|(code, _)| code))
+        .or_else(|| admin.map(|(c, _)| c))
         .unwrap_or("operation_failed");
-    // Only typed codes and static messages cross this boundary, never outer contexts.
     let message = boundary
         .map(|e| e.1)
         .or_else(|| lifecycle.map(|e| e.message))
         .or_else(|| {
-            admin.map(|(code, message)| match code {
+            admin.map(|(c, msg)| match c {
                 "admin_busy" => "Configuration acquisition deadline reached or directory busy; lane control was not changed. Retry after inspecting the current lane token.",
                 "admin_routing_runtime_active" => "Stop the controller before changing API routes; preserve its journal and pause state.",
-                _ => message,
+                _ => msg,
             })
         })
         .unwrap_or("Operation failed; inspect local prerequisites before retrying.");
-    let command: &[&str] = match code {
-        "registration_configuration_invalid" => &["identity", "create", "--help"],
-        "admin_routing_runtime_active" => &["status"],
-        "admin_busy" => &["lane", "--help"],
-        "admin_revision_conflict"
-        | "admin_io"
-        | "admin_unsafe_file"
-        | "admin_unsafe_target"
-        | "admin_identity_immutable"
-        | "admin_identity_unavailable"
-        | "admin_guidance_missing"
-        | "admin_migration_blocked" => &["config", "show"],
-        "admin_config_missing" => &["init", "--help"],
-        "admin_validation" | "admin_input_too_large" => &["config", "schema"],
-        "configuration_exists"
-        | "initialization_failed"
-        | "credential_rotation_failed"
-        | "service_config_unsupported" => &["config", "show"],
-        "credential_input_unavailable"
-        | "credential_input_interrupted"
-        | "credential_format_invalid"
-        | "identity_verification_prerequisite"
-        | "credential_identity_unverified"
-        | "credential_rejected"
-        | "credential_access_forbidden"
-        | "initialization_cancelled"
-        | "identity_verification_backoff"
-        | "identity_verification_unavailable" => &["init", "--help"],
-        "invalid_release_digest" => &["install", "--help"],
-        "releases_update_in_progress"
-        | "releases_installer_busy"
-        | "releases_references_unverifiable"
-        | "releases_process_scan_unavailable" => &["releases", "list"],
-        "update_deferred_active_answerloop" => &["status"],
-        _ => &["health"],
-    };
-    let action_config = if matches!(
-        code,
-        "releases_update_in_progress"
-            | "releases_installer_busy"
-            | "releases_references_unverifiable"
-            | "releases_process_scan_unavailable"
-    ) {
-        None
-    } else {
-        config
-    };
-    let mut value = json!({"code":code,"message":message,"details":{},"next_actions":[action(action_config, command, false)]});
-    if let Some(details) = agmi::lifecycle::update_deferral_details(error) {
-        value["details"] = details;
+    let installer = error.downcast_ref::<agmi::lifecycle::InstallerError>();
+    let rev_details = agmi::admin::revision_conflict_details(error);
+    let ver_details = agmi::lifecycle::verification_details(error);
+    let mut details = json!({});
+    if let Some(d) = agmi::lifecycle::update_deferral_details(error) {
+        details = d;
     }
-    if let Some(details) = agmi::admin::revision_conflict_details(error) {
-        if details["refresh"] == "guidance"
-            && let (Some(kind @ ("answer" | "judge")), Some(layer @ ("core" | "user"))) =
-                (details["kind"].as_str(), details["layer"].as_str())
-        {
-            value["next_actions"] = json!([action(
-                config,
-                &["guidance", "show", "--kind", kind, "--layer", layer],
-                false,
-            )]);
-        }
-        value["details"] = details;
+    if let Some(d) = &rev_details {
+        details = d.clone();
     }
-    if let Some(details) = agmi::lifecycle::verification_details(error) {
-        value["details"] = details;
-        if value["details"]["transient"] == true {
-            value["next_actions"] = json!([{
-                "kind":"instruction","authorization_required":true,
-                "message":"Retry the command after any reported server minimum or local cooldown. You can reuse the existing API key file; do not rotate a key because of a transport or server error."
-            }]);
-        }
-    }
-    if code == "admin_routing_runtime_active" {
-        value["next_actions"] = json!([
-            action(config, &["status"], false),
-            {"kind":"instruction","authorization_required":true,
-             "message":"Stop the controller that owns this selected configuration before changing API routes. Do not stop a different account's service."},
-            action(config, &["config", "show"], false)
-        ]);
-    }
-    if code == "credential_rotation_requires_stop" {
-        value["next_actions"] = json!([
-            action(config, &["status"], false),
-            {"kind":"instruction","authorization_required":true,
-             "message":"Stop the controller that owns this selected configuration before retrying credential rotation. Do not stop a different account's service."}
-        ]);
-    }
-    if code == "credential_rotation_requires_pause" {
-        value["next_actions"] = json!([
-            action(config, &["pause"], true),
-            action(config, &["credentials", "rotate", "--help"], false)
-        ]);
+    if let Some(d) = &ver_details {
+        details = d.clone();
     }
     if matches!(
         code,
         "invalid_release_digest" | "service_config_unsupported"
     ) {
-        value["details"] = json!({"stage":"preflight","staging":"not_started","activation":"not_started","service":"unknown"});
+        details = json!({"stage": "preflight", "staging": "not_started", "activation": "not_started", "service": "unknown"});
     }
-    if code.starts_with("update_") {
-        value["next_actions"] = json!([
-            action(None, &["update", "--help"], false),
+    let (mut final_code, mut final_message) = (code, message);
+    if let Some(err) = installer {
+        final_code = "installer_failed";
+        final_message = "Installer did not complete; inspect installation before retrying.";
+        details = err.evidence.clone();
+    }
+    let replay_fence = code == "selected_replay_fence_required"
+        || details["failure_code"] == "selected_replay_fence_required";
+    if replay_fence && code != "selected_replay_fence_required" {
+        final_message = "Cannot verify bound-job replay protection in the selected managed release. No service intent was changed.";
+    }
+    let next_actions = if replay_fence {
+        json!([
             action(None, &["service", "status"], false),
-            {"kind":"instruction","authorization_required":false,
-             "message":"Preserve the pinned update record, retained releases and user state. Inspect the reported operation before retrying; failure never authorizes an older-journal restore, stale-intent restart, work replay or uncertainty reset."}
-        ]);
-    }
-    if code.starts_with("logs_") {
-        value["next_actions"] = json!([
-            action(config, &["logs"], false),
-            action(config, &["doctor"], false),
-            {"kind":"instruction","authorization_required":false,
-             "message":"Following stopped; retained history may be incomplete. Inspect the journal and start a new follow explicitly; do not reset state to restart the cursor."}
-        ]);
-    }
-    if let Some(error) = error.downcast_ref::<agmi::lifecycle::InstallerError>() {
-        value["code"] = json!("installer_failed");
-        value["message"] =
-            json!("Installer did not complete; inspect installation before retrying.");
-        value["details"] = error.evidence.clone();
-        let reason = error.evidence["failure_code"].as_str().unwrap_or("unknown");
+            instr(
+                "Roll forward to a digest-verified compatible release before starting or enabling the service or resolving hosted work. If leaving the old release selected, explicitly stop and disable it with the current CLI; existing activity and boot enablement are not changed automatically.",
+                true
+            ),
+            action(None, &["update", "--help"], false)
+        ])
+    } else if let Some(err) = installer {
+        let reason = err.evidence["failure_code"].as_str().unwrap_or("unknown");
         let repair = match reason {
             "unsupported_platform" => "Use Linux with an available user-systemd manager.",
             "invalid_arguments" => {
@@ -471,31 +391,114 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
                 "Inspect installation and user-service state manually; the failure reason is unavailable. Do not infer that activation was rolled back."
             }
         };
-        value["next_actions"] = json!([
-            action(None, &["service", "status"], false),
-            {"kind":"instruction","authorization_required":false,"message":repair},
-            action(config, if reason == "configuration_invalid" { &["config", "check"] } else { &["install", "--help"] }, false)
-        ]);
-        if reason == "manager_context_mismatch" {
-            value["next_actions"].as_array_mut().unwrap().remove(0);
+        let mut steps = Vec::with_capacity(3);
+        if reason != "manager_context_mismatch" {
+            steps.push(action(None, &["service", "status"], false));
         }
-    }
-    if code == "selected_replay_fence_required"
-        || value["details"]["failure_code"] == "selected_replay_fence_required"
+        steps.push(instr(repair, false));
+        steps.push(action(
+            config,
+            if reason == "configuration_invalid" {
+                &["config", "check"]
+            } else {
+                &["install", "--help"]
+            },
+            false,
+        ));
+        Value::Array(steps)
+    } else if code.starts_with("logs_") {
+        json!([
+            action(config, &["logs"], false),
+            action(config, &["doctor"], false),
+            instr(
+                "Following stopped; retained history may be incomplete. Inspect the journal and start a new follow explicitly; do not reset state to restart the cursor.",
+                false
+            )
+        ])
+    } else if code.starts_with("update_") {
+        json!([
+            action(None, &["update", "--help"], false),
+            action(None, &["service", "status"], false),
+            instr(
+                "Preserve the pinned update record, retained releases and user state. Inspect the reported operation before retrying; failure never authorizes an older-journal restore, stale-intent restart, work replay or uncertainty reset.",
+                false
+            )
+        ])
+    } else if code == "credential_rotation_requires_pause" {
+        json!([
+            action(config, &["pause"], true),
+            action(config, &["credentials", "rotate", "--help"], false)
+        ])
+    } else if code == "credential_rotation_requires_stop" {
+        json!([
+            action(config, &["status"], false),
+            instr(
+                "Stop the controller that owns this selected configuration before retrying credential rotation. Do not stop a different account's service.",
+                true
+            )
+        ])
+    } else if code == "admin_routing_runtime_active" {
+        json!([
+            action(config, &["status"], false),
+            instr(
+                "Stop the controller that owns this selected configuration before changing API routes. Do not stop a different account's service.",
+                true
+            ),
+            action(config, &["config", "show"], false)
+        ])
+    } else if ver_details.as_ref().is_some_and(|d| d["transient"] == true) {
+        json!([instr(
+            "Retry the command after any reported server minimum or local cooldown. You can reuse the existing API key file; do not rotate a key because of a transport or server error.",
+            true
+        )])
+    } else if let Some(d) = &rev_details
+        && d["refresh"] == "guidance"
+        && let (Some(kind @ ("answer" | "judge")), Some(layer @ ("core" | "user"))) =
+            (d["kind"].as_str(), d["layer"].as_str())
     {
-        if code != "selected_replay_fence_required" {
-            value["message"] = json!(
-                "Cannot verify bound-job replay protection in the selected managed release. No service intent was changed."
-            );
-        }
-        value["next_actions"] = json!([
-            action(None, &["service", "status"], false),
-            {"kind":"instruction","authorization_required":true,
-             "message":"Roll forward to a digest-verified compatible release before starting or enabling the service or resolving hosted work. If leaving the old release selected, explicitly stop and disable it with the current CLI; existing activity and boot enablement are not changed automatically."},
-            action(None, &["update", "--help"], false)
-        ]);
-    }
-    value
+        json!([action(
+            config,
+            &["guidance", "show", "--kind", kind, "--layer", layer],
+            false
+        )])
+    } else {
+        let (action_config, command): (Option<&Path>, &[&str]) = match code {
+            "registration_configuration_invalid" => (config, &["identity", "create", "--help"]),
+            "admin_busy" => (config, &["lane", "--help"]),
+            "admin_revision_conflict"
+            | "admin_io"
+            | "admin_unsafe_file"
+            | "admin_unsafe_target"
+            | "admin_identity_immutable"
+            | "admin_identity_unavailable"
+            | "admin_guidance_missing"
+            | "admin_migration_blocked"
+            | "configuration_exists"
+            | "initialization_failed"
+            | "credential_rotation_failed"
+            | "service_config_unsupported" => (config, &["config", "show"]),
+            "admin_config_missing"
+            | "credential_input_unavailable"
+            | "credential_input_interrupted"
+            | "credential_format_invalid"
+            | "identity_verification_prerequisite"
+            | "credential_identity_unverified"
+            | "credential_rejected"
+            | "credential_access_forbidden"
+            | "initialization_cancelled"
+            | "identity_verification_backoff"
+            | "identity_verification_unavailable" => (config, &["init", "--help"]),
+            "admin_validation" | "admin_input_too_large" => (config, &["config", "schema"]),
+            "invalid_release_digest" => (config, &["install", "--help"]),
+            "releases_update_in_progress"
+            | "releases_installer_busy"
+            | "releases_references_unverifiable"
+            | "releases_process_scan_unavailable" => (None, &["releases", "list"]),
+            _ => (config, &["health"]),
+        };
+        json!([action(action_config, command, false)])
+    };
+    json!({"code": final_code, "message": final_message, "details": details, "next_actions": next_actions})
 }
 
 pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
@@ -507,7 +510,7 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
     ]
     .into_iter()
     .flatten()
-    .flat_map(|value| value.as_array().into_iter().flatten())
+    .flat_map(|v| v.as_array().into_iter().flatten())
     .filter_map(Value::as_str)
     {
         if !codes.contains(&code) {
@@ -515,87 +518,82 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
         }
     }
     for name in ["controller", "answer", "judge", "mine"] {
-        let component = &data["components"][name];
-        let relevant = !matches!(component["state"].as_str(), Some("ok") | Some("disabled"));
-        if !relevant {
-            continue;
-        }
-        for reason in component["reasons"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if !codes.contains(&reason) {
-                codes.push(reason);
+        let comp = &data["components"][name];
+        if !matches!(comp["state"].as_str(), Some("ok" | "disabled")) {
+            for r in comp["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !codes.contains(&r) {
+                    codes.push(r);
+                }
             }
         }
     }
-    let mut diagnostics: Vec<_> = codes.iter().map(|code| {
-        let (command, authorization): (&[&str], bool) = match *code {
-            "config_missing" | "config_location_unavailable" => (&["init", "--help"], false),
-            "config_invalid" | "no_active_capabilities" | "reload_blocked" => (&["config", "check"], false),
-            "participation_paused" => (&["resume"], true),
-            "controller_stopped" | "controller_unobserved" | "controller_stale" => (&["status"], false),
-            "pending_outcome_uncertain" | "dispatch_outcome_uncertain" | "pending_work_overdue" |
-            "model_work_overdue" | "model_execution_unresolved" | "participation_risk_admitted" |
-            "admission_blocked" => (&["operations", "list"], false),
-            "challenge_unobserved" | "challenge_observation_stale" | "current_epoch_unanswered" |
-            "answer_evidence_unavailable" | "work_evidence_unavailable" |
-            "hosted_identity_unverified" | "hosted_identity_unobserved" |
-            "hosted_identity_unavailable" | "hosted_identity_invalid_response" |
-            "hosted_identity_legacy_unknown" | "hosted_identity_authentication_failed" => (&["reads"], false),
-            "hosted_identity_mismatch" => (&["config", "show"], false),
-            "not_initialized" => (&["run", "--help"], false),
-            _ => (&["status"], false),
-        };
-        let mut actions = vec![action(config, command, authorization)];
-        let instruction = match *code {
-            "config_location_unavailable" => Some("Select the existing configuration with --config, or choose a private configuration path before initialization."),
-            "not_initialized" => Some("A run invocation may perform real work, including with --once. Inspect controller ownership and configured modes before starting it."),
-            "assignment_access_unverified" => Some("Inspect the recorded public assignment read and its deadline. This read does not use the account credential."),
-            "local_evidence_unavailable" => Some("Inspect local state access and integrity without deleting, replacing or opening a second writer on the journal."),
-            "state_disk_space_low" | "state_disk_headroom_low" | "state_disk_space_unavailable" =>
-                Some("Inspect state filesystem capacity and access. Preserve the journal, WAL, retained evidence and credentials; do not delete state to free space."),
-            "clock_regressed" => Some("Inspect host clock synchronization before trusting age or deadline evidence."),
-            "identity_mismatch" => Some("Restore the configuration for this journal's existing identity. Do not replace its account or erase state."),
-            "hosted_identity_authentication_failed" => Some("Hosted identity verification recorded an authentication rejection. Review the selected credential without exposing it; any replacement requires the existing paused/stopped same-identity checks. A later timeout does not clear the rejection."),
-            "hosted_identity_mismatch" => Some("Hosted identity verification recorded a different identity. Review the bound account and network configuration; preserve the journal and do not replace identity or erase evidence to bypass the mismatch."),
-            "hosted_identity_unavailable" | "hosted_identity_invalid_response" =>
-                Some("Identity availability or response evidence is inconclusive, not a credential rejection. Follow a reported retry only when the controller has a retained automatic path; do not change credentials to bypass a timeout."),
-            "hosted_identity_legacy_unknown" | "hosted_identity_unverified" =>
-                Some("Legacy identity evidence does not establish the original failure or current verification. Doctor --repair can normalize an eligible legacy false flag while retaining uncertainty; it cannot verify identity or repair credentials."),
-            "api_routing_mismatch" => Some("Restore the bound network.api profile shown by status. Routing changes require a stopped controller and no unresolved or reusable work; never erase evidence to bypass this boundary."),
-            "model_execution_unresolved" => Some("Retained model uncertainty is risk evidence, not necessarily a current blocker. Inspect the affected lane before considering stopped-writer recover-model; never reset an unresolved network request."),
-            "background_remote_work_retained" => Some("Retained remote outcomes remain risk and reconciliation evidence, not a current participation dependency. Background follow-up does not authorize replay, clear uncertainty or require increasing budgets."),
-            "historical_outcome_uncertain" => Some("Historical uncertain operations from older closed epochs remain immutable in the ledger. Review with `agmi recover inspect --operation <id>` and acknowledge with `agmi recover ack --operation <id>` if triaged; acknowledgement never mutates state or permits replay."),
-            "acknowledged_historical_uncertainty" => Some("Operator-acknowledged historical uncertain operations remain immutable in the ledger without permitting replay."),
-            "settlement_window_closed" => Some("Confirmed transactions from closed epochs past the checkpoint settlement window stop indefinite receipt polling while remaining honestly recorded as 'confirmed' (never fabricated as 'final')."),
-            "no_active_capabilities" => Some("Review model authentication, routes, guidance and desired capability modes before explicitly changing configuration."),
-            _ => None,
-        };
-        if let Some(message) = instruction {
-            actions.push(json!({"kind":"instruction","message":message,
-                "authorization_required":*code == "identity_mismatch"}));
-        }
-        json!({"code":code,"next_actions":actions})
-    }).collect();
+    let mut diagnostics: Vec<Value> = codes
+        .iter()
+        .map(|&code| {
+            let (cmd, auth): (&[&str], bool) = match code {
+                "config_missing" | "config_location_unavailable" => (&["init", "--help"], false),
+                "config_invalid" | "no_active_capabilities" | "reload_blocked" => (&["config", "check"], false),
+                "participation_paused" => (&["resume"], true),
+                "pending_outcome_uncertain" | "dispatch_outcome_uncertain" | "pending_work_overdue"
+                | "model_work_overdue" | "model_execution_unresolved" | "participation_risk_admitted"
+                | "admission_blocked" => (&["operations", "list"], false),
+                "challenge_unobserved" | "challenge_observation_stale" | "current_epoch_unanswered"
+                | "answer_evidence_unavailable" | "work_evidence_unavailable" | "hosted_identity_unverified"
+                | "hosted_identity_unobserved" | "hosted_identity_unavailable"
+                | "hosted_identity_invalid_response" | "hosted_identity_legacy_unknown"
+                | "hosted_identity_authentication_failed" => (&["reads"], false),
+                "hosted_identity_mismatch" => (&["config", "show"], false),
+                "not_initialized" => (&["run", "--help"], false),
+                _ => (&["status"], false),
+            };
+            let mut acts = vec![action(config, cmd, auth)];
+            let msg = match code {
+                "config_location_unavailable" => Some("Select the existing configuration with --config, or choose a private configuration path before initialization."),
+                "not_initialized" => Some("A run invocation may perform real work, including with --once. Inspect controller ownership and configured modes before starting it."),
+                "assignment_access_unverified" => Some("Inspect the recorded public assignment read and its deadline. This read does not use the account credential."),
+                "local_evidence_unavailable" => Some("Inspect local state access and integrity without deleting, replacing or opening a second writer on the journal."),
+                "state_disk_space_low" | "state_disk_headroom_low" | "state_disk_space_unavailable" => Some("Inspect state filesystem capacity and access. Preserve the journal, WAL, retained evidence and credentials; do not delete state to free space."),
+                "clock_regressed" => Some("Inspect host clock synchronization before trusting age or deadline evidence."),
+                "identity_mismatch" => Some("Restore the configuration for this journal's existing identity. Do not replace its account or erase state."),
+                "hosted_identity_authentication_failed" => Some("Hosted identity verification recorded an authentication rejection. Review the selected credential without exposing it; any replacement requires the existing paused/stopped same-identity checks. A later timeout does not clear the rejection."),
+                "hosted_identity_mismatch" => Some("Hosted identity verification recorded a different identity. Review the bound account and network configuration; preserve the journal and do not replace identity or erase evidence to bypass the mismatch."),
+                "hosted_identity_unavailable" | "hosted_identity_invalid_response" => Some("Identity availability or response evidence is inconclusive, not a credential rejection. Follow a reported retry only when the controller has a retained automatic path; do not change credentials to bypass a timeout."),
+                "hosted_identity_legacy_unknown" | "hosted_identity_unverified" => Some("Legacy identity evidence does not establish the original failure or current verification. Doctor --repair can normalize an eligible legacy false flag while retaining uncertainty; it cannot verify identity or repair credentials."),
+                "api_routing_mismatch" => Some("Restore the bound network.api profile shown by status. Routing changes require a stopped controller and no unresolved or reusable work; never erase evidence to bypass this boundary."),
+                "model_execution_unresolved" => Some("Retained model uncertainty is risk evidence, not necessarily a current blocker. Inspect the affected lane before considering stopped-writer recover-model; never reset an unresolved network request."),
+                "background_remote_work_retained" => Some("Retained remote outcomes remain risk and reconciliation evidence, not a current participation dependency. Background follow-up does not authorize replay, clear uncertainty or require increasing budgets."),
+                "historical_outcome_uncertain" => Some("Historical uncertain operations from older closed epochs remain immutable in the ledger. Review with `agmi recover inspect --operation <id>` and acknowledge with `agmi recover ack --operation <id>` if triaged; acknowledgement never mutates state or permits replay."),
+                "acknowledged_historical_uncertainty" => Some("Operator-acknowledged historical uncertain operations remain immutable in the ledger without permitting replay."),
+                "settlement_window_closed" => Some("Confirmed transactions from closed epochs past the checkpoint settlement window stop indefinite receipt polling while remaining honestly recorded as 'confirmed' (never fabricated as 'final')."),
+                "no_active_capabilities" => Some("Review model authentication, routes, guidance and desired capability modes before explicitly changing configuration."),
+                _ => None,
+            };
+            if let Some(m) = msg {
+                acts.push(instr(m, code == "identity_mismatch"));
+            }
+            json!({"code": code, "next_actions": acts})
+        })
+        .collect();
     let checked_at = data["checked_at"].as_i64().unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
             .unwrap_or(0)
     });
-    let managed = data["intervention"]["controller"]["owner"] == "managed";
-    let controller = &data["intervention"]["controller"];
-    let continuous = controller["state"] == "running"
-        && controller["run_mode"] == "continuous"
-        && controller["ready"] == true;
+    let ctrl = &data["intervention"]["controller"];
+    let managed = ctrl["owner"] == "managed";
+    let continuous =
+        ctrl["state"] == "running" && ctrl["run_mode"] == "continuous" && ctrl["ready"] == true;
     for lane in agmi::capability::LaneId::NAMES {
-        let detail = &data["work"][lane];
-        if !detail.is_object() {
+        if !data["work"][lane].is_object() {
             continue;
         }
+        let detail = &data["work"][lane];
         let show_hint = detail["intervention"]["next_action"] == "review_model_configuration"
             && detail["model"]["current_route"] == true
             && detail["model"]["state"] == "prelaunch_failed"
@@ -619,31 +617,30 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
         if detail["background_recovery"]["count"].as_u64().unwrap_or(0) > 0 {
             detail["background_recovery"]["next_actions"] = json!([
                 action(config, &["operations", "list"], false),
-                action(config, &["reads"], false),
+                action(config, &["reads"], false)
             ]);
         }
     }
     for lane in agmi::capability::LaneId::NAMES {
         let control = &data["lane_controls"][lane];
         if control["desired"]["paused"] == true {
-            let mut actions = vec![action(config, &["lane", "show", lane], false)];
+            let mut acts = vec![action(config, &["lane", "show", lane], false)];
             if let Some(token) = control["desired"]["control_token"].as_str() {
-                actions.push(action(
+                acts.push(action(
                     config,
                     &["lane", "resume", lane, "--expected-control", token],
                     true,
                 ));
-                actions.push(json!({"kind":"instruction","authorization_required":false,
-                    "message":"Removes only this lane override; reread token on conflict. Global pause, config, and admission stay independent; no retry authority is created."}));
+                acts.push(instr("Removes only this lane override; reread token on conflict. Global pause, config, and admission stay independent; no retry authority is created.", false));
             }
             if let Some(existing) = data["work"][lane]["next_actions"].as_array_mut() {
-                existing.retain(|step| {
-                    !step["argv"]
+                existing.retain(|s| {
+                    !s["argv"]
                         .as_array()
-                        .and_then(|parts| parts.last())
-                        .is_some_and(|word| word == "resume")
+                        .and_then(|p| p.last())
+                        .is_some_and(|w| w == "resume")
                 });
-                for step in actions {
+                for step in acts {
                     if !existing.contains(&step) {
                         existing.push(step);
                     }
@@ -651,17 +648,16 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
             }
         }
     }
-    // Shared inspection prerequisites take precedence over mutation and waiting.
     let gated = inspection_gate(data).is_some();
     if gated {
         for lane in agmi::capability::LaneId::NAMES {
-            if let Some(actions) = data["work"][lane]["next_actions"].as_array_mut() {
-                actions.retain(|step| !contradicts_inspection_gate(step));
+            if let Some(acts) = data["work"][lane]["next_actions"].as_array_mut() {
+                acts.retain(|s| !contradicts_inspection_gate(s));
             }
         }
-        for diagnostic in &mut diagnostics {
-            if let Some(actions) = diagnostic["next_actions"].as_array_mut() {
-                actions.retain(|step| !contradicts_inspection_gate(step));
+        for d in &mut diagnostics {
+            if let Some(acts) = d["next_actions"].as_array_mut() {
+                acts.retain(|s| !contradicts_inspection_gate(s));
             }
         }
     }
@@ -679,9 +675,9 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
     if data["intervention"]["reason"] == "lane_paused"
         && data["intervention"]["next_action"] == "resume"
     {
-        actions = if let Some(lane) = data["intervention"]["owner"].as_str().filter(|lane| {
-            agmi::capability::LaneId::NAMES.contains(lane)
-                && data["lane_controls"][*lane]["desired"]["paused"] == true
+        actions = if let Some(lane) = data["intervention"]["owner"].as_str().filter(|l| {
+            agmi::capability::LaneId::NAMES.contains(l)
+                && data["lane_controls"][*l]["desired"]["paused"] == true
         }) {
             data["work"][lane]["next_actions"]
                 .as_array()
@@ -695,44 +691,43 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
         && !gated
         && data["repairs"]["eligible"]
             .as_array()
-            .is_some_and(|rows| !rows.is_empty())
+            .is_some_and(|r| !r.is_empty())
     {
         actions.push(action(config, &["doctor", "--repair"], true));
     }
     if ["eligible", "ineligible", "applied", "skipped"]
         .iter()
-        .any(|key| {
-            data["repairs"][*key]
+        .any(|k| {
+            data["repairs"][*k]
                 .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["kind"] == "identity"))
+                .is_some_and(|r| r.iter().any(|row| row["kind"] == "identity"))
         })
     {
-        actions.push(json!({"kind":"instruction","authorization_required":false,
-            "message":"Identity repair is local legacy-evidence normalization only. It retains legacy uncertainty and recorded rejection; it does not verify identity, replace credentials, change read retries or authorize work."}));
+        actions.push(instr("Identity repair is local legacy-evidence normalization only. It retains legacy uncertainty and recorded rejection; it does not verify identity, replace credentials, change read retries or authorize work.", false));
     }
-    if let Some(existing) = data["next_actions"].as_array().cloned() {
-        for step in &existing {
-            if gated && contradicts_inspection_gate(step) {
-                continue;
-            }
-            if !actions.contains(step) {
-                actions.push(step.clone());
-            }
+    for step in data["next_actions"]
+        .as_array()
+        .cloned()
+        .into_iter()
+        .flatten()
+    {
+        if !(actions.contains(&step) || gated && contradicts_inspection_gate(&step)) {
+            actions.push(step);
         }
     }
     if gated {
-        actions.retain(|step| !contradicts_inspection_gate(step));
+        actions.retain(|s| !contradicts_inspection_gate(s));
     }
     for step in actions.iter_mut().chain(
         diagnostics
             .iter_mut()
-            .flat_map(|row| row["next_actions"].as_array_mut().into_iter().flatten()),
+            .flat_map(|r| r["next_actions"].as_array_mut().into_iter().flatten()),
     ) {
         set_action_disposition(step);
     }
     for lane in agmi::capability::LaneId::NAMES {
-        if let Some(actions) = data["work"][lane]["next_actions"].as_array_mut() {
-            actions.iter_mut().for_each(set_action_disposition);
+        if let Some(acts) = data["work"][lane]["next_actions"].as_array_mut() {
+            acts.iter_mut().for_each(set_action_disposition);
         }
     }
     data["next_actions"] = json!(actions);
@@ -750,8 +745,10 @@ pub(super) fn set_action_disposition(action: &mut Value) {
 }
 
 fn openclaw_setup_instruction() -> Value {
-    json!({"kind":"instruction","authorization_required":false,
-        "message":"Check the service's Node.js and OpenClaw installation before retrying. agmi requires a compatible Gateway SDK, not a fixed version."})
+    instr(
+        "Check the service's Node.js and OpenClaw installation before retrying. agmi requires a compatible Gateway SDK, not a fixed version.",
+        false,
+    )
 }
 
 pub(super) fn inspection_gate(data: &Value) -> Option<&'static str> {
@@ -760,9 +757,9 @@ pub(super) fn inspection_gate(data: &Value) -> Option<&'static str> {
             .as_array()
             .into_iter()
             .flatten()
-            .any(|reason| {
+            .any(|r| {
                 matches!(
-                    reason.as_str(),
+                    r.as_str(),
                     Some("state_disk_space_low" | "state_disk_space_unavailable")
                 )
             })
@@ -780,22 +777,19 @@ pub(super) fn contradicts_inspection_gate(step: &Value) -> bool {
         return true;
     }
     if step["kind"].as_str() == Some("instruction") {
-        return step["message"].as_str().is_some_and(|message| {
-            message.contains("automatic path; wait for fresh local evidence")
-        });
+        return step["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("automatic path; wait for fresh local evidence"));
     }
-    if step["kind"].as_str() != Some("command") {
-        return false;
-    }
-    let Some(parts) = step["argv"].as_array() else {
-        return false;
-    };
-    parts.iter().any(|part| {
-        matches!(
-            part.as_str(),
-            Some("--expected-control" | "resume" | "recover-model" | "run" | "--repair")
-        )
-    })
+    step["kind"].as_str() == Some("command")
+        && step["argv"].as_array().is_some_and(|parts| {
+            parts.iter().any(|p| {
+                matches!(
+                    p.as_str(),
+                    Some("--expected-control" | "resume" | "recover-model" | "run" | "--repair")
+                )
+            })
+        })
 }
 
 fn intervention_actions(
@@ -811,66 +805,60 @@ fn intervention_actions(
         Some("none_required") => return json!([]),
         Some("automatic_recovery") if !continuous => {
             actions.push(action(config, &["status"], false));
-            actions.push(json!({"kind":"instruction","authorization_required":false,
-                "message":"A local path is recorded, but a continuing controller was not verified. Inspect current ownership before relying on automatic recovery."}));
+            actions.push(instr("A local path is recorded, but a continuing controller was not verified. Inspect current ownership before relying on automatic recovery.", false));
         }
         Some("automatic_recovery") => {
             if let Some(deadline) = detail["next_at"].as_i64().filter(|at| *at > checked_at) {
-                actions.push(
-                    json!({"kind":"wait","until":deadline,"clock":"unix_seconds",
-                    "disposition":"wait","authorization_required":false,
-                    "evidence":"reported_local_deadline_not_a_success_guarantee"}),
-                );
+                actions.push(json!({"kind": "wait", "until": deadline, "clock": "unix_seconds", "disposition": "wait", "authorization_required": false, "evidence": "reported_local_deadline_not_a_success_guarantee"}));
             }
-            let message = if detail["resolution"] == "polling_not_guaranteed" {
+            let msg = if detail["resolution"] == "polling_not_guaranteed" {
                 "Only re-observation is scheduled. The original outcome remains unknown; do not replay it."
             } else {
                 "The configured controller has an automatic path; wait for fresh local evidence. Retry eligibility and upstream success are not guaranteed. Do not replay writes or change policy merely to bypass the wait."
             };
-            actions.push(
-                json!({"kind":"instruction","authorization_required":false,"message":message}),
-            );
+            actions.push(instr(msg, false));
             actions.push(action(config, &["health"], false));
         }
         _ => {
-            if detail["next_action"] == "inspect_local_evidence"
-                && let Some(actions) = diagnostics
+            let next = detail["next_action"].as_str();
+            if next == Some("inspect_local_evidence")
+                && let Some(acts) = diagnostics
                     .iter()
-                    .find(|diagnostic| diagnostic["code"] == detail["reason"])
-                    .and_then(|diagnostic| diagnostic["next_actions"].as_array())
+                    .find(|d| d["code"] == detail["reason"])
+                    .and_then(|d| d["next_actions"].as_array())
             {
-                return Value::Array(actions.clone());
+                return Value::Array(acts.clone());
             }
-            if detail["next_action"].as_str() == Some("inspect_state_filesystem") {
-                actions.push(json!({"kind":"instruction","authorization_required":false,
-                    "message":"Inspect state filesystem capacity and access. Preserve the journal, WAL, retained evidence and credentials; do not delete state to free space."}));
-                actions.push(action(config, &["status"], false));
-                return json!(actions);
+            if next == Some("inspect_state_filesystem") {
+                return json!([
+                    instr(
+                        "Inspect state filesystem capacity and access. Preserve the journal, WAL, retained evidence and credentials; do not delete state to free space.",
+                        false
+                    ),
+                    action(config, &["status"], false)
+                ]);
             }
-            if detail["next_action"] == "inspect_model_workspace" {
-                actions.push(json!({"kind":"instruction","authorization_required":false,
-                    "message":"Inspect the controller's model temporary directory, its parent filesystem capacity, quota and permissions. A local workspace failure is not a model-provider or account-credential rejection. Preserve the journal, WAL, credentials and unknown outcomes. Doctor --repair does not repair model workspaces. A service restart can recreate a deleted private temporary namespace, but stops active model calls; assess in-flight work before explicitly restarting. Do not delete active service directories or reset model attempts."}));
-                actions.push(action(config, &["operations", "list"], false));
-                if managed {
-                    actions.push(action(None, &["service", "status"], false));
-                } else {
-                    actions.push(action(config, &["status"], false));
-                }
-                return json!(actions);
+            if next == Some("inspect_model_workspace") {
+                return json!([
+                    instr(
+                        "Inspect the controller's model temporary directory, its parent filesystem capacity, quota and permissions. A local workspace failure is not a model-provider or account-credential rejection. Preserve the journal, WAL, credentials and unknown outcomes. Doctor --repair does not repair model workspaces. A service restart can recreate a deleted private temporary namespace, but stops active model calls; assess in-flight work before explicitly restarting. Do not delete active service directories or reset model attempts.",
+                        false
+                    ),
+                    action(config, &["operations", "list"], false),
+                    if managed {
+                        action(None, &["service", "status"], false)
+                    } else {
+                        action(config, &["status"], false)
+                    }
+                ]);
             }
-            if detail["next_action"] == "start_controller"
-                || detail["next_action"] == "inspect_managed_service"
-            {
-                if managed {
-                    actions.push(action(None, &["service", "status"], false));
-                } else {
-                    actions.push(action(config, &["status"], false));
-                }
-                actions.push(json!({"kind":"instruction","disposition":"inspect","authorization_required":false,
-                    "message":"Verify controller ownership before starting a service or foreground writer. A stale or unavailable observation is not proof of a stopped controller."}));
-                return json!(actions);
+            if matches!(next, Some("start_controller" | "inspect_managed_service")) {
+                return json!([
+                    if managed { action(None, &["service", "status"], false) } else { action(config, &["status"], false) },
+                    {"kind": "instruction", "disposition": "inspect", "authorization_required": false, "message": "Verify controller ownership before starting a service or foreground writer. A stale or unavailable observation is not proof of a stopped controller."}
+                ]);
             }
-            let command: &[&str] = match detail["next_action"].as_str() {
+            let command: &[&str] = match next {
                 Some("resume") if detail["reason"] == "lane_paused" => &["lane", "--help"],
                 Some("resume") => &["resume"],
                 Some("initialize_controller") => &["run", "--help"],
@@ -884,10 +872,8 @@ fn intervention_actions(
                 _ => &["status"],
             };
             if command == ["recover-model"] {
-                actions.push(json!({"kind":"instruction","authorization_required":false,
-                    "message":"Inspect model evidence and stop controller before model-only abandonment; no refund, regeneration may incur extra model charge, sent requests stay."}));
+                actions.push(instr("Inspect model evidence and stop controller before model-only abandonment; no refund, regeneration may incur extra model charge, sent requests stay.", false));
             }
-
             actions.push(action(
                 config,
                 command,
@@ -898,33 +884,64 @@ fn intervention_actions(
     json!(actions)
 }
 
-pub(crate) fn onboarding(data: &mut Value, config: Option<&Path>) {
-    if data["dry_run"] == true {
-        data["next_actions"] = json!([{"kind":"instruction","authorization_required":true,
-            "message":"Repeat the verified init command without --dry-run to create configuration. No onboarding files were written."}]);
-        return;
+pub(crate) fn service_status_needs_enable(manager: &Value) -> bool {
+    let units = ["controller", "health_timer"];
+    if units.iter().any(|f| {
+        matches!(
+            manager[*f]["unit_file_state"].as_str(),
+            Some("masked" | "masked-runtime")
+        )
+    }) {
+        return false;
     }
-    data["next_actions"] = json!([action(config, &["config", "check"], false)]);
+    units.iter().any(|f| {
+        let u = &manager[*f];
+        u["active"] == "active"
+            && matches!(
+                u["unit_file_state"].as_str(),
+                Some("disabled" | "linked" | "linked-runtime" | "enabled-runtime")
+            )
+    })
+}
+
+pub(crate) fn service_unit_needs_enable(manager: &Value, field: &str) -> bool {
+    service_status_needs_enable(manager)
+        && matches!(field, "controller" | "health_timer")
+        && manager[field]["active"] == "active"
+        && matches!(
+            manager[field]["unit_file_state"].as_str(),
+            Some("disabled" | "linked" | "linked-runtime" | "enabled-runtime")
+        )
+}
+
+pub(crate) fn onboarding(data: &mut Value, config: Option<&Path>) {
+    data["next_actions"] = if data["dry_run"] == true {
+        json!([instr(
+            "Repeat the verified init command without --dry-run to create configuration. No onboarding files were written.",
+            true
+        )])
+    } else {
+        json!([action(config, &["config", "check"], false)])
+    };
 }
 
 pub(crate) fn release_actions(data: &Value) -> Value {
-    let next = &data["release_advisory"]["next_action"];
-    match next["kind"].as_str() {
+    match data["release_advisory"]["next_action"]["kind"].as_str() {
         Some("update") => json!([action(None, &["update"], true)]),
         Some("check") => json!([action(None, &["update", "--check"], false)]),
         Some("inspect_service") => json!([action(None, &["service", "status"], false)]),
-        Some("use_install_owner") => json!([{
-            "kind":"instruction","authorization_required":false,
-            "message":"Use the installation owner to update this unmanaged build; agmi update is not authorized."
-        }]),
-        Some("unavailable") => json!([{
-            "kind":"instruction","authorization_required":false,
-            "message":"Release action unavailable. Inspect release evidence, storage and installation ownership; preserve retry floors and unfinished attempts. No retry or installation is authorized."
-        }]),
-        _ => json!([{
-            "kind":"instruction","authorization_required":false,
-            "message":"Release action unavailable; inspect the reported release evidence and installation ownership. No installation is authorized."
-        }]),
+        Some("use_install_owner") => json!([instr(
+            "Use the installation owner to update this unmanaged build; agmi update is not authorized.",
+            false
+        )]),
+        Some("unavailable") => json!([instr(
+            "Release action unavailable. Inspect release evidence, storage and installation ownership; preserve retry floors and unfinished attempts. No retry or installation is authorized.",
+            false
+        )]),
+        _ => json!([instr(
+            "Release action unavailable; inspect the reported release evidence and installation ownership. No installation is authorized.",
+            false
+        )]),
     }
 }
 

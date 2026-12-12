@@ -115,7 +115,7 @@ fn paused_lane_actions_use_its_control_token_not_global_resume() {
     );
 }
 
-use super::human::{print_actions, render_wait, sanitized_step};
+use super::human::{render_actions, render_wait, sanitized_step};
 use super::*;
 
 #[test]
@@ -387,10 +387,19 @@ fn missing_retry_deadline_does_not_present_a_timed_wait() {
     let timed = render_wait(&json!(1_700_000_000), &ui);
     assert!(timed.contains("1700000000"));
     assert!(timed.contains("reported deadline"));
-    print_actions(&json!([
-        {"kind":"wait","until":null},
-        {"kind":"wait","until":1_700_000_000}
-    ]));
+    let mut rendered = String::new();
+    render_actions(
+        &mut rendered,
+        &json!([
+            {"kind":"wait","until":null},
+            {"kind":"wait","until":1_700_000_000}
+        ]),
+        &ui,
+    );
+    assert!(rendered.contains("1. Retry time unknown; inspect local evidence."));
+    assert!(rendered.contains("2. Wait until"));
+    assert!(rendered.contains("1700000000"));
+    assert!(!rendered.contains("null"));
 }
 
 #[test]
@@ -1540,10 +1549,10 @@ fn dirty_state_operator_ux_contracts() {
         "reads_truncated": false,
         "reads": [
             {"owner": "account", "purpose": "identity", "state": "idle", "status": 200, "failures": 0, "last_success_at": 1_699_999_990},
-            {"owner": "answer", "purpose": "job", "operation_id": 101, "state": "idle", "status": 404, "failures": 800, "next_at": 1_700_050_000},
-            {"owner": "answer", "purpose": "job", "operation_id": 102, "state": "idle", "status": 404, "failures": 120, "next_at": 1_700_040_000},
-            {"owner": "mine", "purpose": "job", "operation_id": 103, "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_060_000},
-            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "state": "idle", "status": 502, "failures": 3, "failure_category": "server_error", "next_at": 1_700_000_900}
+            {"owner": "answer", "purpose": "job", "operation_id": 101, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 800, "next_at": 1_700_050_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 102, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 120, "next_at": 1_700_040_000},
+            {"owner": "mine", "purpose": "job", "operation_id": 103, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_060_000},
+            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 502, "failures": 3, "failure_category": "server_error", "next_at": 1_700_000_900}
         ]
     });
     let compact_reads = render_human("reads", &reads_data, &wave2_ui);
@@ -1679,10 +1688,10 @@ fn dirty_state_operator_ux_contracts() {
         "reads_truncated": false,
         "reads": [
             {"owner": "account", "purpose": "identity", "state": "idle", "status": 200, "failures": 0, "last_success_at": 1_699_999_990},
-            {"owner": "answer", "purpose": "job", "operation_id": 201, "state": "idle", "status": 404, "failures": 500, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
-            {"owner": "judge", "purpose": "job", "operation_id": 202, "state": "idle", "status": 404, "failures": 400, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
-            {"owner": "judge", "purpose": "job", "operation_id": 203, "state": "idle", "status": 404, "failures": 300, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
-            {"owner": "mine", "purpose": "job", "operation_id": 204, "state": "idle", "status": 404, "failures": 200, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"}
+            {"owner": "answer", "purpose": "job", "operation_id": 201, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 500, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "judge", "purpose": "job", "operation_id": 202, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 400, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "judge", "purpose": "job", "operation_id": 203, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 300, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"},
+            {"owner": "mine", "purpose": "job", "operation_id": 204, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 200, "next_at": 1_699_999_000, "effective_next_at": null, "cadence_reason": "missing_job_retired"}
         ]
     });
     let rendered_retired_reads = render_human("reads", &retired_reads, &wave2_ui);
@@ -1853,10 +1862,10 @@ fn dirty_state_operator_ux_contracts() {
             "reads": [
                 {"owner": "judge", "purpose": "assignment", "resource": "130a0e1bcabbca4b5e7150aedd8c12ab", "state": "idle", "last_success_at": 1_796_393_400},
                 {"owner": "judge", "purpose": "assignment", "resource": "9c265d28a96cf70cee8f9b97d90166c0", "state": "idle", "last_success_at": 1_796_393_400},
-                {"owner": "answer", "purpose": "job", "operation_id": 165, "state": "idle", "status": 404, "failures": 1563, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
-                {"owner": "answer", "purpose": "job", "operation_id": 166, "state": "idle", "status": 404, "failures": 1200, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
-                {"owner": "judge", "purpose": "job", "operation_id": 200, "state": "idle", "status": 404, "failures": 7, "cadence_reason": "historical_missing_binding", "effective_next_at": 1_796_480_000, "decay_cadence_seconds": 86400, "next_at": 1_796_393_500},
-                {"owner": "judge", "purpose": "receipt", "operation_id": 201, "state": "idle", "status": 200, "failures": 0, "next_at": 1_796_394_000}
+                {"owner": "answer", "purpose": "job", "operation_id": 165, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 1563, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
+                {"owner": "answer", "purpose": "job", "operation_id": 166, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 1200, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_796_393_500},
+                {"owner": "judge", "purpose": "job", "operation_id": 200, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 7, "cadence_reason": "historical_missing_binding", "effective_next_at": 1_796_480_000, "decay_cadence_seconds": 86400, "next_at": 1_796_393_500},
+                {"owner": "judge", "purpose": "receipt", "operation_id": 201, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 200, "failures": 0, "next_at": 1_796_394_000}
             ],
             "reads_truncated": false
         }),
@@ -1871,5 +1880,96 @@ fn dirty_state_operator_ux_contracts() {
         rendered_reads_w4.contains("1 decay-eligible")
             && rendered_reads_w4.contains("max_failures=7 on op #200"),
         "{rendered_reads_w4}"
+    );
+}
+
+#[test]
+fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+
+    let missing_summary = json!({
+        "summary": true,
+        "healthy": false,
+        "controller": {"state": "unknown", "component_state": "unknown"},
+        "participation": {"status": "unknown", "hosted_identity": "unknown", "lanes": {}},
+        "historical_reconciliation": {
+            "status": "unknown",
+            "unresolved_effects": null,
+            "unresolved_model_attempts": null,
+            "background_remote_work": null,
+            "uncertainty_summary": {
+                "awaiting_checkpoint_finality": null,
+                "total_tracked": null
+            }
+        }
+    });
+    let rendered_summary = render_human("health_summary", &missing_summary, &ui);
+    assert!(
+        rendered_summary.contains(
+            "unresolved_effects=unknown · model_attempts=unknown · awaiting_finality=unknown · total=unknown · background=unknown"
+        ),
+        "{rendered_summary}"
+    );
+    assert!(
+        !rendered_summary.contains("background=0"),
+        "{rendered_summary}"
+    );
+
+    let missing_health = json!({
+        "healthy": false,
+        "operational": {"status": "unknown"},
+        "components": {"controller": {"state": "unknown"}, "api": {"lanes": {}}},
+        "hosted_identity": {"status": "unknown"},
+        "risk": {"unresolved_effects": null, "unresolved_model_attempts": null, "background_remote_work": null},
+        "work": {}
+    });
+    let rendered_health = render_human("health", &missing_health, &ui);
+    assert!(
+        rendered_health
+            .contains("unresolved_effects=unknown · model_attempts=unknown · background=unknown"),
+        "{rendered_health}"
+    );
+
+    for masked_state in ["masked", "masked-runtime"] {
+        let manager = json!({
+            "controller": {"active": "active", "substate": "running", "unit_file_state": masked_state},
+            "health_probe": {"active": "inactive", "substate": "dead", "unit_file_state": "static"},
+            "health_timer": {"active": "active", "substate": "waiting", "unit_file_state": "linked"}
+        });
+        assert!(!service_status_needs_enable(&manager));
+        let rendered = render_human(
+            "service",
+            &json!({"stage": "status", "manager": manager}),
+            &ui,
+        );
+        assert!(
+            !rendered.contains("agmi service enable"),
+            "{masked_state} must suppress enable hint across all units: {rendered}"
+        );
+    }
+
+    let reads_mixed = json!({
+        "reads_truncated": false,
+        "reads": [
+            {"owner": "answer", "purpose": "job", "operation_id": 500, "binding_revision": 2, "dependency": "current_or_unclassified", "state": "idle", "status": 404, "failures": 4, "next_at": 1_700_010_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 501, "binding_revision": 1, "state": "idle", "status": 404, "failures": 2, "next_at": 1_700_010_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 101, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 50, "next_at": 1_700_050_000},
+            {"owner": "answer", "purpose": "job", "operation_id": 102, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 40, "next_at": 1_700_050_000},
+            {"owner": "mine", "purpose": "job", "operation_id": 103, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 30, "next_at": 1_700_050_000},
+            {"owner": "judge", "purpose": "receipt", "operation_id": 104, "binding_revision": 1, "dependency": "background_remote_work", "state": "idle", "status": 404, "failures": 20, "next_at": 1_700_050_000}
+        ]
+    });
+    let rendered_reads = render_human("reads", &reads_mixed, &ui);
+    assert!(
+        rendered_reads.contains("op #500"),
+        "current 404 must stay visible: {rendered_reads}"
+    );
+    assert!(
+        rendered_reads.contains("op #501"),
+        "unclassified 404 must stay visible: {rendered_reads}"
+    );
+    assert!(
+        rendered_reads.contains("Background operation reads: (4 idle:"),
+        "only the 4 proven background rows may be grouped: {rendered_reads}"
     );
 }

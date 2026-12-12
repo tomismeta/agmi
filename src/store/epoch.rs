@@ -287,8 +287,6 @@ impl Store {
         let mut has_more = false;
         let mut byte_truncated = false;
         let mut next = None;
-        let has_answerloop =
-            self.has_table("answerloop_run")? && self.has_table("answerloop_slot")?;
         while let Some(row) = rows.next()? {
             if output.len() == limit {
                 has_more = true;
@@ -321,8 +319,7 @@ impl Store {
                 "settlement":{"status":"unknown"},"jury":null,
                 "_tx":tx.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok()),
                 "_candidate":candidate.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok())});
-            let has_al = if has_answerloop
-                && kind == "answer"
+            let has_al = if kind == "answer"
                 && let Some(summary) = self.answerloop_epoch_summary(id)?
             {
                 value["answerloop"] = summary;
@@ -536,9 +533,7 @@ impl Store {
             _ => None,
         };
         let deadline_headroom_seconds = last_finish.map(|end| run_deadline_at.saturating_sub(end));
-        let winner_local_select_grade = if let Some(wid) = winner_slot_id
-            && self.has_table("answerloop_material")?
-        {
+        let winner_local_select_grade = if let Some(wid) = winner_slot_id {
             self.answerloop_latest_select_critique(operation_id, wid)?
                 .map(|crit| crit.own_grade)
         } else {

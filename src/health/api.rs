@@ -81,16 +81,8 @@ pub(super) fn unknown() -> Value {
             "mine":empty("evidence_unavailable")},"resources":[],"resources_truncated":null})
 }
 
-/// Each resource keeps its own result; no endpoint-wide failure is inferred.
-pub(super) fn evaluate(status: &Value, at: i64, stale: u64) -> Value {
-    let mut result = unknown();
-    result["resources_truncated"] = json!(status["reads_truncated"].as_bool());
-    result["identity"] = project(identity(status), at, stale);
-    for lane in super::LANES {
-        let local_stale = super::cycle_floor(status, lane).unwrap_or(0).max(stale);
-        result["lanes"][lane] = project(discovery(status, lane), at, local_stale);
-    }
-    let background: std::collections::HashSet<_> = status["pending_work"]
+pub(super) fn background_bindings(status: &Value) -> std::collections::HashSet<(i64, i64)> {
+    status["pending_work"]
         .as_array()
         .into_iter()
         .flatten()
@@ -101,7 +93,47 @@ pub(super) fn evaluate(status: &Value, at: i64, stale: u64) -> Value {
                 work["binding_revision"].as_i64()?,
             ))
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn dependency_for(
+    row: &Value,
+    background: &std::collections::HashSet<(i64, i64)>,
+) -> &'static str {
+    if row["operation_id"]
+        .as_i64()
+        .zip(row["binding_revision"].as_i64())
+        .is_some_and(|binding| background.contains(&binding))
+    {
+        "background_remote_work"
+    } else {
+        "current_or_unclassified"
+    }
+}
+
+pub(super) fn annotate_read_dependencies(reads: &mut Value, status: &Value) {
+    let background = background_bindings(status);
+    if let Some(rows) = reads.as_array_mut() {
+        for row in rows {
+            if matches!(
+                row["purpose"].as_str(),
+                Some("job" | "receipt" | "assignment")
+            ) {
+                row["dependency"] = json!(dependency_for(row, &background));
+            }
+        }
+    }
+}
+
+pub(super) fn evaluate(status: &Value, at: i64, stale: u64) -> Value {
+    let mut result = unknown();
+    result["resources_truncated"] = json!(status["reads_truncated"].as_bool());
+    result["identity"] = project(identity(status), at, stale);
+    for lane in super::LANES {
+        let local_stale = super::cycle_floor(status, lane).unwrap_or(0).max(stale);
+        result["lanes"][lane] = project(discovery(status, lane), at, local_stale);
+    }
+    let background = background_bindings(status);
     result["resources"] = json!(
         status["reads"]
             .as_array()
@@ -117,13 +149,16 @@ pub(super) fn evaluate(status: &Value, at: i64, stale: u64) -> Value {
                     .and_then(|lane| super::cycle_floor(status, lane))
                     .unwrap_or(0)
                     .max(stale);
-                let background = row["operation_id"].as_i64().zip(row["binding_revision"].as_i64())
-                    .is_some_and(|binding| background.contains(&binding));
-                json!({"owner":row["owner"],"purpose":row["purpose"],"resource":row["resource"],
-                "operation_id":row["operation_id"],"binding_revision":row["binding_revision"],
-                "retired":row["retired"],
-                "dependency":if background {"background_remote_work"}else{"current_or_unclassified"},
-                "health":project(Some(row),at,local_stale)})
+                json!({
+                    "owner": row["owner"],
+                    "purpose": row["purpose"],
+                    "resource": row["resource"],
+                    "operation_id": row["operation_id"],
+                    "binding_revision": row["binding_revision"],
+                    "retired": row["retired"],
+                    "dependency": dependency_for(row, &background),
+                    "health": project(Some(row), at, local_stale)
+                })
             })
             .collect::<Vec<_>>()
     );

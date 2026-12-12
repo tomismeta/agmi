@@ -197,7 +197,7 @@ fn regular(metadata: &fs::Metadata) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() }
+        if metadata.uid() != crate::os::account::euid()
             || metadata.nlink() != 1
             || metadata.mode() & 0o077 != 0
         {
@@ -218,7 +218,7 @@ fn parent_exists(paths: &Paths) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        if metadata.uid() != crate::os::account::euid() || metadata.mode() & 0o077 != 0 {
             return Err(unsafe_file());
         }
     }
@@ -288,27 +288,20 @@ fn create_parent(path: &Path) -> Result<()> {
 }
 #[cfg(unix)]
 fn open_pinned_parent(path: &Path) -> Result<(File, std::ffi::OsString)> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     if crate::fs_util::is_reserved_system_namespace(path) {
         return Err(unsafe_file());
     }
     let parent = path.parent().ok_or_else(unsafe_file)?;
     let file_name = path.file_name().ok_or_else(unsafe_file)?.to_os_string();
-    let parent_c = CString::new(parent.as_os_str().as_bytes()).map_err(|_| unsafe_file())?;
-    let dir_fd = unsafe {
-        libc::open(
-            parent_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if dir_fd < 0 {
-        return Err(io_error());
-    }
-    let dir_file = unsafe { File::from_raw_fd(dir_fd) };
-    if crate::fs_util::dir_fd_is_reserved_system_namespace(dir_file.as_raw_fd(), &file_name) {
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|_| io_error())?;
+    if crate::fs_util::dir_fd_is_reserved_system_namespace(dir_file.as_fd(), &file_name) {
         return Err(unsafe_file());
     }
     Ok((dir_file, file_name))
@@ -320,24 +313,9 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::ffi::OsStrExt;
-
         let (dir_file, file_name) = open_pinned_parent(path)?;
-        let name_c = CString::new(file_name.as_bytes()).map_err(|_| unsafe_file())?;
-        let fd = unsafe {
-            libc::openat(
-                dir_file.as_raw_fd(),
-                name_c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(io_error());
-        }
-        let mut file = unsafe { File::from_raw_fd(fd) };
+        let mut file = crate::os::files::openat_create_new(&dir_file, &file_name, 0o600, false)
+            .map_err(|_| io_error())?;
         let meta = file.metadata().map_err(|_| io_error())?;
         regular(&meta)?;
         if crate::fs_util::opened_fd_is_reserved_system_namespace(&meta) {
@@ -441,48 +419,14 @@ fn promote_pending_capture(paths: &Paths, attempt: u32) -> Result<()> {
     sync_private(&pending)?;
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
+        use std::os::fd::AsFd;
         let (dir_file, dst_name) = open_pinned_parent(&canonical)?;
         let src_name = pending.file_name().ok_or_else(unsafe_file)?;
-        if crate::fs_util::dir_fd_is_reserved_system_namespace(dir_file.as_raw_fd(), src_name) {
+        if crate::fs_util::dir_fd_is_reserved_system_namespace(dir_file.as_fd(), src_name) {
             return Err(unsafe_file());
         }
-        let src_c = CString::new(src_name.as_bytes()).map_err(|_| unsafe_file())?;
-        let dst_c = CString::new(dst_name.as_bytes()).map_err(|_| unsafe_file())?;
-        let dir_fd = dir_file.as_raw_fd();
-        #[cfg(target_os = "linux")]
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                dir_fd,
-                src_c.as_ptr(),
-                dir_fd,
-                dst_c.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let rc = unsafe {
-            libc::renameatx_np(
-                dir_fd,
-                src_c.as_ptr(),
-                dir_fd,
-                dst_c.as_ptr(),
-                libc::RENAME_EXCL,
-            ) as libc::c_long
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let rc = unsafe {
-            let linked = libc::linkat(dir_fd, src_c.as_ptr(), dir_fd, dst_c.as_ptr(), 0);
-            if linked == 0 {
-                libc::unlinkat(dir_fd, src_c.as_ptr(), 0);
-            }
-            linked as libc::c_long
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
+        if let Err(err) = crate::os::files::rename_noreplace_in_dir(&dir_file, src_name, &dst_name)
+        {
             return Err(if err.kind() == std::io::ErrorKind::AlreadyExists {
                 conflict()
             } else {
@@ -528,7 +472,7 @@ fn ensure_no_journal(state: &Path) -> Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+                if metadata.uid() != crate::os::account::euid() || metadata.mode() & 0o022 != 0 {
                     return Err(unsafe_file());
                 }
             }

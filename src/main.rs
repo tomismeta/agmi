@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 mod cli_error;
 
 use agmi::{
@@ -835,10 +837,6 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
         Some("migration_required" | "decision_required") => {
             vec![(&["config", "migrate", "preview", "--help"], false)]
         }
-        Some("migration_prepared") => vec![
-            (&["update", "--help"], false),
-            (&["config", "migrate", "apply", "--help"], false),
-        ],
         Some("migration_complete_stopped") => vec![
             (&["config", "check"], false),
             (&["status"], false),
@@ -875,14 +873,13 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
             json!({"kind":"instruction","authorization_required":true,"message":message}),
         );
     }
-    let prepared = data["update"]["status"] == "migration_prepared"
-        || (data["update"]["status"] == "decision_required"
-            && data["private"] == true
-            && data["preview"].is_object()
-            && matches!(
-                data["migration"]["phase"].as_str(),
-                Some("prepared" | "decision_required")
-            ));
+    let prepared = data["update"]["status"] == "decision_required"
+        && data["private"] == true
+        && data["preview"].is_object()
+        && matches!(
+            data["migration"]["phase"].as_str(),
+            Some("prepared" | "decision_required")
+        );
     if data["migration"]["pending"] == false
         && data["migration"]["recovery_prerequisite"] == "authority_adoption"
     {
@@ -936,20 +933,22 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
 fn migration_can_offer_activation(data: &Value) -> bool {
     data["migration"]["phase"] == "complete"
         && data["migration"]["pending"] == false
-        && data["migration"]["target_journal_format"]
-            .as_u64()
-            .is_some_and(|target| target > 0 && target <= u64::from(u32::MAX))
+        && data["migration"]["target_journal_format"].as_i64()
+            == Some(agmi::journal::CURRENT_JOURNAL_FORMAT)
         && data["migration"]["further_migration_required"] == false
         && data["migration"].get("recovery_prerequisite") == Some(&Value::Null)
 }
 
-fn update_consequences(data: &Value) {
+fn format_update_consequences(data: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     match data["update"]["status"].as_str() {
         Some("updated" | "current") => {
             if data["restoration"]["status"] == "restored"
                 && data["restoration"]["verified"] == true
             {
-                println!(
+                let _ = writeln!(
+                    out,
                     "Prior operating intent verified: runtime={}, timer={}, participation={}. Remote health is reported separately.",
                     data["restoration"]["runtime"].as_str().unwrap_or("unknown"),
                     data["restoration"]["timer"].as_str().unwrap_or("unknown"),
@@ -958,27 +957,30 @@ fn update_consequences(data: &Value) {
                         .unwrap_or("unknown"),
                 );
             } else if data["restoration"]["status"] == "cancelled" {
-                println!(
-                    "Update complete; a newer operator command cancelled restoration. Earlier runtime, timer and participation intent was not reapplied."
-                );
+                out.push_str("Update complete; a newer operator command cancelled restoration. Earlier runtime, timer and participation intent was not reapplied.\n");
             }
         }
-        Some("migration_required") => println!(
-            "{}",
-            update_decision_guidance(data).unwrap_or(
-                "Update needs an explicit migration decision. Run config migrate preview --help for supported source and proposal requirements; no private preview or policy defaults are implied."
-            )
-        ),
-        Some("migration_prepared" | "decision_required") => {
-            println!(
+        Some("migration_required") => {
+            let _ = writeln!(
+                out,
+                "{}",
+                update_decision_guidance(data).unwrap_or(
+                    "Update needs an explicit migration decision. Run config migrate preview --help for supported source and proposal requirements; no private preview or policy defaults are implied."
+                )
+            );
+        }
+        Some("decision_required") => {
+            let _ = writeln!(
+                out,
                 "{}",
                 update_decision_guidance(data).unwrap_or(
                     "Decision required: supply or review the exact private proposal/request/token pinned to the selected release. Run config migrate preview --help; no automatic risk approval is supplied."
                 )
             );
             if data["private"] == true && data["preview"].is_object() {
-                println!("Private migration preview (do not publish):");
-                println!(
+                out.push_str("Private migration preview (do not publish):\n");
+                let _ = writeln!(
+                    out,
                     "{}",
                     serde_json::to_string_pretty(&data["preview"]).expect("migration preview JSON")
                 );
@@ -988,40 +990,44 @@ fn update_consequences(data: &Value) {
             if data["migration"]["pending"] == false
                 && data["migration"]["recovery_prerequisite"] == "authority_adoption" =>
         {
-            println!(
-                "Historical conversion complete; explicit admission-authority adoption is still required. Keep all controllers/native work stopped. Inspect authority and separately approve recover adopt; do not enable/start services or repeat the old token."
-            )
+            out.push_str("Historical conversion complete; explicit admission-authority adoption is still required. Keep all controllers/native work stopped. Inspect authority and separately approve recover adopt; do not enable/start services or repeat the old token.\n");
         }
         Some("recovery_required" | "migration_complete_stopped")
             if data["migration"]["pending"] == false
                 && data["migration"]["further_migration_required"] == true =>
         {
-            println!(
-                "The original historical seal is complete, not the current-format upgrade. Prepare and approve a separate conversion with a new token. Keep services stopped and boot-disabled; the old approval cannot authorize the next conversion."
-            )
+            out.push_str("The original historical seal is complete, not the current-format upgrade. Prepare and approve a separate conversion with a new token. Keep services stopped and boot-disabled; the old approval cannot authorize the next conversion.\n");
         }
-        Some("migration_complete_stopped") if !migration_can_offer_activation(data) => println!(
-            "Current-format completion and authority prerequisites are not confirmed. Keep participation stopped; inspect canonical migration status before any activation."
-        ),
-        Some("migration_complete_stopped") => println!(
-            "Migration complete, not participation readiness: services remain stopped and boot-disabled; migration does not unpause participation. Check configuration and local status; separately enable/start services and review readiness before explicit resume."
-        ),
-        Some("recovery_required" | "restoration_incomplete" | "conflict") => println!(
-            "Update recovery or intent restoration is incomplete. Rerun update to inspect its pinned operation; conflicting authority or policy needs an explicit decision. Never restart an incompatible old writer or restore an older journal."
-        ),
+        Some("migration_complete_stopped") if !migration_can_offer_activation(data) => {
+            out.push_str("Current-format completion and authority prerequisites are not confirmed. Keep participation stopped; inspect canonical migration status before any activation.\n");
+        }
+        Some("migration_complete_stopped") => {
+            out.push_str("Migration complete, not participation readiness: services remain stopped and boot-disabled; migration does not unpause participation. Check configuration and local status; separately enable/start services and review readiness before explicit resume.\n");
+        }
+        Some("recovery_required" | "restoration_incomplete" | "conflict") => {
+            out.push_str("Update recovery or intent restoration is incomplete. Rerun update to inspect its pinned operation; conflicting authority or policy needs an explicit decision. Never restart an incompatible old writer or restore an older journal.\n");
+        }
         _ if matches!(
             data["migration"]["phase"].as_str(),
             Some("complete" | "failed")
         ) =>
         {
-            println!(
-                "Inspect migration and installation phases separately. Failure does not prove rollback or unchanged pause/boot intent; inspect actual state and canonical migration recovery before any start or participation resume."
-            )
+            out.push_str("Inspect migration and installation phases separately. Failure does not prove rollback or unchanged pause/boot intent; inspect actual state and canonical migration recovery before any start or participation resume.\n");
         }
-        Some("failed") if data["update"]["migrate"] == true => println!(
-            "Migration did not finish. Inspect the installation evidence before retrying: maintenance may have stopped services or changed durable pause. No automatic rollback, start or participation resume is authorized."
-        ),
+        Some("failed") if data["update"]["migrate"] == true => {
+            out.push_str("Migration did not finish. Inspect the installation evidence before retrying: maintenance may have stopped services or changed durable pause. No automatic rollback, start or participation resume is authorized.\n");
+        }
         _ => {}
+    }
+    out
+}
+
+fn update_consequences(data: &Value) -> std::io::Result<()> {
+    let text = format_update_consequences(data);
+    if text.is_empty() {
+        Ok(())
+    } else {
+        cli_error::ui::write_stdout_safe(&text)
     }
 }
 
@@ -1979,7 +1985,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         },
         Command::Status { .. } => Ok(("status", runtime::status(&path, &config)?)),
         Command::Doctor { repair, .. } => Ok(("doctor", doctor::check(&path, *repair))),
-        Command::Reads { .. } => Ok(("reads", runtime::reads(&config)?)),
+        Command::Reads { .. } => Ok(("reads", health::reads_projection(&config)?)),
         Command::Health {
             stale_seconds,
             work_seconds,
@@ -2699,10 +2705,13 @@ async fn main() {
     match execute(&cli).await {
         Ok((kind, mut data)) => {
             if kind == "config_state_path" && !cli.json {
-                let _ = cli_error::ui::write_stdout_safe(&format!(
+                if let Err(err) = cli_error::ui::write_stdout_safe(&format!(
                     "{}\n",
                     data["path"].as_str().expect("state path is UTF-8")
-                ));
+                )) {
+                    eprintln!("stdout write failed: {err}");
+                    std::process::exit(1);
+                }
                 return;
             }
             if kind == "init" {
@@ -2718,29 +2727,15 @@ async fn main() {
                 data["next_actions"] =
                     json!([cli_error::action(None, &["service", "status"], false)]);
             } else if kind == "service" {
-                if data["plan"]["arguments"][1] == "status" {
-                    let any_masked = ["controller", "health_timer"].iter().any(|field| {
-                        data["manager"][*field]["unit_file_state"]
-                            .as_str()
-                            .is_some_and(|ufs| matches!(ufs, "masked" | "masked-runtime"))
-                    });
-                    let needs_enable = !any_masked
-                        && ["controller", "health_timer"].iter().any(|field| {
-                            let unit = &data["manager"][*field];
-                            unit["active"] == "active"
-                                && unit["unit_file_state"]
-                                    .as_str()
-                                    .is_some_and(|ufs| !matches!(ufs, "enabled" | "unavailable"))
-                        });
-                    data["next_actions"] = if needs_enable {
-                        json!([cli_error::action(None, &["service", "enable"], false)])
+                data["next_actions"] = if data["plan"]["arguments"][1] == "status" {
+                    if cli_error::service_status_needs_enable(&data["manager"]) {
+                        json!([cli_error::action(None, &["service", "enable"], true)])
                     } else {
                         json!([])
-                    };
+                    }
                 } else {
-                    data["next_actions"] =
-                        json!([cli_error::action(None, &["service", "status"], false)]);
-                }
+                    json!([cli_error::action(None, &["service", "status"], false)])
+                };
             }
             if let Command::Identity {
                 command:
@@ -2845,7 +2840,7 @@ async fn main() {
                 };
                 let mut res = cli_error::human(human_kind, &value["data"]);
                 if res.is_ok() && kind == "update" {
-                    update_consequences(&value["data"]);
+                    res = update_consequences(&value["data"]);
                 }
                 if res.is_ok() && verbose {
                     res = cli_error::ui::write_stdout_safe(&cli_error::format_verbose_human(
@@ -2975,13 +2970,21 @@ mod tests {
 
     #[test]
     fn update_continuations_preserve_exact_approval_without_automatic_risk_consent() {
-        for status in ["migration_prepared", "recovery_required"] {
+        for status in ["decision_required", "recovery_required"] {
             let release = format!("r-{}", "a".repeat(64));
             let token = format!("agmi.atomic-migration.v1:{}", "b".repeat(64));
-            let mut report = json!({"update":{"status":status},
-                "migration":{"phase":if status == "migration_prepared" {"prepared"} else {"recovery_required"},
-                    "release_id":release,"token":token,"risk_change_required":true,
-                    "pending":status == "recovery_required"}});
+            let mut report = json!({
+                "update": {"status": status},
+                "private": status == "decision_required",
+                "preview": if status == "decision_required" { json!({"request": {}}) } else { Value::Null },
+                "migration": {
+                    "phase": if status == "decision_required" { "prepared" } else { "recovery_required" },
+                    "release_id": release,
+                    "token": token,
+                    "risk_change_required": true,
+                    "pending": status == "recovery_required"
+                }
+            });
             update_actions(&mut report, None);
             let action = report["next_actions"]
                 .as_array()
@@ -3002,7 +3005,7 @@ mod tests {
             );
             assert_eq!(
                 argv.contains(&json!("--proposal")),
-                status == "migration_prepared"
+                status == "decision_required"
             );
             assert!(!argv.contains(&json!("--accept-risk-change")));
         }
@@ -3061,6 +3064,9 @@ mod tests {
             "target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT,
             "further_migration_required":false,"recovery_prerequisite":null}});
         assert!(migration_can_offer_activation(&completed));
+        let mut older_target = completed.clone();
+        older_target["migration"]["target_journal_format"] = json!(4);
+        assert!(!migration_can_offer_activation(&older_target));
         completed["migration"]
             .as_object_mut()
             .unwrap()

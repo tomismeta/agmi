@@ -553,16 +553,12 @@ impl Store {
             "risk_admissions":admissions,"retry_of":linkage.map(|l| l.0),
             "payload_reused":linkage.map(|l| l.1).unwrap_or(false),
             "details":policy,"binding_requirement":"persisted request identifier and authoritative terminal response; similarity is insufficient"});
-        if self.has_table("answerloop_run")?
-            && let Some(answerloop) = self.answerloop_inspection(id)?
-        {
+        if let Some(answerloop) = self.answerloop_inspection(id)? {
             out["answerloop"] = answerloop;
         }
         Ok(out)
     }
 
-    /// Returns true if any answer operation in `start_epoch..=end_epoch` might reconstruct
-    /// via the non-AnswerLoop native path (needing configured/bundled rubric & sharpen fallbacks).
     pub(crate) fn epoch_range_has_native_answer_candidate(
         &self,
         start_epoch: u64,
@@ -571,25 +567,14 @@ impl Store {
         let start = i64::try_from(start_epoch).unwrap_or(i64::MAX);
         let end = i64::try_from(end_epoch).unwrap_or(i64::MAX);
         let strict_ep = sql_strict_solver_epoch_expr("o.request");
-        let has_al = self.has_table("answerloop_run")?;
-        let sql = if has_al {
-            format!(
-                "SELECT EXISTS(
-                    SELECT 1 FROM operations o
-                    WHERE o.kind='answer'
-                      AND {strict_ep} BETWEEN ?1 AND ?2
-                      AND NOT EXISTS(SELECT 1 FROM answerloop_run r WHERE r.operation_id=o.id)
-                 )"
-            )
-        } else {
-            format!(
-                "SELECT EXISTS(
-                    SELECT 1 FROM operations o
-                    WHERE o.kind='answer'
-                      AND {strict_ep} BETWEEN ?1 AND ?2
-                 )"
-            )
-        };
+        let sql = format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM operations o
+                WHERE o.kind='answer'
+                  AND {strict_ep} BETWEEN ?1 AND ?2
+                  AND NOT EXISTS(SELECT 1 FROM answerloop_run r WHERE r.operation_id=o.id)
+             )"
+        );
         Ok(self.db.query_row(&sql, params![start, end], |r| r.get(0))?)
     }
 
@@ -602,8 +587,6 @@ impl Store {
             anyhow::anyhow!("epoch {epoch} exceeds supported range (max {})", i64::MAX)
         })?;
         let strict_epoch = sql_strict_solver_epoch_expr("request");
-        let has_answerloop_tables =
-            self.has_table("answerloop_run")? && self.has_table("answerloop_material")?;
         let mut stmt = self.db.prepare(&format!(
             "SELECT id
              FROM operations
@@ -643,8 +626,7 @@ impl Store {
                 };
                 Some(origin)
             };
-            let is_answerloop_origin = has_answerloop_tables
-                && Self::is_answerloop_operation_in(&self.db, origin_id).unwrap_or(false);
+            let is_answerloop_origin = Self::is_answerloop_operation_in(&self.db, origin_id)?;
             let effective_guidance: Option<(String, String, String, String)> =
                 if is_answerloop_origin {
                     if !matches!(self.answerloop_run(origin_id), Ok(Some(_))) {
@@ -1989,26 +1971,40 @@ impl Store {
     ) -> Result<Value> {
         let snapshot = self.db.unchecked_transaction()?;
         let at = now();
-        let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
+        let facts_snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
+        let latest_epoch = facts_snapshot.latest_epoch;
         let judge_assessment = self.judge_assessment_snapshot()?;
         let effective_config = self.applied_policy_config(config)?;
         let has_read_state = self.has_table("read_state")?;
-        let (ev_cols, ev_join) = if self.has_table("operation_evidence")? {
+        let has_ev = self.has_table("operation_evidence")?;
+        let (ev_cols, ev_join, prov_col) = if has_ev {
             (
                 "e.policy, e.evidence, e.model_attempt, e.observed_at",
                 "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
+                inspection::SQL_RECONCILIATION_PROVENANCE_EXPR,
             )
         } else {
-            ("NULL, NULL, NULL, NULL", "")
+            ("NULL, NULL, NULL, NULL", "", "NULL")
+        };
+        let (read_cols, read_join) = if has_read_state {
+            (
+                inspection::SQL_PAGE_FACT_READ_COLUMNS,
+                inspection::SQL_READ_STATE_JOIN,
+            )
+        } else {
+            ("0,NULL,NULL,NULL,NULL,NULL,0,0,0,0,0", "")
         };
         let strict_epoch = sql_strict_solver_epoch_expr("o.request");
         let mut stmt = self.db.prepare(&format!(
             "SELECT o.id, o.kind, o.work_key, o.state,
                 {strict_epoch},
-                o.created_at, o.updated_at, o.job_id IS NOT NULL, o.txid IS NOT NULL, {ev_cols}
-             FROM operations o {ev_join}
-             WHERE o.state IN ('unknown','model_unknown','superseded_model_unknown','queued','included_pending','dispatching','confirmed')
-             ORDER BY o.id DESC",
+                o.created_at, o.updated_at, o.job_id, o.txid, o.next_at, o.binding_revision,
+                {ev_cols}, {prov_col}, {read_cols}
+             FROM operations o {ev_join} {read_join}
+             WHERE o.id < ?1
+               AND o.state IN ('unknown','model_unknown','superseded_model_unknown','queued','included_pending','dispatching','confirmed')
+             ORDER BY o.id DESC
+             LIMIT 256",
         ))?;
 
         struct SampleSeed {
@@ -2048,44 +2044,23 @@ impl Store {
                     ..Self::default()
                 }
             }
-            #[allow(clippy::too_many_arguments)]
-            fn push(
-                &mut self,
-                id: i64,
-                kind: &'static str,
-                state: &'static str,
-                epoch: Option<u64>,
-                created_at: i64,
-                _updated_at: i64,
-                acknowledged: bool,
-                evidence_observed_at: Option<i64>,
-                evidence_raw: Option<String>,
-                model_attempt_raw: Option<String>,
-            ) {
+            fn push(&mut self, mut seed: SampleSeed, created_at: i64, acknowledged: bool) {
+                seed.acknowledged = acknowledged;
                 self.count = self.count.saturating_add(1);
-                if epoch_relation(epoch, self.latest_epoch) == "past" {
+                if epoch_relation(seed.epoch, self.latest_epoch) == "past" {
                     self.past_epoch_count = self.past_epoch_count.saturating_add(1);
                 }
                 if acknowledged {
                     self.acknowledged_count = self.acknowledged_count.saturating_add(1);
                 }
-                *self.by_lane.entry(kind).or_insert(0) += 1;
+                *self.by_lane.entry(seed.kind).or_insert(0) += 1;
                 self.oldest_created_at = Some(
                     self.oldest_created_at
-                        .map_or(created_at, |prev| prev.min(created_at)),
+                        .map_or(created_at, |p| p.min(created_at)),
                 );
                 if self.sample_ids.len() < 16 {
-                    self.sample_ids.push(id);
-                    self.sample_seeds.push(SampleSeed {
-                        id,
-                        kind,
-                        state,
-                        epoch,
-                        acknowledged,
-                        evidence_observed_at,
-                        evidence_raw,
-                        model_attempt_raw,
-                    });
+                    self.sample_ids.push(seed.id);
+                    self.sample_seeds.push(seed);
                 } else {
                     self.ids_truncated = true;
                 }
@@ -2182,234 +2157,156 @@ impl Store {
         let mut historical_unbound_ack = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_model_unknown = Bucket::with_latest_epoch(latest_epoch);
         let mut total = 0u64;
-
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let kind_raw: String = r.get(1)?;
-            let work_key: String = r.get(2)?;
-            let state_raw: String = r.get(3)?;
-            let epoch: Option<u64> = r.get(4)?;
-            let created_at: i64 = r.get(5)?;
-            let updated_at: i64 = r.get(6)?;
-            let has_job: bool = r.get(7)?;
-            let has_tx: bool = r.get(8)?;
-            let policy_raw: Option<String> = r.get(9)?;
-            let evidence_raw: Option<String> = r.get(10)?;
-            let model_attempt_raw: Option<String> = r.get(11)?;
-            let evidence_observed_at: Option<i64> = r.get(12)?;
-            let safe_kind = parse_lane_id(&kind_raw).map_or("unknown", LaneId::as_str);
-            let safe_state =
-                OperationState::parse(&state_raw).map_or("unknown", OperationState::as_str);
-            if let Some(lane_filter) = filter.lane
-                && safe_kind != lane_filter.as_str()
-            {
-                continue;
-            }
-            if let Some(ep_filter) = filter.epoch
-                && epoch != Some(ep_filter)
-            {
-                continue;
-            }
-            let bound = has_job || has_tx;
-            let acknowledged = parse_policy_ack_timestamp(policy_raw.as_deref(), id)
-                .ok()
-                .and_then(|(_, ack)| ack)
-                .is_some();
-            if filter.unacknowledged && acknowledged {
-                continue;
-            }
-            let is_historical = if state_raw == "unknown" && !bound {
-                self.is_historical_unbound_unknown_op(
-                    effective_config.as_ref(),
-                    id,
-                    &kind_raw,
-                    &work_key,
-                    epoch,
-                    updated_at,
-                    latest_epoch,
-                    &judge_assessment,
-                    at,
-                )?
-            } else {
-                crate::store::is_strictly_historical_unbound_unknown(
-                    &kind_raw,
-                    &work_key,
-                    epoch,
-                    updated_at,
-                    latest_epoch,
-                    &judge_assessment,
-                    at,
-                )
-            };
-            total = total.saturating_add(1);
-            if state_raw == "confirmed" {
-                if has_tx
-                    && crate::store::confirmed_settlement_window_closed(
+        let mut answer_perm_cache: std::collections::HashMap<u64, bool> =
+            std::collections::HashMap::new();
+        let mut before_id = i64::MAX;
+        loop {
+            let mut page_count = 0usize;
+            let mut rows = stmt.query([before_id])?;
+            while let Some(r) = rows.next()? {
+                page_count += 1;
+                let id: i64 = r.get(0)?;
+                before_id = id;
+                let kind_raw: String = r.get(1)?;
+                let work_key: String = r.get(2)?;
+                let state_raw: String = r.get(3)?;
+                let epoch: Option<u64> = r.get(4)?;
+                let created_at: i64 = r.get(5)?;
+                let updated_at: i64 = r.get(6)?;
+                let job_id: Option<String> = r.get(7)?;
+                let txid: Option<String> = r.get(8)?;
+                let next_at: i64 = r.get(9)?;
+                let binding_revision: i64 = r.get(10)?;
+                let policy_raw: Option<String> = r.get(11)?;
+                let evidence_raw: Option<String> = r.get(12)?;
+                let model_attempt_raw: Option<String> = r.get(13)?;
+                let evidence_observed_at: Option<i64> = r.get(14)?;
+                let raw_provenance: Option<String> = r.get(15)?;
+                let has_job = job_id.is_some();
+                let has_tx = txid.is_some();
+                let lane_parsed = parse_lane_id(&kind_raw);
+                let safe_kind = lane_parsed.map_or("unknown", LaneId::as_str);
+                let safe_state =
+                    OperationState::parse(&state_raw).map_or("unknown", OperationState::as_str);
+                if let Some(lane_filter) = filter.lane
+                    && safe_kind != lane_filter.as_str()
+                {
+                    continue;
+                }
+                if let Some(ep_filter) = filter.epoch
+                    && epoch != Some(ep_filter)
+                {
+                    continue;
+                }
+                let bound = has_job || has_tx;
+                let acknowledged = parse_policy_ack_timestamp(policy_raw.as_deref(), id)
+                    .ok()
+                    .and_then(|(_, ack)| ack)
+                    .is_some();
+                if filter.unacknowledged && acknowledged {
+                    continue;
+                }
+                let is_historical = if state_raw == "unknown" && !bound {
+                    self.is_historical_unbound_unknown_cached(
+                        effective_config.as_ref(),
+                        &kind_raw,
+                        &work_key,
                         epoch,
-                        latest_epoch,
                         updated_at,
+                        latest_epoch,
+                        &judge_assessment,
+                        at,
+                        Some(&mut answer_perm_cache),
+                    )?
+                } else {
+                    crate::store::is_strictly_historical_unbound_unknown(
+                        &kind_raw,
+                        &work_key,
+                        epoch,
+                        updated_at,
+                        latest_epoch,
+                        &judge_assessment,
                         at,
                     )
-                {
-                    settlement_window_closed.push(
-                        id,
-                        safe_kind,
-                        safe_state,
-                        epoch,
-                        created_at,
-                        updated_at,
-                        false,
-                        evidence_observed_at,
-                        evidence_raw,
-                        model_attempt_raw,
-                    );
+                };
+                let seed = SampleSeed {
+                    id,
+                    kind: safe_kind,
+                    state: safe_state,
+                    epoch,
+                    acknowledged: false,
+                    evidence_observed_at,
+                    evidence_raw,
+                    model_attempt_raw,
+                };
+                total = total.saturating_add(1);
+                if state_raw == "confirmed" {
+                    let target = if facts_snapshot
+                        .eval_settlement_closed_fields(true, has_tx, epoch, updated_at)
+                    {
+                        &mut settlement_window_closed
+                    } else {
+                        &mut awaiting_checkpoint
+                    };
+                    target.push(seed, created_at, false);
+                } else if state_raw == "superseded_model_unknown" {
+                    superseded_model_unknown.push(seed, created_at, false);
+                } else if state_raw == "model_unknown" {
+                    let target = if is_historical {
+                        &mut historical_model_unknown
+                    } else {
+                        &mut current_model_unknown
+                    };
+                    target.push(seed, created_at, false);
+                } else if !is_historical {
+                    let target = if bound {
+                        &mut current_bound
+                    } else {
+                        &mut current_unbound
+                    };
+                    target.push(seed, created_at, acknowledged);
+                } else if bound {
+                    if matches!(state_raw.as_str(), "queued" | "unknown")
+                        && has_job
+                        && !has_tx
+                        && let Some(kind) = lane_parsed
+                    {
+                        let fact = inspection::PageFact {
+                            id,
+                            kind,
+                            key: work_key,
+                            state: state_raw,
+                            job_id,
+                            txid,
+                            next_at,
+                            binding_revision,
+                            epoch,
+                            created_at,
+                            updated_at,
+                            provenance: inspection::parse_reconciliation_provenance(
+                                raw_provenance.as_deref(),
+                                binding_revision,
+                            )?,
+                            read: inspection::PageReadState::from_row(r, 16)?,
+                        };
+                        if facts_snapshot.eval_decay(&fact, None)?
+                            == crate::decision::reconciliation::Decay::Retired
+                        {
+                            historical_bound_retired_404 =
+                                historical_bound_retired_404.saturating_add(1);
+                        }
+                    }
+                    historical_bound.push(seed, created_at, acknowledged);
+                } else if state_raw != "unknown" {
+                    current_unbound.push(seed, created_at, false);
+                } else if acknowledged {
+                    historical_unbound_ack.push(seed, created_at, true);
                 } else {
-                    awaiting_checkpoint.push(
-                        id,
-                        safe_kind,
-                        safe_state,
-                        epoch,
-                        created_at,
-                        updated_at,
-                        false,
-                        evidence_observed_at,
-                        evidence_raw,
-                        model_attempt_raw,
-                    );
+                    historical_unbound_unack.push(seed, created_at, false);
                 }
-            } else if state_raw == "superseded_model_unknown" {
-                superseded_model_unknown.push(
-                    id,
-                    safe_kind,
-                    safe_state,
-                    epoch,
-                    created_at,
-                    updated_at,
-                    false,
-                    evidence_observed_at,
-                    evidence_raw,
-                    model_attempt_raw,
-                );
-            } else if state_raw == "model_unknown" {
-                if is_historical {
-                    historical_model_unknown.push(
-                        id,
-                        safe_kind,
-                        safe_state,
-                        epoch,
-                        created_at,
-                        updated_at,
-                        false,
-                        evidence_observed_at,
-                        evidence_raw,
-                        model_attempt_raw,
-                    );
-                } else {
-                    current_model_unknown.push(
-                        id,
-                        safe_kind,
-                        safe_state,
-                        epoch,
-                        created_at,
-                        updated_at,
-                        false,
-                        evidence_observed_at,
-                        evidence_raw,
-                        model_attempt_raw,
-                    );
-                }
-            } else if !is_historical {
-                if bound {
-                    current_bound.push(
-                        id,
-                        safe_kind,
-                        safe_state,
-                        epoch,
-                        created_at,
-                        updated_at,
-                        acknowledged,
-                        evidence_observed_at,
-                        evidence_raw,
-                        model_attempt_raw,
-                    );
-                } else {
-                    current_unbound.push(
-                        id,
-                        safe_kind,
-                        safe_state,
-                        epoch,
-                        created_at,
-                        updated_at,
-                        acknowledged,
-                        evidence_observed_at,
-                        evidence_raw,
-                        model_attempt_raw,
-                    );
-                }
-            } else if bound {
-                if matches!(state_raw.as_str(), "queued" | "unknown")
-                    && has_job
-                    && !has_tx
-                    && self
-                        .reconciliation_decay_binding_at(id, at)?
-                        .is_some_and(inspection::MissingJobDecay::is_retired)
-                {
-                    historical_bound_retired_404 = historical_bound_retired_404.saturating_add(1);
-                }
-                historical_bound.push(
-                    id,
-                    safe_kind,
-                    safe_state,
-                    epoch,
-                    created_at,
-                    updated_at,
-                    acknowledged,
-                    evidence_observed_at,
-                    evidence_raw,
-                    model_attempt_raw,
-                );
-            } else if state_raw != "unknown" {
-                // Only unbound `unknown` rows belong in the acknowledgement buckets; active
-                // unbound in-flight states (`dispatching`, etc.) remain current unresolved work.
-                current_unbound.push(
-                    id,
-                    safe_kind,
-                    safe_state,
-                    epoch,
-                    created_at,
-                    updated_at,
-                    false,
-                    evidence_observed_at,
-                    evidence_raw,
-                    model_attempt_raw,
-                );
-            } else if acknowledged {
-                historical_unbound_ack.push(
-                    id,
-                    safe_kind,
-                    safe_state,
-                    epoch,
-                    created_at,
-                    updated_at,
-                    true,
-                    evidence_observed_at,
-                    evidence_raw,
-                    model_attempt_raw,
-                );
-            } else {
-                historical_unbound_unack.push(
-                    id,
-                    safe_kind,
-                    safe_state,
-                    epoch,
-                    created_at,
-                    updated_at,
-                    false,
-                    evidence_observed_at,
-                    evidence_raw,
-                    model_attempt_raw,
-                );
+            }
+            if page_count < 256 {
+                break;
             }
         }
         let mut historical_bound_json = historical_bound.to_json(

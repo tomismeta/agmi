@@ -1065,8 +1065,7 @@ mod tests {
         assert_rejected(&symlink);
 
         let fifo = dir.path().join("pool.fifo");
-        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        crate::os::files::mkfifo(&fifo, 0o600).unwrap();
         assert_rejected(&fifo);
     }
 

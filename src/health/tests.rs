@@ -5,8 +5,9 @@ use crate::config::Mode;
 fn managed_health_never_uses_one_lane_wait_to_cover_another_fault() {
     let mut report = json!({
         "checked_at":100,"hosted_identity_verified":true,
+        "process_observation":{"state":"observed_match","owner":"managed","run_mode":"continuous"},
         "issues":["shared_server_restriction"],
-        "intervention":{"unattended":true,"controller":{"ready":true}},
+        "intervention":{"unattended":true,"controller":{"ready":true,"evidence_fresh":true,"state":"running","owner":"managed","run_mode":"continuous"}},
         "components":{"controller":{"state":"ok"},"answer":{"state":"disabled"},
             "mine":{"state":"disabled"},"judge":{"state":"blocked","mode":"active",
                 "reasons":["shared_server_restriction"]}},
@@ -15,6 +16,9 @@ fn managed_health_never_uses_one_lane_wait_to_cover_another_fault() {
             "observation_fresh":true,"next_at":101}}}
     });
     assert!(managed_health_wait(&report));
+    let mut rollover = report.clone();
+    rollover["process_observation"] = json!({"state":"unavailable","reason":"snapshot_rollover"});
+    assert!(!managed_health_wait(&rollover));
     report["components"]["answer"] = json!({"state":"unknown","mode":"active",
         "reasons":["shared_server_restriction"]});
     assert!(!managed_health_wait(&report));
@@ -61,7 +65,7 @@ pub(super) fn fixture() -> (Config, Options, Value) {
             "answer":{"observed_at":10000,"first_observed_at":10000,"epoch":7,"answered":true},
             "mine":{"observed_at":10000,"first_observed_at":10000,"epoch":7,"answered":false}},
         "participation":{"unresolved_count":0,"risk_admissions":0},
-        "pending":null,"pending_work":[],"captured_work":[],"reads":[],"work":{}
+        "pending":null,"pending_work":[],"captured_work":[],"operations":[],"reads":[],"work":{}
     });
     for name in LANES {
         status["work"][name] = json!({"phase":"observing","reason":"cadence",

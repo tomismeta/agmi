@@ -199,12 +199,9 @@ fn reserved_target(config_path: &Path, config: &Config, target: &Path) -> bool {
 /// `sync_all()` each pinned parent FD across both new creation and `AlreadyExists` retries.
 #[cfg(unix)]
 fn open_or_create_private_dir_pinned(dir: &Path) -> Result<std::fs::File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let euid = unsafe { libc::geteuid() };
+    let euid = crate::os::account::euid();
     let mut components: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = dir;
     loop {
@@ -258,32 +255,16 @@ fn open_or_create_private_dir_pinned(dir: &Path) -> Result<std::fs::File> {
         .open(cur)
         .context("cannot open simulation ancestor directory")?;
     for comp in &components {
-        let cname = CString::new(comp.as_bytes())
-            .context("simulation directory path contains interior NUL byte")?;
-        let rc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), cname.as_ptr(), 0o700) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(err).context("cannot create private simulation directory");
-            }
+        if let Err(err) = crate::os::files::mkdirat_mode(&cur_fd, comp, 0o700)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(err).context("cannot create private simulation directory");
         }
-        // Unconditionally sync the pinned parent FD (even on AlreadyExists) so a retry or
-        // concurrent creator establishes directory-entry durability before publishing reports.
         cur_fd
             .sync_all()
             .context("cannot sync parent directory for private simulation directory")?;
-        let raw = unsafe {
-            libc::openat(
-                cur_fd.as_raw_fd(),
-                cname.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("simulation directory must be a real non-symlink directory");
-        }
-        cur_fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        cur_fd = crate::os::files::openat_dir_nofollow(&cur_fd, comp)
+            .context("simulation directory must be a real non-symlink directory")?;
     }
     Ok(cur_fd)
 }
@@ -340,7 +321,7 @@ fn open_private_dir(dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+            meta.uid() == crate::os::account::euid() && meta.mode() & 0o077 == 0,
             "simulation directory must be owned by this user and private (0700)"
         );
         if create {
@@ -355,7 +336,7 @@ fn open_private_dir(dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
 /// flags without racing pathname resolution.
 #[cfg(unix)]
 fn probe_pinned_dir_writable(dir_fd: &std::fs::File) -> Result<()> {
-    use std::os::fd::AsRawFd;
+    use std::ffi::OsStr;
     use std::os::unix::fs::MetadataExt;
 
     let meta = dir_fd
@@ -367,34 +348,15 @@ fn probe_pinned_dir_writable(dir_fd: &std::fs::File) -> Result<()> {
     );
     let nonce = new_invocation_id()?;
     let probe_name = format!(".agmi-sim-probe-{}-{}", std::process::id(), &nonce[..12]);
-    let c_name = std::ffi::CString::new(probe_name.as_bytes()).context("invalid probe filename")?;
-    let fd = unsafe {
-        libc::openat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("simulation directory is not writable by this user");
-    }
-    unsafe {
-        libc::close(fd);
-    }
-    let unlink_rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
-    if unlink_rc != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("cannot clean up simulation directory write probe");
-    }
+    let probe_file =
+        crate::os::files::openat_create_new(dir_fd, OsStr::new(&probe_name), 0o600, false)
+            .context("simulation directory is not writable by this user")?;
+    drop(probe_file);
+    crate::os::files::unlink_in_dir(dir_fd, OsStr::new(&probe_name), false)
+        .context("cannot clean up simulation directory write probe")?;
     Ok(())
 }
 
-/// Verify after FD-relative publication whether BOTH the pinned-directory entry AND
-/// `report_path` still resolve to the exact live kernel object held open by `published`
-/// (retaining the created file descriptor prevents unlink+inode reuse across the batch).
-/// Never republishes through a moved or replaced path.
 #[cfg(unix)]
 fn published_path_matches_file(
     pinned_dir: &std::fs::File,
@@ -402,26 +364,16 @@ fn published_path_matches_file(
     report_path: &Path,
     published: &crate::fs_util::PublishedFile,
 ) -> bool {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
     let Ok(live_identity) = published.live_identity() else {
         return false;
     };
-    let Ok(c_name) = std::ffi::CString::new(report_name.as_bytes()) else {
+    let Ok(entry_identity) = crate::os::files::fstatat_identity_nofollow(pinned_dir, report_name)
+    else {
         return false;
     };
-    let mut fd_stat: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
-            pinned_dir.as_raw_fd(),
-            c_name.as_ptr(),
-            &mut fd_stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 || (fd_stat.st_dev as u64, fd_stat.st_ino as u64) != live_identity {
+    if entry_identity != live_identity {
         return false;
     }
     let Ok(path_meta) = std::fs::symlink_metadata(report_path) else {
@@ -444,41 +396,30 @@ fn pinned_dir_matches_path(pinned_dir: &std::fs::File, dir_path: &Path) -> bool 
 /// `openat`/`mkdirat` with `O_NOFOLLOW`, closing any intermediate rename or symlink race.
 #[cfg(unix)]
 fn open_default_simulations_dir(state_dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ffi::OsStr;
     use std::os::unix::fs::MetadataExt;
 
     let state_fd = open_private_dir(state_dir, false)?
         .context("production state_dir must exist as a private directory (0700)")?;
     if create {
-        let rc = unsafe { libc::mkdirat(state_fd.as_raw_fd(), c"simulations".as_ptr(), 0o700) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(err).context("cannot create private simulation directory");
-            }
+        if let Err(err) =
+            crate::os::files::mkdirat_mode(&state_fd, OsStr::new("simulations"), 0o700)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(err).context("cannot create private simulation directory");
         }
-        // Unconditionally sync pinned `state_fd` (even on `AlreadyExists`) so a retry after an
-        // interrupted directory creation still establishes parent-directory entry durability.
         state_fd
             .sync_all()
             .context("cannot sync state_dir for private simulation directory")?;
     }
-    let raw = unsafe {
-        libc::openat(
-            state_fd.as_raw_fd(),
-            c"simulations".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        let err = std::io::Error::last_os_error();
-        if !create && err.kind() == std::io::ErrorKind::NotFound {
-            return Ok(None);
+    let file = match crate::os::files::openat_dir_nofollow(&state_fd, OsStr::new("simulations")) {
+        Ok(file) => file,
+        Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .context("simulation directory must be a real non-symlink private directory");
         }
-        return Err(err)
-            .context("simulation directory must be a real non-symlink private directory");
-    }
-    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    };
     let meta = file
         .metadata()
         .context("cannot inspect simulation directory")?;
@@ -487,7 +428,7 @@ fn open_default_simulations_dir(state_dir: &Path, create: bool) -> Result<Option
         "simulation directory must be a real non-symlink directory"
     );
     ensure!(
-        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        meta.uid() == crate::os::account::euid() && meta.mode() & 0o077 == 0,
         "simulation directory must be owned by this user and private (0700)"
     );
     if create {
@@ -496,12 +437,9 @@ fn open_default_simulations_dir(state_dir: &Path, create: bool) -> Result<Option
     Ok(Some(file))
 }
 
-/// Walk an already-opened directory FD upward via `openat(fd, "..")` to verify by kernel
-/// `(dev, ino)` identity that the pinned directory is neither `state_dir` nor any descendant
-/// of `state_dir`, failing closed on any `state_dir` inspection error.
 #[cfg(unix)]
 fn verify_pinned_dir_outside_state_dir(dir_fd: &std::fs::File, state_dir: &Path) -> Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
 
     let state_fd = open_private_dir(state_dir, false)?
@@ -517,23 +455,13 @@ fn verify_pinned_dir_outside_state_dir(dir_fd: &std::fs::File, state_dir: &Path)
     if cur_id == state_id {
         bail!("simulation --output parent cannot reside inside production state_dir");
     }
-    let mut cur_owned: Option<OwnedFd> = None;
+    let mut cur_owned: Option<std::fs::File> = None;
     for _ in 0..128 {
-        let fd = cur_owned
+        let cur = cur_owned
             .as_ref()
-            .map_or(dir_fd.as_raw_fd(), |owned| owned.as_raw_fd());
-        let parent_raw = unsafe {
-            libc::openat(
-                fd,
-                c"..".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if parent_raw < 0 {
-            bail!("cannot verify pinned simulation directory ancestry");
-        }
-        let parent_fd = unsafe { OwnedFd::from_raw_fd(parent_raw) };
-        let parent_file = std::fs::File::from(parent_fd);
+            .map_or(dir_fd.as_fd(), std::fs::File::as_fd);
+        let parent_file = crate::os::files::openat_parent_dir(cur)
+            .map_err(|_| anyhow::anyhow!("cannot verify pinned simulation directory ancestry"))?;
         cur_meta = parent_file
             .metadata()
             .context("cannot inspect ancestor of pinned simulation directory")?;
@@ -545,36 +473,20 @@ fn verify_pinned_dir_outside_state_dir(dir_fd: &std::fs::File, state_dir: &Path)
             return Ok(());
         }
         cur_id = next_id;
-        cur_owned = Some(OwnedFd::from(parent_file));
+        cur_owned = Some(parent_file);
     }
     bail!("simulation --output directory ancestry exceeded verification depth");
 }
 
 #[cfg(unix)]
 fn verify_name_absent_in_dir(dir_fd: &std::fs::File, name: &std::ffi::OsStr) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    let c_name = std::ffi::CString::new(name.as_bytes())
-        .context("simulation --output filename contains invalid NUL byte")?;
-    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            &mut stat_buf,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        bail!(
+    match crate::os::files::fstatat_identity_nofollow(dir_fd, name) {
+        Ok(_) => bail!(
             "simulation --output already exists; refusing to replace an existing file or symlink"
-        );
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).context("cannot verify simulation --output target absence"),
     }
-    let err = std::io::Error::last_os_error();
-    if err.kind() != std::io::ErrorKind::NotFound {
-        return Err(err).context("cannot verify simulation --output target absence");
-    }
-    Ok(())
 }
 
 fn validate_utf8_path<'a>(path: &'a Path, label: &str) -> Result<&'a str> {

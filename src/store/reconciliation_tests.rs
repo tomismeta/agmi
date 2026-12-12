@@ -430,38 +430,28 @@ fn reconciliation_uses_queued_poll_cadence_without_refunding_started_slots() {
 }
 
 fn measure_sql_work<T>(store: &Store, run: impl FnOnce() -> T) -> (T, u64) {
-    use std::cell::Cell;
-    unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> std::ffi::c_int {
-        let steps = unsafe { &*context.cast::<Cell<u64>>() };
-        steps.set(steps.get() + 100);
-        0
-    }
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     struct ProgressGuard<'a>(&'a Connection);
     impl Drop for ProgressGuard<'_> {
         fn drop(&mut self) {
-            unsafe {
-                rusqlite::ffi::sqlite3_progress_handler(
-                    self.0.handle(),
-                    0,
-                    None,
-                    std::ptr::null_mut(),
-                );
-            }
+            crate::os::sqlite::clear_progress_handler(self.0);
         }
     }
-    let steps = Cell::new(0_u64);
+    let steps = Arc::new(AtomicU64::new(0));
+    let hook_steps = Arc::clone(&steps);
     let guard = ProgressGuard(&store.db);
-    unsafe {
-        rusqlite::ffi::sqlite3_progress_handler(
-            store.db.handle(),
-            100,
-            Some(progress),
-            (&steps as *const Cell<u64>).cast_mut().cast(),
-        );
-    }
+    crate::os::sqlite::install_progress_handler(
+        &store.db,
+        100,
+        Box::new(move || {
+            hook_steps.fetch_add(100, Ordering::Relaxed);
+            false
+        }),
+    );
     let result = run();
     drop(guard);
-    (result, steps.get())
+    (result, steps.load(Ordering::Relaxed))
 }
 
 fn backlog_work(count: i64, missing: bool) -> (u64, u64) {
@@ -2516,7 +2506,7 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
 
 #[test]
 fn exhaustive_next_consecutive_404_transition_proof() {
-    let priors = [0u8, 1, 2, 3];
+    let priors = [0i64, 1, 2];
     let statuses = [
         None,
         Some(200u16),
@@ -2542,35 +2532,28 @@ fn exhaustive_next_consecutive_404_transition_proof() {
             for cancel in [false, true] {
                 for status in statuses {
                     for category in categories {
-                        let next = next_consecutive_404(prior, complete, cancel, status, category);
+                        let next = next_consecutive_404(prior, complete, cancel, status, category)
+                            .unwrap();
                         checked += 1;
-                        // 1. Saturated bound: never exceeds 2 (strict v0.4.2 provenance cap).
-                        assert!(next <= 2, "must saturate at 2: next={next}");
+                        assert!(next <= 2);
                         let qualified_404 = complete
                             && !cancel
                             && status == Some(404)
                             && matches!(category, None | Some("not_found"));
-                        let preserves_transient = prior >= 2
+                        let preserves_transient = prior == 2
                             && (cancel || status.is_none() || status.is_some_and(|c| c >= 500));
-                        // 2. Only a complete, non-cancelled HTTP 404 (not_found/None) can increase streak.
-                        if next > prior.min(2) {
-                            assert!(
-                                qualified_404,
-                                "unexpected increase on ({prior},{complete},{cancel},{status:?},{category:?})"
-                            );
+                        if i64::from(next) > prior {
+                            assert!(qualified_404);
                         }
-                        // 3. Before qualification (prior < 2), any non-404/cancel/incomplete resets strictly to 0.
                         if prior < 2 && !qualified_404 {
-                            assert_eq!(next, 0, "pre-qualification transient must reset to 0");
+                            assert_eq!(next, 0);
                         }
-                        // 4. HTTP 408, 429, 2xx, 400, and incomplete 404 ALWAYS reset to 0 when not cancelled.
                         if !cancel && matches!(status, Some(200 | 202 | 400 | 408 | 429)) {
-                            assert_eq!(next, 0, "non-transient HTTP {status:?} must reset streak");
+                            assert_eq!(next, 0);
                         }
                         if !cancel && !complete && status == Some(404) {
-                            assert_eq!(next, 0, "incomplete 404 must reset streak");
+                            assert_eq!(next, 0);
                         }
-                        // 5. Post-qualification (prior >= 2), transient cancel/None/5xx preserves 2.
                         if !qualified_404 && preserves_transient {
                             assert_eq!(next, 2);
                         }
@@ -2579,7 +2562,21 @@ fn exhaustive_next_consecutive_404_transition_proof() {
             }
         }
     }
-    assert_eq!(checked, 800);
+    assert_eq!(checked, 600);
+    for invalid in [-1i64, 3, 255] {
+        assert!(next_consecutive_404(invalid, true, false, Some(404), Some("not_found")).is_err());
+    }
+    let (_dir, _config, store, _key, at) = mine_relevance_fixture();
+    for bad in [-1i64, 3] {
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO operation_evidence(operation_id,policy) VALUES (1, json_object('reconciliation', json_object('binding_revision',1,'bound_since',?1,'first_observed_at',?1,'consecutive_404',?2,'last_result_at',?1,'last_status',404)))",
+                params![at - 10, bad],
+            )
+            .unwrap();
+        assert!(store.reconciliation_provenance(1, 1).is_err());
+    }
 }
 
 #[test]
@@ -3266,4 +3263,238 @@ fn unusable_reconciliation_2xx_preserves_clocks_failures_and_ingests_restriction
         )
         .unwrap();
     assert!(updated_http_ok.is_some_and(|ts| ts >= at && ts > 100));
+}
+
+#[test]
+fn scale_equivalence_256_vs_2560_pending_facts_fixed_per_page_statements_and_bounded_compact() {
+    fn run_scale(total_rows: i64) -> (Value, Value, u64, u64) {
+        let (_dir, mut config, store) = fixture();
+        config.capabilities.mine.mode = Mode::Active;
+        config.capabilities.mine.schedule.each_epoch = true;
+        config.capabilities.mine.participation.mode = ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .mine
+            .participation
+            .max_unresolved_operations = CountLimit::Unbounded;
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.answer.participation.mode = ParticipationMode::Strict;
+        store.db.execute("UPDATE control SET paused=0", []).unwrap();
+        store.set_authority_epoch(1).unwrap();
+        let at = now();
+        store.runtime_state(&config, false).unwrap();
+        refresh_mine_observation(&store, &config, 100, 1, at);
+        let tx = store.db.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,1,1,?1,?1,100,?1,0,'fp-ans','{}')",
+            [at - 10],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 30],
+        )
+        .unwrap();
+        for id in 1..=total_rows {
+            let (kind, state, epoch, job_id, txid, updated_at, with_retired_404, acked) = if id == 1
+            {
+                (
+                    "answer",
+                    "queued",
+                    100u64,
+                    Some(format!("job-{id}")),
+                    None,
+                    at - 60,
+                    false,
+                    false,
+                )
+            } else if id == total_rows {
+                (
+                    "mine",
+                    "queued",
+                    100u64,
+                    Some(format!("job-{id}")),
+                    None,
+                    at - 30,
+                    false,
+                    false,
+                )
+            } else if id % 4 == 0 {
+                (
+                    "mine",
+                    "confirmed",
+                    90u64,
+                    Some(format!("job-{id}")),
+                    Some(format!("{id:064x}")),
+                    at - 8 * 3600,
+                    false,
+                    false,
+                )
+            } else if id % 4 == 1 {
+                (
+                    "mine",
+                    "unknown",
+                    90u64,
+                    None,
+                    None,
+                    at - 2 * 86_400,
+                    false,
+                    id % 8 == 1,
+                )
+            } else {
+                (
+                    "mine",
+                    "queued",
+                    90u64,
+                    Some(format!("job-{id}")),
+                    None,
+                    at - 16 * 86_400,
+                    true,
+                    false,
+                )
+            };
+            let request = json!({"solver": {"kind": kind, "epoch": epoch}}).to_string();
+            let created_at = updated_at - 10;
+            tx.execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,job_id,txid,revision,generation,binding_revision,next_at,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'rev',1,1,?8,?9,?10)",
+                params![
+                    id,
+                    kind,
+                    format!("{epoch}:{id}"),
+                    state,
+                    request,
+                    job_id,
+                    txid,
+                    if id == 1 { at + 120 } else { 0 },
+                    created_at,
+                    updated_at
+                ],
+            )
+            .unwrap();
+            let policy = if with_retired_404 {
+                json!({
+                    "reconciliation": {
+                        "binding_revision": 1,
+                        "bound_since": at - 15 * 86_400,
+                        "first_observed_at": at - 15 * 86_400,
+                        "consecutive_404": 2,
+                        "last_result_at": at - 60,
+                        "last_status": 404,
+                        "observer_authority_epoch": 1,
+                        "active_request_sequence": null
+                    }
+                })
+                .to_string()
+            } else if acked {
+                json!({"operator_acknowledged_at": at - 100}).to_string()
+            } else {
+                "{}".to_owned()
+            };
+            tx.execute(
+                "INSERT INTO operation_evidence(operation_id,policy,blocked_since) VALUES (?1,?2,?3)",
+                params![id, policy, created_at],
+            )
+            .unwrap();
+            if job_id.is_some() || txid.is_some() {
+                let purpose = if txid.is_some() { "receipt" } else { "job" };
+                let remote = txid.as_deref().or(job_id.as_deref()).unwrap();
+                let status_code = if with_retired_404 || id == 1 || id == total_rows {
+                    404
+                } else {
+                    200
+                };
+                tx.execute(
+                    "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+                     VALUES (?1,?2,?3,?4,1,?5,0,2,0,?6,?6,?7,0,0,0)",
+                    params![
+                        kind,
+                        purpose,
+                        format!("{id}:1"),
+                        id,
+                        remote,
+                        at - 100,
+                        status_code
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let changes_before = store.db.total_changes();
+        let (full_res, full_stmts) = crate::os::sqlite::count_statements(&store.db, || {
+            store.status_with_mode(&config, None)
+        });
+        let full = full_res.unwrap();
+        let (compact_res, compact_stmts) = crate::os::sqlite::count_statements(&store.db, || {
+            store.status_with_mode(&config, Some(64))
+        });
+        let compact = compact_res.unwrap();
+        assert_eq!(store.db.total_changes(), changes_before);
+        (full, compact, full_stmts, compact_stmts)
+    }
+
+    let (full_256, compact_256, full_stmts_256, compact_stmts_256) = run_scale(256);
+    let (full_2560, compact_2560, full_stmts_2560, compact_stmts_2560) = run_scale(2560);
+
+    for (expected_total, full, compact) in [
+        (256u64, &full_256, &compact_256),
+        (2560u64, &full_2560, &compact_2560),
+    ] {
+        assert_eq!(full["pending_work_totals"], compact["pending_work_totals"]);
+        assert_eq!(
+            full["pending_work_required_read_keys"],
+            compact["pending_work_required_read_keys"]
+        );
+        assert_eq!(full["pending_work_totals"]["total"], expected_total);
+        assert_eq!(
+            full["pending_work"].as_array().unwrap().len() as u64,
+            expected_total
+        );
+        assert_eq!(full["pending_work_omitted"], 0);
+        let compact_rows = compact["pending_work"].as_array().unwrap();
+        let compact_omitted = compact["pending_work_omitted"].as_u64().unwrap();
+        assert!(compact_rows.len() <= 64);
+        assert_eq!(compact_rows.len() as u64 + compact_omitted, expected_total);
+        assert!(
+            compact_rows.iter().any(|row| row["operation_id"] == 1),
+            "answer current blocker must never be truncated"
+        );
+        assert!(
+            compact_rows
+                .iter()
+                .any(|row| row["operation_id"] == expected_total as i64),
+            "late current mine witness beyond reads page must never be truncated"
+        );
+        assert!(
+            full["pending_work_totals"]["historical_retired_404"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            full["pending_work_totals"]["settlement_window_closed"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            full["pending_work_totals"]["historical_acknowledged_unknown"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+
+    let extra_pages = 9u64;
+    assert!(
+        compact_stmts_2560.saturating_sub(compact_stmts_256) <= extra_pages * 3,
+        "compact statement count grew per row instead of per page: 256={compact_stmts_256}, 2560={compact_stmts_2560}"
+    );
+    assert!(
+        full_stmts_2560.saturating_sub(full_stmts_256) <= extra_pages * 3,
+        "full statement count grew per row instead of per page: 256={full_stmts_256}, 2560={full_stmts_2560}"
+    );
 }

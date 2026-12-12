@@ -23,10 +23,71 @@ pub(super) fn account_owned(path: &Path) -> Result<()> {
 
 pub(super) fn account_owned_metadata(metadata: &fs::Metadata) -> Result<()> {
     ensure!(
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.permissions().mode() & 0o022 == 0,
+        metadata.uid() == crate::os::account::euid() && metadata.permissions().mode() & 0o022 == 0,
         "installation path is not exclusively account-owned"
     );
     Ok(())
+}
+
+pub(super) fn completed_migration_evidence(
+    id: &str,
+    token: Value,
+    participation_resumed: Option<bool>,
+    inspection: &crate::store::migration::UpgradeInspection,
+    sealed: Option<&Value>,
+) -> Value {
+    let mut payload = json!({
+        "phase": "complete",
+        "release_id": id,
+        "token": token,
+        "participation_resumed": participation_resumed,
+        "paused": inspection.paused,
+        "generation": inspection.generation,
+    });
+    let config_only_current =
+        inspection.kind == UpgradeKind::Compatible && inspection.journal_format.is_none();
+    if config_only_current {
+        payload["pending"] = json!(false);
+        payload["target_journal_format"] = json!(CURRENT_JOURNAL_FORMAT);
+        payload["further_migration_required"] = json!(false);
+        payload["recovery_prerequisite"] = Value::Null;
+        return payload;
+    }
+    let Some(status) = sealed else {
+        return payload;
+    };
+    let target = status["target_journal_format"].as_i64();
+    if let Some(format) = target {
+        payload["target_journal_format"] = json!(format);
+    }
+    if let Some(pending) = status["pending"].as_bool() {
+        payload["pending"] = json!(pending);
+    }
+    if let Some(further) = status["further_migration_required"].as_bool() {
+        payload["further_migration_required"] = json!(further);
+    }
+    if status["recovery_prerequisite"] == "authority_adoption" {
+        payload["recovery_prerequisite"] = json!("authority_adoption");
+    } else if status
+        .get("recovery_prerequisite")
+        .is_some_and(Value::is_null)
+    {
+        payload["recovery_prerequisite"] = Value::Null;
+    }
+    let affirmative_current = inspection.kind == UpgradeKind::Compatible
+        && inspection.journal_format == Some(CURRENT_JOURNAL_FORMAT)
+        && status["phase"] == "complete"
+        && status.get("pending").is_none_or(|v| v == false)
+        && target == Some(CURRENT_JOURNAL_FORMAT)
+        && status["further_migration_required"] == false
+        && status.get("recovery_prerequisite") == Some(&Value::Null);
+    if affirmative_current {
+        payload["pending"] = json!(false);
+        payload["target_journal_format"] = json!(CURRENT_JOURNAL_FORMAT);
+        payload["further_migration_required"] = json!(false);
+        payload["recovery_prerequisite"] = Value::Null;
+    }
+    payload
 }
 
 pub(super) fn account_owned_ancestors(path: &Path, home: &Path) -> Result<()> {
@@ -562,7 +623,15 @@ impl Installation {
                         self.config_only_complete(&inspection)?,
                         "config-only conversion completion cannot be proven"
                     );
-                    json!({"phase":"complete","branch":"config_only","token":token})
+                    json!({
+                        "phase": "complete",
+                        "branch": "config_only",
+                        "token": token,
+                        "pending": false,
+                        "target_journal_format": CURRENT_JOURNAL_FORMAT,
+                        "further_migration_required": false,
+                        "recovery_prerequisite": null
+                    })
                 } else {
                     ensure!(
                         sealed["token"] == token && sealed["phase"] == "complete",
@@ -683,9 +752,13 @@ impl Installation {
         record.payload["generation"] = json!(after.generation);
         record.payload["database_id"] = json!(after.database_id);
         record.payload["revision"] = json!(crate::config::Config::load(&self.config)?.revision()?);
-        self.migration = json!({"phase":"complete","release_id":id,"token":completed["token"],
-            "target_journal_format":CURRENT_JOURNAL_FORMAT,"participation_resumed":false,
-            "paused":after.paused,"generation":after.generation,"pending":false});
+        self.migration = completed_migration_evidence(
+            id,
+            completed["token"].clone(),
+            Some(false),
+            &after,
+            Some(&completed),
+        );
         self.transaction_phase("runtime_ready")?;
         Ok(true)
     }
@@ -970,16 +1043,9 @@ impl Installation {
         update_state::remove(&self.root, &nonce)?;
         sync_directory(&self.root)?;
         if had_conversion {
-            self.migration = json!({
-                "phase": "complete",
-                "release_id": id,
-                "token": token,
-                "target_journal_format": CURRENT_JOURNAL_FORMAT,
-                "participation_resumed": false,
-                "paused": current.paused,
-                "generation": current.generation,
-                "pending": false,
-            });
+            let sealed = migration::status(&current.state_dir).ok();
+            self.migration =
+                completed_migration_evidence(id, token, Some(false), &current, sealed.as_ref());
         } else {
             self.migration = json!({"phase":"not_required","participation_resumed":false});
         }
@@ -1284,7 +1350,8 @@ impl Installation {
             );
             self.migrate = record.payload["conversion"] == true;
             self.automatic = record.payload["authorization"] == "preserving";
-            self.state_dir = Some(migration::inspect_upgrade(&self.config)?.state_dir);
+            let inspected = migration::inspect_upgrade(&self.config)?;
+            self.state_dir = Some(inspected.state_dir.clone());
             if record.payload["conversion"] == true {
                 let resumed = if record.payload["resume"].is_null()
                     || record.payload["resume"]["desired"] == true
@@ -1295,8 +1362,27 @@ impl Installation {
                 } else {
                     None
                 };
-                self.migration = json!({"phase":if matches!(record.payload["phase"].as_str(), Some("runtime_ready" | "restoring" | "complete")) { "complete" } else { "recovery_required" },
-                    "release_id":id,"token":record.payload["token"],"target_journal_format":CURRENT_JOURNAL_FORMAT,"participation_resumed":resumed});
+                if matches!(
+                    record.payload["phase"].as_str(),
+                    Some("runtime_ready" | "restoring" | "complete")
+                ) {
+                    let sealed = migration::status(&inspected.state_dir).ok();
+                    self.migration = completed_migration_evidence(
+                        id,
+                        record.payload["token"].clone(),
+                        resumed,
+                        &inspected,
+                        sealed.as_ref(),
+                    );
+                } else {
+                    self.migration = json!({
+                        "phase": "recovery_required",
+                        "release_id": id,
+                        "token": record.payload["token"],
+                        "target_journal_format": CURRENT_JOURNAL_FORMAT,
+                        "participation_resumed": resumed
+                    });
+                }
             } else {
                 self.migration = json!({"phase":"not_required","participation_resumed":false});
             }

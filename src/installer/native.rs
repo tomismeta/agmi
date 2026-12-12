@@ -5,7 +5,6 @@ type InstallLock = update_state::Lease;
 use sha2::{Digest, Sha256};
 use std::os::fd::AsRawFd;
 use std::{
-    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::{
@@ -15,8 +14,8 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -51,15 +50,17 @@ const ARTIFACTS: [&str; 5] = [
 ];
 const RESERVE_KIB: u64 = 262_144;
 const MARGIN_KIB: u64 = 4096;
+const CAPTURE_LIMIT: usize = 256 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_MAX_BYTES: usize = 65_536;
 static CANCELLED: AtomicI32 = AtomicI32::new(0);
+static CANCELLED_FLAG: LazyLock<Arc<AtomicBool>> =
+    LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 static SIGNAL_OWNER: Mutex<()> = Mutex::new(());
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-// Scoped to the explicit lifecycle operation, never the runtime's signal policy.
-// The handler only stores an atomic; commands forward cancellation and wait for
-// their child before owned paths are removed. No allocation or cleanup in a handler.
 struct InstallerCancellation {
-    previous: Vec<(libc::c_int, libc::sigaction)>,
+    _signals: crate::os::terminal::SignalGuard,
     _owner: MutexGuard<'static, ()>,
 }
 impl InstallerCancellation {
@@ -68,36 +69,20 @@ impl InstallerCancellation {
             .try_lock()
             .map_err(|_| installer_preflight_error("installer_busy"))?;
         CANCELLED.store(0, Ordering::Relaxed);
-        let mut guard = Self {
-            previous: Vec::new(),
-            _owner: owner,
-        };
+        CANCELLED_FLAG.store(false, Ordering::Relaxed);
         extern "C" fn cancel(signal: libc::c_int) {
             CANCELLED.store(signal, Ordering::Relaxed);
+            CANCELLED_FLAG.store(true, Ordering::Relaxed);
         }
-        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
-            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-            let mut previous = unsafe { std::mem::zeroed() };
-            action.sa_sigaction = cancel as *const () as usize;
-            unsafe {
-                libc::sigemptyset(&mut action.sa_mask);
-            }
-            ensure!(
-                unsafe { libc::sigaction(signal, &action, &mut previous) } == 0,
-                "cannot own installer cancellation"
-            );
-            guard.previous.push((signal, previous));
-        }
-        Ok(guard)
-    }
-}
-impl Drop for InstallerCancellation {
-    fn drop(&mut self) {
-        for (signal, previous) in self.previous.iter().rev() {
-            unsafe {
-                libc::sigaction(*signal, previous, std::ptr::null_mut());
-            }
-        }
+        let signals = crate::os::terminal::SignalGuard::install(
+            &[libc::SIGHUP, libc::SIGINT, libc::SIGTERM],
+            cancel,
+        )
+        .map_err(|_| anyhow::anyhow!("cannot own installer cancellation"))?;
+        Ok(Self {
+            _signals: signals,
+            _owner: owner,
+        })
     }
 }
 fn checkpoint() -> Result<()> {
@@ -108,9 +93,24 @@ fn checkpoint() -> Result<()> {
     Ok(())
 }
 
-// Pipe readers drain concurrently. Preserve completed child evidence even
-// after cancellation: a delegated installer may already have selected a release.
-// Callers checkpoint before their next effect and before successful completion.
+fn read_bounded_drain(mut reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(kept),
+            Ok(n) => {
+                let room = limit.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn capture(command: &mut Command, cancellable: bool) -> Result<Output> {
     if cancellable {
         checkpoint()?;
@@ -120,17 +120,11 @@ fn capture(command: &mut Command, cancellable: bool) -> Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut stdout = child.stdout.take().context("missing child stdout")?;
-    let mut stderr = child.stderr.take().context("missing child stderr")?;
+    let stdout = child.stdout.take().context("missing child stdout")?;
+    let stderr = child.stderr.take().context("missing child stderr")?;
     std::thread::scope(|scope| {
-        let out = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let err = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
+        let out = scope.spawn(move || read_bounded_drain(stdout, CAPTURE_LIMIT));
+        let err = scope.spawn(move || read_bounded_drain(stderr, CAPTURE_LIMIT));
         let mut forwarded = false;
         let status = loop {
             match child.try_wait() {
@@ -144,9 +138,7 @@ fn capture(command: &mut Command, cancellable: bool) -> Result<Output> {
             }
             let signal = CANCELLED.load(Ordering::Relaxed);
             if cancellable && signal != 0 && !forwarded {
-                unsafe {
-                    libc::kill(child.id() as libc::pid_t, signal);
-                }
+                let _ = crate::os::process::kill_process(child.id(), signal);
                 forwarded = true;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -528,6 +520,39 @@ impl Installation {
         apply_verified_user_dbus_env(&mut command);
         capture(&mut command, cancellable)
     }
+    fn systemctl_probe(&self, arguments: &[&str], cancellable: bool) -> Result<Output> {
+        if cancellable {
+            checkpoint()?;
+            CANCELLED_FLAG.store(CANCELLED.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
+        }
+        let mut command = Command::new(&self.systemctl);
+        command.arg("--user").args(arguments);
+        apply_verified_user_dbus_env(&mut command);
+        let probe = crate::os::process::run_bounded_probe(
+            command,
+            crate::os::process::ProbeOptions {
+                timeout: PROBE_TIMEOUT,
+                max_bytes: PROBE_MAX_BYTES,
+                capture_stderr: true,
+                fail_on_truncation: false,
+                cancel: cancellable.then(|| Arc::clone(&CANCELLED_FLAG)),
+            },
+        )
+        .map_err(|err| match err {
+            crate::os::process::ProbeError::Cancelled => anyhow::anyhow!("installer interrupted"),
+            crate::os::process::ProbeError::Timeout => anyhow::anyhow!("manager probe timed out"),
+            crate::os::process::ProbeError::Truncated => anyhow::anyhow!("manager output limit"),
+            crate::os::process::ProbeError::Spawn(e)
+            | crate::os::process::ProbeError::Setup(e)
+            | crate::os::process::ProbeError::Read(e)
+            | crate::os::process::ProbeError::Wait(e) => e.into(),
+        })?;
+        Ok(Output {
+            status: probe.status,
+            stdout: probe.stdout,
+            stderr: probe.stderr,
+        })
+    }
     fn control(&self, arguments: &[&str]) -> Result<()> {
         ensure!(
             self.systemctl(arguments, true)?.status.success(),
@@ -536,7 +561,7 @@ impl Installation {
         Ok(())
     }
     fn property(&self, unit: &str, property: &str, cancellable: bool) -> Result<String> {
-        let output = self.systemctl(
+        let output = self.systemctl_probe(
             &["show", unit, &format!("--property={property}"), "--value"],
             cancellable,
         )?;
@@ -546,14 +571,12 @@ impl Installation {
             .to_owned())
     }
     fn manager_entry(&self, unit: &'static str, probe: bool) -> Value {
-        // One manager reply per unit; do not join properties sampled
-        // across different invocations of the same service.
         let properties = if probe {
             "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,Description,Result,ExecMainStatus"
         } else {
             "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,Description"
         };
-        let output = self.systemctl(&["show", unit, properties], true);
+        let output = self.systemctl_probe(&["show", unit, properties], false);
         let text = output.as_ref().ok().and_then(|output| {
             (output.stdout.len() <= 4096)
                 .then(|| std::str::from_utf8(&output.stdout).ok())
@@ -624,7 +647,7 @@ impl Installation {
         self.manager_loaded_context()
     }
     fn manager_search_context(&self) -> Result<()> {
-        let output = self.systemctl(&["show", "--property=UnitPath", "--value"], true)?;
+        let output = self.systemctl_probe(&["show", "--property=UnitPath", "--value"], true)?;
         ensure!(output.status.success(), "cannot inspect manager unit paths");
         let paths = String::from_utf8(output.stdout)?;
         let units = resolve_missing(&self.units)?;
@@ -984,14 +1007,9 @@ impl Installation {
     }
     fn space_at(path: &Path, required: u64, label: &str, output: &mut String) -> Result<()> {
         use std::fmt::Write;
-        let path = CString::new(path.as_os_str().as_bytes())?;
-        let mut space: libc::statvfs = unsafe { std::mem::zeroed() };
-        ensure!(
-            unsafe { libc::statvfs(path.as_ptr(), &mut space) } == 0,
-            "cannot inspect free space"
-        );
-        let available = (u128::from(space.f_bavail) * u128::from(space.f_frsize) / 1024)
-            .min(u128::from(u64::MAX)) as u64;
+        let available = crate::os::account::available_bytes(path)
+            .map_err(|_| anyhow::anyhow!("cannot inspect free space"))?
+            / 1024;
         writeln!(
             output,
             "space_{label}_available_kib={available} required_kib={required}"
@@ -1468,12 +1486,43 @@ impl Installation {
                 if action == "enable" && self.normalize_wants_links()? {
                     self.control(&["daemon-reload"])?;
                 }
-                self.control(&[action, "agmi.service", "agmi-health.timer"])?;
-                if action == "enable" && self.normalize_wants_links()? {
-                    self.control(&["daemon-reload"])?;
-                }
-                if action != "enable" {
-                    self.control(&["is-active", "--quiet", "agmi.service", "agmi-health.timer"])?;
+                let command_result = self.control(&[action, "agmi.service", "agmi-health.timer"]);
+                if action == "enable" {
+                    let enable_result = command_result.and_then(|()| {
+                        if self.normalize_wants_links()? {
+                            self.control(&["daemon-reload"])?;
+                        }
+                        Ok(())
+                    });
+                    self.manager = self.manager_snapshot();
+                    enable_result?;
+                } else {
+                    let verify = command_result.and_then(|()| {
+                        self.loaded(id)?;
+                        for unit in ["agmi.service", "agmi-health.timer"] {
+                            ensure!(
+                                self.systemctl_probe(&["is-active", "--quiet", unit], true)?
+                                    .status
+                                    .success()
+                                    && self.active(unit)?,
+                                "unit is not active after service command"
+                            );
+                        }
+                        Ok(())
+                    });
+                    self.manager = self.manager_snapshot();
+                    if let Err(err) = verify {
+                        let ctrl = self.manager["controller"]["active"].as_str();
+                        let timer = self.manager["health_timer"]["active"].as_str();
+                        self.service = if matches!(ctrl, Some("inactive" | "failed"))
+                            && matches!(timer, Some("inactive" | "failed"))
+                        {
+                            "stopped"
+                        } else {
+                            "unknown"
+                        };
+                        return Err(err);
+                    }
                 }
             }
             _ => anyhow::bail!("invalid service action"),
@@ -1501,7 +1550,7 @@ impl Installation {
         }
         for (unit, _, _) in UNITS {
             self.output.push_str(&format!("loaded_unit={unit}\n"));
-            let output = self.systemctl(
+            let output = self.systemctl_probe(
                 &[
                     "show",
                     unit,
@@ -1905,7 +1954,7 @@ pub(crate) fn apply_verified_user_dbus_env(command: &mut Command) {
         let dbus_env = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
         let xdg_present = xdg_env.as_deref().is_some_and(|v| !v.is_empty());
         let dbus_present = dbus_env.as_deref().is_some_and(|v| !v.is_empty());
-        let euid = unsafe { libc::geteuid() };
+        let euid = crate::os::account::euid();
         if let Some((runtime_dir, dbus_addr)) = verified_user_dbus_env_at(
             Path::new("/run/user"),
             euid,
@@ -2200,7 +2249,7 @@ fn collect_referenced_release_ids(
         && let Ok(entries) = fs::read_dir(proc_dir)
     {
         use std::os::unix::fs::MetadataExt;
-        let my_uid = unsafe { libc::geteuid() };
+        let my_uid = crate::os::account::euid();
         proc_verified = true;
         for entry in entries {
             let Ok(entry) = entry else {
@@ -2985,7 +3034,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             let evidence = installation.evidence(!decision);
             let mut result =
                 json!({"plan":plan,"installation":evidence,"output":installation.output});
-            if installation.phase == "status" {
+            if installation.phase == "status" || installation.manager.is_object() {
                 result["manager"] = std::mem::take(&mut installation.manager);
             }
             if decision {
@@ -3060,10 +3109,19 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                     };
                 }
             }
-            Err(InstallerError {
-                evidence: installation.evidence(false),
+            if !installation.manager.is_object()
+                && matches!(
+                    installation.phase,
+                    "service" | "starting" | "stopping" | "switching" | "reloading" | "restoring"
+                )
+            {
+                installation.manager = installation.manager_snapshot();
             }
-            .into())
+            let mut evidence = installation.evidence(false);
+            if installation.manager.is_object() {
+                evidence["manager"] = std::mem::take(&mut installation.manager);
+            }
+            Err(InstallerError { evidence }.into())
         }
     }
 }
