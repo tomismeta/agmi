@@ -1018,17 +1018,60 @@ async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value>
 #[cfg(unix)]
 pub(crate) mod update_state;
 
-/// Owns the managed installation lease until the operator mutation completes.
 pub struct ManagedMutationGuard {
     #[cfg(unix)]
-    _lease: update_state::Lease,
+    root: PathBuf,
+    #[cfg(unix)]
+    pending_nonce: Option<String>,
+    #[cfg(unix)]
+    cancelled_committed: bool,
+    #[cfg(unix)]
+    lease: update_state::Lease,
+}
+
+impl ManagedMutationGuard {
+    pub fn cancel_before_effect(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            if self.cancelled_committed {
+                return Ok(());
+            }
+            let command = if self.lease.inherited {
+                crate::decision::lifecycle::Mutation::Inherited
+            } else {
+                crate::decision::lifecycle::Mutation::Validated
+            };
+            let Some(expected_nonce) = self.pending_nonce.as_deref() else {
+                self.cancelled_committed = !self.lease.inherited;
+                return Ok(());
+            };
+            if let Some(mut record) = update_state::read(&self.root)? {
+                let nonce_ok = record.header.nonce == expected_nonce;
+                ensure!(
+                    nonce_ok,
+                    "pending update transaction changed under mutation lease"
+                );
+                let next_cancelled = crate::decision::lifecycle::cancel(
+                    record.cancelled,
+                    command,
+                    !self.lease.inherited,
+                    nonce_ok,
+                );
+                if next_cancelled && !record.cancelled {
+                    record.cancelled = true;
+                    update_state::save(&self.root, &record)?;
+                }
+            }
+            self.cancelled_committed = true;
+        }
+        Ok(())
+    }
 }
 
 pub fn guard_managed_mutation(config_path: &Path) -> Result<Option<ManagedMutationGuard>> {
     guard_managed_mutation_inner(config_path, false)
 }
 
-/// Detached recovery may change outcomes the selected writer must honor.
 pub fn guard_managed_recovery_mutation(config_path: &Path) -> Result<Option<ManagedMutationGuard>> {
     guard_managed_mutation_inner(config_path, true)
 }
@@ -1054,13 +1097,17 @@ fn guard_managed_mutation_inner(
         if require_selected_fence {
             crate::installer::guard_managed_recovery(config_path, &root, pending.as_ref())?;
         }
-        if !lease.inherited
-            && let Some(mut record) = pending
-        {
-            record.cancelled = true;
-            update_state::save(&root, &record)?;
-        }
-        Ok(Some(ManagedMutationGuard { _lease: lease }))
+        let pending_nonce = if lease.inherited {
+            None
+        } else {
+            pending.map(|record| record.header.nonce)
+        };
+        Ok(Some(ManagedMutationGuard {
+            root,
+            pending_nonce,
+            cancelled_committed: false,
+            lease,
+        }))
     }
     #[cfg(not(unix))]
     {

@@ -140,42 +140,56 @@ pub async fn recovery_resolve(
     txid: Option<&str>,
 ) -> Result<Value> {
     use crate::protocol::{RecoveryIdentifier, verify_recovery_identifier};
-    let _managed_control = crate::lifecycle::guard_managed_recovery_mutation(config_path)?;
+    let mut managed_control = crate::lifecycle::guard_managed_recovery_mutation(config_path)?;
     let config_guard = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load_metadata(config_path)?;
+    let check_op = |op: &crate::store::Operation| -> Result<()> {
+        if !matches!(
+            op.state.as_str(),
+            "unknown" | "queued" | "included_pending" | "confirmed"
+        ) {
+            bail!("operation has no unresolved wallet effect");
+        }
+        if let Some(candidate) = job_id {
+            verify_recovery_identifier(op.job_id.as_deref(), candidate, RecoveryIdentifier::Job)?;
+        }
+        if let Some(candidate) = txid {
+            verify_recovery_identifier(
+                op.txid.as_deref(),
+                candidate,
+                RecoveryIdentifier::Transaction,
+            )?;
+        }
+        if op.job_id.is_none() && op.txid.is_none() {
+            bail!(
+                "recovery blocked: no authoritative request attribution; upstream terminal single-request binding is required"
+            );
+        }
+        Ok(())
+    };
+    {
+        let ro = Store::read_only(&config)?.context("journal not initialized")?;
+        let op_ro = ro.operation(operation)?.context("operation not found")?;
+        check_op(&op_ro)?;
+    }
+    let protocol = Arc::new(
+        Protocol::new(&config)
+            .map_err(|_| anyhow::anyhow!("cannot initialize recovery protocol"))?,
+    );
     let (_account, mut store) = AccountLock::acquire(&config)?;
     drop(config_guard);
+    let pre_op = store.operation(operation)?.context("operation not found")?;
+    check_op(&pre_op)?;
+    if let Some(g) = managed_control.as_mut() {
+        g.cancel_before_effect()?;
+    }
     {
         let _gate = AccountAdmissionGuard::acquire(&config)?;
         store.recover()?;
     }
     let op = store.operation(operation)?.context("operation not found")?;
     let initial_state = op.state.clone();
-    if !matches!(
-        op.state.as_str(),
-        "unknown" | "queued" | "included_pending" | "confirmed"
-    ) {
-        bail!("operation has no unresolved wallet effect");
-    }
-    if let Some(candidate) = job_id {
-        verify_recovery_identifier(op.job_id.as_deref(), candidate, RecoveryIdentifier::Job)?;
-    }
-    if let Some(candidate) = txid {
-        verify_recovery_identifier(
-            op.txid.as_deref(),
-            candidate,
-            RecoveryIdentifier::Transaction,
-        )?;
-    }
-    if op.job_id.is_none() && op.txid.is_none() {
-        bail!(
-            "recovery blocked: no authoritative request attribution; upstream terminal single-request binding is required"
-        );
-    }
-    let protocol = Arc::new(
-        Protocol::new(&config)
-            .map_err(|_| anyhow::anyhow!("cannot initialize recovery protocol"))?,
-    );
+    check_op(&op)?;
     let (_sender, stop) = watch::channel(false);
     let mut runtime =
         HostAccess::new(config_path.to_owned(), config, protocol, store, stop, false)?;

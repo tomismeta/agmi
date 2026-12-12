@@ -1057,7 +1057,14 @@ fn doctor_prerequisite(code: &'static str, repair: bool) -> Value {
     report
 }
 
-fn initialize(path: &Path) -> Result<Value> {
+fn initialize(path: &Path, guard: Option<&mut lifecycle::ManagedMutationGuard>) -> Result<Value> {
+    if agmi::fs_util::is_reserved_system_namespace(path) {
+        return Err(cli_error::BoundaryError(
+            "admin_unsafe_target",
+            "Configuration cannot target reserved account-lock or managed release namespaces.",
+        )
+        .into());
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -1071,7 +1078,13 @@ fn initialize(path: &Path) -> Result<Value> {
             .context("cannot create configuration directory")?;
     }
     let _configuration_guard = admin::lock_config_directory(path)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        anyhow::bail!("cannot create configuration; an existing file is never overwritten");
+    }
     let text = toml::to_string_pretty(&Config::for_onboarding())?;
+    if let Some(g) = guard {
+        g.cancel_before_effect()?;
+    }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1260,7 +1273,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             }
         },
     };
-    let _managed_control = if matches!(
+    let mut managed_control = if matches!(
         cli.command,
         Command::Recover {
             command: RecoveryCommand::Resolve {
@@ -1301,6 +1314,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         "registration_configuration_invalid",
                         "Invalid network profile, origin or API route configuration; no registration was attempted.",
                     ))?;
+                    if *confirm && let Some(g) = managed_control.as_mut() {
+                        g.cancel_before_effect()?;
+                    }
                     Ok((
                         "identity_create",
                         registration::create(
@@ -1326,6 +1342,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 }
                 IdentityCommand::Status => Ok(("identity_status", registration::status(&path)?)),
                 IdentityCommand::Resume { confirm } => {
+                    if *confirm && let Some(g) = managed_control.as_mut() {
+                        g.cancel_before_effect()?;
+                    }
                     Ok(("identity_resume", registration::resume(&path, *confirm)?))
                 }
             };
@@ -1346,6 +1365,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 chain.as_deref(),
                 base_url.as_deref(),
             )?;
+            if !*dry_run && let Some(g) = managed_control.as_mut() {
+                g.cancel_before_effect()?;
+            }
             return Ok((
                 "init",
                 lifecycle::init(
@@ -1372,6 +1394,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 },
         } => {
             let bytes = lifecycle::credential_input(api_key_file.as_deref(), *key_stdin)?;
+            if !*dry_run && let Some(g) = managed_control.as_mut() {
+                g.cancel_before_effect()?;
+            }
             return Ok((
                 "credential_rotate",
                 lifecycle::rotate(&path, &bytes, *dry_run).await?,
@@ -1492,7 +1517,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             command: ConfigCommand::Init
         }
     ) {
-        return Ok(("config_init", initialize(&path)?));
+        return Ok(("config_init", initialize(&path, managed_control.as_mut())?));
     }
     match &cli.command {
         Command::Config {
@@ -1511,6 +1536,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 } => {
                     let input = serde_json::from_slice(&administration_input()?)
                         .context("invalid migration proposal JSON")?;
+                    if let Some(g) = managed_control.as_mut() {
+                        g.cancel_before_effect()?;
+                    }
                     Ok((
                         "config_migrate_apply",
                         migration::apply(
@@ -1524,10 +1552,15 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 MigrationCommand::Resume {
                     state_dir,
                     expected_token,
-                } => Ok((
-                    "config_migrate_resume",
-                    migration::resume(&path, state_dir, expected_token)?,
-                )),
+                } => {
+                    if let Some(g) = managed_control.as_mut() {
+                        g.cancel_before_effect()?;
+                    }
+                    Ok((
+                        "config_migrate_resume",
+                        migration::resume(&path, state_dir, expected_token)?,
+                    ))
+                }
                 MigrationCommand::Status { state_dir } => {
                     Ok(("config_migrate_status", migration::status(state_dir)?))
                 }
@@ -1574,7 +1607,13 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         } => {
             return Ok((
                 "config_apply",
-                admin::apply(&path, expected_revision, &administration_input()?, *dry_run)?,
+                admin::apply_with_guard(
+                    &path,
+                    expected_revision,
+                    &administration_input()?,
+                    *dry_run,
+                    managed_control.as_mut(),
+                )?,
             ));
         }
         Command::Guidance {
@@ -1594,7 +1633,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         } => {
             return Ok((
                 "guidance_set",
-                admin::guidance_set(
+                admin::guidance_set_with_guard(
                     &path,
                     kind,
                     layer,
@@ -1602,6 +1641,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     expected_revision,
                     &administration_input()?,
                     *dry_run,
+                    managed_control.as_mut(),
                 )?,
             ));
         }
@@ -1683,12 +1723,29 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 ..
             } => {
                 let paused = matches!(command, LaneCommand::Pause { .. });
+                let lane_id = work_kind(lane);
+                let current_status = agmi::store::lane_control_status(&config, lane_id)?;
+                if current_status["desired"]["control_token"].as_str()
+                    != Some(expected_control.as_str())
+                {
+                    return Err(agmi::store::set_lane_paused(
+                        &config,
+                        lane_id,
+                        paused,
+                        expected_control,
+                        lane_deadline.expect("lane acquisition deadline"),
+                    )
+                    .unwrap_err());
+                }
+                if let Some(g) = managed_control.as_mut() {
+                    g.cancel_before_effect()?;
+                }
                 let deadline = lane_deadline.expect("lane acquisition deadline");
                 Ok((
                     if paused { "lane_pause" } else { "lane_resume" },
                     agmi::store::set_lane_paused(
                         &config,
-                        work_kind(lane),
+                        lane_id,
                         paused,
                         expected_control,
                         deadline,
@@ -1839,16 +1896,24 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 runtime::recovery_inspect(&config, *operation)?,
             )),
             RecoveryCommand::Adopt => {
+                if let Some(g) = managed_control.as_mut() {
+                    g.cancel_before_effect()?;
+                }
                 runtime::recovery_adopt(&config)?;
                 Ok((
                     "recovery_adopt",
                     json!({"schema":2,"uncertainty_preserved":true}),
                 ))
             }
-            RecoveryCommand::Authorize { epoch, kind } => Ok((
-                "recovery_authorize",
-                runtime::recovery_authorize(&config, *epoch, work_kind(kind))?,
-            )),
+            RecoveryCommand::Authorize { epoch, kind } => {
+                if let Some(g) = managed_control.as_mut() {
+                    g.cancel_before_effect()?;
+                }
+                Ok((
+                    "recovery_authorize",
+                    runtime::recovery_authorize(&config, *epoch, work_kind(kind))?,
+                ))
+            }
             RecoveryCommand::Grants { before, limit } => Ok((
                 "recovery_grants",
                 runtime::recovery_grants(&config, *before, usize::from(*limit))?,
@@ -1882,9 +1947,12 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                             lane_filter,
                             *older_than,
                         )?;
-                        let _managed_control = lifecycle::guard_managed_mutation(&path)?;
+                        let mut batch_managed = lifecycle::guard_managed_mutation(&path)?;
                         let _config_guard = admin::lock_config_directory(&path)?;
                         let locked_config = Config::load_metadata(&path)?;
+                        if let Some(g) = batch_managed.as_mut() {
+                            g.cancel_before_effect()?;
+                        }
                         Ok((
                             "recovery_ack",
                             runtime::apply_recovery_ack_batch(
@@ -1897,6 +1965,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     }
                 } else {
                     let op_id = operation.context("either --operation or --bucket is required")?;
+                    if let Some(g) = managed_control.as_mut() {
+                        g.cancel_before_effect()?;
+                    }
                     Ok(("recovery_ack", runtime::recovery_ack(&config, op_id)?))
                 }
             }
@@ -1915,10 +1986,15 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     },
                 )?,
             )),
-            RecoveryCommand::Revoke { grant } => Ok((
-                "recovery_revoke",
-                runtime::recovery_revoke(&config, *grant)?,
-            )),
+            RecoveryCommand::Revoke { grant } => {
+                if let Some(g) = managed_control.as_mut() {
+                    g.cancel_before_effect()?;
+                }
+                Ok((
+                    "recovery_revoke",
+                    runtime::recovery_revoke(&config, *grant)?,
+                ))
+            }
             RecoveryCommand::Resolve {
                 operation,
                 job_id,
@@ -1929,6 +2005,14 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             } => Ok((
                 "recovery_resolve",
                 if *refusal {
+                    if let Some(token) = apply.as_deref() {
+                        let preview = agmi::store::recovery_refusal(&path, *operation, None)?;
+                        if preview["preview_token"].as_str() == Some(token)
+                            && let Some(g) = managed_control.as_mut()
+                        {
+                            g.cancel_before_effect()?;
+                        }
+                    }
                     agmi::store::recovery_refusal(&path, *operation, apply.as_deref())?
                 } else {
                     runtime::recovery_resolve(&path, *operation, job_id.as_deref(), txid.as_deref())
@@ -1961,6 +2045,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             )?,
         )),
         Command::Pause => {
+            if let Some(g) = managed_control.as_mut() {
+                g.cancel_before_effect()?;
+            }
             runtime::pause(&config)?;
             Ok((
                 "pause",
@@ -1968,18 +2055,26 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             ))
         }
         Command::Resume => {
+            if let Some(g) = managed_control.as_mut() {
+                g.cancel_before_effect()?;
+            }
             runtime::resume(&config)?;
             Ok((
                 "resume",
                 json!({"paused":false,"intent":"resume","controller_started":false,"capabilities":config.capabilities}),
             ))
         }
-        Command::RecoverModel => Ok((
-            "recover_model",
-            json!({"abandoned_models":runtime::recover_model(&config)?,
-                "network_requests_reset":false,"model_exposure_reset":false,
-                "note":"Abandonment does not prove inference stopped or grant another attempt. Eligible regeneration may incur another model charge."}),
-        )),
+        Command::RecoverModel => {
+            if let Some(g) = managed_control.as_mut() {
+                g.cancel_before_effect()?;
+            }
+            Ok((
+                "recover_model",
+                json!({"abandoned_models":runtime::recover_model(&config)?,
+                    "network_requests_reset":false,"model_exposure_reset":false,
+                    "note":"Abandonment does not prove inference stopped or grant another attempt. Eligible regeneration may incur another model charge."}),
+            ))
+        }
         Command::Logs {
             limit,
             follow: false,

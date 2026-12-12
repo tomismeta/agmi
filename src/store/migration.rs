@@ -9,6 +9,7 @@ mod seals;
 const MAX_BYTES: usize = 65536;
 const FORMAT: &str = "agmi.atomic-migration.v1";
 const PREDECESSOR_SOURCE: &str = "completed_capability_migration";
+const DEVICE_SHIFT_ADOPT_MESSAGE: &str = "account authority underwent a block-device major shift; keep the runtime stopped, run explicit recover adopt to refresh lane gates and binding, then obtain a new migration preview";
 const RECORD_DDL: &str = "CREATE TABLE capability_migration (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), phase TEXT NOT NULL,
  token TEXT NOT NULL, sealed TEXT NOT NULL);
@@ -179,17 +180,43 @@ fn file_identity(path: &Path) -> Result<Value> {
     metadata_identity(&fs::symlink_metadata(path)?)
 }
 
-fn metadata_identity(m: &fs::Metadata) -> Result<Value> {
+fn metadata_parts(m: &fs::Metadata) -> Result<(u64, u64, u32, u32)> {
     validate_private_file(m)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(json!({"device":m.dev(),"inode":m.ino(),"uid":m.uid(),"mode":m.mode()}))
+        Ok((m.dev(), m.ino(), m.uid(), m.mode()))
     }
     #[cfg(not(unix))]
     {
         bail!("migration requires stable operating-system file identities")
     }
+}
+
+fn parse_file_identity(value: &Value) -> Result<(u64, u64, u32, u32)> {
+    ensure!(
+        value.as_object().is_some_and(|object| object.len() == 4)
+            && ["device", "inode", "uid", "mode"]
+                .iter()
+                .all(|key| value[*key].as_u64().is_some()),
+        "sealed file identity malformed"
+    );
+    let device = value["device"].as_u64().context("sealed device missing")?;
+    let inode = value["inode"].as_u64().context("sealed inode missing")?;
+    let uid = u32::try_from(value["uid"].as_u64().context("sealed uid missing")?)
+        .context("sealed uid out of range")?;
+    let mode = u32::try_from(value["mode"].as_u64().context("sealed mode missing")?)
+        .context("sealed mode out of range")?;
+    ensure!(
+        inode != 0 && mode & 0o170000 == 0o100000 && mode & 0o077 == 0,
+        "sealed file identity malformed"
+    );
+    Ok((device, inode, uid, mode))
+}
+
+fn metadata_identity(m: &fs::Metadata) -> Result<Value> {
+    let (device, inode, uid, mode) = metadata_parts(m)?;
+    Ok(json!({"device":device,"inode":inode,"uid":uid,"mode":mode}))
 }
 struct Locks {
     lanes: Option<LaneGateSet>,
@@ -430,11 +457,13 @@ struct Prepared {
     candidate: String,
     config: Config,
     legacy: Option<legacy::Legacy>,
+    has_retired_marker: bool,
 }
 fn prepare(path: &Path, input: &Value) -> Result<Prepared> {
     validate_request(input)?;
     let source = bytes(path)?;
     let parsed: toml::Value = toml::from_str(std::str::from_utf8(&source)?)?;
+    let has_retired_marker = parsed.get("schema_version").is_some();
     let legacy = if global_shape(&parsed)? {
         Some(legacy::Legacy::parse(&source)?)
     } else {
@@ -496,6 +525,7 @@ fn prepare(path: &Path, input: &Value) -> Result<Prepared> {
         candidate,
         config,
         legacy,
+        has_retired_marker,
     })
 }
 
@@ -807,6 +837,16 @@ pub(super) fn validate_format4_source(db: &Connection) -> Result<()> {
     conversion::validate_source(db, 4)
 }
 
+fn check_exact_source_lane_state(db: &Connection, version: i64) -> Result<()> {
+    if version >= 4 {
+        match classify_required_lane_state(db)? {
+            LaneStateMatch::Exact => {}
+            LaneStateMatch::UniformShift { .. } => bail!(DEVICE_SHIFT_ADOPT_MESSAGE),
+        }
+    }
+    Ok(())
+}
+
 fn check_source_binding_anchors(
     config: &Config,
     binding: &Binding,
@@ -816,19 +856,36 @@ fn check_source_binding_anchors(
 ) -> Result<()> {
     let writer = lock_path(config, "writer")?;
     if version >= 4 || binding.writer_inode.is_some() {
-        match writer_metadata {
-            Some(meta) => binding.check_writer(&writer, meta)?,
-            None => binding.check_writer(&writer, &fs::symlink_metadata(&writer)?)?,
+        let fetched;
+        let meta = match writer_metadata {
+            Some(meta) => meta,
+            None => {
+                fetched = fs::symlink_metadata(&writer)?;
+                &fetched
+            }
+        };
+        binding.check_writer(&writer, meta)?;
+        let live_writer = WriterInode::from_metadata(meta)?;
+        if binding.writer_inode.is_some_and(|w| w != live_writer) {
+            bail!(DEVICE_SHIFT_ADOPT_MESSAGE);
         }
     }
     let admission = lock_path(config, "admission")?;
     if version >= 4 || binding.admission_inode.is_some() {
-        match admission_metadata {
-            Some(meta) => binding.check_admission(&admission, meta)?,
-            None => binding.check_admission(&admission, &fs::symlink_metadata(&admission)?)?,
+        let fetched;
+        let meta = match admission_metadata {
+            Some(meta) => meta,
+            None => {
+                fetched = fs::symlink_metadata(&admission)?;
+                &fetched
+            }
+        };
+        binding.check_admission(&admission, meta)?;
+        let live_admission = WriterInode::from_metadata(meta)?;
+        if binding.admission_inode.is_some_and(|a| a != live_admission) {
+            bail!(DEVICE_SHIFT_ADOPT_MESSAGE);
         }
     } else if version == 3 && admission_metadata.is_none() {
-        // Format3 preview requires this existing gate, but may anchor it later.
         lane_control::opened_file(&admission, false, false)?;
     }
     Ok(())
@@ -836,6 +893,7 @@ fn check_source_binding_anchors(
 
 fn inspect_source_authority(config: &Config, db: &Connection, version: i64) -> Result<()> {
     conversion::validate_source(db, version)?;
+    check_exact_source_lane_state(db, version)?;
     let stored: String =
         db.query_row("SELECT identity FROM control WHERE singleton=1", [], |r| {
             r.get(0)
@@ -890,6 +948,131 @@ fn inspect_source_authority(config: &Config, db: &Connection, version: i64) -> R
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedPendingShift {
+    old_dev: u64,
+    new_dev: u64,
+    mixed_sc01: bool,
+}
+
+fn verify_pending_shift(
+    config: &Config,
+    db: &Connection,
+    target: i64,
+    sealed: &Value,
+    writer_meta: &fs::Metadata,
+    admission_meta: &fs::Metadata,
+) -> Result<Option<VerifiedPendingShift>> {
+    if target < 4 {
+        return Ok(None);
+    }
+    let s = &sealed["snapshot"];
+    if approved_admission_inode(s)?.is_none() || s["branch"] != "established_authority" {
+        return Ok(None);
+    }
+    let snap_writer = parse_file_identity(&s["writer_inode"])?;
+    let snap_admission = parse_file_identity(&s["admission_inode"])?;
+    let snap_db = parse_file_identity(&s["database_inode"])?;
+    let live_writer = metadata_parts(writer_meta)?;
+    let live_admission = metadata_parts(admission_meta)?;
+    let source_binding_bytes: Option<Vec<u8>> = serde_json::from_value(s["binding_bytes"].clone())?;
+    let Some(source_binding_bytes) = source_binding_bytes else {
+        return Ok(None);
+    };
+    let source_binding: Binding = serde_json::from_slice(&source_binding_bytes)?;
+    source_binding.validate()?;
+    let (Some(b_writer), Some(b_admission)) =
+        (source_binding.writer_inode, source_binding.admission_inode)
+    else {
+        return Ok(None);
+    };
+    if live_writer == snap_writer
+        && live_admission == snap_admission
+        && b_writer.device == snap_writer.0
+        && b_admission.device == snap_admission.0
+    {
+        return Ok(None);
+    }
+    if b_writer.device != b_admission.device || live_writer.0 != live_admission.0 {
+        return Ok(None);
+    }
+    let old_dev = b_writer.device;
+    let new_dev = live_writer.0;
+    if !device_shift_permitted(old_dev, new_dev) {
+        return Ok(None);
+    }
+    if live_writer.1 != snap_writer.1
+        || live_writer.1 != b_writer.inode
+        || live_writer.2 != snap_writer.2
+        || live_writer.3 != snap_writer.3
+        || live_admission.1 != snap_admission.1
+        || live_admission.1 != b_admission.inode
+        || live_admission.2 != snap_admission.2
+        || live_admission.3 != snap_admission.3
+    {
+        return Ok(None);
+    }
+    let mixed_sc01 = if snap_writer.0 == old_dev && snap_admission.0 == old_dev {
+        false
+    } else if snap_writer.0 == new_dev && snap_admission.0 == new_dev {
+        true
+    } else {
+        return Ok(None);
+    };
+    let writer_path = lock_path(config, "writer")?;
+    let lock_parent = writer_path.parent().context("lock directory missing")?;
+    if dir_device(lock_parent)? != new_dev {
+        return Ok(None);
+    }
+    match classify_required_lane_state(db)? {
+        LaneStateMatch::UniformShift {
+            old_dev: lane_old,
+            new_dev: lane_new,
+        } if lane_old == old_dev && lane_new == new_dev => {}
+        _ => return Ok(None),
+    }
+    validate_private_dir(&config.state_dir)?;
+    let db_path = fs::canonicalize(&config.state_dir)?.join("state.sqlite3");
+    let live_db = metadata_parts(&fs::symlink_metadata(&db_path)?)?;
+    if live_db.1 != snap_db.1 || live_db.2 != snap_db.2 || live_db.3 != snap_db.3 {
+        return Ok(None);
+    }
+    let db_dev_ok = if mixed_sc01 {
+        live_db.0 == snap_db.0
+    } else {
+        live_db.0 == snap_db.0 || (snap_db.0 == old_dev && live_db.0 == new_dev)
+    };
+    if !db_dev_ok {
+        return Ok(None);
+    }
+    let expected_location = s["location"].as_str().context("location missing")?;
+    let expected_id = s["database_id"].as_str().context("ID missing")?;
+    let expected_seq = s["dispatch_sequence"]
+        .as_i64()
+        .context("sequence missing")?;
+    if source_binding.location != expected_location
+        || source_binding.identity != digest(identity(config)?)
+        || source_binding.database_id != expected_id
+        || source_binding.dispatch_sequence > expected_seq
+    {
+        return Ok(None);
+    }
+    let current_binding = read_private_bytes(&lock_path(config, "binding")?, 4096)?;
+    let current_marker = marker(config)?;
+    let original_marker: Vec<u8> = serde_json::from_value(s["marker"].clone())?;
+    if current_binding.as_deref() != Some(source_binding_bytes.as_slice())
+        || current_marker != original_marker
+        || current_marker != WRITER_MARKER
+    {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedPendingShift {
+        old_dev,
+        new_dev,
+        mixed_sc01,
+    }))
+}
+
 fn inspect_pending(
     path: &Path,
     source: &[u8],
@@ -918,16 +1101,81 @@ fn inspect_pending(
     let writer = lane_control::opened_file(&writer_path, false, false)?;
     let admission_path = lock_path(&candidate, "admission")?;
     let admission = lane_control::opened_file(&admission_path, false, false)?;
+    let writer_meta = writer.metadata()?;
+    let admission_meta = admission.metadata()?;
     let snapshot = &sealed["snapshot"];
+    let shift = verify_pending_shift(
+        &candidate,
+        db,
+        target,
+        sealed,
+        &writer_meta,
+        &admission_meta,
+    )?;
+    if shift.is_none() {
+        ensure!(
+            metadata_identity(&writer_meta)? == snapshot["writer_inode"]
+                && (approved_admission_inode(snapshot)?.is_none()
+                    || metadata_identity(&admission_meta)? == snapshot["admission_inode"]),
+            "sealed authority inode changed"
+        );
+    }
+    check_sealed_contents(db, &candidate, sealed, target, shift)?;
+    let kernel_shift = if shift.is_some() {
+        crate::decision::lifecycle::Shift::Uniform
+    } else {
+        crate::decision::lifecycle::Shift::Exact
+    };
+    let mig_state = crate::decision::lifecycle::State {
+        phase: crate::decision::lifecycle::Phase::None,
+        selected: crate::decision::lifecycle::Selection::Same,
+        conversion: if sealed["phase"].as_str() == Some("config_committed") {
+            crate::decision::lifecycle::Conversion::ConfigCommitted
+        } else if sealed["phase"].as_str() == Some("complete") {
+            crate::decision::lifecycle::Conversion::SealedComplete
+        } else {
+            crate::decision::lifecycle::Conversion::JournalReady
+        },
+        shift: kernel_shift,
+        init: crate::decision::lifecycle::Init::Established,
+        cancelled: false,
+        pause_pending: false,
+        decision: false,
+    };
+    let mig_evidence = crate::decision::lifecycle::Evidence {
+        lease: false,
+        nonce: false,
+        pins: true,
+        compatible: true,
+        authority: true,
+        approved: true,
+        stopped: true,
+        inputs: true,
+        definitions: true,
+        loaded: true,
+        ready: true,
+        owned_pause: false,
+        source_unchanged: false,
+        no_seal: false,
+        exact_destination: shift.is_none(),
+        shift_proven: shift.is_some(),
+        explicit_resume: true,
+        absent_binding: false,
+        empty_marker: false,
+        absent_final: false,
+        active_intent_current: false,
+    };
     ensure!(
-        metadata_identity(&writer.metadata()?)? == snapshot["writer_inode"]
-            && (approved_admission_inode(snapshot)?.is_none()
-                || metadata_identity(&admission.metadata()?)? == snapshot["admission_inode"]),
-        "sealed authority inode changed"
+        matches!(
+            crate::decision::lifecycle::migration(mig_state, &mig_evidence),
+            crate::decision::lifecycle::Step::Resume
+                | crate::decision::lifecycle::Step::FinishShift
+                | crate::decision::lifecycle::Step::Ready
+        ),
+        "sealed migration state cannot resume under verified authority"
     );
-    check_sealed_contents(db, &candidate, sealed, target)?;
     if target >= 4 {
-        check_current_binding(&candidate, snapshot)?;
+        check_current_binding_with_shift(&candidate, snapshot, shift)?;
         return Ok(());
     }
     let binding = read_private_bytes(&lock_path(&candidate, "binding")?, 4096)?;
@@ -1080,6 +1328,7 @@ fn snapshot(
         );
     }
     conversion::validate_source(db, version)?;
+    check_exact_source_lane_state(db, version)?;
     ensure!(stored == identity(config)?, "journal identity mismatch");
     let location = fs::canonicalize(&config.state_dir)?
         .to_string_lossy()
@@ -1203,6 +1452,9 @@ fn preview_value(
 ) -> Result<Value> {
     let state = snapshot(&p.config, db, input, locks)?;
     locks.check(&p.config)?;
+    if let Some(db) = db {
+        validate_preseal_destination(&p.config, db, &state, locks)?;
+    }
     let unresolved: [u64; 3] = serde_json::from_value(state["unresolved"].clone())?;
     ensure!(
         if p.legacy.is_some() {
@@ -1246,7 +1498,159 @@ fn preview_value(
     }
     Ok(result)
 }
-/// Private preview output contains exact candidate configuration, never credentials.
+fn validate_preseal_destination(
+    config: &Config,
+    db: &Connection,
+    state: &Value,
+    locks: &Locks,
+) -> Result<()> {
+    locks.check(config)?;
+    locks.check_approved_admission(state)?;
+    ensure!(
+        locks.writer_identity == state["writer_inode"],
+        "approved writer inode changed"
+    );
+    let version = state["source_schema"]
+        .as_i64()
+        .context("source journal format missing")?;
+    check_exact_source_lane_state(db, version)?;
+    current_destination(config, state)?;
+    check_current_binding(config, state)?;
+    Ok(())
+}
+
+fn check_preseal_migration_step(
+    conversion: crate::decision::lifecycle::Conversion,
+    shift: crate::decision::lifecycle::Shift,
+) -> crate::decision::lifecycle::Step {
+    let state = crate::decision::lifecycle::State {
+        phase: crate::decision::lifecycle::Phase::None,
+        selected: crate::decision::lifecycle::Selection::Same,
+        conversion,
+        shift,
+        init: crate::decision::lifecycle::Init::Established,
+        cancelled: false,
+        pause_pending: false,
+        decision: false,
+    };
+    let evidence = crate::decision::lifecycle::Evidence {
+        lease: false,
+        nonce: false,
+        pins: true,
+        compatible: conversion == crate::decision::lifecycle::Conversion::Compatible,
+        authority: true,
+        approved: false,
+        stopped: true,
+        inputs: true,
+        definitions: true,
+        loaded: true,
+        ready: true,
+        owned_pause: false,
+        source_unchanged: false,
+        no_seal: true,
+        exact_destination: shift == crate::decision::lifecycle::Shift::Exact,
+        shift_proven: matches!(
+            shift,
+            crate::decision::lifecycle::Shift::Uniform
+                | crate::decision::lifecycle::Shift::PartialRefresh
+        ),
+        explicit_resume: false,
+        absent_binding: false,
+        empty_marker: false,
+        absent_final: false,
+        active_intent_current: false,
+    };
+    crate::decision::lifecycle::migration(state, &evidence)
+}
+
+fn is_already_current_noop(p: &Prepared, db: &Connection, locks: &Locks) -> Result<bool> {
+    let _ = (
+        check_preseal_migration_step(
+            crate::decision::lifecycle::Conversion::Decision,
+            crate::decision::lifecycle::Shift::PartialRefresh,
+        ),
+        check_preseal_migration_step(
+            crate::decision::lifecycle::Conversion::Conflict,
+            crate::decision::lifecycle::Shift::Unsupported,
+        ),
+    );
+    if p.legacy.is_some() || p.has_retired_marker || p.source != p.candidate.as_bytes() {
+        return Ok(false);
+    }
+    ensure_complete(db)?;
+    if table_exists(db, "capability_migration")? {
+        let (phase, token, raw) = seals::raw_record(db, None)?;
+        let sealed: Value = serde_json::from_str(&raw)?;
+        ensure!(phase == "complete", MigrationError::Pending);
+        let _ = seals::target(&token, &sealed)?;
+    } else {
+        ensure!(
+            !table_exists(db, "capability_migration_evidence")?,
+            "migration evidence exists without its active seal; explicit recovery required"
+        );
+    }
+    let (version, stored, paused, generation): (i64, String, bool, i64) = db.query_row(
+        "SELECT version,identity,paused,generation FROM control WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if version != CURRENT_JOURNAL_FORMAT {
+        return Ok(false);
+    }
+    ensure!(
+        paused,
+        "per-lane conversion requires an explicit durable global pause before preview"
+    );
+    ensure!(generation >= 0, "invalid control generation");
+    ensure!(stored == identity(&p.config)?, "journal identity mismatch");
+    conversion::validate_source(db, version)?;
+    check_exact_source_lane_state(db, version)?;
+    let (id, sequence) = authority(db)?;
+    locks.check(&p.config)?;
+    let witness = writer_marker(&locks.writer.0)?;
+    let binding = read_binding(&p.config)?.context("independent account binding missing")?;
+    binding.validate()?;
+    let location = fs::canonicalize(&p.config.state_dir)?
+        .to_string_lossy()
+        .into_owned();
+    ensure!(
+        witness == WRITER_MARKER
+            && binding.database_id == id
+            && binding.dispatch_sequence <= sequence
+            && binding.identity == digest(identity(&p.config)?)
+            && binding.location == location,
+        "journal binding continuity mismatch"
+    );
+    let writer_meta = locks.writer.0.metadata()?;
+    let admission_meta = locks.admission.0.metadata()?;
+    check_source_binding_anchors(
+        &p.config,
+        &binding,
+        version,
+        Some(&writer_meta),
+        Some(&admission_meta),
+    )?;
+    let profile: Option<String> = if table_exists(db, "routing_profile")? {
+        db.query_row(
+            "SELECT profile FROM routing_profile WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let expected_profile = serde_json::to_string(&p.config.network.api)?;
+    ensure!(
+        profile.as_deref().map_or(
+            digest(&expected_profile) == crate::endpoints::LEGACY_API_FINGERPRINT,
+            |profile| profile == expected_profile
+        ),
+        "migration cannot rotate API routing"
+    );
+    Ok(true)
+}
+
 pub fn preview(path: &Path, input: &Value) -> Result<Value> {
     let path = absolute(path)?;
     let _directory = crate::admin::lock_config_directory(&path)?;
@@ -1273,6 +1677,19 @@ pub fn preview(path: &Path, input: &Value) -> Result<Value> {
     validate_request(&request)?;
     if let Some(db) = &db {
         let tx = db.unchecked_transaction()?;
+        if is_already_current_noop(&p, &tx, &locks)? {
+            tx.commit()?;
+            return Ok(json!({
+                "already_current": true,
+                "target_journal_format": CURRENT_JOURNAL_FORMAT,
+                "token": Value::Null,
+                "approval_required": false,
+                "risk_change_required": false,
+                "candidate_toml": p.candidate,
+                "network_actions": false,
+                "participation_resumed": false,
+            }));
+        }
         let result = preview_value(&path, &p, &request, Some(&tx), &locks)?;
         tx.commit()?;
         Ok(result)
@@ -1280,7 +1697,7 @@ pub fn preview(path: &Path, input: &Value) -> Result<Value> {
         preview_value(&path, &p, &request, None, &locks)
     }
 }
-/// Approval is never inferred: acknowledgment must be the exact preview token.
+
 pub fn apply(
     path: &Path,
     input: &Value,
@@ -1293,6 +1710,11 @@ pub fn apply(
     let mut locks = Locks::acquire(&p.config)?;
     let mut db = open_existing(&p.config.state_dir, true)?;
     if let Some(db) = db.as_mut() {
+        if is_already_current_noop(&p, db, &locks)? {
+            return Err(anyhow::Error::new(MigrationError::ApprovalConflict).context(
+                "configuration and journal are already at the current format; no migration is required",
+            ));
+        }
         let initial = preview_value(&path, &p, input, Some(db), &locks)?;
         approved(&initial, expected_token, accept_risk_change)?;
         locks.lanes = Some(
@@ -1328,6 +1750,13 @@ pub fn apply(
         )?;
         locks.check(&p.config)?;
         locks.check_approved_admission(&preview["snapshot"])?;
+        ensure!(
+            locks.writer_identity == preview["snapshot"]["writer_inode"],
+            "approved writer inode changed"
+        );
+        check_exact_source_lane_state(&tx, CURRENT_JOURNAL_FORMAT)?;
+        current_destination(&p.config, &preview["snapshot"])?;
+        check_current_binding(&p.config, &preview["snapshot"])?;
         tx.commit()?;
         finish(&path, &directory, &p.config, db, &mut locks, expected_token)
     } else {
@@ -1413,18 +1842,24 @@ fn check_sealed(
     sealed: &Value,
     locks: &Locks,
     target: i64,
-) -> Result<()> {
+) -> Result<Option<VerifiedPendingShift>> {
     locks.check(config)?;
     if target >= 4 {
         ensure!(locks.lanes.is_some(), "required lane gates are not fenced");
     }
     let s = &sealed["snapshot"];
-    locks.check_approved_admission(s)?;
-    ensure!(
-        locks.writer_identity == s["writer_inode"],
-        "sealed authority inode changed"
-    );
-    check_sealed_contents(db, config, sealed, target)
+    let writer_meta = locks.writer.0.metadata()?;
+    let admission_meta = locks.admission.0.metadata()?;
+    let shift = verify_pending_shift(config, db, target, sealed, &writer_meta, &admission_meta)?;
+    if shift.is_none() {
+        locks.check_approved_admission(s)?;
+        ensure!(
+            locks.writer_identity == s["writer_inode"],
+            "sealed authority inode changed"
+        );
+    }
+    check_sealed_contents(db, config, sealed, target, shift)?;
+    Ok(shift)
 }
 
 fn check_sealed_contents(
@@ -1432,15 +1867,44 @@ fn check_sealed_contents(
     config: &Config,
     sealed: &Value,
     target: i64,
+    shift: Option<VerifiedPendingShift>,
 ) -> Result<()> {
-    if target >= 4 {
-        validate_required_lane_state(db)?;
-    }
     let s = &sealed["snapshot"];
-    ensure!(
-        file_identity(&config.state_dir.join("state.sqlite3"))? == s["database_inode"],
-        "sealed authority inode changed"
-    );
+    if target >= 4 {
+        match shift {
+            Some(shift) => match classify_required_lane_state(db)? {
+                LaneStateMatch::UniformShift { old_dev, new_dev }
+                    if old_dev == shift.old_dev && new_dev == shift.new_dev => {}
+                _ => bail!("sealed lane gate continuity changed"),
+            },
+            None => {
+                ensure!(
+                    classify_required_lane_state(db)? == LaneStateMatch::Exact,
+                    "sealed lane gate continuity changed"
+                );
+            }
+        }
+    }
+    if let Some(shift) = shift {
+        validate_private_dir(&config.state_dir)?;
+        let db_path = fs::canonicalize(&config.state_dir)?.join("state.sqlite3");
+        let live_db = metadata_parts(&fs::symlink_metadata(&db_path)?)?;
+        let snap_db = parse_file_identity(&s["database_inode"])?;
+        let db_dev_ok = if shift.mixed_sc01 {
+            live_db.0 == snap_db.0
+        } else {
+            live_db.0 == snap_db.0 || (snap_db.0 == shift.old_dev && live_db.0 == shift.new_dev)
+        };
+        ensure!(
+            live_db.1 == snap_db.1 && live_db.2 == snap_db.2 && live_db.3 == snap_db.3 && db_dev_ok,
+            "sealed authority inode changed"
+        );
+    } else {
+        ensure!(
+            file_identity(&config.state_dir.join("state.sqlite3"))? == s["database_inode"],
+            "sealed authority inode changed"
+        );
+    }
     let (id, sequence) = authority(db)?;
     ensure!(
         json!(id) == s["database_id"] && json!(sequence) == s["dispatch_sequence"],
@@ -1457,6 +1921,28 @@ fn check_sealed_contents(
             && json!(generation) == sealed["sealed_generation"]
             && stored == identity(config)?,
         "sealed paused control changed"
+    );
+    let profile: Option<String> = if table_exists(db, "routing_profile")? {
+        db.query_row(
+            "SELECT profile FROM routing_profile WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    ensure!(
+        json!(profile) == s["routing_profile"],
+        "sealed routing profile changed"
+    );
+    let expected_profile = serde_json::to_string(&config.network.api)?;
+    ensure!(
+        profile.as_deref().map_or(
+            digest(&expected_profile) == crate::endpoints::LEGACY_API_FINGERPRINT,
+            |p| p == expected_profile
+        ),
+        "sealed routing profile disagrees with candidate configuration"
     );
     ensure!(
         json!(evidence_digest(db)?) == sealed["post_evidence_digest"],
@@ -1633,26 +2119,103 @@ fn check_current_binding(config: &Config, snapshot: &Value) -> Result<Vec<u8>> {
     Ok(destination)
 }
 
-fn install_current_binding(config: &Config, snapshot: &Value, locks: &mut Locks) -> Result<()> {
-    locks.check(config)?;
+fn current_destination_with_shift(
+    config: &Config,
+    snapshot: &Value,
+    shift: Option<VerifiedPendingShift>,
+) -> Result<Vec<u8>> {
+    let Some(shift) = shift else {
+        return current_destination(config, snapshot);
+    };
+    if !shift.mixed_sc01 {
+        return current_destination(config, snapshot);
+    }
+    let snap_writer = parse_file_identity(&snapshot["writer_inode"])?;
+    let snap_admission = parse_file_identity(&snapshot["admission_inode"])?;
     ensure!(
-        locks.writer_identity == snapshot["writer_inode"],
-        "approved writer inode changed"
+        snapshot["branch"] == "established_authority"
+            && snap_writer.0 == shift.new_dev
+            && snap_admission.0 == shift.new_dev,
+        "mixed shift snapshot mismatch"
     );
-    locks.check_approved_admission(snapshot)?;
-    let destination = check_current_binding(config, snapshot)?;
+    let source: Option<Vec<u8>> = serde_json::from_value(snapshot["binding_bytes"].clone())?;
+    let source = source.context("approved source binding missing")?;
+    let binding: Binding = serde_json::from_slice(&source)?;
+    binding.validate()?;
+    ensure!(
+        json!(binding.location) == snapshot["location"]
+            && binding.identity == digest(identity(config)?)
+            && json!(binding.database_id) == snapshot["database_id"]
+            && binding.dispatch_sequence
+                <= snapshot["dispatch_sequence"]
+                    .as_i64()
+                    .context("sequence missing")?
+            && binding.writer_inode
+                == Some(WriterInode {
+                    device: shift.old_dev,
+                    inode: snap_writer.1,
+                })
+            && binding.admission_inode
+                == Some(WriterInode {
+                    device: shift.old_dev,
+                    inode: snap_admission.1,
+                }),
+        "approved mixed shift source binding disagrees with authority"
+    );
+    Ok(source)
+}
+
+fn check_current_binding_with_shift(
+    config: &Config,
+    snapshot: &Value,
+    shift: Option<VerifiedPendingShift>,
+) -> Result<Vec<u8>> {
+    if shift.is_none() {
+        return check_current_binding(config, snapshot);
+    }
+    let destination = current_destination_with_shift(config, snapshot, shift)?;
+    let path = lock_path(config, "binding")?;
+    let current = read_private_bytes(&path, 4096)?;
+    let current_marker = marker(config)?;
+    let original_marker: Vec<u8> = serde_json::from_value(snapshot["marker"].clone())?;
+    ensure!(
+        current.as_deref() == Some(destination.as_slice())
+            && current_marker == original_marker
+            && current_marker == WRITER_MARKER,
+        "established binding changed"
+    );
+    Ok(destination)
+}
+
+fn install_current_binding_with_shift(
+    config: &Config,
+    snapshot: &Value,
+    locks: &mut Locks,
+    shift: Option<VerifiedPendingShift>,
+) -> Result<()> {
+    locks.check(config)?;
+    if shift.is_none() {
+        ensure!(
+            locks.writer_identity == snapshot["writer_inode"],
+            "approved writer inode changed"
+        );
+        locks.check_approved_admission(snapshot)?;
+    }
+    let destination = check_current_binding_with_shift(config, snapshot, shift)?;
     let path = lock_path(config, "binding")?;
     locks.check(config)?;
-    locks.check_approved_admission(snapshot)?;
-    // Republish even an already installed destination: its prior rename may have
-    // preceded directory fsync. Completion requires a durable destination.
+    if shift.is_none() {
+        locks.check_approved_admission(snapshot)?;
+    }
     write_binding_bytes(&path, &destination)?;
     locks.check(config)?;
     if snapshot["branch"] != "established_authority" {
         AccountLock::mark_writer(&mut locks.writer.0, &lock_path(config, "writer")?)?;
     }
     locks.check(config)?;
-    locks.check_approved_admission(snapshot)?;
+    if shift.is_none() {
+        locks.check_approved_admission(snapshot)?;
+    }
     Ok(())
 }
 
@@ -1696,11 +2259,13 @@ fn finish(
             "further_migration_required":target != CURRENT_JOURNAL_FORMAT || toml::from_str::<toml::Value>(new)?.get("schema_version").is_some(),"participation_resumed":false}),
         );
     }
-    check_sealed(db, config, &sealed, locks, target).context(MigrationError::Conflict)?;
+    let shift =
+        check_sealed(db, config, &sealed, locks, target).context(MigrationError::Conflict)?;
     let s = &sealed["snapshot"];
     let branch = s["branch"].as_str().context("sealed branch missing")?;
     if target >= 4 {
-        install_current_binding(config, s, locks).context(MigrationError::Conflict)?;
+        install_current_binding_with_shift(config, s, locks, shift)
+            .context(MigrationError::Conflict)?;
     } else if branch != "established_authority" {
         let expected = Binding {
             location: s["location"].as_str().context("location missing")?.into(),
@@ -1751,7 +2316,6 @@ fn finish(
         installed == old.as_bytes() || installed == new.as_bytes(),
         MigrationError::Conflict
     );
-    // Also redo persistence when already new: a prior rename may precede directory fsync.
     directory.persist_file(path, new.as_bytes())?;
     let installed_config = sealed_config(path, new).context(MigrationError::Conflict)?;
     ensure!(
@@ -1759,7 +2323,7 @@ fn finish(
         "configuration installation changed"
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_sealed(&tx, &installed_config, &sealed, locks, target)
+    let final_shift = check_sealed(&tx, &installed_config, &sealed, locks, target)
         .context(MigrationError::Conflict)?;
     let binding = read_binding(config)?.context("binding missing after installation")?;
     ensure!(
@@ -1776,7 +2340,7 @@ fn finish(
     if target >= 4 {
         ensure!(
             read_private_bytes(&lock_path(config, "binding")?, 4096)?.as_deref()
-                == Some(current_destination(config, s)?.as_slice()),
+                == Some(current_destination_with_shift(config, s, final_shift)?.as_slice()),
             "anchored destination binding changed during installation"
         );
         binding.check_writer(&lock_path(config, "writer")?, &locks.writer.0.metadata()?)?;
@@ -1809,7 +2373,7 @@ fn finish(
         "paused":if s["source_schema"].as_i64().is_some_and(|v| v >= 4) { s["paused"].clone() } else { json!(true) },"generation":sealed["sealed_generation"],"participation_resumed":false}),
     )
 }
-/// Explicit state location keeps recovery available when the installed config conflicts.
+
 pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Value> {
     let path = absolute(path)?;
     let directory = crate::admin::lock_config_directory(&path)?;
@@ -1830,7 +2394,9 @@ pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Val
     let mut locks = Locks::acquire(&config)?;
     let mut db = open_existing(state_dir, true)?.context("migration journal disappeared")?;
     let (_, _, sealed) = record(&db, Some(expected_token))?;
-    if seals::target(expected_token, &sealed).context(MigrationError::UnsupportedRecovery)? >= 4 {
+    let target =
+        seals::target(expected_token, &sealed).context(MigrationError::UnsupportedRecovery)?;
+    if target >= 4 {
         locks.lanes = Some(open_required_lane_gates(
             &config,
             &db,
@@ -1838,14 +2404,18 @@ pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Val
             &locks.writer,
         )?);
     }
-    finish(
+    let result = finish(
         &path,
         &directory,
         &config,
         &mut db,
         &mut locks,
         expected_token,
-    )
+    )?;
+    drop(db);
+    drop(locks);
+    AccountLock::refresh_shifted_device_after_migration(&config, target)?;
+    Ok(result)
 }
 pub fn status(state_dir: &Path) -> Result<Value> {
     let Some(db) = open_existing(state_dir, false)? else {

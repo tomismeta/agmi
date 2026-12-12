@@ -768,6 +768,90 @@ fn target_is_registration_artifact(config_path: &Path, target: &Path) -> bool {
     }
 }
 
+fn reserved_system_roots() -> Option<Vec<PathBuf>> {
+    #[cfg(unix)]
+    let home = crate::store::account_home().ok()?;
+    #[cfg(not(unix))]
+    let home = dirs::home_dir()?;
+    Some(vec![
+        home.join(".agmi-account-locks"),
+        home.join(".local/share/agmi/releases"),
+    ])
+}
+
+#[cfg(unix)]
+fn directory_contains_id(dir: &Path, opened_id: (u64, u64)) -> bool {
+    use std::os::unix::fs::DirEntryExt;
+    if file_identity(dir) == Some(opened_id) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.ino() != opened_id.1 {
+            continue;
+        }
+        let path = entry.path();
+        if file_identity(&path) == Some(opened_id) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_reserved_system_namespace(target: &Path) -> bool {
+    let Some(roots) = reserved_system_roots() else {
+        return true;
+    };
+    let resolved_target = canonicalize_existing_prefix(target);
+    for root in &roots {
+        let resolved_root = canonicalize_existing_prefix(root);
+        if resolved_target == resolved_root || resolved_target.starts_with(&resolved_root) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            if same_parent_case_insensitive_name(&resolved_target, &resolved_root) {
+                return true;
+            }
+            let root_id = file_identity(root).or_else(|| file_identity(&resolved_root));
+            if let Some(rid) = root_id
+                && (path_ancestors_match_id(target, rid)
+                    || path_ancestors_match_id(&resolved_target, rid))
+            {
+                return true;
+            }
+            use std::os::unix::fs::MetadataExt;
+            let hardlinked_ids = [
+                fs::metadata(target).ok(),
+                fs::metadata(&resolved_target).ok(),
+                fs::symlink_metadata(target).ok(),
+            ];
+            let mut checked = [(0u64, 0u64); 3];
+            let mut checked_len = 0usize;
+            for meta in hardlinked_ids.into_iter().flatten() {
+                let tid = (meta.dev(), meta.ino());
+                if root_id == Some(tid) {
+                    return true;
+                }
+                if checked[..checked_len].contains(&tid) {
+                    continue;
+                }
+                checked[checked_len] = tid;
+                checked_len += 1;
+                if meta.nlink() > 1
+                    && root_id.is_some_and(|(dev, _)| dev == meta.dev())
+                    && directory_contains_id(&resolved_root, tid)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
 fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -791,6 +875,22 @@ fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>
     }
     if config_dir_registration_ids(reserved.config_path).contains(&opened_id) {
         return true;
+    }
+    let Some(roots) = reserved_system_roots() else {
+        return true;
+    };
+    for root in roots {
+        let resolved_root = canonicalize_existing_prefix(&root);
+        let root_id = file_identity(&root).or_else(|| file_identity(&resolved_root));
+        if root_id == Some(opened_id) {
+            return true;
+        }
+        if metadata.nlink() > 1
+            && root_id.is_some_and(|(dev, _)| dev == metadata.dev())
+            && directory_contains_id(&resolved_root, opened_id)
+        {
+            return true;
+        }
     }
     false
 }
@@ -889,7 +989,7 @@ pub(crate) fn is_reserved_target(
             return true;
         }
     }
-    false
+    is_reserved_system_namespace(target)
 }
 
 /// Resolve symlinks component-by-component before collapsing `..` (including missing tails),
@@ -1123,6 +1223,17 @@ mod tests {
                 read_bounded_regular_checked(&capture, 4096, false, &ctx),
                 Err(RegularReadError::ReservedTarget)
             );
+            if let Ok(home) = crate::store::account_home() {
+                let admission = home.join(".agmi-account-locks").join("deadbeef.admission");
+                assert!(is_reserved_system_namespace(&admission));
+                assert!(is_reserved_target(&config, &cred, &state, &admission));
+                let staged_cfg = home
+                    .join(".local/share/agmi/releases")
+                    .join(".stage.42.1")
+                    .join("config.toml");
+                assert!(is_reserved_system_namespace(&staged_cfg));
+                assert!(is_reserved_target(&config, &cred, &state, &staged_cfg));
+            }
         }
     }
 }

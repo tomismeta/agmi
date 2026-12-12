@@ -389,7 +389,13 @@ fn map_anyhow_sqlite_busy(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-pub(super) fn validate_required_lane_state(db: &Connection) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneStateMatch {
+    Exact,
+    UniformShift { old_dev: u64, new_dev: u64 },
+}
+
+pub(super) fn classify_required_lane_state(db: &Connection) -> Result<LaneStateMatch> {
     let count: usize = db
         .query_row("SELECT COUNT(*) FROM lane_control", [], |r| r.get(0))
         .map_err(map_sqlite_busy_or_missing)?;
@@ -440,12 +446,8 @@ pub(super) fn validate_required_lane_state(db: &Connection) -> Result<()> {
         .iter()
         .all(|(_, device, node, live_dev, live_node)| (device, node) == (live_dev, live_node))
     {
-        return Ok(());
+        return Ok(LaneStateMatch::Exact);
     }
-    // Uniform Linux dynamic block-device major shift fallback: every lane gate must match
-    // its stored inode, share one uniform `D_old` across all lanes, share one uniform `D_new`
-    // with the private lock directory, and match the exact same `D_old -> D_new` shift in
-    // `.binding` + `.writer` + `.admission`.
     let Some((first_path, first_old, _, first_live, _)) = lane_checks.first() else {
         return Err(LaneControlError::MissingState.into());
     };
@@ -473,7 +475,11 @@ pub(super) fn validate_required_lane_state(db: &Connection) -> Result<()> {
         binding.verified_anchor_device_shift(&writer_path, new_dev)? == Some((old_dev, new_dev)),
         LaneControlError::Continuity
     );
-    Ok(())
+    Ok(LaneStateMatch::UniformShift { old_dev, new_dev })
+}
+
+pub(super) fn validate_required_lane_state(db: &Connection) -> Result<()> {
+    classify_required_lane_state(db).map(|_| ())
 }
 
 pub(super) fn lane_devices_need_refresh(

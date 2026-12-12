@@ -540,3 +540,147 @@ fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_m
     let (_ro_v4, ver) = Store::read_only_for_adoption(config).unwrap().unwrap();
     assert_eq!(ver, 4);
 }
+
+#[test]
+fn fresh_atomic_publication_initializes_custom_routes_and_recovers_crash_boundaries() {
+    let mut fixture = Fixture::new();
+    fixture.config.network.api.routes.insert(
+        crate::endpoints::Endpoint::Challenge,
+        "/custom-challenge".into(),
+    );
+    let config = &fixture.config;
+
+    {
+        let (_owner, store) = AccountLock::acquire(config).unwrap();
+        assert_eq!(
+            store.control().unwrap(),
+            Control {
+                paused: true,
+                generation: 0,
+            }
+        );
+        assert!(schema::query_indexes_present(&store.db).unwrap());
+        assert!(store.routing_matches_config(config).unwrap());
+        assert!(store.routing_profile().unwrap().is_some());
+        let (db_id, seq) = store.database_identity().unwrap();
+        assert_eq!(seq, 0);
+        let binding = read_binding(config).unwrap().unwrap();
+        assert_eq!(binding.database_id, db_id);
+        assert_eq!(binding.dispatch_sequence, 0);
+        assert!(binding.writer_inode.is_some());
+        assert!(binding.admission_inode.is_some());
+        assert_eq!(
+            fs::read(lock_path(config, "writer").unwrap()).unwrap(),
+            WRITER_MARKER
+        );
+        for entry in fs::read_dir(&config.state_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".agmi-init-"));
+        }
+    }
+
+    let mut pre_publish_fixture = Fixture::new();
+    pre_publish_fixture.config.network.api.routes.insert(
+        crate::endpoints::Endpoint::Challenge,
+        "/pre-publish-custom".into(),
+    );
+    let pre_config = &pre_publish_fixture.config;
+    drop(AccountAdmissionGuard::for_initialization(pre_config, false).unwrap());
+    drop(AccountLock::open_writer(pre_config, false).unwrap());
+    assert!(!pre_config.state_dir.join("state.sqlite3").exists());
+    {
+        let (_owner, store) = AccountLock::acquire(pre_config).unwrap();
+        assert_eq!(store.control().unwrap().generation, 0);
+        assert!(store.control().unwrap().paused);
+        assert!(store.routing_matches_config(pre_config).unwrap());
+        assert!(schema::query_indexes_present(&store.db).unwrap());
+    }
+
+    let mut post_publish_fixture = Fixture::new();
+    post_publish_fixture.config.network.api.routes.insert(
+        crate::endpoints::Endpoint::Challenge,
+        "/post-publish-custom".into(),
+    );
+    let post_config = &post_publish_fixture.config;
+    drop(AccountAdmissionGuard::for_initialization(post_config, false).unwrap());
+    drop(AccountLock::open_writer(post_config, false).unwrap());
+    let (published_path, published_meta) =
+        Store::publish_fresh_database(post_config, true).unwrap();
+    assert_eq!(
+        published_path,
+        fs::canonicalize(&post_config.state_dir)
+            .unwrap()
+            .join("state.sqlite3")
+    );
+    for sidecar in [
+        "state.sqlite3-wal",
+        "state.sqlite3-shm",
+        "state.sqlite3-journal",
+    ] {
+        assert!(!post_config.state_dir.join(sidecar).exists());
+    }
+    assert!(read_binding(post_config).unwrap().is_none());
+    let ro = Store::read_only(post_config).unwrap().unwrap();
+    let (published_id, published_seq) = ro.database_identity().unwrap();
+    assert_eq!(published_seq, 0);
+    assert_eq!(ro.control().unwrap().generation, 0);
+    assert!(ro.routing_matches_config(post_config).unwrap());
+    assert!(schema::query_indexes_present(&ro.db).unwrap());
+    drop(ro);
+
+    assert!(AccountLock::acquire(post_config).is_err());
+    {
+        let (_owner, adopted) = AccountLock::adopt(post_config).unwrap();
+        let (adopted_id, adopted_seq) = adopted.database_identity().unwrap();
+        assert_eq!(adopted_id, published_id);
+        assert_eq!(adopted_seq, 0);
+        assert_eq!(adopted.control().unwrap().generation, 0);
+        assert!(adopted.routing_matches_config(post_config).unwrap());
+        let adopted_meta = fs::symlink_metadata(&published_path).unwrap();
+        assert!(same_journal_file(&published_meta, &adopted_meta));
+        let binding = read_binding(post_config).unwrap().unwrap();
+        assert_eq!(binding.database_id, published_id);
+        assert!(binding.writer_inode.is_some());
+        assert!(binding.admission_inode.is_some());
+        assert_eq!(
+            fs::read(lock_path(post_config, "writer").unwrap()).unwrap(),
+            WRITER_MARKER
+        );
+    }
+    drop(AccountLock::acquire(post_config).unwrap());
+}
+
+#[test]
+fn fresh_publication_fails_closed_on_existing_corrupt_db_collision_or_stale_sidecar() {
+    let corrupt_fixture = Fixture::new();
+    let corrupt_config = &corrupt_fixture.config;
+    private_dir(&corrupt_config.state_dir).unwrap();
+    let db_path = corrupt_config.state_dir.join("state.sqlite3");
+    let mut corrupt = private_file(&db_path).unwrap();
+    corrupt.write_all(b"not-a-sqlite-db").unwrap();
+    corrupt.sync_all().unwrap();
+    drop(corrupt);
+    assert!(AccountLock::acquire(corrupt_config).is_err());
+    assert!(AccountLock::adopt(corrupt_config).is_err());
+    assert!(Store::publish_fresh_database(corrupt_config, true).is_err());
+    assert_eq!(fs::read(&db_path).unwrap(), b"not-a-sqlite-db");
+    for entry in fs::read_dir(&corrupt_config.state_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".agmi-init-"));
+    }
+
+    let sidecar_fixture = Fixture::new();
+    let sidecar_config = &sidecar_fixture.config;
+    private_dir(&sidecar_config.state_dir).unwrap();
+    let wal_path = sidecar_config.state_dir.join("state.sqlite3-wal");
+    let mut wal = private_file(&wal_path).unwrap();
+    wal.write_all(b"stale-wal").unwrap();
+    wal.sync_all().unwrap();
+    drop(wal);
+    assert!(AccountLock::acquire(sidecar_config).is_err());
+    assert!(!sidecar_config.state_dir.join("state.sqlite3").exists());
+    for entry in fs::read_dir(&sidecar_config.state_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".agmi-init-"));
+    }
+}

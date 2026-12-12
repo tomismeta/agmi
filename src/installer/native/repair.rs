@@ -248,16 +248,68 @@ pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
         "unsupported target update payload"
     );
     validate_update_payload(&record.payload)?;
-    ensure!(
-        matches!(
-            record.payload["phase"].as_str(),
-            Some("runtime_ready" | "restoring" | "complete")
+    let phase = match record.payload["phase"].as_str() {
+        None => crate::decision::lifecycle::Phase::None,
+        Some("prepared") => crate::decision::lifecycle::Phase::Prepared,
+        Some("quiescing") => crate::decision::lifecycle::Phase::Quiescing,
+        Some("converting") => crate::decision::lifecycle::Phase::Converting,
+        Some("runtime_ready") => crate::decision::lifecycle::Phase::RuntimeReady,
+        Some("restoring") => crate::decision::lifecycle::Phase::Restoring,
+        Some("complete") => crate::decision::lifecycle::Phase::Complete,
+        Some(_) => anyhow::bail!("pending update fences runtime startup"),
+    };
+    let sel = if selected == Path::new(&record.header.target)
+        && selected == Path::new(&record.header.source)
+    {
+        crate::decision::lifecycle::Selection::Same
+    } else if selected == Path::new(&record.header.target) {
+        crate::decision::lifecycle::Selection::Target
+    } else if selected == Path::new(&record.header.source) {
+        crate::decision::lifecycle::Selection::Source
+    } else {
+        crate::decision::lifecycle::Selection::Foreign
+    };
+    let state = crate::decision::lifecycle::State {
+        phase,
+        selected: sel,
+        conversion: crate::decision::lifecycle::Conversion::Compatible,
+        shift: crate::decision::lifecycle::Shift::Exact,
+        init: crate::decision::lifecycle::Init::Established,
+        cancelled: record.cancelled,
+        pause_pending: record.payload["pause_pending"] == true,
+        decision: false,
+    };
+    let evidence = crate::decision::lifecycle::Evidence {
+        lease: false,
+        nonce: true,
+        pins: true,
+        compatible: true,
+        authority: true,
+        approved: false,
+        stopped: false,
+        inputs: true,
+        definitions: true,
+        loaded: true,
+        ready: matches!(
+            phase,
+            crate::decision::lifecycle::Phase::RuntimeReady
+                | crate::decision::lifecycle::Phase::Restoring
+                | crate::decision::lifecycle::Phase::Complete
         ),
-        "pending update fences runtime startup"
-    );
+        owned_pause: false,
+        source_unchanged: false,
+        no_seal: true,
+        exact_destination: true,
+        shift_proven: false,
+        explicit_resume: false,
+        absent_binding: false,
+        empty_marker: false,
+        absent_final: false,
+        active_intent_current: false,
+    };
     ensure!(
-        selected == Path::new(&record.header.target),
-        "only the pinned update target may start"
+        crate::decision::lifecycle::startup(state, &evidence),
+        "pending update fences runtime startup"
     );
     let running = File::open("/proc/self/exe")?;
     ensure!(

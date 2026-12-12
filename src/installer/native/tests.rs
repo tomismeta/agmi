@@ -2023,13 +2023,20 @@ fn c15_sweep_orphaned_staging_cleans_temp_entries_and_preserves_releases() -> Re
     let orphan_unit_link = units.join(".agmi-link.99999.3");
     symlink(valid_release.join("agmi.service"), &orphan_unit_link)?;
 
-    let removed = sweep_orphaned_staging(&root, Some(&bin), Some(&units))?;
-    assert_eq!(removed, 4);
-    assert!(!orphan_stage.exists());
-    assert!(fs::symlink_metadata(&orphan_root_link).is_err());
-    assert!(fs::symlink_metadata(&orphan_bin_link).is_err());
-    assert!(fs::symlink_metadata(&orphan_unit_link).is_err());
-    // Must preserve valid release, current symlink, and non-symlink regular files.
+    let unowned = list_unowned_temp_entries(&root, Some(&bin), Some(&units));
+    assert_eq!(unowned.len(), 4);
+    assert!(orphan_stage.is_dir());
+    assert!(fs::symlink_metadata(&orphan_root_link).is_ok());
+    assert!(fs::symlink_metadata(&orphan_bin_link).is_ok());
+    assert!(fs::symlink_metadata(&orphan_unit_link).is_ok());
+    let owned_dir_path = {
+        let mut owned = OwnedPath::directory(&root, ".agmi-owned")?;
+        let child = owned.path.join("agmi");
+        write_file(&child, b"owned-stage", 0o600)?;
+        owned.track_child(child)?;
+        owned.path.clone()
+    };
+    assert!(!owned_dir_path.exists());
     assert!(valid_release.join("agmi").is_file());
     assert!(root.join("current").is_symlink());
     assert!(regular_bin.is_file());
@@ -2217,14 +2224,14 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
     // Restore rollback to ids[3] for remaining checks.
     record_previous_release(&root, &ids[3], &ids[4])?;
 
-    // 1c. --dry-run reports pruning ONLY ids[0], reports orphans_swept=0 & would_sweep_orphans=2, and mutates nothing.
     let dry = releases_prune_at(&home, Some(&proc_dir), 2, true)?;
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["kept_count"], 4);
     assert_eq!(dry["pruned_count"], 1);
     assert_eq!(dry["pruned"][0]["id"], ids[0]);
     assert_eq!(dry["orphans_swept"], 0);
-    assert_eq!(dry["would_sweep_orphans"], 2);
+    assert_eq!(dry["would_sweep_orphans"], 0);
+    assert_eq!(dry["unowned_temp_entries"], 2);
     assert!(root.join(&ids[0]).is_dir(), "dry-run must not delete");
     assert!(orphan_stage.is_dir(), "dry-run must not sweep orphans");
     assert!(
@@ -2571,14 +2578,13 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
     assert_eq!(live["kept_count"], 4);
     assert_eq!(live["pruned_count"], 1);
     assert_eq!(live["pruned"][0]["id"], ids[0]);
-    assert_eq!(live["orphans_swept"], 2);
+    assert_eq!(live["orphans_swept"], 0);
+    assert_eq!(live["would_sweep_orphans"], 0);
+    assert_eq!(live["unowned_temp_entries"], 2);
     assert!(!root.join(&ids[0]).exists());
-    assert!(!orphan_stage.exists());
-    assert!(
-        unrelated_stage.is_dir(),
-        "non-installer .stage.custom must not be deleted (M2)"
-    );
-    assert!(fs::symlink_metadata(bin.join(".agmi-link.777.1")).is_err());
+    assert!(orphan_stage.is_dir());
+    assert!(unrelated_stage.is_dir());
+    assert!(fs::symlink_metadata(bin.join(".agmi-link.777.1")).is_ok());
     for protected_id in &ids[1..] {
         assert!(
             root.join(protected_id).is_dir(),

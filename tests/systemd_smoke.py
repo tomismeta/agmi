@@ -637,7 +637,6 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         assert_intent(binary, False, False, True, 'linked', 'enabled-runtime')
         print('PASS stopped unpaused runtime and runtime-only timer enablement remain independent', flush=True)
 
-        # Delay real rename returns; SIGKILL updater children after publication.
         interrupt(alternate)
         before = control()
         for flag in ('--stopped', '--migrate'):
@@ -645,12 +644,30 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
             assert json.loads(refused.stdout)['data']['update']['status'] == 'recovery_required'
             assert control() == before and record.exists()
             assert_intent(binary, False, False, True, 'linked', 'enabled-runtime')
+        rejected_init = run([str(binary), '--json', 'config', 'init'], success=False)
+        assert rejected_init.returncode != 0
+        assert json.loads(record.read_text())['cancelled'] is False
         result = cli(binary, 'update')
         assert result['update']['status'] in ('updated', 'current')
         assert result['restoration']['verified'] is True
         assert_intent(alternate, False, False, True, 'linked', 'enabled-runtime')
         assert not record.exists()
-        print('PASS killed updater releases lease and plain offline rerun finishes exact pinned target', flush=True)
+        print('PASS killed updater releases lease, rejected config init preserves restoration, and rerun finishes exact pinned target', flush=True)
+
+        interrupt(binary)
+        pre_phase = json.loads(record.read_text())['payload']['phase']
+        assert pre_phase in ('prepared', 'quiescing'), pre_phase
+        cli(alternate, 'service', 'stop')
+        assert json.loads(record.read_text())['cancelled'] is True
+        cancelled_pre = cli(alternate, 'update')
+        assert cancelled_pre['restoration']['status'] == 'cancelled'
+        assert cancelled_pre['restoration']['verified'] is False
+        assert not record.exists()
+        assert_intent(alternate, False, False, False, 'linked', 'enabled-runtime')
+        cli(alternate, 'service', 'start')
+        cli(alternate, 'service', 'stop')
+        systemctl('start', 'agmi-health.timer')
+        print('PASS cancelled pre-cutover update clears pending record without restoring old activity', flush=True)
 
         # A later canonical command, even with the same pause value, cancels
         # historical restoration after cutover instead of resurrecting a timer.

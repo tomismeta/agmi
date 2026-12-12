@@ -814,6 +814,88 @@ impl Installation {
         }
         Ok(!completed_after_boot)
     }
+    pub(super) fn finish_cancelled_preconversion(&mut self, id: &str) -> Result<()> {
+        self.failure = "recovery_required";
+        let record = self
+            .transaction
+            .as_ref()
+            .context("missing transaction")?
+            .clone();
+        ensure!(record.cancelled, "restoration was not cancelled");
+        ensure!(
+            record.header.target == id,
+            "cancelled update target mismatch"
+        );
+        let selected = fs::read_link(self.root.join("current"))?;
+        ensure!(
+            selected == Path::new(&record.header.source),
+            "cancelled pre-conversion update cannot clear source after selection changed"
+        );
+        validate_release(
+            &self.root.join(&record.header.source),
+            &record.header.source,
+        )?;
+        let current = migration::inspect_upgrade(&self.config)?;
+        ensure!(
+            serde_json::to_value(&current.database_id)? == record.payload["database_id"],
+            "cancelled pre-conversion database identity changed"
+        );
+        ensure!(
+            current
+                .dispatch_sequence
+                .zip(record.payload["dispatch_sequence"].as_i64())
+                .is_none_or(|(actual, before)| actual >= before),
+            "cancelled pre-conversion dispatch authority regressed"
+        );
+        if let Some(token) = record.payload["token"].as_str()
+            && let Ok(seal) = migration::status(&current.state_dir)
+            && seal["token"].as_str() == Some(token)
+        {
+            ensure!(
+                matches!(seal["phase"].as_str(), None | Some("none")),
+                "cancelled update already committed a sealed conversion; cannot clear source"
+            );
+        }
+        ensure!(
+            !self.config_only_complete(&current)?,
+            "cancelled update already committed config-only conversion; cannot clear source"
+        );
+        for (index, (unit, _, _)) in UNITS.iter().enumerate() {
+            let Some(target) = record.payload["definitions"][index].as_str() else {
+                continue;
+            };
+            let resolved = fs::canonicalize(self.units.join(target))?;
+            ensure!(
+                resolved == fs::canonicalize(self.root.join(&record.header.source).join(unit))?,
+                "captured definition does not match verified source release"
+            );
+            let definition = self.units.join(unit);
+            match fs::symlink_metadata(&definition) {
+                Ok(metadata) => ensure!(
+                    metadata.file_type().is_symlink()
+                        && fs::read_link(&definition)? == Path::new(target),
+                    "unit definition changed during interrupted disable"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    symlink(target, &definition)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        sync_directory(&self.units)?;
+        self.control(&["daemon-reload"])?;
+        self.stop_on_failure = false;
+        self.observed_restoration("cancelled", false);
+        update_state::remove(&self.root, &record.header.nonce)?;
+        sync_directory(&self.root)?;
+        self.service = "unchanged";
+        self.activation = "cancelled_before_switch";
+        self.already_current = true;
+        self.phase = "complete";
+        self.output.push_str("Pending update was cancelled before switch; source release remains selected and no historical activity, boot or pause intent was restored.\n");
+        Ok(())
+    }
+
     pub(super) fn finish_cancelled_transaction(&mut self, id: &str) -> Result<()> {
         self.failure = "recovery_required";
         ensure!(
@@ -1226,25 +1308,105 @@ impl Installation {
             self.phase = "complete";
             return Ok(());
         }
-        if record.cancelled && matches!(phase, "runtime_ready" | "restoring") {
-            return self.finish_cancelled_transaction(id);
-        }
-        if record.cancelled && phase != "converting" {
-            self.observed_restoration("cancelled", false);
-            anyhow::bail!("newer operator intent requires an explicit restoration decision");
-        }
         if record.cancelled {
+            let selected = fs::read_link(self.root.join("current"))?;
+            let sel = if selected == Path::new(id) && record.header.source == id {
+                crate::decision::lifecycle::Selection::Same
+            } else if selected == Path::new(id) {
+                crate::decision::lifecycle::Selection::Target
+            } else if selected == Path::new(&record.header.source) {
+                crate::decision::lifecycle::Selection::Source
+            } else {
+                crate::decision::lifecycle::Selection::Foreign
+            };
             let current = migration::inspect_upgrade(&self.config)?;
-            if !self.config_only_complete(&current)? {
-                let seal = migration::status(&current.state_dir)?;
-                ensure!(
-                    record.payload["token"].is_string()
-                        && seal["token"] == record.payload["token"]
-                        && (current.kind == UpgradeKind::Pending
-                            || (current.kind == UpgradeKind::Compatible
-                                && seal["phase"] == "complete")),
-                    "cancelled pre-conversion intent requires an explicit recovery decision"
-                );
+            let config_committed = self.config_only_complete(&current)?;
+            let seal_state = record.payload["token"].as_str().and_then(|token| {
+                migration::status(&current.state_dir)
+                    .ok()
+                    .filter(|seal| seal["token"].as_str() == Some(token))
+                    .map(|seal| seal["phase"].as_str().unwrap_or_default().to_owned())
+            });
+            let conversion = if config_committed {
+                crate::decision::lifecycle::Conversion::ConfigCommitted
+            } else if seal_state.as_deref() == Some("complete")
+                && current.kind == UpgradeKind::Compatible
+            {
+                crate::decision::lifecycle::Conversion::SealedComplete
+            } else if seal_state.is_some() && current.kind == UpgradeKind::Pending {
+                crate::decision::lifecycle::Conversion::JournalReady
+            } else if current.kind == UpgradeKind::Compatible {
+                crate::decision::lifecycle::Conversion::Compatible
+            } else if matches!(
+                current.kind,
+                UpgradeKind::Conversion | UpgradeKind::MarkerOnly
+            ) {
+                crate::decision::lifecycle::Conversion::Needed
+            } else if current.kind == UpgradeKind::Pending {
+                crate::decision::lifecycle::Conversion::Approved
+            } else {
+                crate::decision::lifecycle::Conversion::Conflict
+            };
+            let parsed_phase = match phase {
+                "prepared" => crate::decision::lifecycle::Phase::Prepared,
+                "quiescing" => crate::decision::lifecycle::Phase::Quiescing,
+                "converting" => crate::decision::lifecycle::Phase::Converting,
+                "runtime_ready" => crate::decision::lifecycle::Phase::RuntimeReady,
+                "restoring" => crate::decision::lifecycle::Phase::Restoring,
+                "complete" => crate::decision::lifecycle::Phase::Complete,
+                _ => crate::decision::lifecycle::Phase::None,
+            };
+            let state = crate::decision::lifecycle::State {
+                phase: parsed_phase,
+                selected: sel,
+                conversion,
+                shift: crate::decision::lifecycle::Shift::Exact,
+                init: crate::decision::lifecycle::Init::Established,
+                cancelled: true,
+                pause_pending: record.payload["pause_pending"] == true,
+                decision: false,
+            };
+            let evidence = crate::decision::lifecycle::Evidence {
+                lease: self.lock.is_some(),
+                nonce: true,
+                pins: true,
+                compatible: current.kind == UpgradeKind::Compatible,
+                authority: true,
+                approved: seal_state.is_some() || config_committed,
+                stopped: true,
+                inputs: true,
+                definitions: true,
+                loaded: true,
+                ready: matches!(phase, "runtime_ready" | "restoring" | "complete"),
+                owned_pause: false,
+                source_unchanged: sel == crate::decision::lifecycle::Selection::Source
+                    || matches!(phase, "prepared" | "quiescing"),
+                no_seal: seal_state.is_none() && !config_committed,
+                exact_destination: true,
+                shift_proven: false,
+                explicit_resume: seal_state.is_some(),
+                absent_binding: false,
+                empty_marker: false,
+                absent_final: false,
+                active_intent_current: false,
+            };
+            match crate::decision::lifecycle::advance(state, &evidence) {
+                crate::decision::lifecycle::Step::ClearSource => {
+                    return self.finish_cancelled_preconversion(id);
+                }
+                crate::decision::lifecycle::Step::ClearTarget
+                | crate::decision::lifecycle::Step::ClearComplete => {
+                    return self.finish_cancelled_transaction(id);
+                }
+                crate::decision::lifecycle::Step::Resume
+                | crate::decision::lifecycle::Step::MarkReady
+                | crate::decision::lifecycle::Step::Restore
+                | crate::decision::lifecycle::Step::VerifyComplete => {}
+                _ => {
+                    anyhow::bail!(
+                        "cancelled pre-conversion intent requires an explicit recovery decision"
+                    );
+                }
             }
         }
         if matches!(phase, "prepared" | "quiescing") {

@@ -1847,3 +1847,24 @@ fn simulate_answer_cli_rejects_zero_and_over_cap_max_total_calls() {
     let zero_err: serde_json::Value = serde_json::from_slice(&bad.stderr).unwrap();
     assert_eq!(zero_err["error"]["code"], "invalid_arguments");
 }
+
+#[test]
+fn config_init_refuses_reserved_account_lock_and_release_namespaces() {
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for forbidden in [
+            home.join(".agmi-account-locks").join("test.admission"),
+            home.join(".local/share/agmi/releases").join(".stage.42.1"),
+        ] {
+            let output = binary()
+                .arg("--config")
+                .arg(&forbidden)
+                .args(["--json", "config", "init"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let err: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(err["error"]["code"], "admin_unsafe_target");
+        }
+    }
+}

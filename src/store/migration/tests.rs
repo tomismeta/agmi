@@ -2748,3 +2748,426 @@ fn unanchored_format4_binding_refuses_standalone_migrate_until_stopped_adopt_aut
     assert_eq!(done.kind, UpgradeKind::Compatible);
     assert_eq!(done.journal_format, Some(CURRENT_JOURNAL_FORMAT));
 }
+
+#[cfg(unix)]
+fn rewrite_migration_devices(
+    config: &Config,
+    writer_dev: u64,
+    admission_dev: u64,
+    lane_devs: [u64; 3],
+) {
+    let binding_path = lock_path(config, "binding").unwrap();
+    let mut binding = read_binding(config).unwrap().unwrap();
+    binding.writer_inode.as_mut().unwrap().device = writer_dev;
+    binding.admission_inode.as_mut().unwrap().device = admission_dev;
+    write_binding(&binding_path, &binding).unwrap();
+
+    let db = open_existing(&config.state_dir, true).unwrap().unwrap();
+    for (lane, dev) in LaneId::ALL.into_iter().zip(lane_devs) {
+        db.execute(
+            "UPDATE lane_control SET gate_device=?1 WHERE lane=?2",
+            params![i64::try_from(dev).unwrap(), lane.as_str()],
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn recompute_pending_seal_token(db: &Connection, sealed: &mut Value) -> String {
+    sealed["post_evidence_digest"] = json!(evidence_digest(db).unwrap());
+    let mut approval = sealed.clone();
+    for key in [
+        "source_toml",
+        "candidate_toml",
+        "risk_acknowledged",
+        "initial_adoption_pending",
+        "post_evidence_digest",
+        "sealed_generation",
+    ] {
+        approval.as_object_mut().unwrap().remove(key);
+    }
+    let token = format!(
+        "{FORMAT}:{}",
+        digest(serde_json::to_vec(&approval).unwrap())
+    );
+    db.execute(
+        "UPDATE capability_migration SET phase='journal_ready', token=?1, sealed=?2 WHERE singleton=1",
+        params![token, serde_json::to_string(sealed).unwrap()],
+    )
+    .unwrap();
+    token
+}
+
+#[cfg(unix)]
+fn make_format4_paused_fixture() -> Fixture {
+    let fixture = current_upgrade_fixture();
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS answerloop_material;
+         DROP TABLE IF EXISTS answerloop_slot;
+         DROP TABLE IF EXISTS answerloop_run;
+         DROP TABLE IF EXISTS capability_migration;
+         DROP TABLE IF EXISTS capability_migration_evidence;
+         UPDATE control SET version=4, paused=1 WHERE singleton=1;
+         UPDATE lane_control SET paused=1, control_revision=5 WHERE lane='judge';",
+    )
+    .unwrap();
+    fixture
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_seal_uniform_device_shift_refuses_preview_and_apply_until_stopped_adopt() {
+    let fixture = make_format4_paused_fixture();
+    let orig_binding = read_binding(&fixture.config).unwrap().unwrap();
+    let live_dev = orig_binding.writer_inode.unwrap().device;
+    let fake_old_dev = live_dev ^ 0x0100;
+    assert_ne!(fake_old_dev, live_dev);
+
+    let pre_shift_preview = preview(&fixture.path, &json!({})).unwrap();
+    let pre_shift_token = pre_shift_preview["token"].as_str().unwrap().to_owned();
+
+    rewrite_migration_devices(
+        &fixture.config,
+        fake_old_dev,
+        fake_old_dev,
+        [fake_old_dev; 3],
+    );
+
+    {
+        let _shift = with_test_device_shift(fake_old_dev, live_dev);
+        let inspect_err = match inspect_upgrade(&fixture.path) {
+            Ok(_) => panic!("expected inspect_upgrade to refuse pre-seal shifted device"),
+            Err(err) => err,
+        };
+        assert!(
+            inspect_err.to_string().contains("recover adopt"),
+            "unexpected inspect error: {inspect_err:#}"
+        );
+        let prev_err = preview(&fixture.path, &json!({})).unwrap_err();
+        assert!(
+            prev_err.to_string().contains("recover adopt"),
+            "unexpected preview error: {prev_err:#}"
+        );
+        let apply_err = apply(
+            &fixture.path,
+            &pre_shift_preview["request"],
+            &pre_shift_token,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            apply_err.to_string().contains("recover adopt"),
+            "unexpected apply error: {apply_err:#}"
+        );
+
+        let db = open_existing(&fixture.config.state_dir, false)
+            .unwrap()
+            .unwrap();
+        assert!(!table_exists(&db, "capability_migration").unwrap());
+        drop(db);
+
+        assert!(
+            AccountLock::adopt_authority(&fixture.config)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    let (judge_paused, judge_rev): (i64, i64) = db
+        .query_row(
+            "SELECT paused, control_revision FROM lane_control WHERE lane='judge'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((judge_paused, judge_rev), (1, 5));
+    drop(db);
+
+    let fresh_preview = preview(&fixture.path, &json!({})).unwrap();
+    let fresh_token = fresh_preview["token"].as_str().unwrap().to_owned();
+    apply(&fixture.path, &fresh_preview["request"], &fresh_token, None).unwrap();
+    let done = inspect_upgrade(&fixture.path).unwrap();
+    assert_eq!(done.kind, UpgradeKind::Compatible);
+    assert_eq!(done.journal_format, Some(CURRENT_JOURNAL_FORMAT));
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_seal_resumes_across_uniform_device_shift_and_mixed_sc01_with_crash_reentry() {
+    for (mixed_sc01, db_on_same_dev) in [(false, true), (false, false), (true, true)] {
+        let fixture = make_format4_paused_fixture();
+        let proposal = preview(&fixture.path, &json!({})).unwrap();
+        fixture.stage(&proposal);
+
+        let orig_binding = read_binding(&fixture.config).unwrap().unwrap();
+        let live_dev = orig_binding.writer_inode.unwrap().device;
+        let fake_old_dev = live_dev ^ 0x0100;
+        assert_ne!(fake_old_dev, live_dev);
+
+        rewrite_migration_devices(
+            &fixture.config,
+            fake_old_dev,
+            fake_old_dev,
+            [fake_old_dev; 3],
+        );
+        let shifted_binding_bytes =
+            fs::read(lock_path(&fixture.config, "binding").unwrap()).unwrap();
+
+        let db = open_existing(&fixture.config.state_dir, true)
+            .unwrap()
+            .unwrap();
+        let (_, _, mut sealed) = record(&db, None).unwrap();
+        sealed["snapshot"]["binding_bytes"] = json!(shifted_binding_bytes);
+        if !mixed_sc01 {
+            sealed["snapshot"]["writer_inode"]["device"] = json!(fake_old_dev);
+            sealed["snapshot"]["admission_inode"]["device"] = json!(fake_old_dev);
+            if db_on_same_dev {
+                sealed["snapshot"]["database_inode"]["device"] = json!(fake_old_dev);
+            }
+        }
+        let token = recompute_pending_seal_token(&db, &mut sealed);
+        let expected_raw = seals::raw_record(&db, Some(&token)).unwrap().2;
+        drop(db);
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(inspect_upgrade(&fixture.path).is_err());
+            assert!(resume(&fixture.path, &fixture.config.state_dir, &token).is_err());
+        }
+
+        {
+            let _shift = with_test_device_shift(fake_old_dev, live_dev);
+            let inspected = inspect_upgrade(&fixture.path).unwrap();
+            assert_eq!(inspected.kind, UpgradeKind::Pending);
+            assert_eq!(inspected.pending.unwrap()["token"], token);
+
+            let resumed = resume(&fixture.path, &fixture.config.state_dir, &token).unwrap();
+            assert_eq!(resumed["phase"], "complete");
+            assert_eq!(resumed["target_journal_format"], CURRENT_JOURNAL_FORMAT);
+        }
+
+        assert_eq!(
+            export(&fixture.config.state_dir, &token).unwrap()["sealed_raw"],
+            expected_raw
+        );
+        let binding_after = read_binding(&fixture.config).unwrap().unwrap();
+        assert_eq!(binding_after.writer_inode.unwrap().device, live_dev);
+        assert_eq!(binding_after.admission_inode.unwrap().device, live_dev);
+        let db = open_existing(&fixture.config.state_dir, false)
+            .unwrap()
+            .unwrap();
+        for lane in LaneId::ALL {
+            let dev: i64 = db
+                .query_row(
+                    "SELECT gate_device FROM lane_control WHERE lane=?1",
+                    [lane.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dev, i64::try_from(live_dev).unwrap());
+        }
+        drop(db);
+        drop(AccountLock::acquire(&fixture.config).unwrap());
+
+        if !mixed_sc01 && db_on_same_dev {
+            let mut half_binding = read_binding(&fixture.config).unwrap().unwrap();
+            half_binding.writer_inode.as_mut().unwrap().device = fake_old_dev;
+            half_binding.admission_inode.as_mut().unwrap().device = fake_old_dev;
+            write_binding(
+                &lock_path(&fixture.config, "binding").unwrap(),
+                &half_binding,
+            )
+            .unwrap();
+            {
+                let _shift = with_test_device_shift(fake_old_dev, live_dev);
+                let reentry = resume(&fixture.path, &fixture.config.state_dir, &token).unwrap();
+                assert_eq!(reentry["phase"], "complete");
+            }
+            let refreshed = read_binding(&fixture.config).unwrap().unwrap();
+            assert_eq!(refreshed.writer_inode.unwrap().device, live_dev);
+            assert_eq!(refreshed.admission_inode.unwrap().device, live_dev);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_seal_shift_rejects_mixed_devices_independent_db_shift_replaced_inode_and_missing_anchor()
+{
+    for case in [
+        "mixed_lanes",
+        "already_refreshed_lanes_while_pending",
+        "independent_db_shift",
+        "replaced_writer_inode",
+        "replaced_lane_inode",
+        "replaced_db_inode",
+        "missing_admission_anchor",
+    ] {
+        let fixture = make_format4_paused_fixture();
+        let proposal = preview(&fixture.path, &json!({})).unwrap();
+        fixture.stage(&proposal);
+
+        let orig_binding = read_binding(&fixture.config).unwrap().unwrap();
+        let live_dev = orig_binding.writer_inode.unwrap().device;
+        let fake_old_dev = live_dev ^ 0x0100;
+        let fake_other_dev = live_dev ^ 0x0200;
+
+        let lane_devs = match case {
+            "mixed_lanes" => [fake_old_dev, fake_old_dev, live_dev],
+            "already_refreshed_lanes_while_pending" => [live_dev, live_dev, live_dev],
+            _ => [fake_old_dev; 3],
+        };
+        rewrite_migration_devices(&fixture.config, fake_old_dev, fake_old_dev, lane_devs);
+        if case == "missing_admission_anchor" {
+            let mut b = read_binding(&fixture.config).unwrap().unwrap();
+            b.admission_inode = None;
+            write_binding(&lock_path(&fixture.config, "binding").unwrap(), &b).unwrap();
+        }
+        let binding_bytes = fs::read(lock_path(&fixture.config, "binding").unwrap()).unwrap();
+
+        let db = open_existing(&fixture.config.state_dir, true)
+            .unwrap()
+            .unwrap();
+        if case == "replaced_lane_inode" {
+            db.execute(
+                "UPDATE lane_control SET gate_inode=gate_inode+1 WHERE lane='answer'",
+                [],
+            )
+            .unwrap();
+        }
+        let (_, _, mut sealed) = record(&db, None).unwrap();
+        sealed["snapshot"]["binding_bytes"] = json!(binding_bytes);
+        sealed["snapshot"]["writer_inode"]["device"] = json!(fake_old_dev);
+        sealed["snapshot"]["admission_inode"]["device"] = json!(fake_old_dev);
+        sealed["snapshot"]["database_inode"]["device"] = json!(if case == "independent_db_shift" {
+            fake_other_dev
+        } else {
+            fake_old_dev
+        });
+        if case == "replaced_writer_inode" {
+            let mut b = read_binding(&fixture.config).unwrap().unwrap();
+            let new_ino = b.writer_inode.unwrap().inode + 1;
+            b.writer_inode.as_mut().unwrap().inode = new_ino;
+            write_binding(&lock_path(&fixture.config, "binding").unwrap(), &b).unwrap();
+            sealed["snapshot"]["binding_bytes"] =
+                json!(fs::read(lock_path(&fixture.config, "binding").unwrap()).unwrap());
+            sealed["snapshot"]["writer_inode"]["inode"] = json!(new_ino);
+        } else if case == "replaced_db_inode" {
+            let new_ino = sealed["snapshot"]["database_inode"]["inode"]
+                .as_u64()
+                .unwrap()
+                + 1;
+            sealed["snapshot"]["database_inode"]["inode"] = json!(new_ino);
+        } else if case == "missing_admission_anchor" {
+            sealed["snapshot"]
+                .as_object_mut()
+                .unwrap()
+                .remove("admission_inode");
+        }
+        let token = recompute_pending_seal_token(&db, &mut sealed);
+        let raw_before = seals::raw_record(&db, None).unwrap();
+        let digest_before = evidence_digest(&db).unwrap();
+        let binding_before = fs::read(lock_path(&fixture.config, "binding").unwrap()).unwrap();
+        drop(db);
+
+        {
+            let _shift = with_test_device_shift(fake_old_dev, live_dev);
+            assert!(
+                inspect_upgrade(&fixture.path).is_err(),
+                "inspect unexpectedly succeeded for {case}"
+            );
+            assert!(
+                resume(&fixture.path, &fixture.config.state_dir, &token).is_err(),
+                "resume unexpectedly succeeded for {case}"
+            );
+        }
+
+        let db = open_existing(&fixture.config.state_dir, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seals::raw_record(&db, None).unwrap(), raw_before);
+        assert_eq!(evidence_digest(&db).unwrap(), digest_before);
+        assert_eq!(
+            fs::read(lock_path(&fixture.config, "binding").unwrap()).unwrap(),
+            binding_before
+        );
+    }
+}
+
+#[test]
+fn unchanged_unmarked_current_format_short_circuits_without_growing_seals() {
+    let fixture = current_upgrade_fixture();
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    let (phase_before, token_before, raw_before) = seals::raw_record(&db, None).unwrap();
+    assert_eq!(phase_before, "complete");
+    let evidence_rows_before: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM capability_migration_evidence",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let digest_before = evidence_digest(&db).unwrap();
+    drop(db);
+
+    for _ in 0..5 {
+        let p = preview(&fixture.path, &json!({})).unwrap();
+        assert_eq!(p["already_current"], true);
+        assert!(p["token"].is_null());
+        assert_eq!(p["approval_required"], false);
+        assert_eq!(p["risk_change_required"], false);
+        assert!(p.get("seal").is_none());
+        assert!(p.get("snapshot").is_none());
+        assert!(apply(&fixture.path, &json!({}), &token_before, None).is_err());
+        assert!(apply(&fixture.path, &json!({}), "not-a-valid-token", None).is_err());
+    }
+
+    let db = open_existing(&fixture.config.state_dir, false)
+        .unwrap()
+        .unwrap();
+    let (phase_after, token_after, raw_after) = seals::raw_record(&db, None).unwrap();
+    assert_eq!(phase_after, phase_before);
+    assert_eq!(token_after, token_before);
+    assert_eq!(raw_after, raw_before);
+    let evidence_rows_after: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM capability_migration_evidence",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(evidence_rows_after, evidence_rows_before);
+    assert_eq!(evidence_digest(&db).unwrap(), digest_before);
+    drop(db);
+
+    let marked_source = format!(
+        "schema_version = 2\n{}",
+        String::from_utf8(bytes(&fixture.path).unwrap()).unwrap()
+    );
+    crate::admin::persist(&fixture.path, marked_source.as_bytes()).unwrap();
+    let marked_preview = preview(&fixture.path, &json!({})).unwrap();
+    assert!(marked_preview.get("already_current").is_none());
+    let marked_token = marked_preview["token"].as_str().unwrap().to_owned();
+    apply(
+        &fixture.path,
+        &marked_preview["request"],
+        &marked_token,
+        None,
+    )
+    .unwrap();
+
+    let after_marker = preview(&fixture.path, &json!({})).unwrap();
+    assert_eq!(after_marker["already_current"], true);
+    assert!(after_marker["token"].is_null());
+
+    fs::remove_file(lock_path(&fixture.config, "binding").unwrap()).unwrap();
+    assert!(preview(&fixture.path, &json!({})).is_err());
+}

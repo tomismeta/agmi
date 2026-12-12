@@ -863,6 +863,16 @@ pub fn apply(
     patch_bytes: &[u8],
     dry_run: bool,
 ) -> Result<Value> {
+    apply_with_guard(path, expected_revision, patch_bytes, dry_run, None)
+}
+
+pub fn apply_with_guard(
+    path: &Path,
+    expected_revision: &str,
+    patch_bytes: &[u8],
+    dry_run: bool,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     check_input(patch_bytes)?;
     let patch: Value = serde_json::from_slice(patch_bytes).map_err(|_| invalid())?;
     if !patch.is_object() {
@@ -890,7 +900,17 @@ pub fn apply(
     let _identity = identity_guard(&old, &candidate, dry_run)?;
     mutation_fence(&old)?;
     mutation_fence(&candidate)?;
-    if !dry_run {
+    if dry_run {
+        let _ = crate::decision::lifecycle::cancel(
+            false,
+            crate::decision::lifecycle::Mutation::Inspect,
+            guard.is_some(),
+            true,
+        );
+    } else {
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         lock.persist_file(&path, &bytes)?;
     }
     let candidate_file_revision = digest(&bytes);
@@ -978,6 +998,29 @@ pub fn guidance_set(
     content_bytes: &[u8],
     dry_run: bool,
 ) -> Result<Value> {
+    guidance_set_with_guard(
+        path,
+        kind,
+        layer,
+        expected_config_revision,
+        expected_guidance_revision,
+        content_bytes,
+        dry_run,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn guidance_set_with_guard(
+    path: &Path,
+    kind: &str,
+    layer: &str,
+    expected_config_revision: &str,
+    expected_guidance_revision: &str,
+    content_bytes: &[u8],
+    dry_run: bool,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     check_input(content_bytes)?;
     let content = validate_guidance_bytes(content_bytes).map_err(|_| invalid())?;
     let field = guidance_field(layer)?;
@@ -1024,9 +1067,17 @@ pub fn guidance_set(
             .map_err(|_| invalid())?;
         Some(next)
     };
-    if !dry_run {
-        // Content is durable before activating its reference. Publish through the
-        // held parent directory descriptor so intermediate directory renames cannot race.
+    if dry_run {
+        let _ = crate::decision::lifecycle::cancel(
+            false,
+            crate::decision::lifecycle::Mutation::Rejected,
+            guard.is_some(),
+            false,
+        );
+    } else {
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         let target_dir = _guidance_lock.as_ref().unwrap_or(&lock);
         #[cfg(unix)]
         {

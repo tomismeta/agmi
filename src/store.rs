@@ -23,13 +23,15 @@ pub(crate) use authority::{
 static DATABASE_OPEN: Mutex<()> = Mutex::new(());
 use authority::{
     Binding, WRITER_MARKER, WriterInode, account_lock_path, binding_at, check_sqlite_has_moved,
-    device_shift_permitted, dir_device, lock_path, prepare_database, private_dir, private_file,
-    read_account_binding, read_binding, read_private_bytes, validate_private_dir,
-    validate_private_file, write_binding, write_binding_bytes, writer_marker,
+    create_private_temp_database, device_shift_permitted, dir_device,
+    ensure_no_stale_database_artifacts, lock_path, private_dir, private_file,
+    publish_new_file_in_dir, read_account_binding, read_binding, read_private_bytes,
+    validate_private_dir, validate_private_file, write_binding, write_binding_bytes, writer_marker,
 };
 #[cfg(test)]
 use authority::{
-    linux_block_major_shift_devs, linux_dev_major, linux_dev_minor, with_test_device_shift,
+    linux_block_major_shift_devs, linux_dev_major, linux_dev_minor, prepare_database,
+    with_test_device_shift,
 };
 pub(crate) use events::{EventCursorError, JournalEvent};
 pub use recovery::{
@@ -48,8 +50,8 @@ pub(crate) use admission::{
 pub(crate) use lane_control::{AdmissionObservation, LaneAdmissionGuard};
 pub use lane_control::{LaneControlError, lane_control_status, set_lane_paused};
 use lane_control::{
-    LaneGateSet, initialize_lane_state, open_required_lane_gates, provision_lane_gates,
-    validate_required_lane_state,
+    LaneGateSet, LaneStateMatch, classify_required_lane_state, initialize_lane_state,
+    open_required_lane_gates, provision_lane_gates, validate_required_lane_state,
 };
 pub(crate) use model_attempt::{ModelProducerDraft, ModelProducerProvenance};
 mod epoch;
@@ -723,13 +725,17 @@ impl Store {
         timeout: std::time::Duration,
     ) -> Result<Option<(Self, i64)>> {
         let path = config.state_dir.join("state.sqlite3");
-        if !path.exists() {
-            if read_binding(config)?.is_some()
-                || fs::metadata(lock_path(config, "writer")?).is_ok_and(|m| m.len() != 0)
-            {
-                bail!("bound journal is missing");
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if read_binding(config)?.is_some()
+                    || fs::metadata(lock_path(config, "writer")?).is_ok_and(|m| m.len() != 0)
+                {
+                    bail!("bound journal is missing");
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
         }
         validate_private_dir(&config.state_dir)?;
         let path = fs::canonicalize(&config.state_dir)?.join("state.sqlite3");
@@ -817,19 +823,205 @@ impl Store {
         Ok(Some((store, version)))
     }
 
-    /// Unbound construction is only a unit-fixture convenience, not lifetime authority.
     #[cfg(test)]
     pub(crate) fn open(config: &Config) -> Result<Self> {
-        Self::open_inner(config, None, true)
+        Self::open_inner_with_routing(config, None, true, false)
     }
 
-    fn open_inner(
+    pub(super) fn publish_fresh_database(
+        config: &Config,
+        bind_initial_routing: bool,
+    ) -> Result<(PathBuf, fs::Metadata)> {
+        struct TempDatabaseGuard {
+            path: PathBuf,
+            expected: fs::Metadata,
+            armed: bool,
+        }
+        impl Drop for TempDatabaseGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(meta) = fs::symlink_metadata(&self.path)
+                    && same_journal_file(&meta, &self.expected)
+                {
+                    let _ = fs::remove_file(&self.path);
+                }
+                for suffix in ["-journal", "-wal", "-shm"] {
+                    let mut raw = self.path.as_os_str().to_os_string();
+                    raw.push(suffix);
+                    let _ = fs::remove_file(PathBuf::from(raw));
+                }
+            }
+        }
+
+        let init_step = |init: crate::decision::lifecycle::Init, absent_final: bool| {
+            let state = crate::decision::lifecycle::State {
+                phase: crate::decision::lifecycle::Phase::None,
+                selected: crate::decision::lifecycle::Selection::Same,
+                conversion: crate::decision::lifecycle::Conversion::Compatible,
+                shift: crate::decision::lifecycle::Shift::Exact,
+                init,
+                cancelled: false,
+                pause_pending: false,
+                decision: false,
+            };
+            let evidence = crate::decision::lifecycle::Evidence {
+                lease: false,
+                nonce: false,
+                pins: false,
+                compatible: true,
+                authority: true,
+                approved: false,
+                stopped: true,
+                inputs: true,
+                definitions: true,
+                loaded: true,
+                ready: true,
+                owned_pause: false,
+                source_unchanged: false,
+                no_seal: true,
+                exact_destination: true,
+                shift_proven: false,
+                explicit_resume: false,
+                absent_binding: true,
+                empty_marker: true,
+                absent_final,
+                active_intent_current: false,
+            };
+            crate::decision::lifecycle::initialize(state, &evidence)
+        };
+        anyhow::ensure!(
+            init_step(crate::decision::lifecycle::Init::Fresh, true)
+                == crate::decision::lifecycle::Step::Initialize,
+            "fresh database initialization precondition failed"
+        );
+        private_dir(&config.state_dir)?;
+        let state_dir = fs::canonicalize(&config.state_dir)?;
+        validate_private_dir(&state_dir)?;
+        ensure_no_stale_database_artifacts(&state_dir)?;
+        let final_path = state_dir.join("state.sqlite3");
+        let (temp_path, created_meta) = create_private_temp_database(&state_dir)?;
+        let mut guard = TempDatabaseGuard {
+            path: temp_path.clone(),
+            expected: created_meta.clone(),
+            armed: true,
+        };
+        {
+            let mut db = {
+                let _opening = DATABASE_OPEN
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("database opening lock poisoned"))?;
+                Connection::open_with_flags(
+                    &temp_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?
+            };
+            db.busy_timeout(std::time::Duration::from_secs(5))?;
+            let live_meta = fs::symlink_metadata(&temp_path)?;
+            validate_private_file(&live_meta)?;
+            if !same_journal_file(&created_meta, &live_meta) {
+                bail!("temporary database replaced during initialization");
+            }
+            check_sqlite_has_moved(&db)?;
+            db.execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+            )?;
+            let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            if !journal_mode.eq_ignore_ascii_case("delete") {
+                bail!("temporary database initialization requires rollback journal mode");
+            }
+            let database_id: String =
+                db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            let gates = lane_control::provision_unbound_lane_gates(config, &database_id)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            initialize_schema(&tx)?;
+            if !schema::query_indexes_present(&tx)? {
+                bail!("initialized temporary database is missing required query indexes");
+            }
+            tx.execute(
+                "INSERT INTO control(singleton,paused,generation,identity,version) VALUES (1,1,0,?1,?2)",
+                params![identity(config)?, CURRENT_JOURNAL_FORMAT],
+            )?;
+            tx.execute("INSERT INTO authority VALUES (1,?1,0)", [&database_id])?;
+            initialize_lane_state(&tx, &gates)?;
+            if bind_initial_routing {
+                let profile = serde_json::to_string(&config.network.api)?;
+                tx.execute(
+                    "INSERT INTO routing_profile(singleton,profile) VALUES (1,?1)",
+                    [&profile],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO events(at,code) VALUES (?1,'initialized_paused')",
+                [now()],
+            )?;
+            tx.commit()?;
+            check_sqlite_has_moved(&db)?;
+            let after_meta = fs::symlink_metadata(&temp_path)?;
+            if !same_journal_file(&created_meta, &after_meta) {
+                bail!("temporary database replaced before close");
+            }
+            db.close()
+                .map_err(|(_, err)| err)
+                .context("cannot close initialized temporary database")?;
+            drop(gates);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut raw = temp_path.as_os_str().to_os_string();
+            raw.push(suffix);
+            match fs::symlink_metadata(PathBuf::from(raw)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => bail!("unexpected SQLite sidecar remained after temporary database close"),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let temp_file = lane_control::opened_file(&temp_path, true, false)?;
+        let detached_meta = temp_file.metadata()?;
+        validate_private_file(&detached_meta)?;
+        if !same_journal_file(&created_meta, &detached_meta) {
+            bail!("temporary database identity changed after close");
+        }
+        temp_file
+            .sync_all()
+            .context("cannot fsync initialized temporary database")?;
+        lane_control::check_opened_path(&temp_path, &temp_file)?;
+        ensure_no_stale_database_artifacts(&state_dir)?;
+        let temp_name = temp_path
+            .file_name()
+            .context("temporary database filename missing")?;
+        anyhow::ensure!(
+            init_step(crate::decision::lifecycle::Init::PrivateReady, true)
+                == crate::decision::lifecycle::Step::Publish,
+            "temporary database publication precondition failed"
+        );
+        let _ = (
+            init_step(crate::decision::lifecycle::Init::Published, false),
+            init_step(crate::decision::lifecycle::Init::Bound, false),
+            init_step(crate::decision::lifecycle::Init::Broken, false),
+        );
+        publish_new_file_in_dir(&state_dir, temp_name, std::ffi::OsStr::new("state.sqlite3"))?;
+        guard.armed = false;
+        let published_meta = fs::symlink_metadata(&final_path)?;
+        validate_private_file(&published_meta)?;
+        if !same_journal_file(&created_meta, &published_meta)
+            || !same_journal_file(&temp_file.metadata()?, &published_meta)
+        {
+            bail!("published database identity mismatch");
+        }
+        drop(temp_file);
+        Ok((final_path, published_meta))
+    }
+
+    fn open_inner_with_routing(
         config: &Config,
         authority: Option<((PathBuf, Binding), (PathBuf, fs::Metadata))>,
         ensure_query_indexes: bool,
+        bind_initial_routing: bool,
     ) -> Result<Self> {
         migration::ensure_no_pending(config)?;
-        // Existing journals are inspected before WAL, DDL, normalization or any write.
         let existing = Self::read_only(config)?;
         if let Some(existing) = &existing {
             migration::ensure_complete(&existing.db)?;
@@ -851,20 +1043,24 @@ impl Store {
             accepted.check_admission(&admission_path, &fs::symlink_metadata(&admission_path)?)?;
             existing.check_binding(config)?;
         }
-        let existing_metadata = existing
+        let mut existing_metadata = existing
             .as_ref()
             .and_then(|s| s.database_file.as_ref().map(|(_, m)| m.clone()));
         let fresh = existing.is_none();
         drop(existing);
-        private_dir(&config.state_dir)?;
-        let path = fs::canonicalize(&config.state_dir)?.join("state.sqlite3");
-        let mut db = {
+        let path = if fresh {
+            let (published_path, published_meta) =
+                Self::publish_fresh_database(config, bind_initial_routing)?;
+            existing_metadata = Some(published_meta);
+            published_path
+        } else {
+            private_dir(&config.state_dir)?;
+            fs::canonicalize(&config.state_dir)?.join("state.sqlite3")
+        };
+        let db = {
             let _opening = DATABASE_OPEN
                 .lock()
                 .map_err(|_| anyhow::anyhow!("database opening lock poisoned"))?;
-            if fresh {
-                prepare_database(&path)?;
-            }
             Connection::open_with_flags(
                 &path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -894,25 +1090,17 @@ impl Store {
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
-        if fresh {
-            let database_id: String =
-                db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-            let gates = lane_control::provision_unbound_lane_gates(config, &database_id)?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            initialize_schema(&tx)?;
-            tx.execute(
-                "INSERT INTO control(singleton,paused,generation,identity,version) VALUES (1,1,0,?1,?2)",
-                params![identity(config)?, CURRENT_JOURNAL_FORMAT],
-            )?;
-            tx.execute("INSERT INTO authority VALUES (1,?1,0)", [database_id])?;
-            initialize_lane_state(&tx, &gates)?;
-            tx.execute(
-                "INSERT INTO events(at,code) VALUES (?1,'initialized_paused')",
-                [now()],
-            )?;
-            tx.commit()?;
+        let post_wal_metadata = fs::symlink_metadata(&path)?;
+        if !same_journal_file(&opened_metadata, &post_wal_metadata) {
+            bail!("journal replaced while enabling WAL mode");
         }
-        let metadata = fs::symlink_metadata(&path)?;
+        check_sqlite_has_moved(&db)?;
+        if fresh {
+            validate_required_lane_state(&db)?;
+            if !schema::query_indexes_present(&db)? {
+                bail!("published database is missing required query indexes");
+            }
+        }
         let (binding, writer_path) = match authority {
             Some((binding, writer)) => (Some(binding), Some(writer)),
             None => (None, None),
@@ -921,7 +1109,7 @@ impl Store {
             db,
             binding,
             writer_path,
-            database_file: Some((path, metadata)),
+            database_file: Some((path, post_wal_metadata)),
         };
         store.continuity()?;
         if !fresh && ensure_query_indexes && !schema::query_indexes_present(&store.db)? {

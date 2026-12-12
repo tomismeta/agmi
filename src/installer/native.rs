@@ -165,10 +165,22 @@ fn capture(command: &mut Command, cancellable: bool) -> Result<Output> {
     })
 }
 
+fn owned_random_hex128() -> Result<String> {
+    let mut raw = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    let mut out = String::with_capacity(32);
+    for byte in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
 struct OwnedPath {
     path: PathBuf,
     identity: (u64, u64),
     directory: bool,
+    owned_children: Vec<(PathBuf, (u64, u64))>,
     armed: bool,
 }
 impl OwnedPath {
@@ -178,17 +190,21 @@ impl OwnedPath {
             path,
             identity: (metadata.dev(), metadata.ino()),
             directory,
+            owned_children: Vec::new(),
             armed: true,
         })
     }
-    fn directory(parent: &Path, prefix: &str) -> Result<Self> {
+    fn track_child(&mut self, child: PathBuf) -> Result<()> {
+        let metadata = fs::symlink_metadata(&child)?;
+        self.owned_children
+            .push((child, (metadata.dev(), metadata.ino())));
+        Ok(())
+    }
+    fn directory(parent: &Path, _prefix: &str) -> Result<Self> {
         for _ in 0..1000 {
             checkpoint()?;
-            let path = parent.join(format!(
-                "{prefix}.{}.{}",
-                std::process::id(),
-                TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
+            let suffix = owned_random_hex128()?;
+            let path = parent.join(format!(".agmi-owned-{suffix}"));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => {
                     let owned = Self::record(path, true)?;
@@ -204,14 +220,29 @@ impl OwnedPath {
 }
 impl Drop for OwnedPath {
     fn drop(&mut self) {
-        if self.armed
-            && fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.identity)
-        {
-            if self.directory {
-                let _ = fs::remove_dir_all(&self.path);
-            } else {
-                let _ = fs::remove_file(&self.path);
+        if !self.armed {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if (meta.dev(), meta.ino()) != self.identity {
+            return;
+        }
+        if self.directory {
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                return;
             }
+            for (child, id) in self.owned_children.iter().rev() {
+                if fs::symlink_metadata(child)
+                    .is_ok_and(|cm| (cm.dev(), cm.ino()) == *id && !cm.file_type().is_dir())
+                {
+                    let _ = fs::remove_file(child);
+                }
+            }
+            let _ = fs::remove_dir(&self.path);
+        } else if !meta.file_type().is_dir() {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -1086,9 +1117,10 @@ impl Installation {
                 "staging",
                 &mut self.output,
             )?;
-            let mut staging = OwnedPath::directory(&self.root, ".stage")?;
+            let mut staging = OwnedPath::directory(&self.root, ".agmi-owned")?;
             let staged_binary = staging.path.join("agmi");
             copy_candidate(binary, &staged_binary, expected)?;
+            staging.track_child(staged_binary.clone())?;
             fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755))?;
             self.space_checks(&staged_binary, units_kib, false)?;
             self.failure = "release_invalid";
@@ -1112,22 +1144,24 @@ impl Installation {
                         == metadata(&embedded, key)?,
                     "unit template does not match incoming binary"
                 );
+                let unit_path = staging.path.join(name);
                 write_file(
-                    &staging.path.join(name),
+                    &unit_path,
                     template.replace("@AGMI_RELEASE_ID@", &id).as_bytes(),
                     0o644,
                 )?;
+                staging.track_child(unit_path)?;
             }
+            let manifest_path = staging.path.join("MANIFEST");
             write_file(
-                &staging.path.join("MANIFEST"),
+                &manifest_path,
                 format!("{embedded}\nrelease_id={id}\nbinary_sha256={expected}\n").as_bytes(),
                 0o600,
             )?;
-            write_file(
-                &staging.path.join("SHA256SUMS"),
-                checksums(&staging.path)?.as_bytes(),
-                0o600,
-            )?;
+            staging.track_child(manifest_path)?;
+            let sums_path = staging.path.join("SHA256SUMS");
+            write_file(&sums_path, checksums(&staging.path)?.as_bytes(), 0o600)?;
+            staging.track_child(sums_path)?;
             validate_release(&staging.path, &id)?;
             regular(&staged_binary)?.sync_all()?;
             sync_directory(&staging.path)?;
@@ -1642,7 +1676,13 @@ fn is_two_digit_suffix(suffix: &str) -> bool {
         && b.bytes().all(|c| c.is_ascii_digit())
 }
 
-fn is_valid_orphan_name(name: &str, allow_stage: bool) -> bool {
+fn is_unowned_temp_name(name: &str, allow_stage: bool) -> bool {
+    if name
+        .strip_prefix(".agmi-owned-")
+        .is_some_and(|rest| hex(rest, 32))
+    {
+        return true;
+    }
     if allow_stage
         && let Some(rest) = name.strip_prefix(".stage.")
         && is_two_digit_suffix(rest)
@@ -1657,35 +1697,21 @@ fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
 }
 
-fn list_sweepable_orphans(
+fn list_unowned_temp_entries(
     root: &Path,
     bin: Option<&Path>,
     units: Option<&Path>,
-) -> Vec<(PathBuf, bool)> {
-    let mut targets = Vec::new();
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     if is_real_directory(root)
         && let Ok(entries) = fs::read_dir(root)
     {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !is_valid_orphan_name(name_str, true) {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if name_str.starts_with(".stage.") {
-                if meta.file_type().is_dir() {
-                    targets.push((path, true));
-                } else if meta.file_type().is_symlink() || meta.file_type().is_file() {
-                    targets.push((path, false));
-                }
-            } else if name_str.starts_with(".agmi-link.") && meta.file_type().is_symlink() {
-                targets.push((path, false));
+            if let Some(name_str) = name.to_str()
+                && is_unowned_temp_name(name_str, true)
+            {
+                found.push(entry.path());
             }
         }
     }
@@ -1698,41 +1724,14 @@ fn list_sweepable_orphans(
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !is_valid_orphan_name(name_str, false) {
-                continue;
-            }
-            let path = entry.path();
-            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                targets.push((path, false));
+            if let Some(name_str) = name.to_str()
+                && is_unowned_temp_name(name_str, false)
+            {
+                found.push(entry.path());
             }
         }
     }
-    targets
-}
-
-/// Sweep orphaned `.stage.<pid>.<seq>` and `.agmi-link.<pid>.<seq>` temp entries left behind
-/// by a hard-killed installer. Caller MUST hold the exclusive non-inherited `.install-lock`
-/// and verify no `.update-state.json` transaction is in progress. Never follows symlinked parents.
-pub(super) fn sweep_orphaned_staging(
-    root: &Path,
-    bin: Option<&Path>,
-    units: Option<&Path>,
-) -> Result<usize> {
-    let mut removed = 0usize;
-    for (path, is_dir) in list_sweepable_orphans(root, bin, units) {
-        let ok = if is_dir {
-            fs::remove_dir_all(&path).is_ok()
-        } else {
-            fs::remove_file(&path).is_ok()
-        };
-        if ok {
-            removed += 1;
-        }
-    }
-    Ok(removed)
+    found
 }
 
 fn replace_link(target: &Path, destination: &Path) -> Result<()> {
@@ -1740,15 +1739,15 @@ fn replace_link(target: &Path, destination: &Path) -> Result<()> {
     let parent = destination.parent().context("missing link parent")?;
     let temporary = (0..1000)
         .find_map(|_| {
-            let candidate = parent.join(format!(
-                ".agmi-link.{}.{}",
-                std::process::id(),
-                TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
+            let suffix = match owned_random_hex128() {
+                Ok(s) => s,
+                Err(error) => return Some(Err(error)),
+            };
+            let candidate = parent.join(format!(".agmi-owned-{suffix}"));
             match symlink(target, &candidate) {
                 Ok(()) => Some(Ok(candidate)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
+                Err(error) => Some(Err(error.into())),
             }
         })
         .context("cannot allocate temporary symlink")??;
@@ -2183,8 +2182,8 @@ fn collect_referenced_release_ids(
     }
 }
 
-fn count_orphaned_staging(root: &Path, bin: &Path, units: &Path) -> usize {
-    list_sweepable_orphans(root, Some(bin), Some(units)).len()
+fn count_unowned_temp_entries(root: &Path, bin: &Path, units: &Path) -> usize {
+    list_unowned_temp_entries(root, Some(bin), Some(units)).len()
 }
 
 struct ReleaseEntry {
@@ -2275,7 +2274,7 @@ pub(super) fn releases_list_at(home: &Path, proc_root: Option<&Path>) -> Result<
     let rollback_unverifiable = rollback_result.is_err();
     let rollback_id = rollback_result.ok().flatten();
     let update_in_progress = update_transaction_active(&root);
-    let orphaned_temp_count = count_orphaned_staging(&root, &bin, &units);
+    let orphaned_temp_count = count_unowned_temp_entries(&root, &bin, &units);
     let mut total_bytes = 0u64;
     let mut reclaimable_count = 0usize;
     let mut reclaimable_bytes = 0u64;
@@ -2451,20 +2450,16 @@ pub(super) fn releases_prune_at(
             }));
         }
     }
-    let (orphans_swept, would_sweep_orphans) = if dry_run {
-        (0usize, count_orphaned_staging(&root, &bin, &units))
-    } else {
-        let swept = sweep_orphaned_staging(&root, Some(&bin), Some(&units))?;
-        (swept, swept)
-    };
+    let unowned_temp_entries = count_unowned_temp_entries(&root, &bin, &units);
     Ok(json!({
         "dry_run": dry_run,
         "keep": keep,
         "kept_count": kept.len(),
         "pruned_count": pruned.len(),
         "reclaimed_bytes": reclaimed_bytes,
-        "orphans_swept": orphans_swept,
-        "would_sweep_orphans": would_sweep_orphans,
+        "orphans_swept": 0usize,
+        "would_sweep_orphans": 0usize,
+        "unowned_temp_entries": unowned_temp_entries,
         "kept": kept,
         "pruned": pruned,
     }))
@@ -2506,6 +2501,35 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 "pending update cannot be retargeted or changed to bootstrap mode"
             );
         }
+        if request.action == "activate"
+            && let Some(record) = update_state::read(&installation.root)?
+            && record.cancelled
+            && record.header.protocol == 1
+            && record.header.payload_format == 1
+            && record.header.target == request.target
+            && matches!(
+                record.payload["phase"].as_str(),
+                Some("prepared" | "quiescing")
+            )
+            && fs::read_link(installation.root.join("current"))
+                .ok()
+                .as_deref()
+                == Some(Path::new(&record.header.source))
+        {
+            installation.failure = "manager_context_mismatch";
+            installation.account_context()?;
+            if !prerequisite(&installation.analyze) || !prerequisite(&installation.systemctl) {
+                installation.failure = "missing_prerequisite";
+                anyhow::bail!("missing systemd prerequisite");
+            }
+            installation.manager_search_context()?;
+            installation.lock = Some(installation.prepare(true)?);
+            installation.recover_update_definitions(None)?;
+            installation.manager_loaded_context()?;
+            installation.transaction = Some(record);
+            installation.finish_cancelled_preconversion(request.target)?;
+            return Ok(None);
+        }
         if request.action == "activate" {
             let target = installation.root.join(request.target).join("agmi");
             let executable = regular(&target)?;
@@ -2514,15 +2538,14 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 "retained target executable changed"
             );
             if digest_cancellable(File::open("/proc/self/exe")?, false)? != request.target[2..] {
-                // Hash, capability probe and handoff all concern the same
-                // opened ELF, not a mutable MANIFEST or a reopened pathname.
                 return incoming(&executable_fd_path(&executable), &request).map(Some);
             }
         }
         let candidate = if let Some(expected) = request.digest {
-            let directory = OwnedPath::directory(&std::env::temp_dir(), "agmi-installer")?;
+            let mut directory = OwnedPath::directory(&std::env::temp_dir(), "agmi-installer")?;
             let candidate = directory.path.join("incoming-agmi");
             copy_candidate(Path::new(request.target), &candidate, expected)?;
+            directory.track_child(candidate.clone())?;
             private = Some(directory);
             let running = digest(File::open("/proc/self/exe")?)?;
             if running != expected {
@@ -2572,25 +2595,6 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             request.action == "service" && matches!(request.target, "start" | "restart" | "enable");
         installation.lock =
             Some(installation.prepare(request.action != "stage" && !positive_service)?);
-        if !installation
-            .lock
-            .as_ref()
-            .is_some_and(|lock| lock.inherited)
-            && update_state::read(&installation.root)?.is_none()
-        {
-            // M2: Stage-only operations sweep only releases root, never activation directories.
-            if request.action == "stage" {
-                let _ = sweep_orphaned_staging(&installation.root, None, None);
-            } else {
-                let _ = sweep_orphaned_staging(
-                    &installation.root,
-                    Some(&installation.bin),
-                    Some(&installation.units),
-                );
-            }
-        }
-        // Check the selected executable while holding the installer lease,
-        // before cancelling saved intent or recovering unit definitions.
         let selected = positive_service
             .then(|| installation.preflight_positive_service())
             .transpose()?;

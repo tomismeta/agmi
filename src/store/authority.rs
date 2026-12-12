@@ -89,9 +89,8 @@ pub(super) fn check_sqlite_has_moved(db: &Connection) -> Result<()> {
     bail!("cannot verify SQLite journal file continuity (rc={rc})");
 }
 
+#[cfg(test)]
 pub(super) fn prepare_database(path: &Path) -> Result<()> {
-    // Closing any extra descriptor for an existing SQLite inode releases that
-    // process's POSIX locks. Only create a new file; inspect existing files by stat.
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -109,6 +108,166 @@ pub(super) fn prepare_database(path: &Path) -> Result<()> {
         Err(error) => return Err(error).context("cannot create private database"),
     }
     Ok(())
+}
+
+pub(super) fn database_entry_exists(state_dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(state_dir.join("state.sqlite3")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn ensure_no_stale_database_artifacts(state_dir: &Path) -> Result<()> {
+    for name in [
+        "state.sqlite3",
+        "state.sqlite3-wal",
+        "state.sqlite3-shm",
+        "state.sqlite3-journal",
+    ] {
+        match fs::symlink_metadata(state_dir.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                bail!(
+                    "unexpected existing database or sidecar artifact ({name}) in state directory; authoritative recovery required"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn random_init_database_name() -> Result<String> {
+    #[cfg(unix)]
+    {
+        let mut bytes = [0_u8; 16];
+        File::open("/dev/urandom")
+            .context("cannot open OS entropy source for temporary database creation")?
+            .read_exact(&mut bytes)
+            .context("cannot read OS entropy for temporary database creation")?;
+        let mut hex = String::with_capacity(32);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok(format!(".agmi-init-{hex}.sqlite3"))
+    }
+    #[cfg(not(unix))]
+    {
+        static NEXT_INIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT_INIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let token = digest(format!("{}:{stamp}:{serial}", std::process::id()));
+        Ok(format!(".agmi-init-{}.sqlite3", &token[..32]))
+    }
+}
+
+pub(super) fn create_private_temp_database(state_dir: &Path) -> Result<(PathBuf, fs::Metadata)> {
+    validate_private_dir(state_dir)?;
+    for _ in 0..16 {
+        let candidate = state_dir.join(random_init_database_name()?);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                validate_private_file(&metadata)?;
+                lane_control::check_opened_path(&candidate, &file)?;
+                return Ok((candidate, metadata));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).context("cannot create temporary private database");
+            }
+        }
+    }
+    bail!("cannot allocate unique temporary database name in state directory")
+}
+
+pub(super) fn publish_new_file_in_dir(
+    dir_path: &Path,
+    temp_name: &std::ffi::OsStr,
+    final_name: &std::ffi::OsStr,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        validate_private_dir(dir_path)?;
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir_path)
+            .context("cannot open private state directory for atomic publication")?;
+        validate_private_dir(dir_path)?;
+        let dir_fd = dir_file.as_raw_fd();
+        let temp_c =
+            CString::new(temp_name.as_bytes()).context("invalid temporary database filename")?;
+        let final_c =
+            CString::new(final_name.as_bytes()).context("invalid final database filename")?;
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir_fd,
+                temp_c.as_ptr(),
+                dir_fd,
+                final_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe {
+            libc::renameatx_np(
+                dir_fd,
+                temp_c.as_ptr(),
+                dir_fd,
+                final_c.as_ptr(),
+                libc::RENAME_EXCL,
+            ) as libc::c_long
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let rc = unsafe {
+            let linked = libc::linkat(dir_fd, temp_c.as_ptr(), dir_fd, final_c.as_ptr(), 0);
+            if linked == 0 {
+                libc::unlinkat(dir_fd, temp_c.as_ptr(), 0);
+            }
+            linked as libc::c_long
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(err)
+                .context("cannot atomically publish initialized database without replacement");
+        }
+        dir_file
+            .sync_all()
+            .context("cannot sync private state directory after database publication")?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let temp_path = dir_path.join(temp_name);
+        let final_path = dir_path.join(final_name);
+        fs::hard_link(&temp_path, &final_path)
+            .context("cannot atomically publish initialized database without replacement")?;
+        fs::remove_file(&temp_path)
+            .context("cannot remove temporary database link after publication")?;
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -689,12 +848,16 @@ impl AccountLock {
         Ok(store.map(|store| (Self(file), store)))
     }
 
-    /// Stopped-writer pre-step: when a Linux reboot reassigns the root block device's dynamic
-    /// major number (`D_old -> D_new`, identical minor, identical inodes across lock dir,
-    /// `.writer`, `.admission`, and all lane gates), refresh `lane_control.gate_device` first
-    /// (DML-only, preserving `paused` and `control_revision`) and then atomically rewrite
-    /// `.binding` under exclusive locks, then release all guards so the normal strict startup
-    /// path observes exact device matches (and N-1 rollback remains immediately compatible).
+    pub(super) fn refresh_shifted_device_after_migration(
+        config: &Config,
+        target: i64,
+    ) -> Result<()> {
+        if target < 4 {
+            return Ok(());
+        }
+        Self::refresh_shifted_device_if_needed(config, false, target == 4)
+    }
+
     fn refresh_shifted_device_if_needed(
         config: &Config,
         adopt: bool,
@@ -721,7 +884,7 @@ impl AccountLock {
         if live_writer.device == w_anchor.device
             || live_writer.inode != w_anchor.inode
             || !device_shift_permitted(w_anchor.device, live_writer.device)
-            || !config.state_dir.join("state.sqlite3").try_exists()?
+            || !database_entry_exists(&config.state_dir)?
         {
             return Ok(());
         }
@@ -769,8 +932,7 @@ impl AccountLock {
             );
         };
 
-        // Read-only journal verification before any mutation.
-        let (existing, _version) = if allow_format4_authority && adopt {
+        let (existing, _version) = if allow_format4_authority {
             Store::read_only_for_adoption(config)?.context("bound journal is missing")?
         } else {
             (
@@ -824,15 +986,13 @@ impl AccountLock {
 
     pub(super) fn open_writer(config: &Config, adopt: bool) -> Result<File> {
         let binding = read_binding(config)?;
-        let database_exists = config.state_dir.join("state.sqlite3").try_exists()?;
+        let database_exists = database_entry_exists(&config.state_dir)?;
         if adopt && !database_exists {
             bail!("adoption requires an existing initialized journal");
         }
         if database_exists && binding.is_none() && !adopt {
             bail!("unanchored journal requires explicit stopped-writer adoption");
         }
-        // An existing Binding always requires its original existing writer.
-        // Only genuinely fresh or explicitly unbound initialization may create one.
         let create = binding.is_none() && (!database_exists || adopt);
         lane_control::opened_file(&lock_path(config, "writer")?, true, create)
             .context("writer authority missing or unsafe; authoritative recovery required")
@@ -888,7 +1048,7 @@ impl AccountLock {
         let marked = bytes == WRITER_MARKER;
         let binding_path = lock_path(config, "binding")?;
         let mut binding = read_binding(config)?;
-        let database_exists = config.state_dir.join("state.sqlite3").try_exists()?;
+        let database_exists = database_entry_exists(&config.state_dir)?;
         let fresh = !database_exists && binding.is_none() && bytes.is_empty();
         if require_existing_matching_routing && fresh {
             bail!("journal not initialized");
@@ -994,7 +1154,12 @@ impl AccountLock {
                 (writer_path.clone(), writer_metadata),
             )
         });
-        let mut store = Store::open_inner(config, authority, !require_existing_matching_routing)?;
+        let mut store = Store::open_inner_with_routing(
+            config,
+            authority,
+            !require_existing_matching_routing,
+            fresh,
+        )?;
         if fresh {
             lane_control::check_opened_path(&admission_path, &gate.0)?;
             lane_control::check_opened_path(&writer_path, file)?;
@@ -1141,7 +1306,7 @@ impl AccountAdmissionGuard {
         if binding.is_some() && !adopt {
             return Self::acquire(config);
         }
-        let database_exists = config.state_dir.join("state.sqlite3").try_exists()?;
+        let database_exists = database_entry_exists(&config.state_dir)?;
         if database_exists != adopt && binding.is_none() {
             bail!(
                 "existing journals require explicit stopped adoption; adoption requires an initialized journal"
@@ -1152,7 +1317,7 @@ impl AccountAdmissionGuard {
             bail!("established writer authority cannot be provisioned as a fresh account");
         }
         let guard = Self::raw(config, binding.is_none(), binding)?;
-        if config.state_dir.join("state.sqlite3").try_exists()? != database_exists
+        if database_entry_exists(&config.state_dir)? != database_exists
             || read_private_bytes(&lock_path(config, "writer")?, 64)? != marker
         {
             bail!("account initialization authority changed while acquiring admission");
