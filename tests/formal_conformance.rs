@@ -361,6 +361,32 @@ fn rand_evidence(rng: &mut Rng, bias_true: bool) -> Evidence {
     }
 }
 
+type CancelBranchKey = (bool, usize, bool, bool, bool);
+type StartupBranchKey = (usize, usize, bool);
+type InitBranchKey = (usize, usize);
+type MigrationBranchKey = (usize, usize, usize);
+type AdvanceBranchKey = (usize, usize, usize, bool, bool, bool, usize);
+
+fn adv_key(
+    phase: Phase,
+    selected: Selection,
+    conversion: Conversion,
+    cancelled: bool,
+    pause_pending: bool,
+    decision: bool,
+    step: Step,
+) -> AdvanceBranchKey {
+    (
+        phase_ord(phase),
+        selection_ord(selected),
+        conversion_ord(conversion),
+        cancelled,
+        pause_pending,
+        decision,
+        step_ord(step),
+    )
+}
+
 struct BranchCoverage {
     approve_ok_no_cmp: usize,
     approve_ok_cmp: usize,
@@ -370,15 +396,17 @@ struct BranchCoverage {
     debit_some: usize,
     debit_none_eq: usize,
     debit_none_gt: usize,
-    l_cancel_true: usize,
-    l_cancel_false: usize,
-    l_startup_none_true: usize,
-    l_startup_none_false: usize,
-    l_startup_rec_true: usize,
-    l_startup_rec_false: usize,
+    l_cancel_count: usize,
+    l_cancel_branches: HashSet<CancelBranchKey>,
+    l_startup_count: usize,
+    l_startup_branches: HashSet<StartupBranchKey>,
     l_init_steps: [usize; 20],
+    l_init_branches: HashSet<InitBranchKey>,
     l_mig_steps: [usize; 20],
+    l_mig_branches: HashSet<MigrationBranchKey>,
     l_adv_steps: [usize; 20],
+    l_adv_branches: HashSet<AdvanceBranchKey>,
+    l_adv_pairwise_flips: usize,
 }
 
 impl BranchCoverage {
@@ -392,15 +420,17 @@ impl BranchCoverage {
             debit_some: 0,
             debit_none_eq: 0,
             debit_none_gt: 0,
-            l_cancel_true: 0,
-            l_cancel_false: 0,
-            l_startup_none_true: 0,
-            l_startup_none_false: 0,
-            l_startup_rec_true: 0,
-            l_startup_rec_false: 0,
+            l_cancel_count: 0,
+            l_cancel_branches: HashSet::new(),
+            l_startup_count: 0,
+            l_startup_branches: HashSet::new(),
             l_init_steps: [0; 20],
+            l_init_branches: HashSet::new(),
             l_mig_steps: [0; 20],
+            l_mig_branches: HashSet::new(),
             l_adv_steps: [0; 20],
+            l_adv_branches: HashSet::new(),
+            l_adv_pairwise_flips: 0,
         }
     }
 
@@ -430,33 +460,51 @@ impl BranchCoverage {
         }
     }
 
-    fn record_l_cancel(&mut self, res: bool) {
-        if res {
-            self.l_cancel_true += 1;
-        } else {
-            self.l_cancel_false += 1;
-        }
+    fn record_l_cancel(
+        &mut self,
+        old: bool,
+        command: Mutation,
+        lease: bool,
+        nonce: bool,
+        res: bool,
+    ) {
+        self.l_cancel_count += 1;
+        self.l_cancel_branches
+            .insert((old, mutation_ord(command), lease, nonce, res));
     }
 
     fn record_l_startup(&mut self, s: State, res: bool) {
-        match (s.phase == Phase::None, res) {
-            (true, true) => self.l_startup_none_true += 1,
-            (true, false) => self.l_startup_none_false += 1,
-            (false, true) => self.l_startup_rec_true += 1,
-            (false, false) => self.l_startup_rec_false += 1,
-        }
+        self.l_startup_count += 1;
+        self.l_startup_branches
+            .insert((phase_ord(s.phase), selection_ord(s.selected), res));
     }
 
-    fn record_l_init(&mut self, st: Step) {
+    fn record_l_init(&mut self, s: State, st: Step) {
         self.l_init_steps[step_ord(st)] += 1;
+        self.l_init_branches
+            .insert((init_ord(s.init), step_ord(st)));
     }
 
-    fn record_l_mig(&mut self, st: Step) {
+    fn record_l_mig(&mut self, s: State, st: Step) {
         self.l_mig_steps[step_ord(st)] += 1;
+        self.l_mig_branches.insert((
+            conversion_ord(s.conversion),
+            shift_ord(s.shift),
+            step_ord(st),
+        ));
     }
 
-    fn record_l_adv(&mut self, st: Step) {
+    fn record_l_adv(&mut self, s: State, st: Step) {
         self.l_adv_steps[step_ord(st)] += 1;
+        self.l_adv_branches.insert(adv_key(
+            s.phase,
+            s.selected,
+            s.conversion,
+            s.cancelled,
+            s.pause_pending,
+            s.decision,
+            st,
+        ));
     }
 
     fn assert_complete(&self) {
@@ -469,39 +517,711 @@ impl BranchCoverage {
         assert!(self.debit_none_eq > 0);
         assert!(self.debit_none_gt > 0);
 
-        assert!(self.l_cancel_true > 0);
-        assert!(self.l_cancel_false > 0);
-        assert!(self.l_startup_none_true > 0);
-        assert!(self.l_startup_none_false > 0);
-        assert!(self.l_startup_rec_true > 0);
-        assert!(self.l_startup_rec_false > 0);
+        for old in [false, true] {
+            for command in all_mutations() {
+                for lease in [false, true] {
+                    for nonce in [false, true] {
+                        let expected = cancel(old, command, lease, nonce);
+                        assert!(
+                            self.l_cancel_branches.contains(&(
+                                old,
+                                mutation_ord(command),
+                                lease,
+                                nonce,
+                                expected
+                            )),
+                            "L.cancel missing branch ({old}, {command:?}, {lease}, {nonce}, {expected})"
+                        );
+                    }
+                }
+            }
+        }
 
-        for st in [
-            Step::Hold,
-            Step::Initialize,
-            Step::Publish,
-            Step::Bind,
-            Step::MarkEstablished,
-            Step::Ready,
-        ] {
+        for sel in all_selections() {
+            assert!(self.l_startup_branches.contains(&(
+                phase_ord(Phase::None),
+                selection_ord(sel),
+                true
+            )));
+            assert!(self.l_startup_branches.contains(&(
+                phase_ord(Phase::None),
+                selection_ord(sel),
+                false
+            )));
+        }
+        for phase in [Phase::RuntimeReady, Phase::Restoring, Phase::Complete] {
+            for sel in [Selection::Target, Selection::Same] {
+                assert!(self.l_startup_branches.contains(&(
+                    phase_ord(phase),
+                    selection_ord(sel),
+                    true
+                )));
+                assert!(self.l_startup_branches.contains(&(
+                    phase_ord(phase),
+                    selection_ord(sel),
+                    false
+                )));
+            }
+            for sel in [Selection::Source, Selection::Foreign] {
+                assert!(self.l_startup_branches.contains(&(
+                    phase_ord(phase),
+                    selection_ord(sel),
+                    false
+                )));
+            }
+        }
+        for phase in [Phase::Prepared, Phase::Quiescing, Phase::Converting] {
+            for sel in all_selections() {
+                assert!(self.l_startup_branches.contains(&(
+                    phase_ord(phase),
+                    selection_ord(sel),
+                    false
+                )));
+            }
+        }
+
+        let required_init_branches: &[(Init, Step)] = &[
+            (Init::Fresh, Step::Initialize),
+            (Init::Fresh, Step::Hold),
+            (Init::PrivateReady, Step::Publish),
+            (Init::PrivateReady, Step::Hold),
+            (Init::Published, Step::Bind),
+            (Init::Published, Step::Hold),
+            (Init::Bound, Step::MarkEstablished),
+            (Init::Bound, Step::Hold),
+            (Init::Established, Step::Ready),
+            (Init::Established, Step::Hold),
+            (Init::Broken, Step::Hold),
+        ];
+        for &(init, st) in required_init_branches {
             assert!(
-                self.l_init_steps[step_ord(st)] > 0,
-                "L.initialize missing branch {st:?}"
+                self.l_init_branches
+                    .contains(&(init_ord(init), step_ord(st))),
+                "L.initialize missing decision branch ({init:?}, {st:?})"
             );
         }
 
-        for st in [
-            Step::Hold,
-            Step::AwaitDecision,
-            Step::AdoptAndRepreview,
-            Step::Convert,
-            Step::Resume,
-            Step::FinishShift,
-            Step::Ready,
-        ] {
+        let required_mig_branches: &[(Conversion, Shift, Step)] = &[
+            (Conversion::Compatible, Shift::Exact, Step::Ready),
+            (Conversion::Compatible, Shift::Exact, Step::Hold),
+            (
+                Conversion::Compatible,
+                Shift::Uniform,
+                Step::AdoptAndRepreview,
+            ),
+            (Conversion::Compatible, Shift::Uniform, Step::Hold),
+            (Conversion::Needed, Shift::Exact, Step::AwaitDecision),
+            (Conversion::Needed, Shift::Exact, Step::Hold),
+            (Conversion::Needed, Shift::Uniform, Step::AdoptAndRepreview),
+            (Conversion::Needed, Shift::Uniform, Step::Hold),
+            (Conversion::Decision, Shift::Exact, Step::AwaitDecision),
+            (Conversion::Decision, Shift::Exact, Step::Hold),
+            (
+                Conversion::Decision,
+                Shift::Uniform,
+                Step::AdoptAndRepreview,
+            ),
+            (Conversion::Decision, Shift::Uniform, Step::Hold),
+            (Conversion::Approved, Shift::Exact, Step::Convert),
+            (Conversion::Approved, Shift::Exact, Step::Hold),
+            (
+                Conversion::Approved,
+                Shift::Uniform,
+                Step::AdoptAndRepreview,
+            ),
+            (Conversion::Approved, Shift::Uniform, Step::Hold),
+            (Conversion::JournalReady, Shift::Exact, Step::Resume),
+            (Conversion::JournalReady, Shift::Exact, Step::Hold),
+            (Conversion::JournalReady, Shift::Uniform, Step::Resume),
+            (Conversion::JournalReady, Shift::Uniform, Step::Hold),
+            (Conversion::ConfigCommitted, Shift::Exact, Step::Resume),
+            (Conversion::ConfigCommitted, Shift::Exact, Step::Hold),
+            (Conversion::ConfigCommitted, Shift::Uniform, Step::Resume),
+            (Conversion::ConfigCommitted, Shift::Uniform, Step::Hold),
+            (Conversion::SealedComplete, Shift::Exact, Step::Ready),
+            (Conversion::SealedComplete, Shift::Exact, Step::Hold),
+            (
+                Conversion::SealedComplete,
+                Shift::Uniform,
+                Step::FinishShift,
+            ),
+            (Conversion::SealedComplete, Shift::Uniform, Step::Hold),
+            (
+                Conversion::SealedComplete,
+                Shift::PartialRefresh,
+                Step::FinishShift,
+            ),
+            (
+                Conversion::SealedComplete,
+                Shift::PartialRefresh,
+                Step::Hold,
+            ),
+            (Conversion::Conflict, Shift::Exact, Step::Hold),
+            (Conversion::Compatible, Shift::Unsupported, Step::Hold),
+        ];
+        for &(conv, sh, st) in required_mig_branches {
             assert!(
-                self.l_mig_steps[step_ord(st)] > 0,
-                "L.migration missing branch {st:?}"
+                self.l_mig_branches
+                    .contains(&(conversion_ord(conv), shift_ord(sh), step_ord(st))),
+                "L.migration missing decision branch ({conv:?}, {sh:?}, {st:?})"
+            );
+        }
+
+        let required_adv_branches: &[AdvanceBranchKey] = &[
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Initialize,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Publish,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Bind,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::MarkEstablished,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Ready,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Needed,
+                false,
+                false,
+                false,
+                Step::AwaitDecision,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Needed,
+                false,
+                false,
+                false,
+                Step::AdoptAndRepreview,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::Approved,
+                false,
+                false,
+                false,
+                Step::Convert,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::JournalReady,
+                false,
+                false,
+                false,
+                Step::Resume,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::ConfigCommitted,
+                false,
+                false,
+                false,
+                Step::Resume,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::SealedComplete,
+                false,
+                false,
+                false,
+                Step::FinishShift,
+            ),
+            adv_key(
+                Phase::None,
+                Selection::Target,
+                Conversion::SealedComplete,
+                false,
+                false,
+                false,
+                Step::Ready,
+            ),
+            adv_key(
+                Phase::Prepared,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Quiesce,
+            ),
+            adv_key(
+                Phase::Prepared,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::AdoptAndRepreview,
+            ),
+            adv_key(
+                Phase::Prepared,
+                Selection::Source,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Prepared,
+                Selection::Same,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Prepared,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Hold,
+            ),
+            adv_key(
+                Phase::Quiescing,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Quiesce,
+            ),
+            adv_key(
+                Phase::Quiescing,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                true,
+                false,
+                Step::Pause,
+            ),
+            adv_key(
+                Phase::Quiescing,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::Quiescing,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                true,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::Quiescing,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::AdoptAndRepreview,
+            ),
+            adv_key(
+                Phase::Quiescing,
+                Selection::Source,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Quiescing,
+                Selection::Same,
+                Conversion::Compatible,
+                true,
+                true,
+                false,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Source,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::AdoptAndRepreview,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Source,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::MarkReady,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::AdoptAndRepreview,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearTarget,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::AdoptAndRepreview,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Same,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Needed,
+                false,
+                false,
+                false,
+                Step::AwaitDecision,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Needed,
+                true,
+                false,
+                false,
+                Step::AwaitDecision,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Needed,
+                true,
+                false,
+                true,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Decision,
+                true,
+                false,
+                true,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Decision,
+                true,
+                false,
+                false,
+                Step::AwaitDecision,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Approved,
+                false,
+                false,
+                false,
+                Step::Convert,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Approved,
+                true,
+                false,
+                false,
+                Step::Convert,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::Approved,
+                true,
+                false,
+                true,
+                Step::ClearSource,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::JournalReady,
+                false,
+                false,
+                false,
+                Step::Resume,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::JournalReady,
+                true,
+                false,
+                false,
+                Step::Resume,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::ConfigCommitted,
+                false,
+                false,
+                false,
+                Step::Resume,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::ConfigCommitted,
+                true,
+                false,
+                false,
+                Step::Resume,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::SealedComplete,
+                false,
+                false,
+                false,
+                Step::FinishShift,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::SealedComplete,
+                false,
+                false,
+                false,
+                Step::MarkReady,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::SealedComplete,
+                false,
+                false,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::SealedComplete,
+                true,
+                false,
+                false,
+                Step::FinishShift,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::SealedComplete,
+                true,
+                false,
+                false,
+                Step::ClearTarget,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Target,
+                Conversion::SealedComplete,
+                true,
+                false,
+                false,
+                Step::Switch,
+            ),
+            adv_key(
+                Phase::RuntimeReady,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Restore,
+            ),
+            adv_key(
+                Phase::RuntimeReady,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::VerifyComplete,
+            ),
+            adv_key(
+                Phase::RuntimeReady,
+                Selection::Target,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearTarget,
+            ),
+            adv_key(
+                Phase::Restoring,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Restore,
+            ),
+            adv_key(
+                Phase::Restoring,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::VerifyComplete,
+            ),
+            adv_key(
+                Phase::Restoring,
+                Selection::Target,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearTarget,
+            ),
+            adv_key(
+                Phase::Complete,
+                Selection::Target,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::ClearComplete,
+            ),
+            adv_key(
+                Phase::Complete,
+                Selection::Target,
+                Conversion::Compatible,
+                true,
+                false,
+                false,
+                Step::ClearTarget,
+            ),
+            adv_key(
+                Phase::Converting,
+                Selection::Foreign,
+                Conversion::Compatible,
+                false,
+                false,
+                false,
+                Step::Hold,
+            ),
+        ];
+        for key in required_adv_branches {
+            assert!(
+                self.l_adv_branches.contains(key),
+                "L.advance missing decision branch key {key:?}"
             );
         }
 
@@ -511,6 +1231,7 @@ impl BranchCoverage {
                 "L.advance missing Step ordinal {ord}"
             );
         }
+        assert!(self.l_adv_pairwise_flips >= 5_000);
     }
 
     fn total(&self) -> usize {
@@ -525,12 +1246,8 @@ impl BranchCoverage {
             + self.debit_some
             + self.debit_none_eq
             + self.debit_none_gt
-            + self.l_cancel_true
-            + self.l_cancel_false
-            + self.l_startup_none_true
-            + self.l_startup_none_false
-            + self.l_startup_rec_true
-            + self.l_startup_rec_false
+            + self.l_cancel_count
+            + self.l_startup_count
             + init_sum
             + mig_sum
             + adv_sum
@@ -643,7 +1360,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                     lc_seq += 1;
                     let id = format!("l.cancel.e.{lc_seq}");
                     let res = cancel(old, command, lease, nonce);
-                    cov.record_l_cancel(res);
+                    cov.record_l_cancel(old, command, lease, nonce, res);
                     let req = json!([
                         1,
                         id,
@@ -658,6 +1375,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     }
 
     let mut ls_seq = 0usize;
+    let startup_bits: [usize; 6] = [2, 3, 4, 8, 9, 10];
     for phase in all_phases() {
         for selected in all_selections() {
             let s = State {
@@ -674,7 +1392,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                 json!([1, id, "L.startup", [encode_state(s), encode_evidence(&e)]]).to_string();
             push(id, req, json!(res));
 
-            for bit in [2usize, 3, 4, 8, 9, 10] {
+            for &bit in &startup_bits {
                 let ef = flip_evidence_bit(e, bit);
                 ls_seq += 1;
                 let fid = format!("l.startup.f.{ls_seq}");
@@ -683,6 +1401,20 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                 let freq = json!([1, fid, "L.startup", [encode_state(s), encode_evidence(&ef)]])
                     .to_string();
                 push(fid, freq, json!(fres));
+            }
+            for i in 0..startup_bits.len() {
+                for j in (i + 1)..startup_bits.len() {
+                    let ef =
+                        flip_evidence_bit(flip_evidence_bit(e, startup_bits[i]), startup_bits[j]);
+                    ls_seq += 1;
+                    let pid = format!("l.startup.p.{ls_seq}");
+                    let pres = startup(s, &ef);
+                    cov.record_l_startup(s, pres);
+                    let preq =
+                        json!([1, pid, "L.startup", [encode_state(s), encode_evidence(&ef)]])
+                            .to_string();
+                    push(pid, preq, json!(pres));
+                }
             }
         }
     }
@@ -697,7 +1429,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         li_seq += 1;
         let id = format!("l.init.w.{li_seq}");
         let res = initialize(s, &e);
-        cov.record_l_init(res);
+        cov.record_l_init(s, res);
         let req = json!([
             1,
             id,
@@ -712,7 +1444,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             li_seq += 1;
             let fid = format!("l.init.f.{li_seq}");
             let fres = initialize(s, &ef);
-            cov.record_l_init(fres);
+            cov.record_l_init(s, fres);
             let freq = json!([
                 1,
                 fid,
@@ -722,9 +1454,29 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             .to_string();
             push(fid, freq, encode_step(fres));
         }
+        let init_guard_bits: [usize; 7] = [4, 6, 13, 14, 17, 18, 19];
+        for i in 0..init_guard_bits.len() {
+            for j in (i + 1)..init_guard_bits.len() {
+                let ef =
+                    flip_evidence_bit(flip_evidence_bit(e, init_guard_bits[i]), init_guard_bits[j]);
+                li_seq += 1;
+                let pid = format!("l.init.p.{li_seq}");
+                let pres = initialize(s, &ef);
+                cov.record_l_init(s, pres);
+                let preq = json!([
+                    1,
+                    pid,
+                    "L.initialize",
+                    [encode_state(s), encode_evidence(&ef)]
+                ])
+                .to_string();
+                push(pid, preq, encode_step(pres));
+            }
+        }
     }
 
     let mut lm_seq = 0usize;
+    let mig_bits: [usize; 7] = [4, 5, 6, 13, 14, 15, 16];
     for conversion in all_conversions() {
         for shift in all_shifts() {
             let s = State {
@@ -736,17 +1488,17 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             lm_seq += 1;
             let id = format!("l.mig.w.{lm_seq}");
             let res = migration(s, &e);
-            cov.record_l_mig(res);
+            cov.record_l_mig(s, res);
             let req =
                 json!([1, id, "L.migration", [encode_state(s), encode_evidence(&e)]]).to_string();
             push(id, req, encode_step(res));
 
-            for bit in [4usize, 5, 6, 13, 14, 15, 16] {
+            for &bit in &mig_bits {
                 let ef = flip_evidence_bit(e, bit);
                 lm_seq += 1;
                 let fid = format!("l.mig.f.{lm_seq}");
                 let fres = migration(s, &ef);
-                cov.record_l_mig(fres);
+                cov.record_l_mig(s, fres);
                 let freq = json!([
                     1,
                     fid,
@@ -755,6 +1507,23 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                 ])
                 .to_string();
                 push(fid, freq, encode_step(fres));
+            }
+            for i in 0..mig_bits.len() {
+                for j in (i + 1)..mig_bits.len() {
+                    let ef = flip_evidence_bit(flip_evidence_bit(e, mig_bits[i]), mig_bits[j]);
+                    lm_seq += 1;
+                    let pid = format!("l.mig.p.{lm_seq}");
+                    let pres = migration(s, &ef);
+                    cov.record_l_mig(s, pres);
+                    let preq = json!([
+                        1,
+                        pid,
+                        "L.migration",
+                        [encode_state(s), encode_evidence(&ef)]
+                    ])
+                    .to_string();
+                    push(pid, preq, encode_step(pres));
+                }
             }
         }
     }
@@ -824,11 +1593,61 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         ),
         (
             State {
+                phase: Phase::None,
+                init: Init::Established,
+                conversion: Conversion::Approved,
+                shift: Shift::Exact,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::None,
+                init: Init::Established,
+                conversion: Conversion::ConfigCommitted,
+                shift: Shift::Exact,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::None,
+                init: Init::Established,
+                conversion: Conversion::SealedComplete,
+                shift: Shift::PartialRefresh,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
                 phase: Phase::Prepared,
                 selected: Selection::Source,
                 ..base_state()
             },
             base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Prepared,
+                selected: Selection::Source,
+                shift: Shift::Uniform,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Quiescing,
+                selected: Selection::Source,
+                ..base_state()
+            },
+            Evidence {
+                stopped: false,
+                ..base_evidence()
+            },
         ),
         (
             State {
@@ -853,6 +1672,98 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         ),
         (
             State {
+                phase: Phase::Quiescing,
+                selected: Selection::Source,
+                shift: Shift::Uniform,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Source,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Source,
+                shift: Shift::Uniform,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::Compatible,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::Compatible,
+                ..base_state()
+            },
+            Evidence {
+                loaded: false,
+                ..base_evidence()
+            },
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::Compatible,
+                cancelled: true,
+                ..base_state()
+            },
+            Evidence {
+                loaded: false,
+                ..base_evidence()
+            },
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::Compatible,
+                shift: Shift::Uniform,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::Compatible,
+                shift: Shift::Uniform,
+                cancelled: true,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::Needed,
+                cancelled: true,
+                decision: true,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
                 phase: Phase::Converting,
                 selected: Selection::Target,
                 conversion: Conversion::Approved,
@@ -864,7 +1775,31 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             State {
                 phase: Phase::Converting,
                 selected: Selection::Target,
+                conversion: Conversion::Approved,
+                cancelled: true,
+                decision: true,
+                ..base_state()
+            },
+            Evidence {
+                approved: false,
+                ..base_evidence()
+            },
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
                 conversion: Conversion::JournalReady,
+                ..base_state()
+            },
+            base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::ConfigCommitted,
+                cancelled: true,
                 ..base_state()
             },
             base_evidence(),
@@ -883,10 +1818,37 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             State {
                 phase: Phase::Converting,
                 selected: Selection::Target,
-                conversion: Conversion::Compatible,
+                conversion: Conversion::SealedComplete,
+                shift: Shift::PartialRefresh,
+                cancelled: true,
                 ..base_state()
             },
             base_evidence(),
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::SealedComplete,
+                ..base_state()
+            },
+            Evidence {
+                loaded: false,
+                ..base_evidence()
+            },
+        ),
+        (
+            State {
+                phase: Phase::Converting,
+                selected: Selection::Target,
+                conversion: Conversion::SealedComplete,
+                cancelled: true,
+                ..base_state()
+            },
+            Evidence {
+                loaded: false,
+                ..base_evidence()
+            },
         ),
         (
             State {
@@ -906,6 +1868,25 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                 active_intent_current: false,
                 ..base_evidence()
             },
+        ),
+        (
+            State {
+                phase: Phase::Restoring,
+                selected: Selection::Target,
+                ..base_state()
+            },
+            Evidence {
+                ready: false,
+                ..base_evidence()
+            },
+        ),
+        (
+            State {
+                phase: Phase::Restoring,
+                selected: Selection::Target,
+                ..base_state()
+            },
+            base_evidence(),
         ),
         (
             State {
@@ -949,7 +1930,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         la_seq += 1;
         let id = format!("l.adv.w.{la_seq}");
         let res = advance(s, &e);
-        cov.record_l_adv(res);
+        cov.record_l_adv(s, res);
         let req = json!([1, id, "L.advance", [encode_state(s), encode_evidence(&e)]]).to_string();
         push(id, req, encode_step(res));
 
@@ -958,10 +1939,24 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             la_seq += 1;
             let fid = format!("l.adv.f.{la_seq}");
             let fres = advance(s, &ef);
-            cov.record_l_adv(fres);
+            cov.record_l_adv(s, fres);
             let freq =
                 json!([1, fid, "L.advance", [encode_state(s), encode_evidence(&ef)]]).to_string();
             push(fid, freq, encode_step(fres));
+        }
+
+        for b1 in 0..21usize {
+            for b2 in (b1 + 1)..21usize {
+                let ef = flip_evidence_bit(flip_evidence_bit(e, b1), b2);
+                la_seq += 1;
+                let pid = format!("l.adv.pair.{la_seq}");
+                let pres = advance(s, &ef);
+                cov.record_l_adv(s, pres);
+                cov.l_adv_pairwise_flips += 1;
+                let preq = json!([1, pid, "L.advance", [encode_state(s), encode_evidence(&ef)]])
+                    .to_string();
+                push(pid, preq, encode_step(pres));
+            }
         }
     }
 
@@ -969,21 +1964,82 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         for selected in all_selections() {
             for conversion in all_conversions() {
                 for cancelled in [false, true] {
-                    let s = State {
-                        phase,
-                        selected,
-                        conversion,
-                        cancelled,
-                        ..base_state()
-                    };
-                    let e = base_evidence();
-                    la_seq += 1;
-                    let id = format!("l.adv.p.{la_seq}");
-                    let res = advance(s, &e);
-                    cov.record_l_adv(res);
-                    let req = json!([1, id, "L.advance", [encode_state(s), encode_evidence(&e)]])
-                        .to_string();
-                    push(id, req, encode_step(res));
+                    for pause_pending in [false, true] {
+                        for decision in [false, true] {
+                            let s = State {
+                                phase,
+                                selected,
+                                conversion,
+                                cancelled,
+                                pause_pending,
+                                decision,
+                                ..base_state()
+                            };
+                            let e = base_evidence();
+                            la_seq += 1;
+                            let id = format!("l.adv.p.{la_seq}");
+                            let res = advance(s, &e);
+                            cov.record_l_adv(s, res);
+                            let req =
+                                json!([1, id, "L.advance", [encode_state(s), encode_evidence(&e)]])
+                                    .to_string();
+                            push(id, req, encode_step(res));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let focused_evidences: [Evidence; 3] = [
+        Evidence {
+            owned_pause: false,
+            ..base_evidence()
+        },
+        Evidence {
+            loaded: false,
+            ..base_evidence()
+        },
+        Evidence {
+            definitions: false,
+            ..base_evidence()
+        },
+    ];
+    for e in focused_evidences {
+        for phase in [Phase::Quiescing, Phase::Converting] {
+            for selected in all_selections() {
+                for conversion in [
+                    Conversion::Compatible,
+                    Conversion::ConfigCommitted,
+                    Conversion::SealedComplete,
+                ] {
+                    for cancelled in [false, true] {
+                        for pause_pending in [false, true] {
+                            for decision in [false, true] {
+                                let s = State {
+                                    phase,
+                                    selected,
+                                    conversion,
+                                    cancelled,
+                                    pause_pending,
+                                    decision,
+                                    ..base_state()
+                                };
+                                la_seq += 1;
+                                let id = format!("l.adv.q.{la_seq}");
+                                let res = advance(s, &e);
+                                cov.record_l_adv(s, res);
+                                let req = json!([
+                                    1,
+                                    id,
+                                    "L.advance",
+                                    [encode_state(s), encode_evidence(&e)]
+                                ])
+                                .to_string();
+                                push(id, req, encode_step(res));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1002,7 +2058,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
 
         let iid = format!("l.init.r.{i}");
         let ires = initialize(s, &e);
-        cov.record_l_init(ires);
+        cov.record_l_init(s, ires);
         let ireq = json!([
             1,
             iid,
@@ -1014,7 +2070,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
 
         let mid = format!("l.mig.r.{i}");
         let mres = migration(s, &e);
-        cov.record_l_mig(mres);
+        cov.record_l_mig(s, mres);
         let mreq = json!([
             1,
             mid,
@@ -1026,7 +2082,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
 
         let aid = format!("l.adv.r.{i}");
         let ares = advance(s, &e);
-        cov.record_l_adv(ares);
+        cov.record_l_adv(s, ares);
         let areq = json!([1, aid, "L.advance", [encode_state(s), encode_evidence(&e)]]).to_string();
         push(aid, areq, encode_step(ares));
     }

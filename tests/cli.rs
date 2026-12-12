@@ -1855,6 +1855,8 @@ fn config_init_refuses_reserved_account_lock_and_release_namespaces() {
         for forbidden in [
             home.join(".agmi-account-locks").join("test.admission"),
             home.join(".local/share/agmi/releases").join(".stage.42.1"),
+            home.join(".local/bin").join(".agmi-link.1.1"),
+            home.join(".config/systemd/user").join(".agmi-link.1.1"),
         ] {
             let output = binary()
                 .arg("--config")
@@ -1866,5 +1868,60 @@ fn config_init_refuses_reserved_account_lock_and_release_namespaces() {
             let err: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
             assert_eq!(err["error"]["code"], "admin_unsafe_target");
         }
+    }
+}
+
+#[test]
+fn reserved_namespace_rejected_by_config_apply_and_identity_create() {
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut config = agmi::config::Config::default();
+        config.state_dir = dir.path().join("state");
+        fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+        let rev = agmi::admin::file_revision(&cfg_path).unwrap();
+        let admission = home.join(".agmi-account-locks").join("test.admission");
+        let patch = serde_json::to_vec(&serde_json::json!({
+            "network": { "credential_file": admission }
+        }))
+        .unwrap();
+        let mut child = binary()
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(["--json", "config", "apply", "--expected-revision", &rev])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), &patch).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["code"], "admin_unsafe_target");
+
+        let new_dir = home
+            .join(".agmi-account-locks")
+            .join(format!("new-reg-{}", std::process::id()));
+        let reg_cfg = new_dir.join("config.toml");
+        let output = binary()
+            .arg("--config")
+            .arg(&reg_cfg)
+            .args([
+                "--json",
+                "identity",
+                "create",
+                "--label",
+                "fixture",
+                "--confirm",
+                "--retry-rejected",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!new_dir.exists());
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["code"], "registration_unsafe_file");
     }
 }

@@ -10,17 +10,19 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(not(unix))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CAPTURE: usize = MAX_BODY * 5 + 65536;
 const MAX_ATTEMPTS: u32 = 10000;
+#[cfg(not(unix))]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 const RISK: &str = "Remote creation can succeed before its one-time API key is durable locally. A crash or lost response in that interval can permanently lose access. A retained intent prevents another POST, but cannot recover a lost key. This creates a hosted identity, not a self-custody key.";
 
@@ -139,10 +141,26 @@ impl Paths {
         {
             return Err(conflict());
         }
+        let credential = parent.join("credential");
+        let metadata = parent.join("registration.json");
+        let network = parent.join("network.toml");
+        let default_state = crate::config::default_state_dir_for_config(&config);
+        for candidate in [
+            config.as_path(),
+            parent.as_path(),
+            credential.as_path(),
+            metadata.as_path(),
+            network.as_path(),
+            default_state.as_path(),
+        ] {
+            if crate::fs_util::is_reserved_system_namespace(candidate) {
+                return Err(unsafe_file());
+            }
+        }
         Ok(Self {
-            credential: parent.join("credential"),
-            metadata: parent.join("registration.json"),
-            network: parent.join("network.toml"),
+            credential,
+            metadata,
+            network,
             config,
             parent,
         })
@@ -252,23 +270,79 @@ fn create_parent(path: &Path) -> Result<()> {
     sync_directory(path)?;
     sync_directory(parent)
 }
-/// Direct create-only files intentionally retain partial writes as a fence.
+#[cfg(unix)]
+fn open_pinned_parent(path: &Path) -> Result<(File, std::ffi::OsString)> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    if crate::fs_util::is_reserved_system_namespace(path) {
+        return Err(unsafe_file());
+    }
+    let parent = path.parent().ok_or_else(unsafe_file)?;
+    let file_name = path.file_name().ok_or_else(unsafe_file)?.to_os_string();
+    let parent_c = CString::new(parent.as_os_str().as_bytes()).map_err(|_| unsafe_file())?;
+    let dir_fd = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(io_error());
+    }
+    let dir_file = unsafe { File::from_raw_fd(dir_fd) };
+    if crate::fs_util::dir_fd_is_reserved_system_namespace(dir_file.as_raw_fd(), &file_name) {
+        return Err(unsafe_file());
+    }
+    Ok((dir_file, file_name))
+}
+
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    if crate::fs_util::is_reserved_system_namespace(path) {
+        return Err(unsafe_file());
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let (dir_file, file_name) = open_pinned_parent(path)?;
+        let name_c = CString::new(file_name.as_bytes()).map_err(|_| unsafe_file())?;
+        let fd = unsafe {
+            libc::openat(
+                dir_file.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io_error());
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|_| io_error())?;
+        regular(&meta)?;
+        if crate::fs_util::opened_fd_is_reserved_system_namespace(&meta) {
+            return Err(unsafe_file());
+        }
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| io_error())?;
+        dir_file.sync_all().map_err(|_| io_error())
     }
-    let mut file = options.open(path).map_err(|_| io_error())?;
-    regular(&file.metadata().map_err(|_| io_error())?)?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| io_error())?;
-    sync_directory(path.parent().ok_or_else(unsafe_file)?)
+    #[cfg(not(unix))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = options.open(path).map_err(|_| io_error())?;
+        regular(&file.metadata().map_err(|_| io_error())?)?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| io_error())?;
+        sync_directory(path.parent().ok_or_else(unsafe_file)?)
+    }
 }
 fn sync_private(path: &Path) -> Result<()> {
     let mut options = OpenOptions::new();
@@ -283,77 +357,67 @@ fn sync_private(path: &Path) -> Result<()> {
     file.sync_all().map_err(|_| io_error())?;
     sync_directory(path.parent().ok_or_else(unsafe_file)?)
 }
+
+#[cfg(not(unix))]
 struct Temporary(PathBuf);
+#[cfg(not(unix))]
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
 
-/// Unlike intent/capture fences, derived files must become visible only when complete.
 fn publish_derived(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(unsafe_file)?;
-    let (temporary, mut file) = loop {
-        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let name = parent.join(format!(
-            ".agmi-registration-{}-{serial}.tmp",
-            std::process::id()
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        }
-        match options.open(&name) {
-            Ok(file) => break (Temporary(name), file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(io_error()),
-        }
-    };
-    regular(&file.metadata().map_err(|_| io_error())?)?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| io_error())?;
-    rename_no_replace(&temporary.0, path)?;
-    sync_directory(parent)
-}
-
-fn rename_no_replace(source: &Path, destination: &Path) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::fs_util::is_reserved_system_namespace(path) {
+        return Err(unsafe_file());
+    }
+    #[cfg(unix)]
     {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let source = CString::new(source.as_os_str().as_bytes()).map_err(|_| unsafe_file())?;
-        let destination =
-            CString::new(destination.as_os_str().as_bytes()).map_err(|_| unsafe_file())?;
-        #[cfg(target_os = "linux")]
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                destination.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let result =
-            unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
-        if result == 0 {
-            return Ok(());
-        }
-        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
-            return Err(conflict());
+        let (dir_file, file_name) = open_pinned_parent(path)?;
+        match crate::fs_util::atomic_write_new_in_dir(
+            &dir_file,
+            &file_name,
+            bytes,
+            "agmi-registration",
+        ) {
+            Ok(_) => Ok(()),
+            Err(crate::fs_util::AtomicWriteNewError::NotCreated(err))
+                if err.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                Err(conflict())
+            }
+            Err(crate::fs_util::AtomicWriteNewError::NotCreated(err))
+                if err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                Err(unsafe_file())
+            }
+            Err(_) => Err(io_error()),
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = (source, destination);
-    // Never fall back to overwrite or link/unlink (a crash could retain two links).
-    Err(io_error())
+    #[cfg(not(unix))]
+    {
+        let parent = path.parent().ok_or_else(unsafe_file)?;
+        let (temporary, mut file) = loop {
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let name = parent.join(format!(
+                ".agmi-registration-{}-{serial}.tmp",
+                std::process::id()
+            ));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            match options.open(&name) {
+                Ok(file) => break (Temporary(name), file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(io_error()),
+            }
+        };
+        regular(&file.metadata().map_err(|_| io_error())?)?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| io_error())?;
+        let _ = (temporary, parent);
+        Err(io_error())
+    }
 }
 fn publish_matching(path: &Path, bytes: &[u8]) -> Result<()> {
     match read_private(path, MAX_CAPTURE)? {
@@ -820,6 +884,7 @@ fn summary(
     saved: &Saved,
     outcome: Outcome,
     publish_identity: bool,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     match outcome {
         Outcome::Unknown => Ok(
@@ -892,6 +957,9 @@ fn summary(
                 }
             }
             if publish_identity {
+                if let Some(g) = guard.as_mut() {
+                    g.cancel_before_effect()?;
+                }
                 publish_matching(&paths.credential, key.as_bytes())?;
                 publish_matching(&paths.metadata, &metadata_bytes)?;
                 publish_matching(&paths.network, &network_bytes)?;
@@ -929,7 +997,7 @@ fn status_inner(config_path: &Path) -> Result<Value> {
     let paths = Paths::new(config_path)?;
     let saved = last_attempt(&paths)?;
     if let Some(saved) = saved.as_ref() {
-        return summary(&paths, saved, classify(saved), false);
+        return summary(&paths, saved, classify(saved), false, None);
     }
     if !parent_exists(&paths)? {
         return Ok(json!({"stage":"clean","created":false,"credential_saved":false}));
@@ -946,11 +1014,23 @@ fn status_inner(config_path: &Path) -> Result<Value> {
     Ok(json!({"stage":"clean","created":false,"credential_saved":false}))
 }
 
-/// Resume only retained local publication; never request a challenge or registration.
 pub fn resume(config_path: &Path, confirm: bool) -> Result<Value> {
-    resume_inner(config_path, confirm).map_err(sanitize)
+    resume_with_guard(config_path, confirm, None)
 }
-fn resume_inner(config_path: &Path, confirm: bool) -> Result<Value> {
+
+pub fn resume_with_guard(
+    config_path: &Path,
+    confirm: bool,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    resume_inner(config_path, confirm, guard).map_err(sanitize)
+}
+
+fn resume_inner(
+    config_path: &Path,
+    confirm: bool,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     if !confirm {
         let status = status_inner(config_path)?;
         if status["current_credential_matches_registration"] == false {
@@ -977,22 +1057,33 @@ fn resume_inner(config_path: &Path, confirm: bool) -> Result<Value> {
         outcome @ Outcome::Created { .. } => {
             sync_private(&paths.intent(saved.intent.attempt))?;
             sync_private(&paths.capture(saved.intent.attempt))?;
-            summary(&paths, &saved, outcome, true)
+            summary(&paths, &saved, outcome, true, guard)
         }
         Outcome::Unknown => Err(unknown()),
-        outcome @ Outcome::Rejected { .. } => summary(&paths, &saved, outcome, false),
+        outcome @ Outcome::Rejected { .. } => summary(&paths, &saved, outcome, false, None),
     }
 }
 
 pub async fn create(config_path: &Path, options: CreateOptions, confirmed: bool) -> Result<Value> {
-    create_inner(config_path, &options, confirmed)
+    create_with_guard(config_path, options, confirmed, None).await
+}
+
+pub async fn create_with_guard(
+    config_path: &Path,
+    options: CreateOptions,
+    confirmed: bool,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    create_inner(config_path, &options, confirmed, guard)
         .await
         .map_err(sanitize)
 }
+
 async fn create_inner(
     config_path: &Path,
     options: &CreateOptions,
     confirmed: bool,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     let paths = Paths::new(config_path)?;
     let retained = last_attempt(&paths)?;
@@ -1001,7 +1092,6 @@ async fn create_inner(
         |saved| saved.intent.binding.state_dir.clone(),
     );
     let mut binding = binding(&paths, options, state_dir)?;
-    // Route validation and client construction happen before any durable intent.
     let origin = validate_origin_with_trust(&binding.base_url, &binding.trusted_origins)
         .map_err(|_| conflict())?;
     let challenge_url = binding
@@ -1018,12 +1108,18 @@ async fn create_inner(
         );
     }
     if !parent_exists(&paths)? {
+        if options.retry_rejected {
+            return Err(error(
+                "registration_retry_unavailable",
+                "Explicit retry requires a retained definitive rejection; no registration was sent.",
+                json!({}),
+            ));
+        }
         create_parent(&paths.parent)?;
     }
     parent_exists(&paths)?;
     let _guard = admin::lock_config_directory(&paths.config).map_err(|_| io_error())?;
     let saved = last_attempt(&paths)?;
-    // Reobserve under the config lease: another creator may have bound a sequence.
     if let Some(last) = saved.as_ref() {
         binding.state_dir = last.intent.binding.state_dir.clone();
     }
@@ -1035,14 +1131,14 @@ async fn create_inner(
             outcome @ Outcome::Created { .. } => {
                 sync_private(&paths.intent(last.intent.attempt))?;
                 sync_private(&paths.capture(last.intent.attempt))?;
-                return summary(&paths, last, outcome, true);
+                return summary(&paths, last, outcome, true, guard);
             }
             Outcome::Unknown => return Err(unknown()),
             outcome @ Outcome::Rejected {
                 retry_not_before, ..
             } => {
                 if !options.retry_rejected {
-                    return summary(&paths, last, outcome, false);
+                    return summary(&paths, last, outcome, false, None);
                 }
                 if now()? < retry_not_before {
                     return Err(error(
@@ -1136,6 +1232,9 @@ async fn create_inner(
             json!({}),
         ));
     }
+    if let Some(g) = guard.as_mut() {
+        g.cancel_before_effect()?;
+    }
     publish(&paths.intent(next_attempt), &bytes)?;
     // Even expiry/cancellation here leaves the irreversible conservative fence.
     if now()? >= intent.expires_ts {
@@ -1171,7 +1270,7 @@ async fn create_inner(
     if matches!(&outcome, Outcome::Unknown) {
         return Err(unknown());
     }
-    summary(&paths, &saved, outcome, true)
+    summary(&paths, &saved, outcome, true, None)
 }
 
 #[cfg(test)]
@@ -1380,11 +1479,11 @@ mod tests {
         write_saved(&paths, &saved);
         let loaded = last_attempt(&paths).unwrap().unwrap();
         assert_eq!(
-            summary(&paths, &loaded, classify(&loaded), false).unwrap()["stage"],
+            summary(&paths, &loaded, classify(&loaded), false, None).unwrap()["stage"],
             "response_captured"
         );
         assert!(!paths.credential.exists());
-        let output = summary(&paths, &loaded, classify(&loaded), true).unwrap();
+        let output = summary(&paths, &loaded, classify(&loaded), true, None).unwrap();
         assert_eq!(output["stage"], "created");
         assert!(!output.to_string().contains("pk_registration_fixture"));
         assert_eq!(
@@ -1392,7 +1491,7 @@ mod tests {
             b"pk_registration_fixture"
         );
         assert_eq!(
-            summary(&paths, &loaded, classify(&loaded), true).unwrap(),
+            summary(&paths, &loaded, classify(&loaded), true, None).unwrap(),
             output
         );
         fs::write(paths.capture(1), b"{\"partial\":").unwrap();

@@ -227,11 +227,36 @@ impl DirectoryLock {
             Self::acquire_shared(target, false).map(Some)
         }
     }
-    fn persist_file(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+    fn check_not_reserved(&self, target: &Path) -> Result<()> {
         let target = absolute_target(target)?;
         if target.parent() != Some(self.path.as_path()) {
             return Err(unsafe_file());
         }
+        if crate::fs_util::is_reserved_system_namespace(&target) {
+            return Err(error(
+                "admin_unsafe_target",
+                "Administration cannot target reserved account-lock or managed release namespaces.",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let file_name = target.file_name().ok_or_else(unsafe_file)?;
+            if crate::fs_util::dir_fd_is_reserved_system_namespace(
+                self._file.as_raw_fd(),
+                file_name,
+            ) {
+                return Err(error(
+                    "admin_unsafe_target",
+                    "Administration cannot target reserved account-lock or managed release namespaces.",
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn persist_file(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+        self.check_not_reserved(target)?;
+        let target = absolute_target(target)?;
         #[cfg(unix)]
         {
             let file_name = target.file_name().ok_or_else(unsafe_file)?;
@@ -245,8 +270,6 @@ impl DirectoryLock {
     }
 }
 
-/// Hold across the initial configuration read and durable account binding.
-/// Acquire before account admission guards; never acquire during guarded reload.
 pub struct ConfigDirectoryGuard {
     _lock: DirectoryLock,
 }
@@ -259,6 +282,9 @@ impl ConfigDirectoryGuard {
     }
     pub(crate) fn matches_parent(&self, target: &Path) -> bool {
         absolute_target(target).is_ok_and(|abs| abs.parent() == Some(self._lock.path.as_path()))
+    }
+    pub(crate) fn check_not_reserved(&self, target: &Path) -> Result<()> {
+        self._lock.check_not_reserved(target)
     }
     pub(crate) fn persist_file(&self, target: &Path, bytes: &[u8]) -> Result<()> {
         self._lock.persist_file(target, bytes)
@@ -472,6 +498,26 @@ fn guidance_target(config_path: &Path, config: &Config, target: &Path) -> Result
 pub(crate) fn validate_complete(path: &Path, config: &mut Config) -> Result<()> {
     config.validate().map_err(|_| invalid())?;
     let path = absolute_target(path)?;
+    if crate::fs_util::is_reserved_system_namespace(&path) {
+        return Err(error(
+            "admin_unsafe_target",
+            "Configuration cannot target reserved account-lock or managed release namespaces.",
+        ));
+    }
+    if !config.network.credential_file.as_os_str().is_empty()
+        && crate::fs_util::is_reserved_system_namespace(&config.network.credential_file)
+    {
+        return Err(error(
+            "admin_unsafe_target",
+            "Credential file cannot target reserved account-lock or managed release namespaces.",
+        ));
+    }
+    if crate::fs_util::is_reserved_system_namespace(&config.state_dir) {
+        return Err(error(
+            "admin_unsafe_target",
+            "State directory cannot target reserved account-lock or managed release namespaces.",
+        ));
+    }
     let load = |target: &Option<PathBuf>, core: bool| -> Result<std::sync::Arc<str>> {
         if let Some(target) = target {
             let target = guidance_target(&path, config, target)?;
@@ -900,14 +946,8 @@ pub fn apply_with_guard(
     let _identity = identity_guard(&old, &candidate, dry_run)?;
     mutation_fence(&old)?;
     mutation_fence(&candidate)?;
-    if dry_run {
-        let _ = crate::decision::lifecycle::cancel(
-            false,
-            crate::decision::lifecycle::Mutation::Inspect,
-            guard.is_some(),
-            true,
-        );
-    } else {
+    if !dry_run {
+        lock.check_not_reserved(&path)?;
         if let Some(g) = guard.as_mut() {
             g.cancel_before_effect()?;
         }
@@ -1041,6 +1081,14 @@ pub fn guidance_set_with_guard(
     let _identity = identity_guard(&config, &config, dry_run)?;
     mutation_fence(&config)?;
     config.validate().map_err(|_| invalid())?;
+    if !config.network.credential_file.as_os_str().is_empty()
+        && crate::fs_util::is_reserved_system_namespace(&config.network.credential_file)
+    {
+        return Err(error(
+            "admin_unsafe_target",
+            "Credential file cannot target reserved account-lock or managed release namespaces.",
+        ));
+    }
     let (target, configured) = selected_target(&path, &config, kind, layer)?;
     let _guidance_lock = lock.additional(&target)?;
     let old = read_optional_guidance(&path, &config, &target, true)?;
@@ -1067,18 +1115,15 @@ pub fn guidance_set_with_guard(
             .map_err(|_| invalid())?;
         Some(next)
     };
-    if dry_run {
-        let _ = crate::decision::lifecycle::cancel(
-            false,
-            crate::decision::lifecycle::Mutation::Rejected,
-            guard.is_some(),
-            false,
-        );
-    } else {
+    if !dry_run {
+        let target_dir = _guidance_lock.as_ref().unwrap_or(&lock);
+        target_dir.check_not_reserved(&target)?;
+        if next_config.is_some() {
+            lock.check_not_reserved(&path)?;
+        }
         if let Some(g) = guard.as_mut() {
             g.cancel_before_effect()?;
         }
-        let target_dir = _guidance_lock.as_ref().unwrap_or(&lock);
         #[cfg(unix)]
         {
             let target_name = target.file_name().ok_or_else(unsafe_file)?;
@@ -1526,7 +1571,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(error_code(&err), Some("admin_unsafe_target"));
 
-        // Setting answer_loop = null cleanly disables and removes the table.
         apply(
             &path,
             &rev2,
@@ -1536,5 +1580,30 @@ mod tests {
         .unwrap();
         let disabled = Config::load(&path).unwrap();
         assert!(disabled.effective_answer_loop().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_rejects_reserved_admission_credential_target() {
+        let Ok(home) = crate::store::account_home() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let rev = file_revision(&path).unwrap();
+        let forbidden = home.join(".agmi-account-locks").join("deadbeef.admission");
+        let patch = serde_json::to_vec(&json!({
+            "network": {
+                "credential_file": forbidden
+            }
+        }))
+        .unwrap();
+        let err = apply(&path, &rev, &patch, false).unwrap_err();
+        assert_eq!(error_code(&err), Some("admin_unsafe_target"));
     }
 }

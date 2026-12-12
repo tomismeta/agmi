@@ -194,11 +194,8 @@ impl OwnedPath {
             armed: true,
         })
     }
-    fn track_child(&mut self, child: PathBuf) -> Result<()> {
-        let metadata = fs::symlink_metadata(&child)?;
-        self.owned_children
-            .push((child, (metadata.dev(), metadata.ino())));
-        Ok(())
+    fn track_child_identity(&mut self, child: PathBuf, identity: (u64, u64)) {
+        self.owned_children.push((child, identity));
     }
     fn directory(parent: &Path, _prefix: &str) -> Result<Self> {
         for _ in 0..1000 {
@@ -872,6 +869,43 @@ impl Installation {
         ensure!(reload_succeeded, "cannot reload restored unit definitions");
         self.verify_autostart_disabled()
     }
+    pub(super) fn canonical_definitions_verified(&self) -> bool {
+        std::iter::once(("agmi", self.bin.join("agmi")))
+            .chain(
+                UNITS
+                    .iter()
+                    .map(|(unit, _, _)| (*unit, self.units.join(unit))),
+            )
+            .all(|(name, dest)| {
+                fs::read_link(&dest).ok().as_deref()
+                    == Some(self.root.join("current").join(name).as_path())
+            })
+            && UNITS
+                .iter()
+                .all(|(unit, _, _)| !exists(&self.units.join(format!("{unit}.d"))).unwrap_or(true))
+    }
+    pub(super) fn cancel_pending_update(&self, expected_nonce: Option<&str>) -> Result<()> {
+        let has_lease = self.lock.as_ref().is_some_and(|lock| !lock.inherited);
+        if !has_lease {
+            return Ok(());
+        }
+        let Some(mut record) = update_state::read(&self.root)? else {
+            return Ok(());
+        };
+        let nonce_ok = expected_nonce.is_none_or(|nonce| record.header.nonce == nonce);
+        ensure!(nonce_ok, "update record nonce changed before cancellation");
+        let next_cancelled = crate::decision::lifecycle::cancel(
+            record.cancelled,
+            crate::decision::lifecycle::Mutation::Validated,
+            has_lease,
+            nonce_ok,
+        );
+        if next_cancelled != record.cancelled {
+            record.cancelled = next_cancelled;
+            update_state::save(&self.root, &record)?;
+        }
+        Ok(())
+    }
     fn loaded(&self, id: &str) -> Result<()> {
         self.loaded_cancellable(id, true)
     }
@@ -1119,8 +1153,7 @@ impl Installation {
             )?;
             let mut staging = OwnedPath::directory(&self.root, ".agmi-owned")?;
             let staged_binary = staging.path.join("agmi");
-            copy_candidate(binary, &staged_binary, expected)?;
-            staging.track_child(staged_binary.clone())?;
+            copy_candidate(binary, &staged_binary, expected, &mut staging)?;
             fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755))?;
             self.space_checks(&staged_binary, units_kib, false)?;
             self.failure = "release_invalid";
@@ -1145,23 +1178,23 @@ impl Installation {
                     "unit template does not match incoming binary"
                 );
                 let unit_path = staging.path.join(name);
-                write_file(
+                write_owned_file(
+                    &mut staging,
                     &unit_path,
                     template.replace("@AGMI_RELEASE_ID@", &id).as_bytes(),
                     0o644,
                 )?;
-                staging.track_child(unit_path)?;
             }
             let manifest_path = staging.path.join("MANIFEST");
-            write_file(
+            write_owned_file(
+                &mut staging,
                 &manifest_path,
                 format!("{embedded}\nrelease_id={id}\nbinary_sha256={expected}\n").as_bytes(),
                 0o600,
             )?;
-            staging.track_child(manifest_path)?;
             let sums_path = staging.path.join("SHA256SUMS");
-            write_file(&sums_path, checksums(&staging.path)?.as_bytes(), 0o600)?;
-            staging.track_child(sums_path)?;
+            let sums = checksums(&staging.path)?;
+            write_owned_file(&mut staging, &sums_path, sums.as_bytes(), 0o600)?;
             validate_release(&staging.path, &id)?;
             regular(&staged_binary)?.sync_all()?;
             sync_directory(&staging.path)?;
@@ -1190,11 +1223,17 @@ impl Installation {
                 continue;
             }
             if backup.is_none() {
-                let directory = OwnedPath::directory(&self.root, "legacy-unversioned")?;
-                write_file(&directory.path.join("INCOMPATIBLE"), b"Inspection only: predates journal schema 2; never activate or restore its journal.\n", 0o600)?;
+                let mut directory = OwnedPath::directory(&self.root, "legacy-unversioned")?;
+                let marker_path = directory.path.join("INCOMPATIBLE");
+                write_owned_file(
+                    &mut directory,
+                    &marker_path,
+                    b"Inspection only: predates journal schema 2; never activate or restore its journal.\n",
+                    0o600,
+                )?;
                 backup = Some(directory);
             }
-            let directory = backup.as_ref().context("missing legacy backup")?;
+            let directory = backup.as_mut().context("missing legacy backup")?;
             let source = regular(&path)?;
             let metadata = source.metadata()?;
             let destination = directory
@@ -1205,7 +1244,9 @@ impl Installation {
                 .write(true)
                 .create_new(true)
                 .mode(metadata.permissions().mode())
-                .open(destination)?;
+                .open(&destination)?;
+            let target_meta = target.metadata()?;
+            directory.track_child_identity(destination, (target_meta.dev(), target_meta.ino()));
             std::io::copy(&mut source, &mut target)?;
             target.set_permissions(metadata.permissions())?;
             target.set_times(
@@ -1387,17 +1428,43 @@ impl Installation {
         Ok(selected)
     }
 
+    #[cfg(test)]
     fn service(&mut self, action: &str, selected: Option<&Path>) -> Result<()> {
+        self.service_with_nonce(action, selected, None)
+    }
+
+    fn service_with_nonce(
+        &mut self,
+        action: &str,
+        selected: Option<&Path>,
+        pending_nonce: Option<&str>,
+    ) -> Result<()> {
         self.phase = "service";
         self.failure = "service_failed";
         match action {
-            "stop" => self.stop_units(true)?,
-            "disable" => self.disable_autostart()?,
+            "stop" => {
+                for (unit, _, _) in UNITS.iter().rev() {
+                    self.property(unit, "LoadState", true)?;
+                }
+                checkpoint()?;
+                self.cancel_pending_update(pending_nonce)?;
+                self.stop_units(true)?;
+            }
+            "disable" => {
+                let _ = self.definition_targets()?;
+                let _ = self.property("agmi.service", "UnitFileState", true)?;
+                let _ = self.property("agmi-health.timer", "UnitFileState", true)?;
+                checkpoint()?;
+                self.cancel_pending_update(pending_nonce)?;
+                self.disable_autostart()?;
+            }
             "start" | "restart" | "enable" => {
                 let id = selected
                     .and_then(Path::to_str)
                     .context("missing service preflight")?;
                 self.loaded(id)?;
+                checkpoint()?;
+                self.cancel_pending_update(pending_nonce)?;
                 if action == "enable" && self.normalize_wants_links()? {
                     self.control(&["daemon-reload"])?;
                 }
@@ -1697,41 +1764,54 @@ fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
 }
 
+fn try_list_unowned_temp_entries(
+    root: &Path,
+    bin: Option<&Path>,
+    units: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for (dir, allow_stage) in [(Some(root), true), (bin, false), (units, false)] {
+        let Some(dir) = dir else {
+            continue;
+        };
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                ensure!(
+                    meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+                    "managed directory is not a real directory"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name_str) = name.to_str()
+                && is_unowned_temp_name(name_str, allow_stage)
+            {
+                found.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn list_unowned_temp_entries(
     root: &Path,
     bin: Option<&Path>,
     units: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    if is_real_directory(root)
-        && let Ok(entries) = fs::read_dir(root)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if let Some(name_str) = name.to_str()
-                && is_unowned_temp_name(name_str, true)
-            {
-                found.push(entry.path());
-            }
-        }
-    }
-    for dir in [bin, units].into_iter().flatten() {
-        if !is_real_directory(dir) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if let Some(name_str) = name.to_str()
-                && is_unowned_temp_name(name_str, false)
-            {
-                found.push(entry.path());
-            }
-        }
-    }
-    found
+    try_list_unowned_temp_entries(root, bin, units).unwrap_or_default()
+}
+
+fn ensure_clean_handoff_temp_entries(root: &Path, bin: &Path, units: &Path) -> Result<()> {
+    let entries = try_list_unowned_temp_entries(root, Some(bin), Some(units))?;
+    ensure!(
+        entries.is_empty(),
+        "refusing handoff while unowned legacy-shaped temporary entries exist in managed directories"
+    );
+    Ok(())
 }
 
 fn replace_link(target: &Path, destination: &Path) -> Result<()> {
@@ -2489,6 +2569,19 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
     // Keep all owned input and lock paths alive until post-switch cleanup is done.
     let mut private = None;
     let result = (|| -> Result<Option<Value>> {
+        let cancelled_source_reselection = |record: &Record| -> bool {
+            request.action == "activate"
+                && record.cancelled
+                && record.header.protocol == 1
+                && record.header.payload_format == 1
+                && record.payload["phase"] == "converting"
+                && record.header.source == request.target
+                && record.header.source != record.header.target
+                && request.proposal.is_none()
+                && request.expected_token.is_none()
+                && !request.migrate
+                && !request.migration_only
+        };
         if request.action != "service"
             && let Some(pending) = pending_update_target(&installation.config)?
         {
@@ -2496,26 +2589,31 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 .digest
                 .map(|hash| format!("r-{hash}"))
                 .unwrap_or_else(|| request.target.to_owned());
+            let reselect_ok = update_state::read(&installation.root)?
+                .as_ref()
+                .is_some_and(cancelled_source_reselection);
             ensure!(
-                requested == pending && !request.migration_only,
+                (requested == pending || reselect_ok) && !request.migration_only,
                 "pending update cannot be retargeted or changed to bootstrap mode"
             );
         }
-        if request.action == "activate"
-            && let Some(record) = update_state::read(&installation.root)?
-            && record.cancelled
-            && record.header.protocol == 1
-            && record.header.payload_format == 1
-            && record.header.target == request.target
+        let requested_target = request
+            .digest
+            .map(|hash| format!("r-{hash}"))
+            .unwrap_or_else(|| request.target.to_owned());
+        if matches!(request.action, "activate" | "update")
+            && let Some(peek) = update_state::read(&installation.root)?
+            && peek.cancelled
+            && peek.header.protocol == 1
+            && peek.header.payload_format == 1
+            && peek.header.target == requested_target
             && matches!(
-                record.payload["phase"].as_str(),
-                Some("prepared" | "quiescing")
+                peek.payload["phase"].as_str(),
+                Some("prepared" | "quiescing" | "converting")
             )
-            && fs::read_link(installation.root.join("current"))
-                .ok()
-                .as_deref()
-                == Some(Path::new(&record.header.source))
+            && digest_cancellable(File::open("/proc/self/exe")?, false)? != requested_target[2..]
         {
+            let peek_nonce = peek.header.nonce.clone();
             installation.failure = "manager_context_mismatch";
             installation.account_context()?;
             if !prerequisite(&installation.analyze) || !prerequisite(&installation.systemctl) {
@@ -2524,31 +2622,236 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             }
             installation.manager_search_context()?;
             installation.lock = Some(installation.prepare(true)?);
-            installation.recover_update_definitions(None)?;
-            installation.manager_loaded_context()?;
-            installation.transaction = Some(record);
-            installation.finish_cancelled_preconversion(request.target)?;
-            return Ok(None);
+            let record = update_state::read(&installation.root)?
+                .context("pending update record disappeared under lease")?;
+            ensure!(
+                record.header.nonce == peek_nonce
+                    && hex(&record.header.nonce, 64)
+                    && record.cancelled
+                    && record.header.protocol == 1
+                    && record.header.payload_format == 1
+                    && record.header.target == requested_target
+                    && !request.migration_only,
+                "pending update record changed under lease"
+            );
+            validate_update_payload(&record.payload)?;
+            let selected = fs::read_link(installation.root.join("current"))?;
+            if let Some(expected) = request.expected_release {
+                installation.failure = "release_invalid";
+                ensure!(
+                    selected == Path::new(expected),
+                    "selected release changed before activation"
+                );
+            }
+            verified_pinned_executable(
+                &installation.root,
+                &installation.config,
+                &record,
+                &selected,
+                None,
+            )?;
+            let phase = record.payload["phase"]
+                .as_str()
+                .context("missing transaction phase")?;
+            let sel = if selected == Path::new(&record.header.target)
+                && record.header.source == record.header.target
+            {
+                crate::decision::lifecycle::Selection::Same
+            } else if selected == Path::new(&record.header.target) {
+                crate::decision::lifecycle::Selection::Target
+            } else if selected == Path::new(&record.header.source) {
+                crate::decision::lifecycle::Selection::Source
+            } else {
+                crate::decision::lifecycle::Selection::Foreign
+            };
+            let current = migration::inspect_upgrade(&installation.config)?;
+            let raw_seal = migration::status(&current.state_dir).ok();
+            let any_committed_seal = raw_seal
+                .as_ref()
+                .is_some_and(|seal| !seal_phase_uncommitted(seal["phase"].as_str()));
+            let config_committed = current.kind == UpgradeKind::Compatible
+                && current.journal_format.is_none()
+                && record.payload["database_id"].is_null()
+                && record.payload["token"].is_string()
+                && current.source_sha256 == record.payload["candidate_sha256"]
+                && crate::config::Config::load(&installation.config)
+                    .and_then(|cfg| cfg.revision())
+                    .ok()
+                    .map(|rev| json!(rev))
+                    .as_ref()
+                    == Some(&record.payload["candidate_revision"]);
+            let no_seal = !any_committed_seal && !config_committed;
+            let authority_verified = serde_json::to_value(&current.database_id).ok().as_ref()
+                == Some(&record.payload["database_id"])
+                && (record.payload["dispatch_sequence"].is_null()
+                    || current
+                        .dispatch_sequence
+                        .zip(record.payload["dispatch_sequence"].as_i64())
+                        .is_some_and(|(actual, before)| actual >= before));
+            let source_dir = installation.root.join(&record.header.source);
+            let source_schema_ok = validate_retained_source(&source_dir, &record.header.source)
+                .ok()
+                .and_then(|_| fs::read_to_string(source_dir.join("MANIFEST")).ok())
+                .and_then(|manifest| {
+                    metadata(&manifest, "journal_schema")
+                        .ok()?
+                        .parse::<i64>()
+                        .ok()
+                })
+                .is_some_and(|source_schema| {
+                    current
+                        .journal_format
+                        .is_none_or(|observed| observed <= source_schema)
+                });
+            let source_unchanged = source_schema_ok
+                && authority_verified
+                && no_seal
+                && sel == crate::decision::lifecycle::Selection::Source;
+            let exact_destination = fs::canonicalize(&installation.config)
+                .is_ok_and(|path| path == record.header.config)
+                && current.state_dir.is_absolute();
+            let parsed_phase = match phase {
+                "prepared" => crate::decision::lifecycle::Phase::Prepared,
+                "quiescing" => crate::decision::lifecycle::Phase::Quiescing,
+                "converting" => crate::decision::lifecycle::Phase::Converting,
+                _ => crate::decision::lifecycle::Phase::None,
+            };
+            let handle_source = sel == crate::decision::lifecycle::Selection::Source
+                && matches!(phase, "prepared" | "quiescing" | "converting");
+            let handle_compatible_target = phase == "converting"
+                && matches!(
+                    sel,
+                    crate::decision::lifecycle::Selection::Target
+                        | crate::decision::lifecycle::Selection::Same
+                )
+                && current.kind == UpgradeKind::Compatible
+                && no_seal;
+            if handle_source || handle_compatible_target {
+                let conversion = if config_committed {
+                    crate::decision::lifecycle::Conversion::ConfigCommitted
+                } else if current.kind == UpgradeKind::Compatible && no_seal {
+                    crate::decision::lifecycle::Conversion::Compatible
+                } else if matches!(
+                    current.kind,
+                    UpgradeKind::Conversion | UpgradeKind::MarkerOnly
+                ) && no_seal
+                {
+                    crate::decision::lifecycle::Conversion::Needed
+                } else {
+                    crate::decision::lifecycle::Conversion::Conflict
+                };
+                let state = crate::decision::lifecycle::State {
+                    phase: parsed_phase,
+                    selected: sel,
+                    conversion,
+                    shift: crate::decision::lifecycle::Shift::Exact,
+                    init: crate::decision::lifecycle::Init::Established,
+                    cancelled: true,
+                    pause_pending: record.payload["pause_pending"] == true,
+                    decision: false,
+                };
+                let nonce_verified =
+                    record.header.nonce == peek_nonce && hex(&record.header.nonce, 64);
+                let pins_verified = verified_pinned_executable(
+                    &installation.root,
+                    &installation.config,
+                    &record,
+                    &selected,
+                    None,
+                )
+                .is_ok();
+                let evidence = crate::decision::lifecycle::Evidence {
+                    lease: installation.lock.is_some(),
+                    nonce: nonce_verified,
+                    pins: pins_verified,
+                    compatible: current.kind == UpgradeKind::Compatible,
+                    authority: authority_verified,
+                    approved: false,
+                    stopped: installation.verify_upgrade_stopped().is_ok(),
+                    inputs: false,
+                    definitions: installation.canonical_definitions_verified(),
+                    loaded: installation.loaded(&requested_target).is_ok()
+                        && installation.repair_loaded(true).is_ok(),
+                    ready: false,
+                    owned_pause: false,
+                    source_unchanged,
+                    no_seal,
+                    exact_destination,
+                    shift_proven: false,
+                    explicit_resume: false,
+                    absent_binding: false,
+                    empty_marker: false,
+                    absent_final: false,
+                    active_intent_current: false,
+                };
+                match crate::decision::lifecycle::advance(state, &evidence) {
+                    crate::decision::lifecycle::Step::ClearSource => {
+                        installation.recover_update_definitions(None)?;
+                        installation.manager_loaded_context()?;
+                        installation.transaction = Some(record);
+                        installation.finish_cancelled_preconversion(&requested_target)?;
+                        return Ok(None);
+                    }
+                    crate::decision::lifecycle::Step::ClearTarget => {
+                        installation.manager_loaded_context()?;
+                        installation.transaction = Some(record);
+                        installation.finish_cancelled_transaction(&requested_target)?;
+                        return Ok(None);
+                    }
+                    crate::decision::lifecycle::Step::Switch => {
+                        installation.verify_upgrade_stopped()?;
+                        installation.sync_current_links_and_reload(&requested_target)?;
+                        installation.manager_loaded_context()?;
+                        installation.transaction = Some(record);
+                        installation.finish_cancelled_transaction(&requested_target)?;
+                        return Ok(None);
+                    }
+                    _ => {
+                        anyhow::bail!(
+                            "cancelled pre-conversion intent requires an explicit recovery decision"
+                        );
+                    }
+                }
+            }
+            installation.lock = None;
         }
         if request.action == "activate" {
-            let target = installation.root.join(request.target).join("agmi");
+            let reselect_target = update_state::read(&installation.root)?
+                .filter(cancelled_source_reselection)
+                .map(|record| record.header.target);
+            let delegate_id = reselect_target.as_deref().unwrap_or(request.target);
+            let target = installation.root.join(delegate_id).join("agmi");
             let executable = regular(&target)?;
             ensure!(
-                digest_cancellable(&executable, false)? == request.target[2..],
+                digest_cancellable(&executable, false)? == delegate_id[2..],
                 "retained target executable changed"
             );
-            if digest_cancellable(File::open("/proc/self/exe")?, false)? != request.target[2..] {
+            if digest_cancellable(File::open("/proc/self/exe")?, false)? != delegate_id[2..] {
+                ensure_clean_handoff_temp_entries(
+                    &installation.root,
+                    &installation.bin,
+                    &installation.units,
+                )?;
                 return incoming(&executable_fd_path(&executable), &request).map(Some);
             }
         }
         let candidate = if let Some(expected) = request.digest {
             let mut directory = OwnedPath::directory(&std::env::temp_dir(), "agmi-installer")?;
             let candidate = directory.path.join("incoming-agmi");
-            copy_candidate(Path::new(request.target), &candidate, expected)?;
-            directory.track_child(candidate.clone())?;
+            copy_candidate(
+                Path::new(request.target),
+                &candidate,
+                expected,
+                &mut directory,
+            )?;
             private = Some(directory);
             let running = digest(File::open("/proc/self/exe")?)?;
             if running != expected {
+                ensure_clean_handoff_temp_entries(
+                    &installation.root,
+                    &installation.bin,
+                    &installation.units,
+                )?;
                 return incoming(&candidate, &request).map(Some);
             }
             Some(candidate)
@@ -2595,33 +2898,24 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             request.action == "service" && matches!(request.target, "start" | "restart" | "enable");
         installation.lock =
             Some(installation.prepare(request.action != "stage" && !positive_service)?);
+        let pending_nonce =
+            update_state::read(&installation.root)?.map(|record| record.header.nonce);
         let selected = positive_service
             .then(|| installation.preflight_positive_service())
             .transpose()?;
-        if request.action == "service"
-            && !installation
-                .lock
-                .as_ref()
-                .is_some_and(|lock| lock.inherited)
-            && let Some(mut record) = update_state::read(&installation.root)?
-        {
-            record.cancelled = true;
-            update_state::save(&installation.root, &record)?;
-        }
         if !positive_service && let Some(pending) = pending_update_target(&installation.config)? {
             let requested = request
                 .digest
                 .map(|hash| format!("r-{hash}"))
                 .unwrap_or_else(|| request.target.to_owned());
+            let reselect_ok = update_state::read(&installation.root)?
+                .as_ref()
+                .is_some_and(cancelled_source_reselection);
             ensure!(
-                request.action == "service" || (requested == pending && !request.migration_only),
+                request.action == "service"
+                    || ((requested == pending || reselect_ok) && !request.migration_only),
                 "pending update cannot be retargeted or changed to bootstrap mode"
             );
-        }
-        if request.action != "stage" {
-            installation.failure = "manager_context_mismatch";
-            installation.recover_update_definitions(selected.as_deref())?;
-            installation.manager_loaded_context()?;
         }
         if let Some(expected) = request.expected_release {
             installation.failure = "release_invalid";
@@ -2629,6 +2923,11 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 fs::read_link(installation.root.join("current"))? == Path::new(expected),
                 "selected release changed before staging"
             );
+        }
+        if request.action != "stage" {
+            installation.failure = "manager_context_mismatch";
+            installation.recover_update_definitions(selected.as_deref())?;
+            installation.manager_loaded_context()?;
         }
         if request.expected_token.is_some() {
             installation.failure = "migration_conflict";
@@ -2641,7 +2940,11 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             installation.fresh()?;
         }
         if request.action == "service" {
-            installation.service(request.target, selected.as_deref())?;
+            installation.service_with_nonce(
+                request.target,
+                selected.as_deref(),
+                pending_nonce.as_deref(),
+            )?;
             return Ok(None);
         }
         let id = if let Some(record) = update_state::read(&installation.root)? {

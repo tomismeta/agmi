@@ -161,6 +161,9 @@ pub(crate) fn read_bounded_regular_checked(
         let dir_file = unsafe { File::from_raw_fd(dir_fd) };
         let dir_meta = dir_file.metadata().map_err(|_| RegularReadError::Io)?;
         let dir_id = (dir_meta.dev(), dir_meta.ino());
+        if dir_fd_is_reserved_system_namespace(dir_fd, name) {
+            return Err(RegularReadError::ReservedTarget);
+        }
         if let Some(state_id) = reserved_state_identity(reserved.state_dir)
             && dir_fd_is_inside_state(dir_fd, dir_id, state_id).unwrap_or(true)
         {
@@ -207,13 +210,14 @@ pub(crate) fn read_bounded_regular_checked(
     Ok(bytes)
 }
 
-/// Open and read a sensitive regular file into a preallocated `ScrubBytes` buffer
-/// without reallocation so intermediate copies are never left unwiped on the heap.
 pub(crate) fn read_bounded_regular_scrubbed(
     path: &Path,
     max_bytes: usize,
     require_private: bool,
 ) -> Result<ScrubBytes, RegularReadError> {
+    if is_reserved_system_namespace(path) {
+        return Err(RegularReadError::ReservedTarget);
+    }
     match fs::symlink_metadata(path) {
         Ok(metadata) => validate_regular_metadata(&metadata, require_private)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -221,16 +225,59 @@ pub(crate) fn read_bounded_regular_scrubbed(
         }
         Err(_) => return Err(RegularReadError::Io),
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let file = options.open(path).map_err(map_open_error)?;
+    let file = {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().ok_or(RegularReadError::UnsafeFile)?;
+        let parent_c = CString::new(parent.as_os_str().as_bytes())
+            .map_err(|_| RegularReadError::UnsafeFile)?;
+        let name_c = CString::new(name.as_bytes()).map_err(|_| RegularReadError::UnsafeFile)?;
+
+        let dir_fd = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(map_open_error(io::Error::last_os_error()));
+        }
+        let dir_file = unsafe { File::from_raw_fd(dir_fd) };
+        if dir_fd_is_reserved_system_namespace(dir_fd, name) {
+            return Err(RegularReadError::ReservedTarget);
+        }
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        drop(dir_file);
+        if fd < 0 {
+            return Err(map_open_error(io::Error::last_os_error()));
+        }
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        options.open(path).map_err(map_open_error)?
+    };
     let metadata = file.metadata().map_err(|_| RegularReadError::Io)?;
     validate_regular_metadata(&metadata, require_private)?;
+    #[cfg(unix)]
+    if opened_fd_is_reserved_system_namespace(&metadata) {
+        return Err(RegularReadError::ReservedTarget);
+    }
     if metadata.len() > max_bytes as u64 {
         return Err(RegularReadError::TooLarge);
     }
@@ -372,6 +419,12 @@ pub(crate) fn atomic_write_in_dir(
     use std::os::unix::ffi::OsStrExt;
 
     let dir_fd = dir_file.as_raw_fd();
+    if dir_fd_is_reserved_system_namespace(dir_fd, file_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reserved system namespace",
+        ));
+    }
     let target_c = CString::new(file_name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid filename"))?;
     let (tmp_c, mut file) = loop {
@@ -495,6 +548,12 @@ pub(crate) fn atomic_write_new_in_dir(
     use std::os::unix::fs::MetadataExt;
 
     let dir_fd = dir_file.as_raw_fd();
+    if dir_fd_is_reserved_system_namespace(dir_fd, file_name) {
+        return Err(AtomicWriteNewError::NotCreated(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reserved system namespace",
+        )));
+    }
     let target_c = CString::new(file_name.as_bytes()).map_err(|_| {
         AtomicWriteNewError::NotCreated(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -768,6 +827,13 @@ fn target_is_registration_artifact(config_path: &Path, target: &Path) -> bool {
     }
 }
 
+fn is_installer_temp_name(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    lower.starts_with(".agmi-link.")
+        || lower.starts_with(".agmi-owned-")
+        || lower.starts_with(".stage.")
+}
+
 fn reserved_system_roots() -> Option<Vec<PathBuf>> {
     #[cfg(unix)]
     let home = crate::store::account_home().ok()?;
@@ -776,6 +842,17 @@ fn reserved_system_roots() -> Option<Vec<PathBuf>> {
     Some(vec![
         home.join(".agmi-account-locks"),
         home.join(".local/share/agmi/releases"),
+    ])
+}
+
+fn reserved_installer_sibling_parents() -> Option<Vec<PathBuf>> {
+    #[cfg(unix)]
+    let home = crate::store::account_home().ok()?;
+    #[cfg(not(unix))]
+    let home = dirs::home_dir()?;
+    Some(vec![
+        home.join(".local/bin"),
+        home.join(".config/systemd/user"),
     ])
 }
 
@@ -800,8 +877,194 @@ fn directory_contains_id(dir: &Path, opened_id: (u64, u64)) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn directory_contains_matching_id(
+    dir: &Path,
+    opened_id: (u64, u64),
+    predicate: fn(&std::ffi::OsStr) -> bool,
+) -> bool {
+    use std::os::unix::fs::DirEntryExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.ino() != opened_id.1 {
+            continue;
+        }
+        if !predicate(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if file_identity(&path) == Some(opened_id) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn dir_fd_is_reserved_system_namespace(
+    dir_fd: libc::c_int,
+    file_name: &std::ffi::OsStr,
+) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(dir_fd, stat_buf.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    let stat = unsafe { stat_buf.assume_init() };
+    let dir_id = (stat.st_dev as u64, stat.st_ino);
+    let Some(roots) = reserved_system_roots() else {
+        return true;
+    };
+    let Some(sibling_parents) = reserved_installer_sibling_parents() else {
+        return true;
+    };
+    let mut root_ids = Vec::with_capacity(roots.len());
+    for root in &roots {
+        let resolved_root = canonicalize_existing_prefix(root);
+        if let Some(rid) = file_identity(root).or_else(|| file_identity(&resolved_root)) {
+            if dir_id == rid {
+                return true;
+            }
+            root_ids.push(rid);
+        }
+        if let (Some(root_parent), Some(root_name)) =
+            (resolved_root.parent(), resolved_root.file_name())
+            && file_identity(root_parent) == Some(dir_id)
+            && file_name
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root_name.to_string_lossy())
+        {
+            return true;
+        }
+    }
+    let mut sib_ids = Vec::with_capacity(sibling_parents.len());
+    for parent_dir in &sibling_parents {
+        let resolved_dir = canonicalize_existing_prefix(parent_dir);
+        if let Some(sib_id) = file_identity(parent_dir).or_else(|| file_identity(&resolved_dir)) {
+            if dir_id == sib_id && is_installer_temp_name(file_name) {
+                return true;
+            }
+            sib_ids.push((resolved_dir, sib_id));
+        }
+    }
+    if root_ids.is_empty() && sib_ids.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let parent_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let parent_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let dotdot = c"..";
+    let mut cur_id = dir_id;
+    let mut cur_fd = dir_fd;
+    let mut owned: Option<File> = None;
+    for _ in 0..256 {
+        let next_fd = unsafe { libc::openat(cur_fd, dotdot.as_ptr(), parent_flags) };
+        if next_fd < 0 {
+            return true;
+        }
+        let next_file = unsafe { File::from_raw_fd(next_fd) };
+        let Ok(meta) = next_file.metadata() else {
+            return true;
+        };
+        let next_id = (meta.dev(), meta.ino());
+        if root_ids.contains(&next_id) {
+            return true;
+        }
+        for (resolved_dir, sib_id) in &sib_ids {
+            if next_id == *sib_id
+                && directory_contains_matching_id(resolved_dir, cur_id, is_installer_temp_name)
+            {
+                return true;
+            }
+        }
+        if next_id == cur_id {
+            return false;
+        }
+        cur_id = next_id;
+        cur_fd = next_file.as_raw_fd();
+        owned = Some(next_file);
+    }
+    drop(owned);
+    true
+}
+
+#[cfg(unix)]
+pub(crate) fn opened_fd_is_reserved_system_namespace(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let opened_id = (metadata.dev(), metadata.ino());
+    let Some(roots) = reserved_system_roots() else {
+        return true;
+    };
+    let hardlinked = metadata.nlink() > 1;
+    for root in &roots {
+        let resolved_root = canonicalize_existing_prefix(root);
+        let root_id = file_identity(root).or_else(|| file_identity(&resolved_root));
+        if root_id == Some(opened_id) {
+            return true;
+        }
+        if hardlinked
+            && root_id.is_some_and(|(dev, _)| dev == metadata.dev())
+            && directory_contains_id(&resolved_root, opened_id)
+        {
+            return true;
+        }
+    }
+    if !hardlinked {
+        return false;
+    }
+    let Some(sibling_parents) = reserved_installer_sibling_parents() else {
+        return true;
+    };
+    for parent_dir in &sibling_parents {
+        let resolved_dir = canonicalize_existing_prefix(parent_dir);
+        let dir_id = file_identity(parent_dir).or_else(|| file_identity(&resolved_dir));
+        if dir_id.is_some_and(|(dev, _)| dev == metadata.dev())
+            && directory_contains_matching_id(&resolved_dir, opened_id, is_installer_temp_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_targets_reserved_sibling(target: &Path, resolved_target: &Path, parent_dir: &Path) -> bool {
+    let resolved_dir = canonicalize_existing_prefix(parent_dir);
+    if let Ok(rel) = resolved_target.strip_prefix(&resolved_dir)
+        && let Some(Component::Normal(first)) = rel.components().next()
+        && is_installer_temp_name(first)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(dir_id) = file_identity(parent_dir).or_else(|| file_identity(&resolved_dir)) {
+            for base in [target, resolved_target] {
+                for ancestor in base.ancestors() {
+                    if let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name())
+                        && is_installer_temp_name(name)
+                        && file_identity(parent) == Some(dir_id)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = target;
+    false
+}
+
 pub fn is_reserved_system_namespace(target: &Path) -> bool {
     let Some(roots) = reserved_system_roots() else {
+        return true;
+    };
+    let Some(sibling_parents) = reserved_installer_sibling_parents() else {
         return true;
     };
     let resolved_target = canonicalize_existing_prefix(target);
@@ -822,30 +1085,32 @@ pub fn is_reserved_system_namespace(target: &Path) -> bool {
             {
                 return true;
             }
-            use std::os::unix::fs::MetadataExt;
-            let hardlinked_ids = [
-                fs::metadata(target).ok(),
-                fs::metadata(&resolved_target).ok(),
-                fs::symlink_metadata(target).ok(),
-            ];
-            let mut checked = [(0u64, 0u64); 3];
-            let mut checked_len = 0usize;
-            for meta in hardlinked_ids.into_iter().flatten() {
-                let tid = (meta.dev(), meta.ino());
-                if root_id == Some(tid) {
-                    return true;
-                }
-                if checked[..checked_len].contains(&tid) {
-                    continue;
-                }
-                checked[checked_len] = tid;
-                checked_len += 1;
-                if meta.nlink() > 1
-                    && root_id.is_some_and(|(dev, _)| dev == meta.dev())
-                    && directory_contains_id(&resolved_root, tid)
-                {
-                    return true;
-                }
+        }
+    }
+    for parent_dir in &sibling_parents {
+        if path_targets_reserved_sibling(target, &resolved_target, parent_dir) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let existing_metas = [
+            fs::metadata(target).ok(),
+            fs::metadata(&resolved_target).ok(),
+            fs::symlink_metadata(target).ok(),
+        ];
+        let mut checked = [(0u64, 0u64); 3];
+        let mut checked_len = 0usize;
+        for meta in existing_metas.into_iter().flatten() {
+            let tid = (meta.dev(), meta.ino());
+            if checked[..checked_len].contains(&tid) {
+                continue;
+            }
+            checked[checked_len] = tid;
+            checked_len += 1;
+            if opened_fd_is_reserved_system_namespace(&meta) {
+                return true;
             }
         }
     }
@@ -876,23 +1141,7 @@ fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>
     if config_dir_registration_ids(reserved.config_path).contains(&opened_id) {
         return true;
     }
-    let Some(roots) = reserved_system_roots() else {
-        return true;
-    };
-    for root in roots {
-        let resolved_root = canonicalize_existing_prefix(&root);
-        let root_id = file_identity(&root).or_else(|| file_identity(&resolved_root));
-        if root_id == Some(opened_id) {
-            return true;
-        }
-        if metadata.nlink() > 1
-            && root_id.is_some_and(|(dev, _)| dev == metadata.dev())
-            && directory_contains_id(&resolved_root, opened_id)
-        {
-            return true;
-        }
-    }
-    false
+    opened_fd_is_reserved_system_namespace(metadata)
 }
 
 #[cfg(unix)]
@@ -1233,6 +1482,24 @@ mod tests {
                     .join("config.toml");
                 assert!(is_reserved_system_namespace(&staged_cfg));
                 assert!(is_reserved_target(&config, &cred, &state, &staged_cfg));
+                for sibling in [
+                    home.join(".local/bin/.agmi-link.1.1"),
+                    home.join(".local/bin/.agmi-owned-0123456789abcdef0123456789abcdef"),
+                    home.join(".local/bin/.stage.42.1"),
+                    home.join(".local/bin/.stage.42.1/config.toml"),
+                    home.join(".config/systemd/user/.agmi-link.1.1"),
+                    home.join(".config/systemd/user/.agmi-owned-0123456789abcdef0123456789abcdef"),
+                    home.join(".config/systemd/user/.stage.42.1"),
+                ] {
+                    assert!(is_reserved_system_namespace(&sibling));
+                    assert!(is_reserved_target(&config, &cred, &state, &sibling));
+                }
+                assert!(!is_reserved_system_namespace(
+                    &home.join(".local/bin/custom-user-config.toml")
+                ));
+                assert!(!is_reserved_system_namespace(
+                    &home.join(".config/systemd/user/custom-user.service")
+                ));
             }
         }
     }

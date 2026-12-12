@@ -924,7 +924,7 @@ fn outcome(report: &mut Value, success: bool, status: &str, reason: &str) {
         "current" | "updated" => "not_available",
         _ => "unknown",
     });
-    if !success && report["repair"]["status"] == "pending" {
+    if (!success || status == "cancelled") && report["repair"]["status"] == "pending" {
         report["repair"]["status"] = json!("not_run");
     }
 }
@@ -1556,6 +1556,8 @@ fn installer_outcome(
     }
     let (status, reason) = if dry_run && success {
         ("planned", "installer_plan_only")
+    } else if success && report["installation"]["service"] == "cancelled_before_switch" {
+        ("cancelled", "update_cancelled_before_switch")
     } else if report["installation"]["failure_code"] == "decision_required"
         || report["installation"]["status"] == "decision_required"
         || result["status"] == "decision_required"
@@ -1723,6 +1725,41 @@ fn migration_arguments(
     Ok(proposal)
 }
 
+fn cancelled_source_reselection_requested(
+    config_path: &Path,
+    options: &Options<'_>,
+    requested: &str,
+) -> bool {
+    if options.binary.is_some()
+        || options.proposal.is_some()
+        || options.expected_token.is_some()
+        || options.migrate
+        || options.migration_only
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        installer::managed_root(config_path)
+            .ok()
+            .flatten()
+            .and_then(|root| lifecycle::update_state::read(&root).ok().flatten())
+            .is_some_and(|record| {
+                record.cancelled
+                    && record.header.protocol == 1
+                    && record.header.payload_format == 1
+                    && record.payload["phase"] == "converting"
+                    && record.header.source == requested
+                    && record.header.source != record.header.target
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config_path, requested);
+        false
+    }
+}
+
 fn validate_pending_target(options: &Options<'_>, target: &str) -> Result<()> {
     ensure!(
         options.release.is_none_or(|release| release == target)
@@ -1796,10 +1833,21 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
     };
     let pending_prepared = pending_state.as_ref().is_some_and(|(_, prep)| *prep);
     let pending = pending_state.map(|(target, _)| target);
-    if let Some(target) = pending.as_deref() {
+    let reselect_source = pending.as_deref().is_some_and(|target| {
+        options.release.is_some_and(|req| {
+            req != target && cancelled_source_reselection_requested(config_path, &options, req)
+        })
+    });
+    if let Some(target) = pending.as_deref()
+        && !reselect_source
+    {
         validate_pending_target(&options, target)?;
     }
-    let release = pending.as_deref().or(options.release);
+    let release = if reselect_source {
+        options.release
+    } else {
+        pending.as_deref().or(options.release)
+    };
     if release.is_some() || options.binary.is_some() {
         let mut arguments = if let Some(release) = release {
             ensure!(
@@ -2162,3 +2210,64 @@ async fn complete_discovery(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_before_switch_outcome_reports_cancelled_without_diagnosis() {
+        let opts = Options {
+            check: false,
+            dry_run: false,
+            stopped: false,
+            migration_only: false,
+            migrate: false,
+            force: false,
+            drain_seconds: None,
+            repair: true,
+            release: None,
+            binary: None,
+            sha256: None,
+            expected_release: None,
+            proposal: None,
+            expected_token: None,
+            accept_risk_change: None,
+        };
+        let mut rep = report(&opts, "pending_transaction");
+        let installer_result = json!({
+            "status": "current",
+            "installation": {
+                "stage": "complete",
+                "staging": "not_started",
+                "activation": "not_started",
+                "service": "cancelled_before_switch",
+                "failure_code": "none",
+                "operation_mode": "standard",
+                "restoration": {
+                    "status": "cancelled",
+                    "runtime": "stopped",
+                    "timer": "stopped",
+                    "pause_state": "absent",
+                    "verified": false
+                }
+            },
+            "restoration": {
+                "status": "cancelled",
+                "runtime": "stopped",
+                "timer": "stopped",
+                "pause_state": "absent",
+                "verified": false
+            }
+        });
+        installer_outcome(&mut rep, &installer_result, true, false, false);
+        assert_eq!(rep["success"], true);
+        assert_eq!(rep["update"]["status"], "cancelled");
+        assert_eq!(rep["update"]["reason"], "update_cancelled_before_switch");
+        assert_eq!(rep["installation"]["service"], "cancelled_before_switch");
+        assert_eq!(rep["restoration"]["status"], "cancelled");
+        assert_eq!(rep["restoration"]["verified"], false);
+        assert_eq!(rep["repair"]["status"], "not_run");
+        assert!(rep["readiness"].is_null());
+    }
+}

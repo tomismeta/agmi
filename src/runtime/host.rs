@@ -53,26 +53,47 @@ pub fn recovery_inspect(config: &Config, operation: i64) -> Result<Value> {
         .inspect(operation)
 }
 
-pub fn recovery_adopt(config: &Config) -> Result<()> {
-    if let Some((_account, mut store)) = AccountLock::adopt_authority(config)? {
+pub fn recovery_adopt(
+    config: &Config,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<()> {
+    if let Some((_account, mut store)) =
+        AccountLock::adopt_authority_with_guard(config, guard.as_deref_mut())?
+    {
         let _gate = AccountAdmissionGuard::acquire(config)?;
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         store.recover()?;
     }
     Ok(())
 }
 
-pub fn recovery_authorize(config: &Config, epoch: u64, kind: LaneId) -> Result<Value> {
+pub fn recovery_authorize(
+    config: &Config,
+    epoch: u64,
+    kind: LaneId,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    if config.participation(kind).mode != crate::config::ParticipationMode::Manual
+        || config.mode(kind) != Mode::Active
+    {
+        bail!(
+            "manual authorization requires manual participation mode and an allowed active capability"
+        );
+    }
     Store::read_only(config)?.context("journal not initialized")?;
-    let (_account, mut store) = AccountLock::acquire(config)?;
-    let _gate = AccountAdmissionGuard::acquire(config)?;
-    store.authorize(config, epoch, kind)
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_nonmutating(config)?;
+    store.authorize_with_guard(config, epoch, kind, guard)
 }
 
-pub fn recovery_ack(config: &Config, operation: i64) -> Result<Value> {
-    // Acquire exclusive ownership + admission gate via existing-only lock files and
-    // verifying matching recorded routing without ever calling `bind_routing()`.
+pub fn recovery_ack(
+    config: &Config,
+    operation: i64,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     let (_account, _gate, mut store) = AccountLock::acquire_existing_matching_routing(config)?;
-    store.acknowledge_uncertain_operation(operation)
+    store.acknowledge_uncertain_operation_with_guard(operation, guard)
 }
 
 pub fn preselect_recovery_ack_batch(
@@ -88,9 +109,16 @@ pub fn apply_recovery_ack_batch(
     lane: Option<LaneId>,
     older_than_seconds: Option<u64>,
     plan: crate::store::BulkAckPlan,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     let (_account, _gate, mut store) = AccountLock::acquire_existing_matching_routing(config)?;
-    store.acknowledge_historical_batch_with_plan(config, lane, older_than_seconds, plan)
+    store.acknowledge_historical_batch_with_plan_guarded(
+        config,
+        lane,
+        older_than_seconds,
+        plan,
+        guard,
+    )
 }
 
 pub fn recovery_ack_batch(
@@ -104,7 +132,7 @@ pub fn recovery_ack_batch(
         return existing.preview_acknowledge_historical_batch(config, lane, older_than_seconds);
     }
     let plan = preselect_recovery_ack_batch(config, lane, older_than_seconds)?;
-    apply_recovery_ack_batch(config, lane, older_than_seconds, plan)
+    apply_recovery_ack_batch(config, lane, older_than_seconds, plan, None)
 }
 
 pub fn recovery_triage(config: &Config) -> Result<Value> {
@@ -169,6 +197,7 @@ pub async fn recovery_resolve(
     };
     {
         let ro = Store::read_only(&config)?.context("journal not initialized")?;
+        ro.routing_change_allowed(&config)?;
         let op_ro = ro.operation(operation)?.context("operation not found")?;
         check_op(&op_ro)?;
     }
@@ -176,17 +205,18 @@ pub async fn recovery_resolve(
         Protocol::new(&config)
             .map_err(|_| anyhow::anyhow!("cannot initialize recovery protocol"))?,
     );
-    let (_account, mut store) = AccountLock::acquire(&config)?;
+    let (_account, gate, mut store) = AccountLock::acquire_existing_nonmutating(&config)?;
     drop(config_guard);
+    store.routing_change_allowed(&config)?;
     let pre_op = store.operation(operation)?.context("operation not found")?;
     check_op(&pre_op)?;
     if let Some(g) = managed_control.as_mut() {
         g.cancel_before_effect()?;
     }
-    {
-        let _gate = AccountAdmissionGuard::acquire(&config)?;
-        store.recover()?;
-    }
+    store.bind_routing(&config)?;
+    store.publish_dispatch_witness()?;
+    store.recover()?;
+    drop(gate);
     let op = store.operation(operation)?.context("operation not found")?;
     let initial_state = op.state.clone();
     check_op(&op)?;
@@ -367,11 +397,17 @@ pub fn recovery_grants(config: &Config, before: Option<i64>, limit: usize) -> Re
     }
 }
 
-pub fn recovery_revoke(config: &Config, grant_id: i64) -> Result<Value> {
+pub fn recovery_revoke(
+    config: &Config,
+    grant_id: i64,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    if grant_id <= 0 {
+        bail!("grant ID must be positive");
+    }
     Store::read_only(config)?.context("journal not initialized")?;
-    let (_account, mut store) = AccountLock::acquire(config)?;
-    let _gate = AccountAdmissionGuard::acquire(config)?;
-    store.revoke_grant(grant_id)
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_nonmutating(config)?;
+    store.revoke_grant_with_guard(grant_id, guard)
 }
 pub fn events(config: &Config, limit: usize) -> Result<Value> {
     match Store::read_only(config)? {
@@ -419,11 +455,16 @@ pub(crate) fn restore_update_pause(
     )
 }
 
-/// Explicitly release model-only uncertainty while the writer is stopped.
-/// A possibly-sent protocol request is never eligible.
-pub fn recover_model(config: &Config) -> Result<usize> {
-    let (_account, mut store) = AccountLock::acquire(config)?;
-    let _gate = AccountAdmissionGuard::acquire(config)?;
+pub fn recover_model(
+    config: &Config,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<usize> {
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_nonmutating(config)?;
+    if let Some(g) = guard.as_mut() {
+        g.cancel_before_effect()?;
+    }
+    store.bind_routing(config)?;
+    store.publish_dispatch_witness()?;
     store.recover()?;
     store.abandon_models()
 }

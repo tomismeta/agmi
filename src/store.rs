@@ -37,6 +37,7 @@ pub(crate) use events::{EventCursorError, JournalEvent};
 pub use recovery::{
     BulkAckPlan, OperationsFilter, TriageFilter, parse_human_duration_seconds,
     parse_since_timestamp, parse_since_timestamp_now, recovery_refusal,
+    recovery_refusal_with_guard,
 };
 pub(crate) use recovery::{SimulationSelectionOverrides, doctor_repairs, skipped_doctor_repair};
 mod admission;
@@ -48,7 +49,9 @@ pub(crate) use admission::{
     AdmissionStampSnapshot, EffectCandidate, OperationBinding, PreparationInputs,
 };
 pub(crate) use lane_control::{AdmissionObservation, LaneAdmissionGuard};
-pub use lane_control::{LaneControlError, lane_control_status, set_lane_paused};
+pub use lane_control::{
+    LaneControlError, lane_control_status, set_lane_paused, set_lane_paused_with_guard,
+};
 use lane_control::{
     LaneGateSet, LaneStateMatch, classify_required_lane_state, initialize_lane_state,
     open_required_lane_gates, provision_lane_gates, validate_required_lane_state,
@@ -855,45 +858,32 @@ impl Store {
             }
         }
 
-        let init_step = |init: crate::decision::lifecycle::Init, absent_final: bool| {
-            let state = crate::decision::lifecycle::State {
-                phase: crate::decision::lifecycle::Phase::None,
-                selected: crate::decision::lifecycle::Selection::Same,
-                conversion: crate::decision::lifecycle::Conversion::Compatible,
-                shift: crate::decision::lifecycle::Shift::Exact,
-                init,
-                cancelled: false,
-                pause_pending: false,
-                decision: false,
-            };
-            let evidence = crate::decision::lifecycle::Evidence {
-                lease: false,
-                nonce: false,
-                pins: false,
-                compatible: true,
-                authority: true,
-                approved: false,
-                stopped: true,
-                inputs: true,
-                definitions: true,
-                loaded: true,
-                ready: true,
-                owned_pause: false,
-                source_unchanged: false,
-                no_seal: true,
-                exact_destination: true,
-                shift_proven: false,
-                explicit_resume: false,
-                absent_binding: true,
-                empty_marker: true,
-                absent_final,
-                active_intent_current: false,
-            };
-            crate::decision::lifecycle::initialize(state, &evidence)
+        let absent_final = !authority::database_entry_exists(&config.state_dir)?;
+        let (absent_binding, empty_marker) = if bind_initial_routing {
+            let no_binding = read_binding(config)?.is_none();
+            let empty_writer =
+                read_private_bytes(&lock_path(config, "writer")?, 64)?.is_none_or(|b| b.is_empty());
+            (no_binding, empty_writer)
+        } else {
+            (true, true)
+        };
+        let no_seal = migration::ensure_no_pending(config).is_ok();
+        let pre_init = if absent_final && absent_binding && empty_marker {
+            crate::decision::lifecycle::Init::Fresh
+        } else {
+            crate::decision::lifecycle::Init::Broken
         };
         anyhow::ensure!(
-            init_step(crate::decision::lifecycle::Init::Fresh, true)
-                == crate::decision::lifecycle::Step::Initialize,
+            Self::evaluate_initialize_step(InitObservation {
+                init: pre_init,
+                stopped: true,
+                authority: false,
+                no_seal,
+                exact_destination: false,
+                absent_binding,
+                empty_marker,
+                absent_final,
+            }) == crate::decision::lifecycle::Step::Initialize,
             "fresh database initialization precondition failed"
         );
         private_dir(&config.state_dir)?;
@@ -992,15 +982,32 @@ impl Store {
         let temp_name = temp_path
             .file_name()
             .context("temporary database filename missing")?;
+        let pub_absent_final = !authority::database_entry_exists(&state_dir)?;
+        let (pub_absent_binding, pub_empty_marker) = if bind_initial_routing {
+            let no_binding = read_binding(config)?.is_none();
+            let empty_writer =
+                read_private_bytes(&lock_path(config, "writer")?, 64)?.is_none_or(|b| b.is_empty());
+            (no_binding, empty_writer)
+        } else {
+            (true, true)
+        };
+        let pre_publish = if pub_absent_final && pub_absent_binding && pub_empty_marker {
+            crate::decision::lifecycle::Init::PrivateReady
+        } else {
+            crate::decision::lifecycle::Init::Broken
+        };
         anyhow::ensure!(
-            init_step(crate::decision::lifecycle::Init::PrivateReady, true)
-                == crate::decision::lifecycle::Step::Publish,
+            Self::evaluate_initialize_step(InitObservation {
+                init: pre_publish,
+                stopped: true,
+                authority: false,
+                no_seal: true,
+                exact_destination: false,
+                absent_binding: pub_absent_binding,
+                empty_marker: pub_empty_marker,
+                absent_final: pub_absent_final,
+            }) == crate::decision::lifecycle::Step::Publish,
             "temporary database publication precondition failed"
-        );
-        let _ = (
-            init_step(crate::decision::lifecycle::Init::Published, false),
-            init_step(crate::decision::lifecycle::Init::Bound, false),
-            init_step(crate::decision::lifecycle::Init::Broken, false),
         );
         publish_new_file_in_dir(&state_dir, temp_name, std::ffi::OsStr::new("state.sqlite3"))?;
         guard.armed = false;
@@ -1042,6 +1049,28 @@ impl Store {
             let admission_path = binding.0.with_extension("admission");
             accepted.check_admission(&admission_path, &fs::symlink_metadata(&admission_path)?)?;
             existing.check_binding(config)?;
+            let marker_established =
+                read_private_bytes(&writer.0, 64)?.as_deref() == Some(WRITER_MARKER);
+            let exact_destination =
+                accepted.location == fs::canonicalize(&config.state_dir)?.to_string_lossy();
+            let ready_step = Self::evaluate_initialize_step(InitObservation {
+                init: if marker_established {
+                    crate::decision::lifecycle::Init::Established
+                } else {
+                    crate::decision::lifecycle::Init::Broken
+                },
+                stopped: false,
+                authority: marker_established,
+                no_seal: true,
+                exact_destination,
+                absent_binding: false,
+                empty_marker: !marker_established,
+                absent_final: false,
+            });
+            anyhow::ensure!(
+                ready_step == crate::decision::lifecycle::Step::Ready,
+                "bound journal open precondition failed"
+            );
         }
         let mut existing_metadata = existing
             .as_ref()
@@ -1326,7 +1355,16 @@ impl Store {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn acknowledge_uncertain_operation(&mut self, id: i64) -> Result<Value> {
+        self.acknowledge_uncertain_operation_with_guard(id, None)
+    }
+
+    pub(crate) fn acknowledge_uncertain_operation_with_guard(
+        &mut self,
+        id: i64,
+        guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    ) -> Result<Value> {
         self.continuity()?;
         let tx = self
             .db
@@ -1359,9 +1397,11 @@ impl Store {
         let (ack_at, already_acknowledged) = if let Some(prev) = existing_ack {
             (prev, true)
         } else {
+            Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+            if let Some(g) = guard {
+                g.cancel_before_effect()?;
+            }
             policy["operator_acknowledged_at"] = json!(at);
-            // Preserve existing network evidence clock (`observed_at`); acknowledgement is
-            // operator metadata, never a fresh server observation.
             tx.execute(
                 "INSERT INTO operation_evidence(operation_id,policy)
                  VALUES (?1,?2)
@@ -1506,8 +1546,7 @@ impl Store {
         Ok(())
     }
 
-    /// Called only under the account writer and admission guards, before any HTTP.
-    fn bind_routing(&mut self, config: &Config) -> Result<()> {
+    pub(crate) fn bind_routing(&mut self, config: &Config) -> Result<()> {
         self.continuity()?;
         self.routing_change_allowed(config)?;
         let profile = serde_json::to_string(&config.network.api)?;
@@ -1586,6 +1625,15 @@ impl Store {
         paused: bool,
         account: &AccountAdmissionGuard,
     ) -> Result<()> {
+        self.set_paused_with_guard(paused, account, None)
+    }
+
+    pub(crate) fn set_paused_with_guard(
+        &mut self,
+        paused: bool,
+        account: &AccountAdmissionGuard,
+        guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    ) -> Result<()> {
         self.check_pause_guard(account)?;
         self.continuity()?;
         let tx = self
@@ -1593,6 +1641,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         account.validated_binding()?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+        if let Some(g) = guard {
+            g.cancel_before_effect()?;
+        }
         Self::write_pause(&tx, paused)?;
         account.validated_binding()?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
@@ -1931,7 +1982,7 @@ impl Store {
         op.persisted_binding_revision.set(binding_revision);
     }
 
-    fn publish_dispatch_witness(&mut self) -> Result<()> {
+    pub(crate) fn publish_dispatch_witness(&mut self) -> Result<()> {
         self.continuity()?;
         let (_, sequence) = self.database_identity()?;
         if let Some((path, binding)) = &mut self.binding {
@@ -2428,7 +2479,18 @@ impl Store {
             && Self::risk_decision_at(&self.db, config, op, cutoff)?.is_some())
     }
 
+    #[cfg(test)]
     pub(crate) fn authorize(&mut self, config: &Config, epoch: u64, kind: LaneId) -> Result<Value> {
+        self.authorize_with_guard(config, epoch, kind, None)
+    }
+
+    pub(crate) fn authorize_with_guard(
+        &mut self,
+        config: &Config,
+        epoch: u64,
+        kind: LaneId,
+        guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    ) -> Result<Value> {
         self.continuity()?;
         if config.participation(kind).mode != ParticipationMode::Manual
             || config.mode(kind) != Mode::Active
@@ -2516,9 +2578,13 @@ impl Store {
         if pending {
             bail!("a pending grant already exists for this epoch, kind and generation");
         }
+        let epoch_i64 = i64::try_from(epoch)?;
+        if let Some(g) = guard {
+            g.cancel_before_effect()?;
+        }
         tx.execute(
             "INSERT INTO manual_grants(epoch,kind,generation,created_at,lane_control_revision) VALUES (?1,?2,?3,?4,?5)",
-            params![i64::try_from(epoch)?, kind.as_str(), generation, now(), lane_control.control_revision],
+            params![epoch_i64, kind.as_str(), generation, now(), lane_control.control_revision],
         )
         .context("a grant already exists for this epoch, kind and generation")?;
         let id = tx.last_insert_rowid();
@@ -3806,6 +3872,16 @@ impl Store {
     }
 
     fn resolve_refusal(&mut self, id: i64, revision: &str, token: &str) -> Result<Value> {
+        self.resolve_refusal_with_guard(id, revision, token, None)
+    }
+
+    fn resolve_refusal_with_guard(
+        &mut self,
+        id: i64,
+        revision: &str,
+        token: &str,
+        guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    ) -> Result<Value> {
         self.continuity()?;
         let tx = self
             .db
@@ -3829,6 +3905,9 @@ impl Store {
         }
         if preview["preview_token"].as_str() != Some(token) {
             return Err(RefusalRecoveryError("refusal_recovery_conflict").into());
+        }
+        if let Some(g) = guard {
+            g.cancel_before_effect()?;
         }
         let at = now();
         let resolution = json!({
@@ -3868,6 +3947,76 @@ impl Store {
         preview["applied"] = json!(true);
         Ok(preview)
     }
+}
+
+pub(super) struct InitObservation {
+    pub(super) init: crate::decision::lifecycle::Init,
+    pub(super) stopped: bool,
+    pub(super) authority: bool,
+    pub(super) no_seal: bool,
+    pub(super) exact_destination: bool,
+    pub(super) absent_binding: bool,
+    pub(super) empty_marker: bool,
+    pub(super) absent_final: bool,
+}
+
+impl Store {
+    pub(super) fn evaluate_initialize_step(
+        obs: InitObservation,
+    ) -> crate::decision::lifecycle::Step {
+        let state = crate::decision::lifecycle::State {
+            phase: crate::decision::lifecycle::Phase::None,
+            selected: crate::decision::lifecycle::Selection::Same,
+            conversion: crate::decision::lifecycle::Conversion::Compatible,
+            shift: crate::decision::lifecycle::Shift::Exact,
+            init: obs.init,
+            cancelled: false,
+            pause_pending: false,
+            decision: false,
+        };
+        let evidence = crate::decision::lifecycle::Evidence {
+            lease: false,
+            nonce: false,
+            pins: false,
+            compatible: true,
+            authority: obs.authority,
+            approved: false,
+            stopped: obs.stopped,
+            inputs: true,
+            definitions: false,
+            loaded: false,
+            ready: false,
+            owned_pause: false,
+            source_unchanged: false,
+            no_seal: obs.no_seal,
+            exact_destination: obs.exact_destination,
+            shift_proven: false,
+            explicit_resume: false,
+            absent_binding: obs.absent_binding,
+            empty_marker: obs.empty_marker,
+            absent_final: obs.absent_final,
+            active_intent_current: false,
+        };
+        crate::decision::lifecycle::initialize(state, &evidence)
+    }
+}
+
+pub fn set_paused_with_guard(
+    config: &Config,
+    paused: bool,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<()> {
+    if !paused {
+        config.validate()?;
+        if config.network.address.is_empty()
+            || config.network.credential_file.as_os_str().is_empty()
+        {
+            bail!("resume requires a configured account and credential file");
+        }
+    }
+    let gate = AccountAdmissionGuard::for_control(config)?;
+    let mut store = AccountLock::control_store_with_guard(config, &gate, guard.as_deref_mut())?;
+    store.set_paused_with_guard(paused, &gate, guard)
 }
 
 #[cfg(test)]

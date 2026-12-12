@@ -659,14 +659,32 @@ pub struct InitOptions<'a> {
     pub dry_run: bool,
 }
 
-/// Creates private configuration/guidance only; never registers or initializes a journal.
 pub async fn init(path: &Path, options: InitOptions<'_>) -> Result<Value> {
-    init_inner(path, options).await.map_err(|error| safe_lifecycle_error(error,
+    init_with_guard(path, options, None).await
+}
+
+pub async fn init_with_guard(
+    path: &Path,
+    options: InitOptions<'_>,
+    guard: Option<&mut ManagedMutationGuard>,
+) -> Result<Value> {
+    init_inner(path, options, guard).await.map_err(|error| safe_lifecycle_error(error,
         "initialization_failed", "Initialization did not complete. Private files may already exist; inspect configuration before retrying."))
 }
 
-async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
+async fn init_inner(
+    path: &Path,
+    options: InitOptions<'_>,
+    mut guard: Option<&mut ManagedMutationGuard>,
+) -> Result<Value> {
     let path = absolute(path)?;
+    if crate::fs_util::is_reserved_system_namespace(&path) {
+        return Err(LifecycleError {
+            code: "initialization_invalid",
+            message: "Configuration cannot target reserved account-lock or managed release namespaces.",
+        }
+        .into());
+    }
     if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Err(LifecycleError {
             code: "configuration_exists",
@@ -704,6 +722,18 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
             include_str!("../examples/judge/user-guidance.md"),
         ),
     ];
+    if crate::fs_util::is_reserved_system_namespace(&config.network.credential_file)
+        || crate::fs_util::is_reserved_system_namespace(&config.state_dir)
+        || guidance
+            .iter()
+            .any(|(target, _)| crate::fs_util::is_reserved_system_namespace(target))
+    {
+        return Err(LifecycleError {
+            code: "initialization_invalid",
+            message: "Configuration, guidance, state and credentials cannot target reserved system namespaces.",
+        }
+        .into());
+    }
     config.capabilities.answer.model.core_guidance_file = Some(guidance[0].0.clone());
     config.capabilities.answer.model.guidance_file = Some(guidance[1].0.clone());
     config.capabilities.judge.model.core_guidance_file = Some(guidance[2].0.clone());
@@ -864,6 +894,17 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
             }
             anyhow::bail!("missing directory guard for onboarding publication")
         };
+        let config_toml = toml::to_string_pretty(&config)?;
+        _directory.check_not_reserved(&path)?;
+        if options.credential_file.is_none() && existing_credential.is_none() {
+            _credential_directory
+                .as_ref()
+                .unwrap_or(&_directory)
+                .check_not_reserved(&config.network.credential_file)?;
+        }
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         for (target, contents) in &guidance {
             if admin::read_optional(target, true)?.is_none() {
                 persist_locked(target, contents.as_bytes())?;
@@ -872,7 +913,7 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
         if options.credential_file.is_none() && existing_credential.is_none() {
             persist_locked(&config.network.credential_file, &bytes.0)?;
         }
-        _directory.persist_file(&path, toml::to_string_pretty(&config)?.as_bytes())?;
+        _directory.persist_file(&path, config_toml.as_bytes())?;
     }
     Ok(
         json!({"path":path,"dry_run":options.dry_run,"identity_verified":true,"account":config.network.address,"paused":true,
@@ -883,15 +924,33 @@ async fn init_inner(path: &Path, options: InitOptions<'_>) -> Result<Value> {
 }
 
 pub async fn rotate(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value> {
-    rotate_inner(path, bytes, dry_run).await.map_err(|error| safe_lifecycle_error(error,
+    rotate_with_guard(path, bytes, dry_run, None).await
+}
+
+pub async fn rotate_with_guard(
+    path: &Path,
+    bytes: &[u8],
+    dry_run: bool,
+    guard: Option<&mut ManagedMutationGuard>,
+) -> Result<Value> {
+    rotate_inner(path, bytes, dry_run, guard).await.map_err(|error| safe_lifecycle_error(error,
         "credential_rotation_failed", "Credential rotation did not complete. Inspect current configuration and credential state before retrying; keep the controller stopped."))
 }
 
-async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value> {
+async fn rotate_inner(
+    path: &Path,
+    bytes: &[u8],
+    dry_run: bool,
+    mut guard: Option<&mut ManagedMutationGuard>,
+) -> Result<Value> {
     let check_rotation_preconditions = |config: &Config,
                                         path: &Path|
      -> Result<(PathBuf, crate::fs_util::ScrubBytes)> {
         crate::store::migration::ensure_no_pending(config)?;
+        ensure!(
+            !crate::fs_util::is_reserved_system_namespace(&config.network.credential_file),
+            "credential target overlaps reserved system namespace"
+        );
         let store = Store::read_only(config)?
             .context("initialize and pause the account before credential rotation")?;
         if !store.control()?.paused {
@@ -903,9 +962,12 @@ async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value>
         }
         let old = read_existing_credential_scrubbed(&config.network.credential_file)?
             .context("existing credential is missing")?;
-        // Reject paths that could overwrite configuration or durable state.
         let target = fs::canonicalize(&config.network.credential_file)
             .context("cannot resolve credential target")?;
+        ensure!(
+            !crate::fs_util::is_reserved_system_namespace(&target),
+            "credential target overlaps reserved system namespace"
+        );
         let config_target =
             fs::canonicalize(path).context("cannot resolve configuration target")?;
         let state =
@@ -971,6 +1033,10 @@ async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value>
             !config.network.credential_file.as_os_str().is_empty(),
             "configuration has no credential reference"
         );
+        ensure!(
+            !crate::fs_util::is_reserved_system_namespace(&config.network.credential_file),
+            "credential target overlaps reserved system namespace"
+        );
         Ok(config)
     };
     // Phase 1: fast-fail preconditions under locks, then release ALL locks before network I/O.
@@ -1003,11 +1069,20 @@ async fn rotate_inner(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value>
             && current_old.0.as_slice() == old.0.as_slice(),
         "credential or identity changed during verification; retry with the current file"
     );
-    if !dry_run {
-        _credential_directory
-            .as_ref()
-            .unwrap_or(&_directory)
-            .persist_file(&target, bytes)?;
+    if dry_run {
+        if let Some(g) = guard.as_deref() {
+            ensure!(
+                !g.inspect_preserves_restoration(),
+                "inspection cannot cancel pending update"
+            );
+        }
+    } else {
+        let target_dir = _credential_directory.as_ref().unwrap_or(&_directory);
+        target_dir.check_not_reserved(&target)?;
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
+        target_dir.persist_file(&target, bytes)?;
     }
     Ok(
         json!({"dry_run":dry_run,"identity_verified":true,"paused":true,"state_preserved":true,
@@ -1030,6 +1105,22 @@ pub struct ManagedMutationGuard {
 }
 
 impl ManagedMutationGuard {
+    pub fn inspect_preserves_restoration(&self) -> bool {
+        #[cfg(unix)]
+        {
+            crate::decision::lifecycle::cancel(
+                false,
+                crate::decision::lifecycle::Mutation::Inspect,
+                !self.lease.inherited,
+                self.pending_nonce.is_some(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub fn cancel_before_effect(&mut self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -1065,6 +1156,21 @@ impl ManagedMutationGuard {
             self.cancelled_committed = true;
         }
         Ok(())
+    }
+}
+
+impl Drop for ManagedMutationGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.cancelled_committed {
+            let cancelled = crate::decision::lifecycle::cancel(
+                false,
+                crate::decision::lifecycle::Mutation::Rejected,
+                !self.lease.inherited,
+                self.pending_nonce.is_some(),
+            );
+            debug_assert!(!cancelled);
+        }
     }
 }
 
@@ -1252,6 +1358,7 @@ pub(crate) fn installer_evidence(value: Option<&Value>) -> Value {
                 "command_completed",
                 "unchanged",
                 "previous_intent_restored",
+                "cancelled_before_switch",
             ][..],
         ),
     ] {
@@ -1511,5 +1618,287 @@ mod repair_tests {
             acq_start.elapsed() < std::time::Duration::from_millis(500),
             "M5: acquire_update_drain_fence must compile with O_NONBLOCK and never block on a FIFO"
         );
+    }
+
+    #[test]
+    fn installer_evidence_preserves_cancelled_before_switch_service_status() {
+        let ev = installer_evidence(Some(&json!({
+            "stage": "complete",
+            "staging": "complete",
+            "activation": "not_started",
+            "service": "cancelled_before_switch",
+            "failure_code": "none",
+            "restoration": {
+                "status": "cancelled",
+                "runtime": "stopped",
+                "timer": "stopped",
+                "pause_state": "paused",
+                "verified": false
+            }
+        })));
+        assert_eq!(ev["service"], "cancelled_before_switch");
+        assert_eq!(ev["stage"], "complete");
+        assert_eq!(ev["restoration"]["status"], "cancelled");
+    }
+
+    #[cfg(unix)]
+    struct AccountLockCleanup(Vec<PathBuf>);
+    #[cfg(unix)]
+    impl Drop for AccountLockCleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn unique_test_account(tag: &str) -> (String, AccountLockCleanup) {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!(
+            "{}:{}:{:?}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+        ));
+        let digest_hex = format!("{:x}", h.finalize());
+        let address = format!("0x{}", &digest_hex[..40]);
+        let mut cleanup = Vec::new();
+        if let Ok(home) = crate::store::account_home() {
+            let mut key = Sha256::new();
+            key.update(format!("test-chain\n{address}"));
+            let key_hex = format!("{:x}", key.finalize());
+            let dir = home.join(".agmi-account-locks");
+            for suffix in ["admission", "writer", "binding"] {
+                cleanup.push(dir.join(format!("{key_hex}.{suffix}")));
+            }
+        }
+        (address, AccountLockCleanup(cleanup))
+    }
+
+    #[cfg(unix)]
+    fn temp_pending_guard(
+        config_path: &Path,
+    ) -> (tempfile::TempDir, PathBuf, Vec<u8>, ManagedMutationGuard) {
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root_dir.path()).unwrap();
+        let nonce = "a".repeat(64);
+        let source_hex = "1".repeat(64);
+        let target_hex = "2".repeat(64);
+        let record = update_state::Record {
+            header: update_state::Header {
+                format: 1,
+                protocol: 1,
+                nonce: nonce.clone(),
+                root: root.clone(),
+                config: config_path.to_path_buf(),
+                source: format!("r-{source_hex}"),
+                target: format!("r-{target_hex}"),
+                digest: target_hex.clone(),
+                embedded_sha256: target_hex,
+                payload_format: 1,
+            },
+            cancelled: false,
+            payload: json!({"phase": "prepared"}),
+        };
+        update_state::save(&root, &record).unwrap();
+        let state_path = root.join(".update-state.json");
+        let original_bytes = fs::read(&state_path).unwrap();
+        let lease = update_state::Lease::acquire(&root).unwrap();
+        let guard = ManagedMutationGuard {
+            root,
+            pending_nonce: Some(nonce),
+            cancelled_committed: false,
+            lease,
+        };
+        (root_dir, state_path, original_bytes, guard)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rotate_rejects_reserved_admission_inode_without_mutating_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (address, _cleanup) = unique_test_account("rotate-admission");
+        let cred = dir.path().join("cred.txt");
+        fs::write(&cred, "pk_old_credential_value").unwrap();
+        fs::set_permissions(&cred, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        config.network.chain = "test-chain".into();
+        config.network.address = address.clone();
+        config.network.credential_file = cred;
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, toml::to_string_pretty(&config).unwrap()).unwrap();
+        let _lane_cleanup = {
+            let (_lock, store) = AccountLock::acquire(&config).unwrap();
+            let id = store.database_identity().unwrap().0;
+            let mut lane_paths = Vec::new();
+            if let Ok(home) = crate::store::account_home() {
+                let key_hex = format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(
+                        format!("test-chain\n{address}").as_bytes()
+                    )
+                );
+                let dir = home.join(".agmi-account-locks");
+                for lane in crate::capability::LaneId::ALL {
+                    lane_paths.push(dir.join(format!("{key_hex}.lane-{id}-{}", lane.as_str())));
+                }
+            }
+            AccountLockCleanup(lane_paths)
+        };
+        let home = crate::store::account_home().unwrap();
+        let admission_path = home.join(".agmi-account-locks").join(format!(
+            "{:x}.admission",
+            <sha2::Sha256 as sha2::Digest>::digest(format!("test-chain\n{address}").as_bytes())
+        ));
+        let before_meta = fs::symlink_metadata(&admission_path).unwrap();
+        config.network.credential_file = admission_path.clone();
+        fs::write(&cfg_path, toml::to_string_pretty(&config).unwrap()).unwrap();
+        let err = rotate(&cfg_path, b"pk_replacement_value", false)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        let after_meta = fs::symlink_metadata(&admission_path).unwrap();
+        assert_eq!(
+            (before_meta.dev(), before_meta.ino()),
+            (after_meta.dev(), after_meta.ino())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejected_mutations_preserve_pending_update_record_byte_for_byte() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (address, _cleanup) = unique_test_account("cli12-fence");
+        let cred = dir.path().join("cred.txt");
+        fs::write(&cred, "pk_cli12_fixture_secret").unwrap();
+        fs::set_permissions(&cred, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        config.network.chain = "test-chain".into();
+        config.network.address = address.clone();
+        config.network.credential_file = cred;
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, toml::to_string_pretty(&config).unwrap()).unwrap();
+        let (database_id, _lane_cleanup) = {
+            let (_lock, store) = AccountLock::acquire(&config).unwrap();
+            let id = store.database_identity().unwrap().0;
+            let mut lane_paths = Vec::new();
+            if let Ok(home) = crate::store::account_home() {
+                let key_hex = format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(
+                        format!("test-chain\n{address}").as_bytes()
+                    )
+                );
+                let dir = home.join(".agmi-account-locks");
+                for lane in crate::capability::LaneId::ALL {
+                    lane_paths.push(dir.join(format!("{key_hex}.lane-{id}-{}", lane.as_str())));
+                }
+            }
+            (id, AccountLockCleanup(lane_paths))
+        };
+        let home = crate::store::account_home().unwrap();
+        let binding_path = home.join(".agmi-account-locks").join(format!(
+            "{:x}.binding",
+            <sha2::Sha256 as sha2::Digest>::digest(format!("test-chain\n{address}").as_bytes())
+        ));
+        let binding_before = fs::symlink_metadata(&binding_path).unwrap();
+
+        let (_root_dir, state_path, original_bytes, mut guard) = temp_pending_guard(&cfg_path);
+
+        assert!(
+            init_with_guard(
+                &cfg_path,
+                InitOptions {
+                    account: Some(&address),
+                    network: config.network.clone(),
+                    credential_file: None,
+                    key_stdin: false,
+                    state_dir: Some(&config.state_dir),
+                    dry_run: false,
+                },
+                Some(&mut guard),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+
+        assert!(crate::registration::resume_with_guard(&cfg_path, true, Some(&mut guard)).is_err());
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+
+        let stale_token = format!("agmi.atomic-migration.v1:{}", "0".repeat(64));
+        assert!(
+            crate::store::migration::resume_with_guard(
+                &cfg_path,
+                &config.state_dir,
+                &stale_token,
+                Some(&mut guard),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+
+        assert!(crate::runtime::recovery_ack(&config, 999_999_999, Some(&mut guard)).is_err());
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+
+        assert!(
+            crate::store::recovery_refusal_with_guard(
+                &cfg_path,
+                999_999_999,
+                Some("stale-preview-token"),
+                Some(&mut guard),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+        let binding_after = fs::symlink_metadata(&binding_path).unwrap();
+        assert_eq!(
+            (binding_before.dev(), binding_before.ino()),
+            (binding_after.dev(), binding_after.ino())
+        );
+
+        let lane_before =
+            crate::store::lane_control_status(&config, crate::capability::LaneId::Judge).unwrap();
+        let valid_token = lane_before["desired"]["control_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let held_gate = crate::store::LaneAdmissionGuard::lock_existing_for_test(
+            &config,
+            &database_id,
+            crate::capability::LaneId::Judge,
+        )
+        .unwrap();
+        let lane_err = crate::store::set_lane_paused_with_guard(
+            &config,
+            crate::capability::LaneId::Judge,
+            true,
+            &valid_token,
+            Instant::now() + Duration::from_millis(120),
+            Some(&mut guard),
+        )
+        .unwrap_err();
+        drop(held_gate);
+        assert!(
+            lane_err
+                .downcast_ref::<crate::store::LaneControlError>()
+                .is_some_and(|e| matches!(e, crate::store::LaneControlError::Busy))
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+        let lane_after =
+            crate::store::lane_control_status(&config, crate::capability::LaneId::Judge).unwrap();
+        assert_eq!(lane_before["desired"], lane_after["desired"]);
     }
 }

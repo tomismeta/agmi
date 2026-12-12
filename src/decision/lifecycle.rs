@@ -354,12 +354,14 @@ pub(crate) fn advance(s: State, e: &Evidence) -> Step {
                         if e.no_seal
                             && e.compatible
                             && e.stopped
-                            && e.definitions
-                            && e.loaded
                             && s.shift == Shift::Exact
                             && e.exact_destination
                         {
-                            Step::ClearTarget
+                            if e.definitions && e.loaded {
+                                Step::ClearTarget
+                            } else {
+                                Step::Switch
+                            }
                         } else if e.no_seal
                             && s.shift == Shift::Uniform
                             && e.shift_proven
@@ -404,13 +406,14 @@ pub(crate) fn advance(s: State, e: &Evidence) -> Step {
                             && e.shift_proven
                         {
                             Step::FinishShift
-                        } else if e.compatible
-                            && e.definitions
-                            && e.loaded
-                            && s.shift == Shift::Exact
-                            && e.exact_destination
-                        {
-                            Step::ClearTarget
+                        } else if e.compatible && s.shift == Shift::Exact && e.exact_destination {
+                            if e.definitions && e.loaded {
+                                Step::ClearTarget
+                            } else if e.stopped {
+                                Step::Switch
+                            } else {
+                                Step::Hold
+                            }
                         } else {
                             Step::Hold
                         }
@@ -424,12 +427,14 @@ pub(crate) fn advance(s: State, e: &Evidence) -> Step {
                             && e.stopped
                             && e.inputs
                             && e.compatible
-                            && e.definitions
-                            && e.loaded
                             && s.shift == Shift::Exact
                             && e.exact_destination
                         {
-                            Step::MarkReady
+                            if e.definitions && e.loaded {
+                                Step::MarkReady
+                            } else {
+                                Step::Switch
+                            }
                         } else if e.no_seal
                             && e.stopped
                             && s.shift == Shift::Uniform
@@ -461,12 +466,14 @@ pub(crate) fn advance(s: State, e: &Evidence) -> Step {
                         } else if e.stopped
                             && e.inputs
                             && e.compatible
-                            && e.definitions
-                            && e.loaded
                             && s.shift == Shift::Exact
                             && e.exact_destination
                         {
-                            Step::MarkReady
+                            if e.definitions && e.loaded {
+                                Step::MarkReady
+                            } else {
+                                Step::Switch
+                            }
                         } else {
                             Step::Hold
                         }
@@ -825,11 +832,7 @@ mod kani_proofs {
             && s.shift == Shift::Exact
             && matches!(
                 s.init,
-                Init::Fresh
-                    | Init::PrivateReady
-                    | Init::Published
-                    | Init::Bound
-                    | Init::Established
+                Init::Fresh | Init::PrivateReady | Init::Published | Init::Bound
             )
             && match s.init {
                 Init::Fresh => {
@@ -840,10 +843,44 @@ mod kani_proofs {
                 }
                 Init::Published => e.stopped && e.absent_binding && e.empty_marker,
                 Init::Bound => e.stopped && e.exact_destination,
-                Init::Established => {
-                    e.exact_destination && s.conversion == Conversion::Compatible && e.no_seal
+                Init::Established | Init::Broken => false,
+            };
+        let supported_standalone_migration = s.phase == Phase::None
+            && s.selected != Selection::Foreign
+            && s.init == Init::Established
+            && match s.conversion {
+                Conversion::Compatible => {
+                    e.no_seal
+                        && ((s.shift == Shift::Exact && e.exact_destination)
+                            || (s.shift == Shift::Uniform && e.shift_proven && e.stopped))
                 }
-                Init::Broken => false,
+                Conversion::Needed | Conversion::Decision => {
+                    e.no_seal
+                        && e.stopped
+                        && ((s.shift == Shift::Exact && e.exact_destination)
+                            || (s.shift == Shift::Uniform && e.shift_proven))
+                }
+                Conversion::Approved => {
+                    e.no_seal
+                        && e.stopped
+                        && ((s.shift == Shift::Exact && e.exact_destination && e.approved)
+                            || (s.shift == Shift::Uniform && e.shift_proven))
+                }
+                Conversion::JournalReady | Conversion::ConfigCommitted => {
+                    e.stopped
+                        && e.approved
+                        && e.explicit_resume
+                        && ((s.shift == Shift::Exact && e.exact_destination)
+                            || (s.shift == Shift::Uniform && e.shift_proven))
+                }
+                Conversion::SealedComplete => {
+                    (s.shift == Shift::Exact && e.exact_destination)
+                        || (matches!(s.shift, Shift::Uniform | Shift::PartialRefresh)
+                            && e.stopped
+                            && e.approved
+                            && e.shift_proven)
+                }
+                Conversion::Conflict => false,
             };
         let supported_update = s.init == Init::Established
             && match s.phase {
@@ -895,8 +932,6 @@ mod kani_proofs {
                                     && ((s.shift == Shift::Exact
                                         && e.exact_destination
                                         && e.compatible
-                                        && e.definitions
-                                        && e.loaded
                                         && (s.cancelled || e.inputs))
                                         || (s.shift == Shift::Uniform && e.shift_proven))
                             }
@@ -940,9 +975,11 @@ mod kani_proofs {
                                     || (s.shift == Shift::Exact
                                         && e.exact_destination
                                         && e.compatible
-                                        && e.definitions
-                                        && e.loaded
-                                        && (s.cancelled || (e.stopped && e.inputs)))
+                                        && if s.cancelled {
+                                            (e.definitions && e.loaded) || e.stopped
+                                        } else {
+                                            e.stopped && e.inputs
+                                        })
                             }
                             Conversion::Conflict => false,
                         }
@@ -970,10 +1007,70 @@ mod kani_proofs {
             };
         let step = advance(s, &e);
         kani::cover!(base_ok && supported_init && step != Step::Hold);
+        kani::cover!(
+            base_ok
+                && supported_standalone_migration
+                && s.conversion == Conversion::Compatible
+                && step != Step::Hold
+        );
+        kani::cover!(
+            base_ok
+                && supported_standalone_migration
+                && matches!(s.conversion, Conversion::Needed | Conversion::Decision)
+                && step == Step::AwaitDecision
+        );
+        kani::cover!(
+            base_ok
+                && supported_standalone_migration
+                && s.conversion == Conversion::Approved
+                && step == Step::Convert
+        );
+        kani::cover!(
+            base_ok
+                && supported_standalone_migration
+                && s.conversion == Conversion::JournalReady
+                && step == Step::Resume
+        );
+        kani::cover!(
+            base_ok
+                && supported_standalone_migration
+                && s.conversion == Conversion::ConfigCommitted
+                && e.no_seal
+                && step == Step::Resume
+        );
+        kani::cover!(
+            base_ok
+                && supported_standalone_migration
+                && s.conversion == Conversion::SealedComplete
+                && s.shift == Shift::PartialRefresh
+                && step == Step::FinishShift
+        );
+        kani::cover!(
+            base_ok
+                && supported_standalone_migration
+                && s.shift == Shift::Uniform
+                && step == Step::AdoptAndRepreview
+        );
         kani::cover!(base_ok && supported_update && !s.cancelled && step != Step::Hold);
         kani::cover!(base_ok && supported_update && s.cancelled && step != Step::Hold);
+        kani::cover!(
+            base_ok
+                && supported_update
+                && s.phase == Phase::Converting
+                && !e.loaded
+                && !s.cancelled
+                && step == Step::Switch
+        );
+        kani::cover!(
+            base_ok
+                && supported_update
+                && s.phase == Phase::Converting
+                && !e.loaded
+                && s.cancelled
+                && step == Step::Switch
+        );
         kani::cover!(step == Step::Hold);
-        if base_ok && (supported_init || supported_update) {
+        if base_ok && (supported_init || supported_standalone_migration || supported_update) {
             assert_ne!(step, Step::Hold);
         }
     }

@@ -198,23 +198,51 @@ struct AckCandidate {
 }
 
 pub fn recovery_refusal(config_path: &Path, operation: i64, apply: Option<&str>) -> Result<Value> {
+    recovery_refusal_with_guard(config_path, operation, apply, None)
+}
+
+pub fn recovery_refusal_with_guard(
+    config_path: &Path,
+    operation: i64,
+    apply: Option<&str>,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     let _configuration = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load_metadata(config_path)?;
     let store = Store::read_only(&config)?.context("journal not initialized")?;
     store.routing_change_allowed(&config)?;
-    // Bind approval to file bytes, including metadata-only configuration changes.
     let revision = digest(Config::read_file_bytes(config_path)?);
-    if let Some(token) = apply {
-        drop(store);
-        let (_account, mut store) = AccountLock::acquire(&config)?;
-        let _gate = AccountAdmissionGuard::acquire(&config)?;
-        store.resolve_refusal(operation, &revision, token)
-    } else {
+    let (mut preview, audit) = {
         let snapshot = store.db.unchecked_transaction()?;
-        let (preview, _) = Store::refusal_preview(&snapshot, operation, &revision)?;
+        let out = Store::refusal_preview(&snapshot, operation, &revision)?;
         snapshot.commit()?;
-        Ok(preview)
+        out
+    };
+    let Some(token) = apply else {
+        return Ok(preview);
+    };
+    if preview["state"] == "refused"
+        && audit.as_ref().is_some_and(|audit| {
+            audit["source"] == "operator_retained_refusal"
+                && audit["preview_token"].as_str() == Some(token)
+        })
+    {
+        preview["dry_run"] = json!(false);
+        preview["resolved"] = json!(true);
+        preview["already_resolved"] = json!(true);
+        preview["reason"] = json!("already_resolved");
+        return Ok(preview);
     }
+    if preview["eligible"] != true {
+        return Err(RefusalRecoveryError("refusal_recovery_ineligible").into());
+    }
+    if preview["preview_token"].as_str() != Some(token) {
+        return Err(RefusalRecoveryError("refusal_recovery_conflict").into());
+    }
+    drop(store);
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_nonmutating(&config)?;
+    store.routing_change_allowed(&config)?;
+    store.resolve_refusal_with_guard(operation, &revision, token, guard)
 }
 
 /// Apply only the frozen preview. The stopped-writer guards and each operation's
@@ -994,7 +1022,16 @@ impl Store {
         Ok(json!({"grants":grants,"next_before":next_before}))
     }
 
+    #[cfg(test)]
     pub(crate) fn revoke_grant(&mut self, grant_id: i64) -> Result<Value> {
+        self.revoke_grant_with_guard(grant_id, None)
+    }
+
+    pub(crate) fn revoke_grant_with_guard(
+        &mut self,
+        grant_id: i64,
+        guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    ) -> Result<Value> {
         self.continuity()?;
         if grant_id <= 0 {
             bail!("grant ID must be positive");
@@ -1012,21 +1049,36 @@ impl Store {
         if consumed.context("manual grant not found")?.is_some() {
             bail!("a consumed manual grant cannot be revoked");
         }
-        let changed = tx.execute(
-            "INSERT OR IGNORE INTO manual_grant_revocations VALUES (?1,?2)",
-            params![grant_id, now()],
-        )?;
-        if changed == 1 {
-            tx.execute(
-                "INSERT INTO events(at,code) VALUES (?1,'participation_authorization_revoked')",
-                [now()],
+        let existing_revoked_at: Option<i64> = tx
+            .query_row(
+                "SELECT revoked_at FROM manual_grant_revocations WHERE grant_id=?1",
+                [grant_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let revoked_at = if let Some(existing) = existing_revoked_at {
+            existing
+        } else {
+            if let Some(g) = guard {
+                g.cancel_before_effect()?;
+            }
+            let at = now();
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO manual_grant_revocations VALUES (?1,?2)",
+                params![grant_id, at],
             )?;
-        }
-        let revoked_at: i64 = tx.query_row(
-            "SELECT revoked_at FROM manual_grant_revocations WHERE grant_id=?1",
-            [grant_id],
-            |r| r.get(0),
-        )?;
+            if changed == 1 {
+                tx.execute(
+                    "INSERT INTO events(at,code) VALUES (?1,'participation_authorization_revoked')",
+                    [at],
+                )?;
+            }
+            tx.query_row(
+                "SELECT revoked_at FROM manual_grant_revocations WHERE grant_id=?1",
+                [grant_id],
+                |r| r.get(0),
+            )?
+        };
         tx.commit()?;
         Ok(json!({"grant_id":grant_id,"revoked":true,"revoked_at":revoked_at}))
     }
@@ -1433,12 +1485,30 @@ impl Store {
     /// zero index backfills, and zero unbounded event-log pruning). Fails closed with zero
     /// mutations on any database write, file replacement, expired Judge proof, malformed
     /// policy or non-`i64` ack fields.
+    #[cfg(test)]
     pub(crate) fn acknowledge_historical_batch_with_plan(
         &mut self,
         config: &Config,
         lane: Option<LaneId>,
         older_than_seconds: Option<u64>,
         plan: BulkAckPlan,
+    ) -> Result<Value> {
+        self.acknowledge_historical_batch_with_plan_guarded(
+            config,
+            lane,
+            older_than_seconds,
+            plan,
+            None,
+        )
+    }
+
+    pub(crate) fn acknowledge_historical_batch_with_plan_guarded(
+        &mut self,
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+        plan: BulkAckPlan,
+        guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
     ) -> Result<Value> {
         let BulkAckPlan {
             candidates: planned_candidates,
@@ -1499,7 +1569,7 @@ impl Store {
             );
         }
         let min_age_i64 = older_than_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
-        let mut selected = Vec::with_capacity(planned_candidates.len());
+        let mut updates: Vec<(AckCandidate, String)> = Vec::with_capacity(planned_candidates.len());
         if !planned_candidates.is_empty() {
             let (policy_col, ev_join) = if self.has_table("operation_evidence")? {
                 (
@@ -1605,25 +1675,34 @@ impl Store {
                     planned.id
                 );
                 policy["operator_acknowledged_at"] = json!(at);
+                updates.push((
+                    AckCandidate {
+                        id: planned.id,
+                        kind: planned.kind,
+                        work_key: planned.work_key.clone(),
+                        epoch: planned.epoch,
+                        created_at: planned.created_at,
+                        updated_at: planned.updated_at,
+                    },
+                    serde_json::to_string(&policy)?,
+                ));
+            }
+        }
+        let mut selected = Vec::with_capacity(updates.len());
+        let ack_at = if !updates.is_empty() {
+            Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+            if let Some(g) = guard {
+                g.cancel_before_effect()?;
+            }
+            for (candidate, serialized_policy) in updates {
                 tx.execute(
                     "INSERT INTO operation_evidence(operation_id,policy)
                      VALUES (?1,?2)
                      ON CONFLICT(operation_id) DO UPDATE SET policy=excluded.policy",
-                    params![planned.id, serde_json::to_string(&policy)?],
+                    params![candidate.id, serialized_policy],
                 )?;
-                selected.push(AckCandidate {
-                    id: planned.id,
-                    kind: planned.kind,
-                    work_key: planned.work_key.clone(),
-                    epoch: planned.epoch,
-                    created_at: planned.created_at,
-                    updated_at: planned.updated_at,
-                });
+                selected.push(candidate);
             }
-        }
-        let ack_at = if !selected.is_empty() {
-            // Bounded O(1) audit event append; omit unbounded event-log backlog pruning
-            // so the writer-locked ack transaction stays strictly bounded.
             tx.execute(
                 "INSERT INTO events(at,code,kind,operation_id)
                  VALUES (?1,'operator_uncertainty_acknowledged_batch',?2,NULL)",

@@ -134,6 +134,24 @@ pub(super) fn verified_pinned_executable(
     selected: &Path,
     verified_selected: Option<File>,
 ) -> Result<File> {
+    verified_pinned_executable_in_home(
+        root,
+        &crate::store::account_home()?,
+        config_path,
+        record,
+        selected,
+        verified_selected,
+    )
+}
+
+pub(super) fn verified_pinned_executable_in_home(
+    root: &Path,
+    home: &Path,
+    config_path: &Path,
+    record: &Record,
+    selected: &Path,
+    verified_selected: Option<File>,
+) -> Result<File> {
     let h = &record.header;
     ensure!(
         h.config == fs::canonicalize(config_path)?,
@@ -148,7 +166,7 @@ pub(super) fn verified_pinned_executable(
         fs::symlink_metadata(&release)?.is_dir(),
         "pinned release is missing"
     );
-    account_owned_ancestors(&release, &crate::store::account_home()?)?;
+    account_owned_ancestors(&release, home)?;
     let executable = match verified_selected {
         Some(executable) if selected == Path::new(&h.target) => executable,
         _ => verified_release_executable(&release, &h.target, false)?,
@@ -234,15 +252,24 @@ pub(in super::super) fn guard_managed_recovery(
     require_runtime_replay_fence(&selected_runtime_executable(root, &selected)?)
 }
 
-pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
-    let Some(root) = managed_root(config_path)? else {
-        return Ok(());
-    };
+pub(super) fn guard_managed_run_with(
+    installation: &Installation,
+    config_path: &Path,
+    running_exe: &Path,
+) -> Result<()> {
+    let root = &installation.root;
     let selected = fs::read_link(root.join("current"))?;
-    let Some(record) = update_state::read(&root)? else {
-        return require_runtime_replay_fence(&selected_runtime_executable(&root, &selected)?);
+    let Some(record) = update_state::read(root)? else {
+        return require_runtime_replay_fence(&selected_runtime_executable(root, &selected)?);
     };
-    let pinned = verified_pinned_executable(&root, config_path, &record, &selected, None)?;
+    let pinned = verified_pinned_executable_in_home(
+        root,
+        &installation.home,
+        config_path,
+        &record,
+        &selected,
+        None,
+    )?;
     ensure!(
         record.header.payload_format == 1,
         "unsupported target update payload"
@@ -269,10 +296,54 @@ pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
     } else {
         crate::decision::lifecycle::Selection::Foreign
     };
+    let running = File::open(running_exe)?;
+    let same_image = same_executable(&running.metadata()?, &pinned.metadata()?);
+    let running_matches = same_image || digest_cancellable(running, false)? == record.header.digest;
+    let pins = running_matches && (same_image || selected_replay_fence_capable(&pinned, false));
+    let inspection = migration::inspect_upgrade(config_path);
+    let compatible = inspection
+        .as_ref()
+        .is_ok_and(|obs| obs.kind == UpgradeKind::Compatible);
+    let authority = inspection.as_ref().is_ok_and(|obs| {
+        serde_json::to_value(&obs.database_id).ok().as_ref() == Some(&record.payload["database_id"])
+            && (record.payload["dispatch_sequence"].is_null()
+                || obs
+                    .dispatch_sequence
+                    .zip(record.payload["dispatch_sequence"].as_i64())
+                    .is_some_and(|(actual, before)| actual >= before))
+    });
+    let definitions = installation.canonical_definitions_verified();
+    let loaded = installation
+        .loaded_cancellable(&record.header.target, false)
+        .is_ok()
+        && installation.repair_loaded(false).is_ok();
+    let ready = matches!(
+        phase,
+        crate::decision::lifecycle::Phase::RuntimeReady
+            | crate::decision::lifecycle::Phase::Restoring
+            | crate::decision::lifecycle::Phase::Complete
+    ) && record.payload["revision"].as_str().is_some_and(|expected| {
+        crate::config::Config::load(config_path)
+            .and_then(|cfg| cfg.revision())
+            .is_ok_and(|actual| actual == expected)
+    });
+    let inputs = upgrade_inputs(config_path).ok().as_deref() == record.payload["inputs"].as_str();
+    let no_seal = inspection.as_ref().is_ok_and(|obs| {
+        migration::status(&obs.state_dir).is_ok_and(|s| seal_phase_uncommitted(s["phase"].as_str()))
+    });
+    let exact_destination = fs::canonicalize(config_path)
+        .is_ok_and(|path| path == record.header.config)
+        && inspection
+            .as_ref()
+            .is_ok_and(|obs| obs.state_dir.is_absolute());
     let state = crate::decision::lifecycle::State {
         phase,
         selected: sel,
-        conversion: crate::decision::lifecycle::Conversion::Compatible,
+        conversion: if compatible {
+            crate::decision::lifecycle::Conversion::Compatible
+        } else {
+            crate::decision::lifecycle::Conversion::Conflict
+        },
         shift: crate::decision::lifecycle::Shift::Exact,
         init: crate::decision::lifecycle::Init::Established,
         cancelled: record.cancelled,
@@ -280,26 +351,21 @@ pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
         decision: false,
     };
     let evidence = crate::decision::lifecycle::Evidence {
-        lease: false,
-        nonce: true,
-        pins: true,
-        compatible: true,
-        authority: true,
+        lease: std::env::var_os("AGMI_UPDATE_LEASE_FD").is_some(),
+        nonce: hex(&record.header.nonce, 64),
+        pins,
+        compatible,
+        authority,
         approved: false,
         stopped: false,
-        inputs: true,
-        definitions: true,
-        loaded: true,
-        ready: matches!(
-            phase,
-            crate::decision::lifecycle::Phase::RuntimeReady
-                | crate::decision::lifecycle::Phase::Restoring
-                | crate::decision::lifecycle::Phase::Complete
-        ),
+        inputs,
+        definitions,
+        loaded,
+        ready,
         owned_pause: false,
         source_unchanged: false,
-        no_seal: true,
-        exact_destination: true,
+        no_seal,
+        exact_destination,
         shift_proven: false,
         explicit_resume: false,
         absent_binding: false,
@@ -311,13 +377,16 @@ pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
         crate::decision::lifecycle::startup(state, &evidence),
         "pending update fences runtime startup"
     );
-    let running = File::open("/proc/self/exe")?;
-    ensure!(
-        same_executable(&running.metadata()?, &pinned.metadata()?)
-            || digest_cancellable(running, false)? == record.header.digest,
-        "only the pinned update target may start"
-    );
     Ok(())
+}
+
+pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
+    let Some(_root) = managed_root(config_path)? else {
+        return Ok(());
+    };
+    let home = crate::store::account_home()?;
+    let installation = Installation::new(home)?;
+    guard_managed_run_with(&installation, config_path, Path::new("/proc/self/exe"))
 }
 
 pub(in super::super) fn installed_identity() -> Result<InstalledIdentity> {
@@ -574,7 +643,16 @@ impl Installation {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn repair_runtime(&self, repair: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        self.repair_runtime_with_nonce(None, repair)
+    }
+
+    pub(super) fn repair_runtime_with_nonce(
+        &self,
+        pending_nonce: Option<&str>,
+        repair: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
         let (id, intent) = (|| {
             ensure!(self.lock.is_some(), "repair requires the installer lock");
             let id = self.repair_release()?;
@@ -599,11 +677,12 @@ impl Installation {
                 let _stop_exclusion = self.acquire_stop_exclusion().inspect_err(|_| {
                     failure = Some("repair_runtime_unavailable");
                 })?;
+                self.cancel_pending_update(pending_nonce).inspect_err(|_| {
+                    failure = Some("repair_runtime_unavailable");
+                })?;
                 stop_attempted = true;
                 restoration["manager_action"] = json!("runtime_stop_attempted");
                 failure = Some("repair_runtime_stop_failed");
-                // Let systemctl finish the stop job even when a handled
-                // cancellation arrives; then skip the action and restore.
                 ensure!(
                     self.systemctl(&["stop", "agmi.service"], false)?
                         .status
@@ -615,6 +694,10 @@ impl Installation {
                     "runtime did not stop"
                 );
                 restoration["manager_action"] = json!("runtime_stop");
+            } else {
+                self.cancel_pending_update(pending_nonce).inspect_err(|_| {
+                    failure = Some("repair_runtime_unavailable");
+                })?;
             }
             failure = None;
             checkpoint()?;
@@ -668,7 +751,7 @@ pub(in super::super) fn with_repair_runtime(
         return caller_managed_repair("installation_absent", repair);
     }
     let cancellation = InstallerCancellation::acquire().map_err(repair_unavailable)?;
-    (|| {
+    let pending_nonce = (|| {
         ensure!(
             fs::symlink_metadata(&installation.root)?.is_dir(),
             "release root is not a real directory"
@@ -696,11 +779,9 @@ pub(in super::super) fn with_repair_runtime(
                 "repair executable changed"
             );
         }
-        if let Some(mut record) = update_state::read(&installation.root)? {
-            record.cancelled = true;
-            update_state::save(&installation.root, &record)?;
-        }
-        Ok::<_, anyhow::Error>(())
+        let pending_nonce =
+            update_state::read(&installation.root)?.map(|record| record.header.nonce);
+        Ok::<_, anyhow::Error>(pending_nonce)
     })()
     .map_err(repair_unavailable)?;
     if !exists(&installation.root.join("current")).map_err(repair_unavailable)? {
@@ -718,7 +799,7 @@ pub(in super::super) fn with_repair_runtime(
         drop(cancellation);
         return caller_managed_repair("installation_absent", repair);
     }
-    installation.repair_runtime(repair)
+    installation.repair_runtime_with_nonce(pending_nonce.as_deref(), repair)
 }
 impl Drop for Installation {
     fn drop(&mut self) {

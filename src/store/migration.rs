@@ -837,23 +837,110 @@ pub(super) fn validate_format4_source(db: &Connection) -> Result<()> {
     conversion::validate_source(db, 4)
 }
 
-fn check_exact_source_lane_state(db: &Connection, version: i64) -> Result<()> {
-    if version >= 4 {
-        match classify_required_lane_state(db)? {
-            LaneStateMatch::Exact => {}
-            LaneStateMatch::UniformShift { .. } => bail!(DEVICE_SHIFT_ADOPT_MESSAGE),
-        }
-    }
-    Ok(())
+struct MigrationObservation {
+    conversion: crate::decision::lifecycle::Conversion,
+    shift: crate::decision::lifecycle::Shift,
+    authority: bool,
+    approved: bool,
+    stopped: bool,
+    no_seal: bool,
+    exact_destination: bool,
+    shift_proven: bool,
+    explicit_resume: bool,
 }
 
-fn check_source_binding_anchors(
+fn evaluate_migration_step(obs: MigrationObservation) -> crate::decision::lifecycle::Step {
+    let state = crate::decision::lifecycle::State {
+        phase: crate::decision::lifecycle::Phase::None,
+        selected: crate::decision::lifecycle::Selection::Same,
+        conversion: obs.conversion,
+        shift: obs.shift,
+        init: crate::decision::lifecycle::Init::Established,
+        cancelled: false,
+        pause_pending: false,
+        decision: false,
+    };
+    let evidence = crate::decision::lifecycle::Evidence {
+        lease: false,
+        nonce: false,
+        pins: true,
+        compatible: obs.conversion == crate::decision::lifecycle::Conversion::Compatible,
+        authority: obs.authority,
+        approved: obs.approved,
+        stopped: obs.stopped,
+        inputs: true,
+        definitions: false,
+        loaded: false,
+        ready: false,
+        owned_pause: false,
+        source_unchanged: false,
+        no_seal: obs.no_seal,
+        exact_destination: obs.exact_destination,
+        shift_proven: obs.shift_proven,
+        explicit_resume: obs.explicit_resume,
+        absent_binding: false,
+        empty_marker: false,
+        absent_final: false,
+        active_intent_current: false,
+    };
+    crate::decision::lifecycle::migration(state, &evidence)
+}
+
+fn enforce_preseal_transition(
+    conversion: crate::decision::lifecycle::Conversion,
+    shift: crate::decision::lifecycle::Shift,
+    approved: bool,
+) -> Result<crate::decision::lifecycle::Step> {
+    let exact = shift == crate::decision::lifecycle::Shift::Exact;
+    let step = evaluate_migration_step(MigrationObservation {
+        conversion,
+        shift,
+        authority: exact,
+        approved,
+        stopped: true,
+        no_seal: true,
+        exact_destination: exact,
+        shift_proven: matches!(
+            shift,
+            crate::decision::lifecycle::Shift::Uniform
+                | crate::decision::lifecycle::Shift::PartialRefresh
+        ),
+        explicit_resume: false,
+    });
+    match step {
+        crate::decision::lifecycle::Step::AdoptAndRepreview => bail!(DEVICE_SHIFT_ADOPT_MESSAGE),
+        crate::decision::lifecycle::Step::Hold => {
+            bail!("migration destination or authority state cannot proceed")
+        }
+        other => Ok(other),
+    }
+}
+
+fn observe_source_lane_shift(
+    db: &Connection,
+    version: i64,
+) -> Result<crate::decision::lifecycle::Shift> {
+    if version >= 4 {
+        match classify_required_lane_state(db)? {
+            LaneStateMatch::Exact => Ok(crate::decision::lifecycle::Shift::Exact),
+            LaneStateMatch::UniformShift { .. } => Ok(crate::decision::lifecycle::Shift::Uniform),
+        }
+    } else {
+        Ok(crate::decision::lifecycle::Shift::Exact)
+    }
+}
+
+fn observe_binding_anchor_shift(
     config: &Config,
     binding: &Binding,
     version: i64,
     writer_metadata: Option<&fs::Metadata>,
     admission_metadata: Option<&fs::Metadata>,
-) -> Result<()> {
+) -> Result<crate::decision::lifecycle::Shift> {
+    let mut writer_shifted = false;
+    let mut admission_shifted = false;
+    let mut checked_writer = false;
+    let mut checked_admission = false;
     let writer = lock_path(config, "writer")?;
     if version >= 4 || binding.writer_inode.is_some() {
         let fetched;
@@ -866,9 +953,8 @@ fn check_source_binding_anchors(
         };
         binding.check_writer(&writer, meta)?;
         let live_writer = WriterInode::from_metadata(meta)?;
-        if binding.writer_inode.is_some_and(|w| w != live_writer) {
-            bail!(DEVICE_SHIFT_ADOPT_MESSAGE);
-        }
+        checked_writer = true;
+        writer_shifted = binding.writer_inode.is_some_and(|w| w != live_writer);
     }
     let admission = lock_path(config, "admission")?;
     if version >= 4 || binding.admission_inode.is_some() {
@@ -882,12 +968,73 @@ fn check_source_binding_anchors(
         };
         binding.check_admission(&admission, meta)?;
         let live_admission = WriterInode::from_metadata(meta)?;
-        if binding.admission_inode.is_some_and(|a| a != live_admission) {
-            bail!(DEVICE_SHIFT_ADOPT_MESSAGE);
-        }
+        checked_admission = true;
+        admission_shifted = binding.admission_inode.is_some_and(|a| a != live_admission);
     } else if version == 3 && admission_metadata.is_none() {
         lane_control::opened_file(&admission, false, false)?;
     }
+    if !writer_shifted && !admission_shifted {
+        Ok(crate::decision::lifecycle::Shift::Exact)
+    } else if (!checked_writer || writer_shifted) && (!checked_admission || admission_shifted) {
+        Ok(crate::decision::lifecycle::Shift::Uniform)
+    } else {
+        Ok(crate::decision::lifecycle::Shift::PartialRefresh)
+    }
+}
+
+fn combine_source_shifts(
+    lane_shift: crate::decision::lifecycle::Shift,
+    anchor_shift: crate::decision::lifecycle::Shift,
+    version: i64,
+) -> crate::decision::lifecycle::Shift {
+    use crate::decision::lifecycle::Shift;
+    if version < 4 {
+        return anchor_shift;
+    }
+    match (lane_shift, anchor_shift) {
+        (Shift::Exact, Shift::Exact) => Shift::Exact,
+        (Shift::Uniform, Shift::Uniform) => Shift::Uniform,
+        (Shift::Exact, Shift::Uniform)
+        | (Shift::Uniform, Shift::Exact)
+        | (Shift::Exact | Shift::Uniform, Shift::PartialRefresh)
+        | (Shift::PartialRefresh, Shift::Exact | Shift::Uniform | Shift::PartialRefresh) => {
+            Shift::PartialRefresh
+        }
+        _ => Shift::Unsupported,
+    }
+}
+
+fn check_exact_source_lane_state(db: &Connection, version: i64) -> Result<()> {
+    let shift = observe_source_lane_shift(db, version)?;
+    let step =
+        enforce_preseal_transition(crate::decision::lifecycle::Conversion::Needed, shift, false)?;
+    ensure!(
+        step == crate::decision::lifecycle::Step::AwaitDecision,
+        "source lane state requires exact authority"
+    );
+    Ok(())
+}
+
+fn check_source_binding_anchors(
+    config: &Config,
+    binding: &Binding,
+    version: i64,
+    writer_metadata: Option<&fs::Metadata>,
+    admission_metadata: Option<&fs::Metadata>,
+) -> Result<()> {
+    let shift = observe_binding_anchor_shift(
+        config,
+        binding,
+        version,
+        writer_metadata,
+        admission_metadata,
+    )?;
+    let step =
+        enforce_preseal_transition(crate::decision::lifecycle::Conversion::Needed, shift, false)?;
+    ensure!(
+        step == crate::decision::lifecycle::Step::AwaitDecision,
+        "source authority anchors require exact match"
+    );
     Ok(())
 }
 
@@ -1121,100 +1268,74 @@ fn inspect_pending(
         );
     }
     check_sealed_contents(db, &candidate, sealed, target, shift)?;
+    if target >= 4 {
+        check_current_binding_with_shift(&candidate, snapshot, shift)?;
+    } else {
+        let binding = read_private_bytes(&lock_path(&candidate, "binding")?, 4096)?;
+        let original: Option<Vec<u8>> = serde_json::from_value(snapshot["binding_bytes"].clone())?;
+        let witness = marker(&candidate)?;
+        let old_witness: Vec<u8> = serde_json::from_value(snapshot["marker"].clone())?;
+        if snapshot["branch"] == "established_authority" {
+            ensure!(
+                binding == original && witness == old_witness,
+                "sealed binding changed"
+            );
+        } else {
+            let expected = Binding {
+                location: snapshot["location"]
+                    .as_str()
+                    .context("location missing")?
+                    .into(),
+                identity: digest(identity(&candidate)?),
+                database_id: snapshot["database_id"]
+                    .as_str()
+                    .context("ID missing")?
+                    .into(),
+                dispatch_sequence: snapshot["dispatch_sequence"]
+                    .as_i64()
+                    .context("sequence missing")?,
+                writer_inode: None,
+                admission_inode: None,
+            };
+            ensure!(
+                (binding.is_none() && witness == old_witness)
+                    || (binding
+                        .as_ref()
+                        .map(|raw| serde_json::from_slice::<Value>(raw))
+                        .transpose()?
+                        == Some(serde_json::to_value(expected)?)
+                        && (witness == old_witness || witness == WRITER_MARKER)),
+                "sealed historical adoption conflicts"
+            );
+        }
+    }
+    let conversion = if sealed["candidate_toml"].as_str().map(str::as_bytes) == Some(source) {
+        crate::decision::lifecycle::Conversion::ConfigCommitted
+    } else if sealed["source_toml"].as_str().map(str::as_bytes) == Some(source) {
+        crate::decision::lifecycle::Conversion::JournalReady
+    } else {
+        crate::decision::lifecycle::Conversion::Conflict
+    };
     let kernel_shift = if shift.is_some() {
         crate::decision::lifecycle::Shift::Uniform
     } else {
         crate::decision::lifecycle::Shift::Exact
     };
-    let mig_state = crate::decision::lifecycle::State {
-        phase: crate::decision::lifecycle::Phase::None,
-        selected: crate::decision::lifecycle::Selection::Same,
-        conversion: if sealed["phase"].as_str() == Some("config_committed") {
-            crate::decision::lifecycle::Conversion::ConfigCommitted
-        } else if sealed["phase"].as_str() == Some("complete") {
-            crate::decision::lifecycle::Conversion::SealedComplete
-        } else {
-            crate::decision::lifecycle::Conversion::JournalReady
-        },
+    let step = evaluate_migration_step(MigrationObservation {
+        conversion,
         shift: kernel_shift,
-        init: crate::decision::lifecycle::Init::Established,
-        cancelled: false,
-        pause_pending: false,
-        decision: false,
-    };
-    let mig_evidence = crate::decision::lifecycle::Evidence {
-        lease: false,
-        nonce: false,
-        pins: true,
-        compatible: true,
         authority: true,
         approved: true,
         stopped: true,
-        inputs: true,
-        definitions: true,
-        loaded: true,
-        ready: true,
-        owned_pause: false,
-        source_unchanged: false,
         no_seal: false,
         exact_destination: shift.is_none(),
         shift_proven: shift.is_some(),
         explicit_resume: true,
-        absent_binding: false,
-        empty_marker: false,
-        absent_final: false,
-        active_intent_current: false,
-    };
+    });
     ensure!(
-        matches!(
-            crate::decision::lifecycle::migration(mig_state, &mig_evidence),
-            crate::decision::lifecycle::Step::Resume
-                | crate::decision::lifecycle::Step::FinishShift
-                | crate::decision::lifecycle::Step::Ready
-        ),
+        step == crate::decision::lifecycle::Step::Resume,
         "sealed migration state cannot resume under verified authority"
     );
-    if target >= 4 {
-        check_current_binding_with_shift(&candidate, snapshot, shift)?;
-        return Ok(());
-    }
-    let binding = read_private_bytes(&lock_path(&candidate, "binding")?, 4096)?;
-    let original: Option<Vec<u8>> = serde_json::from_value(snapshot["binding_bytes"].clone())?;
-    let witness = marker(&candidate)?;
-    let old_witness: Vec<u8> = serde_json::from_value(snapshot["marker"].clone())?;
-    if snapshot["branch"] == "established_authority" {
-        ensure!(
-            binding == original && witness == old_witness,
-            "sealed binding changed"
-        );
-    } else {
-        let expected = Binding {
-            location: snapshot["location"]
-                .as_str()
-                .context("location missing")?
-                .into(),
-            identity: digest(identity(&candidate)?),
-            database_id: snapshot["database_id"]
-                .as_str()
-                .context("ID missing")?
-                .into(),
-            dispatch_sequence: snapshot["dispatch_sequence"]
-                .as_i64()
-                .context("sequence missing")?,
-            writer_inode: None,
-            admission_inode: None,
-        };
-        ensure!(
-            (binding.is_none() && witness == old_witness)
-                || (binding
-                    .as_ref()
-                    .map(|raw| serde_json::from_slice::<Value>(raw))
-                    .transpose()?
-                    == Some(serde_json::to_value(expected)?)
-                    && (witness == old_witness || witness == WRITER_MARKER)),
-            "sealed historical adoption conflicts"
-        );
-    }
     Ok(())
 }
 fn rows(db: &Connection, table: &str, mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
@@ -1470,6 +1591,21 @@ fn preview_value(
         "configuration shape does not match the supported source journal format"
     );
     let risk = preservation_risk(p, unresolved);
+    let conversion = if risk["risk_change_required"] == true
+        || matches!(
+            state["branch"].as_str(),
+            Some("initial_adoption" | "legacy_adoption")
+        ) {
+        crate::decision::lifecycle::Conversion::Decision
+    } else {
+        crate::decision::lifecycle::Conversion::Needed
+    };
+    let preview_step =
+        enforce_preseal_transition(conversion, crate::decision::lifecycle::Shift::Exact, false)?;
+    ensure!(
+        preview_step == crate::decision::lifecycle::Step::AwaitDecision,
+        "migration preview transition refused"
+    );
     let seal = json!({"format":FORMAT,"target_journal_format":CURRENT_JOURNAL_FORMAT,
         "config_path":path,"source_sha256":digest(&p.source),
         "candidate_sha256":digest(p.candidate.as_bytes()),"effective_revision":p.config.revision()?,
@@ -1519,61 +1655,7 @@ fn validate_preseal_destination(
     Ok(())
 }
 
-fn check_preseal_migration_step(
-    conversion: crate::decision::lifecycle::Conversion,
-    shift: crate::decision::lifecycle::Shift,
-) -> crate::decision::lifecycle::Step {
-    let state = crate::decision::lifecycle::State {
-        phase: crate::decision::lifecycle::Phase::None,
-        selected: crate::decision::lifecycle::Selection::Same,
-        conversion,
-        shift,
-        init: crate::decision::lifecycle::Init::Established,
-        cancelled: false,
-        pause_pending: false,
-        decision: false,
-    };
-    let evidence = crate::decision::lifecycle::Evidence {
-        lease: false,
-        nonce: false,
-        pins: true,
-        compatible: conversion == crate::decision::lifecycle::Conversion::Compatible,
-        authority: true,
-        approved: false,
-        stopped: true,
-        inputs: true,
-        definitions: true,
-        loaded: true,
-        ready: true,
-        owned_pause: false,
-        source_unchanged: false,
-        no_seal: true,
-        exact_destination: shift == crate::decision::lifecycle::Shift::Exact,
-        shift_proven: matches!(
-            shift,
-            crate::decision::lifecycle::Shift::Uniform
-                | crate::decision::lifecycle::Shift::PartialRefresh
-        ),
-        explicit_resume: false,
-        absent_binding: false,
-        empty_marker: false,
-        absent_final: false,
-        active_intent_current: false,
-    };
-    crate::decision::lifecycle::migration(state, &evidence)
-}
-
 fn is_already_current_noop(p: &Prepared, db: &Connection, locks: &Locks) -> Result<bool> {
-    let _ = (
-        check_preseal_migration_step(
-            crate::decision::lifecycle::Conversion::Decision,
-            crate::decision::lifecycle::Shift::PartialRefresh,
-        ),
-        check_preseal_migration_step(
-            crate::decision::lifecycle::Conversion::Conflict,
-            crate::decision::lifecycle::Shift::Unsupported,
-        ),
-    );
     if p.legacy.is_some() || p.has_retired_marker || p.source != p.candidate.as_bytes() {
         return Ok(false);
     }
@@ -1604,7 +1686,7 @@ fn is_already_current_noop(p: &Prepared, db: &Connection, locks: &Locks) -> Resu
     ensure!(generation >= 0, "invalid control generation");
     ensure!(stored == identity(&p.config)?, "journal identity mismatch");
     conversion::validate_source(db, version)?;
-    check_exact_source_lane_state(db, version)?;
+    let lane_shift = observe_source_lane_shift(db, version)?;
     let (id, sequence) = authority(db)?;
     locks.check(&p.config)?;
     let witness = writer_marker(&locks.writer.0)?;
@@ -1623,13 +1705,14 @@ fn is_already_current_noop(p: &Prepared, db: &Connection, locks: &Locks) -> Resu
     );
     let writer_meta = locks.writer.0.metadata()?;
     let admission_meta = locks.admission.0.metadata()?;
-    check_source_binding_anchors(
+    let anchor_shift = observe_binding_anchor_shift(
         &p.config,
         &binding,
         version,
         Some(&writer_meta),
         Some(&admission_meta),
     )?;
+    let combined_shift = combine_source_shifts(lane_shift, anchor_shift, version);
     let profile: Option<String> = if table_exists(db, "routing_profile")? {
         db.query_row(
             "SELECT profile FROM routing_profile WHERE singleton=1",
@@ -1647,6 +1730,15 @@ fn is_already_current_noop(p: &Prepared, db: &Connection, locks: &Locks) -> Resu
             |profile| profile == expected_profile
         ),
         "migration cannot rotate API routing"
+    );
+    let step = enforce_preseal_transition(
+        crate::decision::lifecycle::Conversion::Compatible,
+        combined_shift,
+        false,
+    )?;
+    ensure!(
+        step == crate::decision::lifecycle::Step::Ready,
+        "current configuration and journal are not ready"
     );
     Ok(true)
 }
@@ -1704,6 +1796,16 @@ pub fn apply(
     expected_token: &str,
     accept_risk_change: Option<&str>,
 ) -> Result<Value> {
+    apply_with_guard(path, input, expected_token, accept_risk_change, None)
+}
+
+pub fn apply_with_guard(
+    path: &Path,
+    input: &Value,
+    expected_token: &str,
+    accept_risk_change: Option<&str>,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     let path = absolute(path)?;
     let directory = crate::admin::lock_config_directory(&path)?;
     let p = prepare(&path, input)?;
@@ -1717,6 +1819,15 @@ pub fn apply(
         }
         let initial = preview_value(&path, &p, input, Some(db), &locks)?;
         approved(&initial, expected_token, accept_risk_change)?;
+        let initial_step = enforce_preseal_transition(
+            crate::decision::lifecycle::Conversion::Approved,
+            crate::decision::lifecycle::Shift::Exact,
+            true,
+        )?;
+        ensure!(
+            initial_step == crate::decision::lifecycle::Step::Convert,
+            "approved migration conversion transition refused"
+        );
         locks.lanes = Some(
             if initial["snapshot"]["source_schema"]
                 .as_i64()
@@ -1724,6 +1835,11 @@ pub fn apply(
             {
                 open_required_lane_gates(&p.config, db, &locks.admission, &locks.writer)?
             } else {
+                locks.check(&p.config)?;
+                ensure!(bytes(&path)? == p.source, "source configuration changed");
+                if let Some(g) = guard.as_mut() {
+                    g.cancel_before_effect()?;
+                }
                 provision_lane_gates(
                     &p.config,
                     initial["snapshot"]["database_id"]
@@ -1740,6 +1856,18 @@ pub fn apply(
         locks.sync_admission(&p.config)?;
         locks.check(&p.config)?;
         ensure!(bytes(&path)? == p.source, "source configuration changed");
+        let convert_step = enforce_preseal_transition(
+            crate::decision::lifecycle::Conversion::Approved,
+            crate::decision::lifecycle::Shift::Exact,
+            true,
+        )?;
+        ensure!(
+            convert_step == crate::decision::lifecycle::Step::Convert,
+            "approved migration conversion transition refused"
+        );
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         seal_conversion(
             &tx,
             &p,
@@ -1758,7 +1886,15 @@ pub fn apply(
         current_destination(&p.config, &preview["snapshot"])?;
         check_current_binding(&p.config, &preview["snapshot"])?;
         tx.commit()?;
-        finish(&path, &directory, &p.config, db, &mut locks, expected_token)
+        finish(
+            &path,
+            &directory,
+            &p.config,
+            db,
+            &mut locks,
+            expected_token,
+            guard,
+        )
     } else {
         let preview = preview_value(&path, &p, input, None, &locks)?;
         approved(&preview, expected_token, accept_risk_change)?;
@@ -1768,6 +1904,19 @@ pub fn apply(
             "authority appeared; obtain a new preview"
         );
         ensure!(bytes(&path)? == p.source, "source configuration changed");
+        let convert_step = enforce_preseal_transition(
+            crate::decision::lifecycle::Conversion::Approved,
+            crate::decision::lifecycle::Shift::Exact,
+            true,
+        )?;
+        ensure!(
+            convert_step == crate::decision::lifecycle::Step::Convert,
+            "approved config-only migration transition refused"
+        );
+        directory.check_not_reserved(&path)?;
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         directory.persist_file(&path, p.candidate.as_bytes())?;
         Ok(
             json!({"phase":"complete","branch":"config_only","token":expected_token,"participation_resumed":false}),
@@ -2219,6 +2368,34 @@ fn install_current_binding_with_shift(
     Ok(())
 }
 
+fn observe_complete_shift(
+    config: &Config,
+    db: &Connection,
+    locks: &Locks,
+    target: i64,
+) -> Result<crate::decision::lifecycle::Shift> {
+    if target < 4 {
+        return Ok(crate::decision::lifecycle::Shift::Exact);
+    }
+    let Some(binding) = read_binding(config)? else {
+        return Ok(crate::decision::lifecycle::Shift::Exact);
+    };
+    if binding.writer_inode.is_none() || binding.admission_inode.is_none() {
+        return Ok(crate::decision::lifecycle::Shift::Exact);
+    }
+    let writer_meta = locks.writer.0.metadata()?;
+    let admission_meta = locks.admission.0.metadata()?;
+    let anchor_shift = observe_binding_anchor_shift(
+        config,
+        &binding,
+        target,
+        Some(&writer_meta),
+        Some(&admission_meta),
+    )?;
+    let lane_shift = observe_source_lane_shift(db, target)?;
+    Ok(combine_source_shifts(lane_shift, anchor_shift, target))
+}
+
 fn finish(
     path: &Path,
     directory: &crate::admin::ConfigDirectoryGuard,
@@ -2226,6 +2403,7 @@ fn finish(
     db: &mut Connection,
     locks: &mut Locks,
     token: &str,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     let (phase, _, sealed) = record(db, Some(token))?;
     ensure!(
@@ -2249,10 +2427,38 @@ fn finish(
         "sealed bytes corrupt"
     );
     if phase == "complete" {
-        ensure!(
-            bytes(path)? == new.as_bytes(),
-            "completed migration config differs"
-        );
+        let installed = bytes(path)?;
+        let conversion = if installed == new.as_bytes() {
+            crate::decision::lifecycle::Conversion::SealedComplete
+        } else {
+            crate::decision::lifecycle::Conversion::Conflict
+        };
+        let complete_shift = observe_complete_shift(config, db, locks, target)
+            .unwrap_or(crate::decision::lifecycle::Shift::Unsupported);
+        let complete_step = evaluate_migration_step(MigrationObservation {
+            conversion,
+            shift: complete_shift,
+            authority: complete_shift != crate::decision::lifecycle::Shift::Unsupported,
+            approved: true,
+            stopped: true,
+            no_seal: false,
+            exact_destination: complete_shift == crate::decision::lifecycle::Shift::Exact,
+            shift_proven: matches!(
+                complete_shift,
+                crate::decision::lifecycle::Shift::Uniform
+                    | crate::decision::lifecycle::Shift::PartialRefresh
+            ),
+            explicit_resume: true,
+        });
+        match complete_step {
+            crate::decision::lifecycle::Step::Ready => {}
+            crate::decision::lifecycle::Step::FinishShift => {
+                if let Some(g) = guard.as_mut() {
+                    g.cancel_before_effect()?;
+                }
+            }
+            _ => bail!("completed migration config differs"),
+        }
         return Ok(
             json!({"phase":"complete","token":token,"target_journal_format":target,
             "recovery_prerequisite":authority_prerequisite(target, &sealed),
@@ -2263,7 +2469,40 @@ fn finish(
         check_sealed(db, config, &sealed, locks, target).context(MigrationError::Conflict)?;
     let s = &sealed["snapshot"];
     let branch = s["branch"].as_str().context("sealed branch missing")?;
+    let kernel_shift = if shift.is_some() {
+        crate::decision::lifecycle::Shift::Uniform
+    } else {
+        crate::decision::lifecycle::Shift::Exact
+    };
+    let sealed_resume_step = evaluate_migration_step(MigrationObservation {
+        conversion: crate::decision::lifecycle::Conversion::JournalReady,
+        shift: kernel_shift,
+        authority: true,
+        approved: true,
+        stopped: true,
+        no_seal: false,
+        exact_destination: shift.is_none(),
+        shift_proven: shift.is_some(),
+        explicit_resume: true,
+    });
+    ensure!(
+        sealed_resume_step == crate::decision::lifecycle::Step::Resume,
+        MigrationError::Conflict
+    );
     if target >= 4 {
+        if shift.is_none() {
+            ensure!(
+                locks.writer_identity == s["writer_inode"],
+                MigrationError::Conflict
+            );
+            locks
+                .check_approved_admission(s)
+                .context(MigrationError::Conflict)?;
+        }
+        check_current_binding_with_shift(config, s, shift).context(MigrationError::Conflict)?;
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         install_current_binding_with_shift(config, s, locks, shift)
             .context(MigrationError::Conflict)?;
     } else if branch != "established_authority" {
@@ -2290,8 +2529,14 @@ fn finish(
             ),
             None => {
                 ensure!(current_marker == legacy, "stable marker lost binding");
+                if let Some(g) = guard.as_mut() {
+                    g.cancel_before_effect()?;
+                }
                 write_binding(&lock_path(config, "binding")?, &expected)?;
             }
+        }
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
         }
         locks.check(config)?;
         locks.writer.0.rewind()?;
@@ -2312,10 +2557,34 @@ fn finish(
         );
     }
     let installed = bytes(path).context(MigrationError::Conflict)?;
+    let config_conversion = if installed == new.as_bytes() {
+        crate::decision::lifecycle::Conversion::ConfigCommitted
+    } else if installed == old.as_bytes() {
+        crate::decision::lifecycle::Conversion::JournalReady
+    } else {
+        crate::decision::lifecycle::Conversion::Conflict
+    };
+    let config_resume_step = evaluate_migration_step(MigrationObservation {
+        conversion: config_conversion,
+        shift: kernel_shift,
+        authority: true,
+        approved: true,
+        stopped: true,
+        no_seal: false,
+        exact_destination: shift.is_none(),
+        shift_proven: shift.is_some(),
+        explicit_resume: true,
+    });
     ensure!(
-        installed == old.as_bytes() || installed == new.as_bytes(),
+        config_resume_step == crate::decision::lifecycle::Step::Resume,
         MigrationError::Conflict
     );
+    directory
+        .check_not_reserved(path)
+        .context(MigrationError::Conflict)?;
+    if let Some(g) = guard.as_mut() {
+        g.cancel_before_effect()?;
+    }
     directory.persist_file(path, new.as_bytes())?;
     let installed_config = sealed_config(path, new).context(MigrationError::Conflict)?;
     ensure!(
@@ -2375,6 +2644,15 @@ fn finish(
 }
 
 pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Value> {
+    resume_with_guard(path, state_dir, expected_token, None)
+}
+
+pub fn resume_with_guard(
+    path: &Path,
+    state_dir: &Path,
+    expected_token: &str,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     let path = absolute(path)?;
     let directory = crate::admin::lock_config_directory(&path)?;
     let initial = open_existing(state_dir, false)?.context("migration journal missing")?;
@@ -2411,6 +2689,7 @@ pub fn resume(path: &Path, state_dir: &Path, expected_token: &str) -> Result<Val
         &mut db,
         &mut locks,
         expected_token,
+        guard,
     )?;
     drop(db);
     drop(locks);

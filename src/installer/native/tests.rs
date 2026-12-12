@@ -1135,7 +1135,7 @@ fn filesystem_publication_and_failure_boundaries() -> Result<()> {
         return Ok(());
     }
     let _cancellation = InstallerCancellation::acquire()?;
-    let temporary = OwnedPath::directory(&std::env::temp_dir(), "agmi-native-installer-test")?;
+    let mut temporary = OwnedPath::directory(&std::env::temp_dir(), "agmi-native-installer-test")?;
     let home = temporary.path.join("home");
     fs::create_dir(&home)?;
     assert!(Installation::new(home.clone())?.account_context().is_err());
@@ -1242,14 +1242,22 @@ fn filesystem_publication_and_failure_boundaries() -> Result<()> {
 
     // Changed bytes and symlink candidates never reach executable use.
     let copied = temporary.path.join("private-copy");
-    let mismatch = copy_candidate(&second, &copied, &expected).unwrap_err();
+    let mismatch = copy_candidate(&second, &copied, &expected, &mut temporary).unwrap_err();
     assert_eq!(
         mismatch.downcast_ref::<InstallerError>().unwrap().evidence["failure_code"],
         "digest_mismatch"
     );
     let linked = temporary.path.join("linked-candidate");
     symlink(&binary, &linked)?;
-    assert!(copy_candidate(&linked, &temporary.path.join("linked-copy"), &expected).is_err());
+    assert!(
+        copy_candidate(
+            &linked,
+            &temporary.path.join("linked-copy"),
+            &expected,
+            &mut temporary
+        )
+        .is_err()
+    );
     let mut space_output = String::new();
     let reserve = Installation::space_at(&home, u64::MAX, "test", &mut space_output).unwrap_err();
     assert_eq!(
@@ -2032,8 +2040,7 @@ fn c15_sweep_orphaned_staging_cleans_temp_entries_and_preserves_releases() -> Re
     let owned_dir_path = {
         let mut owned = OwnedPath::directory(&root, ".agmi-owned")?;
         let child = owned.path.join("agmi");
-        write_file(&child, b"owned-stage", 0o600)?;
-        owned.track_child(child)?;
+        write_owned_file(&mut owned, &child, b"owned-stage", 0o600)?;
         owned.path.clone()
     };
     assert!(!owned_dir_path.exists());
@@ -2796,5 +2803,393 @@ fn marker_only_unpaused_conversion_persists_pause_directly() -> Result<()> {
         inst.transaction.as_ref().unwrap().payload["pause_pending"],
         json!(false)
     );
+    Ok(())
+}
+
+#[test]
+fn downgrade_handoff_refuses_and_preserves_legacy_temp_entries() -> Result<()> {
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-handoff-legacy")?;
+    let home = temp.path.join("home");
+    let root = home.join(".local/share/agmi/releases");
+    let bin = home.join(".local/bin");
+    let units = home.join(".config/systemd/user");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&units)?;
+    ensure_clean_handoff_temp_entries(&root, &bin, &units)?;
+
+    let legacy_cfg = root.join(".stage.42.1");
+    write_file(&legacy_cfg, b"state_dir = \"/tmp/preserved\"\n", 0o600)?;
+    let err = ensure_clean_handoff_temp_entries(&root, &bin, &units).unwrap_err();
+    assert!(err.to_string().contains("refusing handoff"), "{err}");
+    assert_eq!(
+        fs::read_to_string(&legacy_cfg)?,
+        "state_dir = \"/tmp/preserved\"\n"
+    );
+    fs::remove_file(&legacy_cfg)?;
+    ensure_clean_handoff_temp_entries(&root, &bin, &units)?;
+
+    let legacy_bin_link = bin.join(".agmi-link.42.1");
+    symlink(root.join("current/agmi"), &legacy_bin_link)?;
+    assert!(ensure_clean_handoff_temp_entries(&root, &bin, &units).is_err());
+    assert!(
+        fs::symlink_metadata(&legacy_bin_link)?
+            .file_type()
+            .is_symlink()
+    );
+    fs::remove_file(&legacy_bin_link)?;
+
+    let orig_mode = fs::metadata(&units)?.permissions().mode();
+    fs::set_permissions(&units, fs::Permissions::from_mode(0o000))?;
+    let unreadable_result = try_list_unowned_temp_entries(&root, Some(&bin), Some(&units));
+    fs::set_permissions(&units, fs::Permissions::from_mode(orig_mode))?;
+    assert!(unreadable_result.is_err());
+    Ok(())
+}
+
+#[test]
+fn copy_candidate_wrong_digest_cleans_up_owned_staging_tree() -> Result<()> {
+    let private_tmp = OwnedPath::directory(&std::env::temp_dir(), "agmi-copy-leak")?;
+    let source = private_tmp.path.join("candidate-bin");
+    write_file(&source, b"#!/bin/sh\nexit 0\n", 0o700)?;
+    let wrong_digest = "0".repeat(64);
+    let staging_parent = private_tmp.path.join("staging-parent");
+    fs::create_dir(&staging_parent)?;
+    {
+        let mut owned = OwnedPath::directory(&staging_parent, "agmi-installer")?;
+        let dest = owned.path.join("incoming-agmi");
+        let err = copy_candidate(&source, &dest, &wrong_digest, &mut owned).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<InstallerError>().unwrap().evidence["failure_code"],
+            "digest_mismatch"
+        );
+    }
+    let remaining: Vec<_> = fs::read_dir(&staging_parent)?.collect::<std::io::Result<_>>()?;
+    assert!(
+        remaining.is_empty(),
+        "wrong digest leaked staging entries: {remaining:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn service_and_repair_refusal_never_cancels_pending_update() -> Result<()> {
+    if run_fixture_in_subprocess(
+        "installer::native::tests::service_and_repair_refusal_never_cancels_pending_update",
+    )? {
+        return Ok(());
+    }
+    let _cancellation = InstallerCancellation::acquire()?;
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-fence-cancel")?;
+    let mut inst = repair_fixture(&temp.path)?;
+    let cur_id = fs::read_link(inst.root.join("current"))?
+        .to_string_lossy()
+        .into_owned();
+    let nonce = "4".repeat(64);
+    let record = Record {
+        header: Header {
+            format: 1,
+            protocol: 1,
+            nonce: nonce.clone(),
+            root: fs::canonicalize(&inst.root)?,
+            config: fs::canonicalize(&inst.config)?,
+            source: cur_id.clone(),
+            target: cur_id.clone(),
+            digest: cur_id[2..].to_owned(),
+            embedded_sha256: "e".repeat(64),
+            payload_format: 1,
+        },
+        cancelled: false,
+        payload: json!({
+            "phase": "prepared",
+            "runtime": true,
+            "timer": true,
+            "conversion": false,
+            "explicit_maintenance": false,
+            "decision": false,
+            "pause_pending": false,
+            "paused": null,
+            "original_pause": null,
+            "generation": null,
+            "database_id": null,
+            "dispatch_sequence": null,
+            "inputs": upgrade_inputs(&inst.config)?,
+            "authorization": "preserving",
+            "token": null,
+            "resume": null,
+            "boot": "00000000-0000-4000-8000-000000000000",
+            "enablement": ["enabled", "static", "enabled"],
+            "definitions": [null, null, null]
+        }),
+    };
+    update_state::save(&inst.root, &record)?;
+    let before_bytes = fs::read(inst.root.join(".update-state.json"))?;
+
+    let other_release = format!("r-{}", "a".repeat(64));
+    assert!(
+        inst.service_with_nonce("start", Some(Path::new(&other_release)), Some(&nonce))
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(inst.root.join(".update-state.json"))?,
+        before_bytes
+    );
+
+    let cfg = crate::config::Config::load_metadata(&inst.config)?;
+    fs::write(cfg.state_dir.join("state.sqlite3"), b"corrupt-sqlite-bytes")?;
+    assert!(
+        inst.repair_runtime_with_nonce(Some(&nonce), || panic!("must not run"))
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(inst.root.join(".update-state.json"))?,
+        before_bytes
+    );
+    Ok(())
+}
+
+#[test]
+fn guard_managed_run_reflects_observed_loaded_state() -> Result<()> {
+    if run_fixture_in_subprocess(
+        "installer::native::tests::guard_managed_run_reflects_observed_loaded_state",
+    )? {
+        return Ok(());
+    }
+    let _cancellation = InstallerCancellation::acquire()?;
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-guard-run")?;
+    let inst = repair_fixture(&temp.path)?;
+    let cur_id = fs::read_link(inst.root.join("current"))?
+        .to_string_lossy()
+        .into_owned();
+    let release_dir = inst.root.join(&cur_id);
+    let manifest_path = release_dir.join("MANIFEST");
+    let orig_manifest = fs::read_to_string(&manifest_path)?;
+    let suffix = format!("\nrelease_id={cur_id}\nbinary_sha256={}", &cur_id[2..]);
+    let orig_embedded = orig_manifest
+        .trim_end_matches('\n')
+        .strip_suffix(&suffix)
+        .context("missing manifest suffix")?;
+    let embedded = format!("{orig_embedded}\nupdate_protocol=1");
+    fs::write(&manifest_path, format!("{embedded}{suffix}\n"))?;
+    let embedded_sha256 = format!("{:x}", Sha256::digest(embedded.as_bytes()));
+    let revision = crate::config::Config::load(&inst.config)?.revision()?;
+    let record = Record {
+        header: Header {
+            format: 1,
+            protocol: 1,
+            nonce: "5".repeat(64),
+            root: fs::canonicalize(&inst.root)?,
+            config: fs::canonicalize(&inst.config)?,
+            source: cur_id.clone(),
+            target: cur_id.clone(),
+            digest: cur_id[2..].to_owned(),
+            embedded_sha256,
+            payload_format: 1,
+        },
+        cancelled: false,
+        payload: json!({
+            "phase": "runtime_ready",
+            "runtime": true,
+            "timer": true,
+            "conversion": false,
+            "explicit_maintenance": false,
+            "decision": false,
+            "pause_pending": false,
+            "paused": null,
+            "original_pause": null,
+            "generation": null,
+            "database_id": null,
+            "dispatch_sequence": null,
+            "inputs": upgrade_inputs(&inst.config)?,
+            "authorization": "preserving",
+            "token": null,
+            "resume": null,
+            "revision": revision,
+            "boot": "00000000-0000-4000-8000-000000000000",
+            "enablement": ["enabled", "static", "enabled"],
+            "definitions": [null, null, null]
+        }),
+    };
+    update_state::save(&inst.root, &record)?;
+    let running_exe = release_dir.join("agmi");
+    guard_managed_run_with(&inst, &inst.config, &running_exe)?;
+
+    fs::write(temp.path.join("dropins"), "/tmp/override.conf")?;
+    assert!(guard_managed_run_with(&inst, &inst.config, &running_exe).is_err());
+    fs::write(temp.path.join("dropins"), "")?;
+    guard_managed_run_with(&inst, &inst.config, &running_exe)?;
+    Ok(())
+}
+
+#[test]
+fn finish_cancelled_transaction_preserves_valid_phase_on_persist_failure() -> Result<()> {
+    if run_fixture_in_subprocess(
+        "installer::native::tests::finish_cancelled_transaction_preserves_valid_phase_on_persist_failure",
+    )? {
+        return Ok(());
+    }
+    let _cancellation = InstallerCancellation::acquire()?;
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-cancel-phase")?;
+    let mut inst = repair_fixture(&temp.path)?;
+    let cur_id = fs::read_link(inst.root.join("current"))?
+        .to_string_lossy()
+        .into_owned();
+    let record = Record {
+        header: Header {
+            format: 1,
+            protocol: 1,
+            nonce: "6".repeat(64),
+            root: fs::canonicalize(&inst.root)?,
+            config: fs::canonicalize(&inst.config)?,
+            source: cur_id.clone(),
+            target: cur_id.clone(),
+            digest: cur_id[2..].to_owned(),
+            embedded_sha256: "e".repeat(64),
+            payload_format: 1,
+        },
+        cancelled: true,
+        payload: json!({
+            "phase": "converting",
+            "runtime": false,
+            "timer": false,
+            "conversion": false,
+            "explicit_maintenance": false,
+            "decision": false,
+            "pause_pending": false,
+            "paused": null,
+            "original_pause": null,
+            "generation": null,
+            "database_id": null,
+            "dispatch_sequence": null,
+            "inputs": upgrade_inputs(&inst.config)?,
+            "authorization": "preserving",
+            "token": null,
+            "resume": null,
+            "boot": "00000000-0000-4000-8000-000000000000",
+            "enablement": ["disabled", "static", "disabled"],
+            "definitions": [null, null, null]
+        }),
+    };
+    update_state::save(&inst.root, &record)?;
+    inst.transaction = Some(record);
+    let orig_mode = fs::metadata(&inst.root)?.permissions().mode();
+    fs::set_permissions(&inst.root, fs::Permissions::from_mode(0o500))?;
+    let err = inst.finish_cancelled_transaction(&cur_id);
+    fs::set_permissions(&inst.root, fs::Permissions::from_mode(orig_mode))?;
+    assert!(err.is_err());
+    let persisted = update_state::read(&inst.root)?.context("missing persisted record")?;
+    assert_eq!(persisted.payload["phase"], "converting");
+    validate_update_payload(&persisted.payload)?;
+    Ok(())
+}
+
+#[test]
+fn finish_cancelled_preconversion_accepts_retained_format4_source() -> Result<()> {
+    if run_fixture_in_subprocess(
+        "installer::native::tests::finish_cancelled_preconversion_accepts_retained_format4_source",
+    )? {
+        return Ok(());
+    }
+    let _cancellation = InstallerCancellation::acquire()?;
+    let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-cancel-f4")?;
+    let mut inst = repair_fixture(&temp.path)?;
+    let target_id = fs::read_link(inst.root.join("current"))?
+        .to_string_lossy()
+        .into_owned();
+    let f4_bin = temp.path.join("source-f4");
+    let f4_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = build-info ] && [ \"$2\" = --manifest ]; then\n  cat <<'EOF'\nbuild_format=1\npackage_version=1.0.0\ncommit={}\nsource_dirty=clean\ntarget=test\njournal_schema=4\nstop_timeout=infinity\nunit_agmi_service_sha256={:x}\nunit_agmi_health_service_sha256={:x}\nunit_agmi_health_timer_sha256={:x}\nEOF\n  exit 0\nfi\nexit 1\n",
+        "c".repeat(40),
+        Sha256::digest(UNITS[0].2.as_bytes()),
+        Sha256::digest(UNITS[1].2.as_bytes()),
+        Sha256::digest(UNITS[2].2.as_bytes()),
+    );
+    write_file(&f4_bin, f4_script.as_bytes(), 0o700)?;
+    let f4_hash = digest(regular(&f4_bin)?)?;
+    let f4_id = format!("r-{f4_hash}");
+    let f4_dir = inst.root.join(&f4_id);
+    fs::create_dir(&f4_dir)?;
+    fs::copy(&f4_bin, f4_dir.join("agmi"))?;
+    fs::set_permissions(f4_dir.join("agmi"), fs::Permissions::from_mode(0o755))?;
+    for (unit, _, template) in UNITS {
+        write_file(
+            &f4_dir.join(unit),
+            template.replace("@AGMI_RELEASE_ID@", &f4_id).as_bytes(),
+            0o644,
+        )?;
+    }
+    let embedded = manifest_output(&f4_dir.join("agmi"))?;
+    write_file(
+        &f4_dir.join("MANIFEST"),
+        format!("{embedded}\nrelease_id={f4_id}\nbinary_sha256={f4_hash}\n").as_bytes(),
+        0o600,
+    )?;
+    write_file(
+        &f4_dir.join("SHA256SUMS"),
+        checksums(&f4_dir)?.as_bytes(),
+        0o600,
+    )?;
+    assert!(validate_release(&f4_dir, &f4_id).is_err());
+    validate_retained_source(&f4_dir, &f4_id)?;
+
+    let reload_ctl = temp.path.join("systemctl-reload");
+    let orig_ctl = inst.systemctl.clone();
+    write_file(
+        &reload_ctl,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --user ] && [ \"$2\" = daemon-reload ]; then exit 0; fi\nexec {} \"$@\"\n",
+            quoted(&orig_ctl)
+        )
+        .as_bytes(),
+        0o700,
+    )?;
+    inst.systemctl = reload_ctl;
+    replace_link(Path::new(&f4_id), &inst.root.join("current"))?;
+    let record = Record {
+        header: Header {
+            format: 1,
+            protocol: 1,
+            nonce: "7".repeat(64),
+            root: fs::canonicalize(&inst.root)?,
+            config: fs::canonicalize(&inst.config)?,
+            source: f4_id.clone(),
+            target: target_id.clone(),
+            digest: target_id[2..].to_owned(),
+            embedded_sha256: "e".repeat(64),
+            payload_format: 1,
+        },
+        cancelled: true,
+        payload: json!({
+            "phase": "quiescing",
+            "runtime": false,
+            "timer": false,
+            "conversion": true,
+            "explicit_maintenance": false,
+            "decision": false,
+            "pause_pending": false,
+            "paused": null,
+            "original_pause": null,
+            "generation": null,
+            "database_id": null,
+            "dispatch_sequence": null,
+            "inputs": upgrade_inputs(&inst.config)?,
+            "authorization": "preserving",
+            "token": null,
+            "resume": null,
+            "boot": "00000000-0000-4000-8000-000000000000",
+            "enablement": ["disabled", "static", "disabled"],
+            "definitions": [null, null, null]
+        }),
+    };
+    update_state::save(&inst.root, &record)?;
+    inst.transaction = Some(record);
+    inst.finish_cancelled_preconversion(&target_id)?;
+    assert_eq!(inst.service, "cancelled_before_switch");
+    assert_eq!(inst.phase, "complete");
+    assert!(inst.already_current);
+    assert_eq!(inst.restoration["status"], "cancelled");
+    assert_eq!(inst.restoration["verified"], false);
+    assert!(update_state::read(&inst.root)?.is_none());
+    assert_eq!(fs::read_link(inst.root.join("current"))?, Path::new(&f4_id));
     Ok(())
 }

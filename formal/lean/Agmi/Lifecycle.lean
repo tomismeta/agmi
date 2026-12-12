@@ -266,9 +266,12 @@ def advance (s : State) (e : Evidence) : Step :=
       else if s.cancelled then
         match s.conversion with
         | Conversion.compatible =>
-          if e.noSeal && e.compatible && e.stopped && e.definitions && e.loaded &&
+          if e.noSeal && e.compatible && e.stopped &&
               s.shift == Shift.exact && e.exactDestination then
-            Step.clearTarget
+            if e.definitions && e.loaded then
+              Step.clearTarget
+            else
+              Step.switch
           else if e.noSeal && s.shift == Shift.uniform && e.shiftProven && e.stopped then
             Step.adoptAndRepreview
           else
@@ -301,18 +304,25 @@ def advance (s : State) (e : Evidence) : Step :=
               (s.shift == Shift.uniform || s.shift == Shift.partialRefresh) &&
               e.shiftProven then
             Step.finishShift
-          else if e.compatible && e.definitions && e.loaded &&
-              s.shift == Shift.exact && e.exactDestination then
-            Step.clearTarget
+          else if e.compatible && s.shift == Shift.exact && e.exactDestination then
+            if e.definitions && e.loaded then
+              Step.clearTarget
+            else if e.stopped then
+              Step.switch
+            else
+              Step.hold
           else
             Step.hold
         | Conversion.conflict => Step.hold
       else
         match s.conversion with
         | Conversion.compatible =>
-          if e.noSeal && e.stopped && e.inputs && e.compatible && e.definitions && e.loaded &&
+          if e.noSeal && e.stopped && e.inputs && e.compatible &&
               s.shift == Shift.exact && e.exactDestination then
-            Step.markReady
+            if e.definitions && e.loaded then
+              Step.markReady
+            else
+              Step.switch
           else if e.noSeal && e.stopped && s.shift == Shift.uniform && e.shiftProven then
             Step.adoptAndRepreview
           else
@@ -328,9 +338,12 @@ def advance (s : State) (e : Evidence) : Step :=
               (s.shift == Shift.uniform || s.shift == Shift.partialRefresh) &&
               e.shiftProven then
             Step.finishShift
-          else if e.stopped && e.inputs && e.compatible && e.definitions && e.loaded &&
+          else if e.stopped && e.inputs && e.compatible &&
               s.shift == Shift.exact && e.exactDestination then
-            Step.markReady
+            if e.definitions && e.loaded then
+              Step.markReady
+            else
+              Step.switch
           else
             Step.hold
         | Conversion.conflict => Step.hold
@@ -515,7 +528,7 @@ theorem clear_source_requires_no_commit (s : State) (e : Evidence)
         · rename_i _ hCan
           cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
           · split at h
-            · cases h
+            · split at h <;> cases h
             · split at h <;> cases h
           · split at h
             · cases h
@@ -545,11 +558,15 @@ theorem clear_source_requires_no_commit (s : State) (e : Evidence)
           · exact False.elim (migration_ne_clearSource s e h)
           · split at h
             · cases h
-            · split at h <;> cases h
+            · split at h
+              · split at h
+                · cases h
+                · split at h <;> cases h
+              · cases h
           · cases h
         · cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
           · split at h
-            · cases h
+            · split at h <;> cases h
             · split at h <;> cases h
           · split at h
             · cases h
@@ -568,7 +585,9 @@ theorem clear_source_requires_no_commit (s : State) (e : Evidence)
             · exact False.elim (migration_ne_clearSource s e h)
           · split at h
             · cases h
-            · split at h <;> cases h
+            · split at h
+              · split at h <;> cases h
+              · cases h
           · cases h
     · split at h
       · cases h
@@ -637,17 +656,31 @@ private theorem guard_false_implies_fence {s : State} {e : Evidence}
   cases hL : e.lease <;> cases hN : e.nonce <;> cases hP : e.pins <;>
     cases hA : e.authority <;> cases hS : s.selected <;> simp_all
 
-theorem approval_preserves_target_authority (s : State) (e : Evidence) :
-    ((migration s e = Step.convert ∨ migration s e = Step.resume ∨
-      migration s e = Step.finishShift) →
-      e.approved = true ∧ e.authority = true ∧ e.stopped = true) ∧
-    ((advance s e = Step.convert ∨ advance s e = Step.resume ∨
-      advance s e = Step.finishShift) →
-      e.approved = true ∧ e.authority = true ∧ e.stopped = true ∧
-      e.lease = true ∧ e.nonce = true ∧ e.pins = true ∧
-      s.selected ≠ Selection.foreign) := by
-  refine ⟨migration_approval_aux s e, ?_⟩
-  intro h
+inductive PinClass where
+  | same
+  | changed
+  deriving DecidableEq, Repr
+
+structure PinContext where
+  target : PinClass
+  authority : PinClass
+  inodes : PinClass
+  token : PinClass
+  deriving DecidableEq, Repr
+
+def pinBoundEvidence (p : PinContext) (e : Evidence) : Evidence :=
+  { e with
+    pins := e.pins && (p.target == PinClass.same)
+    authority := e.authority && (p.authority == PinClass.same)
+    approved := e.approved && (p.target == PinClass.same) && (p.token == PinClass.same)
+    shiftProven := e.shiftProven && (p.inodes == PinClass.same) }
+
+private theorem advance_approval_aux (s : State) (e : Evidence)
+    (h : advance s e = Step.convert ∨ advance s e = Step.resume ∨
+      advance s e = Step.finishShift) :
+    e.approved = true ∧ e.authority = true ∧ e.stopped = true ∧
+    e.lease = true ∧ e.nonce = true ∧ e.pins = true ∧
+    s.selected ≠ Selection.foreign := by
   unfold advance at h
   split at h
   · rcases h with h | h | h <;> cases h
@@ -695,7 +728,7 @@ theorem approval_preserves_target_authority (s : State) (e : Evidence) :
         · split at h
           · cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
             · split at h
-              · rcases h with h | h | h <;> cases h
+              · split at h <;> (rcases h with h | h | h <;> cases h)
               · split at h <;> (rcases h with h | h | h <;> cases h)
             · split at h
               · rcases h with h | h | h <;> cases h
@@ -724,11 +757,15 @@ theorem approval_preserves_target_authority (s : State) (e : Evidence) :
             · split at h
               · rename_i hCond
                 simp_all
-              · split at h <;> (rcases h with h | h | h <;> cases h)
+              · split at h
+                · split at h
+                  · rcases h with h | h | h <;> cases h
+                  · split at h <;> (rcases h with h | h | h <;> cases h)
+                · rcases h with h | h | h <;> cases h
             · rcases h with h | h | h <;> cases h
           · cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
             · split at h
-              · rcases h with h | h | h <;> cases h
+              · split at h <;> (rcases h with h | h | h <;> cases h)
               · split at h <;> (rcases h with h | h | h <;> cases h)
             · split at h
               · rcases h with h | h | h <;> cases h
@@ -748,7 +785,9 @@ theorem approval_preserves_target_authority (s : State) (e : Evidence) :
             · split at h
               · rename_i hCond
                 simp_all
-              · split at h <;> (rcases h with h | h | h <;> cases h)
+              · split at h
+                · split at h <;> (rcases h with h | h | h <;> cases h)
+                · rcases h with h | h | h <;> cases h
             · rcases h with h | h | h <;> cases h
       · split at h
         · rcases h with h | h | h <;> cases h
@@ -771,7 +810,74 @@ theorem approval_preserves_target_authority (s : State) (e : Evidence) :
         · split at h <;> (rcases h with h | h | h <;> cases h)
     exact ⟨hCore.1, hCore.2.1, hCore.2.2, hFence.1, hFence.2.1, hFence.2.2.1, hFence.2.2.2.2⟩
 
-theorem shift_preserves_inodes_and_token (s : State) (e : Evidence) (h : s.shift ≠ Shift.exact) :
+theorem approval_preserves_target_authority (p : PinContext) (s : State) (e : Evidence) :
+    let ep := pinBoundEvidence p e
+    ((migration s ep = Step.convert ∨ migration s ep = Step.resume ∨
+      migration s ep = Step.finishShift) →
+      p.target = PinClass.same ∧ p.authority = PinClass.same ∧ p.token = PinClass.same ∧
+      ep.approved = true ∧ ep.authority = true ∧ ep.stopped = true) ∧
+    ((advance s ep = Step.convert ∨ advance s ep = Step.resume ∨
+      advance s ep = Step.finishShift) →
+      p.target = PinClass.same ∧ p.authority = PinClass.same ∧ p.token = PinClass.same ∧
+      ep.approved = true ∧ ep.authority = true ∧ ep.stopped = true ∧
+      ep.lease = true ∧ ep.nonce = true ∧ ep.pins = true ∧
+      s.selected ≠ Selection.foreign) ∧
+    ((p.target = PinClass.changed ∨ p.authority = PinClass.changed ∨
+      p.token = PinClass.changed) →
+      migration s ep ≠ Step.convert ∧ migration s ep ≠ Step.resume ∧
+      migration s ep ≠ Step.finishShift ∧
+      advance s ep ≠ Step.convert ∧ advance s ep ≠ Step.resume ∧
+      advance s ep ≠ Step.finishShift) := by
+  dsimp only
+  have hMig : (migration s (pinBoundEvidence p e) = Step.convert ∨
+      migration s (pinBoundEvidence p e) = Step.resume ∨
+      migration s (pinBoundEvidence p e) = Step.finishShift) →
+      p.target = PinClass.same ∧ p.authority = PinClass.same ∧ p.token = PinClass.same ∧
+      (pinBoundEvidence p e).approved = true ∧ (pinBoundEvidence p e).authority = true ∧
+      (pinBoundEvidence p e).stopped = true := by
+    intro h
+    have ⟨hAp, hAu, hSt⟩ := migration_approval_aux s (pinBoundEvidence p e) h
+    have hTgt : p.target = PinClass.same := by
+      unfold pinBoundEvidence at hAp
+      cases hT : p.target <;> simp_all
+    have hTok : p.token = PinClass.same := by
+      unfold pinBoundEvidence at hAp
+      cases hK : p.token <;> simp_all
+    have hAuth : p.authority = PinClass.same := by
+      unfold pinBoundEvidence at hAu
+      cases hA : p.authority <;> simp_all
+    exact ⟨hTgt, hAuth, hTok, hAp, hAu, hSt⟩
+  have hAdv : (advance s (pinBoundEvidence p e) = Step.convert ∨
+      advance s (pinBoundEvidence p e) = Step.resume ∨
+      advance s (pinBoundEvidence p e) = Step.finishShift) →
+      p.target = PinClass.same ∧ p.authority = PinClass.same ∧ p.token = PinClass.same ∧
+      (pinBoundEvidence p e).approved = true ∧ (pinBoundEvidence p e).authority = true ∧
+      (pinBoundEvidence p e).stopped = true ∧ (pinBoundEvidence p e).lease = true ∧
+      (pinBoundEvidence p e).nonce = true ∧ (pinBoundEvidence p e).pins = true ∧
+      s.selected ≠ Selection.foreign := by
+    intro h
+    have ⟨hAp, hAu, hSt, hL, hN, hP, hSel⟩ := advance_approval_aux s (pinBoundEvidence p e) h
+    have hTgt : p.target = PinClass.same := by
+      unfold pinBoundEvidence at hAp
+      cases hT : p.target <;> simp_all
+    have hTok : p.token = PinClass.same := by
+      unfold pinBoundEvidence at hAp
+      cases hK : p.token <;> simp_all
+    have hAuth : p.authority = PinClass.same := by
+      unfold pinBoundEvidence at hAu
+      cases hA : p.authority <;> simp_all
+    exact ⟨hTgt, hAuth, hTok, hAp, hAu, hSt, hL, hN, hP, hSel⟩
+  refine ⟨hMig, hAdv, ?_⟩
+  intro hChg
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro hEq; have ⟨hT, hA, hK, _⟩ := hMig (Or.inl hEq); rcases hChg with h | h | h <;> simp_all
+  · intro hEq; have ⟨hT, hA, hK, _⟩ := hMig (Or.inr (Or.inl hEq)); rcases hChg with h | h | h <;> simp_all
+  · intro hEq; have ⟨hT, hA, hK, _⟩ := hMig (Or.inr (Or.inr hEq)); rcases hChg with h | h | h <;> simp_all
+  · intro hEq; have ⟨hT, hA, hK, _⟩ := hAdv (Or.inl hEq); rcases hChg with h | h | h <;> simp_all
+  · intro hEq; have ⟨hT, hA, hK, _⟩ := hAdv (Or.inr (Or.inl hEq)); rcases hChg with h | h | h <;> simp_all
+  · intro hEq; have ⟨hT, hA, hK, _⟩ := hAdv (Or.inr (Or.inr hEq)); rcases hChg with h | h | h <;> simp_all
+
+private theorem shift_nonexact_core (s : State) (e : Evidence) (h : s.shift ≠ Shift.exact) :
     (migration s e = Step.adoptAndRepreview ∨ migration s e = Step.resume ∨
       migration s e = Step.finishShift ∨ migration s e = Step.hold) ∧
     ((migration s e = Step.resume ∨ migration s e = Step.finishShift) →
@@ -788,6 +894,61 @@ theorem shift_preserves_inodes_and_token (s : State) (e : Evidence) (h : s.shift
   · cases conversion <;> cases e.stopped <;> cases e.approved <;> cases e.authority <;>
       cases e.noSeal <;> cases e.shiftProven <;> cases e.explicitResume <;> simp_all
   · cases conversion <;> simp_all
+
+theorem shift_preserves_inodes_and_token (p : PinContext) (s : State) (e : Evidence)
+    (h : s.shift ≠ Shift.exact) :
+    let ep := pinBoundEvidence p e
+    (migration s ep = Step.adoptAndRepreview ∨ migration s ep = Step.resume ∨
+      migration s ep = Step.finishShift ∨ migration s ep = Step.hold) ∧
+    ((migration s ep = Step.resume ∨ migration s ep = Step.finishShift) →
+      p.inodes = PinClass.same ∧ p.token = PinClass.same ∧
+      p.target = PinClass.same ∧ p.authority = PinClass.same ∧
+      ep.shiftProven = true ∧ ep.approved = true ∧ ep.authority = true ∧ ep.stopped = true) ∧
+    (migration s ep = Step.adoptAndRepreview →
+      p.inodes = PinClass.same ∧
+      ep.shiftProven = true ∧ s.shift = Shift.uniform ∧ ep.stopped = true) ∧
+    (p.inodes = PinClass.changed → migration s ep = Step.hold) ∧
+    (p.token = PinClass.changed →
+      migration s ep ≠ Step.resume ∧ migration s ep ≠ Step.finishShift) := by
+  dsimp only
+  have ⟨hSteps, hResFin, hAdopt⟩ := shift_nonexact_core s (pinBoundEvidence p e) h
+  have hRF : (migration s (pinBoundEvidence p e) = Step.resume ∨
+      migration s (pinBoundEvidence p e) = Step.finishShift) →
+      p.inodes = PinClass.same ∧ p.token = PinClass.same ∧
+      p.target = PinClass.same ∧ p.authority = PinClass.same ∧
+      (pinBoundEvidence p e).shiftProven = true ∧ (pinBoundEvidence p e).approved = true ∧
+      (pinBoundEvidence p e).authority = true ∧ (pinBoundEvidence p e).stopped = true := by
+    intro hM
+    have ⟨hSp, hAp, hAu, hSt⟩ := hResFin hM
+    have hIn : p.inodes = PinClass.same := by
+      unfold pinBoundEvidence at hSp; cases hI : p.inodes <;> simp_all
+    have hTg : p.target = PinClass.same := by
+      unfold pinBoundEvidence at hAp; cases hT : p.target <;> simp_all
+    have hTk : p.token = PinClass.same := by
+      unfold pinBoundEvidence at hAp; cases hK : p.token <;> simp_all
+    have hAuP : p.authority = PinClass.same := by
+      unfold pinBoundEvidence at hAu; cases hA : p.authority <;> simp_all
+    exact ⟨hIn, hTk, hTg, hAuP, hSp, hAp, hAu, hSt⟩
+  have hAd : migration s (pinBoundEvidence p e) = Step.adoptAndRepreview →
+      p.inodes = PinClass.same ∧
+      (pinBoundEvidence p e).shiftProven = true ∧ s.shift = Shift.uniform ∧
+      (pinBoundEvidence p e).stopped = true := by
+    intro hM
+    have ⟨hSp, hSh, hSt⟩ := hAdopt hM
+    have hIn : p.inodes = PinClass.same := by
+      unfold pinBoundEvidence at hSp; cases hI : p.inodes <;> simp_all
+    exact ⟨hIn, hSp, hSh, hSt⟩
+  refine ⟨hSteps, hRF, hAd, ?_, ?_⟩
+  · intro hInChg
+    rcases hSteps with hEq | hEq | hEq | hEq
+    · have ⟨hIn, _⟩ := hAd hEq; rw [hInChg] at hIn; cases hIn
+    · have ⟨hIn, _⟩ := hRF (Or.inl hEq); rw [hInChg] at hIn; cases hIn
+    · have ⟨hIn, _⟩ := hRF (Or.inr hEq); rw [hInChg] at hIn; cases hIn
+    · exact hEq
+  · intro hTkChg
+    refine ⟨?_, ?_⟩
+    · intro hEq; have ⟨_, hTk, _⟩ := hRF (Or.inl hEq); rw [hTkChg] at hTk; cases hTk
+    · intro hEq; have ⟨_, hTk, _⟩ := hRF (Or.inr hEq); rw [hTkChg] at hTk; cases hTk
 
 theorem established_never_fresh (s : State) (e : Evidence) (h : s.init = Init.established) :
     «initialize» s e = Step.ready ∨ «initialize» s e = Step.hold := by
@@ -927,7 +1088,7 @@ def supported (n : Node) : Bool :=
           match s.conversion with
           | Conversion.compatible =>
             e.noSeal && e.stopped && (s.cancelled || e.inputs) &&
-              e.compatible && e.definitions && e.loaded &&
+              e.compatible &&
               ((s.shift == Shift.exact && e.exactDestination) ||
                 (s.shift == Shift.uniform && e.shiftProven))
           | Conversion.needed | Conversion.decision =>
@@ -948,7 +1109,8 @@ def supported (n : Node) : Bool :=
               (s.shift == Shift.uniform || s.shift == Shift.partialRefresh) &&
               e.shiftProven) ||
               (s.shift == Shift.exact && e.exactDestination && e.compatible &&
-                e.definitions && e.loaded && (s.cancelled || (e.stopped && e.inputs)))
+                (if s.cancelled then (e.definitions && e.loaded) || e.stopped
+                 else e.stopped && e.inputs))
           | Conversion.conflict => false
       | Phase.runtimeReady | Phase.restoring =>
         s.init == Init.established &&
@@ -962,10 +1124,13 @@ def supported (n : Node) : Bool :=
           e.compatible && e.definitions && e.loaded &&
           s.shift == Shift.exact && e.exactDestination
 
-def convRank (c : Conversion) (sh : Shift) (explicitResume : Bool) : Nat :=
+def convRank (c : Conversion) (sh : Shift) (explicitResume : Bool)
+    (definitions : Bool) (loaded : Bool) : Nat :=
   match c with
   | Conversion.compatible =>
-    if sh == Shift.exact then 1 else 2
+    if sh == Shift.exact then
+      if definitions && loaded then 1 else 2
+    else 3
   | Conversion.needed =>
     if sh == Shift.exact then 11 else 12
   | Conversion.decision =>
@@ -978,7 +1143,8 @@ def convRank (c : Conversion) (sh : Shift) (explicitResume : Bool) : Nat :=
     if explicitResume then 5 else 6
   | Conversion.sealedComplete =>
     match sh with
-    | Shift.exact => 1
+    | Shift.exact =>
+      if definitions && loaded then 1 else 2
     | Shift.partialRefresh => 3
     | _ => 4
   | Conversion.conflict => 14
@@ -996,7 +1162,7 @@ def rank (n : Node) : Nat :=
       | Init.privateReady => 3
       | Init.published => 2
       | Init.bound => 1
-      | Init.established => convRank s.conversion s.shift e.explicitResume
+      | Init.established => convRank s.conversion s.shift e.explicitResume e.definitions e.loaded
       | Init.broken => 15
     | Phase.prepared =>
       if s.cancelled then 1
@@ -1015,10 +1181,10 @@ def rank (n : Node) : Nat :=
         match s.conversion with
         | Conversion.needed | Conversion.decision =>
           if s.decision && e.sourceUnchanged then 1
-          else convRank s.conversion s.shift e.explicitResume
-        | _ => convRank s.conversion s.shift e.explicitResume
+          else convRank s.conversion s.shift e.explicitResume e.definitions e.loaded
+        | _ => convRank s.conversion s.shift e.explicitResume e.definitions e.loaded
       else
-        4 + convRank s.conversion s.shift e.explicitResume
+        4 + convRank s.conversion s.shift e.explicitResume e.definitions e.loaded
     | Phase.runtimeReady =>
       if s.cancelled then 1 else 4
     | Phase.restoring =>
@@ -1084,12 +1250,20 @@ def applyStep (st : Step) (n : Node) : Option Node :=
       goal := none
     }
   | Step.switch =>
-    let nextSel := if s.selected == Selection.same then Selection.same else Selection.target
-    some {
-      state := { s with phase := Phase.converting, selected := nextSel }
-      evidence := { e with definitions := true, loaded := true }
-      goal := none
-    }
+    if s.phase == Phase.converting &&
+        (s.selected == Selection.target || s.selected == Selection.same) then
+      some {
+        state := s
+        evidence := { e with definitions := true, loaded := true }
+        goal := none
+      }
+    else
+      let nextSel := if s.selected == Selection.same then Selection.same else Selection.target
+      some {
+        state := { s with phase := Phase.converting, selected := nextSel }
+        evidence := { e with definitions := true, loaded := false }
+        goal := none
+      }
   | Step.convert =>
     some {
       state := { s with conversion := Conversion.journalReady }
@@ -1106,7 +1280,7 @@ def applyStep (st : Step) (n : Node) : Option Node :=
     else
       some {
         state := { s with conversion := Conversion.sealedComplete }
-        evidence := { e with compatible := true, definitions := true, loaded := true }
+        evidence := { e with compatible := true }
         goal := none
       }
   | Step.finishShift =>
@@ -1119,7 +1293,7 @@ def applyStep (st : Step) (n : Node) : Option Node :=
     else
       some {
         state := { s with shift := Shift.exact }
-        evidence := { e with exactDestination := true, compatible := true, definitions := true, loaded := true }
+        evidence := { e with exactDestination := true, compatible := true }
         goal := none
       }
   | Step.markReady =>
@@ -1199,6 +1373,18 @@ def crashStep (n n' : Node) : Prop :=
        (n.state.phase = Phase.quiescing ∧ n.state.cancelled = false ∧
           n.state.shift = Shift.exact ∧
           n' = { n with evidence := { n.evidence with stopped := false } }) ∨
+       ((n.state.phase = Phase.quiescing ∨
+           (n.state.phase = Phase.converting ∧ n.state.selected = Selection.source)) ∧
+          n.state.cancelled = false ∧ n.state.shift = Shift.exact ∧ n.evidence.stopped = true ∧
+          n' = { n with
+            state := { n.state with
+              phase := Phase.converting,
+              selected := if n.state.selected == Selection.same then Selection.same else Selection.target },
+            evidence := { n.evidence with definitions := true, loaded := false } }) ∨
+       (n.state.phase = Phase.converting ∧
+          (n.state.selected = Selection.target ∨ n.state.selected = Selection.same) ∧
+          n.evidence.stopped = true ∧
+          n' = { n with evidence := { n.evidence with loaded := false } }) ∨
        ((n.state.conversion = Conversion.journalReady ∨
            n.state.conversion = Conversion.configCommitted) ∧
           n' = { n with evidence := { n.evidence with explicitResume := false } }) ∨
@@ -1278,7 +1464,8 @@ theorem crash_preserves_committed_prefix (n n' : Node) (ev : Event)
   rcases hCases with rfl | ⟨_, hSub⟩
   · exact ⟨fun h => ⟨h, rfl⟩, fun h => h, fun h => h⟩
   · rcases hSub with
-      ⟨_, hInit, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ | ⟨_, _, rfl⟩
+      ⟨_, hInit, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ |
+      ⟨_, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ | ⟨_, _, rfl⟩
     · refine ⟨fun h => ⟨h, rfl⟩, fun h => h, fun h => ?_⟩
       rw [hInit] at h
       cases h
@@ -1286,6 +1473,63 @@ theorem crash_preserves_committed_prefix (n n' : Node) (ev : Event)
     · exact ⟨fun h => ⟨h, rfl⟩, fun h => h, fun h => h⟩
     · exact ⟨fun h => ⟨h, rfl⟩, fun h => h, fun h => h⟩
     · exact ⟨fun h => ⟨h, rfl⟩, fun h => h, fun h => h⟩
+    · exact ⟨fun h => ⟨h, rfl⟩, fun h => h, fun h => h⟩
+    · exact ⟨fun h => ⟨h, rfl⟩, fun h => h, fun h => h⟩
+
+private theorem crash_switch_unloaded_supported (s : State) (e : Evidence)
+    (hSup : supported { state := s, evidence := e, goal := none } = true)
+    (hLoc : s.phase = Phase.quiescing ∨
+      (s.phase = Phase.converting ∧ s.selected = Selection.source))
+    (hCan : s.cancelled = false)
+    (hSh : s.shift = Shift.exact)
+    (hSt : e.stopped = true) :
+    supported {
+      state := { s with
+        phase := Phase.converting,
+        selected := if s.selected == Selection.same then Selection.same else Selection.target },
+      evidence := { e with definitions := true, loaded := false },
+      goal := none } = true := by
+  rcases s with ⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩
+  simp only at hLoc hCan hSh hSt hSup ⊢
+  subst hCan; subst hSh
+  unfold supported at hSup ⊢
+  dsimp only at hSup ⊢
+  have hBf : baseFence { e with definitions := true, loaded := false } = baseFence e := rfl
+  rw [hBf]
+  cases hB : baseFence e
+  · simp [hB] at hSup
+  · cases init <;> try (rcases hLoc with rfl | ⟨rfl, rfl⟩ <;> simp [hB] at hSup; done)
+    rcases hLoc with rfl | ⟨rfl, rfl⟩
+    · cases selected <;> try (simp [hB] at hSup; done)
+      all_goals (cases conversion <;> simp [hB, hSt, isCommitted] at hSup ⊢ <;> simp_all)
+    · cases conversion <;> simp [hB, hSt, isCommitted] at hSup ⊢ <;> simp_all
+
+private theorem crash_converting_unloaded_supported (s : State) (e : Evidence)
+    (hSup : supported { state := s, evidence := e, goal := none } = true)
+    (hPh : s.phase = Phase.converting)
+    (hSel : s.selected = Selection.target ∨ s.selected = Selection.same)
+    (hSt : e.stopped = true) :
+    supported { state := s, evidence := { e with loaded := false }, goal := none } = true := by
+  rcases s with ⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩
+  simp only at hPh hSel hSt hSup ⊢
+  subst hPh
+  unfold supported at hSup ⊢
+  dsimp only at hSup ⊢
+  have hBf : baseFence { e with loaded := false } = baseFence e := rfl
+  rw [hBf]
+  have hSelNeF : (selected == Selection.foreign) = false := by rcases hSel with rfl | rfl <;> rfl
+  have hSelNeS : (selected == Selection.source) = false := by rcases hSel with rfl | rfl <;> rfl
+  rw [hSelNeF] at hSup ⊢
+  cases hB : baseFence e
+  · simp [hB] at hSup
+  · cases init <;> try (simp [hB] at hSup; done)
+    cases conversion
+    case sealedComplete =>
+      simp [hB, hSelNeS, hSt] at hSup ⊢
+      cases cancelled <;> simp_all
+    all_goals
+      simp only [hB, hSelNeS] at hSup ⊢
+      exact hSup
 
 theorem crash_preserves_supported (n n' : Node) (ev : Event)
     (hEv : ev = Event.crash ∨ ev = Event.fail)
@@ -1298,8 +1542,9 @@ theorem crash_preserves_supported (n n' : Node) (ev : Event)
     simp only at hGoal hSup hSub
     subst hGoal
     rcases hSub with
-      ⟨hPh, hIn, hNs, rfl⟩ | ⟨hPh, hCan, hSh, rfl⟩ | ⟨hConv, rfl⟩ |
-      ⟨hConv, hSh, hSt, hAp, hSp, rfl⟩ | ⟨hPh, hCan, rfl⟩
+      ⟨hPh, hIn, hNs, rfl⟩ | ⟨hPh, hCan, hSh, rfl⟩ | ⟨hLoc, hCan, hSh, hSt, rfl⟩ |
+      ⟨hPh, hSel, hSt, rfl⟩ | ⟨hConv, rfl⟩ | ⟨hConv, hSh, hSt, hAp, hSp, rfl⟩ |
+      ⟨hPh, hCan, rfl⟩
     · rcases s with ⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩
       simp only at hPh hIn hSup ⊢
       subst hPh; subst hIn
@@ -1310,6 +1555,8 @@ theorem crash_preserves_supported (n n' : Node) (ev : Event)
       subst hPh; subst hCan; subst hSh
       unfold supported at hSup ⊢
       cases hB : baseFence e <;> cases selected <;> cases init <;> cases conversion <;> simp_all [baseFence, isCommitted]
+    · exact crash_switch_unloaded_supported s e hSup hLoc hCan hSh hSt
+    · exact crash_converting_unloaded_supported s e hSup hPh hSel hSt
     · rcases s with ⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩
       simp only at hConv hSup ⊢
       unfold supported at hSup ⊢
@@ -1390,7 +1637,7 @@ private theorem check_none (s : State) (e : Evidence)
     case established =>
       cases conversion <;> cases shift <;> simp [hBase, hSelNe] at hSup
       all_goals
-        cases hExR : e.explicitResume <;>
+        cases hExR : e.explicitResume <;> cases hDef : e.definitions <;> cases hLd : e.loaded <;>
           simp_all [checkStepProgress, stepProgress, advance, migration, applyStep, supported,
             terminalMatches, baseFence, rank, convRank]
 
@@ -1477,8 +1724,9 @@ private theorem check_converting_target_aux (selected : Selection) (conversion :
     case conflict => simp [hBase, hSelNeF] at hSup
     case compatible =>
       cases shift <;> cases cancelled <;> simp [hBase, hSelNeF, hSelNeS] at hSup <;>
-        (clear hBase; simp_all [checkStepProgress, stepProgress, advance, applyStep, supported,
-          terminalMatches, baseFence, rank, convRank])
+        (clear hBase; cases hDef : e.definitions <;> cases hLd : e.loaded <;>
+          simp_all [checkStepProgress, stepProgress, advance, applyStep, supported,
+            terminalMatches, baseFence, rank, convRank])
     case needed =>
       cases shift <;> cases cancelled <;> simp [hBase, hSelNeF, hSelNeS] at hSup <;>
         (clear hBase; cases decision <;> cases hSu : e.sourceUnchanged <;>
@@ -1504,13 +1752,14 @@ private theorem check_converting_target_aux (selected : Selection) (conversion :
             baseFence, rank, convRank])
     case configCommitted =>
       cases shift <;> cases cancelled <;> simp [hBase, hSelNeF, hSelNeS] at hSup <;>
-        (clear hBase; cases hExR : e.explicitResume <;>
+        (clear hBase; cases hExR : e.explicitResume <;> cases hDef : e.definitions <;> cases hLd : e.loaded <;>
           simp_all [checkStepProgress, stepProgress, advance, migration, applyStep, supported,
             baseFence, rank, convRank])
     case sealedComplete =>
       cases shift <;> cases cancelled <;> simp [hBase, hSelNeF, hSelNeS] at hSup <;>
-        (clear hBase; simp_all [checkStepProgress, stepProgress, advance, applyStep, supported,
-          terminalMatches, baseFence, rank, convRank])
+        (clear hBase; cases hDef : e.definitions <;> cases hLd : e.loaded <;>
+          simp_all [checkStepProgress, stepProgress, advance, applyStep, supported,
+            terminalMatches, baseFence, rank, convRank])
 
 private theorem check_converting_target (s : State) (e : Evidence)
     (hPh : s.phase = Phase.converting)
@@ -1908,7 +2157,7 @@ private def okPinnedTail (st : Step) : Bool :=
 
 private def okPinnedConv (st : Step) : Bool :=
   match st with
-  | Step.hold | Step.convert | Step.resume | Step.finishShift | Step.markReady | Step.clearTarget => true
+  | Step.hold | Step.switch | Step.convert | Step.resume | Step.finishShift | Step.markReady | Step.clearTarget => true
   | _ => false
 
 private theorem okPinnedNone_advance (selected : Selection) (conversion : Conversion) (shift : Shift)
@@ -2037,6 +2286,12 @@ private theorem pinnedInv_pres (m : Node) (hGm : m.goal = none)
         try (cases hApp; done)
         try ((split at hApp <;> (injection hApp with hEq; subst hEq; simp [pinnedInv, hSelOk, isCommitted])); done)
         try ((injection hApp with hEq; subst hEq; simp [pinnedInv, hSelOk, isCommitted]); done)
+      · simp only [beq_self_eq_true, hSelOk, Bool.and_true, ↓reduceIte] at hApp
+        injection hApp with hEq
+        subst hEq
+        rcases hCv with hComm | ⟨rfl, rfl, hAp, hEx⟩
+        · simp [pinnedInv, hSelOk, hComm]
+        · simp [pinnedInv, hSelOk, hAp, hEx]
       · rcases hCv with hComm | ⟨rfl, rfl, hAp, hEx⟩
         · split at hApp <;> (injection hApp with hEq; subst hEq; simp [pinnedInv, hSelOk, hComm])
         · rw [advance] at hSt
@@ -2370,5 +2625,133 @@ theorem fair_run_eventually_terminal
         rcases ih (m + 1) (Nat.le_trans hKm (Nat.le_succ m)) hRkNext with ⟨u, hMu, hTermU⟩
         exact ⟨u, Nat.le_trans hTm (Nat.le_trans (Nat.le_succ m) hMu), hTermU⟩
   exact hBound (rank (trace K)) K (Nat.le_refl K) (Nat.le_refl _)
+
+theorem switch_crash_leaves_unloaded_supported (n : Node)
+    (hSup : supported n = true)
+    (hGoal : n.goal = none)
+    (hLoc : n.state.phase = Phase.quiescing ∨
+      (n.state.phase = Phase.converting ∧ n.state.selected = Selection.source))
+    (hCan : n.state.cancelled = false)
+    (hShift : n.state.shift = Shift.exact)
+    (hStop : n.evidence.stopped = true) :
+    let nCrash : Node := {
+      state := { n.state with
+        phase := Phase.converting,
+        selected := if n.state.selected == Selection.same then Selection.same else Selection.target },
+      evidence := { n.evidence with definitions := true, loaded := false },
+      goal := none }
+    next n Event.crash nCrash ∧ supported nCrash = true := by
+  dsimp only
+  have hCrash : crashStep n {
+      state := { n.state with
+        phase := Phase.converting,
+        selected := if n.state.selected == Selection.same then Selection.same else Selection.target },
+      evidence := { n.evidence with definitions := true, loaded := false },
+      goal := none } := by
+    refine ⟨hSup, Or.inr ⟨hGoal, Or.inr (Or.inr (Or.inl ⟨hLoc, hCan, hShift, hStop, ?_⟩))⟩⟩
+    cases n; simp_all
+  have hNext := next.crash hCrash
+  exact ⟨hNext, crash_preserves_supported n _ Event.crash (Or.inl rfl) hNext⟩
+
+theorem post_switch_unloaded_recovery_reachable (n : Node)
+    (hSup : supported n = true)
+    (hGoal : n.goal = none)
+    (hPh : n.state.phase = Phase.converting)
+    (hSel : n.state.selected = Selection.target ∨ n.state.selected = Selection.same)
+    (hConv : n.state.conversion = Conversion.compatible)
+    (hShift : n.state.shift = Shift.exact)
+    (hStop : n.evidence.stopped = true)
+    (hUnloaded : n.evidence.loaded = false) :
+    let nReload : Node := {
+      state := n.state,
+      evidence := { n.evidence with definitions := true, loaded := true },
+      goal := none }
+    stepProgress n = some (Event.apply, nReload) ∧
+    (n.state.cancelled = false →
+      ∃ n', ProgressReachable n n' ∧ n'.goal = some Goal.updated) ∧
+    (n.state.cancelled = true →
+      advance nReload.state nReload.evidence = Step.clearTarget ∧
+      ∃ n', ProgressReachable n n' ∧ n'.goal = some Goal.cancelledTarget) := by
+  dsimp only
+  have hAdv : advance n.state n.evidence = Step.switch := by
+    rcases n with ⟨⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩, e, g⟩
+    simp only at hGoal hPh hSel hConv hShift hStop hUnloaded hSup ⊢
+    subst hGoal; subst hPh; subst hConv; subst hShift
+    unfold supported at hSup
+    cases hBase : baseFence e
+    · simp [hBase] at hSup
+    · have ⟨hL, hN, hP, hA⟩ := baseFence_elim hBase
+      rcases hSel with rfl | rfl <;>
+        cases init <;> cases cancelled <;> simp [hBase] at hSup <;>
+        simp_all [advance]
+  have hStep : stepProgress n = some (Event.apply, {
+      state := n.state,
+      evidence := { n.evidence with definitions := true, loaded := true },
+      goal := none }) := by
+    unfold stepProgress
+    rw [hGoal, hAdv]
+    simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
+    unfold applyStep
+    rcases hSel with hS | hS <;> simp [hPh, hS]
+  have hInit : n.state.init = Init.established := by
+    unfold supported at hSup
+    dsimp only at hSup
+    rw [hGoal, hPh] at hSup
+    cases hBase : baseFence n.evidence
+    · simp [hBase] at hSup
+    · cases hI : n.state.init <;> simp [hBase, hI] at hSup <;> rfl
+  refine ⟨hStep, ?_, ?_⟩
+  · intro hCan
+    have hP0 : uncancelledUpdateInv n = true := by
+      simp [uncancelledUpdateInv, hGoal, hInit, hCan, hPh]
+    have hPres : ∀ m ev m', supported m = true → m.goal = none →
+        uncancelledUpdateInv m = true → stepProgress m = some (ev, m') →
+        uncancelledUpdateInv m' = true :=
+      fun m _ _ _ hGm hPm hSt => inv_of_stepPreserves (uncancelledUpdateInv_pres m hGm hPm) hSt
+    rcases progress_reachable_of_invariant (fun m => uncancelledUpdateInv m = true)
+        hPres (rank n) n (Nat.le_refl _) hSup hP0 with
+      ⟨nf, hReach, _, hTerm, hPF⟩
+    cases hG : nf.goal with
+    | none => simp [hG] at hTerm
+    | some g =>
+      unfold uncancelledUpdateInv at hPF
+      rw [hG] at hPF
+      have hEq : g = Goal.updated := by simpa using hPF
+      subst hEq
+      exact ⟨nf, hReach, hG⟩
+  · intro hCan
+    have hClear : advance n.state { n.evidence with definitions := true, loaded := true } = Step.clearTarget := by
+      rcases n with ⟨⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩, e, g⟩
+      simp only at hGoal hPh hSel hConv hShift hStop hUnloaded hCan hSup ⊢
+      subst hGoal; subst hPh; subst hConv; subst hShift; subst hCan
+      unfold supported at hSup
+      cases hBase : baseFence e
+      · simp [hBase] at hSup
+      · have ⟨hL, hN, hP, hA⟩ := baseFence_elim hBase
+        rcases hSel with rfl | rfl <;> cases init <;> simp [hBase] at hSup <;>
+          simp_all [advance]
+    have hSupReload : supported {
+        state := n.state,
+        evidence := { n.evidence with definitions := true, loaded := true },
+        goal := none } = true := by
+      rcases stepProgress_sound n hSup hGoal with ⟨ev2, n2, hStep2, hSup2, _⟩
+      rw [hStep] at hStep2
+      injection hStep2 with hPair
+      have hEq : n2 = { state := n.state, evidence := { n.evidence with definitions := true, loaded := true }, goal := none } :=
+        congrArg Prod.snd hPair.symm
+      rw [← hEq]
+      exact hSup2
+    have hStep2 : stepProgress {
+        state := n.state,
+        evidence := { n.evidence with definitions := true, loaded := true },
+        goal := none } = some (Event.apply, {
+          state := { n.state with phase := Phase.none, shift := Shift.exact },
+          evidence := { n.evidence with definitions := true, loaded := true },
+          goal := some Goal.cancelledTarget }) := by
+      unfold stepProgress
+      simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte, hClear]
+      rfl
+    exact ⟨hClear, _, ProgressReachable.step hSup hStep
+      (ProgressReachable.step hSupReload hStep2 (ProgressReachable.refl _)), rfl⟩
 
 end Agmi.Lifecycle

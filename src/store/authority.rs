@@ -806,10 +806,6 @@ impl AccountLock {
         Self::acquire_with_migration(config, false)
     }
 
-    /// Acquire exclusive account ownership AND admission gate on an ALREADY-INITIALIZED
-    /// journal whose recorded API routing strictly matches `config`, using strictly
-    /// existing-only lock files (never creating `.admission`/`.writer` on absent accounts
-    /// and never calling `bind_routing()` or triggering routing-rebind side effects).
     pub(crate) fn acquire_existing_matching_routing(
         config: &Config,
     ) -> Result<(Self, AccountAdmissionGuard, Store)> {
@@ -820,9 +816,27 @@ impl AccountLock {
         file.try_lock()
             .map_err(std::io::Error::from)
             .context("another runtime already owns this account")?;
-        let store =
-            Self::open_bound_store_inner(&mut file, config, &gate, false, true, false, true)?
-                .context("journal not initialized")?;
+        let store = Self::open_bound_store_inner(
+            &mut file, config, &gate, false, true, false, true, false, None,
+        )?
+        .context("journal not initialized")?;
+        Ok((Self(file), gate, store))
+    }
+
+    pub(crate) fn acquire_existing_nonmutating(
+        config: &Config,
+    ) -> Result<(Self, AccountAdmissionGuard, Store)> {
+        migration::ensure_no_pending(config)?;
+        let gate = AccountAdmissionGuard::acquire(config)?;
+        let mut file = lane_control::opened_file(&lock_path(config, "writer")?, true, false)
+            .context("writer authority missing or unsafe; authoritative recovery required")?;
+        file.try_lock()
+            .map_err(std::io::Error::from)
+            .context("another runtime already owns this account")?;
+        let store = Self::open_bound_store_inner(
+            &mut file, config, &gate, false, true, false, false, true, None,
+        )?
+        .context("journal not initialized")?;
         Ok((Self(file), gate, store))
     }
 
@@ -831,20 +845,25 @@ impl AccountLock {
         Self::acquire_with_migration(config, true)
     }
 
-    /// Stopped authority adoption that supports both current format-5 journals (returning
-    /// the opened `Store` for interrupted-model recovery) and intact format-4 journals
-    /// (anchoring authority files, refreshing shifted `lane_control.gate_device` if a
-    /// verified Linux block-device major shift occurred, without upgrading the format-4 schema).
+    #[cfg(test)]
     pub(crate) fn adopt_authority(config: &Config) -> Result<Option<(Self, Store)>> {
+        Self::adopt_authority_with_guard(config, None)
+    }
+
+    pub(crate) fn adopt_authority_with_guard(
+        config: &Config,
+        mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    ) -> Result<Option<(Self, Store)>> {
         migration::ensure_no_pending(config)?;
-        Self::refresh_shifted_device_if_needed(config, true, true)?;
+        Self::refresh_shifted_device_if_needed(config, true, true, guard.as_deref_mut())?;
         let gate = AccountAdmissionGuard::for_initialization(config, true)?;
         let mut file = Self::open_writer(config, true)?;
         file.try_lock()
             .map_err(std::io::Error::from)
             .context("another runtime already owns this account")?;
-        let store =
-            Self::open_bound_store_inner(&mut file, config, &gate, true, true, true, false)?;
+        let store = Self::open_bound_store_inner(
+            &mut file, config, &gate, true, true, true, false, false, guard,
+        )?;
         Ok(store.map(|store| (Self(file), store)))
     }
 
@@ -855,13 +874,14 @@ impl AccountLock {
         if target < 4 {
             return Ok(());
         }
-        Self::refresh_shifted_device_if_needed(config, false, target == 4)
+        Self::refresh_shifted_device_if_needed(config, false, target == 4, None)
     }
 
     fn refresh_shifted_device_if_needed(
         config: &Config,
         adopt: bool,
         allow_format4_authority: bool,
+        mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
     ) -> Result<()> {
         let Some(pre_binding) = read_binding(config)? else {
             return Ok(());
@@ -958,15 +978,17 @@ impl AccountLock {
             lane_control::lane_devices_need_refresh(&existing.db, old_dev, new_dev)?;
         drop(existing);
 
-        // Step 1: refresh SQLite `lane_control.gate_device` FIRST (crash-recoverable if
-        // interrupted before Step 2's atomic `.binding` rename).
+        lane_control::check_opened_path(&admission_path, &gate.0)?;
+        lane_control::check_opened_path(&writer_path, &writer)?;
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
         if needs_lane_refresh {
             lane_control::refresh_lane_gate_devices(
                 config, &db_file.0, &db_file.1, &db_id, old_dev, new_dev,
             )?;
         }
 
-        // Step 2: atomically refresh `.binding` to the exact same JSON shape on `new_dev`.
         lane_control::check_opened_path(&admission_path, &gate.0)?;
         lane_control::check_opened_path(&writer_path, &writer)?;
         let mut refreshed = binding;
@@ -1000,7 +1022,7 @@ impl AccountLock {
 
     pub(super) fn acquire_with_migration(config: &Config, adopt: bool) -> Result<(Self, Store)> {
         migration::ensure_no_pending(config)?;
-        Self::refresh_shifted_device_if_needed(config, adopt, false)?;
+        Self::refresh_shifted_device_if_needed(config, adopt, false, None)?;
         let gate = AccountAdmissionGuard::for_initialization(config, adopt)?;
         let mut file = Self::open_writer(config, adopt)?;
         file.try_lock()
@@ -1017,8 +1039,10 @@ impl AccountLock {
         adopt: bool,
         stopped: bool,
     ) -> Result<Store> {
-        Self::open_bound_store_inner(file, config, gate, adopt, stopped, false, false)?
-            .context("bound store missing")
+        Self::open_bound_store_inner(
+            file, config, gate, adopt, stopped, false, false, false, None,
+        )?
+        .context("bound store missing")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1030,6 +1054,8 @@ impl AccountLock {
         stopped: bool,
         allow_format4_authority: bool,
         require_existing_matching_routing: bool,
+        nonmutating_existing: bool,
+        mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
     ) -> Result<Option<Store>> {
         if config.network.address.is_empty()
             || config.network.credential_file.as_os_str().is_empty()
@@ -1050,13 +1076,42 @@ impl AccountLock {
         let mut binding = read_binding(config)?;
         let database_exists = database_entry_exists(&config.state_dir)?;
         let fresh = !database_exists && binding.is_none() && bytes.is_empty();
-        if require_existing_matching_routing && fresh {
+        let binding_was_none = binding.is_none();
+        if (require_existing_matching_routing || nonmutating_existing) && fresh {
             bail!("journal not initialized");
         }
         if fresh && (!stopped || adopt) {
+            let step = Store::evaluate_initialize_step(InitObservation {
+                init: crate::decision::lifecycle::Init::Fresh,
+                stopped: false,
+                authority: false,
+                no_seal: true,
+                exact_destination: false,
+                absent_binding: true,
+                empty_marker: true,
+                absent_final: true,
+            });
+            anyhow::ensure!(
+                step != crate::decision::lifecycle::Step::Hold,
+                "initialization requires exclusive writer ownership"
+            );
             bail!("initialization requires exclusive writer ownership");
         }
         if !fresh && !database_exists {
+            let step = Store::evaluate_initialize_step(InitObservation {
+                init: crate::decision::lifecycle::Init::Broken,
+                stopped,
+                authority: false,
+                no_seal: true,
+                exact_destination: false,
+                absent_binding: binding_was_none,
+                empty_marker: bytes.is_empty(),
+                absent_final: true,
+            });
+            anyhow::ensure!(
+                step != crate::decision::lifecycle::Step::Hold,
+                "bound journal is missing; authoritative recovery required"
+            );
             bail!("bound journal is missing; authoritative recovery required");
         }
         if let Some(binding) = &binding {
@@ -1121,19 +1176,60 @@ impl AccountLock {
             }
         }
         if !fresh && adopt {
+            if binding_was_none && bytes.is_empty() {
+                let step = Store::evaluate_initialize_step(InitObservation {
+                    init: crate::decision::lifecycle::Init::Published,
+                    stopped,
+                    authority: true,
+                    no_seal: true,
+                    exact_destination: false,
+                    absent_binding: true,
+                    empty_marker: true,
+                    absent_final: false,
+                });
+                anyhow::ensure!(
+                    step == crate::decision::lifecycle::Step::Bind,
+                    "published journal binding transition refused"
+                );
+            }
             let binding = binding.as_mut().context("adoption binding missing")?;
-            binding.writer_inode = Some(anchor); // absent or already checked identical
+            binding.writer_inode = Some(anchor);
             binding.admission_inode = Some(admission_anchor);
             lane_control::check_opened_path(&admission_path, &gate.0)?;
             gate.0.sync_all()?;
             lane_control::check_opened_path(&writer_path, file)?;
             file.sync_all()?;
             gate.check_acquired(config)?;
+            if let Some(g) = guard.as_mut() {
+                g.cancel_before_effect()?;
+            }
             File::open(writer_path.parent().context("writer parent missing")?)?.sync_all()?;
             write_binding(&binding_path, binding)?;
         }
         if !fresh && !marked {
+            let bound_now = read_binding(config)?.is_some();
+            let step = Store::evaluate_initialize_step(InitObservation {
+                init: if bound_now {
+                    crate::decision::lifecycle::Init::Bound
+                } else {
+                    crate::decision::lifecycle::Init::Broken
+                },
+                stopped,
+                authority: bound_now,
+                no_seal: true,
+                exact_destination: bound_now,
+                absent_binding: !bound_now,
+                empty_marker: bytes.is_empty(),
+                absent_final: false,
+            });
+            anyhow::ensure!(
+                step == crate::decision::lifecycle::Step::MarkEstablished,
+                "bound writer establishment transition refused"
+            );
             lane_control::check_opened_path(&writer_path, file)?;
+            if let Some(g) = guard.as_mut() {
+                g.cancel_before_effect()?;
+            }
             Self::mark_writer(file, &writer_path)?;
         }
         if fresh {
@@ -1142,8 +1238,30 @@ impl AccountLock {
             gate.0.sync_all()?;
             file.sync_all()?;
             File::open(writer_path.parent().context("writer parent missing")?)?.sync_all()?;
+            if let Some(g) = guard.as_mut() {
+                g.cancel_before_effect()?;
+            }
         } else {
             gate.validate(config)?;
+            let established = writer_marker(file)? == WRITER_MARKER;
+            let step = Store::evaluate_initialize_step(InitObservation {
+                init: if established {
+                    crate::decision::lifecycle::Init::Established
+                } else {
+                    crate::decision::lifecycle::Init::Broken
+                },
+                stopped,
+                authority: established,
+                no_seal: true,
+                exact_destination: established,
+                absent_binding: false,
+                empty_marker: !established,
+                absent_final: false,
+            });
+            anyhow::ensure!(
+                step == crate::decision::lifecycle::Step::Ready,
+                "established authority precondition failed"
+            );
         }
         if allow_format4_authority && existing_version == Some(4) {
             return Ok(None);
@@ -1157,7 +1275,7 @@ impl AccountLock {
         let mut store = Store::open_inner_with_routing(
             config,
             authority,
-            !require_existing_matching_routing,
+            !(require_existing_matching_routing || nonmutating_existing),
             fresh,
         )?;
         if fresh {
@@ -1177,9 +1295,72 @@ impl AccountLock {
                 admission_inode: Some(admission_anchor),
             };
             gate.check_acquired(config)?;
+            let published_absent_final = !database_entry_exists(&config.state_dir)?;
+            let published_absent_binding = read_binding(config)?.is_none();
+            let published_empty_marker = writer_marker(file)?.is_empty();
+            let bind_step = Store::evaluate_initialize_step(InitObservation {
+                init: if !published_absent_final
+                    && published_absent_binding
+                    && published_empty_marker
+                {
+                    crate::decision::lifecycle::Init::Published
+                } else {
+                    crate::decision::lifecycle::Init::Broken
+                },
+                stopped,
+                authority: true,
+                no_seal: true,
+                exact_destination: false,
+                absent_binding: published_absent_binding,
+                empty_marker: published_empty_marker,
+                absent_final: published_absent_final,
+            });
+            anyhow::ensure!(
+                bind_step == crate::decision::lifecycle::Step::Bind,
+                "fresh journal binding transition refused"
+            );
             write_binding(&binding_path, &binding)?;
+            let bound_now = read_binding(config)?.is_some_and(|b| b == binding);
+            let mark_empty = writer_marker(file)?.is_empty();
+            let mark_step = Store::evaluate_initialize_step(InitObservation {
+                init: if !published_absent_final && bound_now && mark_empty {
+                    crate::decision::lifecycle::Init::Bound
+                } else {
+                    crate::decision::lifecycle::Init::Broken
+                },
+                stopped,
+                authority: bound_now,
+                no_seal: true,
+                exact_destination: bound_now,
+                absent_binding: !bound_now,
+                empty_marker: mark_empty,
+                absent_final: published_absent_final,
+            });
+            anyhow::ensure!(
+                mark_step == crate::decision::lifecycle::Step::MarkEstablished,
+                "fresh journal establishment transition refused"
+            );
             lane_control::check_opened_path(&writer_path, file)?;
             Self::mark_writer(file, &writer_path)?;
+            let established = writer_marker(file)? == WRITER_MARKER;
+            let ready_step = Store::evaluate_initialize_step(InitObservation {
+                init: if established {
+                    crate::decision::lifecycle::Init::Established
+                } else {
+                    crate::decision::lifecycle::Init::Broken
+                },
+                stopped,
+                authority: established,
+                no_seal: true,
+                exact_destination: bound_now,
+                absent_binding: !bound_now,
+                empty_marker: !established,
+                absent_final: published_absent_final,
+            });
+            anyhow::ensure!(
+                ready_step == crate::decision::lifecycle::Step::Ready,
+                "fresh journal ready transition refused"
+            );
             store.binding = Some((binding_path, binding));
             store.writer_path = Some((writer_path, file.metadata()?));
         }
@@ -1190,9 +1371,6 @@ impl AccountLock {
                 store.routing_matches_config(config)?,
                 "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
             );
-            // Bounded existing-only opens (bulk ack) must NEVER advance independent `.binding`
-            // authority before the caller verifies its preselected plan; refuse any ahead
-            // dispatch_sequence gap cleanly without mutating `.binding`.
             if let Some((_, ref expected_binding)) = store.binding {
                 let (db_id, db_seq) = store.database_identity()?;
                 anyhow::ensure!(
@@ -1201,10 +1379,9 @@ impl AccountLock {
                     "journal dispatch witness changed; recover or rerun to reselect before acknowledging"
                 );
             }
-        } else {
+        } else if !nonmutating_existing {
             store.bind_routing(config)?;
             if !adopt {
-                // A journal-ahead gap remains uncertain; advancing its witness never replays it.
                 store.publish_dispatch_witness()?;
             }
         }
@@ -1222,8 +1399,15 @@ impl AccountLock {
         Ok(())
     }
 
-    /// Caller holds admission. A live-control branch requires an actual lock-busy result.
     pub(crate) fn control_store(config: &Config, gate: &AccountAdmissionGuard) -> Result<Store> {
+        Self::control_store_with_guard(config, gate, None)
+    }
+
+    pub(crate) fn control_store_with_guard(
+        config: &Config,
+        gate: &AccountAdmissionGuard,
+        guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+    ) -> Result<Store> {
         migration::ensure_no_pending(config)?;
         let mut file = Self::open_writer(config, false)?;
         let stopped = match file.try_lock() {
@@ -1236,7 +1420,10 @@ impl AccountLock {
                 false
             }
         };
-        let result = Self::open_bound_store(&mut file, config, gate, false, stopped);
+        let result = Self::open_bound_store_inner(
+            &mut file, config, gate, false, stopped, false, false, false, guard,
+        )
+        .and_then(|store| store.context("bound store missing"));
         if stopped {
             let _ = file.unlock();
         }

@@ -35,6 +35,25 @@ pub(super) fn write_file(path: &Path, contents: &[u8], mode: u32) -> Result<()> 
     file.sync_all()?;
     Ok(())
 }
+pub(super) fn write_owned_file(
+    owner: &mut OwnedPath,
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+) -> Result<()> {
+    checkpoint()?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)?;
+    let meta = file.metadata()?;
+    owner.track_child_identity(path.to_path_buf(), (meta.dev(), meta.ino()));
+    file.write_all(contents)?;
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.sync_all()?;
+    Ok(())
+}
 pub(super) fn sync_directory(path: &Path) -> Result<()> {
     let file = File::open(path)?;
     file.sync_all()?;
@@ -47,7 +66,12 @@ pub(super) fn sync_directory(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn copy_candidate(source: &Path, destination: &Path, expected: &str) -> Result<()> {
+pub(super) fn copy_candidate(
+    source: &Path,
+    destination: &Path,
+    expected: &str,
+    owner: &mut OwnedPath,
+) -> Result<()> {
     let mut source =
         regular(source).map_err(|_| installer_preflight_error("candidate_unavailable"))?;
     ensure!(
@@ -59,6 +83,11 @@ pub(super) fn copy_candidate(source: &Path, destination: &Path, expected: &str) 
         .create_new(true)
         .mode(0o700)
         .open(destination)?;
+    let target_meta = target.metadata()?;
+    owner.track_child_identity(
+        destination.to_path_buf(),
+        (target_meta.dev(), target_meta.ino()),
+    );
     target.set_permissions(fs::Permissions::from_mode(0o700))?;
     let mut buffer = [0_u8; 65536];
     loop {
@@ -74,7 +103,7 @@ pub(super) fn copy_candidate(source: &Path, destination: &Path, expected: &str) 
         target.write_all(&buffer[..count])?;
     }
     target.sync_all()?;
-    drop(target); // An executable must have no writable descriptor at exec.
+    drop(target);
     ensure!(
         digest(regular(destination)?)? == expected,
         installer_preflight_error("digest_mismatch")
@@ -122,6 +151,10 @@ pub(super) fn release_checksums(release: &Path, binary_digest: &str) -> Result<S
 }
 pub(super) fn validate_release(release: &Path, id: &str) -> Result<()> {
     validate_release_metadata(release, id, false).map(drop)
+}
+
+pub(super) fn validate_retained_source(release: &Path, id: &str) -> Result<File> {
+    validate_release_metadata(release, id, true)
 }
 
 pub(super) fn verified_release_executable(

@@ -1314,12 +1314,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         "registration_configuration_invalid",
                         "Invalid network profile, origin or API route configuration; no registration was attempted.",
                     ))?;
-                    if *confirm && let Some(g) = managed_control.as_mut() {
-                        g.cancel_before_effect()?;
-                    }
                     Ok((
                         "identity_create",
-                        registration::create(
+                        registration::create_with_guard(
                             &path,
                             registration::CreateOptions {
                                 label: label.clone(),
@@ -1336,17 +1333,16 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                                 retry_rejected: *retry_rejected,
                             },
                             *confirm,
+                            managed_control.as_mut(),
                         )
                         .await?,
                     ))
                 }
                 IdentityCommand::Status => Ok(("identity_status", registration::status(&path)?)),
-                IdentityCommand::Resume { confirm } => {
-                    if *confirm && let Some(g) = managed_control.as_mut() {
-                        g.cancel_before_effect()?;
-                    }
-                    Ok(("identity_resume", registration::resume(&path, *confirm)?))
-                }
+                IdentityCommand::Resume { confirm } => Ok((
+                    "identity_resume",
+                    registration::resume_with_guard(&path, *confirm, managed_control.as_mut())?,
+                )),
             };
         }
         Command::Init {
@@ -1365,12 +1361,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 chain.as_deref(),
                 base_url.as_deref(),
             )?;
-            if !*dry_run && let Some(g) = managed_control.as_mut() {
-                g.cancel_before_effect()?;
-            }
             return Ok((
                 "init",
-                lifecycle::init(
+                lifecycle::init_with_guard(
                     &path,
                     lifecycle::InitOptions {
                         account: account.as_deref(),
@@ -1380,6 +1373,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         state_dir: state_dir.as_deref(),
                         dry_run: *dry_run,
                     },
+                    managed_control.as_mut(),
                 )
                 .await?,
             ));
@@ -1394,12 +1388,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 },
         } => {
             let bytes = lifecycle::credential_input(api_key_file.as_deref(), *key_stdin)?;
-            if !*dry_run && let Some(g) = managed_control.as_mut() {
-                g.cancel_before_effect()?;
-            }
             return Ok((
                 "credential_rotate",
-                lifecycle::rotate(&path, &bytes, *dry_run).await?,
+                lifecycle::rotate_with_guard(&path, &bytes, *dry_run, managed_control.as_mut())
+                    .await?,
             ));
         }
         Command::Install {
@@ -1536,31 +1528,29 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 } => {
                     let input = serde_json::from_slice(&administration_input()?)
                         .context("invalid migration proposal JSON")?;
-                    if let Some(g) = managed_control.as_mut() {
-                        g.cancel_before_effect()?;
-                    }
                     Ok((
                         "config_migrate_apply",
-                        migration::apply(
+                        migration::apply_with_guard(
                             &path,
                             &input,
                             expected_token,
                             accept_risk_change.as_deref(),
+                            managed_control.as_mut(),
                         )?,
                     ))
                 }
                 MigrationCommand::Resume {
                     state_dir,
                     expected_token,
-                } => {
-                    if let Some(g) = managed_control.as_mut() {
-                        g.cancel_before_effect()?;
-                    }
-                    Ok((
-                        "config_migrate_resume",
-                        migration::resume(&path, state_dir, expected_token)?,
-                    ))
-                }
+                } => Ok((
+                    "config_migrate_resume",
+                    migration::resume_with_guard(
+                        &path,
+                        state_dir,
+                        expected_token,
+                        managed_control.as_mut(),
+                    )?,
+                )),
                 MigrationCommand::Status { state_dir } => {
                     Ok(("config_migrate_status", migration::status(state_dir)?))
                 }
@@ -1724,31 +1714,16 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             } => {
                 let paused = matches!(command, LaneCommand::Pause { .. });
                 let lane_id = work_kind(lane);
-                let current_status = agmi::store::lane_control_status(&config, lane_id)?;
-                if current_status["desired"]["control_token"].as_str()
-                    != Some(expected_control.as_str())
-                {
-                    return Err(agmi::store::set_lane_paused(
-                        &config,
-                        lane_id,
-                        paused,
-                        expected_control,
-                        lane_deadline.expect("lane acquisition deadline"),
-                    )
-                    .unwrap_err());
-                }
-                if let Some(g) = managed_control.as_mut() {
-                    g.cancel_before_effect()?;
-                }
                 let deadline = lane_deadline.expect("lane acquisition deadline");
                 Ok((
                     if paused { "lane_pause" } else { "lane_resume" },
-                    agmi::store::set_lane_paused(
+                    agmi::store::set_lane_paused_with_guard(
                         &config,
                         lane_id,
                         paused,
                         expected_control,
                         deadline,
+                        managed_control.as_mut(),
                     )?,
                 ))
             }
@@ -1896,24 +1871,21 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 runtime::recovery_inspect(&config, *operation)?,
             )),
             RecoveryCommand::Adopt => {
-                if let Some(g) = managed_control.as_mut() {
-                    g.cancel_before_effect()?;
-                }
-                runtime::recovery_adopt(&config)?;
+                runtime::recovery_adopt(&config, managed_control.as_mut())?;
                 Ok((
                     "recovery_adopt",
                     json!({"schema":2,"uncertainty_preserved":true}),
                 ))
             }
-            RecoveryCommand::Authorize { epoch, kind } => {
-                if let Some(g) = managed_control.as_mut() {
-                    g.cancel_before_effect()?;
-                }
-                Ok((
-                    "recovery_authorize",
-                    runtime::recovery_authorize(&config, *epoch, work_kind(kind))?,
-                ))
-            }
+            RecoveryCommand::Authorize { epoch, kind } => Ok((
+                "recovery_authorize",
+                runtime::recovery_authorize(
+                    &config,
+                    *epoch,
+                    work_kind(kind),
+                    managed_control.as_mut(),
+                )?,
+            )),
             RecoveryCommand::Grants { before, limit } => Ok((
                 "recovery_grants",
                 runtime::recovery_grants(&config, *before, usize::from(*limit))?,
@@ -1937,11 +1909,6 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                             runtime::recovery_ack_batch(&config, lane_filter, *older_than, true)?,
                         ))
                     } else {
-                        // Pre-select candidate IDs + verified file-identity/data_version
-                        // observer BEFORE acquiring the managed mutation lease and
-                        // configuration-directory lock, then acquire both in the established
-                        // order (managed lease -> config-dir lock -> account/writer locks)
-                        // and reload config so sparse scans never block pause/lane controls.
                         let plan = runtime::preselect_recovery_ack_batch(
                             &config,
                             lane_filter,
@@ -1950,9 +1917,6 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         let mut batch_managed = lifecycle::guard_managed_mutation(&path)?;
                         let _config_guard = admin::lock_config_directory(&path)?;
                         let locked_config = Config::load_metadata(&path)?;
-                        if let Some(g) = batch_managed.as_mut() {
-                            g.cancel_before_effect()?;
-                        }
                         Ok((
                             "recovery_ack",
                             runtime::apply_recovery_ack_batch(
@@ -1960,15 +1924,16 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                                 lane_filter,
                                 *older_than,
                                 plan,
+                                batch_managed.as_mut(),
                             )?,
                         ))
                     }
                 } else {
                     let op_id = operation.context("either --operation or --bucket is required")?;
-                    if let Some(g) = managed_control.as_mut() {
-                        g.cancel_before_effect()?;
-                    }
-                    Ok(("recovery_ack", runtime::recovery_ack(&config, op_id)?))
+                    Ok((
+                        "recovery_ack",
+                        runtime::recovery_ack(&config, op_id, managed_control.as_mut())?,
+                    ))
                 }
             }
             RecoveryCommand::Triage {
@@ -1986,15 +1951,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     },
                 )?,
             )),
-            RecoveryCommand::Revoke { grant } => {
-                if let Some(g) = managed_control.as_mut() {
-                    g.cancel_before_effect()?;
-                }
-                Ok((
-                    "recovery_revoke",
-                    runtime::recovery_revoke(&config, *grant)?,
-                ))
-            }
+            RecoveryCommand::Revoke { grant } => Ok((
+                "recovery_revoke",
+                runtime::recovery_revoke(&config, *grant, managed_control.as_mut())?,
+            )),
             RecoveryCommand::Resolve {
                 operation,
                 job_id,
@@ -2005,15 +1965,12 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             } => Ok((
                 "recovery_resolve",
                 if *refusal {
-                    if let Some(token) = apply.as_deref() {
-                        let preview = agmi::store::recovery_refusal(&path, *operation, None)?;
-                        if preview["preview_token"].as_str() == Some(token)
-                            && let Some(g) = managed_control.as_mut()
-                        {
-                            g.cancel_before_effect()?;
-                        }
-                    }
-                    agmi::store::recovery_refusal(&path, *operation, apply.as_deref())?
+                    agmi::store::recovery_refusal_with_guard(
+                        &path,
+                        *operation,
+                        apply.as_deref(),
+                        managed_control.as_mut(),
+                    )?
                 } else {
                     runtime::recovery_resolve(&path, *operation, job_id.as_deref(), txid.as_deref())
                         .await?
@@ -2045,36 +2002,25 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             )?,
         )),
         Command::Pause => {
-            if let Some(g) = managed_control.as_mut() {
-                g.cancel_before_effect()?;
-            }
-            runtime::pause(&config)?;
+            agmi::store::set_paused_with_guard(&config, true, managed_control.as_mut())?;
             Ok((
                 "pause",
                 json!({"paused":true,"intent":"pause","controller_started":false,"server_auto_mining":"not_controlled"}),
             ))
         }
         Command::Resume => {
-            if let Some(g) = managed_control.as_mut() {
-                g.cancel_before_effect()?;
-            }
-            runtime::resume(&config)?;
+            agmi::store::set_paused_with_guard(&config, false, managed_control.as_mut())?;
             Ok((
                 "resume",
                 json!({"paused":false,"intent":"resume","controller_started":false,"capabilities":config.capabilities}),
             ))
         }
-        Command::RecoverModel => {
-            if let Some(g) = managed_control.as_mut() {
-                g.cancel_before_effect()?;
-            }
-            Ok((
-                "recover_model",
-                json!({"abandoned_models":runtime::recover_model(&config)?,
-                    "network_requests_reset":false,"model_exposure_reset":false,
-                    "note":"Abandonment does not prove inference stopped or grant another attempt. Eligible regeneration may incur another model charge."}),
-            ))
-        }
+        Command::RecoverModel => Ok((
+            "recover_model",
+            json!({"abandoned_models":runtime::recover_model(&config, managed_control.as_mut())?,
+                "network_requests_reset":false,"model_exposure_reset":false,
+                "note":"Abandonment does not prove inference stopped or grant another attempt. Eligible regeneration may incur another model charge."}),
+        )),
         Command::Logs {
             limit,
             follow: false,

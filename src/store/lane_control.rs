@@ -156,6 +156,15 @@ impl LaneAdmissionGuard {
         self.lane
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_existing_for_test(
+        config: &Config,
+        database_id: &str,
+        lane: LaneId,
+    ) -> Result<Self> {
+        Self::lock(config, database_id, lane, false, None)
+    }
+
     fn lock(
         config: &Config,
         database_id: &str,
@@ -785,27 +794,67 @@ pub fn set_lane_paused(
     expected_control_token: &str,
     wait_deadline: Instant,
 ) -> Result<Value> {
+    set_lane_paused_with_guard(
+        config,
+        lane,
+        paused,
+        expected_control_token,
+        wait_deadline,
+        None,
+    )
+}
+
+pub fn set_lane_paused_with_guard(
+    config: &Config,
+    lane: LaneId,
+    paused: bool,
+    expected_control_token: &str,
+    wait_deadline: Instant,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
     let remaining = wait_deadline
         .checked_duration_since(Instant::now())
         .ok_or(LaneControlError::Busy)?;
     let control = ExistingLaneControlStore::open(config, true, remaining)?;
-    commit_lane_control(
+    commit_lane_control_with_guard(
         control,
         config,
         lane,
         paused,
         expected_control_token,
         wait_deadline,
+        guard,
     )
 }
 
+#[cfg(test)]
 fn commit_lane_control(
+    control: ExistingLaneControlStore,
+    config: &Config,
+    lane: LaneId,
+    paused: bool,
+    expected_control_token: &str,
+    wait_deadline: Instant,
+) -> Result<Value> {
+    commit_lane_control_with_guard(
+        control,
+        config,
+        lane,
+        paused,
+        expected_control_token,
+        wait_deadline,
+        None,
+    )
+}
+
+fn commit_lane_control_with_guard(
     mut control: ExistingLaneControlStore,
     config: &Config,
     lane: LaneId,
     paused: bool,
     expected_control_token: &str,
     wait_deadline: Instant,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     let gate = LaneAdmissionGuard::lock(
         config,
@@ -865,6 +914,17 @@ fn commit_lane_control(
             .control_revision
             .checked_add(1)
             .context("lane control revision exhausted")?;
+        check_file_identity(&control.database_path, &control.database)?;
+        let _ = ExistingLaneControlStore::check_witness(
+            &tx,
+            &latest,
+            &control.writer_path,
+            &control.writer,
+        )?;
+        gate.validate(&tx, config)?;
+        if let Some(g) = guard {
+            g.cancel_before_effect()?;
+        }
         let affected = tx.execute("UPDATE lane_control SET paused=?1,control_revision=?2 WHERE lane=?3 AND control_revision=?4",
             params![paused, revision, lane.as_str(), current.control_revision])?;
         ensure!(affected == 1, LaneControlError::Conflict);

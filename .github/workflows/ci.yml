@@ -1121,6 +1121,76 @@ jobs:
             docker rm -f "$name" >/dev/null 2>&1 || true
           done
 
+  acceptance-systemd-managed-n-minus-one:
+    name: Acceptance — systemd managed N-1 (v0.4.4)
+    needs:
+      - plan
+      - release-musl
+      - acceptance-fixture
+    if: ${{ needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Load verified musl binary and fixture image
+        uses: ./.github/actions/load-acceptance-fixture
+        with:
+          binary-artifact-id: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
+          binary-sha256: ${{ needs.release-musl.outputs.binary_sha256 }}
+          fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
+          fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
+          fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
+      - name: Fetch verified published v0.4.4 fixture
+        run: |
+          set -euo pipefail
+          v044_dir="$RUNNER_TEMP/agmi-v044"
+          mkdir -p "$v044_dir"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/tomismeta/agmi/releases/download/v0.4.4/BUILD-INFO.txt" \
+            --output "$v044_dir/BUILD-INFO.txt"
+          printf 'be226d617f130ab4e58511d1e2de216b8f80941413c061198a1ad8839603d41d  %s\n' "$v044_dir/BUILD-INFO.txt" \
+            | sha256sum --strict --check
+          grep -Fx "package_version=0.4.4" "$v044_dir/BUILD-INFO.txt"
+          grep -Fx "commit=af2119289a794b130df20dcf2b9d4731d6fd23c9" "$v044_dir/BUILD-INFO.txt"
+          grep -Fx "binary_sha256=a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" "$v044_dir/BUILD-INFO.txt"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/tomismeta/agmi/releases/download/v0.4.4/agmi-v0.4.4-x86_64-unknown-linux-musl.tar.gz" \
+            --output "$v044_dir/agmi-v0.4.4.tar.gz"
+          printf '45c29c9d7878a222a4833cb5e86fc9d890ccf65fc106153b21e9c505592a467a  %s\n' "$v044_dir/agmi-v0.4.4.tar.gz" \
+            | sha256sum --strict --check
+          tar -xzf "$v044_dir/agmi-v0.4.4.tar.gz" -C "$v044_dir"
+          v044_bin="$(find "$v044_dir" -type f -name agmi | head -n 1)"
+          printf 'a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68  %s\n' "$v044_bin" \
+            | sha256sum --strict --check
+          chmod 0755 "$v044_bin"
+          printf 'AGMI_V044_BINARY=%s\nAGMI_V044_SHA256=%s\n' \
+            "$v044_bin" "a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" >> "$GITHUB_ENV"
+      - name: Isolated systemd managed N-1 suite
+        timeout-minutes: 10
+        env:
+          FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          name="agmi-managed-n1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            -v "$AGMI_V044_BINARY:/input/agmi-v044:ro" "$FIXTURE_IMAGE_ID"
+          timeout 60 docker exec "$name" sh -c \
+            'until systemctl start user@17321.service; do sleep 1; done'
+          timeout 240 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite managed-n-minus-one \
+            --old-binary /input/agmi-v044 --old-sha256 "$AGMI_V044_SHA256"
+
   acceptance-storage-runtime:
     name: Acceptance — storage runtime
     needs:
@@ -1180,6 +1250,7 @@ jobs:
       - acceptance-systemd-rollback
       - acceptance-systemd-published032
       - acceptance-systemd-seamless
+      - acceptance-systemd-managed-n-minus-one
       - acceptance-storage-runtime
       - acceptance-n-minus-one
     if: ${{ needs.plan.outputs.full == 'true' }}
@@ -1350,6 +1421,8 @@ jobs:
               "Agmi.Lifecycle.first_init_interruption_reachable",
               "Agmi.Lifecycle.supported_deadlock_free",
               "Agmi.Lifecycle.fair_run_eventually_terminal",
+              "Agmi.Lifecycle.switch_crash_leaves_unloaded_supported",
+              "Agmi.Lifecycle.post_switch_unloaded_recovery_reachable",
           ]
           check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected])
           proc = subprocess.run(
@@ -1501,6 +1574,7 @@ jobs:
       - acceptance-systemd-rollback
       - acceptance-systemd-published032
       - acceptance-systemd-seamless
+      - acceptance-systemd-managed-n-minus-one
       - acceptance-storage-runtime
       - acceptance-n-minus-one
       - qualify-release
@@ -1532,6 +1606,7 @@ jobs:
               "acceptance-systemd-rollback",
               "acceptance-systemd-published032",
               "acceptance-systemd-seamless",
+              "acceptance-systemd-managed-n-minus-one",
               "acceptance-storage-runtime",
               "acceptance-n-minus-one",
               "qualify-release",

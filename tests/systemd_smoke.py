@@ -447,13 +447,9 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
     for lane in fixture.lanes.values():
         lane['mode'] = 'off'
     fixture.configure()
-    fixture.config.write_text('schema_version = 2\n' + fixture.config.read_text())
-    fixture.config.chmod(0o600)
+    expected = tomllib.loads(fixture.config.read_text())
     if not config_only:
         run([str(old), '--json', 'pause'])
-    original = tomllib.loads(fixture.config.read_text())
-    expected = dict(original)
-    expected.pop('schema_version')
     private_files = {path: path.read_bytes()
                      for path in (fixture.key, fixture.core)}
     releases = home / '.local/share/agmi/releases'
@@ -518,14 +514,14 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
                    '--sha256', hashes[candidate]]
         env = dict(os.environ)
         gate = home / 'seamless-disable-returned'
+        wrapper_dir = home / 'systemctl-reply-gate'
         if boundary == 'disabled':
             if maintenance:
                 command.append('--migrate')
-            wrapper_dir = home / 'systemctl-reply-gate'
+            shutil.rmtree(wrapper_dir, ignore_errors=True)
+            gate.unlink(missing_ok=True)
             wrapper_dir.mkdir(mode=0o700)
             wrapper = wrapper_dir / 'systemctl'
-            # The real manager removes its actual definition links. Hold only
-            # the client's return so the updater can be killed before repair.
             wrapper.write_text('#!/bin/sh\n/usr/bin/systemctl "$@"\nstatus=$?\n'
                                'for arg do\nif [ "$arg" = disable ]; then\n'
                                f': > {gate}\nsleep 45\nfi\ndone\nexit "$status"\n')
@@ -534,7 +530,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         else:
             command = ['strace', '-f', '-o', str(trace),
                        '-e', 'trace=rename,renameat,renameat2',
-                       '-e', 'inject=rename:delay_exit=2s', *command]
+                       '-e', 'inject=rename,renameat,renameat2:delay_exit=2s', *command]
         with (home / f'seamless-interrupted-{boundary}.stdout').open('w') as output, \
                 (home / f'seamless-interrupted-{boundary}.stderr').open('w') as errors:
             child = subprocess.Popen(command, stdout=output, stderr=errors,
@@ -563,12 +559,17 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=10)
+                if boundary == 'disabled':
+                    shutil.rmtree(wrapper_dir, ignore_errors=True)
+                    gate.unlink(missing_ok=True)
         assert record.exists(), 'hard kill lost pinned original intent'
-
 
     try:
         cli(old, 'install', '--binary', str(old), '--sha256', expected_old_hash)
         if config_only:
+            assert not fixture.database.exists()
+            fixture.config.write_text('schema_version = 2\n' + fixture.config.read_text())
+            fixture.config.chmod(0o600)
             interrupt(binary, 'config_only')
             assert not fixture.database.exists()
             cli(binary, 'service', 'stop')
@@ -587,6 +588,22 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         cli(old, 'service', 'start')
         initial_authority = authority()
         before = control()
+        if not maintenance:
+            interrupt(binary, 'disabled')
+            assert control() == before
+            cli(binary, 'service', 'stop')
+            assert json.loads(record.read_text())['cancelled'] is True
+            cancelled_f4 = cli(binary, 'update')
+            assert cancelled_f4['update']['status'] == 'cancelled', cancelled_f4
+            assert cancelled_f4['update']['reason'] == 'update_cancelled_before_switch', cancelled_f4
+            assert cancelled_f4['readiness'] is None, cancelled_f4
+            assert cancelled_f4['restoration']['status'] == 'cancelled', cancelled_f4
+            assert cancelled_f4['restoration']['verified'] is False, cancelled_f4
+            assert not record.exists()
+            assert (releases / 'current').resolve().name == 'r-' + expected_old_hash
+            assert control() == before
+            cli(old, 'service', 'enable')
+            cli(old, 'service', 'start')
         old_pid = property_value('agmi.service', 'MainPID')
         interrupt(binary, 'disabled')
         assert control() == before
@@ -607,7 +624,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         assert control() == (0, before[1] + 2, target_schema)
         assert property_value('agmi.service', 'MainPID') != old_pid
         assert_intent(binary, False, True, True, 'enabled', 'enabled')
-        print('PASS one-command authentic marker4 conversion restores running/unpaused intent and identity', flush=True)
+        print('PASS one-command authentic format4 conversion restores running/unpaused intent and identity', flush=True)
         print('PASS hard kill after real boot-disable link removal recovers original definitions and intent', flush=True)
 
         pid = property_value('agmi.service', 'MainPID')
@@ -660,9 +677,13 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         cli(alternate, 'service', 'stop')
         assert json.loads(record.read_text())['cancelled'] is True
         cancelled_pre = cli(alternate, 'update')
+        assert cancelled_pre['update']['status'] == 'cancelled', cancelled_pre
+        assert cancelled_pre['update']['reason'] == 'update_cancelled_before_switch', cancelled_pre
+        assert cancelled_pre['readiness'] is None, cancelled_pre
         assert cancelled_pre['restoration']['status'] == 'cancelled'
         assert cancelled_pre['restoration']['verified'] is False
         assert not record.exists()
+        assert (releases / 'current').resolve().name == 'r-' + hashes[alternate]
         assert_intent(alternate, False, False, False, 'linked', 'enabled-runtime')
         cli(alternate, 'service', 'start')
         cli(alternate, 'service', 'stop')
@@ -1356,13 +1377,198 @@ def managed_health_exit(binary, home):
             fixture.close()
 
 
+def managed_n_minus_one(binary, prior, expected_prior_hash, home):
+    assert prior is not None and expected_prior_hash and digest(prior) == expected_prior_hash
+    prior_manifest = embedded_manifest(prior)
+    cand_manifest = embedded_manifest(binary)
+    assert prior_manifest['package_version'] == '0.4.4', prior_manifest
+    assert prior_manifest['journal_schema'] == cand_manifest['journal_schema'] == '5', (
+        prior_manifest, cand_manifest)
+    cand_hash = digest(binary)
+    assert cand_hash != expected_prior_hash
+    cand_id = 'r-' + cand_hash
+    prior_id = 'r-' + expected_prior_hash
+    config_root = home / '.config/agmi'
+    config_root.mkdir(parents=True, mode=0o700)
+    fixture = Fixture(str(binary), config_root)
+    for lane in fixture.lanes.values():
+        lane['mode'] = 'off'
+    fixture.configure()
+    private_files = {path: path.read_bytes() for path in (fixture.config, fixture.key, fixture.core)}
+    releases = home / '.local/share/agmi/releases'
+    record = releases / '.update-state.json'
+
+    def cli(executable, *words, success=True):
+        result = run([str(executable), '--json', *words], success=success)
+        envelope = json.loads(result.stdout if success or words[0] == 'update' else result.stderr)
+        assert envelope['schema'] == 'agmi.cli.v1' and envelope['ok'] is success, envelope
+        return envelope['data'] if success or words[0] == 'update' else envelope['error']
+
+    def control():
+        with closing(sqlite3.connect(fixture.database.as_uri() + '?mode=ro', uri=True)) as db:
+            return db.execute('SELECT paused,generation,version FROM control WHERE singleton=1').fetchone()
+
+    def authority():
+        with closing(sqlite3.connect(fixture.database.as_uri() + '?mode=ro', uri=True)) as db:
+            return db.execute('SELECT database_id,dispatch_sequence FROM authority WHERE singleton=1').fetchone()
+
+    def interrupt_downgrade(boundary):
+        assert not record.exists()
+        trace = home / f'n1-interrupted-{boundary}.trace'
+        command = ['strace', '-f', '-o', str(trace),
+                   '-e', 'trace=rename,renameat,renameat2',
+                   '-e', 'inject=rename,renameat,renameat2:delay_exit=2s',
+                   str(binary), '--json', 'update', '--release', prior_id]
+        with (home / f'n1-interrupted-{boundary}.stdout').open('w') as output, \
+                (home / f'n1-interrupted-{boundary}.stderr').open('w') as errors:
+            child = subprocess.Popen(command, stdout=output, stderr=errors, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline:
+                    assert child.poll() is None, f'downgrade exited before {boundary}'
+                    if record.exists():
+                        phase = json.loads(record.read_text())['payload']['phase']
+                        selected = os.readlink(releases / 'current')
+                        reached = (
+                            (boundary == 'prepared' and phase in ('prepared', 'quiescing')
+                             and selected == cand_id)
+                            or (boundary == 'converting-pre' and phase == 'converting'
+                                and selected == cand_id)
+                            or (boundary == 'converting-post' and phase == 'converting'
+                                and selected == prior_id))
+                        if reached:
+                            break
+                    time.sleep(0.01)
+                else:
+                    raise AssertionError(f'did not observe {boundary} boundary')
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=10)
+        assert record.exists(), f'hard kill lost record at {boundary}'
+
+    try:
+        cli(prior, 'pause')
+        cli(prior, 'install', '--binary', str(prior), '--sha256', expected_prior_hash)
+        cli(prior, 'resume')
+        cli(prior, 'service', 'enable')
+        cli(prior, 'service', 'start')
+        initial_authority = authority()
+        before_control = control()
+        assert os.readlink(releases / 'current') == prior_id
+
+        upgraded = cli(prior, 'update', '--binary', str(binary), '--sha256', cand_hash)
+        assert upgraded['update']['status'] == 'updated', upgraded
+        assert upgraded['restoration']['verified'] is True, upgraded
+        assert os.readlink(releases / 'current') == cand_id
+        assert not record.exists()
+        assert active('agmi.service') and active('agmi-health.timer')
+        assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == cand_hash
+        assert authority() == initial_authority and control() == before_control
+
+        legacy_cfg = releases / '.stage.42.1'
+        run([str(prior), '--config', str(legacy_cfg), 'config', 'init'])
+        legacy_bytes = legacy_cfg.read_bytes()
+        refused = run([str(binary), '--json', 'update', '--release', prior_id], success=False)
+        assert refused.returncode != 0
+        assert legacy_cfg.is_file() and legacy_cfg.read_bytes() == legacy_bytes
+        assert os.readlink(releases / 'current') == cand_id
+        assert not record.exists()
+        legacy_cfg.unlink()
+
+        legacy_bin_link = home / '.local/bin/.agmi-link.42.1'
+        os.symlink(releases / 'current/agmi', legacy_bin_link)
+        refused_bin = run([str(binary), '--json', 'update', '--release', prior_id], success=False)
+        assert refused_bin.returncode != 0
+        assert legacy_bin_link.is_symlink()
+        assert os.readlink(releases / 'current') == cand_id
+        legacy_bin_link.unlink()
+        print('PASS W1-01 downgrade handoff refuses and preserves legacy temp entries', flush=True)
+
+        interrupt_downgrade('prepared')
+        cli(binary, 'service', 'stop')
+        assert json.loads(record.read_text())['cancelled'] is True
+        stale_cas = run([str(binary), '--json', 'update', '--release', prior_id,
+                         '--expected-release', prior_id], success=False)
+        assert stale_cas.returncode != 0 and record.exists()
+        assert os.readlink(releases / 'current') == cand_id
+        cleaned_pre = cli(binary, 'update', '--release', prior_id)
+        assert cleaned_pre['update']['status'] == 'cancelled', cleaned_pre
+        assert cleaned_pre['update']['reason'] == 'update_cancelled_before_switch', cleaned_pre
+        assert cleaned_pre['readiness'] is None, cleaned_pre
+        assert cleaned_pre['restoration']['status'] == 'cancelled', cleaned_pre
+        assert cleaned_pre['restoration']['verified'] is False, cleaned_pre
+        assert not record.exists() and os.readlink(releases / 'current') == cand_id
+        cli(binary, 'service', 'start')
+        print('PASS W1-07/W1-10 cancelled prepared downgrade cleaned by candidate with CAS enforcement', flush=True)
+
+        interrupt_downgrade('converting-pre')
+        cli(binary, 'service', 'stop')
+        cleaned_conv_pre = cli(binary, 'update', '--release', prior_id)
+        assert cleaned_conv_pre['update']['status'] == 'cancelled', cleaned_conv_pre
+        assert cleaned_conv_pre['update']['reason'] == 'update_cancelled_before_switch', cleaned_conv_pre
+        assert cleaned_conv_pre['readiness'] is None, cleaned_conv_pre
+        assert not record.exists() and os.readlink(releases / 'current') == cand_id
+        cli(binary, 'service', 'start')
+        print('PASS W1-07 cancelled pre-switch converting downgrade cleaned by candidate', flush=True)
+
+        interrupt_downgrade('converting-post')
+        cli(binary, 'service', 'stop')
+        cleaned_conv_post = cli(binary, 'update', '--release', prior_id)
+        assert cleaned_conv_post['restoration']['status'] == 'cancelled', cleaned_conv_post
+        assert cleaned_conv_post['restoration']['verified'] is False, cleaned_conv_post
+        assert not record.exists() and os.readlink(releases / 'current') == prior_id
+        assert all(not active(unit) for unit in UNITS)
+        print('PASS W1-07 cancelled post-switch converting downgrade cleaned by candidate without replay', flush=True)
+
+        cli(prior, 'service', 'start')
+        assert active('agmi.service') and active('agmi-health.timer')
+        assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == expected_prior_hash
+        back_to_cand = cli(prior, 'update', '--release', cand_id)
+        assert back_to_cand['update']['status'] == 'updated', back_to_cand
+        assert back_to_cand['restoration']['verified'] is True, back_to_cand
+        assert os.readlink(releases / 'current') == cand_id and not record.exists()
+        assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == cand_hash
+
+        clean_down = cli(binary, 'update', '--release', prior_id)
+        assert clean_down['update']['status'] == 'updated', clean_down
+        assert clean_down['restoration']['verified'] is True, clean_down
+        assert os.readlink(releases / 'current') == prior_id and not record.exists()
+        assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == expected_prior_hash
+
+        clean_up = cli(prior, 'update', '--release', cand_id)
+        assert clean_up['update']['status'] == 'updated', clean_up
+        assert clean_up['restoration']['verified'] is True, clean_up
+        assert os.readlink(releases / 'current') == cand_id and not record.exists()
+        assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == cand_hash
+        assert authority() == initial_authority and control() == before_control
+        assert all(path.read_bytes() == value for path, value in private_files.items())
+        assert not fixture.writes and not fixture.model_calls('answer')
+        print('PASS managed N-1 v0.4.4 bidirectional downgrade, recovery, and restoration verified', flush=True)
+    finally:
+        primary_failure = sys.exc_info()[0] is not None
+        try:
+            try:
+                loaded = [unit for unit in reversed(UNITS)
+                          if property_value(unit, 'LoadState') != 'not-found']
+                if loaded:
+                    systemctl('stop', *loaded)
+            finally:
+                fixture.close()
+        except Exception as error:
+            if not primary_failure:
+                raise
+            print(f'Additional fixture cleanup failure: {error}', file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=pathlib.Path)
-    parser.add_argument('--suite', choices=('current', 'managed-health', 'retained-rollback', 'seamless',
-                        'seamless-maintenance', 'seamless-config-only', 'future-refusal',
-                        'future-recovery', 'compatibility', 'compatibility-no-selection',
-                        'compatibility-auto', 'published010', 'published011', 'published032', 'after-reboot'),
+    parser.add_argument('--suite', choices=('current', 'managed-health', 'retained-rollback',
+                        'managed-n-minus-one', 'seamless', 'seamless-maintenance',
+                        'seamless-config-only', 'future-refusal', 'future-recovery',
+                        'compatibility', 'compatibility-no-selection', 'compatibility-auto',
+                        'published010', 'published011', 'published032', 'after-reboot'),
                         default='current')
     parser.add_argument('--old-binary', type=pathlib.Path)
     parser.add_argument('--old-sha256')
@@ -1381,6 +1587,10 @@ def main():
     if args.suite == 'retained-rollback':
         retained_rollback(binary, args.old_binary.resolve(strict=True) if args.old_binary else None,
                           args.old_sha256, home)
+        return
+    if args.suite == 'managed-n-minus-one':
+        managed_n_minus_one(binary, args.old_binary.resolve(strict=True) if args.old_binary else None,
+                            args.old_sha256, home)
         return
     if args.suite in ('published010', 'published011'):
         published_upgrade(binary, args.old_binary.resolve(strict=True) if args.old_binary else None,

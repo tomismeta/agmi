@@ -105,6 +105,8 @@ expected_theorems = [
     "Agmi.Lifecycle.first_init_interruption_reachable",
     "Agmi.Lifecycle.supported_deadlock_free",
     "Agmi.Lifecycle.fair_run_eventually_terminal",
+    "Agmi.Lifecycle.switch_crash_leaves_unloaded_supported",
+    "Agmi.Lifecycle.post_switch_unloaded_recovery_reachable",
 ]
 check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected_theorems])
 proc = subprocess.run(
