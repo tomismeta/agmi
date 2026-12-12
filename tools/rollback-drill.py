@@ -387,6 +387,7 @@ def main():
             "prior_no_pause_compat": blank_hits(),
             "prior_undisputed": blank_hits(),
             "prior_no_floor_control": blank_hits(),
+            "prior_seal_bootstrap": blank_hits(),
             "prior_sealed_before_commit": blank_hits(),
             "prior_sealed_after_commit": blank_hits(),
             "prior_writer_open_before_commit": blank_hits(),
@@ -429,7 +430,7 @@ def main():
                     if is_identity:
                         hits[p]["identity"] += 1
                 if is_identity:
-                    self.send_json(200, {"address": addr_live, "chain_id": chain_live})
+                    self.send_json(200, {"address": phase.get("address", addr_live), "chain_id": chain_live})
                 elif "/api/job/job-disputed-201" in self.path:
                     with lock:
                         if p == "cand":
@@ -1100,8 +1101,14 @@ mode = "off"
             foreign_slash_origin = f"http://127.0.0.1:{port + 1}/"
             floor_deadline = int(time.time()) + 180
 
-            def run_prior_until_ready_and_hold(phase_name: str, epoch_num: int, hold_seconds: float):
-                con = sqlite3.connect(live_db)
+            def run_prior_until_ready_and_hold(
+                cfg_path: pathlib.Path,
+                db_path: pathlib.Path,
+                phase_name: str,
+                epoch_num: int,
+                hold_seconds: float,
+            ):
+                con = sqlite3.connect(db_path)
                 prev_auth = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
                 prev_inst = con.execute("SELECT runtime_instance FROM runtime_state WHERE singleton=1").fetchone()
                 con.close()
@@ -1112,14 +1119,14 @@ mode = "off"
                     phase["name"] = phase_name
                     phase["epoch"] = epoch_num
                 proc = subprocess.Popen(
-                    [prior, "--config", str(live_cfg), "run"],
+                    [prior, "--config", str(cfg_path), "run"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                 )
                 try:
                     def check_ready():
-                        con = sqlite3.connect(live_db)
+                        con = sqlite3.connect(db_path)
                         ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
                         rs = con.execute(
                             "SELECT runtime_instance, observed_at, controller_stopped FROM runtime_state WHERE singleton=1"
@@ -1175,79 +1182,146 @@ mode = "off"
                 f"positive no-floor control did not hit authenticated endpoints: {hits['prior_no_floor_control']}",
             )
 
-            con = sqlite3.connect(live_db)
+            seal_dir = root / "seal_case10"
+            seal_dir.mkdir(mode=0o700)
+            seal_state = seal_dir / "state"
+            seal_db = seal_state / "state.sqlite3"
+            addr_seal = "poa1" + ("1" * 31) + "2"
+            seal_authority = f"{chain_live}\n{addr_seal}"
+            seal_cfg = seal_dir / "config.toml"
+            seal_cfg.write_text(
+                live_cfg.read_text()
+                .replace(str(live_state), str(seal_state))
+                .replace(addr_live, addr_seal)
+            )
+            os.chmod(seal_cfg, 0o600)
+
+            with lock:
+                phase["name"] = "prior_seal_bootstrap"
+                phase["epoch"] = 205
+                phase["address"] = addr_seal
+            pp_boot = subprocess.Popen(
+                [prior, "--config", str(seal_cfg), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                def seal_boot_ready():
+                    if not seal_db.exists():
+                        return False
+                    con = sqlite3.connect(seal_db)
+                    try:
+                        ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+                        return bool(ra and ra[0] >= 1)
+                    except sqlite3.OperationalError:
+                        return False
+                    finally:
+                        con.close()
+                wait_until(seal_boot_ready, 10.0, pp_boot, f"{p_lbl} seal bootstrap", 0.1)
+            finally:
+                stop_clean(pp_boot, f"{p_lbl} seal bootstrap")
+
+            run_json(prior, ["--config", str(seal_cfg), "pause"], expect_ok=True)
+            con = sqlite3.connect(seal_db)
+            con.execute("DROP TABLE IF EXISTS answerloop_material")
+            con.execute("DROP TABLE IF EXISTS answerloop_slot")
+            con.execute("DROP TABLE IF EXISTS answerloop_run")
+            con.execute("UPDATE control SET version = 4 WHERE singleton = 1")
             con.execute("DELETE FROM request_restrictions")
             con.execute("DELETE FROM read_state")
             con.execute("UPDATE schedule SET next_at=0")
-            con.execute(
-                """CREATE TABLE IF NOT EXISTS capability_migration (
-                       singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                       phase TEXT NOT NULL,
-                       token TEXT NOT NULL,
-                       sealed TEXT NOT NULL
-                   )"""
-            )
-            con.execute("DELETE FROM capability_migration")
-            seal_tok = f"agmi.atomic-migration.v1:{'a' * 64}"
-            con.execute(
-                "INSERT INTO capability_migration(singleton, phase, token, sealed) VALUES (1, 'journal_ready', ?, '{}')",
-                (seal_tok,),
-            )
             con.execute(
                 """INSERT INTO request_restrictions(
                        authority, origin, scope, target, basis, not_before, observed_at,
                        request_id, source, read_class, effect_class, server_minimum_seconds, policy
                    ) VALUES (?, ?, 'account_authenticated', '*', 'retained_legacy_floor', ?, 0, 'challenge', 'challenge', 1, 1, NULL, 'agmi.atomic-migration.v1')""",
-                (live_authority, slash_origin, floor_deadline),
+                (seal_authority, slash_origin, floor_deadline),
             )
             con.commit()
             con.close()
+
+            prev_proc = subprocess.run(
+                [cand, "--json", "--config", str(seal_cfg), "config", "migrate", "preview"],
+                input="{}",
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            check(prev_proc.returncode == 0, f"cand migrate preview failed: {prev_proc.stdout} {prev_proc.stderr}")
+            prev_payload = json.loads(prev_proc.stdout)
+            seal_tok = prev_payload["data"]["token"]
+            seal_req = json.dumps(prev_payload["data"]["request"])
 
             with lock:
                 phase["name"] = "prior_sealed_before_commit"
                 phase["epoch"] = 205
             pre_seal_res = subprocess.run(
-                [prior, "--config", str(live_cfg), "run"],
+                [prior, "--config", str(seal_cfg), "run"],
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
             check(
                 pre_seal_res.returncode != 0,
-                f"{p_lbl} opened incomplete sealed migration! rc={pre_seal_res.returncode}",
+                f"{p_lbl} opened unmigrated format-4 journal before candidate sealed commit! rc={pre_seal_res.returncode}",
             )
             check(
                 hits["prior_sealed_before_commit"]["authenticated"] == 0,
-                f"{p_lbl} sent authenticated requests before sealed commit: {hits['prior_sealed_before_commit']}",
+                f"{p_lbl} sent authenticated requests before candidate sealed commit: {hits['prior_sealed_before_commit']}",
             )
-
-            con = sqlite3.connect(live_db)
-            con.execute("BEGIN IMMEDIATE")
-            con.execute(
-                """INSERT INTO request_restrictions(
-                       authority, origin, scope, target, basis, not_before, observed_at,
-                       request_id, source, read_class, effect_class, server_minimum_seconds, policy
-                   )
-                   SELECT authority, ?, scope, target, basis, not_before, observed_at,
-                          request_id, source, read_class, effect_class, server_minimum_seconds, policy
-                   FROM request_restrictions WHERE authority=? AND origin=?""",
-                (bare_origin, live_authority, slash_origin),
-            )
-            con.execute(
-                "UPDATE capability_migration SET phase='complete' WHERE singleton=1 AND token=?",
-                (seal_tok,),
-            )
-            con.commit()
+            con = sqlite3.connect(seal_db)
+            bare_before_seal = con.execute(
+                "SELECT COUNT(*) FROM request_restrictions WHERE authority=? AND origin=?",
+                (seal_authority, bare_origin),
+            ).fetchone()[0]
             con.close()
+            check(bare_before_seal == 0, f"preview mutated bare origin rows before apply: {bare_before_seal}")
 
-            run_prior_until_ready_and_hold("prior_sealed_after_commit", 205, 2.0)
+            apply_proc = subprocess.run(
+                [cand, "--json", "--config", str(seal_cfg), "config", "migrate", "apply", "--expected-token", seal_tok],
+                input=seal_req,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            check(apply_proc.returncode == 0, f"cand migrate apply failed: {apply_proc.stdout} {apply_proc.stderr}")
+            con = sqlite3.connect(seal_db)
+            seal_ver = con.execute("SELECT version FROM control WHERE singleton = 1").fetchone()[0]
+            seal_bare_row = con.execute(
+                """SELECT not_before, request_id, source, read_class, effect_class, policy
+                   FROM request_restrictions
+                   WHERE authority=? AND origin=? AND scope='account_authenticated'
+                     AND target='*' AND basis='retained_legacy_floor'""",
+                (seal_authority, bare_origin),
+            ).fetchone()
+            seal_slash_row = con.execute(
+                """SELECT not_before FROM request_restrictions
+                   WHERE authority=? AND origin=? AND scope='account_authenticated'
+                     AND target='*' AND basis='retained_legacy_floor'""",
+                (seal_authority, slash_origin),
+            ).fetchone()
+            con.close()
+            check(seal_ver == 5, f"expected format 5 after candidate migrate apply, got {seal_ver}")
             check(
-                hits["prior_sealed_after_commit"]["authenticated"] == 0,
-                f"{p_lbl} bypassed sealed-completion bare floor! hits={hits['prior_sealed_after_commit']}",
+                seal_bare_row == (floor_deadline, "challenge", "challenge", 1, 1, "agmi.atomic-migration.v1"),
+                f"candidate sealed-completion commit did not materialize bare origin: {seal_bare_row}",
+            )
+            check(seal_slash_row == (floor_deadline,), f"sealed-completion altered slash row: {seal_slash_row}")
+
+            run_json(prior, ["--config", str(seal_cfg), "resume"], expect_ok=True)
+            run_prior_until_ready_and_hold(seal_cfg, seal_db, "prior_sealed_after_commit", 205, 2.0)
+            with lock:
+                phase["address"] = addr_live
+            check(
+                hits["prior_sealed_after_commit"]["authenticated"] == 0
+                and hits["prior_sealed_after_commit"]["identity"] == 0
+                and hits["prior_sealed_after_commit"]["challenge"] == 0
+                and hits["prior_sealed_after_commit"]["submit"] == 0,
+                f"{p_lbl} bypassed real candidate sealed-completion bare floor! hits={hits['prior_sealed_after_commit']}",
             )
 
             con = sqlite3.connect(live_db)
-            con.execute("DROP TABLE capability_migration")
             con.execute("DELETE FROM request_restrictions")
             con.execute("DELETE FROM read_state")
             con.execute("UPDATE schedule SET next_at=0")
@@ -1307,7 +1381,6 @@ mode = "off"
             con.commit()
             con.close()
 
-            run_json(cand, ["--config", str(live_cfg), "pause"], expect_ok=True)
             run_json(cand, ["--config", str(live_cfg), "resume"], expect_ok=True)
 
             con = sqlite3.connect(live_db)
@@ -1341,7 +1414,7 @@ mode = "off"
             reads_prior = run_json(prior, ["--config", str(live_cfg), "reads"], expect_ok=True)
             check(reads_prior["ok"] is True, f"prior reads failed: {reads_prior}")
 
-            run_prior_until_ready_and_hold("prior_slash_floor", 205, 2.0)
+            run_prior_until_ready_and_hold(live_cfg, live_db, "prior_slash_floor", 205, 2.0)
             check(
                 hits["prior_slash_floor"]["authenticated"] == 0
                 and hits["prior_slash_floor"]["identity"] == 0
@@ -1351,7 +1424,7 @@ mode = "off"
             )
             print(
                 f"PASS [10/11]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
-                f"sealed before/after commit auth=0/0, writer-open before/after commit auth="
+                f"real sealed-apply before/after commit auth=0/0, single writer-open before/after commit auth="
                 f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
         finally:
