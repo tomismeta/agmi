@@ -638,9 +638,6 @@ mod kani_proofs {
         let max_steps: u8 = kani::any();
         kani::assume(max_steps <= 32);
 
-        let mut reserved = false;
-        let mut launched = false;
-        let mut active_stage = Stage::Pitch;
         let mut unknown = false;
         let mut expired = false;
         let mut incumbent = false;
@@ -648,10 +645,11 @@ mod kani_proofs {
         let mut select_not_started = false;
         let mut pitch_not_started = false;
         let mut sharpen_not_started = false;
+        let work_rem_init = work_cap - work_used_init;
         let mut pitches: u8 = 0;
         let mut sharpens: u8 = 0;
-        let mut run_used: u64 = 0;
-        let mut work_used: u64 = work_used_init;
+        let mut run_used: u8 = 0;
+        let mut completed_paid: u8 = 0;
         let mut saw_unknown_commit = false;
         let mut saw_plan_completed = false;
         let mut saw_not_started = false;
@@ -659,8 +657,9 @@ mod kani_proofs {
 
         let mut step: u8 = 0;
         while step < max_steps {
+            let work_used = work_used_init + u64::from(run_used);
             let p = Progress {
-                reserved,
+                reserved: false,
                 unknown,
                 expired,
                 incumbent,
@@ -675,66 +674,65 @@ mod kani_proofs {
                 exposure: Exposure {
                     run_cap: u64::from(run_cap),
                     work_cap,
-                    run_used,
+                    run_used: u64::from(run_used),
                     work_used,
                 },
             };
             let rem_before = remaining(p.exposure);
             let d = next_directive(&p);
-            if unknown {
+            if unknown || rem_before == 0 {
                 assert!(!matches!(d, Directive::Run(_)));
-            }
-            if rem_before == 0 {
-                assert!(!matches!(d, Directive::Run(_)));
-            }
-            if reserved {
-                assert_eq!(d, Directive::Wait);
             }
             match d {
                 Directive::Wait => {
-                    assert!(reserved);
-                    if !launched {
-                        let do_launch: bool = kani::any();
-                        if do_launch {
-                            assert!(!charged(Exec::Reserved, false));
-                            assert!(charged(Exec::Reserved, true));
-                            assert!(rem_before >= 1);
-                            launched = true;
-                            run_used += 1;
-                            work_used += 1;
-                        } else {
-                            assert!(!charged(Exec::NotStarted, false));
-                            reserved = false;
-                            saw_not_started = true;
-                            match active_stage {
-                                Stage::Select => select_not_started = true,
-                                Stage::Pitch => {
-                                    pitch_not_started = true;
-                                    pitches = pitches.saturating_add(1);
-                                }
-                                Stage::Sharpen => {
-                                    sharpen_not_started = true;
-                                    sharpens = sharpens.saturating_add(1);
-                                }
+                    assert!(false);
+                }
+                Directive::Run(st) => {
+                    assert!(!unknown && !expired && rem_before >= 1);
+                    let p_reserved = Progress {
+                        reserved: true,
+                        ..p
+                    };
+                    assert!(next_directive(&p_reserved) == Directive::Wait);
+
+                    let do_launch: bool = kani::any();
+                    if !do_launch {
+                        assert!(!charged(Exec::Reserved, false));
+                        assert!(!charged(Exec::NotStarted, false));
+                        saw_not_started = true;
+                        match st {
+                            Stage::Select => select_not_started = true,
+                            Stage::Pitch => {
+                                pitch_not_started = true;
+                                pitches += 1;
+                            }
+                            Stage::Sharpen => {
+                                sharpen_not_started = true;
+                                sharpens += 1;
                             }
                         }
                     } else {
+                        assert!(!charged(Exec::Reserved, false));
+                        assert!(charged(Exec::Reserved, true));
+                        assert!(u64::from(run_used) < work_rem_init);
+                        run_used += 1;
+                        assert!(run_used <= run_cap);
+                        let next_work_used = work_used_init + u64::from(run_used);
+                        assert!(next_work_used <= work_cap);
+                        assert!(next_work_used - work_used_init == u64::from(run_used));
+
                         let goes_unknown: bool = kani::any();
                         if goes_unknown {
-                            assert_eq!(charged(Exec::Reserved, true), charged(Exec::Unknown, true));
-                            reserved = false;
-                            launched = false;
+                            assert!(charged(Exec::Reserved, true) == charged(Exec::Unknown, true));
                             unknown = true;
                         } else {
-                            assert_eq!(
-                                charged(Exec::Reserved, true),
-                                charged(Exec::Completed, true)
+                            assert!(
+                                charged(Exec::Reserved, true) == charged(Exec::Completed, true)
                             );
-                            reserved = false;
-                            launched = false;
-                            match active_stage {
+                            completed_paid += 1;
+                            match st {
                                 Stage::Pitch => {
-                                    pitches = pitches.saturating_add(1);
+                                    pitches += 1;
                                     let valid: bool = kani::any();
                                     if valid {
                                         if incumbent {
@@ -745,7 +743,7 @@ mod kani_proofs {
                                     }
                                 }
                                 Stage::Sharpen => {
-                                    sharpens = sharpens.saturating_add(1);
+                                    sharpens += 1;
                                     let valid: bool = kani::any();
                                     if valid {
                                         challenger = true;
@@ -762,17 +760,7 @@ mod kani_proofs {
                         }
                     }
                 }
-                Directive::Run(st) => {
-                    assert!(!reserved);
-                    assert!(!unknown);
-                    assert!(!expired);
-                    assert!(rem_before >= 1);
-                    reserved = true;
-                    launched = false;
-                    active_stage = st;
-                }
                 Directive::Commit(stop) => {
-                    assert!(!reserved);
                     assert!(incumbent);
                     if stop == Stop::IncumbentKeptAfterSlotUnknown {
                         saw_unknown_commit = true;
@@ -786,7 +774,6 @@ mod kani_proofs {
                     break;
                 }
                 Directive::Close(stop) => {
-                    assert!(!reserved);
                     assert!(!incumbent);
                     if stop == Stop::AbortedBudget {
                         saw_budget_stop = true;
@@ -794,19 +781,46 @@ mod kani_proofs {
                     break;
                 }
             }
-            assert!(run_used <= u64::from(run_cap));
-            assert!(work_used <= work_cap);
-            assert!(work_used >= work_used_init);
-            assert_eq!(work_used - work_used_init, run_used);
+            assert!(run_used <= run_cap);
+            assert!(u64::from(run_used) <= work_rem_init);
+            assert!(run_used == completed_paid + u8::from(unknown));
             if !expired && kani::any() {
                 expired = true;
             }
             step += 1;
         }
+        let final_work_used = work_used_init + u64::from(run_used);
+        assert!(final_work_used <= work_cap);
+        assert!(final_work_used - work_used_init == u64::from(run_used));
+        assert!(run_used == completed_paid + u8::from(unknown));
+        if unknown {
+            let p_end = Progress {
+                reserved: false,
+                unknown: true,
+                expired,
+                incumbent,
+                challenger,
+                select_not_started,
+                pitch_not_started,
+                sharpen_not_started,
+                pitches,
+                pitch_limit,
+                sharpens,
+                sharpen_limit,
+                exposure: Exposure {
+                    run_cap: u64::from(run_cap),
+                    work_cap,
+                    run_used: u64::from(run_used),
+                    work_used: final_work_used,
+                },
+            };
+            assert!(!matches!(next_directive(&p_end), Directive::Run(_)));
+        }
         kani::cover!(saw_plan_completed);
         kani::cover!(saw_unknown_commit);
         kani::cover!(saw_not_started);
         kani::cover!(saw_budget_stop);
+        kani::cover!(completed_paid >= 12);
     }
 
     #[kani::proof]

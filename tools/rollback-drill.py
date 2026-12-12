@@ -1591,7 +1591,38 @@ mode = "off"
             reg_srv.shutdown()
 
         sched_lock = threading.Lock()
-        sched_state = {"epoch": 399, "mine_status": 500, "mine_dispatches": 0, "answer_dispatches": 0}
+        me_release = threading.Event()
+        me_release.set()
+        chal_release = threading.Event()
+        chal_release.set()
+        effect_arrived = threading.Event()
+        effect_release = threading.Event()
+        effect_release.set()
+        sched_state = {
+            "epoch": 398,
+            "answered": False,
+            "assignments": [
+                {
+                    "answer_txid": "a" * 64,
+                    "answer_epoch": 398,
+                    "answer": "This burn answer satisfies all challenge requirements cleanly.",
+                    "words": ["burn"],
+                }
+            ],
+            "mine_status": 500,
+            "mine_dispatches": 0,
+            "answer_dispatches": 0,
+            "judge_dispatches": 0,
+            "tx_counter": 0,
+            "challenge_count": 0,
+            "me_count": 0,
+            "hold_chal_when_prepared": None,
+            "hold_me_flag_path": None,
+            "hold_me_always": False,
+            "hold_effect": False,
+            "effect_lane": None,
+            "db_path": None,
+        }
         addr_sched = "poa1" + ("1" * 31) + "3"
         chain_sched = f"test-rollback-sched-{run_tag}"
 
@@ -1601,27 +1632,74 @@ mode = "off"
 
             def send_j(self, code, payload):
                 body = json.dumps(payload).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_GET(self):
-                with sched_lock:
-                    ep = sched_state["epoch"]
-                    mine_status = sched_state["mine_status"]
                 if "/api/hosted/me" in self.path:
+                    with sched_lock:
+                        sched_state["me_count"] += 1
+                        hold_always = sched_state["hold_me_always"]
+                        flag_p = sched_state["hold_me_flag_path"]
+                    should_hold = hold_always or (flag_p is not None and os.path.exists(flag_p))
+                    if should_hold:
+                        me_release.wait(timeout=10.0)
                     self.send_j(200, {"address": addr_sched, "next_nonce": 1})
                 elif "/challenge" in self.path:
+                    with sched_lock:
+                        ep = sched_state["epoch"]
+                        answered = sched_state["answered"]
+                        sched_state["challenge_count"] += 1
+                        hold_prep = sched_state["hold_chal_when_prepared"]
+                        db_p = sched_state["db_path"]
+                    if hold_prep is not None and db_p is not None:
+                        prep_ep, prep_kind = hold_prep
+                        con = sqlite3.connect(db_p)
+                        try:
+                            ready_cnt = con.execute(
+                                "SELECT COUNT(*) FROM operations WHERE kind=? AND work_key LIKE ? AND state IN ('generated','prepared')",
+                                (prep_kind, f"{prep_ep}:%"),
+                            ).fetchone()[0]
+                        finally:
+                            con.close()
+                        if ready_cnt >= 1:
+                            chal_release.wait(timeout=10.0)
                     self.send_j(200, {
                         "epoch": ep,
                         "words": ["burn"],
-                        "answered": True,
+                        "answered": answered,
                         "min_chars": 10,
                         "max_chars": 500,
                     })
+                elif "/assignments" in self.path:
+                    with sched_lock:
+                        rows = list(sched_state["assignments"])
+                    self.send_j(200, {"assignments": rows, "has_more": False})
+                elif "/api/receipt/" in self.path:
+                    txid = self.path.rsplit("/", 1)[-1].split("?", 1)[0]
+                    self.send_j(200, {
+                        "status": "included",
+                        "checkpoint_covered": True,
+                        "next_nonce": 2,
+                        "txid": txid,
+                        "address": addr_sched,
+                    })
                 elif "/mine" in self.path:
+                    with sched_lock:
+                        mine_status = sched_state["mine_status"]
+                        should_hold = sched_state["hold_effect"]
+                        if should_hold:
+                            sched_state["hold_effect"] = False
+                            sched_state["effect_lane"] = "mine"
+                            effect_arrived.set()
+                    if should_hold:
+                        effect_release.wait(timeout=10.0)
                     if mine_status == 200:
                         with sched_lock:
                             sched_state["mine_dispatches"] += 1
@@ -1632,9 +1710,29 @@ mode = "off"
                     self.send_j(200, {"ok": True})
 
             def do_POST(self):
-                with sched_lock:
-                    sched_state["answer_dispatches"] += 1
-                self.send_j(500, {"error": "unexpected_answer_post"})
+                _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if "/api/hosted/answer" in self.path:
+                    with sched_lock:
+                        should_hold = sched_state["hold_effect"]
+                        if should_hold:
+                            sched_state["hold_effect"] = False
+                            sched_state["effect_lane"] = "answer"
+                            effect_arrived.set()
+                    if should_hold:
+                        effect_release.wait(timeout=10.0)
+                    with sched_lock:
+                        sched_state["answer_dispatches"] += 1
+                        sched_state["tx_counter"] += 1
+                        txid = f"{sched_state['tx_counter']:064x}"
+                    self.send_j(200, {"ok": True, "challenge_txid": txid})
+                elif "/api/hosted/grade" in self.path:
+                    with sched_lock:
+                        sched_state["judge_dispatches"] += 1
+                        sched_state["tx_counter"] += 1
+                        txid = f"{sched_state['tx_counter']:064x}"
+                    self.send_j(200, {"ok": True, "id": txid})
+                else:
+                    self.send_j(500, {"error": "unexpected_post"})
 
         sched_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SchedHandler)
         sched_port = sched_srv.server_address[1]
@@ -1645,7 +1743,91 @@ mode = "off"
             sched_state_dir = sched_dir / "state"
             sched_db = sched_state_dir / "state.sqlite3"
             sched_cfg = sched_dir / "config.toml"
-            sched_cfg.write_text(f"""state_dir = "{sched_state_dir}"
+            with sched_lock:
+                sched_state["db_path"] = str(sched_db)
+
+            answer_core = sched_dir / "answer-core.md"
+            answer_core.write_text("Answer core guidance for rollback drill.\n")
+            os.chmod(answer_core, 0o600)
+            judge_core = sched_dir / "judge-core.md"
+            judge_core.write_text("Judge core guidance for rollback drill.\n")
+            os.chmod(judge_core, 0o600)
+
+            ans_delay_flag = sched_dir / "answer-delay.flag"
+            ans_started_flag = sched_dir / "answer-started.flag"
+            hermes_ans_interp = sched_dir / "hermes-answer-interp"
+            hermes_ans_interp.write_text(
+                f"""#!{sys.executable}
+import json, os, sys, time
+req = json.load(sys.stdin)
+if os.path.exists({str(ans_delay_flag)!r}):
+    with open({str(ans_started_flag)!r}, "w") as f:
+        f.write("1")
+    time.sleep(1.3)
+inv = req["invocation_id"]
+out = json.dumps({{
+    "answer": f"This burn answer for {{inv}} satisfies all challenge requirements cleanly.",
+    "score": None,
+    "reasoning": None,
+}})
+print(json.dumps({{
+    "provider": "openai-codex",
+    "model": "stub-model",
+    "reasoning_effort": "medium",
+    "fallback_used": False,
+    "tool_count": 0,
+    "run_id": inv,
+    "native_turn_id": f"{{inv}}:{{inv}}:00000001",
+    "output": out,
+}}))
+"""
+            )
+            os.chmod(hermes_ans_interp, 0o700)
+
+            hermes_ans_bin = sched_dir / "hermes-answer"
+            hermes_ans_cmd = json.dumps([str(hermes_ans_interp), "-I", "-c", "fixture-native"])
+            hermes_ans_bin.write_text(f"#!/bin/sh\nprintf '%s' '{hermes_ans_cmd}'\n")
+            os.chmod(hermes_ans_bin, 0o700)
+
+            hermes_jdg_interp = sched_dir / "hermes-judge-interp"
+            jdg_output = json.dumps({
+                "answer": None,
+                "score": 2,
+                "reasoning": "Clear and thorough explanation matching the required challenge words.",
+            })
+            hermes_jdg_interp.write_text(
+                f"""#!{sys.executable}
+import json, sys
+req = json.load(sys.stdin)
+inv = req["invocation_id"]
+print(json.dumps({{
+    "provider": "openai-codex",
+    "model": "stub-model",
+    "reasoning_effort": "medium",
+    "fallback_used": False,
+    "tool_count": 0,
+    "run_id": inv,
+    "native_turn_id": f"{{inv}}:{{inv}}:00000001",
+    "output": {jdg_output!r},
+}}))
+"""
+            )
+            os.chmod(hermes_jdg_interp, 0o700)
+
+            hermes_jdg_bin = sched_dir / "hermes-judge"
+            hermes_jdg_cmd = json.dumps([str(hermes_jdg_interp), "-I", "-c", "fixture-native"])
+            hermes_jdg_bin.write_text(f"#!/bin/sh\nprintf '%s' '{hermes_jdg_cmd}'\n")
+            os.chmod(hermes_jdg_bin, 0o700)
+
+            def write_sched_cfg(
+                answer_mode: str,
+                judge_mode: str,
+                mine_mode: str,
+                judge_part: str = "strict",
+                permit_ttl_seconds: int | None = None,
+            ):
+                ttl_line = f"permit_ttl_seconds = {permit_ttl_seconds}\n" if permit_ttl_seconds is not None else ""
+                sched_cfg.write_text(f"""state_dir = "{sched_state_dir}"
 
 [network]
 base_url = "http://127.0.0.1:{sched_port}"
@@ -1654,39 +1836,399 @@ address = "{addr_sched}"
 credential_file = "{cred}"
 
 [runtime]
-shutdown_seconds = 2
+shutdown_seconds = 3
 
 [identity]
-read_http_seconds = 2
+read_http_seconds = 3
 retry_seconds = 1
 backoff_max_seconds = 900
 jitter_seconds = 0
+{ttl_line}
 
 [capabilities.answer]
-mode = "off"
+mode = "{answer_mode}"
+
+[capabilities.answer.model]
+harness = "hermes"
+executable = "{hermes_ans_bin}"
+model = "stub-model"
+reasoning = "medium"
+core_guidance_file = "answer-core.md"
+
+[capabilities.answer.schedule]
+poll_seconds = 1
+retry_seconds = 1
+jitter_seconds = 0
+
+[capabilities.answer.timeouts]
+model_seconds = 5
+http_seconds = 3
+read_http_seconds = 3
+
+[capabilities.answer.preparation]
+while_blocked = false
+
+[capabilities.answer.participation]
+mode = "manual"
 
 [capabilities.judge]
-mode = "off"
+mode = "{judge_mode}"
+
+[capabilities.judge.model]
+harness = "hermes"
+executable = "{hermes_jdg_bin}"
+model = "stub-model"
+reasoning = "medium"
+core_guidance_file = "judge-core.md"
+
+[capabilities.judge.schedule]
+poll_seconds = 1
+retry_seconds = 1
+jitter_seconds = 0
+
+[capabilities.judge.timeouts]
+model_seconds = 5
+http_seconds = 3
+read_http_seconds = 3
+
+[capabilities.judge.participation]
+mode = "{judge_part}"
 
 [capabilities.mine]
-mode = "active"
+mode = "{mine_mode}"
 
 [capabilities.mine.schedule]
 poll_seconds = 1
 retry_seconds = 1
 jitter_seconds = 0
-interval_seconds = 1
+interval_seconds = 60
 each_epoch = true
 
 [capabilities.mine.timeouts]
-http_seconds = 2
-read_http_seconds = 2
+http_seconds = 3
+read_http_seconds = 3
 
 [capabilities.mine.participation]
 mode = "manual"
 """)
-            os.chmod(sched_cfg, 0o600)
+                os.chmod(sched_cfg, 0o600)
 
+            def read_schedule() -> dict[str, int]:
+                con = sqlite3.connect(sched_db)
+                try:
+                    return dict(
+                        con.execute(
+                            "SELECT kind, served_in_round FROM schedule WHERE kind IN ('answer','judge','mine')"
+                        ).fetchall()
+                    )
+                finally:
+                    con.close()
+
+            def read_auth_epoch() -> int:
+                con = sqlite3.connect(sched_db)
+                try:
+                    row = con.execute(
+                        "SELECT authority_epoch FROM runtime_authority WHERE singleton=1"
+                    ).fetchone()
+                    return int(row[0]) if row else 0
+                finally:
+                    con.close()
+
+            def fetch_op_record(kind: str, work_prefix: str):
+                con = sqlite3.connect(sched_db)
+                try:
+                    op = con.execute(
+                        "SELECT id, state, revision FROM operations WHERE kind=? AND work_key LIKE ? ORDER BY id DESC LIMIT 1",
+                        (kind, work_prefix),
+                    ).fetchone()
+                    if not op:
+                        return None
+                    ev = con.execute(
+                        "SELECT dispatch_sequence, policy FROM operation_evidence WHERE operation_id=?",
+                        (op[0],),
+                    ).fetchone()
+                    risk = con.execute(
+                        "SELECT manual_grant_id FROM risk_admissions WHERE operation_id=?",
+                        (op[0],),
+                    ).fetchone()
+                    return {
+                        "id": op[0],
+                        "state": op[1],
+                        "revision": op[2],
+                        "seq": ev[0] if ev else None,
+                        "policy": json.loads(ev[1]) if (ev and ev[1]) else None,
+                        "grant_id": risk[0] if risk else None,
+                    }
+                finally:
+                    con.close()
+
+            persisted_ops: list[dict] = []
+            persisted_grants: dict[int, dict] = {}
+
+            def assert_persisted_conservation(stage_label: str):
+                con = sqlite3.connect(sched_db)
+                try:
+                    for exp in persisted_ops:
+                        row = con.execute(
+                            "SELECT kind, revision FROM operations WHERE id=?",
+                            (exp["id"],),
+                        ).fetchone()
+                        check(
+                            row == (exp["kind"], exp["revision"]),
+                            f"{stage_label}: operation {exp['id']} revision drift: expected {(exp['kind'], exp['revision'])}, got {row}",
+                        )
+                        seq_row = con.execute(
+                            "SELECT dispatch_sequence FROM operation_evidence WHERE operation_id=?",
+                            (exp["id"],),
+                        ).fetchone()
+                        check(
+                            seq_row == (exp["seq"],),
+                            f"{stage_label}: operation {exp['id']} dispatch_sequence drift: expected {exp['seq']}, got {seq_row}",
+                        )
+                        risk_row = con.execute(
+                            "SELECT dispatch_sequence, manual_grant_id FROM risk_admissions WHERE operation_id=?",
+                            (exp["id"],),
+                        ).fetchone()
+                        expected_risk = (exp["seq"], exp["grant_id"]) if exp["grant_id"] is not None else None
+                        check(
+                            risk_row == expected_risk,
+                            f"{stage_label}: operation {exp['id']} risk_admissions drift: expected {expected_risk}, got {risk_row}",
+                        )
+                    for gid, gexp in persisted_grants.items():
+                        grow = con.execute(
+                            "SELECT epoch, kind, consumed_by FROM manual_grants WHERE id=?",
+                            (gid,),
+                        ).fetchone()
+                        check(
+                            grow == (gexp["epoch"], gexp["kind"], gexp["consumed_by"]),
+                            f"{stage_label}: manual_grant {gid} drift: expected {gexp}, got {grow}",
+                        )
+                        rev_cnt = con.execute(
+                            "SELECT COUNT(*) FROM manual_grant_revocations WHERE grant_id=?",
+                            (gid,),
+                        ).fetchone()[0]
+                        check(
+                            bool(rev_cnt) == gexp["revoked"],
+                            f"{stage_label}: manual_grant {gid} revocation drift: expected {gexp['revoked']}, got {rev_cnt}",
+                        )
+                finally:
+                    con.close()
+
+            def await_epoch_observation(
+                binary: str,
+                label: str,
+                target_epoch: int,
+                lanes: tuple[str, ...],
+            ):
+                start_ts = int(time.time())
+                prev_auth = read_auth_epoch()
+                proc = subprocess.Popen(
+                    [binary, "--config", str(sched_cfg), "run"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    def observed_fresh():
+                        con = sqlite3.connect(sched_db)
+                        try:
+                            rs = con.execute(
+                                "SELECT observed_at FROM runtime_state WHERE singleton=1"
+                            ).fetchone()
+                            if not rs or rs[0] < start_ts:
+                                return False
+                            for lane in lanes:
+                                obs = con.execute(
+                                    "SELECT authority_epoch, observed_at, epoch, challenge FROM lane_observations WHERE lane=?",
+                                    (lane,),
+                                ).fetchone()
+                                if not obs:
+                                    return False
+                                auth_ep, obs_at, obs_ep, chal_raw = obs
+                                if auth_ep <= prev_auth or obs_at < start_ts or obs_ep != target_epoch:
+                                    return False
+                                chal = json.loads(chal_raw)
+                                if chal.get("epoch") != target_epoch:
+                                    return False
+                            return True
+                        finally:
+                            con.close()
+                    wait_until(observed_fresh, 15.0, proc, label, 0.1)
+                    time.sleep(0.4)
+                finally:
+                    stop_clean(proc, label)
+
+            def prepare_one_without_dispatch(binary: str, label: str, target_epoch: int, lane_kind: str):
+                if ans_started_flag.exists():
+                    ans_started_flag.unlink()
+                if lane_kind == "answer":
+                    ans_delay_flag.write_text("1\n")
+                    write_sched_cfg(
+                        answer_mode="active",
+                        judge_mode="off",
+                        mine_mode="read_only",
+                        permit_ttl_seconds=1,
+                    )
+                else:
+                    if ans_delay_flag.exists():
+                        ans_delay_flag.unlink()
+                    write_sched_cfg(answer_mode="read_only", judge_mode="off", mine_mode="active")
+                with sched_lock:
+                    sched_state["epoch"] = target_epoch
+                    sched_state["answered"] = False
+                    sched_state["challenge_count"] = 0
+                    sched_state["me_count"] = 0
+                    sched_state["hold_chal_when_prepared"] = (target_epoch, lane_kind)
+                    sched_state["hold_me_flag_path"] = str(ans_started_flag) if lane_kind == "answer" else None
+                    sched_state["hold_me_always"] = False
+                    sched_state["hold_effect"] = False
+                chal_release.clear()
+                me_release.clear()
+                effect_release.set()
+                proc = subprocess.Popen(
+                    [binary, "--config", str(sched_cfg), "run"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    def lane_prepared():
+                        con = sqlite3.connect(sched_db)
+                        try:
+                            cnt = con.execute(
+                                "SELECT COUNT(*) FROM operations WHERE kind=? AND work_key LIKE ? AND state IN ('generated','prepared')",
+                                (lane_kind, f"{target_epoch}:%"),
+                            ).fetchone()[0]
+                            return cnt >= 1
+                        finally:
+                            con.close()
+                    wait_until(lane_prepared, 15.0, proc, f"{label} prepare {lane_kind}", 0.05)
+                finally:
+                    proc.send_signal(signal.SIGTERM)
+                    time.sleep(0.1)
+                    chal_release.set()
+                    me_release.set()
+                    if ans_delay_flag.exists():
+                        ans_delay_flag.unlink()
+                    if ans_started_flag.exists():
+                        ans_started_flag.unlink()
+                    with sched_lock:
+                        sched_state["hold_chal_when_prepared"] = None
+                        sched_state["hold_me_flag_path"] = None
+                        sched_state["hold_me_always"] = False
+                    stop_clean(proc, f"{label} prepare {lane_kind}")
+
+            def run_simultaneous_subset_reset(
+                binary: str,
+                label: str,
+                target_epoch: int,
+                expected_seq: int,
+                grant_by_lane: dict[str, int],
+            ) -> tuple[str, str, dict]:
+                prepare_one_without_dispatch(binary, label, target_epoch, "answer")
+                prepare_one_without_dispatch(binary, label, target_epoch, "mine")
+                write_sched_cfg(answer_mode="active", judge_mode="off", mine_mode="active")
+                with sched_lock:
+                    sched_state["epoch"] = target_epoch
+                    sched_state["answered"] = False
+                    sched_state["challenge_count"] = 0
+                    sched_state["me_count"] = 0
+                    sched_state["hold_chal_when_prepared"] = None
+                    sched_state["hold_me_flag_path"] = None
+                    sched_state["hold_me_always"] = True
+                    sched_state["hold_effect"] = True
+                    sched_state["effect_lane"] = None
+                chal_release.set()
+                me_release.clear()
+                effect_arrived.clear()
+                effect_release.clear()
+
+                proc = subprocess.Popen(
+                    [binary, "--config", str(sched_cfg), "run"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    def both_revalidated():
+                        with sched_lock:
+                            return sched_state["challenge_count"] >= 2
+
+                    wait_until(both_revalidated, 15.0, proc, f"{label} revalidate barrier", 0.05)
+                    time.sleep(0.2)
+                    me_release.set()
+
+                    wait_until(lambda: effect_arrived.is_set(), 15.0, proc, f"{label} effect arrival", 0.05)
+                    with sched_lock:
+                        winner = sched_state["effect_lane"]
+                    check(winner in ("answer", "mine"), f"{label}: unexpected winner {winner}")
+                    loser = "mine" if winner == "answer" else "answer"
+
+                    live_sched = read_schedule()
+                    check(
+                        live_sched == {winner: 1, loser: 0, "judge": 1},
+                        f"{label}: live subset reset must clear loser and keep hidden judge=1: got {live_sched}",
+                    )
+                    live_rec = fetch_op_record(winner, f"{target_epoch}:%")
+                    check(
+                        live_rec is not None and live_rec["seq"] == expected_seq,
+                        f"{label}: unexpected live winner op {live_rec}",
+                    )
+                    arb = (live_rec["policy"] or {}).get("arbitration") or {}
+                    offered = arb.get("offered") or []
+                    offered_lanes = {
+                        entry.get("lane"): entry
+                        for entry in offered
+                        if entry.get("served_in_round") is True and entry.get("eligible") is True
+                    }
+                    check(
+                        "answer" in offered_lanes
+                        and "mine" in offered_lanes
+                        and arb.get("round_reset") is True,
+                        f"{label}: arbitration did not offer both served answer and mine simultaneously with round_reset: {arb}",
+                    )
+
+                    proc.send_signal(signal.SIGTERM)
+                    time.sleep(0.2)
+                    effect_release.set()
+                    rc = proc.wait(timeout=10)
+                    stderr = proc.stderr.read() if proc.stderr else ""
+                    check(rc == 0, f"{label} exited with rc={rc}: {stderr}")
+                finally:
+                    me_release.set()
+                    effect_release.set()
+                    with sched_lock:
+                        sched_state["hold_me_always"] = False
+                        sched_state["hold_effect"] = False
+                    if proc.poll() is None:
+                        stop_clean(proc, label)
+
+                post_sched = read_schedule()
+                check(
+                    post_sched == {winner: 1, loser: 0, "judge": 1},
+                    f"{label}: post-shutdown incomplete round expected {{{winner}: 1, {loser}: 0, 'judge': 1}}, got {post_sched}",
+                )
+                done_rec = fetch_op_record(winner, f"{target_epoch}:%")
+                check(
+                    done_rec is not None
+                    and done_rec["state"] in ("completed", "included_pending", "confirmed", "final")
+                    and bool(done_rec["revision"])
+                    and done_rec["seq"] == expected_seq
+                    and done_rec["grant_id"] == grant_by_lane[winner],
+                    f"{label}: unexpected completed winner op {done_rec}",
+                )
+                persisted_ops.append({
+                    "id": done_rec["id"],
+                    "kind": winner,
+                    "revision": done_rec["revision"],
+                    "seq": expected_seq,
+                    "grant_id": grant_by_lane[winner],
+                })
+                persisted_grants[grant_by_lane[winner]]["consumed_by"] = done_rec["id"]
+                assert_persisted_conservation(f"{label} post-subset-reset")
+                return winner, loser, done_rec
+
+            write_sched_cfg(answer_mode="off", judge_mode="active", mine_mode="off", judge_part="strict")
             p_init = subprocess.Popen(
                 [prior, "--config", str(sched_cfg), "run"],
                 stdout=subprocess.PIPE,
@@ -1697,19 +2239,50 @@ mode = "manual"
                 def sched_init_ready():
                     if not sched_db.exists():
                         return False
-                    con = sqlite3.connect(sched_db)
                     try:
-                        ra = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
-                        return bool(ra and ra[0] >= 1)
+                        return read_auth_epoch() >= 1
                     except sqlite3.OperationalError:
                         return False
-                    finally:
-                        con.close()
                 wait_until(sched_init_ready, 10.0, p_init, f"{p_lbl} sched init", 0.1)
             finally:
                 stop_clean(p_init, f"{p_lbl} sched init")
 
             run_json(prior, ["--config", str(sched_cfg), "resume"], expect_ok=True)
+            p_jdg = subprocess.Popen(
+                [prior, "--config", str(sched_cfg), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                def judge_398_done():
+                    rec = fetch_op_record("judge", "a" * 64)
+                    return bool(
+                        rec
+                        and rec["seq"] == 1
+                        and rec["state"] in ("completed", "included_pending", "confirmed", "final")
+                    )
+                wait_until(judge_398_done, 15.0, p_jdg, f"{p_lbl} epoch 398 judge", 0.1)
+            finally:
+                stop_clean(p_jdg, f"{p_lbl} epoch 398 judge")
+
+            check(read_schedule() == {"answer": 0, "judge": 1, "mine": 0}, f"unexpected post-judge schedule: {read_schedule()}")
+            op_jdg = fetch_op_record("judge", "a" * 64)
+            check(op_jdg and op_jdg["revision"] and op_jdg["seq"] == 1, f"unexpected judge op: {op_jdg}")
+            persisted_ops.append({
+                "id": op_jdg["id"],
+                "kind": "judge",
+                "revision": op_jdg["revision"],
+                "seq": 1,
+                "grant_id": None,
+            })
+
+            with sched_lock:
+                sched_state["assignments"] = []
+                sched_state["epoch"] = 399
+                sched_state["answered"] = True
+                sched_state["mine_status"] = 500
+            write_sched_cfg(answer_mode="off", judge_mode="off", mine_mode="active")
             p_boot = subprocess.Popen(
                 [prior, "--config", str(sched_cfg), "run"],
                 stdout=subprocess.PIPE,
@@ -1718,126 +2291,212 @@ mode = "manual"
             )
             try:
                 def sched_boot_ready():
-                    con = sqlite3.connect(sched_db)
-                    try:
-                        row = con.execute("SELECT COUNT(*) FROM operations WHERE kind='mine' AND state='unknown'").fetchone()
-                        return bool(row and row[0] >= 1)
-                    finally:
-                        con.close()
+                    rec = fetch_op_record("mine", "399:%")
+                    return bool(rec and rec["state"] == "unknown" and rec["seq"] == 2)
                 wait_until(sched_boot_ready, 15.0, p_boot, f"{p_lbl} sched bootstrap unknown", 0.1)
             finally:
                 stop_clean(p_boot, f"{p_lbl} sched bootstrap unknown")
 
+            check(read_schedule() == {"answer": 0, "judge": 1, "mine": 1}, f"unexpected post-bootstrap schedule: {read_schedule()}")
+            op_boot = fetch_op_record("mine", "399:%")
+            check(op_boot and op_boot["revision"] and op_boot["seq"] == 2, f"unexpected bootstrap mine op: {op_boot}")
+            persisted_ops.append({
+                "id": op_boot["id"],
+                "kind": "mine",
+                "revision": op_boot["revision"],
+                "seq": 2,
+                "grant_id": None,
+            })
+            assert_persisted_conservation("after bootstrap")
+
             with sched_lock:
                 sched_state["mine_status"] = 200
-            con = sqlite3.connect(sched_db)
-            con.execute("UPDATE schedule SET served_in_round=1 WHERE kind IN ('answer', 'judge')")
-            con.execute("UPDATE schedule SET served_in_round=0, next_at=0 WHERE kind='mine'")
-            con.execute("DELETE FROM read_state")
-            con.commit()
-            con.close()
-
-            g1 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "400", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
-            g2 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
-            run_json(prior, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g2)], expect_ok=True)
-            cand_grants = run_json(cand, ["--config", str(sched_cfg), "recover", "grants"], expect_ok=True)["data"]["grants"]
-            by_id = {g["grant_id"]: g for g in cand_grants}
-            check(by_id[g1]["state"] == "pending" and by_id[g2]["state"] == "revoked", f"unexpected grant inventory: {by_id}")
-
-            with sched_lock:
                 sched_state["epoch"] = 400
-                sched_state["mine_dispatches"] = 0
+                sched_state["answered"] = False
+            write_sched_cfg(answer_mode="active", judge_mode="off", mine_mode="active")
+
+            g_ans_400_rev = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "400", "--kind", "answer"], expect_ok=True)["data"]["grant_id"]
+            g_mine_400_rev = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "400", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            run_json(prior, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g_ans_400_rev)], expect_ok=True)
+            run_json(prior, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g_mine_400_rev)], expect_ok=True)
+            persisted_grants[g_ans_400_rev] = {"epoch": 400, "kind": "answer", "consumed_by": None, "revoked": True}
+            persisted_grants[g_mine_400_rev] = {"epoch": 400, "kind": "mine", "consumed_by": None, "revoked": True}
+            cand_grants_400 = {
+                g["grant_id"]: g
+                for g in run_json(cand, ["--config", str(sched_cfg), "recover", "grants"], expect_ok=True)["data"]["grants"]
+            }
+            check(
+                cand_grants_400[g_ans_400_rev]["state"] == "revoked"
+                and cand_grants_400[g_mine_400_rev]["state"] == "revoked",
+                f"unexpected cand grant inventory on ep400: {cand_grants_400}",
+            )
+
+            await_epoch_observation(cand, f"{c_lbl} ep400 prior-revoked negative control", 400, ("answer", "mine"))
+            check(
+                sched_state["answer_dispatches"] == 0 and sched_state["mine_dispatches"] == 0,
+                f"{c_lbl} dispatched on prior-revoked ep400 grants: {sched_state}",
+            )
+            check(read_schedule() == {"answer": 0, "judge": 1, "mine": 1}, f"revoked negative control altered schedule: {read_schedule()}")
+            assert_persisted_conservation("after ep400 cand revoked negative control")
+
+            g_ans_400 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "400", "--kind", "answer"], expect_ok=True)["data"]["grant_id"]
+            persisted_grants[g_ans_400] = {"epoch": 400, "kind": "answer", "consumed_by": None, "revoked": False}
             c_400 = subprocess.Popen([cand, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
-                def mine_400_done():
-                    con = sqlite3.connect(sched_db)
-                    row = con.execute("SELECT id, state FROM operations WHERE kind='mine' AND work_key LIKE '400:%'").fetchone()
-                    con.close()
-                    return bool(row and row[1] == "completed")
-                wait_until(mine_400_done, 15.0, c_400, f"{c_lbl} epoch 400 mine", 0.1)
-                time.sleep(0.4)
+                def ans_400_done():
+                    rec = fetch_op_record("answer", "400:%")
+                    return bool(
+                        rec
+                        and rec["seq"] == 3
+                        and rec["state"] in ("completed", "included_pending", "confirmed", "final")
+                    )
+                wait_until(ans_400_done, 15.0, c_400, f"{c_lbl} ep400 complete prior incomplete round", 0.1)
+                time.sleep(0.3)
             finally:
-                stop_clean(c_400, f"{c_lbl} epoch 400 mine")
+                stop_clean(c_400, f"{c_lbl} ep400 complete prior incomplete round")
 
-            con = sqlite3.connect(sched_db)
-            sched_400 = dict(con.execute("SELECT kind, served_in_round FROM schedule WHERE kind IN ('answer','judge','mine')").fetchall())
-            op_400 = con.execute("SELECT id, state, revision FROM operations WHERE kind='mine' AND work_key LIKE '400:%'").fetchone()
-            seq_400 = con.execute("SELECT dispatch_sequence FROM operation_evidence WHERE operation_id=?", (op_400[0],)).fetchone()[0]
-            risk_400 = con.execute("SELECT manual_grant_id FROM risk_admissions WHERE operation_id=?", (op_400[0],)).fetchone()
-            g1_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g1,)).fetchone()[0]
-            g2_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g2,)).fetchone()[0]
-            con.close()
-            check(sched_400 == {"answer": 1, "judge": 1, "mine": 1}, f"unexpected ep400 schedule: {sched_400}")
-            check(op_400[1] == "completed" and op_400[2] and seq_400 == 2, f"unexpected ep400 op/seq: {(op_400, seq_400)}")
-            check(risk_400 == (g1,) and g1_consumed == op_400[0] and g2_consumed is None, f"unexpected ep400 grants: {(risk_400, g1_consumed, g2_consumed)}")
-            check(sched_state["mine_dispatches"] == 1, f"expected 1 mine dispatch on ep400, got {sched_state}")
+            check(read_schedule() == {"answer": 1, "judge": 1, "mine": 1}, f"unexpected ep400 schedule: {read_schedule()}")
+            op_400 = fetch_op_record("answer", "400:%")
+            check(
+                op_400 and op_400["revision"] and op_400["seq"] == 3 and op_400["grant_id"] == g_ans_400,
+                f"unexpected ep400 answer op: {op_400}",
+            )
+            check(sched_state["answer_dispatches"] == 1 and sched_state["mine_dispatches"] == 0, f"unexpected ep400 dispatch counts: {sched_state}")
+            persisted_ops.append({
+                "id": op_400["id"],
+                "kind": "answer",
+                "revision": op_400["revision"],
+                "seq": 3,
+                "grant_id": g_ans_400,
+            })
+            persisted_grants[g_ans_400]["consumed_by"] = op_400["id"]
+            assert_persisted_conservation("after ep400 answer")
 
-            g3 = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
             with sched_lock:
                 sched_state["epoch"] = 401
-            p_401 = subprocess.Popen([prior, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                sched_state["answered"] = False
+            g_ans_401_rev = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "answer"], expect_ok=True)["data"]["grant_id"]
+            g_mine_401_rev = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            run_json(cand, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g_ans_401_rev)], expect_ok=True)
+            run_json(cand, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g_mine_401_rev)], expect_ok=True)
+            persisted_grants[g_ans_401_rev] = {"epoch": 401, "kind": "answer", "consumed_by": None, "revoked": True}
+            persisted_grants[g_mine_401_rev] = {"epoch": 401, "kind": "mine", "consumed_by": None, "revoked": True}
+
+            await_epoch_observation(prior, f"{p_lbl} ep401 cand-revoked negative control", 401, ("answer", "mine"))
+            check(
+                sched_state["answer_dispatches"] == 1 and sched_state["mine_dispatches"] == 0,
+                f"{p_lbl} dispatched on cand-revoked ep401 grants: {sched_state}",
+            )
+            check(read_schedule() == {"answer": 1, "judge": 1, "mine": 1}, f"ep401 revoked control altered schedule: {read_schedule()}")
+            assert_persisted_conservation("after ep401 prior revoked negative control")
+
+            g_ans_401 = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "answer"], expect_ok=True)["data"]["grant_id"]
+            g_mine_401 = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "401", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            persisted_grants[g_ans_401] = {"epoch": 401, "kind": "answer", "consumed_by": None, "revoked": False}
+            persisted_grants[g_mine_401] = {"epoch": 401, "kind": "mine", "consumed_by": None, "revoked": False}
+
+            winner_401, loser_401, _ = run_simultaneous_subset_reset(
+                prior,
+                f"{p_lbl} ep401 subset reset",
+                401,
+                4,
+                {"answer": g_ans_401, "mine": g_mine_401},
+            )
+
+            c_401_l = subprocess.Popen([cand, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
-                def mine_401_done():
-                    con = sqlite3.connect(sched_db)
-                    row = con.execute("SELECT id, state FROM operations WHERE kind='mine' AND work_key LIKE '401:%'").fetchone()
-                    con.close()
-                    return bool(row and row[1] == "completed")
-                wait_until(mine_401_done, 15.0, p_401, f"{p_lbl} epoch 401 subset reset mine", 0.1)
-                time.sleep(0.4)
+                def loser_401_done():
+                    rec = fetch_op_record(loser_401, "401:%")
+                    return bool(
+                        rec
+                        and rec["seq"] == 5
+                        and rec["state"] in ("completed", "included_pending", "confirmed", "final")
+                    )
+                wait_until(loser_401_done, 15.0, c_401_l, f"{c_lbl} ep401 finish prior incomplete round", 0.1)
+                time.sleep(0.3)
             finally:
-                stop_clean(p_401, f"{p_lbl} epoch 401 subset reset mine")
+                stop_clean(c_401_l, f"{c_lbl} ep401 finish prior incomplete round")
 
-            con = sqlite3.connect(sched_db)
-            sched_401 = dict(con.execute("SELECT kind, served_in_round FROM schedule WHERE kind IN ('answer','judge','mine')").fetchall())
-            op_401 = con.execute("SELECT id, state, revision FROM operations WHERE kind='mine' AND work_key LIKE '401:%'").fetchone()
-            seq_401 = con.execute("SELECT dispatch_sequence FROM operation_evidence WHERE operation_id=?", (op_401[0],)).fetchone()[0]
-            risk_401 = con.execute("SELECT manual_grant_id FROM risk_admissions WHERE operation_id=?", (op_401[0],)).fetchone()
-            g3_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g3,)).fetchone()[0]
-            con.close()
-            check(sched_401 == {"answer": 1, "judge": 1, "mine": 1}, f"subset reset failed to preserve hidden lanes: {sched_401}")
-            check(op_401[1] == "completed" and op_401[2] and seq_401 == 3, f"unexpected ep401 op/seq: {(op_401, seq_401)}")
-            check(risk_401 == (g3,) and g3_consumed == op_401[0], f"unexpected ep401 grant: {(risk_401, g3_consumed)}")
-            check(sched_state["mine_dispatches"] == 2, f"expected 2 mine dispatches after ep401, got {sched_state}")
+            check(read_schedule() == {"answer": 1, "judge": 1, "mine": 1}, f"unexpected post-ep401-loser schedule: {read_schedule()}")
+            op_401_l = fetch_op_record(loser_401, "401:%")
+            g_loser_401 = g_ans_401 if loser_401 == "answer" else g_mine_401
+            check(
+                op_401_l and op_401_l["revision"] and op_401_l["seq"] == 5 and op_401_l["grant_id"] == g_loser_401,
+                f"unexpected ep401 loser op: {op_401_l}",
+            )
+            persisted_ops.append({
+                "id": op_401_l["id"],
+                "kind": loser_401,
+                "revision": op_401_l["revision"],
+                "seq": 5,
+                "grant_id": g_loser_401,
+            })
+            persisted_grants[g_loser_401]["consumed_by"] = op_401_l["id"]
+            assert_persisted_conservation("after ep401 cand finish")
 
-            g4 = run_json(cand, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "402", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
-            run_json(cand, ["--config", str(sched_cfg), "recover", "revoke", "--grant", str(g4)], expect_ok=True)
             with sched_lock:
                 sched_state["epoch"] = 402
-            p_402_rev = subprocess.Popen([prior, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                time.sleep(2.0)
-            finally:
-                stop_clean(p_402_rev, f"{p_lbl} epoch 402 revoked-grant check")
-            check(sched_state["mine_dispatches"] == 2, f"{p_lbl} dispatched on revoked cand grant G4! {sched_state}")
+                sched_state["answered"] = False
+            await_epoch_observation(cand, f"{c_lbl} ep402 no-grant observation", 402, ("answer", "mine"))
+            check(
+                sched_state["answer_dispatches"] == 2 and sched_state["mine_dispatches"] == 1,
+                f"{c_lbl} dispatched without ep402 grants: {sched_state}",
+            )
 
-            g5 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "402", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
-            c_402 = subprocess.Popen([cand, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                def mine_402_done():
-                    con = sqlite3.connect(sched_db)
-                    row = con.execute("SELECT id, state FROM operations WHERE kind='mine' AND work_key LIKE '402:%'").fetchone()
-                    con.close()
-                    return bool(row and row[1] == "completed")
-                wait_until(mine_402_done, 15.0, c_402, f"{c_lbl} epoch 402 subset reset mine", 0.1)
-                time.sleep(0.4)
-            finally:
-                stop_clean(c_402, f"{c_lbl} epoch 402 subset reset mine")
+            g_ans_402 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "402", "--kind", "answer"], expect_ok=True)["data"]["grant_id"]
+            g_mine_402 = run_json(prior, ["--config", str(sched_cfg), "recover", "authorize", "--epoch", "402", "--kind", "mine"], expect_ok=True)["data"]["grant_id"]
+            persisted_grants[g_ans_402] = {"epoch": 402, "kind": "answer", "consumed_by": None, "revoked": False}
+            persisted_grants[g_mine_402] = {"epoch": 402, "kind": "mine", "consumed_by": None, "revoked": False}
 
-            con = sqlite3.connect(sched_db)
-            sched_402 = dict(con.execute("SELECT kind, served_in_round FROM schedule WHERE kind IN ('answer','judge','mine')").fetchall())
-            op_402 = con.execute("SELECT id, state, revision FROM operations WHERE kind='mine' AND work_key LIKE '402:%'").fetchone()
-            seq_402 = con.execute("SELECT dispatch_sequence FROM operation_evidence WHERE operation_id=?", (op_402[0],)).fetchone()[0]
-            risk_402 = con.execute("SELECT manual_grant_id FROM risk_admissions WHERE operation_id=?", (op_402[0],)).fetchone()
-            g4_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g4,)).fetchone()[0]
-            g5_consumed = con.execute("SELECT consumed_by FROM manual_grants WHERE id=?", (g5,)).fetchone()[0]
-            con.close()
-            check(sched_402 == {"answer": 1, "judge": 1, "mine": 1}, f"cand subset reset failed to preserve hidden lanes: {sched_402}")
-            check(op_402[1] == "completed" and op_402[2] and seq_402 == 4, f"unexpected ep402 op/seq: {(op_402, seq_402)}")
-            check(risk_402 == (g5,) and g4_consumed is None and g5_consumed == op_402[0], f"unexpected ep402 grants: {(risk_402, g4_consumed, g5_consumed)}")
-            check(sched_state["mine_dispatches"] == 3 and sched_state["answer_dispatches"] == 0, f"unexpected dispatch totals: {sched_state}")
+            winner_402, loser_402, _ = run_simultaneous_subset_reset(
+                cand,
+                f"{c_lbl} ep402 subset reset",
+                402,
+                6,
+                {"answer": g_ans_402, "mine": g_mine_402},
+            )
+
+            p_402_l = subprocess.Popen([prior, "--config", str(sched_cfg), "run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                def loser_402_done():
+                    rec = fetch_op_record(loser_402, "402:%")
+                    return bool(
+                        rec
+                        and rec["seq"] == 7
+                        and rec["state"] in ("completed", "included_pending", "confirmed", "final")
+                    )
+                wait_until(loser_402_done, 15.0, p_402_l, f"{p_lbl} ep402 finish cand incomplete round", 0.1)
+                time.sleep(0.3)
+            finally:
+                stop_clean(p_402_l, f"{p_lbl} ep402 finish cand incomplete round")
+
+            check(read_schedule() == {"answer": 1, "judge": 1, "mine": 1}, f"unexpected post-ep402-loser schedule: {read_schedule()}")
+            op_402_l = fetch_op_record(loser_402, "402:%")
+            g_loser_402 = g_ans_402 if loser_402 == "answer" else g_mine_402
+            check(
+                op_402_l and op_402_l["revision"] and op_402_l["seq"] == 7 and op_402_l["grant_id"] == g_loser_402,
+                f"unexpected ep402 loser op: {op_402_l}",
+            )
+            persisted_ops.append({
+                "id": op_402_l["id"],
+                "kind": loser_402,
+                "revision": op_402_l["revision"],
+                "seq": 7,
+                "grant_id": g_loser_402,
+            })
+            persisted_grants[g_loser_402]["consumed_by"] = op_402_l["id"]
+            assert_persisted_conservation("after ep402 prior finish")
+
+            check(
+                sched_state["judge_dispatches"] == 1
+                and sched_state["answer_dispatches"] == 3
+                and sched_state["mine_dispatches"] == 2,
+                f"unexpected final dispatch totals: {sched_state}",
+            )
             print(
-                f"PASS [12/12]: bidirectional {p_lbl}<->{c_lbl} incomplete round, subset reset (hidden answer/judge preserved), "
-                f"and pending/consumed/revoked manual grant conservation (dispatches=3, seq=2..4)"
+                f"PASS [12/12]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
+                f"simultaneous 2-lane subset reset (ep401 {winner_401}->{loser_401}, ep402 {winner_402}->{loser_402}, hidden judge=1 preserved), "
+                f"observed bidirectional revoked-grant negative controls, and exact revision/seq/grant conservation (seq=1..7)"
             )
         finally:
             sched_srv.shutdown()

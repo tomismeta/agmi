@@ -1311,6 +1311,10 @@ struct BranchCoverage {
     f_choose_none: usize,
     f_choose_winners: [usize; 3],
     f_choose_resets: [usize; 8],
+    a_remaining_wide: usize,
+    a_directive_wide: usize,
+    a_clamp_wide: usize,
+    f_choose_wide: usize,
     r_child_some: usize,
     r_child_none: usize,
     r_judge_actions: [usize; 5],
@@ -1384,6 +1388,10 @@ impl BranchCoverage {
             f_choose_none: 0,
             f_choose_winners: [0; 3],
             f_choose_resets: [0; 8],
+            a_remaining_wide: 0,
+            a_directive_wide: 0,
+            a_clamp_wide: 0,
+            f_choose_wide: 0,
             r_child_some: 0,
             r_child_none: 0,
             r_judge_actions: [0; 5],
@@ -3211,6 +3219,10 @@ impl BranchCoverage {
         for (m, &cnt) in self.f_choose_resets.iter().enumerate() {
             assert!(cnt > 0, "F.choose missing reset_mask {m}");
         }
+        assert!(self.a_remaining_wide >= 4096);
+        assert!(self.a_directive_wide >= 4096);
+        assert!(self.a_clamp_wide >= 4096);
+        assert!(self.f_choose_wide >= 4096);
         assert!(self.r_child_some > 0 && self.r_child_none > 0);
         for (i, &cnt) in self.r_judge_actions.iter().enumerate() {
             assert!(cnt > 0, "R.judge missing action ordinal {i}");
@@ -4917,6 +4929,18 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         }
     }
 
+    let wide_u64 = |rng: &mut Rng| -> u64 {
+        match rng.next_u64() % 7 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => u64::MAX - 1,
+            4 => u64::MAX,
+            5 => rng.next_u64() % 64,
+            _ => rng.next_u64(),
+        }
+    };
+
     let rem_vals = [0u64, 1, 2, 32, u64::MAX - 1, u64::MAX];
     let mut ar_seq = 0usize;
     for &rc in &rem_vals {
@@ -4938,6 +4962,32 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                 }
             }
         }
+    }
+    for i in 0..4096usize {
+        let rc = wide_u64(&mut rng);
+        let ru = match rng.next_u64() % 4 {
+            0 => rc.saturating_sub(rng.next_u64() % 4),
+            1 => rc.saturating_add(rng.next_u64() % 4),
+            _ => wide_u64(&mut rng),
+        };
+        let wc = wide_u64(&mut rng);
+        let wu = match rng.next_u64() % 4 {
+            0 => wc.saturating_sub(rng.next_u64() % 4),
+            1 => wc.saturating_add(rng.next_u64() % 4),
+            _ => wide_u64(&mut rng),
+        };
+        let x = AExposure {
+            run_cap: rc,
+            work_cap: wc,
+            run_used: ru,
+            work_used: wu,
+        };
+        let id = format!("a.remaining.r.{i}");
+        let res = a_remaining(x);
+        cov.record_a_remaining(x, res);
+        cov.a_remaining_wide += 1;
+        let req = json!([1, id, "A.remaining", [encode_a_exposure(x)]]).to_string();
+        push(id, req, encode_u64(res));
     }
 
     let mut ad_seq = 0usize;
@@ -5005,7 +5055,27 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             }
         }
     }
-    for i in 0..512usize {
+    for p in dir_cases {
+        ad_seq += 1;
+        let id = format!("a.directive.{ad_seq}");
+        let res = a_next_directive(&p);
+        cov.record_a_directive(res);
+        let req = json!([1, id, "A.next_directive", [encode_a_progress(&p)]]).to_string();
+        push(id, req, encode_a_directive(res));
+    }
+    for i in 0..4096usize {
+        let rc = wide_u64(&mut rng);
+        let ru = if rng.next_bool() {
+            rc.saturating_sub(rng.next_u64() % 4)
+        } else {
+            wide_u64(&mut rng)
+        };
+        let wc = wide_u64(&mut rng);
+        let wu = if rng.next_bool() {
+            wc.saturating_sub(rng.next_u64() % 4)
+        } else {
+            wide_u64(&mut rng)
+        };
         let p = AProgress {
             reserved: (rng.next_u64() & 7) == 0,
             unknown: (rng.next_u64() & 7) == 0,
@@ -5015,25 +5085,37 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
             select_not_started: (rng.next_u64() & 7) == 0,
             pitch_not_started: (rng.next_u64() & 7) == 0,
             sharpen_not_started: (rng.next_u64() & 7) == 0,
-            pitches: (rng.next_u64() % 5) as u8,
-            pitch_limit: (rng.next_u64() % 5) as u8,
-            sharpens: (rng.next_u64() % 5) as u8,
-            sharpen_limit: (rng.next_u64() % 5) as u8,
+            pitches: if rng.next_bool() {
+                (rng.next_u64() % 8) as u8
+            } else {
+                rng.next_u64() as u8
+            },
+            pitch_limit: if rng.next_bool() {
+                (rng.next_u64() % 8) as u8
+            } else {
+                rng.next_u64() as u8
+            },
+            sharpens: if rng.next_bool() {
+                (rng.next_u64() % 8) as u8
+            } else {
+                rng.next_u64() as u8
+            },
+            sharpen_limit: if rng.next_bool() {
+                (rng.next_u64() % 8) as u8
+            } else {
+                rng.next_u64() as u8
+            },
             exposure: AExposure {
-                run_cap: rng.next_u64() % 8,
-                work_cap: rng.next_u64() % 8,
-                run_used: rng.next_u64() % 6,
-                work_used: rng.next_u64() % 6,
+                run_cap: rc,
+                work_cap: wc,
+                run_used: ru,
+                work_used: wu,
             },
         };
-        let _ = i;
-        dir_cases.push(p);
-    }
-    for p in dir_cases {
-        ad_seq += 1;
-        let id = format!("a.directive.{ad_seq}");
+        let id = format!("a.directive.r.{i}");
         let res = a_next_directive(&p);
         cov.record_a_directive(res);
+        cov.a_directive_wide += 1;
         let req = json!([1, id, "A.next_directive", [encode_a_progress(&p)]]).to_string();
         push(id, req, encode_a_directive(res));
     }
@@ -5057,6 +5139,31 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
                 push(id, req, encode_opt_u64(res));
             }
         }
+    }
+    for i in 0..4096usize {
+        let s = wide_u64(&mut rng);
+        let w = if (rng.next_u64() & 7) == 0 {
+            s
+        } else {
+            wide_u64(&mut rng)
+        };
+        let m = if (rng.next_u64() & 7) == 0 {
+            w
+        } else {
+            wide_u64(&mut rng)
+        };
+        let id = format!("a.clamp.r.{i}");
+        let res = a_clamp(s, w, m);
+        cov.record_a_clamp(res);
+        cov.a_clamp_wide += 1;
+        let req = json!([
+            1,
+            id,
+            "A.clamp",
+            [encode_u64(s), encode_u64(w), encode_u64(m)]
+        ])
+        .to_string();
+        push(id, req, encode_opt_u64(res));
     }
 
     let weak_orders: [[u8; 3]; 13] = [
@@ -5314,6 +5421,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
         let id = format!("f.choose.r.{i}");
         let res = f_choose(&bids);
         cov.record_f_choose(res);
+        cov.f_choose_wide += 1;
         let req = json!([1, id, "F.choose", [encode_f_bids(&bids)]]).to_string();
         push(id, req, encode_f_opt_choice(res));
     }

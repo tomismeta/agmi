@@ -882,6 +882,30 @@ pub struct NativeCompletion {
     pub result: std::result::Result<NativeArtifact, NativeReasonCode>,
     pub evidence: NativeAttemptCompletion,
 }
+
+pub(crate) fn not_started_completion_from_error(error: &anyhow::Error) -> Option<NativeCompletion> {
+    if execution_may_have_started(error) {
+        return None;
+    }
+    let reason = NativeReasonCode::from_error(error);
+    Some(NativeCompletion {
+        result: Err(reason),
+        evidence: NativeAttemptCompletion {
+            phase: NativePhase::Preflight,
+            execution: NativeExecution::NotStarted,
+            outcome: NativeOutcome::NotStarted,
+            reason_code: reason,
+            grade_failure: None,
+            select_failure: None,
+            process_failure: None,
+            collected_at: Some(crate::store::now()),
+            preflight_started_at: None,
+            inference_spawned_at: None,
+            reported: Default::default(),
+            cancellation: Default::default(),
+        },
+    })
+}
 pub(super) fn safe_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256

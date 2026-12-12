@@ -100,6 +100,25 @@ impl Inventory {
             .context("candidate source missing")?;
         Ok(self.source(index))
     }
+
+    fn atomic_complete_snapshot(&self, services: &GradeServices<'_>) -> Result<bool> {
+        if !self.complete
+            || !self.usable
+            || self.pages != 1
+            || self.start_offset != 0
+            || self.overlapping_pages
+        {
+            return Ok(false);
+        }
+        let mut has_source = false;
+        for source in self.sources.iter().flatten() {
+            has_source = true;
+            if !services.observation_current(&source.observation)? {
+                return Ok(false);
+            }
+        }
+        Ok(has_source)
+    }
 }
 enum JudgeReadKind {
     Page { offset: u64 },
@@ -134,6 +153,11 @@ struct DiscoverySweep {
     seen_ids: std::collections::HashSet<[u8; 16]>,
 }
 
+struct TargetCursor {
+    key: (i64, crate::runtime::host::FreshTarget),
+    offset: u64,
+}
+
 #[derive(Default)]
 pub(super) struct JudgeLane {
     read: Option<JudgeRead>,
@@ -141,9 +165,24 @@ pub(super) struct JudgeLane {
     selected: Option<Selected>,
     model: GradeModelSlot,
     sweep: Option<DiscoverySweep>,
+    target_cursor: Option<TargetCursor>,
+    ordinary_offset: Option<u64>,
     pub(super) ready: Option<ReadyEffect>,
 }
 impl JudgeLane {
+    fn clear_target_cursor(&mut self) {
+        self.target_cursor = None;
+        self.ordinary_offset = None;
+    }
+
+    fn pace_and_drop_target_inventory(&mut self, services: &mut GradeServices<'_>) {
+        if let Some(target) = self.inventory.as_ref().and_then(|inv| inv.target.as_ref()) {
+            let (id, kind) = target.fresh_key();
+            services.pace_fresh(id, kind);
+            self.inventory = None;
+        }
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.read.is_some() || self.model.busy()
     }
@@ -159,13 +198,13 @@ impl JudgeLane {
         let read = self.read.take().expect("judge read completion");
         let response = services.finish_read(&read.flight, result)?;
         let observation = services.observation(&read.flight)?;
+        let active_target = read
+            .target
+            .as_ref()
+            .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
+            .map(Target::fresh_key);
         if !services.observation_current(&observation)? {
-            if let Some(target) = read
-                .target
-                .as_ref()
-                .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
-            {
-                let (id, kind) = target.fresh_key();
+            if let Some((id, kind)) = active_target {
                 services.pace_fresh(id, kind);
             }
             self.inventory = None;
@@ -175,84 +214,104 @@ impl JudgeLane {
         match read.kind {
             JudgeReadKind::Page { offset } => {
                 let Some(mut response) = response else {
-                    if let Some(target) = read
-                        .target
-                        .as_ref()
-                        .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
-                    {
-                        let (id, kind) = target.fresh_key();
+                    if let Some((id, kind)) = active_target {
                         services.pace_fresh(id, kind);
                     }
                     if let Some(inventory) = self.inventory.as_mut() {
                         inventory.more = false;
                         inventory.usable = false;
+                        inventory.complete = false;
+                        inventory.traversal_complete = false;
                     }
-                    self.sweep = None;
+                    if active_target.is_none() {
+                        self.sweep = None;
+                    }
                     return Ok(());
                 };
                 if let Some(echoed_offset) = response.body.get("offset")
                     && !echoed_offset.is_null()
                     && echoed_offset.as_u64() != Some(offset)
                 {
-                    services.set_inventory_offset(0)?;
+                    if active_target.is_some() {
+                        self.clear_target_cursor();
+                        services.set_inventory_offset(0)?;
+                    } else if self.target_cursor.is_some() {
+                        self.ordinary_offset = Some(0);
+                    } else {
+                        services.set_inventory_offset(0)?;
+                    }
                     services.evaluate_inventory(false)?;
-                    if let Some(target) = read
-                        .target
-                        .as_ref()
-                        .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
-                    {
-                        let (id, kind) = target.fresh_key();
+                    if let Some((id, kind)) = active_target {
                         services.pace_fresh(id, kind);
                     }
                     if let Some(inventory) = self.inventory.as_mut() {
                         inventory.more = false;
                         inventory.usable = false;
+                        inventory.complete = false;
+                        inventory.traversal_complete = false;
                     }
-                    self.sweep = None;
+                    if active_target.is_none() {
+                        self.sweep = None;
+                    }
                     return Ok(());
                 }
-                let Ok(mut ids) = assignment_ids(&response) else {
+                let (Ok(mut ids), Ok(pagination)) = (
+                    assignment_ids(&response),
+                    crate::protocol::assignment_pagination(&response),
+                ) else {
                     services.evaluate_inventory(false)?;
-                    if let Some(target) = read
-                        .target
-                        .as_ref()
-                        .or_else(|| self.inventory.as_ref().and_then(|inv| inv.target.as_ref()))
-                    {
-                        let (id, kind) = target.fresh_key();
+                    if let Some((id, kind)) = active_target {
                         services.pace_fresh(id, kind);
                     }
                     if let Some(inventory) = self.inventory.as_mut() {
                         inventory.more = false;
                         inventory.usable = false;
+                        inventory.complete = false;
+                        inventory.traversal_complete = false;
                     }
-                    self.sweep = None;
+                    if active_target.is_none() {
+                        self.sweep = None;
+                    }
                     return Ok(());
                 };
-                let has_more = response.body["has_more"].as_bool();
+                let has_more = pagination.has_more;
+                let page_complete = pagination.end_of_inventory;
                 let rows = response.body["assignments"]
                     .as_array_mut()
                     .context("assignment rows missing")?;
                 let rows_len = rows.len();
                 let rows_empty = rows.is_empty();
-                let page_complete = has_more == Some(false);
                 let more = has_more == Some(true) && !rows_empty;
                 let next_offset = offset.checked_add(rows_len as u64).unwrap_or(0);
-                // Moving pages can repeat IDs. Advance by the page's raw length,
-                // not novel candidates, and wrap only at an explicit end, empty page,
-                // or unpaginated response (omitted has_more).
-                services.set_inventory_offset(
-                    if page_complete || has_more.is_none() || rows_empty {
-                        0
-                    } else {
-                        next_offset
-                    },
-                )?;
-                let sweep_origin_current = match self.sweep.as_ref() {
-                    Some(sweep) => services.observation_current(&sweep.origin_observation)?,
-                    None => false,
+                let next_cursor = if page_complete || has_more != Some(true) || rows_empty {
+                    0
+                } else {
+                    next_offset
                 };
-                if !sweep_origin_current {
-                    self.sweep = None;
+                if let Some(target_key) = active_target {
+                    services.set_inventory_offset(next_cursor)?;
+                    if next_cursor == 0 {
+                        self.clear_target_cursor();
+                    } else {
+                        self.target_cursor = Some(TargetCursor {
+                            key: target_key,
+                            offset: next_cursor,
+                        });
+                    }
+                } else if self.target_cursor.is_some() {
+                    self.ordinary_offset = Some(next_cursor);
+                } else {
+                    self.ordinary_offset = None;
+                    services.set_inventory_offset(next_cursor)?;
+                }
+                if active_target.is_none() {
+                    let sweep_origin_current = match self.sweep.as_ref() {
+                        Some(sweep) => services.observation_current(&sweep.origin_observation)?,
+                        None => false,
+                    };
+                    if !sweep_origin_current {
+                        self.sweep = None;
+                    }
                 }
                 if let Some(inventory) = self.inventory.as_mut() {
                     let known: std::collections::HashSet<_> =
@@ -268,19 +327,21 @@ impl JudgeLane {
                         }
                     }
                     let mut sweep_overlap = false;
-                    if let Some(sweep) = self.sweep.as_mut()
-                        && sweep.next_offset == offset
-                    {
-                        for id in &ids {
-                            if !sweep.seen_ids.insert(sweep_id_digest(id)) {
-                                sweep_overlap = true;
+                    if active_target.is_none() {
+                        if let Some(sweep) = self.sweep.as_mut()
+                            && sweep.next_offset == offset
+                        {
+                            for id in &ids {
+                                if !sweep.seen_ids.insert(sweep_id_digest(id)) {
+                                    sweep_overlap = true;
+                                }
                             }
+                        } else {
+                            self.sweep = None;
                         }
-                    } else {
-                        self.sweep = None;
                     }
                     inventory.overlapping_pages |= added != ids.len() || sweep_overlap;
-                    if inventory.overlapping_pages {
+                    if active_target.is_none() && inventory.overlapping_pages {
                         self.sweep = None;
                     }
                     ids.retain(|id| !known.contains(id.as_str()));
@@ -298,46 +359,42 @@ impl JudgeLane {
                     });
                     inventory.pages += 1;
                     inventory.offset = next_offset;
-                    // Multi-page offset/limit scans lack a server snapshot cursor: removing an
-                    // earlier entry between pages can shift an unseen assignment behind the next
-                    // offset without producing a duplicate ID. Only a single-page offset-0 scan
-                    // ending with `has_more: false` proves complete negative absence, while a
-                    // clean non-overlapping same-authority offset-0 -> `has_more: false` traversal
-                    // (single- or multi-window) recovers discovery read-health (`traversal_complete`).
                     inventory.complete = false;
-                    inventory.traversal_complete =
-                        page_complete && self.sweep.is_some() && !inventory.overlapping_pages;
+                    inventory.traversal_complete = active_target.is_none()
+                        && page_complete
+                        && self.sweep.is_some()
+                        && !inventory.overlapping_pages;
                     inventory.more = more && inventory.pages < 4;
                     inventory.response.body["has_more"] = json!(!page_complete);
                 } else {
-                    // `assignment_ids(&response)` already rejects intra-page duplicate IDs;
-                    // `seen_ids` additionally tracks every ID across multi-window sweeps.
                     let mut sweep_overlap = false;
-                    if offset == 0 {
-                        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
-                        for id in &ids {
-                            if !seen_ids.insert(sweep_id_digest(id)) {
-                                sweep_overlap = true;
+                    if active_target.is_none() {
+                        if offset == 0 {
+                            let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
+                            for id in &ids {
+                                if !seen_ids.insert(sweep_id_digest(id)) {
+                                    sweep_overlap = true;
+                                }
                             }
-                        }
-                        self.sweep = (!sweep_overlap).then(|| DiscoverySweep {
-                            origin_observation: observation.clone(),
-                            next_offset: 0,
-                            seen_ids,
-                        });
-                    } else if let Some(sweep) = self.sweep.as_mut()
-                        && sweep.next_offset == offset
-                    {
-                        for id in &ids {
-                            if !sweep.seen_ids.insert(sweep_id_digest(id)) {
-                                sweep_overlap = true;
+                            self.sweep = (!sweep_overlap).then(|| DiscoverySweep {
+                                origin_observation: observation.clone(),
+                                next_offset: 0,
+                                seen_ids,
+                            });
+                        } else if let Some(sweep) = self.sweep.as_mut()
+                            && sweep.next_offset == offset
+                        {
+                            for id in &ids {
+                                if !sweep.seen_ids.insert(sweep_id_digest(id)) {
+                                    sweep_overlap = true;
+                                }
                             }
-                        }
-                        if sweep_overlap {
+                            if sweep_overlap {
+                                self.sweep = None;
+                            }
+                        } else {
                             self.sweep = None;
                         }
-                    } else {
-                        self.sweep = None;
                     }
                     self.inventory = Some(Inventory {
                         response,
@@ -357,7 +414,10 @@ impl JudgeLane {
                         start_offset: offset,
                         offset: next_offset,
                         complete: page_complete && offset == 0 && !sweep_overlap,
-                        traversal_complete: page_complete && self.sweep.is_some() && !sweep_overlap,
+                        traversal_complete: active_target.is_none()
+                            && page_complete
+                            && self.sweep.is_some()
+                            && !sweep_overlap,
                         overlapping_pages: sweep_overlap,
                         more,
                         usable: true,
@@ -375,13 +435,11 @@ impl JudgeLane {
                         .is_some_and(|target| inventory.ids.iter().any(|id| id == target.id()))
                 {
                     inventory.more = false;
+                    self.clear_target_cursor();
                 }
-                // Bounded and targeted traversals are evidence, not whole-read recovery.
-                // Clean, non-overlapping full offset-0 -> `has_more: false` traversals
-                // (including multi-window >4-page sweeps bound to the original authority &
-                // freshness deadline) recover discovery read-health without asserting atomic
-                // negative absence.
-                if let Some(inventory) = self.inventory.as_ref() {
+                if active_target.is_none()
+                    && let Some(inventory) = self.inventory.as_ref()
+                {
                     let mut sources_current = inventory.usable;
                     for source in inventory.sources.iter().flatten() {
                         sources_current &= services.observation_current(&source.observation)?;
@@ -398,7 +456,7 @@ impl JudgeLane {
                     {
                         services.evaluate_inventory(true)?;
                         self.sweep = None;
-                    } else if page_complete || has_more.is_none() || rows_empty {
+                    } else if page_complete || has_more != Some(true) || rows_empty {
                         self.sweep = None;
                     } else if let Some(sweep) = self.sweep.as_mut()
                         && next_offset > offset
@@ -426,6 +484,8 @@ impl JudgeLane {
             JudgeReadKind::Hydration { id } => {
                 if let Some(response) = response {
                     self.accept_assignment(services, &id, Some(&response))?;
+                } else {
+                    self.pace_and_drop_target_inventory(services);
                 }
             }
         }
@@ -472,20 +532,7 @@ impl JudgeLane {
                 Self::inventory_any_current(inventory, services)?,
             ));
         }
-        let mut all_current = true;
-        let mut has_source = false;
-        for source in inventory.sources.iter().flatten() {
-            has_source = true;
-            all_current &= services.observation_current(&source.observation)?;
-        }
-        let complete_absent = has_source
-            && inventory.complete
-            && inventory.usable
-            && inventory.pages == 1
-            && inventory.start_offset == 0
-            && !inventory.overlapping_pages
-            && all_current;
-        if complete_absent {
+        if inventory.atomic_complete_snapshot(services)? {
             Ok((Page::CompleteAbsent, true))
         } else {
             Ok((
@@ -516,7 +563,14 @@ impl JudgeLane {
         services: &mut GradeServices<'_>,
         target: Option<Target>,
     ) -> Result<bool> {
-        let offset = services.inventory_offset()?;
+        let offset = match target.as_ref() {
+            Some(target) => match self.target_cursor.as_ref() {
+                Some(cursor) if cursor.key == target.fresh_key() => cursor.offset,
+                _ => services.inventory_offset()?,
+            },
+            None if self.target_cursor.is_some() => self.ordinary_offset.unwrap_or(0),
+            None => services.inventory_offset()?,
+        };
         if let Some(flight) = services.begin_discovery(Some(offset))? {
             if target.is_none() {
                 services.discovered()?;
@@ -620,6 +674,7 @@ impl JudgeLane {
                             "request_no_longer_current",
                         )?;
                         self.inventory = None;
+                        self.clear_target_cursor();
                     }
                     JudgeAction::Pace => {
                         targeted_handled = true;
@@ -649,11 +704,33 @@ impl JudgeLane {
                 }
             }
         }
+        let preparation = services.preparation()?;
+        if self.read.is_none()
+            && let Some(cursor) = self.target_cursor.as_ref()
+        {
+            let inv_matches = self
+                .inventory
+                .as_ref()
+                .and_then(|inv| inv.target.as_ref())
+                .is_some_and(|target| target.fresh_key() == cursor.key);
+            let active_matches = match cursor.key.1 {
+                crate::runtime::host::FreshTarget::Pending => self
+                    .model
+                    .pending_work()
+                    .is_some_and(|pending| pending.key.operation.operation_id == cursor.key.0),
+                crate::runtime::host::FreshTarget::Prepared => {
+                    preparation.as_ref().is_some_and(|op| op.id == cursor.key.0)
+                }
+            };
+            if !inv_matches && !active_matches {
+                self.clear_target_cursor();
+            }
+        }
         if !targeted_handled
             && self.read.is_none()
             && self.ready.is_none()
             && services.active()?
-            && let Some(op) = services.preparation()?
+            && let Some(op) = preparation
         {
             let op_id = op.id;
             let fresh_kind = crate::runtime::host::FreshTarget::Prepared;
@@ -686,6 +763,7 @@ impl JudgeLane {
                     services.clear_fresh_pace(op_id, fresh_kind);
                     services.retire_unsent(&services.binding(&op)?, "request_no_longer_current")?;
                     self.inventory = None;
+                    self.clear_target_cursor();
                 }
                 JudgeAction::Pace => {
                     targeted_handled = true;
@@ -720,25 +798,30 @@ impl JudgeLane {
             && self.read.is_none()
             && let Some(target) = self.inventory.as_ref().and_then(|inv| inv.target.clone())
         {
-            let inv = self.inventory.as_ref().expect("targeted inventory");
-            let (page, current) = Self::classify_target_page(inv, &target, services)?;
-            let more = inv.more;
-            let action = judge(target.kernel_kind(), page, current, false);
-            if more && current && page == Page::Partial {
-                targeted_handled = true;
-                self.continue_inventory_page(services)?;
-            } else if action == JudgeAction::Pace {
-                let (id, kind) = target.fresh_key();
-                services.pace_fresh(id, kind);
+            if services.config().mode == Mode::Off {
                 self.inventory = None;
-                targeted_handled = true;
-            } else if !services.active()?
-                && matches!(action, JudgeAction::Consume | JudgeAction::ConfirmAbsent)
-            {
-                self.select(services)?;
-                targeted_handled = true;
+                self.clear_target_cursor();
             } else {
-                self.inventory = None;
+                let inv = self.inventory.as_ref().expect("targeted inventory");
+                let (page, current) = Self::classify_target_page(inv, &target, services)?;
+                let more = inv.more;
+                let action = judge(target.kernel_kind(), page, current, false);
+                if more && current && page == Page::Partial {
+                    targeted_handled = true;
+                    self.continue_inventory_page(services)?;
+                } else if action == JudgeAction::Pace {
+                    let (id, kind) = target.fresh_key();
+                    services.pace_fresh(id, kind);
+                    self.inventory = None;
+                    targeted_handled = true;
+                } else if !services.active()?
+                    && matches!(action, JudgeAction::Consume | JudgeAction::ConfirmAbsent)
+                {
+                    self.select(services)?;
+                    targeted_handled = true;
+                } else {
+                    self.inventory = None;
+                }
             }
         }
         if let Some(selected) = self.selected.as_ref()
@@ -852,13 +935,7 @@ impl JudgeLane {
                 .as_ref()
                 .context("inventory source missing")?,
         };
-        // Only a single-page offset-0 scan (`pages == 1`) with no overlapping pages is an
-        // atomic server snapshot capable of proving complete negative absence without a cursor.
-        let mut complete = inventory.complete
-            && inventory.usable
-            && inventory.pages == 1
-            && inventory.start_offset == 0
-            && !inventory.overlapping_pages;
+        let complete = inventory.atomic_complete_snapshot(services)?;
         let mut valid_until = source.observation.admit_before_unix;
         let mut observed_at = if candidate.is_none() {
             source.started_at.min(source.completed_at)
@@ -866,12 +943,7 @@ impl JudgeLane {
             source.completed_at
         };
         for page_source in inventory.sources.iter().flatten() {
-            complete &= services.observation_current(&page_source.observation)?;
             valid_until = valid_until.min(page_source.observation.admit_before_unix);
-            // Negative inventory proofs must use the earliest pre-request `started_at`
-            // watermark (before the server sampled the assignment list) so an operation
-            // updated during the HTTP flight or later in the same second can never
-            // falsely appear predated by the inventory scan.
             if candidate.is_none() {
                 observed_at = observed_at.min(page_source.started_at.min(page_source.completed_at));
             }
@@ -930,6 +1002,7 @@ impl JudgeLane {
                         )?,
                     }
                     self.inventory = None;
+                    self.clear_target_cursor();
                 }
             } else if !more {
                 self.report(services, Some(false), Some("excluded_or_unavailable"), None)?;
@@ -951,6 +1024,14 @@ impl JudgeLane {
                         });
                         return Ok(());
                     }
+                    if self
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|inv| inv.target.is_some())
+                    {
+                        self.pace_and_drop_target_inventory(services);
+                        return Ok(());
+                    }
                 }
                 Ok(false) => {
                     self.accept_assignment(services, &id, None)?;
@@ -961,8 +1042,25 @@ impl JudgeLane {
                 Err(_) => {
                     services.evaluate_assignment(&id, false)?;
                     self.report(services, None, Some("assignment_unreadable"), Some(&id))?;
+                    if self
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|inv| inv.target.is_some())
+                    {
+                        self.pace_and_drop_target_inventory(services);
+                        return Ok(());
+                    }
                 }
             }
+        }
+        if self.read.is_none()
+            && self.selected.is_none()
+            && self
+                .inventory
+                .as_ref()
+                .is_some_and(|inv| inv.target.is_some())
+        {
+            self.pace_and_drop_target_inventory(services);
         }
         Ok(())
     }
@@ -973,11 +1071,20 @@ impl JudgeLane {
         hydrated: Option<&Response>,
     ) -> Result<()> {
         if services.assignment_excluded(id) {
+            if self
+                .inventory
+                .as_ref()
+                .is_some_and(|inv| inv.target.is_some())
+            {
+                self.inventory = None;
+                self.clear_target_cursor();
+            }
             return Ok(());
         }
         let inventory = self.inventory.as_ref().expect("assignment inventory");
         let source = inventory.candidate_source(id)?;
         if !services.observation_current(&source.observation)? {
+            self.pace_and_drop_target_inventory(services);
             return Ok(());
         }
         let assignment = match parse_selected_assignment(&inventory.response, id, hydrated) {
@@ -985,6 +1092,7 @@ impl JudgeLane {
             Err(_) => {
                 services.evaluate_assignment(id, false)?;
                 self.report(services, None, Some("assignment_unreadable"), Some(id))?;
+                self.pace_and_drop_target_inventory(services);
                 return Ok(());
             }
         };
@@ -1061,6 +1169,7 @@ impl JudgeLane {
                 }
             }
             self.inventory = None;
+            self.clear_target_cursor();
         } else {
             let judgeable = !assignment.words.is_empty();
             self.report(

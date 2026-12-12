@@ -23,9 +23,13 @@ pub mod contract;
 use cleanup::Scratch;
 pub(crate) use cleanup::drain_native_cleanup_until;
 #[cfg(test)]
+pub(crate) use cleanup::flush_native_cleanup_worker_for_test;
+#[cfg(test)]
 pub(crate) use cleanup::pause_native_cleanup_for_test;
 use contract::GradeFailure;
 use contract::SelectFailure;
+#[cfg(test)]
+pub(crate) use launch::install_pre_spawn_delay_for_test;
 mod launch;
 mod omp;
 pub(crate) use launch::{
@@ -1138,7 +1142,9 @@ fn validate_sharpen_request(request: &SharpenRequest) -> Result<()> {
         request.guidance.len() <= MAX_GUIDANCE_BYTES
             && request.core_guidance.len() <= MAX_GUIDANCE_BYTES
             && request.rubric.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES
-            && request.sharpen_guidance.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES + 4096,
+            && request.sharpen_guidance.len()
+                <= MAX_ANSWERLOOP_GUIDANCE_BYTES
+                    + (crate::answerloop::BUNDLED_SHARPEN_GUIDANCE.len() + 2).max(4096),
         "sharpen guidance layer exceeds size bound"
     );
     ensure!(
@@ -1183,7 +1189,9 @@ fn validate_select_request(request: &SelectRequest) -> Result<()> {
         request.guidance.len() <= MAX_GUIDANCE_BYTES
             && request.core_guidance.len() <= MAX_GUIDANCE_BYTES
             && request.rubric.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES
-            && request.select_guidance.len() <= MAX_ANSWERLOOP_GUIDANCE_BYTES + 4096,
+            && request.select_guidance.len()
+                <= MAX_ANSWERLOOP_GUIDANCE_BYTES
+                    + (crate::answerloop::BUNDLED_SELECT_GUIDANCE.len() + 2).max(4096),
         "select guidance layer exceeds size bound"
     );
     ensure!(
@@ -4295,53 +4303,283 @@ invocation=${invocation%%\"*}
 
     #[test]
     fn empty_history_exceeding_cap_fails_cleanly_as_not_started() {
-        let huge_candidate = "🔥".repeat(8_192);
-        assert!(huge_candidate.encode_utf16().count() == 16_384);
-        assert!(huge_candidate.len() == 32_768);
-        let huge_escaped = "\"".repeat(16_384);
-        assert!(huge_escaped.encode_utf16().count() == 16_384);
-        let sel_err = contract::SelectTask::new(SelectRequest {
-            id: "select-oversize".into(),
-            epoch: 52,
-            words: vec!["clock".into()],
-            min_chars: 5,
-            max_chars: 500,
-            history: Vec::new(),
-            candidate_a: "🔥".repeat(8_192),
-            candidate_b: "🔥".repeat(8_192),
-            rubric: "Compare.".into(),
-            guidance: String::new(),
-            core_guidance: "Evaluate.".into(),
-            select_guidance: String::new(),
-        });
-        assert!(sel_err.is_ok());
+        let assert_not_started_setup = |err: anyhow::Error| {
+            assert!(!execution_may_have_started(&err));
+            assert_eq!(failure_code(&err), "invalid_solver_setup");
+            let comp = contract::not_started_completion_from_error(&err).unwrap();
+            assert_eq!(
+                comp.evidence.execution,
+                contract::NativeExecution::NotStarted
+            );
+            assert_eq!(comp.evidence.outcome, contract::NativeOutcome::NotStarted);
+            assert_eq!(
+                comp.evidence.reason_code,
+                contract::NativeReasonCode::InvalidSolverSetup
+            );
+            assert!(comp.evidence.inference_spawned_at.is_none());
+        };
 
         let mut grade_req = request();
         grade_req.kind = LaneId::Judge;
+        grade_req.epoch = 52;
         grade_req.min_chars = 0;
         grade_req.max_chars = 0;
         grade_req.assignment = Some("a".repeat(64));
-        grade_req.candidate = Some("🔥".repeat(8_192));
+        grade_req.candidate = Some("Clock invariants hold across epochs.".into());
         grade_req.candidate_author = Some("author".into());
+        let valid_escaped_prior = format!("x{}", "\u{0001}".repeat(2_047));
+        assert_eq!(valid_escaped_prior.chars().count(), 2_048);
         grade_req.author_history = Some(AuthorHistory {
-            entries: (0..16)
+            entries: (0..16u64)
                 .map(|idx| crate::protocol::AuthorPrior {
-                    epoch: idx,
+                    epoch: 36 + idx,
                     answer_txid: format!("{:064x}", idx + 1),
-                    answer_text: "🔥".repeat(4_000),
+                    answer_text: valid_escaped_prior.clone(),
                     seed_words: vec!["clock".into()],
                     text_truncated: false,
                 })
                 .collect(),
             coverage: EvidenceCoverage::Supplied,
         });
-        let err = contract::GradeTask::new(grade_req).unwrap_err();
-        assert!(!execution_may_have_started(&err));
-        assert_eq!(failure_code(&err), "invalid_solver_setup");
+        assert!(validate_request(&grade_req).is_ok());
+        assert_not_started_setup(contract::GradeTask::new(grade_req.clone()).unwrap_err());
+
+        let mut grade_tuned = grade_req;
+        let mut tuned_entries: Vec<crate::protocol::AuthorPrior> = (0..10u64)
+            .map(|idx| crate::protocol::AuthorPrior {
+                epoch: 36 + idx,
+                answer_txid: format!("{:064x}", idx + 1),
+                answer_text: valid_escaped_prior.clone(),
+                seed_words: vec!["clock".into()],
+                text_truncated: false,
+            })
+            .collect();
+        tuned_entries.push(crate::protocol::AuthorPrior {
+            epoch: 46,
+            answer_txid: format!("{:064x}", 11),
+            answer_text: "x".into(),
+            seed_words: vec!["clock".into()],
+            text_truncated: false,
+        });
+        grade_tuned.author_history = Some(AuthorHistory {
+            entries: tuned_entries,
+            coverage: EvidenceCoverage::Supplied,
+        });
+        let grade_task_bytes = |req: &SolverRequest| -> usize {
+            let empty = SolverRequestView::with_history(req, &[]);
+            let raw = json_size(&empty).unwrap();
+            let excl = (json_size(&req.guidance).unwrap() - 2)
+                + (json_size(&req.core_guidance).unwrap() - 2);
+            raw - excl
+        };
+        let gap = MAX_TASK_INPUT - grade_task_bytes(&grade_tuned);
+        {
+            let tail = &mut grade_tuned
+                .author_history
+                .as_mut()
+                .unwrap()
+                .entries
+                .last_mut()
+                .unwrap()
+                .answer_text;
+            tail.push_str(&"\u{0001}".repeat(gap / 6));
+            tail.push_str(&"a".repeat(gap % 6));
+            assert!(tail.chars().count() <= 2_048);
+        }
+        assert_eq!(grade_task_bytes(&grade_tuned), MAX_TASK_INPUT);
+        assert!(validate_request(&grade_tuned).is_ok());
+        assert!(contract::GradeTask::new(grade_tuned.clone()).is_ok());
+        grade_tuned
+            .author_history
+            .as_mut()
+            .unwrap()
+            .entries
+            .last_mut()
+            .unwrap()
+            .answer_text
+            .push('a');
+        assert_eq!(grade_task_bytes(&grade_tuned), MAX_TASK_INPUT + 1);
+        assert!(validate_request(&grade_tuned).is_ok());
+        assert_not_started_setup(contract::GradeTask::new(grade_tuned).unwrap_err());
+
+        let mut ans_req = request();
+        ans_req.min_chars = 10;
+        ans_req.max_chars = 500;
+        let omitted_entry =
+            "Clock invariant strictly prevents timing drift across sequential rounds.".to_owned();
+        let mut filler_entry = "clock ".to_owned();
+        let ans_base_task = {
+            let empty = SolverRequestView::with_history(&ans_req, &[]);
+            let raw = json_size(&empty).unwrap();
+            let excl = (json_size(&ans_req.guidance).unwrap() - 2)
+                + (json_size(&ans_req.core_guidance).unwrap() - 2);
+            raw - excl
+        };
+        let used = ans_base_task
+            + json_size(&omitted_entry).unwrap()
+            + 1
+            + json_size(&filler_entry).unwrap();
+        let ans_gap = MAX_TASK_INPUT - used;
+        filler_entry.push_str(&"a".repeat(ans_gap));
+        ans_req.history = vec![omitted_entry.clone(), filler_entry.clone()];
+        assert!(validate_request(&ans_req).is_ok());
+        let ans_at_cap = contract::AnswerTask::new(ans_req.clone()).unwrap();
+        assert_eq!(ans_at_cap.prompt_history().len(), 2);
+
+        ans_req.history[1].push('a');
+        assert!(validate_request(&ans_req).is_ok());
+        let ans_over_cap = contract::AnswerTask::new(ans_req.clone()).unwrap();
+        assert_eq!(ans_over_cap.request().history.len(), 2);
+        assert_eq!(ans_over_cap.prompt_history().len(), 1);
+        assert!(!ans_over_cap.prompt_history().contains(&omitted_entry));
+        let mut dup = artifact();
+        dup["answer"] = json!(omitted_entry);
+        let dup_err = validate_answer_artifact(&dup.to_string(), ans_over_cap.request(), false)
+            .err()
+            .unwrap();
+        assert_eq!(failure_code(&dup_err), "answer_duplicate_history");
+        assert!(completed_artifact_invalid(&dup_err));
+        let normalized_variant =
+            "  CLOCK, invariant strictly prevents timing drift across sequential rounds!  ";
+        let nat = crate::answerloop::analyze_answer_naturalness(
+            normalized_variant,
+            &ans_req.words,
+            &ans_over_cap.request().history,
+        );
+        assert!(nat.high_history_overlap);
+
+        let core_64k = format!("c{}", "\u{0001}".repeat(MAX_GUIDANCE_BYTES - 1));
+        let user_64k = "\u{0001}".repeat(MAX_GUIDANCE_BYTES);
+        let rubric_16k = format!("r{}", "\u{0001}".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES - 1));
+
+        let mut sharpen_req = SharpenRequest {
+            id: "sharpen-cap".into(),
+            epoch: 52,
+            words: vec!["clock".into()],
+            min_chars: 5,
+            max_chars: 500,
+            history: Vec::new(),
+            incumbent_draft: "Clock mechanism draft.".into(),
+            round: 1,
+            rubric: rubric_16k.clone(),
+            guidance: user_64k.clone(),
+            core_guidance: core_64k.clone(),
+            sharpen_guidance: "s".into(),
+            critique_context: String::new(),
+        };
+        let sharpen_raw_bytes = |req: &SharpenRequest| -> usize {
+            #[derive(Serialize)]
+            struct Tagged<'a> {
+                kind: &'static str,
+                #[serde(flatten)]
+                request: &'a SharpenRequestView<'a>,
+            }
+            let view = SharpenRequestView::with_history(req, &[]);
+            json_size(&Tagged {
+                kind: "sharpen",
+                request: &view,
+            })
+            .unwrap()
+        };
+        let sharpen_gap = MAX_INPUT - sharpen_raw_bytes(&sharpen_req);
+        sharpen_req
+            .sharpen_guidance
+            .push_str(&"\u{0001}".repeat(sharpen_gap / 6));
+        sharpen_req
+            .sharpen_guidance
+            .push_str(&"s".repeat(sharpen_gap % 6));
+        assert_eq!(sharpen_raw_bytes(&sharpen_req), MAX_INPUT);
+        assert!(validate_sharpen_request(&sharpen_req).is_ok());
+        assert!(contract::SharpenTask::new(sharpen_req.clone()).is_ok());
+        sharpen_req.sharpen_guidance.push('s');
+        assert_eq!(sharpen_raw_bytes(&sharpen_req), MAX_INPUT + 1);
+        assert!(validate_sharpen_request(&sharpen_req).is_ok());
+        assert_not_started_setup(contract::SharpenTask::new(sharpen_req).unwrap_err());
+
+        let mut select_raw_req = SelectRequest {
+            id: "select-raw-cap".into(),
+            epoch: 52,
+            words: vec!["clock".into()],
+            min_chars: 5,
+            max_chars: 500,
+            history: Vec::new(),
+            candidate_a: "Candidate A explains clock invariants.".into(),
+            candidate_b: "Candidate B explains clock bounds.".into(),
+            rubric: rubric_16k,
+            guidance: user_64k,
+            core_guidance: core_64k,
+            select_guidance: "s".into(),
+        };
+        let select_raw_bytes = |req: &SelectRequest| -> usize {
+            #[derive(Serialize)]
+            struct Tagged<'a> {
+                kind: &'static str,
+                #[serde(flatten)]
+                request: &'a SelectRequestView<'a>,
+            }
+            let view = SelectRequestView::with_history(req, &[]);
+            json_size(&Tagged {
+                kind: "select",
+                request: &view,
+            })
+            .unwrap()
+        };
+        let select_gap = MAX_INPUT - select_raw_bytes(&select_raw_req);
+        select_raw_req
+            .select_guidance
+            .push_str(&"\u{0001}".repeat(select_gap / 6));
+        select_raw_req
+            .select_guidance
+            .push_str(&"s".repeat(select_gap % 6));
+        assert_eq!(select_raw_bytes(&select_raw_req), MAX_INPUT);
+        assert!(validate_select_request(&select_raw_req).is_ok());
+        assert!(contract::SelectTask::new(select_raw_req.clone()).is_ok());
+        select_raw_req.select_guidance.push('s');
+        assert_eq!(select_raw_bytes(&select_raw_req), MAX_INPUT + 1);
+        assert!(validate_select_request(&select_raw_req).is_ok());
+        assert_not_started_setup(contract::SelectTask::new(select_raw_req).unwrap_err());
+
+        let mut select_task_req = SelectRequest {
+            id: "select-task-cap".into(),
+            epoch: 52,
+            words: vec!["clock".into()],
+            min_chars: 5,
+            max_chars: 500,
+            history: Vec::new(),
+            candidate_a: format!("a{}", "\u{0001}".repeat(16_383)),
+            candidate_b: "b".into(),
+            rubric: "Compare.".into(),
+            guidance: String::new(),
+            core_guidance: "Evaluate.".into(),
+            select_guidance: String::new(),
+        };
+        assert_eq!(select_task_req.candidate_a.encode_utf16().count(), 16_384);
+        let select_task_bytes = |req: &SelectRequest| -> usize {
+            let raw = select_raw_bytes(req);
+            let excl = (json_size(&req.guidance).unwrap() - 2)
+                + (json_size(&req.core_guidance).unwrap() - 2)
+                + (json_size(&req.rubric).unwrap() - 2)
+                + (json_size(&req.select_guidance).unwrap() - 2);
+            raw - excl
+        };
+        let cand_gap = MAX_TASK_INPUT - select_task_bytes(&select_task_req);
+        select_task_req
+            .candidate_b
+            .push_str(&"\u{0001}".repeat(cand_gap / 6));
+        select_task_req
+            .candidate_b
+            .push_str(&"b".repeat(cand_gap % 6));
+        assert!(select_task_req.candidate_b.encode_utf16().count() <= 16_384);
+        assert_eq!(select_task_bytes(&select_task_req), MAX_TASK_INPUT);
+        assert!(validate_select_request(&select_task_req).is_ok());
+        assert!(contract::SelectTask::new(select_task_req.clone()).is_ok());
+        select_task_req.candidate_b.push('b');
+        assert_eq!(select_task_bytes(&select_task_req), MAX_TASK_INPUT + 1);
+        assert!(validate_select_request(&select_task_req).is_ok());
+        assert_not_started_setup(contract::SelectTask::new(select_task_req).unwrap_err());
 
         let huge_empty =
             select_history_start(&[], MAX_TASK_INPUT + 1, MAX_TASK_INPUT + 1, 1024).unwrap_err();
-        assert!(!execution_may_have_started(&huge_empty));
-        assert_eq!(failure_code(&huge_empty), "invalid_solver_setup");
+        assert_not_started_setup(huge_empty);
     }
 }

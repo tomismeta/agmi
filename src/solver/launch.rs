@@ -93,18 +93,51 @@ impl ExecutionDeadline {
         Some(Self { at, unix_seconds })
     }
 
-    pub(super) fn unix_millis(self) -> u64 {
-        // Only the monotonic deadline controls local execution. For native
-        // bridges, project its remaining budget onto the wall clock without
-        // rounding up to another second or reusing a preflight duration.
-        let wall = SystemTime::now()
+    pub(super) fn remaining_before_spawn(self) -> Option<(Duration, u64)> {
+        if self.unix_seconds <= 0 {
+            return None;
+        }
+        let instant = tokio::time::Instant::now();
+        let remaining_mono = self
+            .at
+            .checked_duration_since(instant)
+            .filter(|d| !d.is_zero())?;
+        let wall_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let remaining = self
-            .at
-            .saturating_duration_since(tokio::time::Instant::now());
-        u64::try_from(wall.saturating_add(remaining).as_millis()).unwrap_or(u64::MAX)
+        let cap_wall = Duration::from_secs(u64::try_from(self.unix_seconds).ok()?);
+        let remaining_wall = cap_wall.checked_sub(wall_now).filter(|d| !d.is_zero())?;
+        let remaining = remaining_mono.min(remaining_wall);
+        let deadline_ms =
+            u64::try_from(wall_now.saturating_add(remaining).as_millis()).unwrap_or(u64::MAX);
+        Some((remaining, deadline_ms))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRE_SPAWN_DELAY: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct PreSpawnDelayGuard;
+
+#[cfg(test)]
+impl Drop for PreSpawnDelayGuard {
+    fn drop(&mut self) {
+        PRE_SPAWN_DELAY.with(|slot| slot.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_pre_spawn_delay_for_test(delay: Duration) -> PreSpawnDelayGuard {
+    PRE_SPAWN_DELAY.with(|slot| slot.set(Some(delay)));
+    PreSpawnDelayGuard
+}
+
+#[cfg(test)]
+fn take_pre_spawn_delay_for_test() -> Option<Duration> {
+    PRE_SPAWN_DELAY.with(|slot| slot.take())
 }
 pub(crate) enum PreflightStart {
     Started(PreflightFlight),
@@ -623,10 +656,9 @@ fn encode_hermes_input(
     invocation_id: &str,
     policy: &str,
     prompt: &str,
-    deadline: ExecutionDeadline,
-    current: tokio::time::Instant,
+    remaining: Duration,
+    deadline_unix_ms: u64,
 ) -> Result<Vec<u8>> {
-    let remaining = deadline.at.saturating_duration_since(current);
     let seconds = remaining
         .as_secs()
         .saturating_add(u64::from(remaining.subsec_nanos() != 0))
@@ -643,7 +675,7 @@ fn encode_hermes_input(
         "reasoning": model.reasoning,
         "hermes_api_url": model.hermes_api_url,
         "timeout_seconds": seconds,
-        "deadline_unix_ms": deadline.unix_millis(),
+        "deadline_unix_ms": deadline_unix_ms,
         "policy": policy,
         "prompt": prompt,
     });
@@ -685,7 +717,6 @@ impl PendingLaunch {
         deadline: ExecutionDeadline,
         require_pending_match: bool,
     ) -> InferenceStart {
-        let current = tokio::time::Instant::now();
         let PendingLaunch {
             transport,
             model,
@@ -701,14 +732,12 @@ impl PendingLaunch {
         match transport {
             PendingTransport::Omp(session) => {
                 let spawned_at = now();
-                // After launch admission commits, any OMP start failure is strictly Unknown
-                // (never NotStarted / never refunded on recovery).
                 let post_admit = evidence(
                     NativePhase::Inference,
                     Some(preflight_started_at),
                     Some(spawned_at),
                 );
-                if deadline.at <= current || deadline_mismatch {
+                if deadline.remaining_before_spawn().is_none() || deadline_mismatch {
                     drop(session);
                     drop(scratch);
                     return InferenceStart::Finished(Box::new(failed(
@@ -743,7 +772,7 @@ impl PendingLaunch {
                 payload,
             } => {
                 let facts = evidence(NativePhase::Inference, Some(preflight_started_at), None);
-                if deadline.at <= current || deadline_mismatch {
+                if deadline_mismatch || deadline.remaining_before_spawn().is_none() {
                     return InferenceStart::Finished(Box::new(failed(
                         SolverNotStarted("model_deadline_exceeded").into(),
                         facts,
@@ -763,6 +792,12 @@ impl PendingLaunch {
                         facts,
                     )));
                 }
+                let Some((remaining, deadline_unix_ms)) = deadline.remaining_before_spawn() else {
+                    return InferenceStart::Finished(Box::new(failed(
+                        SolverNotStarted("model_deadline_exceeded").into(),
+                        facts,
+                    )));
+                };
                 let encoded = match payload {
                     NativePayload::Hermes { policy, prompt } => encode_hermes_input(
                         &model,
@@ -770,12 +805,12 @@ impl PendingLaunch {
                         &invocation_id,
                         &policy,
                         &prompt,
-                        deadline,
-                        current,
+                        remaining,
+                        deadline_unix_ms,
                     ),
                     NativePayload::Openclaw { policy, prompt } => encode_openclaw_input(
                         &model,
-                        deadline.unix_millis(),
+                        deadline_unix_ms,
                         &policy,
                         &prompt,
                         &invocation_id,
@@ -787,6 +822,16 @@ impl PendingLaunch {
                         return InferenceStart::Finished(Box::new(failed(error, facts)));
                     }
                 };
+                #[cfg(test)]
+                if let Some(delay) = take_pre_spawn_delay_for_test() {
+                    std::thread::sleep(delay);
+                }
+                if deadline.remaining_before_spawn().is_none() {
+                    return InferenceStart::Finished(Box::new(failed(
+                        SolverNotStarted("model_deadline_exceeded").into(),
+                        facts,
+                    )));
+                }
                 match spawn_native(&executable, arg0.as_deref(), &args, &scratch.0) {
                     Ok(child) => InferenceStart::Started(Box::new(InferenceFlight {
                         process: FlightProcess::Native {
@@ -857,7 +902,7 @@ impl InferenceFlight {
         });
         match process {
             FlightProcess::Omp(mut session) => {
-                if deadline.at <= tokio::time::Instant::now() {
+                if deadline.remaining_before_spawn().is_none() {
                     let requested_at = now();
                     session.request_kill();
                     facts.cancellation = CancellationEvidence {
@@ -932,7 +977,7 @@ impl InferenceFlight {
                 protocol,
                 input,
             } => {
-                if deadline.at <= tokio::time::Instant::now() {
+                if deadline.remaining_before_spawn().is_none() {
                     drop(child);
                     drop(scratch);
                     let _ = sender.send(ReceivedInference(Received::Finished(failed(

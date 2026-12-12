@@ -2018,3 +2018,79 @@ fn guidance_set_cli_rejects_cross_lane_alias_violations_and_preserves_bytes_on_c
     assert!(ok_out.status.success(), "{ok_out:?}");
     assert_eq!(fs::read(&shared).unwrap(), b"Valid aliased replacement.");
 }
+
+#[test]
+fn guidance_set_cli_rejects_escaped_budget_overflow_with_bundled_answerloop_layers() {
+    use agmi::config::{AnswerLoopConfig, Config, CountLimit};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let sub = dir.path().join("nested");
+    fs::create_dir(&sub).unwrap();
+    let shared = dir.path().join("shared.md");
+    let original = b"Initial aliased guidance.";
+    fs::write(&shared, original).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut config = Config::default();
+    config.state_dir = dir.path().join("state");
+    config.capabilities.answer.model.guidance_file = Some(std::path::PathBuf::from("shared.md"));
+    config.capabilities.answer.model.core_guidance_file =
+        Some(std::path::PathBuf::from("nested/../shared.md"));
+    config.capabilities.answer.preparation.max_attempts_per_work = CountLimit::Bounded(12);
+    let mut al = AnswerLoopConfig::default();
+    al.enabled = true;
+    al.pitch_count = 2;
+    al.max_sharpen_rounds = 1;
+    al.rubric_file = None;
+    config.capabilities.answer.preparation.answer_loop = Some(al);
+    fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+
+    let show_out = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args([
+            "--json", "guidance", "show", "--kind", "answer", "--layer", "user",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success(), "{show_out:?}");
+    let show: serde_json::Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    let cfg_rev = show["data"]["config_file_revision"].as_str().unwrap();
+    let guid_rev = show["data"]["guidance_revision"].as_str().unwrap();
+
+    let run_set = |expected_guidance: &str, body: &[u8]| {
+        let mut child = binary()
+            .arg("--config")
+            .arg(&cfg_path)
+            .args([
+                "--json",
+                "guidance",
+                "set",
+                "--kind",
+                "answer",
+                "--layer",
+                "user",
+                "--expected-config-revision",
+                cfg_rev,
+                "--expected-revision",
+                expected_guidance,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), body).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let overflow_out = run_set(guid_rev, &vec![1u8; 43_689]);
+    assert!(!overflow_out.status.success());
+    let overflow_err: serde_json::Value = serde_json::from_slice(&overflow_out.stderr).unwrap();
+    assert_eq!(overflow_err["error"]["code"], "admin_validation");
+    assert_eq!(fs::read(&shared).unwrap(), original);
+}

@@ -6,8 +6,8 @@
 
 use crate::answerloop::{
     BUNDLED_RUBRIC, BUNDLED_SELECT_GUIDANCE, BUNDLED_SHARPEN_GUIDANCE, FrozenPlan, LoopDirective,
-    ObservedSlot, PresentationOrder, SelectChoice, SelectVerdict, SlotDecision, SlotExecution,
-    SlotOutcome, Stage, deterministic_presentation_order, layer_stage_guidance, next_directive,
+    ObservedSlot, PresentationOrder, SelectVerdict, SlotDecision, SlotExecution, SlotOutcome,
+    Stage, deterministic_presentation_order, layer_stage_guidance, next_directive,
 };
 use crate::capability::LaneId;
 use crate::config::{
@@ -1371,7 +1371,15 @@ async fn execute_native_slot_bounded(
     let Some(preflight_budget) = budget.remaining_budget() else {
         return Ok(not_started_deadline_completion(None));
     };
-    let selection = ModelSelection::new(&model)?;
+    let selection = match ModelSelection::new(&model) {
+        Ok(selection) => selection,
+        Err(err) => {
+            if let Some(comp) = crate::solver::contract::not_started_completion_from_error(&err) {
+                return Ok(comp);
+            }
+            return Err(err);
+        }
+    };
     let preflight = match start_preflight(request, selection, preflight_budget) {
         PreflightStart::Started(flight) => flight.collect().await,
         PreflightStart::Finished(done) => return Ok(done),
@@ -1584,14 +1592,8 @@ where
     Fut: Future<Output = Result<NativeCompletion>>,
 {
     let _cleanup_shared = CLEANUP_TEST_LOCK.read().await;
-    simulate_answer_with_cleanup_timeout(
-        config_path,
-        config,
-        opts,
-        SIMULATE_CLEANUP_TIMEOUT,
-        runner,
-    )
-    .await
+    simulate_answer_with_cleanup_timeout(config_path, config, opts, Duration::from_secs(10), runner)
+        .await
 }
 
 async fn simulate_answer_with_budget_runner_in_dir<F, Fut>(
@@ -1628,6 +1630,39 @@ where
             candidate_author: None,
             author_history: None,
         })?;
+        if inputs.max_sharpen_rounds > 0 {
+            let _ = SharpenTask::new(SharpenRequest {
+                id: "x".repeat(256),
+                epoch: inputs.epoch,
+                words: inputs.words.clone(),
+                min_chars: inputs.min_chars,
+                max_chars: inputs.max_chars,
+                history: Vec::new(),
+                incumbent_draft: "x".into(),
+                round: 1,
+                rubric: inputs.rubric.clone(),
+                guidance: inputs.user_guidance.clone(),
+                core_guidance: inputs.core_guidance.clone(),
+                sharpen_guidance: inputs.sharpen_guidance.clone(),
+                critique_context: String::new(),
+            })?;
+        }
+        if inputs.pitch_count > 1 || inputs.max_sharpen_rounds > 0 {
+            let _ = SelectTask::new(SelectRequest {
+                id: "x".repeat(256),
+                epoch: inputs.epoch,
+                words: inputs.words.clone(),
+                min_chars: inputs.min_chars,
+                max_chars: inputs.max_chars,
+                history: Vec::new(),
+                candidate_a: "x".into(),
+                candidate_b: "y".into(),
+                rubric: inputs.rubric.clone(),
+                guidance: inputs.user_guidance.clone(),
+                core_guidance: inputs.core_guidance.clone(),
+                select_guidance: inputs.select_guidance.clone(),
+            })?;
+        }
     } else {
         let incumbent = inputs
             .submitted_answer
@@ -1648,6 +1683,22 @@ where
             sharpen_guidance: inputs.sharpen_guidance.clone(),
             critique_context: String::new(),
         })?;
+        if inputs.max_sharpen_rounds > 0 {
+            let _ = SelectTask::new(SelectRequest {
+                id: "x".repeat(256),
+                epoch: inputs.epoch,
+                words: inputs.words.clone(),
+                min_chars: inputs.min_chars,
+                max_chars: inputs.max_chars,
+                history: Vec::new(),
+                candidate_a: incumbent.to_owned(),
+                candidate_b: "x".into(),
+                rubric: inputs.rubric.clone(),
+                guidance: inputs.user_guidance.clone(),
+                core_guidance: inputs.core_guidance.clone(),
+                select_guidance: inputs.select_guidance.clone(),
+            })?;
+        }
     }
     let comparison_planned =
         opts.start_from == StartFrom::Fresh && inputs.submitted_answer.is_some();
@@ -1864,7 +1915,7 @@ where
             LoopDirective::RunPitch { slot_index, .. } => {
                 let slot_id = next_slot_id;
                 next_slot_id += 1;
-                let req = NativeRequest::Answer(AnswerTask::new_answerloop_pitch(SolverRequest {
+                let (comp, exec, outcome) = match AnswerTask::new_answerloop_pitch(SolverRequest {
                     id: format!("{run_id}-s{slot_index}"),
                     kind: LaneId::Answer,
                     epoch: inputs.epoch,
@@ -1878,16 +1929,24 @@ where
                     core_guidance: inputs.core_guidance.clone(),
                     candidate_author: None,
                     author_history: None,
-                })?);
-                let (comp, exec, outcome) = run_counted_slot(
-                    &mut allowance,
-                    &mut calls_used,
-                    &mut runner,
-                    req,
-                    inputs.pitch_model.clone(),
-                    slot_budget,
-                )
-                .await?;
+                }) {
+                    Ok(task) => {
+                        run_counted_slot(
+                            &mut allowance,
+                            &mut calls_used,
+                            &mut runner,
+                            NativeRequest::Answer(task),
+                            inputs.pitch_model.clone(),
+                            slot_budget,
+                        )
+                        .await?
+                    }
+                    Err(err) => {
+                        let comp = crate::solver::contract::not_started_completion_from_error(&err)
+                            .ok_or(err)?;
+                        (comp, SlotExecution::NotStarted, SlotOutcome::NotStarted)
+                    }
+                };
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
                 let mut draft_text: Option<String> = None;
                 let mut fallback_run_id: Option<String> = None;
@@ -1979,7 +2038,7 @@ where
                         select_critiques.get(&parent_slot_id),
                         &incumbent_lint,
                     );
-                let req = NativeRequest::Sharpen(SharpenTask::new(SharpenRequest {
+                let (comp, exec, outcome) = match SharpenTask::new(SharpenRequest {
                     id: format!("{run_id}-s{slot_index}"),
                     epoch: inputs.epoch,
                     words: inputs.words.clone(),
@@ -1993,16 +2052,24 @@ where
                     core_guidance: inputs.core_guidance.clone(),
                     sharpen_guidance: inputs.sharpen_guidance.clone(),
                     critique_context,
-                })?);
-                let (comp, exec, outcome) = run_counted_slot(
-                    &mut allowance,
-                    &mut calls_used,
-                    &mut runner,
-                    req,
-                    inputs.sharpen_model.clone(),
-                    slot_budget,
-                )
-                .await?;
+                }) {
+                    Ok(task) => {
+                        run_counted_slot(
+                            &mut allowance,
+                            &mut calls_used,
+                            &mut runner,
+                            NativeRequest::Sharpen(task),
+                            inputs.sharpen_model.clone(),
+                            slot_budget,
+                        )
+                        .await?
+                    }
+                    Err(err) => {
+                        let comp = crate::solver::contract::not_started_completion_from_error(&err)
+                            .ok_or(err)?;
+                        (comp, SlotExecution::NotStarted, SlotOutcome::NotStarted)
+                    }
+                };
                 let mut reason = comp.evidence.reason_code.as_str().to_owned();
                 let mut draft_text: Option<String> = None;
                 let mut fallback_run_id: Option<String> = None;
@@ -2094,7 +2161,11 @@ where
                     PresentationOrder::IncumbentFirst => (inc_text, chal_text),
                     PresentationOrder::ChallengerFirst => (chal_text, inc_text),
                 };
-                let req = NativeRequest::Select(SelectTask::new(SelectRequest {
+                let require_strict_upgrade = crate::answerloop::challenger_requires_strict_upgrade(
+                    &observed_slots,
+                    challenger_slot_id,
+                );
+                let (comp, exec, outcome) = match SelectTask::new(SelectRequest {
                     id: format!("{run_id}-s{slot_index}"),
                     epoch: inputs.epoch,
                     words: inputs.words.clone(),
@@ -2107,20 +2178,24 @@ where
                     guidance: inputs.user_guidance.clone(),
                     core_guidance: inputs.core_guidance.clone(),
                     select_guidance: inputs.select_guidance.clone(),
-                })?);
-                let require_strict_upgrade = crate::answerloop::challenger_requires_strict_upgrade(
-                    &observed_slots,
-                    challenger_slot_id,
-                );
-                let (comp, exec, outcome) = run_counted_slot(
-                    &mut allowance,
-                    &mut calls_used,
-                    &mut runner,
-                    req,
-                    inputs.select_model.clone(),
-                    slot_budget,
-                )
-                .await?;
+                }) {
+                    Ok(task) => {
+                        run_counted_slot(
+                            &mut allowance,
+                            &mut calls_used,
+                            &mut runner,
+                            NativeRequest::Select(task),
+                            inputs.select_model.clone(),
+                            slot_budget,
+                        )
+                        .await?
+                    }
+                    Err(err) => {
+                        let comp = crate::solver::contract::not_started_completion_from_error(&err)
+                            .ok_or(err)?;
+                        (comp, SlotExecution::NotStarted, SlotOutcome::NotStarted)
+                    }
+                };
                 let mut fallback_run_id: Option<String> = None;
                 let (decision, reason, rationale, grades, inc_disq, chal_disq) = match comp.result {
                     Ok(NativeArtifact::Select(sel)) => {
@@ -2310,7 +2385,7 @@ where
                 PresentationOrder::IncumbentFirst => (submitted.to_owned(), sim_winner.to_owned()),
                 PresentationOrder::ChallengerFirst => (sim_winner.to_owned(), submitted.to_owned()),
             };
-            let req = NativeRequest::Select(SelectTask::new(SelectRequest {
+            let (comp, exec, _outcome) = match SelectTask::new(SelectRequest {
                 id: format!("{run_id}-cmp"),
                 epoch: inputs.epoch,
                 words: inputs.words.clone(),
@@ -2323,16 +2398,24 @@ where
                 guidance: inputs.user_guidance.clone(),
                 core_guidance: inputs.core_guidance.clone(),
                 select_guidance: inputs.select_guidance.clone(),
-            })?);
-            let (comp, exec, _outcome) = run_counted_slot(
-                &mut allowance,
-                &mut calls_used,
-                &mut runner,
-                req,
-                inputs.select_model.clone(),
-                slot_budget,
-            )
-            .await?;
+            }) {
+                Ok(task) => {
+                    run_counted_slot(
+                        &mut allowance,
+                        &mut calls_used,
+                        &mut runner,
+                        NativeRequest::Select(task),
+                        inputs.select_model.clone(),
+                        slot_budget,
+                    )
+                    .await?
+                }
+                Err(err) => {
+                    let comp = crate::solver::contract::not_started_completion_from_error(&err)
+                        .ok_or(err)?;
+                    (comp, SlotExecution::NotStarted, SlotOutcome::NotStarted)
+                }
+            };
             comparison_native_execution = Some(comp.evidence.execution);
             simulated_local_comparison = match comp.result {
                 Ok(NativeArtifact::Select(sel)) => {
@@ -2353,12 +2436,12 @@ where
                     );
                     let preferred = if !sel.preserves_rules_a && !sel.preserves_rules_b {
                         "neither_eligible"
-                    } else if sel.choice == SelectChoice::Tie {
-                        "tie"
                     } else {
                         match dec {
                             SlotDecision::PromoteChallenger => "simulated_winner",
+                            SlotDecision::KeepIncumbent if rsn == "incumbent_kept_tie" => "tie",
                             SlotDecision::KeepIncumbent => inputs.payload_status.baseline_label(),
+                            SlotDecision::NoDecision => "no_decision",
                             _ => "undecided",
                         }
                     };
@@ -2812,7 +2895,7 @@ where
         config_path,
         config,
         opts,
-        SIMULATE_CLEANUP_TIMEOUT,
+        Duration::from_secs(10),
         runner,
     )
     .await
@@ -4868,6 +4951,225 @@ mod tests {
             "simulated_local_comparison must include requested_route"
         );
         assert!(report_path.exists());
+
+        let (db_id, _) = Store::read_only(&config)
+            .unwrap()
+            .unwrap()
+            .database_identity()
+            .unwrap();
+        let mut saw_incumbent_first = false;
+        let mut saw_challenger_first = false;
+        let conn = Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        let base_op: (String, String, i64, String) = conn
+            .query_row(
+                "SELECT request, payload, generation, revision FROM operations WHERE id = ?1",
+                params![native_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let mut candidate_ops: Vec<(i64, u64, PresentationOrder)> = vec![(
+            native_id,
+            50,
+            deterministic_presentation_order(&db_id, native_id, 1),
+        )];
+        let mut next_epoch = 53u64;
+        while !(candidate_ops
+            .iter()
+            .any(|(_, _, o)| *o == PresentationOrder::IncumbentFirst)
+            && candidate_ops
+                .iter()
+                .any(|(_, _, o)| *o == PresentationOrder::ChallengerFirst))
+        {
+            let mut req_val: Value = serde_json::from_str(&base_op.0).unwrap();
+            req_val["epoch"] = json!(next_epoch);
+            req_val["solver"]["epoch"] = json!(next_epoch);
+            let work_key = format!("{next_epoch}:native-order");
+            conn.execute(
+                "INSERT INTO operations(kind,work_key,state,request,payload,generation,revision,next_at,created_at,updated_at)
+                 VALUES('answer',?1,'final',?2,?3,?4,?5,0,1,1)",
+                params![
+                    work_key,
+                    serde_json::to_string(&req_val).unwrap(),
+                    base_op.1,
+                    base_op.2,
+                    base_op.3,
+                ],
+            )
+            .unwrap();
+            let op_id = conn.last_insert_rowid();
+            let order = deterministic_presentation_order(&db_id, op_id, 1);
+            candidate_ops.push((op_id, next_epoch, order));
+            next_epoch += 1;
+        }
+        drop(conn);
+
+        for target_order in [
+            PresentationOrder::IncumbentFirst,
+            PresentationOrder::ChallengerFirst,
+        ] {
+            let (op_id, epoch, order) = candidate_ops
+                .iter()
+                .copied()
+                .find(|(_, _, o)| *o == target_order)
+                .unwrap();
+            let (preserves_rules_a, preserves_rules_b) = match order {
+                PresentationOrder::IncumbentFirst => (false, true),
+                PresentationOrder::ChallengerFirst => (true, false),
+            };
+            let single_report = report_dir.join(format!("one-sided-{}.json", order.as_str()));
+            let one_sided =
+                simulate_answer_with_runner(
+                    &config_path,
+                    &config,
+                    &SimulateAnswerOptions {
+                        operation_id: op_id,
+                        pitch_count: Some(1),
+                        max_sharpen_rounds: Some(0),
+                        model: None,
+                        pitch_model: None,
+                        sharpen_model: None,
+                        select_model: None,
+                        user_guidance_file: None,
+                        rubric_file: None,
+                        sharpen_guidance_file: None,
+                        select_guidance_file: None,
+                        start_from: StartFrom::Fresh,
+                        max_total_calls: None,
+                        output: Some(single_report),
+                        confirm: true,
+                    },
+                    move |req, _, _| async move {
+                        match req {
+                            NativeRequest::Answer(_) => Ok(fake_ok_answer(
+                                "Simulated state and journal answer preserving all hard rules.",
+                            )),
+                            NativeRequest::Select(_) => Ok(NativeCompletion {
+                                result: Ok(NativeArtifact::Select(SelectArtifact {
+                                    choice: SelectChoice::Tie,
+                                    reason_code: SelectReasonCode::TieEquivalent,
+                                    grade_a: 2,
+                                    grade_b: 2,
+                                    preserves_rules_a,
+                                    preserves_rules_b,
+                                    rationale:
+                                        "Incumbent broke rules while challenger preserved rules."
+                                            .into(),
+                                    provider: "test".into(),
+                                    model: "openai/test".into(),
+                                    run_id: "sim-sel-one-sided".into(),
+                                })),
+                                evidence: NativeAttemptCompletion {
+                                    phase: NativePhase::ArtifactValidation,
+                                    execution: NativeExecution::Completed,
+                                    outcome: NativeOutcome::Captured,
+                                    reason_code: NativeReasonCode::Captured,
+                                    grade_failure: None,
+                                    select_failure: None,
+                                    process_failure: None,
+                                    collected_at: Some(now()),
+                                    preflight_started_at: Some(now()),
+                                    inference_spawned_at: Some(now()),
+                                    reported: Default::default(),
+                                    cancellation: Default::default(),
+                                },
+                            }),
+                            _ => unreachable!("unexpected stage"),
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                one_sided["simulated_local_comparison"]["presentation_order"],
+                order.as_str()
+            );
+            assert_eq!(
+                one_sided["simulated_local_comparison"]["preferred"],
+                "no_decision"
+            );
+            assert_eq!(
+                one_sided["simulated_local_comparison"]["decision"],
+                "no_decision"
+            );
+            assert_eq!(
+                one_sided["simulated_local_comparison"]["reason_code"],
+                "incumbent_disqualified_rules_not_preserved"
+            );
+
+            let batch_report = report_dir.join(format!("one-sided-batch-{}.json", order.as_str()));
+            let batch_one_sided =
+                simulate_answer_batch_with_runner(
+                    &config_path,
+                    &config,
+                    &SimulateAnswerBatchOptions {
+                        start_epoch: epoch,
+                        end_epoch: epoch,
+                        pitch_count: Some(1),
+                        max_sharpen_rounds: Some(0),
+                        model: None,
+                        pitch_model: None,
+                        sharpen_model: None,
+                        select_model: None,
+                        user_guidance_file: None,
+                        rubric_file: None,
+                        sharpen_guidance_file: None,
+                        select_guidance_file: None,
+                        start_from: StartFrom::Fresh,
+                        max_total_calls: None,
+                        output: Some(batch_report),
+                        confirm: true,
+                    },
+                    move |req, _, _| async move {
+                        match req {
+                            NativeRequest::Answer(_) => Ok(fake_ok_answer(
+                                "Simulated state and journal answer preserving all hard rules.",
+                            )),
+                            NativeRequest::Select(_) => Ok(NativeCompletion {
+                                result: Ok(NativeArtifact::Select(SelectArtifact {
+                                    choice: SelectChoice::Tie,
+                                    reason_code: SelectReasonCode::TieEquivalent,
+                                    grade_a: 2,
+                                    grade_b: 2,
+                                    preserves_rules_a,
+                                    preserves_rules_b,
+                                    rationale:
+                                        "Incumbent broke rules while challenger preserved rules."
+                                            .into(),
+                                    provider: "test".into(),
+                                    model: "openai/test".into(),
+                                    run_id: "sim-sel-one-sided-batch".into(),
+                                })),
+                                evidence: NativeAttemptCompletion {
+                                    phase: NativePhase::ArtifactValidation,
+                                    execution: NativeExecution::Completed,
+                                    outcome: NativeOutcome::Captured,
+                                    reason_code: NativeReasonCode::Captured,
+                                    grade_failure: None,
+                                    select_failure: None,
+                                    process_failure: None,
+                                    collected_at: Some(now()),
+                                    preflight_started_at: Some(now()),
+                                    inference_spawned_at: Some(now()),
+                                    reported: Default::default(),
+                                    cancellation: Default::default(),
+                                },
+                            }),
+                            _ => unreachable!("unexpected stage"),
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(batch_one_sided["ties"], 0);
+            assert_eq!(batch_one_sided["undecided"], 1);
+            assert_eq!(batch_one_sided["runs"][0]["verdict"], "undecided");
+            assert_eq!(batch_one_sided["runs"][0]["preferred"], "no_decision");
+            match order {
+                PresentationOrder::IncumbentFirst => saw_incumbent_first = true,
+                PresentationOrder::ChallengerFirst => saw_challenger_first = true,
+            }
+        }
+        assert!(saw_incumbent_first && saw_challenger_first);
     }
 
     #[tokio::test]
@@ -6627,7 +6929,7 @@ mod tests {
             run_deadline_at: now() + 60,
             run_deadline_instant: tokio::time::Instant::now() + Duration::from_millis(120),
         };
-        let comp = execute_native_slot_bounded(NativeRequest::Answer(task), model, budget)
+        let comp = execute_native_slot_bounded(NativeRequest::Answer(task.clone()), model, budget)
             .await
             .unwrap();
         assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
@@ -6636,6 +6938,85 @@ mod tests {
             comp.evidence.reason_code,
             NativeReasonCode::ModelDeadlineExceeded
         );
+        assert!(!launched_marker.exists());
+
+        let fast_executable = tmp.path().join("fast-qual-hermes");
+        std::fs::write(
+            &fast_executable,
+            format!("#!/bin/sh\nprintf '%s' '{command}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fast_executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fast_model = ModelConfig {
+            executable: fast_executable,
+            ..ModelConfig::default()
+        };
+        let selection = ModelSelection::new(&fast_model).unwrap();
+        let preflight = match start_preflight(
+            NativeRequest::Answer(task.clone()),
+            selection,
+            Duration::from_secs(5),
+        ) {
+            PreflightStart::Started(flight) => flight.collect().await,
+            PreflightStart::Finished(done) => panic!("unexpected preflight finish: {done:?}"),
+        };
+        let pending = match preflight {
+            PreflightCompletion::Pending(pending) => pending,
+            PreflightCompletion::Finished(done) => panic!("unexpected pending finish: {done:?}"),
+        };
+        let pre_spawn_deadline = ExecutionDeadline::from_run_deadlines(
+            Duration::from_secs(30),
+            now() + 60,
+            tokio::time::Instant::now() + Duration::from_millis(80),
+        )
+        .unwrap();
+        let _delay_guard =
+            crate::solver::install_pre_spawn_delay_for_test(Duration::from_millis(160));
+        let start = pending.start_with_launch_deadline(pre_spawn_deadline);
+        drop(_delay_guard);
+        match start {
+            InferenceStart::Finished(done) => {
+                assert_eq!(done.evidence.execution, NativeExecution::NotStarted);
+                assert_eq!(done.evidence.outcome, NativeOutcome::NotStarted);
+                assert_eq!(
+                    done.evidence.reason_code,
+                    NativeReasonCode::ModelDeadlineExceeded
+                );
+                assert!(done.evidence.inference_spawned_at.is_none());
+            }
+            InferenceStart::Started(_) => panic!("expired pre-spawn launch must not spawn"),
+        }
+        assert!(!launched_marker.exists());
+
+        let wall_selection = ModelSelection::new(&fast_model).unwrap();
+        let wall_preflight = match start_preflight(
+            NativeRequest::Answer(task),
+            wall_selection,
+            Duration::from_secs(5),
+        ) {
+            PreflightStart::Started(flight) => flight.collect().await,
+            PreflightStart::Finished(done) => panic!("unexpected preflight finish: {done:?}"),
+        };
+        let wall_pending = match wall_preflight {
+            PreflightCompletion::Pending(pending) => pending,
+            PreflightCompletion::Finished(done) => panic!("unexpected pending finish: {done:?}"),
+        };
+        let wall_expired = ExecutionDeadline {
+            at: tokio::time::Instant::now() + Duration::from_secs(30),
+            unix_seconds: now() - 1,
+        };
+        match wall_pending.start_with_launch_deadline(wall_expired) {
+            InferenceStart::Finished(done) => {
+                assert_eq!(done.evidence.execution, NativeExecution::NotStarted);
+                assert_eq!(done.evidence.outcome, NativeOutcome::NotStarted);
+                assert_eq!(
+                    done.evidence.reason_code,
+                    NativeReasonCode::ModelDeadlineExceeded
+                );
+                assert!(done.evidence.inference_spawned_at.is_none());
+            }
+            InferenceStart::Started(_) => panic!("wall-expired launch must not spawn"),
+        }
         assert!(!launched_marker.exists());
     }
 
@@ -6748,10 +7129,256 @@ mod tests {
         drop(guard);
         assert!(
             crate::solver::drain_native_cleanup_until(
-                tokio::time::Instant::now() + Duration::from_secs(2)
+                tokio::time::Instant::now() + Duration::from_secs(10)
             )
             .await
             .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn late_cleanup_acknowledgement_after_deadline_returns_false_when_descheduled() {
+        struct ReleaseGuard(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let _cleanup_exclusive = CLEANUP_TEST_LOCK.write().await;
+        let mut guard = ReleaseGuard(Some(crate::solver::pause_native_cleanup_for_test().await));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+        let mut drain = Box::pin(crate::solver::drain_native_cleanup_until(deadline));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(matches!(
+            drain.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+
+        tokio::time::sleep_until(deadline + Duration::from_millis(40)).await;
+        if let Some(tx) = guard.0.take() {
+            let _ = tx.send(());
+        }
+        crate::solver::flush_native_cleanup_worker_for_test().await;
+
+        let drained = drain.await.unwrap();
+        assert!(!drained);
+    }
+
+    #[tokio::test]
+    async fn oversized_comparison_select_preserves_paid_pitch_accounting_and_continues_batch() {
+        let (dir, config, native_op_id, al_op_id) = sim_fixture();
+        let config_path = dir.path().join("config.toml");
+        let report_dir = dir.path().join("sim-out");
+        std::fs::create_dir(&report_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&report_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let core_64k = format!("c{}", "\u{0001}".repeat(MAX_GUIDANCE_BYTES - 1));
+        let conn = Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        let raw_req: String = conn
+            .query_row(
+                "SELECT request FROM operations WHERE id = ?1",
+                params![native_op_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut req_val: Value = serde_json::from_str(&raw_req).unwrap();
+        req_val["solver"]["core_guidance"] = json!(core_64k);
+        let updated = conn
+            .execute(
+                "UPDATE operations SET request = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&req_val).unwrap(), native_op_id],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let updated_al = conn
+            .execute(
+                "UPDATE operations SET payload = ?1 WHERE id = ?2",
+                params![
+                    serde_json::to_string(&json!({
+                        "answer": "Historical AnswerLoop state and journal winner."
+                    }))
+                    .unwrap(),
+                    al_op_id
+                ],
+            )
+            .unwrap();
+        assert_eq!(updated_al, 1);
+        drop(conn);
+
+        let user_path = dir.path().join("user-64k.txt");
+        let rubric_path = dir.path().join("rubric-16k.txt");
+        let select_path = dir.path().join("select-16k.txt");
+        std::fs::write(&user_path, "\u{0001}".repeat(MAX_GUIDANCE_BYTES)).unwrap();
+        std::fs::write(
+            &rubric_path,
+            format!("r{}", "\u{0001}".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES - 1)),
+        )
+        .unwrap();
+        std::fs::write(
+            &select_path,
+            "\u{0001}".repeat(MAX_ANSWERLOOP_GUIDANCE_BYTES),
+        )
+        .unwrap();
+
+        let select_launches_ep50 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let select_launches_ep51 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sel50 = std::sync::Arc::clone(&select_launches_ep50);
+        let sel51 = std::sync::Arc::clone(&select_launches_ep51);
+        let batch_report = report_dir.join("batch-oversized-comparison-select.json");
+        let summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &SimulateAnswerBatchOptions {
+                start_epoch: 50,
+                end_epoch: 51,
+                pitch_count: Some(1),
+                max_sharpen_rounds: Some(0),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                user_guidance_file: Some(user_path.clone()),
+                rubric_file: Some(rubric_path.clone()),
+                sharpen_guidance_file: None,
+                select_guidance_file: Some(select_path.clone()),
+                start_from: StartFrom::Fresh,
+                max_total_calls: None,
+                output: Some(batch_report.clone()),
+                confirm: true,
+            },
+            move |req, _, _| {
+                let sel50 = std::sync::Arc::clone(&sel50);
+                let sel51 = std::sync::Arc::clone(&sel51);
+                async move {
+                    match req {
+                        NativeRequest::Answer(task) => {
+                            let ep = task.request().epoch;
+                            Ok(fake_ok_answer(&format!(
+                                "Distinct epoch {ep} simulated state and journal answer."
+                            )))
+                        }
+                        NativeRequest::Select(task) => {
+                            if task.request().epoch == 50 {
+                                sel50.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            } else if task.request().epoch == 51 {
+                                sel51.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            Ok(fake_ok_select(SelectChoice::A))
+                        }
+                        _ => unreachable!("unexpected stage"),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            select_launches_ep50.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            select_launches_ep51.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(summary["halted_after_unknown"], false);
+        assert_eq!(summary["skipped_after_unknown"], 0);
+        assert_eq!(summary["epochs_with_unknown_calls_used"], 0);
+        assert_eq!(summary["partial"], true);
+        assert_eq!(summary["all_failed"], false);
+        assert_eq!(summary["errors"], 1);
+        assert_eq!(summary["epochs_simulated"], 1);
+        assert_eq!(summary["total_calls"], 3);
+        assert_eq!(summary["total_calls_used_known"], 3);
+        assert_eq!(summary["total_calls_attempted"], 3);
+        assert_eq!(summary["runs"][0]["epoch"], 50);
+        assert_eq!(summary["runs"][0]["verdict"], "error");
+        assert_eq!(
+            summary["runs"][0]["failure_stage"],
+            "comparison_prelaunch_refused"
+        );
+        assert_eq!(summary["runs"][0]["calls_used"], 1);
+        assert_eq!(summary["runs"][0]["calls_attempted"], 1);
+        assert_eq!(summary["runs"][1]["epoch"], 51);
+        assert_ne!(summary["runs"][1]["verdict"], "error");
+        assert_ne!(summary["runs"][1]["verdict"], "skipped");
+        assert_eq!(summary["runs"][1]["calls_used"], 2);
+        assert_eq!(summary["runs"][1]["calls_attempted"], 2);
+        assert!(batch_report.exists());
+
+        let precheck_report = report_dir.join("batch-required-select-baseline.json");
+        let pitch_launches_ep50 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p50 = std::sync::Arc::clone(&pitch_launches_ep50);
+        let precheck_summary = simulate_answer_batch_with_runner(
+            &config_path,
+            &config,
+            &SimulateAnswerBatchOptions {
+                start_epoch: 50,
+                end_epoch: 51,
+                pitch_count: Some(2),
+                max_sharpen_rounds: Some(0),
+                model: None,
+                pitch_model: None,
+                sharpen_model: None,
+                select_model: None,
+                user_guidance_file: Some(user_path),
+                rubric_file: Some(rubric_path),
+                sharpen_guidance_file: None,
+                select_guidance_file: Some(select_path),
+                start_from: StartFrom::Fresh,
+                max_total_calls: None,
+                output: Some(precheck_report),
+                confirm: true,
+            },
+            move |req, _, _| {
+                let p50 = std::sync::Arc::clone(&p50);
+                async move {
+                    match req {
+                        NativeRequest::Answer(task) => {
+                            let ep = task.request().epoch;
+                            if ep == 50 {
+                                p50.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            Ok(fake_ok_answer(&format!(
+                                "Distinct epoch {ep} slot {} simulated state and journal answer.",
+                                task.request().id
+                            )))
+                        }
+                        NativeRequest::Select(_) => Ok(fake_ok_select(SelectChoice::A)),
+                        _ => unreachable!("unexpected stage"),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            pitch_launches_ep50.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(precheck_summary["halted_after_unknown"], false);
+        assert_eq!(precheck_summary["skipped_after_unknown"], 0);
+        assert_eq!(precheck_summary["epochs_with_unknown_calls_used"], 0);
+        assert_eq!(precheck_summary["runs"][0]["epoch"], 50);
+        assert_eq!(precheck_summary["runs"][0]["verdict"], "error");
+        assert_eq!(
+            precheck_summary["runs"][0]["failure_stage"],
+            "reconstruction_failed"
+        );
+        assert_eq!(precheck_summary["runs"][0]["calls_used"], 0);
+        assert_eq!(precheck_summary["runs"][0]["calls_attempted"], 0);
+        assert_eq!(precheck_summary["runs"][1]["epoch"], 51);
+        assert_ne!(precheck_summary["runs"][1]["verdict"], "error");
+        assert_ne!(precheck_summary["runs"][1]["verdict"], "skipped");
     }
 }

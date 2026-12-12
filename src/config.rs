@@ -21,6 +21,52 @@ pub(crate) fn default_hermes_api_url() -> String {
 
 pub(crate) const MAX_GUIDANCE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_ANSWERLOOP_GUIDANCE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_ANSWERLOOP_ESCAPED_GUIDANCE_BYTES: usize = 512 * 1024;
+
+pub(crate) fn compose_answer_loop_guidance(
+    rubric_configured: bool,
+    rubric: Arc<str>,
+    sharpen: &str,
+    select: &str,
+) -> (Arc<str>, Arc<str>, Arc<str>) {
+    let rubric = if rubric_configured {
+        rubric
+    } else {
+        Arc::from(crate::answerloop::BUNDLED_RUBRIC)
+    };
+    let sharpen_guidance: Arc<str> = crate::answerloop::layer_stage_guidance(
+        crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
+        sharpen,
+    )
+    .into();
+    let select_guidance: Arc<str> =
+        crate::answerloop::layer_stage_guidance(crate::answerloop::BUNDLED_SELECT_GUIDANCE, select)
+            .into();
+    (rubric, sharpen_guidance, select_guidance)
+}
+
+pub(crate) fn validate_answer_loop_escaped_budget(
+    core: &str,
+    user: &str,
+    rubric_configured: bool,
+    rubric: Arc<str>,
+    sharpen: &str,
+    select: &str,
+) -> Result<()> {
+    let (eff_rubric, eff_sharpen, eff_select) =
+        compose_answer_loop_guidance(rubric_configured, rubric, sharpen, select);
+    let escaped_len = serde_json::to_vec(&(core, user, &*eff_rubric, &*eff_sharpen, &*eff_select))
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if escaped_len > MAX_ANSWERLOOP_ESCAPED_GUIDANCE_BYTES {
+        return Err(ConfigDiagnostic::new(
+            "invalid_config",
+            "Combined JSON-escaped AnswerLoop guidance layers exceed prompt budget.",
+        )
+        .into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuidanceRoleSpec {
@@ -2036,23 +2082,17 @@ impl Config {
                 )
             );
         }
-        if let Some(eff) = self.effective_answer_loop() {
-            let escaped_len = serde_json::to_vec(&(
-                &*self.capabilities.answer.model.core_guidance,
-                &*self.capabilities.answer.model.guidance,
-                &*eff.rubric,
-                &*eff.sharpen_guidance,
-                &*eff.select_guidance,
-            ))
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX);
-            if escaped_len > 512 * 1024 {
-                return Err(ConfigDiagnostic::new(
-                    "invalid_config",
-                    "Combined JSON-escaped AnswerLoop guidance layers exceed prompt budget.",
-                )
-                .into());
-            }
+        if let Some(loop_cfg) = &self.capabilities.answer.preparation.answer_loop
+            && loop_cfg.is_effective()
+        {
+            validate_answer_loop_escaped_budget(
+                &self.capabilities.answer.model.core_guidance,
+                &self.capabilities.answer.model.guidance,
+                loop_cfg.rubric_file.is_some(),
+                Arc::clone(&loop_cfg.rubric),
+                &loop_cfg.sharpen_guidance,
+                &loop_cfg.select_guidance,
+            )?;
         }
         Ok(())
     }
@@ -2111,21 +2151,12 @@ impl Config {
             .select_model
             .as_ref()
             .map_or_else(|| base_model.clone(), |s| s.to_model_config(base_model));
-        let rubric = if loop_cfg.rubric_file.is_some() {
-            Arc::clone(&loop_cfg.rubric)
-        } else {
-            Arc::from(crate::answerloop::BUNDLED_RUBRIC)
-        };
-        let sharpen_guidance: Arc<str> = crate::answerloop::layer_stage_guidance(
-            crate::answerloop::BUNDLED_SHARPEN_GUIDANCE,
+        let (rubric, sharpen_guidance, select_guidance) = compose_answer_loop_guidance(
+            loop_cfg.rubric_file.is_some(),
+            Arc::clone(&loop_cfg.rubric),
             &loop_cfg.sharpen_guidance,
-        )
-        .into();
-        let select_guidance: Arc<str> = crate::answerloop::layer_stage_guidance(
-            crate::answerloop::BUNDLED_SELECT_GUIDANCE,
             &loop_cfg.select_guidance,
-        )
-        .into();
+        );
         Some(EffectiveAnswerLoop {
             pitch_count: loop_cfg.pitch_count,
             max_sharpen_rounds: loop_cfg.max_sharpen_rounds,

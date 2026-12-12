@@ -2365,13 +2365,48 @@ fn parse_words(value: &Value) -> Result<Vec<String>> {
     }
     Ok(words)
 }
+pub(crate) struct AssignmentPagination {
+    pub(crate) has_more: Option<bool>,
+    pub(crate) end_of_inventory: bool,
+}
+fn has_continuation_marker(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+fn contradicts_end_of_inventory(body: &Value) -> bool {
+    for flag in ["truncated", "incomplete", "partial"] {
+        if let Some(value) = body.get(flag)
+            && value != &Value::Bool(false)
+        {
+            return true;
+        }
+    }
+    for marker in ["next_cursor", "cursor", "next_offset"] {
+        if let Some(value) = body.get(marker)
+            && has_continuation_marker(value)
+        {
+            return true;
+        }
+    }
+    false
+}
+pub(crate) fn assignment_pagination(response: &Response) -> Result<AssignmentPagination> {
+    let _ = assignment_rows(response)?;
+    let has_more = response.body.get("has_more").and_then(Value::as_bool);
+    let end_of_inventory = has_more == Some(false) && !contradicts_end_of_inventory(&response.body);
+    Ok(AssignmentPagination {
+        has_more,
+        end_of_inventory,
+    })
+}
 fn assignment_rows(response: &Response) -> Result<&Vec<Value>> {
     ensure!(
         response.status == 200 && !failed(&response.body),
         "assignment request unsuccessful"
     );
-    // A page is usable work, not a claim of complete inventory. Disappearance is
-    // never evidence that a previously dispatched grade succeeded.
     ensure!(
         response.body.get("has_more").is_none_or(Value::is_boolean),
         "invalid assignment pagination flag"
