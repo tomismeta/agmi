@@ -86,7 +86,7 @@ fn lp(digest: &mut Sha256, bytes: &[u8]) {
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::fs_util::sha256_hex(bytes)
 }
 
 /// Length-prefixed canonical proof binding root `answerloop_run`, winner slot,
@@ -247,10 +247,7 @@ struct ActiveSelectCheck<'a> {
     recorded_reason: Option<&'a str>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_expected_slot_directive(
-    plan: &FrozenPlan,
-    preceding: &[ObservedSlot],
+struct ExpectedSlotDirective {
     slot_index: u32,
     stage: Stage,
     round: u32,
@@ -258,7 +255,22 @@ fn verify_expected_slot_directive(
     incumbent_slot_id: Option<i64>,
     challenger_slot_id: Option<i64>,
     presentation_order: Option<PresentationOrder>,
+}
+
+fn verify_expected_slot_directive(
+    plan: &FrozenPlan,
+    preceding: &[ObservedSlot],
+    slot: ExpectedSlotDirective,
 ) -> Result<()> {
+    let ExpectedSlotDirective {
+        slot_index,
+        stage,
+        round,
+        parent_slot_id,
+        incumbent_slot_id,
+        challenger_slot_id,
+        presentation_order,
+    } = slot;
     match crate::answerloop::next_directive(plan, preceding, u64::MAX, i64::MIN) {
         crate::answerloop::LoopDirective::RunPitch {
             slot_index: expected_slot_index,
@@ -765,21 +777,31 @@ impl Store {
     ) -> Result<Option<(Operation, OperationBinding)>> {
         let horizon = std::time::Instant::now() + std::time::Duration::from_secs(3600);
         self.begin_answerloop_preparation_with_deadlines(
-            config, account, lane_guard, stamp, draft, horizon, horizon,
+            LaneAdmissionContext {
+                config,
+                account,
+                lane_guard,
+                stamp,
+            },
+            draft,
+            horizon,
+            horizon,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_answerloop_preparation_with_deadlines(
         &mut self,
-        config: &Config,
-        account: &AccountAdmissionGuard,
-        lane_guard: &LaneAdmissionGuard,
-        stamp: &AdmissionStampSnapshot,
+        admission: LaneAdmissionContext<'_>,
         draft: AnswerLoopRunDraft<'_>,
         permit_admit_before: std::time::Instant,
         observation_admit_before: std::time::Instant,
     ) -> Result<Option<(Operation, OperationBinding)>> {
+        let LaneAdmissionContext {
+            config,
+            account,
+            lane_guard,
+            stamp,
+        } = admission;
         self.continuity()?;
         ensure!(
             lane_guard.lane_id() == LaneId::Answer,
@@ -993,13 +1015,15 @@ impl Store {
         verify_expected_slot_directive(
             &plan,
             &prior_slots,
-            reservation.slot_index,
-            reservation.stage,
-            reservation.round,
-            reservation.parent_slot_id,
-            reservation.incumbent_slot_id,
-            reservation.challenger_slot_id,
-            reservation.presentation_order,
+            ExpectedSlotDirective {
+                slot_index: reservation.slot_index,
+                stage: reservation.stage,
+                round: reservation.round,
+                parent_slot_id: reservation.parent_slot_id,
+                incumbent_slot_id: reservation.incumbent_slot_id,
+                challenger_slot_id: reservation.challenger_slot_id,
+                presentation_order: reservation.presentation_order,
+            },
         )?;
         tx.execute(
             "INSERT INTO answerloop_slot(
@@ -1099,17 +1123,19 @@ impl Store {
     /// Guard-held launch admission mirroring `Store::admit_model_launch`.
     /// Callers MUST keep `account` and `lane_guard` held across this commit AND
     /// synchronous child process spawn.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_answerloop_slot_launch(
         &mut self,
-        config: &Config,
-        account: &AccountAdmissionGuard,
-        lane_guard: &LaneAdmissionGuard,
-        stamp: &AdmissionStampSnapshot,
+        admission: LaneAdmissionContext<'_>,
         binding: &OperationBinding,
         slot_id: i64,
         slot_deadline_at: i64,
     ) -> Result<bool> {
+        let LaneAdmissionContext {
+            config,
+            account,
+            lane_guard,
+            stamp,
+        } = admission;
         self.continuity()?;
         ensure!(
             lane_guard.lane_id() == LaneId::Answer && binding.lane_id == LaneId::Answer,
@@ -2079,13 +2105,15 @@ impl Store {
                 verify_expected_slot_directive(
                     plan,
                     &out,
-                    slot_index,
-                    stage,
-                    round,
-                    parent_slot_id,
-                    incumbent_slot_id,
-                    challenger_slot_id,
-                    parsed_order,
+                    ExpectedSlotDirective {
+                        slot_index,
+                        stage,
+                        round,
+                        parent_slot_id,
+                        incumbent_slot_id,
+                        challenger_slot_id,
+                        presentation_order: parsed_order,
+                    },
                 )?;
             }
             let (mut incumbent_disqualified, mut challenger_disqualified) =

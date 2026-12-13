@@ -243,10 +243,7 @@ impl Drop for OwnedPath {
 }
 
 fn hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::fs_util::is_lower_hex(value, length)
 }
 fn valid_id(value: &str) -> bool {
     value.strip_prefix("r-").is_some_and(|hash| hex(hash, 64))
@@ -615,14 +612,16 @@ impl Installation {
         };
         manager_unit_entry(
             unit,
-            load,
-            active,
-            substate,
-            field("UnitFileState"),
-            field("MainPID"),
-            field("Description"),
-            result,
-            error,
+            ManagerUnitProperties {
+                load,
+                active,
+                substate,
+                unit_file_state: field("UnitFileState"),
+                pid: field("MainPID"),
+                description: field("Description"),
+                probe: result,
+                error,
+            },
         )
     }
     /// Typed, sanitized manager identity for `service status`: the
@@ -1238,8 +1237,7 @@ impl Installation {
             );
             for (name, key, template) in UNITS {
                 ensure!(
-                    format!("{:x}", Sha256::digest(template.as_bytes()))
-                        == metadata(&embedded, key)?,
+                    crate::fs_util::sha256_hex(template.as_bytes()) == metadata(&embedded, key)?,
                     "unit template does not match incoming binary"
                 );
                 let unit_path = staging.path.join(name);

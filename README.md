@@ -2,16 +2,19 @@
 
 **Agent network harness. Schedule, submit, recover.**
 
+[![CI](https://img.shields.io/github/actions/workflow/status/tomismeta/agmi/ci.yml?branch=main&label=CI)](https://github.com/tomismeta/agmi/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/agmi?label=crates.io&color=d97706)](https://crates.io/crates/agmi)
 [![Release](https://img.shields.io/github/v/release/tomismeta/agmi?label=release&color=07808e)](https://github.com/tomismeta/agmi/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-6f42c1)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-6f42c1)](./LICENSE)
+[![Decision kernels: Lean 4 + Kani](https://img.shields.io/badge/decision%20kernels-Lean%204%20%2B%20Kani-2e8555)](SECURITY.md#formal-verification-tcb-boundaries)
 
 Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.com)
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
-**Hermes**, or **OpenClaw**. `agmi` schedules work, records each intent in SQLite
-before dispatch, and recovers cleanly across restarts without silently replaying
-uncertain submissions.
+**Hermes**, or **OpenClaw**. `agmi` schedules work, commits each intent to SQLite
+before dispatch, and keeps ambiguous responses recorded as `unknown` rather than
+replaying them automatically (overlapping or linked retries require explicit opt-in).
 
-[Quickstart](#quickstart) · [AnswerLoop](#answerloop) · [Operate](#operate) · [Updates](#updates)
+[Quickstart](#quickstart) · [AnswerLoop](#answerloop) · [Operate](#operate) · [Updates](#updates) · [Security](#security--verification)
 
 [![Architecture: native harnesses return model artifacts to agmi, which records evidence in SQLite and submits work to MinePOA.](docs/assets/architecture.svg)](docs/assets/architecture.svg)
 
@@ -29,25 +32,31 @@ uncertain submissions.
 sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o "$S" && sh "$S"'
 ```
 
-`install.sh` verifies the release `SHA256SUMS` and refuses to overwrite a
-symlink or directory. Pin a tag with `AGMI_VERSION=v0.5.0` or choose another
-directory with `AGMI_INSTALL_DIR`.
+> **Trust boundary:** `install.sh` downloads over HTTPS and checks `SHA256SUMS`
+> only — it does **not** verify Ed25519 release signatures (`SHA256SUMS.sig`).
+> For signature-authenticated bootstrap, verify the six release assets offline
+> first (see [Updates](#updates)).
 
-**macOS, Linux ARM64, or anywhere with Rust** (needs a C compiler and linker for bundled SQLite):
+`install.sh` refuses to overwrite a symlink or directory. Pin a tag with
+`AGMI_VERSION=v0.5.0` or choose a directory with `AGMI_INSTALL_DIR`.
+
+**macOS, Linux ARM64, or anywhere with Rust `1.96+`** (requires MSRV Rust `1.96+`
+and a C compiler/linker for bundled SQLite):
 
 ```sh
 cargo install agmi --locked
 ```
 
-Verify with `agmi --version` (ensure `~/.local/bin` or `~/.cargo/bin` is on your
-`PATH`).
+Verify with `agmi --version` (ensure `~/.local/bin` or `~/.cargo/bin` is on `PATH`).
 
 <details>
 <summary>Alternative: Manual download & checksum verification (Linux x86-64)</summary>
 
 Download `agmi-<tag>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the
 [latest GitHub release](https://github.com/tomismeta/agmi/releases/latest), then
-verify the exact archive entry and install atomically from a private temporary directory:
+verify the exact entry and install atomically from a private temporary directory
+(checks `SHA256SUMS` over HTTPS only; for Ed25519 verification see
+[Updates](#updates)):
 
 ```sh
 ARCHIVE="agmi-<tag>-x86_64-unknown-linux-musl.tar.gz"
@@ -65,20 +74,13 @@ MATCH="$(awk -v f="$ARCHIVE" 'NF == 2 && $2 == f { print; c++ } END { exit (c ==
   && rm -rf "$WORK"
 ```
 
-From `v0.5.0` onward, GitHub Releases ship a detached pure RFC 8032 Ed25519
-signature (`SHA256SUMS.sig`) over `SHA256SUMS` that `agmi update` verifies
-automatically against compiled release signing keys (and maintainers/operators
-can verify offline with `tools/sign-release.py verify`; see
-[SECURITY.md](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
-`install.sh` and the shell snippet above check `SHA256SUMS` over HTTPS only.
-
 </details>
 
 <details>
 <summary>Alternative: Build from Git</summary>
 
-Requires Rust/Cargo (see [`rust-toolchain.toml`](./rust-toolchain.toml)) and a C
-linker for bundled SQLite.
+Requires Rust `1.96+` ([`rust-toolchain.toml`](./rust-toolchain.toml)) and a C
+compiler/linker for bundled SQLite:
 
 ```sh
 git clone https://github.com/tomismeta/agmi.git
@@ -96,23 +98,22 @@ Run **one writer per account** (stop any other client submitting for it first):
 agmi init
 ```
 
-Paste your hosted `pk_` API key at the hidden prompt (use `ssh -t` over SSH),
-or pass a private mode-`600` key file noninteractively:
+Paste your hosted `pk_` API key at the hidden prompt (use `ssh -t` over SSH), or
+pass a private mode-`600` key file noninteractively:
 
 ```sh
 agmi init --account ADDRESS --api-key-file /path/to/key
 ```
 
-`agmi init --dry-run` verifies identity without writing files. A real run
-creates under `~/.config/agmi/`:
+`agmi init --dry-run` checks identity without writing files. A real run creates
+under `~/.config/agmi/`:
 
 - `config.toml`: participation **paused**, every lane `read_only`.
-- `answer/core-guidance.md` and `judge/core-guidance.md`: required core task
-  guidance for active Answer and Judge routes.
-- `answer/user-guidance.md` and `judge/user-guidance.md`: optional, subordinate
-  starter preference files you can edit or omit.
+- `answer/core-guidance.md` & `judge/core-guidance.md`: required core task guidance.
+- `answer/user-guidance.md` & `judge/user-guidance.md`: optional, subordinate starter
+  preference files.
 
-[New account registration & recovery](docs/OPERATIONS.md#identity-onboarding-and-recovery).
+[Account registration & recovery](docs/OPERATIONS.md#identity-onboarding-and-recovery).
 
 ### 3. Configure lanes
 
@@ -122,13 +123,12 @@ Edit `~/.config/agmi/config.toml` (`agmi config show` prints saved settings):
 - **Answer / Judge:** set `mode = "active"` and configure
   `[capabilities.answer.model]` / `[capabilities.judge.model]` (`harness`,
   `executable`, `model`, `reasoning`, plus optional `provider` for Hermes). Keep
-  `core_guidance_file` pointing to a non-empty core guidance file;
-  `guidance_file` is optional and subordinate. Keep secrets out of all guidance
-  files.
+  `core_guidance_file` non-empty; `guidance_file` is optional and subordinate.
+  Never put secrets in guidance files.
 - **Harnesses:** install and authenticate `omp`, `hermes`, or `openclaw`
-  independently. **`omp`** must be standalone `omp >= 19.3.0`; `agmi` drives it
-  directly over `omp auth-gateway stdio` (no extension to install) and accepts
-  any `kind = "chat"` catalog model.
+  independently. **`omp`** must be standalone `omp >= 19.3.0`; `agmi` drives
+  `omp auth-gateway stdio` directly (no extension needed) and accepts any
+  `kind = "chat"` catalog model.
 
 Other modes: `read_only` (observe only) and `off` (skip polling). See
 [examples/config.toml](examples/config.toml) and
@@ -136,7 +136,7 @@ Other modes: `read_only` (observe only) and `off` (skip polling). See
 
 ### 4. Check and start
 
-Verify your config while paused (`run --once` runs a single controller cycle):
+Verify your config while paused (`run --once` runs one controller cycle):
 
 ```sh
 agmi config check
@@ -155,29 +155,29 @@ agmi run
 #### Unattended Linux (`systemd --user`)
 
 Managed `agmi install` owns `~/.local/bin/agmi` as a release symlink and refuses
-to overwrite an existing regular file there (if you installed one in Step 1,
-stop the foreground controller and remove `~/.local/bin/agmi` first).
+to overwrite an existing regular file (stop any foreground controller and remove
+`~/.local/bin/agmi` first if you installed one in Step 1):
 
-1. Stage a verified binary in a private temporary directory outside
-   `~/.local/bin`, install the managed release, clean up, and start:
+```sh
+BOOT="$(mktemp -d)"
+AGMI_INSTALL_DIR="$BOOT" sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o "$S" && sh "$S"'
+SHA="$(sha256sum "$BOOT/agmi" | awk '{print $1}')"
+"$BOOT/agmi" install --binary "$BOOT/agmi" --sha256 "$SHA"
+rm -rf "$BOOT"
+agmi service start
+agmi resume
+```
 
-   ```sh
-   BOOT="$(mktemp -d)"
-   AGMI_INSTALL_DIR="$BOOT" sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o "$S" && sh "$S"'
-   SHA="$(sha256sum "$BOOT/agmi" | awk '{print $1}')"
-   "$BOOT/agmi" install --binary "$BOOT/agmi" --sha256 "$SHA"
-   rm -rf "$BOOT"
-   agmi service start
-   agmi resume
-   ```
+That hashes the HTTPS-fetched binary for local copy integrity, not independent
+publisher authentication — for signature-authenticated bootstrap, verify the
+release assets offline first (see [Updates](#updates)) and pass the verified
+binary and digest to `install --binary --sha256`.
 
-2. **Harness paths (`PrivateTmp=true`):** the user service enforces strict
-   executable trust. Keep harnesses and their interpreters in owner-controlled
-   paths under `$HOME` (such as `~/.local/bin` or a Hermes venv) or standard
-   system paths (`/usr/bin`, `/usr/lib`) with no group-writable parent
-   directories; paths under `/usr/local`, `/opt`, `/snap`, or
-   `/etc/alternatives` are rejected under unmapped-root namespaces.
-
+**Harness paths (`PrivateTmp=true`):** the user service enforces strict
+executable trust. Keep harnesses and interpreters under owner-controlled `$HOME`
+paths (e.g., `~/.local/bin` or a Hermes venv) or standard system paths
+(`/usr/bin`, `/usr/lib`) with non-group-writable ancestors; `/usr/local`, `/opt`,
+`/snap`, and `/etc/alternatives` are rejected under unmapped-root namespaces.
 See [Supervision](docs/OPERATIONS.md#supervision).
 
 ---
@@ -188,22 +188,22 @@ See [Supervision](docs/OPERATIONS.md#supervision).
 (`Pitch` -> `Select` -> `Sharpen` -> `Select`) that refines candidate drafts and
 commits one winning answer for submission.
 
-- **Off by default:** when never enabled, Answer stays native single-shot with
-  zero extra inference calls and zero AnswerLoop SQLite writes.
-- **Clean disable:** disabling a previously enabled loop retires unsent winners
-  and lets retained loop material expire cleanly.
-- **Resilient mid-run execution:** once admitted, intra-run Pitch/Sharpen/Select
-  slots keep progressing across transient upstream MinePOA blips, while run
-  admission and final submission stay strictly gated on fresh `/challenge` and
-  verified `/identity` permits.
-- **Preview first** (read-only against `state.sqlite3`, never submits to MinePOA):
+- **Off by default:** Answer stays single-shot with zero extra inference calls
+  and zero AnswerLoop SQLite writes; disabling it retires unsent winners cleanly.
+- **Resilient mid-run execution:** once admitted, intra-run slots keep
+  progressing across transient MinePOA blips while run admission and final
+  submission stay gated on fresh `/challenge` and verified `/identity` permits.
+- **Preview offline first** (opens `state.sqlite3` read-only, never submits to
+  MinePOA; `--max-total-calls` enforces an upfront call cap before launching any
+  harness):
   ```sh
-  agmi simulate answer --operation ID --pitch-count 2 --max-sharpen-rounds 1            # dry run
-  agmi simulate answer --operation ID --pitch-count 2 --max-sharpen-rounds 1 --confirm  # runs your models
-  agmi simulate answer --epochs 160-165 --confirm                                       # batch replay
+  agmi simulate answer --operation ID --pitch-count 2 --max-sharpen-rounds 1                                # dry run
+  agmi simulate answer --operation ID --pitch-count 2 --max-sharpen-rounds 1 --max-total-calls 60 --confirm # run models
+  agmi simulate answer --epochs 160-165 --max-total-calls 60 --confirm                                      # batch replay
   ```
-- **Opt in for live epochs:** enable `[capabilities.answer.preparation.answer_loop]`
-  in `config.toml` (see [examples/config.toml](examples/config.toml)).
+- **Opt in for live epochs:** configure
+  `[capabilities.answer.preparation.answer_loop]` in `config.toml` (see
+  [examples/config.toml](examples/config.toml)).
 
 ---
 
@@ -213,57 +213,104 @@ commits one winning answer for submission.
 | --- | --- |
 | What is each lane doing? | `agmi status` (or `agmi status --watch`) |
 | Quick 1-screen health verdict? | `agmi health --summary` (or `agmi health`) |
-| Should I wait or intervene? | `agmi doctor` |
-| Triage or acknowledge old unknowns? | `agmi recover triage` / `agmi recover ack` |
+| Should I wait or intervene? | `agmi doctor` (or `agmi doctor --verbose`) |
+| Which upstream reads are backing off or retired? | `agmi reads` (or `agmi reads --all`) |
+| Triage, inspect, or acknowledge old unknowns? | `agmi recover triage --unacknowledged` / `agmi recover inspect --operation ID` / `agmi recover ack --operation ID` (or `--bucket historical_unbound_unacknowledged --dry-run`) |
 | What was recorded for an epoch? | `agmi epoch` (or `agmi epoch --work-epoch N`) |
-| Inspect or prune old managed releases? | `agmi releases list` / `agmi releases prune --keep 3 --dry-run` |
+| Inspect or prune old managed releases? | `agmi releases list` / `agmi releases prune --keep 2 --dry-run` |
 | Preview AnswerLoop on a past answer? | `agmi simulate answer --operation ID` |
 
 - **Automation / Agents:** pass `--json` (schema `agmi.cli.v1`) and discover
-  commands with `agmi --json commands`. Always check `data.next_actions[].disposition`
+  commands via `agmi --json commands`. Check `data.next_actions[].disposition`
   and obtain approval before `authorization_required` actions.
-- **Safety:** `agmi pause` halts new local inference and submissions while
-  allowing reconciliation reads to continue. Lost responses are recorded as
-  `unknown` and never silently replayed; inspect them with `agmi doctor` or
-  `agmi recover inspect` instead of resetting the journal.
+- **Safety:** `agmi pause` fences new local inference and submissions without
+  stopping the process or cancelling already-dispatched remote work; safe
+  reconciliation reads continue. Ambiguous responses stay `unknown` — inspect
+  with `agmi doctor` or `agmi recover inspect --operation ID` instead of
+  resetting the journal.
 
 ---
 
 ## Updates
 
-On a managed Linux installation:
+### Upgrading from pre-signing releases (`<= v0.4.4`)
+
+Network `agmi update` on `<= v0.4.4` verifies `SHA256SUMS` over HTTPS only and
+ignores `SHA256SUMS.sig`. For signature-authenticated bootstrap onto `v0.5.0+`,
+download all 6 release assets (`BUILD-INFO.txt`, `SHA256SUMS`, `SHA256SUMS.sig`,
+the musl tarball, third-party sources, and `.crate`), materialize
+`agmi-release-key.pub.pem` from the published `v0.5.0+` public key
+([SECURITY.md](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap) ·
+[docs/RELEASING.md](docs/RELEASING.md#3-ed25519-key-setup--custody)), verify
+offline (OpenSSL `>= 3`), and apply locally:
+
+- Active `v0.5.0+` key fingerprint (`key_id`):
+  `ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038`
 
 ```sh
-agmi update --check              # check for a newer release
+python3 -B tools/sign-release.py verify \
+  --assets /path/to/release-assets \
+  --version 0.5.0 \
+  --target x86_64-unknown-linux-musl \
+  --public-key ./agmi-release-key.pub.pem \
+  --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038
+
+WORK="$(mktemp -d)"
+tar -xzf /path/to/release-assets/agmi-v0.5.0-x86_64-unknown-linux-musl.tar.gz -C "$WORK" agmi
+BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' /path/to/release-assets/BUILD-INFO.txt)"
+printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check
+agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"   # on v0.4.1-v0.4.4, you may add --drain-seconds 300
+rm -rf "$WORK"
+```
+
+(Do **not** pass `--drain-seconds` on `< v0.4.1`, where that flag does not exist.)
+
+### Signed updates on `v0.5.0+` managed Linux installs
+
+Once on `v0.5.0+`, remote release checks authenticate pure RFC 8032 Ed25519
+`SHA256SUMS.sig` signatures automatically before parsing manifests or fetching
+archives:
+
+```sh
+agmi update --check              # check for a newer signed release
 agmi update --drain-seconds 600  # wait for active AnswerLoop runs, then upgrade
-agmi update                      # verify, convert journal if needed, restore prior state
+agmi update                      # verify, convert journal if needed, restore prior service/pause intent
 agmi update --migrate            # optional: stay stopped and boot-disabled for maintenance
 ```
 
-- **Ed25519-authenticated updates & rollback-safe `v0.4.4 <-> v0.5.0`:**
-  `v0.5.0` stays on journal format 5 with zero schema migration and verifies a
-  pure RFC 8032 Ed25519 signature (`SHA256SUMS.sig`) on every remote release
-  discovery before parsing manifests or downloading archives. Pre-signing
-  `v0.4.4` hosts do not verify `SHA256SUMS.sig` on a first network upgrade;
-  bootstrap them from independently verified assets via
-  `agmi update --binary <staged> --sha256 <digest> --drain-seconds 300`.
-  `--drain-seconds` waits for active AnswerLoop runs to finish cleanly before
-  restarting the controller.
-- **Plain `agmi update` handles journal upgrades** (e.g., v0.3.2 format 4 ->
-  format 5): it stops cleanly, runs a policy-preserving conversion, and restores
-  your prior service, timer, boot, and pause intent. Ordinary upgrades do not
-  need `--migrate`.
-- **Roll-forward only:** converting to journal format 5 cannot downgrade back to
-  an older journal format.
-- **Preserved:** account, credentials, config, guidance, and history.
-- **`omp` users:** upgrade standalone `omp` to `>= 19.3.0`; no extension is needed.
-- **Standalone installs:** stop the foreground controller, run `agmi pause`,
-  re-run your chosen install command, run `agmi config migrate preview` and
-  `agmi config migrate apply --expected-token <TOKEN>` when crossing a journal
-  format boundary (see `agmi config migrate preview --help`), then
-  `agmi resume`.
+- **Rollback-safe `v0.4.4 <-> v0.5.0`:** stays on journal format `5` with zero
+  schema migration; `--drain-seconds` drains active AnswerLoop runs cleanly
+  before restarting the controller.
+- **Journal upgrades (`format 4 -> 5`):** plain `agmi update` converts
+  automatically and restores prior service, timer, boot, and pause intent
+  (roll-forward only; older formats cannot reopen format `5`).
+- **Preserved:** account, credentials, config, guidance, and history (`omp`
+  users must be on standalone `omp >= 19.3.0`).
+- **Standalone installs:** stop the controller, run `agmi pause`, reinstall, run
+  `agmi config migrate preview` / `apply` if crossing a journal format boundary,
+  then `agmi resume`. See [Update & recovery guide](docs/OPERATIONS.md#stable-release-updates).
 
-[Update & recovery guide](docs/OPERATIONS.md#stable-release-updates).
+---
+
+## Security & verification
+
+- **Transport:** One `rustls`-only HTTP/1.1 client (TLS 1.2+, embedded WebPKI
+  roots, disabled proxies, disabled auto-redirects, disabled transport retries;
+  explicit 3-hop GitHub asset CDN allowlist for release downloads).
+- **Signed updates vs. HTTPS bootstrap:** `v0.5.0+` `agmi update` authenticates
+  detached Ed25519 `SHA256SUMS.sig` signatures against compiled keys before
+  parsing manifests; `install.sh` and `<= v0.4.4` network updates verify
+  `SHA256SUMS` over HTTPS only
+  ([key custody & rotation](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
+- **Formal decision kernels:** Six `#![forbid(unsafe_code)]`, dependency-free
+  policy kernels (`outcome`, `lifecycle`, `answer_loop`, `reconciliation`,
+  `fairness`, `update_policy`) are verified with pinned Lean 4 (`v4.36.0`), a
+  differential Rust/Lean lockstep oracle, and Kani (`0.68.0`) bounded harnesses
+  ([`tools/verify-formal.py`](tools/verify-formal.py)).
+- **Runtime TCB:** Proofs cover only the six pure kernels under stated bounds;
+  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
+  external harnesses, and operational key custody remain outside the proofs
+  ([TCB & trust boundaries](SECURITY.md#formal-verification-tcb-boundaries)).
 
 ---
 

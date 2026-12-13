@@ -148,18 +148,23 @@ fn reserve_native(
         requested: ModelSelection::new(model).unwrap(),
         preflight_admission: stamp.clone(),
     };
+    let request = json!({"solver": native.request()});
     store
         .begin_model_attempt(
-            config,
-            account,
-            gate,
-            &stamp,
-            LaneId::Answer,
-            key,
-            &json!({"solver": native.request()}),
-            None,
-            &policy,
-            draft,
+            LaneAdmissionContext {
+                config,
+                account,
+                lane_guard: gate,
+                stamp: &stamp,
+            },
+            ModelAttemptRequest {
+                lane: LaneId::Answer,
+                key,
+                request: &request,
+                retry: None,
+                policy: &policy,
+                draft,
+            },
         )
         .unwrap()
 }
@@ -207,10 +212,12 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
     assert!(
         store
             .admit_model_launch(
-                &config,
-                &account,
-                &gate,
-                &native_prov.preflight_admission,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &native_prov.preflight_admission,
+                },
                 &native_prov.operation,
                 deadline,
                 Instant::now() + Duration::from_secs(5),
@@ -273,10 +280,12 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
                 &binding,
                 slot0,
                 now() + 60,
@@ -287,10 +296,12 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
     assert!(
         !store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
                 &binding,
                 slot0,
                 now() + 60,
@@ -339,10 +350,12 @@ fn shared_work_key_budget_unions_native_and_answerloop_without_double_charging_o
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
                 &binding,
                 slot1,
                 now() + 60,
@@ -501,10 +514,12 @@ fn crash_cuts_at_every_boundary_never_leave_unselected_draft_sendable() {
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
                 &bind_c,
                 slot_c,
                 now() + 60,
@@ -550,10 +565,12 @@ fn crash_cuts_at_every_boundary_never_leave_unselected_draft_sendable() {
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
                 &bind_d,
                 slot_d,
                 now() + 60,
@@ -621,7 +638,17 @@ fn off_restart_on_cannot_revive_direct_or_payload_reused_winners_and_late_slot_c
         .unwrap();
     assert!(
         store
-            .admit_answerloop_slot_launch(&config, &account, &gate, &stamp, &bind1, s0, now() + 60)
+            .admit_answerloop_slot_launch(
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
+                &bind1,
+                s0,
+                now() + 60,
+            )
             .unwrap()
     );
     store
@@ -750,10 +777,12 @@ fn off_restart_on_cannot_revive_direct_or_payload_reused_winners_and_late_slot_c
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp3,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp3,
+                },
                 &bind3,
                 s3,
                 now() + 60,
@@ -827,7 +856,17 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         .unwrap();
     assert!(
         store
-            .admit_answerloop_slot_launch(&config, &account, &gate, &stamp, &bind, p0, now() + 60)
+            .admit_answerloop_slot_launch(
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
+                &bind,
+                p0,
+                now() + 60,
+            )
             .unwrap()
     );
     store
@@ -901,7 +940,17 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         .unwrap();
     assert!(
         store
-            .admit_answerloop_slot_launch(&config, &account, &gate, &stamp, &bind, p1, now() + 60)
+            .admit_answerloop_slot_launch(
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
+                &bind,
+                p1,
+                now() + 60,
+            )
             .unwrap()
     );
     store
@@ -978,7 +1027,17 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         .unwrap();
     assert!(
         store
-            .admit_answerloop_slot_launch(&config, &account, &gate, &stamp, &bind, sh0, now() + 60)
+            .admit_answerloop_slot_launch(
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
+                &bind,
+                sh0,
+                now() + 60,
+            )
             .unwrap()
     );
     store
@@ -1043,7 +1102,17 @@ fn select_promotion_material_pruning_and_composite_fk_integrity() {
         .unwrap();
     assert!(
         store
-            .admit_answerloop_slot_launch(&config, &account, &gate, &stamp, &bind, sel0, now() + 60)
+            .admit_answerloop_slot_launch(
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp,
+                },
+                &bind,
+                sel0,
+                now() + 60,
+            )
             .unwrap()
     );
     // Missing, plain-text, wrong invocation_id, or contradictory select_rationale on a
@@ -1491,10 +1560,12 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp2,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp2,
+                },
                 &active_bind2,
                 s_launched,
                 now() + 60,
@@ -1595,10 +1666,12 @@ fn gate_c1_adversarial_invariants_admission_only_edit_loop_guard_retry_retiremen
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &gate,
-                &stamp_w,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &stamp_w,
+                },
                 &bind_w,
                 sw,
                 now() + 60,
@@ -1820,10 +1893,12 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
         assert!(
             store
                 .admit_answerloop_slot_launch(
-                    &config,
-                    &account,
-                    &lane,
-                    &stamp,
+                    LaneAdmissionContext {
+                        config: &config,
+                        account: &account,
+                        lane_guard: &lane,
+                        stamp: &stamp,
+                    },
                     &binding,
                     s0,
                     now() + 60,
@@ -1872,10 +1947,12 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
         assert!(
             store
                 .admit_answerloop_slot_launch(
-                    &config,
-                    &account,
-                    &lane,
-                    &stamp,
+                    LaneAdmissionContext {
+                        config: &config,
+                        account: &account,
+                        lane_guard: &lane,
+                        stamp: &stamp,
+                    },
                     &binding,
                     s1,
                     now() + 60,
@@ -1946,10 +2023,12 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
         assert!(
             store
                 .admit_answerloop_slot_launch(
-                    &config,
-                    &account,
-                    &lane,
-                    &stamp,
+                    LaneAdmissionContext {
+                        config: &config,
+                        account: &account,
+                        lane_guard: &lane,
+                        stamp: &stamp,
+                    },
                     &binding,
                     s2,
                     now() + 60,
@@ -1998,10 +2077,12 @@ fn one_sided_rule_violation_vetoes_reproduction_at_capture_and_commit_in_both_or
         assert!(
             store
                 .admit_answerloop_slot_launch(
-                    &config,
-                    &account,
-                    &lane,
-                    &stamp,
+                    LaneAdmissionContext {
+                        config: &config,
+                        account: &account,
+                        lane_guard: &lane,
+                        stamp: &stamp,
+                    },
                     &binding,
                     s3,
                     now() + 60,
@@ -2147,10 +2228,12 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
         assert!(
             store
                 .admit_answerloop_slot_launch(
-                    &config,
-                    &account,
-                    &lane,
-                    &stamp,
+                    LaneAdmissionContext {
+                        config: &config,
+                        account: &account,
+                        lane_guard: &lane,
+                        stamp: &stamp,
+                    },
                     &binding,
                     sid,
                     now() + 60,
@@ -2230,10 +2313,12 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &lane,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &lane,
+                    stamp: &stamp,
+                },
                 &binding,
                 sel2,
                 now() + 60,
@@ -2291,10 +2376,12 @@ fn active_select_replay_rejects_swapped_participant_order_and_round() {
     assert!(
         store
             .admit_answerloop_slot_launch(
-                &config,
-                &account,
-                &lane,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &config,
+                    account: &account,
+                    lane_guard: &lane,
+                    stamp: &stamp,
+                },
                 &binding,
                 sel4,
                 now() + 60,

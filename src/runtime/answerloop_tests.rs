@@ -839,10 +839,12 @@ async fn answerloop_once_refuses_fresh_multicall_run_and_dispatches_existing_win
         host.ctx
             .store
             .admit_answerloop_slot_launch(
-                &host.ctx.config,
-                &account,
-                &lane,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &host.ctx.config,
+                    account: &account,
+                    lane_guard: &lane,
+                    stamp: &stamp,
+                },
                 &binding,
                 s0,
                 now() + 60,
@@ -1002,10 +1004,12 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
                     host.ctx
                         .store
                         .admit_answerloop_slot_launch(
-                            &host.ctx.config,
-                            &account,
-                            &lane,
-                            &stamp,
+                            LaneAdmissionContext {
+                                config: &host.ctx.config,
+                                account: &account,
+                                lane_guard: &lane,
+                                stamp: &stamp,
+                            },
                             &binding,
                             sid,
                             now() + 60,
@@ -1062,10 +1066,12 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
             host.ctx
                 .store
                 .admit_answerloop_slot_launch(
-                    &host.ctx.config,
-                    &account,
-                    &lane,
-                    &stamp,
+                    LaneAdmissionContext {
+                        config: &host.ctx.config,
+                        account: &account,
+                        lane_guard: &lane,
+                        stamp: &stamp,
+                    },
                     &binding,
                     sel_id,
                     now() + 60,
@@ -2293,7 +2299,17 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
     assert!(
         host.ctx
             .store
-            .admit_answerloop_slot_launch(&cfg, &account, &lane, &stamp, &binding, s0, now() + 60)
+            .admit_answerloop_slot_launch(
+                LaneAdmissionContext {
+                    config: &cfg,
+                    account: &account,
+                    lane_guard: &lane,
+                    stamp: &stamp,
+                },
+                &binding,
+                s0,
+                now() + 60,
+            )
             .unwrap()
     );
     host.ctx
@@ -2559,7 +2575,17 @@ async fn commit_pending_winner_retries_exact_winner_after_real_sqlite_busy_lock(
         .unwrap();
     host.ctx
         .store
-        .admit_answerloop_slot_launch(&cfg, &account, &lane, &stamp, &binding, slot_id, now() + 60)
+        .admit_answerloop_slot_launch(
+            LaneAdmissionContext {
+                config: &cfg,
+                account: &account,
+                lane_guard: &lane,
+                stamp: &stamp,
+            },
+            &binding,
+            slot_id,
+            now() + 60,
+        )
         .unwrap();
     host.ctx
         .store
@@ -2764,10 +2790,12 @@ async fn cancel_commits_pending_winner_and_failed_close_retains_run() {
             .unwrap();
         ctx.store
             .admit_answerloop_slot_launch(
-                &cfg,
-                &account,
-                &lane,
-                &stamp,
+                LaneAdmissionContext {
+                    config: &cfg,
+                    account: &account,
+                    lane_guard: &lane,
+                    stamp: &stamp,
+                },
                 &binding,
                 slot_id,
                 now() + 60,

@@ -550,10 +550,7 @@ fn verify_sums(sums: &[u8], envelope: &[u8]) -> Result<()> {
 }
 
 fn hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::fs_util::is_lower_hex(value, length)
 }
 
 fn fields(text: &str) -> Result<BTreeMap<&str, &str>> {

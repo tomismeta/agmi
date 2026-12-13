@@ -431,10 +431,12 @@ async fn committed_launch_with_stale_final_bounds_finishes_once_without_spawning
             host.ctx
                 .store
                 .admit_model_launch(
-                    &host.ctx.config,
-                    &account,
-                    &lane,
-                    &observed.stamp,
+                    LaneAdmissionContext {
+                        config: &host.ctx.config,
+                        account: &account,
+                        lane_guard: &lane,
+                        stamp: &observed.stamp,
+                    },
                     &key.operation,
                     deadline.unix_seconds,
                     observed.admit_before,

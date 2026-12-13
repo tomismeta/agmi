@@ -885,6 +885,11 @@ fn intervention_actions(
                 Some("review_credentials") => &["reads"],
                 Some("recover_model") => &["recover-model"],
                 Some("authorize") => &["recover", "authorize", "--help"],
+                Some("inspect_operations")
+                    if detail["reason"] == "unbound_outcome_requires_evidence" =>
+                {
+                    &["recover", "triage"]
+                }
                 Some("inspect_operations" | "inspect_model_attempts") => &["operations", "list"],
                 _ => &["status"],
             };
@@ -976,6 +981,7 @@ pub(crate) fn release_actions(data: &Value) -> Value {
 
 mod human;
 pub(crate) mod ui;
+mod views;
 pub(crate) use human::{
     format_verbose_human, human, human_error, render_human, sanitize_for_human,
 };

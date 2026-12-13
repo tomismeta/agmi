@@ -1,9 +1,33 @@
 //! Shared bounded, symlink-safe regular-file and atomic-write primitives.
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
+
+/// Lowercase hexadecimal SHA-256 digest of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// True iff `value` is exactly `length` lowercase ASCII hexadecimal digits (`0-9`, `a-f`).
+pub(crate) fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Current wall-clock time as non-negative Unix seconds, clamped to `i64::MAX`.
+pub(crate) fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64
+}
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -309,7 +333,6 @@ pub(crate) fn validate_regular_metadata(
     Ok(())
 }
 
-#[cfg(any(test, not(unix)))]
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     let dir = if path.as_os_str().is_empty() {
         Path::new(".")
@@ -1380,5 +1403,18 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn shared_digest_hex_and_clock_helpers_behave_as_expected() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert!(is_lower_hex("0123456789abcdef", 16));
+        assert!(!is_lower_hex("0123456789ABCDEF", 16));
+        assert!(!is_lower_hex("0123456789abcdef", 15));
+        assert!(!is_lower_hex("0123456789abcdeg", 16));
+        assert!(now_unix_seconds() > 0);
     }
 }

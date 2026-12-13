@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const ORIGIN: &str = "https://minepoa.com";
 pub const MAX_MATCHES: usize = 4096;
@@ -124,14 +124,10 @@ impl Failure {
 pub type CompactAttempt = Result<Value, Failure>;
 pub type RawAttempt = Result<Value, Failure>;
 pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
+    crate::fs_util::now_unix_seconds()
 }
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::fs_util::sha256_hex(bytes)
 }
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 

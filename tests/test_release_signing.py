@@ -19,6 +19,33 @@ ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 VERSION = "9.8.7"
 TARGET = "x86_64-unknown-linux-musl"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+BINARY_SHA256 = "b" * 64
+
+
+def raw_sign_sums_for_verify_test(assets_dir: Path, priv_path: Path, key_id: str) -> None:
+    """Create a raw Ed25519 SHA256SUMS.sig directly so cmd_verify negative tests can exercise bad BUILD-INFO."""
+    with tempfile.TemporaryDirectory(prefix="agmi-raw-sig-") as td:
+        sig_bin = Path(td) / "sig.bin"
+        subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                str(priv_path),
+                "-in",
+                str(assets_dir / "SHA256SUMS"),
+                "-out",
+                str(sig_bin),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        raw_sig = sig_bin.read_bytes()
+    assert len(raw_sig) == 64
+    envelope = f"agmi-ed25519-v1\n{key_id} {raw_sig.hex()}\n".encode("ascii")
+    (assets_dir / "SHA256SUMS.sig").write_bytes(envelope)
 
 
 def generate_ed25519_keypair(directory: Path, name: str) -> tuple[Path, Path, str, bytes]:
@@ -57,6 +84,7 @@ def create_valid_assets(
     source_dirty: str = "clean",
     bi_version: str | None = None,
     bi_target: str | None = None,
+    binary_sha256: str = BINARY_SHA256,
 ) -> dict[str, str]:
     assets_dir.mkdir(parents=True, exist_ok=True)
     archive = f"agmi-v{version}-{target}.tar.gz"
@@ -79,7 +107,7 @@ def create_valid_assets(
             f"unit_agmi_health_timer_sha256={'a' * 64}",
             f"adapter_hermes_sha256={'a' * 64}",
             f"adapter_openclaw_sha256={'a' * 64}",
-            f"binary_sha256={'b' * 64}",
+            f"binary_sha256={binary_sha256}",
         ]
     ).encode("ascii") + b"\n"
 
@@ -138,6 +166,8 @@ class ReleaseSigningTests(unittest.TestCase):
             "--target", TARGET,
             "--private-key", str(priv),
             "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
+            "--expected-binary-sha256", BINARY_SHA256,
         )
         self.assertEqual(res_sign.returncode, 0, res_sign.stderr)
 
@@ -156,6 +186,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--public-key", str(pub),
             "--expect-key-id", kid,
             "--expected-commit", COMMIT,
+            "--expected-binary-sha256", BINARY_SHA256,
         )
         self.assertEqual(res_verify.returncode, 0, res_verify.stderr)
 
@@ -185,6 +216,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--private-key", str(priv_lo),
             "--expect-key-id", kid_hi,
             "--expect-key-id", kid_lo,
+            "--expected-commit", COMMIT,
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
 
@@ -199,6 +231,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--private-key", str(priv_hi),
             "--expect-key-id", kid_lo,
             "--expect-key-id", kid_hi,
+            "--expected-commit", COMMIT,
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
 
@@ -239,6 +272,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--target", TARGET,
             "--private-key", str(link_priv),
             "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
         )
         self.assertNotEqual(r_sym.returncode, 0)
         self.assertIn("symlink", r_sym.stderr.lower())
@@ -256,6 +290,7 @@ class ReleaseSigningTests(unittest.TestCase):
                 "--target", TARGET,
                 "--private-key", str(bad_priv),
                 "--expect-key-id", kid,
+                "--expected-commit", COMMIT,
             )
             self.assertNotEqual(r_perm.returncode, 0, f"mode {oct(bad_mode)} should fail")
             self.assertIn("permission", r_perm.stderr.lower())
@@ -276,6 +311,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--target", TARGET,
             "--private-key", str(priv),
             "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
         )
         self.assertNotEqual(r_exist.returncode, 0)
         self.assertEqual((assets / "SHA256SUMS.sig").read_bytes(), sentinel)
@@ -291,6 +327,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--target", TARGET,
             "--private-key", str(priv),
             "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
         )
         self.assertNotEqual(r_dang.returncode, 0)
         self.assertTrue((assets2 / "SHA256SUMS.sig").is_symlink())
@@ -310,6 +347,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--target", TARGET,
             "--private-key", str(priv_lo),
             "--expect-key-id", kid_hi,
+            "--expected-commit", COMMIT,
         )
         self.assertNotEqual(r_wrong.returncode, 0)
 
@@ -323,6 +361,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--private-key", str(priv_lo),
             "--expect-key-id", kid_lo,
             "--expect-key-id", kid_lo,
+            "--expected-commit", COMMIT,
         )
         self.assertNotEqual(r_dup.returncode, 0)
 
@@ -338,6 +377,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--expect-key-id", kid_lo,
             "--expect-key-id", kid_mid,
             "--expect-key-id", kid_hi,
+            "--expected-commit", COMMIT,
         )
         self.assertNotEqual(r_three.returncode, 0)
 
@@ -356,6 +396,7 @@ class ReleaseSigningTests(unittest.TestCase):
             "--target", TARGET,
             "--private-key", str(ec_priv),
             "--expect-key-id", kid_lo,
+            "--expected-commit", COMMIT,
         )
         self.assertNotEqual(r_ec.returncode, 0)
         self.assertIn("ed25519", r_ec.stderr.lower())
@@ -369,7 +410,7 @@ class ReleaseSigningTests(unittest.TestCase):
         lines = (a_order / "SHA256SUMS").read_bytes().splitlines(keepends=True)
         (a_order / "SHA256SUMS").write_bytes(lines[1] + lines[0] + lines[2] + lines[3])
         self.assertNotEqual(
-            run_tool("sign", "--assets", str(a_order), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(a_order), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
 
@@ -379,7 +420,7 @@ class ReleaseSigningTests(unittest.TestCase):
         sums_orig = (a_extra / "SHA256SUMS").read_bytes()
         (a_extra / "SHA256SUMS").write_bytes(sums_orig + f"{'0' * 64}  extra.txt\n".encode("ascii"))
         self.assertNotEqual(
-            run_tool("sign", "--assets", str(a_extra), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(a_extra), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
 
@@ -388,7 +429,7 @@ class ReleaseSigningTests(unittest.TestCase):
         create_valid_assets(a_crlf)
         (a_crlf / "SHA256SUMS").write_bytes((a_crlf / "SHA256SUMS").read_bytes().replace(b"\n", b"\r\n"))
         self.assertNotEqual(
-            run_tool("sign", "--assets", str(a_crlf), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(a_crlf), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
 
@@ -397,7 +438,7 @@ class ReleaseSigningTests(unittest.TestCase):
         create_valid_assets(a_miss)
         (a_miss / f"agmi-{VERSION}.crate").unlink()
         self.assertNotEqual(
-            run_tool("sign", "--assets", str(a_miss), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(a_miss), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
 
@@ -406,7 +447,7 @@ class ReleaseSigningTests(unittest.TestCase):
         create_valid_assets(a_hash)
         (a_hash / f"agmi-{VERSION}.crate").write_bytes(b"corrupted-crate-bytes\n")
         self.assertNotEqual(
-            run_tool("sign", "--assets", str(a_hash), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(a_hash), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
 
@@ -419,16 +460,133 @@ class ReleaseSigningTests(unittest.TestCase):
         crate_file.unlink()
         os.symlink(real_copy, crate_file)
         self.assertNotEqual(
-            run_tool("sign", "--assets", str(a_sym), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(a_sym), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
+
+    def test_sign_refuses_invalid_build_info_and_binary_sha256_before_signing(self) -> None:
+        priv, _, kid, _ = self.k_lo
+        # Use a mode-0600 non-PEM placeholder key to prove metadata checks fail BEFORE OpenSSL key derivation.
+        dummy_priv = self.keys_dir / "not-a-key.pem"
+        dummy_priv.write_bytes(b"not-valid-pem\n")
+        os.chmod(dummy_priv, 0o600)
+
+        # 1. Missing required --expected-commit rejected by CLI parser.
+        a_missing_commit = self.root / "sign_missing_commit"
+        create_valid_assets(a_missing_commit)
+        r_missing = run_tool(
+            "sign",
+            "--assets", str(a_missing_commit),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--private-key", str(priv),
+            "--expect-key-id", kid,
+        )
+        self.assertNotEqual(r_missing.returncode, 0)
+        self.assertFalse((a_missing_commit / "SHA256SUMS.sig").exists())
+
+        # 2. Wrong --expected-commit refused BEFORE key derivation or writing SHA256SUMS.sig.
+        a_wrong_commit = self.root / "sign_wrong_commit"
+        create_valid_assets(a_wrong_commit, commit="1" * 40)
+        r_commit = run_tool(
+            "sign",
+            "--assets", str(a_wrong_commit),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--private-key", str(dummy_priv),
+            "--expect-key-id", kid,
+            "--expected-commit", "2" * 40,
+        )
+        self.assertNotEqual(r_commit.returncode, 0)
+        self.assertIn("commit mismatch", r_commit.stderr.lower())
+        self.assertFalse((a_wrong_commit / "SHA256SUMS.sig").exists())
+
+        # 3. Wrong target in BUILD-INFO.txt refused before writing SHA256SUMS.sig.
+        a_wrong_target = self.root / "sign_wrong_target"
+        create_valid_assets(a_wrong_target, bi_target="aarch64-unknown-linux-musl")
+        r_target = run_tool(
+            "sign",
+            "--assets", str(a_wrong_target),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--private-key", str(dummy_priv),
+            "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
+        )
+        self.assertNotEqual(r_target.returncode, 0)
+        self.assertIn("target mismatch", r_target.stderr.lower())
+        self.assertFalse((a_wrong_target / "SHA256SUMS.sig").exists())
+
+        # 4. Wrong package_version in BUILD-INFO.txt refused before writing SHA256SUMS.sig.
+        a_wrong_ver = self.root / "sign_wrong_version"
+        create_valid_assets(a_wrong_ver, bi_version="9.8.8")
+        r_ver = run_tool(
+            "sign",
+            "--assets", str(a_wrong_ver),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--private-key", str(dummy_priv),
+            "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
+        )
+        self.assertNotEqual(r_ver.returncode, 0)
+        self.assertIn("package_version mismatch", r_ver.stderr.lower())
+        self.assertFalse((a_wrong_ver / "SHA256SUMS.sig").exists())
+
+        # 5. source_dirty=dirty refused before writing SHA256SUMS.sig.
+        a_dirty = self.root / "sign_dirty"
+        create_valid_assets(a_dirty, source_dirty="dirty")
+        r_dirty = run_tool(
+            "sign",
+            "--assets", str(a_dirty),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--private-key", str(dummy_priv),
+            "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
+        )
+        self.assertNotEqual(r_dirty.returncode, 0)
+        self.assertIn("source_dirty", r_dirty.stderr.lower())
+        self.assertFalse((a_dirty / "SHA256SUMS.sig").exists())
+
+        # 6. Mismatched --expected-binary-sha256 refused before key derivation or writing SHA256SUMS.sig.
+        a_bin = self.root / "sign_wrong_bin_sha"
+        create_valid_assets(a_bin, binary_sha256="b" * 64)
+        r_bin = run_tool(
+            "sign",
+            "--assets", str(a_bin),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--private-key", str(dummy_priv),
+            "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
+            "--expected-binary-sha256", "c" * 64,
+        )
+        self.assertNotEqual(r_bin.returncode, 0)
+        self.assertIn("binary_sha256 mismatch", r_bin.stderr.lower())
+        self.assertFalse((a_bin / "SHA256SUMS.sig").exists())
+
+        # 7. Malformed --expected-binary-sha256 refused.
+        r_bad_hex = run_tool(
+            "sign",
+            "--assets", str(a_bin),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--private-key", str(priv),
+            "--expect-key-id", kid,
+            "--expected-commit", COMMIT,
+            "--expected-binary-sha256", "B" * 64,
+        )
+        self.assertNotEqual(r_bad_hex.returncode, 0)
+        self.assertIn("expected-binary-sha256", r_bad_hex.stderr.lower())
+        self.assertFalse((a_bin / "SHA256SUMS.sig").exists())
 
     def test_verify_rejects_tampered_sums_and_signature_byte(self) -> None:
         priv, pub, kid, _ = self.k_lo
         assets = self.root / "tamper"
         create_valid_assets(assets)
         self.assertEqual(
-            run_tool("sign", "--assets", str(assets), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(assets), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
         orig_sums = (assets / "SHA256SUMS").read_bytes()
@@ -468,6 +626,7 @@ class ReleaseSigningTests(unittest.TestCase):
                 "--private-key", str(priv_hi),
                 "--expect-key-id", kid_lo,
                 "--expect-key-id", kid_hi,
+                "--expected-commit", COMMIT,
             ).returncode,
             0,
         )
@@ -486,6 +645,7 @@ class ReleaseSigningTests(unittest.TestCase):
                 "--target", TARGET,
                 "--private-key", str(priv_mid),
                 "--expect-key-id", kid_mid,
+                "--expected-commit", COMMIT,
             ).returncode,
             0,
         )
@@ -534,6 +694,7 @@ class ReleaseSigningTests(unittest.TestCase):
                 "--private-key", str(priv_hi),
                 "--expect-key-id", kid_lo,
                 "--expect-key-id", kid_hi,
+                "--expected-commit", COMMIT,
             ).returncode,
             0,
         )
@@ -559,6 +720,7 @@ class ReleaseSigningTests(unittest.TestCase):
                 "--target", TARGET,
                 "--private-key", str(priv_lo),
                 "--expect-key-id", kid_lo,
+                "--expected-commit", COMMIT,
             ).returncode,
             0,
         )
@@ -582,7 +744,15 @@ class ReleaseSigningTests(unittest.TestCase):
         a_commit = self.root / "bi_commit"
         create_valid_assets(a_commit, commit="1" * 40)
         self.assertEqual(
-            run_tool("sign", "--assets", str(a_commit), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool(
+                "sign",
+                "--assets", str(a_commit),
+                "--version", VERSION,
+                "--target", TARGET,
+                "--private-key", str(priv),
+                "--expect-key-id", kid,
+                "--expected-commit", "1" * 40,
+            ).returncode,
             0,
         )
         r_commit = run_tool(
@@ -597,13 +767,36 @@ class ReleaseSigningTests(unittest.TestCase):
         self.assertNotEqual(r_commit.returncode, 0)
         self.assertIn("commit", r_commit.stderr.lower())
 
-        # 2. BUILD-INFO package_version mismatch.
+        # 1b. binary_sha256 mismatch with --expected-binary-sha256 (and malformed hex).
+        r_bin_sha = run_tool(
+            "verify",
+            "--assets", str(a_commit),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--public-key", str(pub),
+            "--expect-key-id", kid,
+            "--expected-commit", "1" * 40,
+            "--expected-binary-sha256", "c" * 64,
+        )
+        self.assertNotEqual(r_bin_sha.returncode, 0)
+        self.assertIn("binary_sha256", r_bin_sha.stderr.lower())
+
+        r_bin_bad = run_tool(
+            "verify",
+            "--assets", str(a_commit),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--public-key", str(pub),
+            "--expect-key-id", kid,
+            "--expected-binary-sha256", "not-hex",
+        )
+        self.assertNotEqual(r_bin_bad.returncode, 0)
+        self.assertIn("expected-binary-sha256", r_bin_bad.stderr.lower())
+
+        # 2. BUILD-INFO package_version mismatch (signed directly because cmd_sign refuses bad BUILD-INFO).
         a_ver = self.root / "bi_ver"
         create_valid_assets(a_ver, bi_version="9.8.8")
-        self.assertEqual(
-            run_tool("sign", "--assets", str(a_ver), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
-            0,
-        )
+        raw_sign_sums_for_verify_test(a_ver, priv, kid)
         r_ver = run_tool(
             "verify",
             "--assets", str(a_ver),
@@ -615,13 +808,10 @@ class ReleaseSigningTests(unittest.TestCase):
         self.assertNotEqual(r_ver.returncode, 0)
         self.assertIn("package_version", r_ver.stderr.lower())
 
-        # 3. BUILD-INFO source_dirty=dirty rejected.
+        # 3. BUILD-INFO source_dirty=dirty rejected by verify.
         a_dirty = self.root / "bi_dirty"
         create_valid_assets(a_dirty, source_dirty="dirty")
-        self.assertEqual(
-            run_tool("sign", "--assets", str(a_dirty), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
-            0,
-        )
+        raw_sign_sums_for_verify_test(a_dirty, priv, kid)
         r_dirty = run_tool(
             "verify",
             "--assets", str(a_dirty),
@@ -633,13 +823,10 @@ class ReleaseSigningTests(unittest.TestCase):
         self.assertNotEqual(r_dirty.returncode, 0)
         self.assertIn("source_dirty", r_dirty.stderr.lower())
 
-        # 3b. BUILD-INFO target mismatch rejected.
+        # 3b. BUILD-INFO target mismatch rejected by verify.
         a_tgt = self.root / "bi_target"
         create_valid_assets(a_tgt, bi_target="aarch64-unknown-linux-musl")
-        self.assertEqual(
-            run_tool("sign", "--assets", str(a_tgt), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
-            0,
-        )
+        raw_sign_sums_for_verify_test(a_tgt, priv, kid)
         r_tgt = run_tool(
             "verify",
             "--assets", str(a_tgt),
@@ -655,7 +842,7 @@ class ReleaseSigningTests(unittest.TestCase):
         a_payload = self.root / "post_sign_payload"
         create_valid_assets(a_payload)
         self.assertEqual(
-            run_tool("sign", "--assets", str(a_payload), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid).returncode,
+            run_tool("sign", "--assets", str(a_payload), "--version", VERSION, "--target", TARGET, "--private-key", str(priv), "--expect-key-id", kid, "--expected-commit", COMMIT).returncode,
             0,
         )
         # Symlink public key refused in verify.
@@ -716,6 +903,7 @@ class ReleaseSigningTests(unittest.TestCase):
                 "--target", TARGET,
                 "--private-key", str(priv),
                 "--expect-key-id", kid,
+                "--expected-commit", COMMIT,
             ).returncode,
             0,
         )

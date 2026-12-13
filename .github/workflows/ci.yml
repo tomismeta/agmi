@@ -171,17 +171,7 @@ jobs:
               exit 1
             fi
           done
-          python3 -B - <<'PY'
-          import re, subprocess
-          ring_tree = subprocess.check_output(
-              ["cargo", "+1.96.0", "tree", "--locked", "-i", "ring"],
-              text=True,
-          )
-          print(ring_tree)
-          versions = sorted(set(re.findall(r"(?m)^ring v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", ring_tree)))
-          if len(versions) != 1:
-              raise SystemExit(f"expected single locked ring version, got {versions}")
-          PY
+          python3 -B tools/ci-helpers.py ring-single-version
       - name: Lints
         run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
       - name: Behavior tests (single build, parallel prebuilt binaries)
@@ -190,81 +180,7 @@ jobs:
           artifacts="$RUNNER_TEMP/core-test-artifacts.jsonl"
           cargo +1.96.0 test --locked --no-run --message-format=json > "$artifacts"
           mkdir -p target/tmp
-          python3 -B - "$artifacts" "$RUNNER_TEMP/core-test-logs" <<'PY'
-          import json, os, pathlib, subprocess, sys
-
-          artifacts_path = pathlib.Path(sys.argv[1])
-          log_dir = pathlib.Path(sys.argv[2])
-          log_dir.mkdir(parents=True, exist_ok=True)
-
-          found = {}
-          with artifacts_path.open() as fh:
-              for line in fh:
-                  msg = json.loads(line)
-                  if (
-                      msg.get("reason") == "compiler-artifact"
-                      and msg.get("profile", {}).get("test")
-                      and msg.get("executable")
-                  ):
-                      kind = msg["target"]["kind"][0]
-                      name = msg["target"]["name"]
-                      key = f"{kind}:{name}"
-                      if key in found:
-                          raise SystemExit(f"duplicate test executable for {key}")
-                      found[key] = msg["executable"]
-
-          expected = {
-              "lib:agmi",
-              "bin:agmi",
-              "test:cli",
-              "test:epoch",
-              "test:formal_conformance",
-              "test:health",
-          }
-          if set(found) != expected:
-              raise SystemExit(
-                  f"test target inventory mismatch: missing={sorted(expected - set(found))} "
-                  f"extra={sorted(set(found) - expected)}"
-              )
-
-          env = dict(os.environ)
-          env["RUST_BACKTRACE"] = "1"
-          env["CARGO_MANIFEST_DIR"] = os.getcwd()
-
-          print("=== TRANSPORT BOUNDARY UNIT TESTS ===", flush=True)
-          boundary = subprocess.run(
-              [found["lib:agmi"], "net::", "update::tests::redirect_allowlist"],
-              env=env,
-              check=False,
-          )
-          if boundary.returncode != 0:
-              raise SystemExit(boundary.returncode)
-
-          procs = []
-          for key in sorted(expected):
-              log_path = log_dir / f"{key.replace(':', '_')}.log"
-              fh = log_path.open("wb")
-              proc = subprocess.Popen(
-                  [found[key]],
-                  stdout=fh,
-                  stderr=subprocess.STDOUT,
-                  env=env,
-              )
-              procs.append((key, proc, fh, log_path))
-
-          failed = []
-          for key, proc, fh, log_path in procs:
-              rc = proc.wait()
-              fh.close()
-              print(f"=== {key} (rc={rc}) ===", flush=True)
-              sys.stdout.buffer.write(log_path.read_bytes())
-              sys.stdout.buffer.flush()
-              if rc != 0:
-                  failed.append((key, rc))
-
-          if failed:
-              raise SystemExit(f"failed test targets: {failed}")
-          PY
+          python3 -B tools/ci-helpers.py run-core-tests "$artifacts" "$RUNNER_TEMP/core-test-logs"
           RUST_BACKTRACE=1 cargo +1.96.0 test --locked --doc
       - name: Registry publish credential boundary
         run: RUSTUP_TOOLCHAIN=1.96.0 python3 -B tests/crates_io_credential_smoke.py
@@ -662,25 +578,7 @@ jobs:
         id: pkg
         run: |
           set -euo pipefail
-          python3 -B - <<'PY'
-          import subprocess
-          files = [
-              line.strip()
-              for line in subprocess.check_output(
-                  ["cargo", "+1.96.0", "package", "--locked", "--list"],
-                  text=True,
-              ).splitlines()
-              if line.strip()
-          ]
-          for f in files:
-              print(f)
-          leaked = [
-              p for p in files
-              if p.startswith(("formal/", "tools/")) or p == "tests/formal_conformance.rs"
-          ]
-          if leaked:
-              raise SystemExit(f"forbidden files leaked into published crate: {leaked}")
-          PY
+          python3 -B tools/ci-helpers.py check-crate-list
           version="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           crate="agmi-$version.crate"
@@ -711,24 +609,7 @@ jobs:
           libtest_json="$package_root/libtest-artifacts.jsonl"
           cargo +1.96.0 test --manifest-path "$extracted/Cargo.toml" --locked --lib --no-run \
             --target-dir "$crate_target" --message-format=json > "$libtest_json"
-          libtest_exe="$(python3 -B - "$libtest_json" <<'PY'
-          import json, sys
-          exes = []
-          for line in open(sys.argv[1], encoding="utf-8"):
-              msg = json.loads(line)
-              if (
-                  msg.get("reason") == "compiler-artifact"
-                  and msg.get("target", {}).get("name") == "agmi"
-                  and "lib" in msg.get("target", {}).get("kind", [])
-                  and msg.get("profile", {}).get("test") is True
-                  and msg.get("executable")
-              ):
-                  exes.append(msg["executable"])
-          if len(exes) != 1:
-              raise SystemExit(f"Expected exactly 1 agmi libtest executable, got {exes}")
-          print(exes[0])
-          PY
-          )"
+          libtest_exe="$(python3 -B tools/ci-helpers.py extract-test-bin "$libtest_json" agmi --kind lib)"
           install -m 0755 "$libtest_exe" "$package_root/updater-libtest"
           libtest_sha="$(sha256sum "$package_root/updater-libtest" | cut -d ' ' -f 1)"
 
@@ -824,6 +705,7 @@ jobs:
         env:
           MUSL_VERSION: ${{ needs.release-musl.outputs.version }}
           CRATE_VERSION: ${{ needs.crate-verify.outputs.version }}
+          BINARY_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
           BUILD_INFO_SHA256: ${{ needs.release-musl.outputs.build_info_sha256 }}
           ARCHIVE_SHA256: ${{ needs.release-musl.outputs.archive_sha256 }}
           SOURCES_SHA256: ${{ needs.release-musl.outputs.sources_sha256 }}
@@ -860,20 +742,7 @@ jobs:
           cp "$RUNNER_TEMP/crate/$crate" "$final_assets/$crate"
           printf '%s  %s\n' "$CRATE_SHA256" "$crate" >> "$final_assets/SHA256SUMS"
 
-          python3 -B - "$final_assets/SHA256SUMS" "$archive" "$sources" "$crate" <<'PY'
-          import pathlib, sys
-          sums = pathlib.Path(sys.argv[1])
-          expected = ["BUILD-INFO.txt", sys.argv[2], sys.argv[3], sys.argv[4]]
-          lines = [line for line in sums.read_text(encoding="utf-8").splitlines() if line]
-          names = []
-          for line in lines:
-              parts = line.split("  ", 1)
-              if len(parts) != 2 or len(parts[0]) != 64:
-                  raise SystemExit(f"Malformed SHA256SUMS line: {line!r}")
-              names.append(parts[1])
-          if names != expected:
-              raise SystemExit(f"Unexpected SHA256SUMS inventory: {names!r} != {expected!r}")
-          PY
+          python3 -B tools/ci-helpers.py assemble-sums "$final_assets/SHA256SUMS" "$archive" "$sources" "$crate"
           (cd "$final_assets" && sha256sum --strict --check SHA256SUMS)
           final_sums_sha="$(sha256sum "$final_assets/SHA256SUMS" | cut -d ' ' -f 1)"
 
@@ -885,33 +754,29 @@ jobs:
           chmod 0600 "$key_dir/test-private.pem"
           openssl pkey -in "$key_dir/test-private.pem" -pubout -out "$key_dir/test-public.pem"
           openssl pkey -pubin -in "$key_dir/test-public.pem" -outform DER -out "$key_dir/test-public.der"
-          read -r test_pubkey_hex test_key_id < <(python3 -B - "$key_dir/test-public.der" <<'PY'
-          import hashlib, pathlib, sys
-          der = pathlib.Path(sys.argv[1]).read_bytes()
-          prefix = bytes.fromhex("302a300506032b6570032100")
-          if len(der) != 44 or der[:12] != prefix:
-              raise SystemExit(f"Unexpected Ed25519 SPKI DER length/prefix: {len(der)}")
-          raw = der[12:]
-          print(raw.hex(), hashlib.sha256(raw).hexdigest())
-          PY
-          )
+          read -r test_pubkey_hex test_key_id < <(python3 -B tools/ci-helpers.py test-key-fingerprint "$key_dir/test-public.der")
 
           signed_assets="$RUNNER_TEMP/signed-test-assets"
           rm -rf "$signed_assets"
           cp -R "$final_assets" "$signed_assets"
+          head_sha="$GITHUB_SHA"
+          binary_sha="$BINARY_SHA256"
           python3 -B ./tools/sign-release.py sign \
             --assets "$signed_assets" \
             --version "$version" \
             --target "$target" \
             --private-key "$key_dir/test-private.pem" \
-            --expect-key-id "$test_key_id"
+            --expect-key-id "$test_key_id" \
+            --expected-commit "$head_sha" \
+            --expected-binary-sha256 "$binary_sha"
           python3 -B ./tools/sign-release.py verify \
             --assets "$signed_assets" \
             --version "$version" \
             --target "$target" \
             --public-key "$key_dir/test-public.pem" \
             --expect-key-id "$test_key_id" \
-            --expected-commit "$GITHUB_SHA"
+            --expected-commit "$head_sha" \
+            --expected-binary-sha256 "$binary_sha"
           cmp -- "$final_assets/SHA256SUMS" "$signed_assets/SHA256SUMS"
           test ! -e "$final_assets/SHA256SUMS.sig"
 
@@ -962,17 +827,7 @@ jobs:
           fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
           fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Fetch omp 19.3.0
-        run: |
-          set -euo pipefail
-          omp_dir="$HOME/.agmi-ci-omp"
-          install -d -m 0700 "$omp_dir"
-          curl --fail --silent --show-error --location \
-            --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://github.com/can1357/oh-my-pi/releases/download/v19.3.0/omp-linux-x64" \
-            --output "$omp_dir/omp-19.3.0"
-          printf '426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96  %s\n' "$omp_dir/omp-19.3.0" \
-            | sha256sum --strict --check
-          chmod 0755 "$omp_dir/omp-19.3.0"
+        run: tools/fetch-release-fixture.sh omp 19.3.0 426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96
       - name: Test crate-installed source binary against omp 19.3.0
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
@@ -1033,17 +888,7 @@ jobs:
         env:
           OMP_VERSION: ${{ matrix.omp_version }}
           OMP_SHA256: ${{ matrix.omp_sha256 }}
-        run: |
-          set -euo pipefail
-          omp_dir="$HOME/.agmi-ci-omp"
-          install -d -m 0700 "$omp_dir"
-          output="$omp_dir/omp-$OMP_VERSION"
-          curl --fail --silent --show-error --location \
-            --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://github.com/can1357/oh-my-pi/releases/download/v$OMP_VERSION/omp-linux-x64" \
-            --output "$output"
-          printf '%s  %s\n' "$OMP_SHA256" "$output" | sha256sum --strict --check
-          chmod 0755 "$output"
+        run: tools/fetch-release-fixture.sh omp "$OMP_VERSION" "$OMP_SHA256"
       - name: Test musl binary against pinned omp
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
@@ -1101,23 +946,14 @@ jobs:
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
-          set -euo pipefail
-          name="agmi-systemd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-            "$FIXTURE_IMAGE_ID"
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -B -u /src/tests/installer_smoke.py /input/agmi --isolated-home
-          docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -B -u /src/tests/systemd_smoke.py /input/agmi
+          tools/run-systemd-fixture.sh \
+            --name "agmi-systemd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            --wait-user-systemd \
+            --as-fixture-user \
+            -- python3 -B -u /src/tests/installer_smoke.py /input/agmi --isolated-home \
+            --then python3 -B -u /src/tests/systemd_smoke.py /input/agmi
 
   acceptance-systemd-managed-health:
     name: Acceptance — systemd managed health
@@ -1149,19 +985,14 @@ jobs:
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
-          set -euo pipefail
-          name="agmi-managed-health-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-            "$FIXTURE_IMAGE_ID"
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite managed-health
+          tools/run-systemd-fixture.sh \
+            --name "agmi-managed-health-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            --wait-user-systemd \
+            --as-fixture-user \
+            --timeout 180 \
+            -- python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite managed-health
 
   acceptance-systemd-rollback:
     name: Acceptance — systemd retained rollback
@@ -1208,21 +1039,16 @@ jobs:
           ROLLBACK_SHA256: ${{ needs.build-rollback-fixture.outputs.rollback_sha256 }}
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
-          set -euo pipefail
-          name="agmi-retained-rollback-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-            -v "$RUNNER_TEMP/rollback-bin/agmi:/input/agmi-old:ro" \
-            "$FIXTURE_IMAGE_ID"
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite retained-rollback \
-            --old-binary /input/agmi-old --old-sha256 "$ROLLBACK_SHA256"
+          tools/run-systemd-fixture.sh \
+            --name "agmi-retained-rollback-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            --mount "$RUNNER_TEMP/rollback-bin/agmi:/input/agmi-old:ro" \
+            --wait-user-systemd \
+            --as-fixture-user \
+            --timeout 180 \
+            -- python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite retained-rollback \
+              --old-binary /input/agmi-old --old-sha256 "$ROLLBACK_SHA256"
 
   acceptance-systemd-published032:
     name: Acceptance — systemd v0.3.2 upgrade
@@ -1250,38 +1076,22 @@ jobs:
           fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
           fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Fetch published v0.3.2 fixture
-        run: |
-          set -euo pipefail
-          v032_dir="$RUNNER_TEMP/agmi-v032"
-          mkdir -p "$v032_dir"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://github.com/tomismeta/agmi/releases/download/v0.3.2/agmi-v0.3.2-x86_64-unknown-linux-musl.tar.gz" \
-            --output "$v032_dir/agmi-v0.3.2.tar.gz"
-          printf '7256b1546a809edd3e429250b49d17af1df4ed8b428b83f4a1215fdbf57c326d  %s\n' "$v032_dir/agmi-v0.3.2.tar.gz" \
-            | sha256sum --strict --check
-          tar -xzf "$v032_dir/agmi-v0.3.2.tar.gz" -C "$v032_dir" agmi
-          chmod 0755 "$v032_dir/agmi"
-          v032_sha=$(sha256sum "$v032_dir/agmi" | cut -d ' ' -f 1)
-          printf 'AGMI_V032_BINARY=%s\nAGMI_V032_SHA256=%s\n' "$v032_dir/agmi" "$v032_sha" >> "$GITHUB_ENV"
+        run: tools/fetch-release-fixture.sh v0.3.2
       - name: Isolated systemd published v0.3.2 seamless upgrade
         timeout-minutes: 8
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
-          set -euo pipefail
-          name="agmi-v032-upgrade-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-            -v "$AGMI_V032_BINARY:/input/agmi-v032:ro" "$FIXTURE_IMAGE_ID"
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite published032 \
-            --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
+          tools/run-systemd-fixture.sh \
+            --name "agmi-v032-upgrade-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            --mount "$AGMI_V032_BINARY:/input/agmi-v032:ro" \
+            --wait-user-systemd \
+            --as-fixture-user \
+            --timeout 180 \
+            -- python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite published032 \
+              --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
 
   acceptance-systemd-seamless:
     name: Acceptance — systemd seamless (${{ matrix.suite }})
@@ -1316,39 +1126,23 @@ jobs:
           fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
           fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Fetch verified format-4 v0.3.2 fixture
-        run: |
-          set -euo pipefail
-          v032_dir="$RUNNER_TEMP/agmi-v032"
-          mkdir -p "$v032_dir"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://github.com/tomismeta/agmi/releases/download/v0.3.2/agmi-v0.3.2-x86_64-unknown-linux-musl.tar.gz" \
-            --output "$v032_dir/agmi-v0.3.2.tar.gz"
-          printf '7256b1546a809edd3e429250b49d17af1df4ed8b428b83f4a1215fdbf57c326d  %s\n' "$v032_dir/agmi-v0.3.2.tar.gz" \
-            | sha256sum --strict --check
-          tar -xzf "$v032_dir/agmi-v0.3.2.tar.gz" -C "$v032_dir" agmi
-          chmod 0755 "$v032_dir/agmi"
-          v032_sha=$(sha256sum "$v032_dir/agmi" | cut -d ' ' -f 1)
-          printf 'AGMI_V032_BINARY=%s\nAGMI_V032_SHA256=%s\n' "$v032_dir/agmi" "$v032_sha" >> "$GITHUB_ENV"
+        run: tools/fetch-release-fixture.sh v0.3.2
       - name: Isolated systemd seamless suite
         timeout-minutes: 8
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
           SUITE: ${{ matrix.suite }}
         run: |
-          set -euo pipefail
-          name="agmi-${SUITE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-            -v "$AGMI_V032_BINARY:/input/agmi-v032:ro" "$FIXTURE_IMAGE_ID"
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite "$SUITE" \
-            --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
+          tools/run-systemd-fixture.sh \
+            --name "agmi-${SUITE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            --mount "$AGMI_V032_BINARY:/input/agmi-v032:ro" \
+            --wait-user-systemd \
+            --as-fixture-user \
+            --timeout 180 \
+            -- python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite "$SUITE" \
+              --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
 
   acceptance-systemd-managed-n-minus-one:
     name: Acceptance — systemd managed N-1 (v0.4.4)
@@ -1376,49 +1170,22 @@ jobs:
           fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
           fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
       - name: Fetch verified published v0.4.4 fixture
-        run: |
-          set -euo pipefail
-          v044_dir="$RUNNER_TEMP/agmi-v044"
-          mkdir -p "$v044_dir"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://github.com/tomismeta/agmi/releases/download/v0.4.4/BUILD-INFO.txt" \
-            --output "$v044_dir/BUILD-INFO.txt"
-          printf 'be226d617f130ab4e58511d1e2de216b8f80941413c061198a1ad8839603d41d  %s\n' "$v044_dir/BUILD-INFO.txt" \
-            | sha256sum --strict --check
-          grep -Fx "package_version=0.4.4" "$v044_dir/BUILD-INFO.txt"
-          grep -Fx "commit=af2119289a794b130df20dcf2b9d4731d6fd23c9" "$v044_dir/BUILD-INFO.txt"
-          grep -Fx "binary_sha256=a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" "$v044_dir/BUILD-INFO.txt"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://github.com/tomismeta/agmi/releases/download/v0.4.4/agmi-v0.4.4-x86_64-unknown-linux-musl.tar.gz" \
-            --output "$v044_dir/agmi-v0.4.4.tar.gz"
-          printf '45c29c9d7878a222a4833cb5e86fc9d890ccf65fc106153b21e9c505592a467a  %s\n' "$v044_dir/agmi-v0.4.4.tar.gz" \
-            | sha256sum --strict --check
-          tar -xzf "$v044_dir/agmi-v0.4.4.tar.gz" -C "$v044_dir"
-          v044_bin="$(find "$v044_dir" -type f -name agmi | head -n 1)"
-          printf 'a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68  %s\n' "$v044_bin" \
-            | sha256sum --strict --check
-          chmod 0755 "$v044_bin"
-          printf 'AGMI_V044_BINARY=%s\nAGMI_V044_SHA256=%s\n' \
-            "$v044_bin" "a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" >> "$GITHUB_ENV"
+        run: tools/fetch-release-fixture.sh v0.4.4
       - name: Isolated systemd managed N-1 suite
         timeout-minutes: 10
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
-          set -euo pipefail
-          name="agmi-managed-n1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-            -v "$AGMI_V044_BINARY:/input/agmi-v044:ro" "$FIXTURE_IMAGE_ID"
-          timeout 60 docker exec "$name" sh -c \
-            'until systemctl start user@17321.service; do sleep 1; done'
-          timeout 240 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite managed-n-minus-one \
-            --old-binary /input/agmi-v044 --old-sha256 "$AGMI_V044_SHA256"
+          tools/run-systemd-fixture.sh \
+            --name "agmi-managed-n1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            --mount "$AGMI_V044_BINARY:/input/agmi-v044:ro" \
+            --wait-user-systemd \
+            --as-fixture-user \
+            --timeout 240 \
+            -- python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite managed-n-minus-one \
+              --old-binary /input/agmi-v044 --old-sha256 "$AGMI_V044_SHA256"
 
   acceptance-storage-runtime:
     name: Acceptance — storage runtime
@@ -1449,14 +1216,11 @@ jobs:
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
-          set -euo pipefail
-          name="agmi-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-            "$FIXTURE_IMAGE_ID"
-          docker exec "$name" python3 -B -u /src/tests/storage_runtime_smoke.py /input/agmi
+          tools/run-systemd-fixture.sh \
+            --name "agmi-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            -- python3 -B -u /src/tests/storage_runtime_smoke.py /input/agmi
 
   qualify-release:
     name: Qualify release artifacts
@@ -1491,6 +1255,10 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
       - name: Download staged release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -1558,19 +1326,7 @@ jobs:
           # Finalize SHA256SUMS, enforce exact 4-entry inventory, and match updater-verify's exact file.
           printf '%s  %s\n' "$CRATE_SHA256" "$crate" >> "$out/assets/SHA256SUMS"
           printf '%s  %s\n' "$FINAL_SUMS_SHA256" "$out/assets/SHA256SUMS" | sha256sum --strict --check
-          python3 -B - "$out/assets" "$archive" "$sources" "$crate" <<'PY'
-          import pathlib, sys
-          assets = pathlib.Path(sys.argv[1])
-          expected_entries = ["BUILD-INFO.txt", sys.argv[2], sys.argv[3], sys.argv[4]]
-          expected_files = set(expected_entries) | {"SHA256SUMS"}
-          actual_files = {p.name for p in assets.iterdir() if p.is_file() and not p.is_symlink()}
-          if actual_files != expected_files:
-              raise SystemExit(f"Unexpected assets directory files: {sorted(actual_files)} != {sorted(expected_files)}")
-          lines = [line for line in (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if line]
-          names = [line.split("  ", 1)[1] for line in lines]
-          if names != expected_entries:
-              raise SystemExit(f"Unexpected SHA256SUMS entries: {names} != {expected_entries}")
-          PY
+          python3 -B tools/ci-helpers.py check-qualify-sums "$out/assets" "$archive" "$sources" "$crate"
           (cd "$out/assets" && sha256sum --strict --check SHA256SUMS)
       - name: Upload qualified Linux x64 candidate and link evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1647,201 +1403,8 @@ jobs:
           pid_rust=$!
           wait "$pid_lake"
           wait "$pid_rust"
-          python3 -B - formal/lean <<'PY'
-          import pathlib, re, subprocess, sys
-          lean_dir = pathlib.Path(sys.argv[1])
-          forbidden_re = re.compile(r"\b(sorry|admit|native_decide|axiom|unsafe)\b")
-          def strip_lean_comments_and_protocol_strings(src: str, allow_protocol_literals: bool) -> str:
-              out, i, n = [], 0, len(src)
-              while i < n:
-                  if src[i:i+2] == "--":
-                      while i < n and src[i] != "\n":
-                          i += 1
-                      continue
-                  if src[i:i+2] == "/-":
-                      depth, i = 1, i + 2
-                      while i < n and depth > 0:
-                          if src[i:i+2] == "/-":
-                              depth += 1
-                              i += 2
-                          elif src[i:i+2] == "-/":
-                              depth -= 1
-                              i += 2
-                          else:
-                              i += 1
-                      out.append(" ")
-                      continue
-                  if src[i] == '"':
-                      j = i + 1
-                      while j < n:
-                          if src[j] == "\\" and j + 1 < n:
-                              j += 2
-                          elif src[j] == '"':
-                              j += 1
-                              break
-                          else:
-                              j += 1
-                      lit = src[i:j]
-                      if allow_protocol_literals and lit in ('"R.admit"', '"R.admit expects 1 argument"'):
-                          out.append('""')
-                      else:
-                          out.append(lit)
-                      i = j
-                      continue
-                  out.append(src[i])
-                  i += 1
-              return "".join(out)
-          for p in sorted(lean_dir.rglob("*.lean")):
-              if ".lake" in p.parts:
-                  continue
-              code_only = strip_lean_comments_and_protocol_strings(p.read_text(encoding="utf-8"), p.name == "Main.lean")
-              if forbidden_re.search(code_only):
-                  raise SystemExit(f"forbidden Lean construct in {p}")
-          expected = [
-              "Agmi.AnswerLoop.reservation_unique",
-              "Agmi.AnswerLoop.no_launch_at_zero_headroom",
-              "Agmi.AnswerLoop.zero_deadline_no_launch",
-              "Agmi.AnswerLoop.charge_exact",
-              "Agmi.AnswerLoop.launch_to_unknown_conserves_charge",
-              "Agmi.AnswerLoop.unknown_stops_inference",
-              "Agmi.AnswerLoop.unknown_only_verified_incumbent",
-              "Agmi.AnswerLoop.veto_excludes_winner",
-              "Agmi.AnswerLoop.swap_preserves_ruling",
-              "Agmi.AnswerLoop.rule_failure_overrides_grade",
-              "Agmi.AnswerLoop.equal_passing_promotes",
-              "Agmi.AnswerLoop.strict_equal_low_keeps",
-              "Agmi.AnswerLoop.lower_grade_blocked_if_incumbent_valid",
-              "Agmi.AnswerLoop.allowance_includes_comparison",
-              "Agmi.AnswerLoop.debit_step_bounded",
-              "Agmi.AnswerLoop.debit_trace_bounded",
-              "Agmi.Fairness.empty_iff_no_choice",
-              "Agmi.Fairness.winner_is_eligible",
-              "Agmi.Fairness.unserved_precedes_served",
-              "Agmi.Fairness.minimum_freshness_due_lane",
-              "Agmi.Fairness.reset_exactly_eligible",
-              "Agmi.Fairness.excluded_bits_preserved",
-              "Agmi.Fairness.winner_marked_served",
-              "Agmi.Fairness.failed_admission_stutters",
-              "Agmi.Fairness.miss_rank_decreases",
-              "Agmi.Fairness.unserved_within_three",
-              "Agmi.Fairness.continuous_within_five",
-              "Agmi.Fairness.five_bound_tight",
-              "Agmi.Fairness.infinite_opportunities_recur",
-              "Agmi.Reconciliation.streak_bounded",
-              "Agmi.Reconciliation.complete_404_advances",
-              "Agmi.Reconciliation.transient_preserves_only_two",
-              "Agmi.Reconciliation.other_resets",
-              "Agmi.Reconciliation.retirement_requires_provenance_age_and_relevance",
-              "Agmi.Reconciliation.blocking_never_decays",
-              "Agmi.Reconciliation.retirement_no_replay_or_certainty_change",
-              "Agmi.Reconciliation.closed_not_automatic",
-              "Agmi.Reconciliation.cadence_floor_monotone",
-              "Agmi.Reconciliation.child_depth_bounded",
-              "Agmi.Reconciliation.complete_target_before_refresh",
-              "Agmi.Reconciliation.partial_never_absent",
-              "Agmi.Reconciliation.dispatch_requires_all_live_fences",
-              "Agmi.Reconciliation.send_requires_commit_and_witness",
-              "Agmi.Lifecycle.cancel_monotone",
-              "Agmi.Lifecycle.rejected_preserves_restoration",
-              "Agmi.Lifecycle.inherited_never_self_cancels",
-              "Agmi.Lifecycle.cancelled_never_restores",
-              "Agmi.Lifecycle.startup_requires_ready_selected_compatible",
-              "Agmi.Lifecycle.clear_source_requires_no_commit",
-              "Agmi.Lifecycle.approval_preserves_target_authority",
-              "Agmi.Lifecycle.shift_preserves_inodes_and_token",
-              "Agmi.Lifecycle.established_never_fresh",
-              "Agmi.Lifecycle.crash_preserves_committed_prefix",
-              "Agmi.Lifecycle.supported_nonterminal_enabled",
-              "Agmi.Lifecycle.progress_step_decreases",
-              "Agmi.Lifecycle.progress_reachable_of_invariant",
-              "Agmi.Lifecycle.preconversion_completable",
-              "Agmi.Lifecycle.cancelled_preconversion_cleanup_reachable",
-              "Agmi.Lifecycle.cancelled_after_switch_reachable",
-              "Agmi.Lifecycle.approved_conversion_pinned_reachable",
-              "Agmi.Lifecycle.preseal_shift_repreview_reachable",
-              "Agmi.Lifecycle.sealed_uniform_shift_resume_reachable",
-              "Agmi.Lifecycle.first_init_interruption_reachable",
-              "Agmi.Lifecycle.supported_deadlock_free",
-              "Agmi.Lifecycle.fair_run_eventually_terminal",
-              "Agmi.Lifecycle.switch_crash_leaves_unloaded_supported",
-              "Agmi.Lifecycle.post_switch_unloaded_recovery_reachable",
-              "Agmi.Outcome.contradiction_no_replay",
-              "Agmi.Outcome.malformed_no_authority",
-              "Agmi.Outcome.mismatch_not_usable",
-              "Agmi.Outcome.queue_implies_pending",
-              "Agmi.Outcome.resource_scope_requires_bound_pending",
-              "Agmi.Outcome.expiry_only_bound_undisputed",
-              "Agmi.Outcome.dispute_survives_clean_expiry",
-              "Agmi.Outcome.failure_not_receipt_final",
-              "Agmi.Outcome.processed_requires_nonce",
-              "Agmi.Outcome.unknown_registration_no_retry",
-              "Agmi.Outcome.minimum_dominates_both",
-              "Agmi.Outcome.registration_floor_saturates",
-              "Agmi.Outcome.clean_refusal_reachable",
-              "Agmi.Outcome.canonical_expiry_reachable",
-              "Agmi.Outcome.usable_iff_authority",
-              "Agmi.Outcome.terminal_markers_block_pending_refusal_expiry",
-              "Agmi.Outcome.duplicate_flight_nonpending_conflict",
-              "Agmi.Outcome.terminal_rejection_strict",
-              "Agmi.UpdatePolicy.unsupported_precedes_identity",
-              "Agmi.UpdatePolicy.identical_never_replaces",
-              "Agmi.UpdatePolicy.older_dirty_unreleased_preserved",
-              "Agmi.UpdatePolicy.same_commit_no_rebuild",
-              "Agmi.UpdatePolicy.equal_version_no_replacement",
-              "Agmi.UpdatePolicy.compare_requires_strict_successor",
-              "Agmi.UpdatePolicy.available_iff_exact_descendant",
-              "Agmi.UpdatePolicy.inverse_requires_exact_ancestry",
-              "Agmi.UpdatePolicy.bad_compare_never_available",
-              "Agmi.UpdatePolicy.foreign_pins_hide_good",
-              "Agmi.UpdatePolicy.fresh_requires_active_success_and_time",
-              "Agmi.UpdatePolicy.selected_digest_never_offers_self",
-              "Agmi.UpdatePolicy.failed_or_elapsed_never_fresh",
-              "Agmi.UpdatePolicy.comparison_finishes_in_two_steps",
-              "Agmi.UpdatePolicy.eligible_successor_reachable",
-              "Agmi.UpdatePolicy.fresh_good_visible_until_due",
-          ]
-          check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected])
-          proc = subprocess.run(
-              ["lake", "env", "lean", "--stdin"],
-              cwd=lean_dir,
-              input=check,
-              capture_output=True,
-              text=True,
-              check=True,
-          )
-          allowed = {"propext", "Classical.choice", "Quot.sound"}
-          seen = set()
-          for line in proc.stdout.splitlines():
-              for t in expected:
-                  if f"'{t}'" in line:
-                      seen.add(t)
-              if "depends on axioms:" in line:
-                  raw = line.split("[", 1)[1].rsplit("]", 1)[0]
-                  extra = {x.strip() for x in raw.split(",") if x.strip()} - allowed
-                  if extra:
-                      raise SystemExit(f"disallowed Lean axioms: {extra}")
-          missing = set(expected) - seen
-          if missing:
-              raise SystemExit(f"missing verified Lean theorem outputs: {sorted(missing)}")
-          PY
-          formal_bin="$(python3 -B - "$formal_artifacts" <<'PY'
-          import json, pathlib, sys
-          exes = []
-          with pathlib.Path(sys.argv[1]).open() as fh:
-              for line in fh:
-                  msg = json.loads(line)
-                  if (
-                      msg.get("reason") == "compiler-artifact"
-                      and msg.get("profile", {}).get("test")
-                      and msg.get("target", {}).get("name") == "formal_conformance"
-                      and msg.get("executable")
-                  ):
-                      exes.append(msg["executable"])
-          if len(exes) != 1:
-              raise SystemExit(f"expected 1 formal_conformance executable, got {exes}")
-          print(exes[0])
-          PY
-          )"
+          python3 -B tools/verify-formal.py lean formal/lean
+          formal_bin="$(python3 -B tools/ci-helpers.py extract-test-bin "$formal_artifacts" formal_conformance)"
           lockstep_out="$(CARGO_MANIFEST_DIR="$PWD" "$formal_bin" --ignored --exact lockstep)"
           printf '%s\n' "$lockstep_out"
           printf '%s\n' "$lockstep_out" | grep -Fq "test result: ok. 1 passed; 0 failed;"
@@ -1882,64 +1445,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/kani-all.log"
           cargo kani --manifest-path formal/kani/Cargo.toml --jobs 4 --output-format terse | tee "$out"
-          python3 -B - "$out" <<'PY'
-          import re, sys
-          text = open(sys.argv[1], encoding="utf-8").read()
-          expected = {
-              "decision::answer_loop::kani_proofs::a_approve",
-              "decision::answer_loop::kani_proofs::a_charge",
-              "decision::answer_loop::kani_proofs::a_clamp",
-              "decision::answer_loop::kani_proofs::a_comparison_inductive",
-              "decision::answer_loop::kani_proofs::a_comparison33_witness",
-              "decision::answer_loop::kani_proofs::a_debit",
-              "decision::answer_loop::kani_proofs::a_directive",
-              "decision::answer_loop::kani_proofs::a_eligible",
-              "decision::answer_loop::kani_proofs::a_run_inductive",
-              "decision::answer_loop::kani_proofs::a_run32_witness",
-              "decision::answer_loop::kani_proofs::a_swap",
-              "decision::answer_loop::kani_proofs::a_verdict",
-              "decision::fairness::kani_proofs::f_bound5",
-              "decision::fairness::kani_proofs::f_choice",
-              "decision::fairness::kani_proofs::f_priority",
-              "decision::fairness::kani_proofs::f_rank",
-              "decision::fairness::kani_proofs::f_reset",
-              "decision::lifecycle::kani_proofs::l_cancel",
-              "decision::lifecycle::kani_proofs::l_fresh",
-              "decision::lifecycle::kani_proofs::l_migration",
-              "decision::lifecycle::kani_proofs::l_progress_action",
-              "decision::lifecycle::kani_proofs::l_startup",
-              "decision::lifecycle::kani_proofs::l_terminal",
-              "decision::outcome::kani_proofs::o_expiry",
-              "decision::outcome::kani_proofs::o_minima",
-              "decision::outcome::kani_proofs::o_processed",
-              "decision::outcome::kani_proofs::o_queue_scope",
-              "decision::outcome::kani_proofs::o_receipt",
-              "decision::outcome::kani_proofs::o_refusal",
-              "decision::outcome::kani_proofs::o_registration",
-              "decision::reconciliation::kani_proofs::r_cadence",
-              "decision::reconciliation::kani_proofs::r_child",
-              "decision::reconciliation::kani_proofs::r_retired",
-              "decision::reconciliation::kani_proofs::r_send",
-              "decision::reconciliation::kani_proofs::r_settlement",
-              "decision::reconciliation::kani_proofs::r_streak",
-              "decision::reconciliation::kani_proofs::r_target",
-              "decision::update_policy::kani_proofs::u_descendant",
-              "decision::update_policy::kani_proofs::u_inverse",
-              "decision::update_policy::kani_proofs::u_notice_scope",
-              "decision::update_policy::kani_proofs::u_notice_time",
-              "decision::update_policy::kani_proofs::u_precedence",
-              "decision::update_policy::kani_proofs::u_progress",
-          }
-          seen = set(re.findall(r"Checking harness ([A-Za-z0-9_:]+)\.\.\.", text))
-          missing = sorted(expected - seen)
-          extra = sorted(seen - expected)
-          if missing or extra:
-              raise SystemExit(f"Kani harness inventory drift: missing={missing} extra={extra}")
-          summary = f"Complete - {len(expected)} successfully verified harnesses, 0 failures, {len(expected)} total."
-          if summary not in text:
-              raise SystemExit(f"Missing expected Kani summary line: {summary}")
-          print(f"Verified exact Kani harness inventory ({len(expected)}/{len(expected)}).")
-          PY
+          python3 -B tools/verify-formal.py kani "$out"
 
   transport-boundaries:
     name: Transport — TLS, proxy, redirect & non-replay boundaries
@@ -1993,6 +1499,8 @@ jobs:
           artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/cand-bin
+      - name: Fetch verified published v0.4.4 fixture
+        run: tools/fetch-release-fixture.sh v0.4.4
       - name: Verify candidate and published v0.4.4 prior binary and run drill
         env:
           CAND_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
@@ -2001,25 +1509,11 @@ jobs:
           cand="$RUNNER_TEMP/cand-bin/agmi"
           printf '%s  %s\n' "$CAND_SHA256" "$cand" | sha256sum --strict --check
           chmod 0755 "$cand"
-          prior_bi="$RUNNER_TEMP/v0.4.4-BUILD-INFO.txt"
-          curl -fsSL -o "$prior_bi" https://github.com/tomismeta/agmi/releases/download/v0.4.4/BUILD-INFO.txt
-          printf '%s  %s\n' "be226d617f130ab4e58511d1e2de216b8f80941413c061198a1ad8839603d41d" "$prior_bi" | sha256sum --strict --check
-          grep -Fx "package_version=0.4.4" "$prior_bi"
-          grep -Fx "commit=af2119289a794b130df20dcf2b9d4731d6fd23c9" "$prior_bi"
-          grep -Fx "binary_sha256=a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" "$prior_bi"
-          prior_tar="$RUNNER_TEMP/agmi-v0.4.4.tar.gz"
-          curl -fsSL -o "$prior_tar" https://github.com/tomismeta/agmi/releases/download/v0.4.4/agmi-v0.4.4-x86_64-unknown-linux-musl.tar.gz
-          printf '%s  %s\n' "45c29c9d7878a222a4833cb5e86fc9d890ccf65fc106153b21e9c505592a467a" "$prior_tar" | sha256sum --strict --check
-          mkdir -p "$RUNNER_TEMP/prior-v0.4.4"
-          tar -xzf "$prior_tar" -C "$RUNNER_TEMP/prior-v0.4.4"
-          prior_bin="$(find "$RUNNER_TEMP/prior-v0.4.4" -type f -name agmi | head -n 1)"
-          printf '%s  %s\n' "a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68" "$prior_bin" | sha256sum --strict --check
-          chmod 0755 "$prior_bin"
           stage="/tmp/agmi-n1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           sudo rm -rf "$stage"
           sudo install -d -m 0755 "$stage"
           sudo install -m 0755 "$cand" "$stage/cand-agmi"
-          sudo install -m 0755 "$prior_bin" "$stage/prior-agmi"
+          sudo install -m 0755 "$AGMI_V044_BINARY" "$stage/prior-agmi"
           sudo install -m 0644 "$PWD/tools/rollback-drill.py" "$stage/rollback-drill.py"
           n1_user="agmi-n1-${GITHUB_RUN_ID}"
           sudo useradd -m -s /bin/bash "$n1_user"
@@ -2065,6 +1559,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
       - name: Enforce fail-closed tier verdict
         shell: bash
         env:
@@ -2072,50 +1570,4 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          python3 -B - <<'PY'
-          import json, os, sys
-          full = os.environ["FULL_TIER"]
-          needs = json.loads(os.environ["NEEDS_JSON"])
-          fast_jobs = ["plan", "rustsec", "debug-build", "core", "smoke", "formal-lean", "formal-kani", "transport-boundaries"]
-          full_jobs = [
-              "acceptance-fixture",
-              "build-rollback-fixture",
-              "release-musl",
-              "crate-verify",
-              "updater-verify",
-              "acceptance-omp-source",
-              "acceptance-omp-musl",
-              "acceptance-systemd-lifecycle",
-              "acceptance-systemd-managed-health",
-              "acceptance-systemd-rollback",
-              "acceptance-systemd-published032",
-              "acceptance-systemd-seamless",
-              "acceptance-systemd-managed-n-minus-one",
-              "acceptance-storage-runtime",
-              "acceptance-n-minus-one",
-              "qualify-release",
-          ]
-          errors = []
-          for job in fast_jobs:
-              res = needs.get(job, {}).get("result")
-              if res != "success":
-                  errors.append(f"fast job {job} result={res!r} (expected 'success')")
-          if full == "true":
-              for job in full_jobs:
-                  res = needs.get(job, {}).get("result")
-                  if res != "success":
-                      errors.append(f"full job {job} result={res!r} (expected 'success')")
-          elif full == "false":
-              for job in full_jobs:
-                  res = needs.get(job, {}).get("result")
-                  if res != "skipped":
-                      errors.append(f"fast-tier run had unexpected full job {job} result={res!r} (expected 'skipped')")
-          else:
-              errors.append(f"invalid plan.outputs.full={full!r}")
-          if errors:
-              for err in errors:
-                  print(f"GATE FAILURE: {err}", file=sys.stderr)
-              raise SystemExit(1)
-          mode = "FULL QUALIFICATION" if full == "true" else "FAST TIER"
-          print(f"CI gate passed ({mode}).")
-          PY
+          python3 -B tools/ci-helpers.py ci-gate

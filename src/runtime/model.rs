@@ -6,7 +6,7 @@ use crate::solver::{
     InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart, ReceivedInference,
     start_preflight,
 };
-use crate::store::ModelProducerDraft;
+use crate::store::{LaneAdmissionContext, ModelAttemptRequest, ModelProducerDraft};
 
 enum Stage {
     Preflight {
@@ -207,16 +207,20 @@ impl ModelSlot {
             preflight_admission: stamp.clone(),
         };
         let Some((op, producer)) = host.store.begin_model_attempt(
-            &host.config,
-            &account,
-            &lane,
-            &stamp,
-            kind,
-            key,
-            &input,
-            retry.map(|op| (op, false)),
-            &captured,
-            draft,
+            LaneAdmissionContext {
+                config: &host.config,
+                account: &account,
+                lane_guard: &lane,
+                stamp: &stamp,
+            },
+            ModelAttemptRequest {
+                lane: kind,
+                key,
+                request: &input,
+                retry: retry.map(|op| (op, false)),
+                policy: &captured,
+                draft,
+            },
         )?
         else {
             return Ok(false);
@@ -386,10 +390,12 @@ impl ModelSlot {
         }
         let deadline = pending.execution_deadline();
         if !host.store.admit_model_launch(
-            &host.config,
-            &account,
-            &lane,
-            &stamp,
+            LaneAdmissionContext {
+                config: &host.config,
+                account: &account,
+                lane_guard: &lane,
+                stamp: &stamp,
+            },
             &key.operation,
             deadline.unix_seconds,
             observation.admit_before,

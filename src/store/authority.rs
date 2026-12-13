@@ -686,6 +686,15 @@ pub(super) fn write_binding_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct BoundStoreOpenOptions {
+    adopt: bool,
+    stopped: bool,
+    allow_format4_authority: bool,
+    require_existing_matching_routing: bool,
+    nonmutating_existing: bool,
+}
+
 impl AccountLock {
     pub(super) fn rotation_lock_file(config: &Config, suffix: &str) -> Result<File> {
         lane_control::opened_file(&lock_path(config, suffix)?, true, false)
@@ -738,7 +747,15 @@ impl AccountLock {
             .map_err(std::io::Error::from)
             .context("another runtime already owns this account")?;
         let store = Self::open_bound_store_inner(
-            &mut file, config, &gate, false, true, false, true, false, None,
+            &mut file,
+            config,
+            &gate,
+            BoundStoreOpenOptions {
+                stopped: true,
+                require_existing_matching_routing: true,
+                ..Default::default()
+            },
+            None,
         )?
         .context("journal not initialized")?;
         Ok((Self(file), gate, store))
@@ -772,7 +789,15 @@ impl AccountLock {
             g.cancel_before_effect()?;
         }
         let store = Self::open_bound_store_inner(
-            &mut file, config, &gate, false, true, false, false, true, None,
+            &mut file,
+            config,
+            &gate,
+            BoundStoreOpenOptions {
+                stopped: true,
+                nonmutating_existing: true,
+                ..Default::default()
+            },
+            None,
         )?
         .context("journal not initialized")?;
         Ok((Self(file), gate, store))
@@ -800,7 +825,16 @@ impl AccountLock {
             .map_err(std::io::Error::from)
             .context("another runtime already owns this account")?;
         let store = Self::open_bound_store_inner(
-            &mut file, config, &gate, true, true, true, false, false, guard,
+            &mut file,
+            config,
+            &gate,
+            BoundStoreOpenOptions {
+                adopt: true,
+                stopped: true,
+                allow_format4_authority: true,
+                ..Default::default()
+            },
+            guard,
         )?;
         Ok(store.map(|store| (Self(file), store)))
     }
@@ -985,23 +1019,33 @@ impl AccountLock {
         stopped: bool,
     ) -> Result<Store> {
         Self::open_bound_store_inner(
-            file, config, gate, adopt, stopped, false, false, false, None,
+            file,
+            config,
+            gate,
+            BoundStoreOpenOptions {
+                adopt,
+                stopped,
+                ..Default::default()
+            },
+            None,
         )?
         .context("bound store missing")
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_bound_store_inner(
         file: &mut File,
         config: &Config,
         gate: &AccountAdmissionGuard,
-        adopt: bool,
-        stopped: bool,
-        allow_format4_authority: bool,
-        require_existing_matching_routing: bool,
-        nonmutating_existing: bool,
+        options: BoundStoreOpenOptions,
         mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
     ) -> Result<Option<Store>> {
+        let BoundStoreOpenOptions {
+            adopt,
+            stopped,
+            allow_format4_authority,
+            require_existing_matching_routing,
+            nonmutating_existing,
+        } = options;
         if config.network.address.is_empty()
             || config.network.credential_file.as_os_str().is_empty()
         {
@@ -1366,7 +1410,14 @@ impl AccountLock {
             }
         };
         let result = Self::open_bound_store_inner(
-            &mut file, config, gate, false, stopped, false, false, false, guard,
+            &mut file,
+            config,
+            gate,
+            BoundStoreOpenOptions {
+                stopped,
+                ..Default::default()
+            },
+            guard,
         )
         .and_then(|store| store.context("bound store missing"));
         if stopped {

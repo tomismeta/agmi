@@ -55,11 +55,13 @@ pub(super) fn write_owned_file(
     Ok(())
 }
 pub(super) fn sync_directory(path: &Path) -> Result<()> {
-    let file = File::open(path)?;
-    file.sync_all()?;
+    crate::fs_util::sync_directory(path)?;
     #[cfg(target_os = "linux")]
-    crate::os::files::syncfs(&file)
-        .map_err(|_| anyhow::anyhow!("cannot sync installer filesystem"))?;
+    {
+        let file = File::open(path)?;
+        crate::os::files::syncfs(&file)
+            .map_err(|_| anyhow::anyhow!("cannot sync installer filesystem"))?;
+    }
     Ok(())
 }
 pub(super) fn copy_candidate(
@@ -249,8 +251,7 @@ pub(super) fn validate_release_metadata(release: &Path, id: &str, retained: bool
         let template = rendered.replace(id, "@AGMI_RELEASE_ID@");
         ensure!(
             !rendered.contains("@AGMI_RELEASE_ID@")
-                && format!("{:x}", Sha256::digest(template.as_bytes()))
-                    == metadata(&embedded, key)?,
+                && crate::fs_util::sha256_hex(template.as_bytes()) == metadata(&embedded, key)?,
             "release unit does not match embedded template"
         );
     }

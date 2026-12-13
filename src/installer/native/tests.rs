@@ -4,18 +4,19 @@ static TEST_SERIAL: Mutex<()> = Mutex::new(());
 #[test]
 fn manager_unit_entry_sanitizes_untrusted_properties() {
     let valid_rel = format!("r-{}", "a".repeat(64));
+    let valid_desc = format!("agmi — Agent network harness [release={valid_rel}]");
     let entry = manager_unit_entry(
         "agmi.service",
-        Some("loaded"),
-        Some("active"),
-        Some("running"),
-        Some("enabled"),
-        Some("123"),
-        Some(&format!(
-            "agmi — Agent network harness [release={valid_rel}]"
-        )),
-        None,
-        None,
+        ManagerUnitProperties {
+            load: Some("loaded"),
+            active: Some("active"),
+            substate: Some("running"),
+            unit_file_state: Some("enabled"),
+            pid: Some("123"),
+            description: Some(&valid_desc),
+            probe: None,
+            error: None,
+        },
     );
     assert_eq!(entry["unit"], "agmi.service");
     assert_eq!(entry["load"], "loaded");
@@ -27,16 +28,19 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
     assert!(entry.get("result").is_none());
     assert!(entry["error"].is_null());
 
+    let probe_desc = format!("agmi health [release={valid_rel}]");
     let probe = manager_unit_entry(
         "agmi-health.service",
-        Some("loaded"),
-        Some("active"),
-        Some("running"),
-        Some("static"),
-        Some("7"),
-        Some(&format!("agmi health [release={valid_rel}]")),
-        Some((Some("success"), Some("0"))),
-        None,
+        ManagerUnitProperties {
+            load: Some("loaded"),
+            active: Some("active"),
+            substate: Some("running"),
+            unit_file_state: Some("static"),
+            pid: Some("7"),
+            description: Some(&probe_desc),
+            probe: Some((Some("success"), Some("0"))),
+            error: None,
+        },
     );
     assert_eq!(probe["unit_file_state"], "static");
     assert_eq!(probe["loaded_release"], valid_rel);
@@ -44,16 +48,19 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
     assert_eq!(probe["exit_code"], 0);
 
     // Untrusted manager output collapses to bounded explicit values.
+    let long_substate = "x".repeat(200);
     let hostile = manager_unit_entry(
         "agmi-health.service",
-        Some("loaded\ninjected"),
-        Some("ACTIVE"),
-        Some(&"x".repeat(200)),
-        Some("enabled\ninjected"),
-        Some("0"),
-        Some("hostile [release=r-NOTHEX;rm]"),
-        Some((Some("weird;`rm -rf /`"), Some("99999999999"))),
-        None,
+        ManagerUnitProperties {
+            load: Some("loaded\ninjected"),
+            active: Some("ACTIVE"),
+            substate: Some(&long_substate),
+            unit_file_state: Some("enabled\ninjected"),
+            pid: Some("0"),
+            description: Some("hostile [release=r-NOTHEX;rm]"),
+            probe: Some((Some("weird;`rm -rf /`"), Some("99999999999"))),
+            error: None,
+        },
     );
     assert_eq!(hostile["load"], "unavailable");
     assert_eq!(hostile["active"], "unavailable");
@@ -66,14 +73,10 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
 
     let missing = manager_unit_entry(
         "agmi.service",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some("client_error"),
+        ManagerUnitProperties {
+            error: Some("client_error"),
+            ..Default::default()
+        },
     );
     assert_eq!(missing["error"], "client_error");
     assert_eq!(missing["load"], "unavailable");
@@ -82,14 +85,12 @@ fn manager_unit_entry_sanitizes_untrusted_properties() {
 
     let absent = manager_unit_entry(
         "agmi-health.timer",
-        Some("not-found"),
-        None,
-        None,
-        Some("linked"),
-        None,
-        None,
-        None,
-        Some("unavailable"),
+        ManagerUnitProperties {
+            load: Some("not-found"),
+            unit_file_state: Some("linked"),
+            error: Some("unavailable"),
+            ..Default::default()
+        },
     );
     assert_eq!(absent["load"], "not-found");
     assert_eq!(absent["unit_file_state"], "linked");

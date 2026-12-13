@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Fetch and cryptographically verify pinned release fixtures for CI acceptance jobs.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  tools/fetch-release-fixture.sh v0.3.2
+  tools/fetch-release-fixture.sh v0.4.4
+  tools/fetch-release-fixture.sh omp <version> <sha256>
+EOF
+}
+
+fetch_https() {
+  local url="$1"
+  local dest="$2"
+  curl --fail --silent --show-error --location \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    "$url" --output "$dest"
+}
+
+verify_sha256() {
+  local expected="$1"
+  local path="$2"
+  printf '%s  %s\n' "$expected" "$path" | sha256sum --strict --check
+}
+
+if (( $# < 1 )); then
+  usage
+  exit 2
+fi
+
+case "$1" in
+  v0.3.2)
+    (( $# == 1 )) || { usage; exit 2; }
+    : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
+    v032_dir="$RUNNER_TEMP/agmi-v032"
+    rm -rf "$v032_dir"
+    mkdir -p "$v032_dir"
+    tarball="$v032_dir/agmi-v0.3.2.tar.gz"
+    fetch_https \
+      "https://github.com/tomismeta/agmi/releases/download/v0.3.2/agmi-v0.3.2-x86_64-unknown-linux-musl.tar.gz" \
+      "$tarball"
+    verify_sha256 "7256b1546a809edd3e429250b49d17af1df4ed8b428b83f4a1215fdbf57c326d" "$tarball"
+    tar -xzf "$tarball" -C "$v032_dir" agmi
+    test -f "$v032_dir/agmi" && test ! -L "$v032_dir/agmi"
+    chmod 0755 "$v032_dir/agmi"
+    v032_sha="$(sha256sum "$v032_dir/agmi" | cut -d ' ' -f 1)"
+    if [[ -n "${GITHUB_ENV:-}" ]]; then
+      printf 'AGMI_V032_BINARY=%s\nAGMI_V032_SHA256=%s\n' "$v032_dir/agmi" "$v032_sha" >> "$GITHUB_ENV"
+    fi
+    ;;
+  v0.4.4)
+    (( $# == 1 )) || { usage; exit 2; }
+    : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
+    v044_dir="$RUNNER_TEMP/agmi-v044"
+    rm -rf "$v044_dir"
+    mkdir -p "$v044_dir"
+    build_info="$v044_dir/BUILD-INFO.txt"
+    tarball="$v044_dir/agmi-v0.4.4.tar.gz"
+    binary_sha="a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68"
+    fetch_https \
+      "https://github.com/tomismeta/agmi/releases/download/v0.4.4/BUILD-INFO.txt" \
+      "$build_info"
+    verify_sha256 "be226d617f130ab4e58511d1e2de216b8f80941413c061198a1ad8839603d41d" "$build_info"
+    grep -Fx "package_version=0.4.4" "$build_info"
+    grep -Fx "commit=af2119289a794b130df20dcf2b9d4731d6fd23c9" "$build_info"
+    grep -Fx "binary_sha256=$binary_sha" "$build_info"
+    fetch_https \
+      "https://github.com/tomismeta/agmi/releases/download/v0.4.4/agmi-v0.4.4-x86_64-unknown-linux-musl.tar.gz" \
+      "$tarball"
+    verify_sha256 "45c29c9d7878a222a4833cb5e86fc9d890ccf65fc106153b21e9c505592a467a" "$tarball"
+    tar -xzf "$tarball" -C "$v044_dir"
+    v044_bin="$(find "$v044_dir" -type f -name agmi | head -n 1)"
+    test -n "$v044_bin" && test -f "$v044_bin" && test ! -L "$v044_bin"
+    verify_sha256 "$binary_sha" "$v044_bin"
+    chmod 0755 "$v044_bin"
+    if [[ -n "${GITHUB_ENV:-}" ]]; then
+      printf 'AGMI_V044_BINARY=%s\nAGMI_V044_SHA256=%s\n' "$v044_bin" "$binary_sha" >> "$GITHUB_ENV"
+    fi
+    ;;
+  omp)
+    (( $# == 3 )) || { usage; exit 2; }
+    version="$2"
+    sha256="$3"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid omp version: $version" >&2; exit 2; }
+    [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: invalid omp sha256: $sha256" >&2; exit 2; }
+    : "${HOME:?HOME must be set}"
+    omp_dir="$HOME/.agmi-ci-omp"
+    install -d -m 0700 "$omp_dir"
+    output="$omp_dir/omp-$version"
+    fetch_https \
+      "https://github.com/can1357/oh-my-pi/releases/download/v$version/omp-linux-x64" \
+      "$output"
+    verify_sha256 "$sha256" "$output"
+    chmod 0755 "$output"
+    ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "ERROR: unknown fixture target: $1" >&2
+    usage
+    exit 2
+    ;;
+esac

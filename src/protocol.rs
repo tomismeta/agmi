@@ -365,6 +365,16 @@ impl std::fmt::Display for CredentialFormatError {
 
 impl std::error::Error for CredentialFormatError {}
 
+struct QueryRequest<'a> {
+    endpoint: Endpoint,
+    parameter: Option<&'a str>,
+    payload: Option<&'a Value>,
+    page: Option<(u64, u64)>,
+    deadline: Duration,
+    meta: RequestMeta,
+    header_slot: Option<HeaderRestrictionsSlot>,
+}
+
 impl Protocol {
     pub fn new(config: &Config) -> Result<Self> {
         config.validate()?;
@@ -475,15 +485,15 @@ impl Protocol {
                 "read endpoint belongs to a different account"
             );
         }
-        self.request_query(
+        self.request_query(QueryRequest {
             endpoint,
             parameter,
-            None,
-            None,
-            deadline.0,
+            payload: None,
+            page: None,
+            deadline: deadline.0,
             meta,
             header_slot,
-        )?
+        })?
         .await
     }
 
@@ -520,15 +530,15 @@ impl Protocol {
         header_slot: Option<HeaderRestrictionsSlot>,
     ) -> Result<HostedResponse> {
         ensure!((1..=100).contains(&limit), "invalid inventory page bounds");
-        self.request_query(
-            Endpoint::Assignments,
-            None,
-            None,
-            Some((offset, limit)),
-            deadline.0,
+        self.request_query(QueryRequest {
+            endpoint: Endpoint::Assignments,
+            parameter: None,
+            payload: None,
+            page: Some((offset, limit)),
+            deadline: deadline.0,
             meta,
             header_slot,
-        )?
+        })?
         .await
     }
 
@@ -570,20 +580,30 @@ impl Protocol {
         } else {
             Some(payload)
         };
-        self.request_query(endpoint, None, body, None, deadline.0, meta, header_slot)
+        self.request_query(QueryRequest {
+            endpoint,
+            parameter: None,
+            payload: body,
+            page: None,
+            deadline: deadline.0,
+            meta,
+            header_slot,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn request_query(
         &self,
-        endpoint: Endpoint,
-        parameter: Option<&str>,
-        payload: Option<&Value>,
-        page: Option<(u64, u64)>,
-        deadline: Duration,
-        meta: RequestMeta,
-        header_slot: Option<HeaderRestrictionsSlot>,
+        req: QueryRequest<'_>,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
+        let QueryRequest {
+            endpoint,
+            parameter,
+            payload,
+            page,
+            deadline,
+            meta,
+            header_slot,
+        } = req;
         let mut url = self
             .api
             .url(&self.origin, &self.chain, endpoint, parameter)?;

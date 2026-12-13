@@ -46,10 +46,7 @@ pub(crate) struct Record {
     pub payload: Value,
 }
 fn hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::fs_util::is_lower_hex(value, length)
 }
 fn release(value: &str) -> bool {
     value.strip_prefix("r-").is_some_and(|v| hex(v, 64))

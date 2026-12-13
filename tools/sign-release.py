@@ -477,12 +477,38 @@ def verify_build_info(
     return fields
 
 
+def verify_expected_binary_sha256(
+    fields: dict[str, str], expected_binary_sha256: str | None
+) -> None:
+    if expected_binary_sha256 is None:
+        return
+    if not HEX64_RE.fullmatch(expected_binary_sha256):
+        raise SigningError(
+            f"invalid --expected-binary-sha256 (expected 64 lowercase hex): {expected_binary_sha256!r}"
+        )
+    actual = fields.get("binary_sha256")
+    if actual != expected_binary_sha256:
+        raise SigningError(
+            f"BUILD-INFO.txt binary_sha256 mismatch: expected {expected_binary_sha256!r}, got {actual!r}"
+        )
+
+
 def cmd_sign(args: argparse.Namespace) -> int:
     os.umask(0o077)
     require_openssl_v3_plus()
     validate_version_and_target(args.version, args.target)
     priv_paths = [Path(p) for p in args.private_key]
     expect_ids = validate_expected_key_ids(args.expect_key_id, len(priv_paths))
+    if not HEX40_RE.fullmatch(args.expected_commit):
+        raise SigningError(
+            f"invalid --expected-commit (expected 40 lowercase hex): {args.expected_commit!r}"
+        )
+    if args.expected_binary_sha256 is not None and not HEX64_RE.fullmatch(
+        args.expected_binary_sha256
+    ):
+        raise SigningError(
+            f"invalid --expected-binary-sha256 (expected 64 lowercase hex): {args.expected_binary_sha256!r}"
+        )
     assets_dir = validate_assets_dir(Path(args.assets))
 
     sig_path = assets_dir / "SHA256SUMS.sig"
@@ -509,6 +535,14 @@ def cmd_sign(args: argparse.Namespace) -> int:
     sums_bytes, sums_stat_before = read_regular_bytes(sums_path, SUMS_MAX_BYTES, 1, "SHA256SUMS")
     sums_map = parse_sums(sums_bytes, args.version, args.target)
     verify_payload_hashes(assets_dir, sums_map)
+    fields = verify_build_info(
+        assets_dir,
+        sums_map["BUILD-INFO.txt"],
+        args.version,
+        args.target,
+        args.expected_commit,
+    )
+    verify_expected_binary_sha256(fields, args.expected_binary_sha256)
 
     with tempfile.TemporaryDirectory(prefix="agmi-sign-") as td:
         work_dir = Path(td)
@@ -596,6 +630,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise SigningError(
             f"invalid --expected-commit (expected 40 lowercase hex): {args.expected_commit!r}"
         )
+    if args.expected_binary_sha256 is not None and not HEX64_RE.fullmatch(
+        args.expected_binary_sha256
+    ):
+        raise SigningError(
+            f"invalid --expected-binary-sha256 (expected 64 lowercase hex): {args.expected_binary_sha256!r}"
+        )
     assets_dir = validate_assets_dir(Path(args.assets))
 
     sig_bytes, _ = read_regular_bytes(
@@ -643,13 +683,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
     # Only after every authorized Ed25519 signature verifies over raw SHA256SUMS bytes:
     sums_map = parse_sums(sums_bytes, args.version, args.target)
     verify_payload_hashes(assets_dir, sums_map)
-    verify_build_info(
+    fields = verify_build_info(
         assets_dir,
         sums_map["BUILD-INFO.txt"],
         args.version,
         args.target,
         args.expected_commit,
     )
+    verify_expected_binary_sha256(fields, args.expected_binary_sha256)
     sums_sha = hashlib.sha256(sums_bytes).hexdigest()
     print(
         f"Verified {assets_dir / 'SHA256SUMS.sig'} (version={args.version} target={args.target} "
@@ -670,6 +711,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--target", required=True, help="Target triple (e.g. x86_64-unknown-linux-musl)")
     p_sign.add_argument("--private-key", action="append", required=True, help="Path to Ed25519 private key PEM (1 or 2)")
     p_sign.add_argument("--expect-key-id", action="append", required=True, help="Expected 64-lowerhex key ID (1 or 2)")
+    p_sign.add_argument("--expected-commit", required=True, help="Expected 40-lowerhex git commit in BUILD-INFO.txt")
+    p_sign.add_argument("--expected-binary-sha256", default=None, help="Optional expected 64-lowerhex binary_sha256 in BUILD-INFO.txt")
     p_sign.set_defaults(func=cmd_sign)
 
     p_verify = sub.add_parser("verify", help="Verify SHA256SUMS.sig, SHA256SUMS, all 4 payloads, and BUILD-INFO.txt")
@@ -679,6 +722,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--public-key", action="append", required=True, help="Path to Ed25519 public key PEM (1 or 2)")
     p_verify.add_argument("--expect-key-id", action="append", required=True, help="Expected 64-lowerhex key ID (1 or 2)")
     p_verify.add_argument("--expected-commit", default=None, help="Optional expected 40-lowerhex git commit in BUILD-INFO.txt")
+    p_verify.add_argument("--expected-binary-sha256", default=None, help="Optional expected 64-lowerhex binary_sha256 in BUILD-INFO.txt")
     p_verify.set_defaults(func=cmd_verify)
 
     return parser

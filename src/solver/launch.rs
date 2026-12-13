@@ -325,11 +325,7 @@ pub(crate) fn new_invocation_id() -> Result<String> {
     ))
 }
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
+    crate::fs_util::now_unix_seconds()
 }
 fn evidence(
     phase: NativePhase,

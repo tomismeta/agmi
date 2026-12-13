@@ -484,16 +484,20 @@ fn pause_fences_model_production_and_pending_launch_without_retagging_producer()
         let gate = LaneAdmissionGuard::try_acquire(config, LaneId::Answer).unwrap();
         store
             .begin_model_attempt(
-                config,
-                &account,
-                &gate,
-                &original,
-                LaneId::Answer,
-                "8:model",
-                &input,
-                None,
-                &policy,
-                draft,
+                LaneAdmissionContext {
+                    config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &original,
+                },
+                ModelAttemptRequest {
+                    lane: LaneId::Answer,
+                    key: "8:model",
+                    request: &input,
+                    retry: None,
+                    policy: &policy,
+                    draft,
+                },
             )
             .unwrap()
             .unwrap()
@@ -517,19 +521,24 @@ fn pause_fences_model_production_and_pending_launch_without_retagging_producer()
                 attempted_stamp,
                 "answer-after-pause",
             );
+            let admission = LaneAdmissionContext {
+                config,
+                account: &account,
+                lane_guard: &gate,
+                stamp: attempted_stamp,
+            };
             assert!(
                 store
                     .begin_model_attempt(
-                        config,
-                        &account,
-                        &gate,
-                        attempted_stamp,
-                        LaneId::Answer,
-                        "9:blocked-model",
-                        &input,
-                        None,
-                        &policy,
-                        draft
+                        admission,
+                        ModelAttemptRequest {
+                            lane: LaneId::Answer,
+                            key: "9:blocked-model",
+                            request: &input,
+                            retry: None,
+                            policy: &policy,
+                            draft,
+                        },
                     )
                     .unwrap()
                     .is_none()
@@ -537,10 +546,7 @@ fn pause_fences_model_production_and_pending_launch_without_retagging_producer()
             assert!(
                 !store
                     .admit_model_launch(
-                        config,
-                        &account,
-                        &gate,
-                        attempted_stamp,
+                        admission,
                         &producer.operation,
                         execution_deadline,
                         observation_admit_before,
@@ -561,18 +567,24 @@ fn pause_fences_model_production_and_pending_launch_without_retagging_producer()
             model_input(config, LaneId::Judge, &current, "judge-during-answer-pause");
         let account = AccountAdmissionGuard::try_acquire(config).unwrap();
         let gate = LaneAdmissionGuard::try_acquire(config, LaneId::Judge).unwrap();
+        let admission = LaneAdmissionContext {
+            config,
+            account: &account,
+            lane_guard: &gate,
+            stamp: &current,
+        };
+        let judge_key = "c".repeat(64);
         let (judge, provenance) = store
             .begin_model_attempt(
-                config,
-                &account,
-                &gate,
-                &current,
-                LaneId::Judge,
-                &"c".repeat(64),
-                &input,
-                None,
-                &policy,
-                draft,
+                admission,
+                ModelAttemptRequest {
+                    lane: LaneId::Judge,
+                    key: &judge_key,
+                    request: &input,
+                    retry: None,
+                    policy: &policy,
+                    draft,
+                },
             )
             .unwrap()
             .unwrap();
@@ -582,10 +594,7 @@ fn pause_fences_model_production_and_pending_launch_without_retagging_producer()
         assert!(
             store
                 .admit_model_launch(
-                    config,
-                    &account,
-                    &gate,
-                    &current,
+                    admission,
                     &provenance.operation,
                     execution_deadline,
                     observation_admit_before,
@@ -605,10 +614,12 @@ fn pause_fences_model_production_and_pending_launch_without_retagging_producer()
     assert!(
         !store
             .admit_model_launch(
-                config,
-                &account,
-                &gate,
-                &original,
+                LaneAdmissionContext {
+                    config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &original,
+                },
                 &producer.operation,
                 execution_deadline,
                 observation_admit_before,
@@ -620,10 +631,12 @@ fn pause_fences_model_production_and_pending_launch_without_retagging_producer()
     assert!(
         store
             .admit_model_launch(
-                config,
-                &account,
-                &gate,
-                &fresh,
+                LaneAdmissionContext {
+                    config,
+                    account: &account,
+                    lane_guard: &gate,
+                    stamp: &fresh,
+                },
                 &producer.operation,
                 execution_deadline,
                 observation_admit_before,

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     path::PathBuf,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, UNIX_EPOCH},
 };
 use tokio::sync::watch;
 
@@ -85,11 +85,7 @@ pub(super) fn source_failure_with_headers(
     None
 }
 pub(super) fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
+    crate::fs_util::now_unix_seconds()
 }
 pub(super) fn retry_floor(value: &str) -> Option<i64> {
     let cap = now().saturating_add(MAX_RETRY_FLOOR_SECONDS);

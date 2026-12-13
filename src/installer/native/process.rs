@@ -366,25 +366,36 @@ pub(super) fn extract_unit_release_id(description: Option<&str>) -> Option<&str>
     let rest = text.rsplit_once("[release=")?.1;
     let id = rest.strip_suffix(']')?;
     let hex = id.strip_prefix("r-")?;
-    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(id)
+    crate::fs_util::is_lower_hex(hex, 64).then_some(id)
+}
+
+#[derive(Default)]
+pub(super) struct ManagerUnitProperties<'a> {
+    pub(super) load: Option<&'a str>,
+    pub(super) active: Option<&'a str>,
+    pub(super) substate: Option<&'a str>,
+    pub(super) unit_file_state: Option<&'a str>,
+    pub(super) pid: Option<&'a str>,
+    pub(super) description: Option<&'a str>,
+    pub(super) probe: Option<(Option<&'a str>, Option<&'a str>)>,
+    pub(super) error: Option<&'static str>,
 }
 
 /// One typed unit entry from already-fetched property strings. Pure and
 /// bounded for tests; the caller reports fetch failures via `error`.
 /// `probe` carries the health-probe result/exit properties; other units
 /// omit them.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn manager_unit_entry(
-    unit: &'static str,
-    load: Option<&str>,
-    active: Option<&str>,
-    substate: Option<&str>,
-    unit_file_state: Option<&str>,
-    pid: Option<&str>,
-    description: Option<&str>,
-    probe: Option<(Option<&str>, Option<&str>)>,
-    error: Option<&'static str>,
-) -> Value {
+pub(super) fn manager_unit_entry(unit: &'static str, props: ManagerUnitProperties<'_>) -> Value {
+    let ManagerUnitProperties {
+        load,
+        active,
+        substate,
+        unit_file_state,
+        pid,
+        description,
+        probe,
+        error,
+    } = props;
     let mut entry = serde_json::Map::new();
     entry.insert("unit".into(), Value::String(unit.to_owned()));
     entry.insert(

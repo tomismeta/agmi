@@ -4,7 +4,7 @@ End-to-end release, offline Ed25519 signing, verification, and key-rotation runb
 
 ## 1. Candidate Preparation & Qualification
 1. Prepare the release candidate commit in an isolated checkout based on `origin/main`, including:
-   - Final `Cargo.toml` version bump and `Cargo.lock` verification (only audited dependencies; single locked `ring` version; zero `formal/`, `tools/`, or `tests/formal_conformance.rs` files in `cargo package --list --locked`).
+   - Final `Cargo.toml` version bump and `Cargo.lock` verification (only audited dependencies; single locked `ring` version; zero `formal/`, `tools/`, or `tests/formal_conformance*` files in `cargo package --list --locked`).
    - Audited production Ed25519 release public key(s) configured across the runtime pins (`src/update.rs` `RELEASE_KEYS` and matching repository variable `AGMI_EXPECT_RELEASE_KEY_IDS`) and publisher gate (`.github/workflows/publish-crate.yml` `PINNED_RELEASE_KEYS_JSON`). In steady state and rotation stage R1 both sets match; during rotation stage R2 runtime pins advance to `[B]` while publisher pins intentionally stay `[A, B]` (see §5).
    - Final `CHANGELOG.md` and `README.md` updates **before** qualification so the CI-qualified canary binary reports `X.Y.Z` and matches the tagged release binary.
 2. Run deterministic **local developer rehearsal** (formatting, Clippy, dependency/package-list policy, unit tests, `test_qualification.py`, `test_release_signing.py`, Lean 4 + axiom/lockstep oracle, transport boundary fixture, and cases 1–12 of the bidirectional N−1 rollback drill using debug `target/debug/agmi`, skipping Case 13 without touching the operator's account home) plus RustSec audit (`cargo audit --file /absolute/path/to/agmi/Cargo.lock --deny warnings` from outside the checkout):
@@ -31,19 +31,37 @@ Follow [docs/CANARY-QUALIFICATION.md](CANARY-QUALIFICATION.md):
 - **Note on bundled guidance updates:** If bundled default prompt files (`defaults/answerloop_*.md`) changed in a release, upgrade between active AnswerLoop epochs (or with `--drain-seconds`) so any completed unsent `generated` winner submits before switching to the new `producer_revision`.
 - Verify `tools/live-qualify.py --confirm` (`0` hard failures, flat RSS/FD/WAL trend), run the live epoch soak (`NRestarts=0` excluding documented manual restart), complete read-only operator verification, and drill quiesced rollback (`agmi update --release <prior-release-id>`) and forward activation.
 
-## 3. Offline Ed25519 Key Setup (One-Time / Rotation)
-Generate and back up release signing keys strictly **offline** on a controlled signing host outside GitHub and CI (OpenSSL `>= 3`):
+## 3. Ed25519 Key Setup & Custody
+
+Releases are signed using a maintainer-controlled Ed25519 software key kept outside GitHub Actions and CI (OpenSSL `>= 3`). The public key is pinned in the updater (`src/update.rs`) and publication workflow (`.github/workflows/publish-crate.yml`). Signing-key protection, offline handling, and backup recovery are operational responsibilities, not guarantees provided by `agmi` (see [SECURITY.md](../SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
+
+One-time or rotation key generation (OpenSSL `>= 3`):
 ```sh
 umask 077
 openssl genpkey -algorithm ED25519 -aes-256-cbc -out agmi-release-key.pem
 chmod 0600 agmi-release-key.pem
 openssl pkey -in agmi-release-key.pem -pubout -out agmi-release-key.pub.pem
 ```
-Derive the raw 32-byte public key hex and 64-lowerhex `key_id` (`sha256(raw_32_bytes)`) from the verified 44-byte Ed25519 SPKI DER (`302a300506032b6570032100` + 32 bytes). Keep an encrypted backup of the private key under separate physical custody with a tested recovery procedure. Only the public key, key ID fingerprint, and final detached `SHA256SUMS.sig` may leave offline custody.
+Derive the raw 32-byte public key hex and 64-lowerhex `key_id` (`sha256(raw_32_bytes)`) from the verified 44-byte Ed25519 SPKI DER (`302a300506032b6570032100` + 32 bytes). Never store the private key in GitHub Actions or CI.
 
-Active production release public key fingerprint (`v0.5.0+`):
+Active production release public key (`v0.5.0+`):
 - `key_id` (`sha256(raw_ed25519_pubkey)`): `ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038`
-- Raw Ed25519 public key (hex): `d3f9a8c1bf3641cc9248a21d1447331db94b1e9d51cdff5ef9d5968ef551b46e`
+- Raw 32-byte Ed25519 public key (hex): `d3f9a8c1bf3641cc9248a21d1447331db94b1e9d51cdff5ef9d5968ef551b46e`
+
+To materialize `agmi-release-key.pub.pem` from the published raw 32-byte public key hex (verifying the `key_id` fingerprint before writing) so you can run `tools/sign-release.py verify` out of the box:
+```sh
+python3 -B -c '
+import base64, hashlib, pathlib
+raw = bytes.fromhex("d3f9a8c1bf3641cc9248a21d1447331db94b1e9d51cdff5ef9d5968ef551b46e")
+assert hashlib.sha256(raw).hexdigest() == "ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038"
+der = bytes.fromhex("302a300506032b6570032100") + raw
+b64 = base64.encodebytes(der).decode("ascii")
+pathlib.Path("agmi-release-key.pub.pem").write_text(
+    f"-----BEGIN PUBLIC KEY-----\n{b64}-----END PUBLIC KEY-----\n",
+    encoding="ascii",
+)
+'
+```
 
 ## 4. Tag, Offline Signing, Draft-Before-Publish & `crates.io` Publish
 1. After explicit canary sign-off, fast-forward `main` to the exact qualified canary SHA and push annotated tag `vX.Y.Z` on that identical SHA.
@@ -54,34 +72,37 @@ Active production release public key fingerprint (`v0.5.0+`):
    - `agmi-X.Y.Z-third-party-sources.tar.gz`
    - `agmi-X.Y.Z.crate`
    Verify that tag-CI `BUILD-INFO.txt` `commit` matches the exact qualified canary commit SHA, `binary_sha256` matches the soaked canary binary digest, and `sha256sum --strict --check SHA256SUMS` passes (hold and re-qualify if anything diverges).
-3. Transfer the 5 verified unsigned CI files to the offline signing host and sign the exact 4-line `SHA256SUMS` bytes to produce the **6th public release asset** (`SHA256SUMS.sig`):
+3. Transfer the 5 verified unsigned CI files to the maintainer signing machine and sign the exact 4-line `SHA256SUMS` bytes to produce the **6th public release asset** (`SHA256SUMS.sig`). Always bind `--expected-commit` to the exact tag commit and `--expected-binary-sha256` to the independently recorded soaked canary binary digest (refusing mismatches before private-key derivation or signing; this metadata digest guard complements rather than replaces archive extraction and independent binary hashing):
    ```sh
    python3 -B tools/sign-release.py sign \
      --assets /path/to/ci-assets \
      --version X.Y.Z \
      --target x86_64-unknown-linux-musl \
-     --private-key /secure/offline/agmi-release-key.pem \
-     --expect-key-id <64-lowerhex-key-id>
+     --private-key /path/to/agmi-release-key.pem \
+     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 \
+     --expected-commit <40-lowerhex-tag-commit> \
+     --expected-binary-sha256 <64-lowerhex-soaked-binary-sha256>
 
    python3 -B tools/sign-release.py verify \
      --assets /path/to/ci-assets \
      --version X.Y.Z \
      --target x86_64-unknown-linux-musl \
      --public-key /path/to/agmi-release-key.pub.pem \
-     --expect-key-id <64-lowerhex-key-id> \
-     --expected-commit <40-lowerhex-tag-commit>
+     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 \
+     --expected-commit <40-lowerhex-tag-commit> \
+     --expected-binary-sha256 <64-lowerhex-soaked-binary-sha256>
    ```
    (During a dual-key rotation overlap, pass `--private-key` / `--public-key` and `--expect-key-id` twice; `tools/sign-release.py` sorts rows strictly ascending by key ID.)
 4. Stage and publish the GitHub Release via **draft-before-publish** (all **6 public release assets**, without advancing `/releases/latest` yet):
-   - Create a `--draft` release for `vX.Y.Z` and upload all **6** public release assets (the 5 unsigned CI-produced artifacts + offline-signed `SHA256SUMS.sig`: `BUILD-INFO.txt`, `SHA256SUMS`, `SHA256SUMS.sig`, `agmi-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`, `agmi-X.Y.Z-third-party-sources.tar.gz`, `agmi-X.Y.Z.crate`) sequentially with `--clobber`.
-   - While still in **draft**, re-download all **6** assets into a fresh directory, compare the **5** unsigned CI-produced files byte-for-byte with `cmp` against the trusted tag-CI artifacts, compare `SHA256SUMS.sig` byte-for-byte with `cmp` against the offline copy, and re-run `tools/sign-release.py verify --expected-commit <tag-commit>`.
+   - Create a `--draft` release for `vX.Y.Z` and upload all **6** public release assets (the 5 unsigned CI-produced artifacts + signed `SHA256SUMS.sig`: `BUILD-INFO.txt`, `SHA256SUMS`, `SHA256SUMS.sig`, `agmi-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`, `agmi-X.Y.Z-third-party-sources.tar.gz`, `agmi-X.Y.Z.crate`) sequentially with `--clobber`.
+   - While still in **draft**, re-download all **6** assets into a fresh directory, compare the **5** unsigned CI-produced files byte-for-byte with `cmp` against the trusted tag-CI artifacts, compare `SHA256SUMS.sig` byte-for-byte with `cmp` against the local signed copy, and re-run `tools/sign-release.py verify --expected-commit <tag-commit> --expected-binary-sha256 <soaked-binary-sha256>`.
    - Only after every draft check passes and publication is approved, publish the release as a non-draft, non-prerelease stable tag release **without marking Latest yet** (`--draft=false --prerelease=false --latest=false`). This makes `vX.Y.Z` verifiable by `publish-crate.yml` (`isDraft=false`, `isPrerelease=false`, non-empty `publishedAt`) without advertising `/releases/latest` before `crates.io` verification completes. Any defect or mismatch freezes publication; never rebuild or silently replace a published immutable asset set.
 5. Trigger `.github/workflows/publish-crate.yml` (`workflow_dispatch`, optionally with `dry_run=true` first, then live) for tag `vX.Y.Z`:
    - The credential-free `verify` job (`contents: read` only, zero OIDC permission) validates `tagName == vX.Y.Z`, `isDraft == false`, `isPrerelease == false`, non-empty `publishedAt`, and exact **6-asset** inventory; downloads all 6 assets; verifies `SHA256SUMS.sig` **first** via trusted `tools/sign-release.py verify` against workflow-pinned `PINNED_RELEASE_KEYS_JSON`; and checks all 4 checksums, `BUILD-INFO.txt`, extracted archive binary digest, `.crate` VCS commit, and byte-for-byte dry-run `.crate` equality.
    - Approve the protected `release` environment deployment gate for the `publish` job, which re-verifies tag immutability, stable release status (`isDraft == false`, `isPrerelease == false`, non-empty `publishedAt`, exact 6-asset inventory), `SHA256SUMS.sig`, and `SHA256SUMS`/`SHA256SUMS.sig`/`.crate` digests **immediately before** exchanging an OIDC token and invoking `tools/publish-crate.py --publish`.
    - Confirm the credential-free `post-verify` job passes crates.io API checksum, sparse index, owner, non-yanked status, download hash, and fresh isolated `cargo install` (`--version`, `build-info --manifest`, `--help`) checks, then update the GitHub Release notes with the versioned crates.io link and verified owner login.
 6. Re-verify all **6 public GitHub Release assets** and promote `--latest` with explicit operator sign-off:
-   - Re-download all **6** public GitHub Release assets into a fresh directory, compare the **5** unsigned CI-produced files byte-for-byte with `cmp` against the qualifying tag-CI artifacts (including `SHA256SUMS` itself), compare `SHA256SUMS.sig` byte-for-byte with `cmp` against the offline copy, and re-run `tools/sign-release.py verify --expected-commit <tag-commit>`. Stop on any drift.
+   - Re-download all **6** public GitHub Release assets into a fresh directory, compare the **5** unsigned CI-produced files byte-for-byte with `cmp` against the qualifying tag-CI artifacts (including `SHA256SUMS` itself), compare `SHA256SUMS.sig` byte-for-byte with `cmp` against the local signed copy, and re-run `tools/sign-release.py verify --expected-commit <tag-commit> --expected-binary-sha256 <soaked-binary-sha256>`. Stop on any drift.
    - Only after `crates.io` clean install passes, all 6 public assets re-verify cleanly, and promotion is **explicitly approved by the operator**, mark the verified `vX.Y.Z` GitHub Release **`--latest`** (`gh release edit vX.Y.Z --latest`). Confirm `/releases/latest` names `vX.Y.Z` and all 6 asset digests are unchanged.
 7. Roll out remaining hosts sequentially after explicit sign-off:
    - Hosts on pre-signing `v0.4.4`: verify all 6 published assets offline with `tools/sign-release.py verify` (using the independently distributed release key fingerprint), extract the verified binary, and bootstrap via `agmi update --binary <staged> --sha256 <binary-sha256> --drain-seconds 300`.

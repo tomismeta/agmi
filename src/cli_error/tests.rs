@@ -623,7 +623,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     assert!(
         rendered_health.contains("Upstream:      identity=verified · reads=clear · restrictions=0")
     );
-    assert!(rendered_health.contains("Retained risk: unresolved_effects=1 · model_attempts=0 · background=1 · notes=acknowledged_historical_uncertainty,settlement_window_closed"));
+    assert!(rendered_health.contains("Retained risk: unresolved_effects=1 · model_attempts=0 · retained_background=1 (nonblocking remote ops, not active polls) · notes=acknowledged_historical_uncertainty,settlement_window_closed"));
 
     // 3. doctor: linger warning + itemized repair receipt
     let doctor_data = json!({
@@ -757,7 +757,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         &ui,
     );
     assert!(rendered_sim.contains("AnswerLoop simulation complete: op #77 · start_from=fresh"));
-    assert!(rendered_sim.contains("Comparison: preferred=simulated_winner · decision=promote_challenger · reason=clearer_argument · route=omp:gpt-5 (official_grade=false)"));
+    assert!(rendered_sim.contains("Comparison: preferred=simulated_winner · decision=promote_challenger · reason=clearer_argument · route=omp:gpt-5 (local Select, not official; official_grade=false)"));
 
     // 6. health_summary, recovery_triage, epoch answerloop telemetry, and simulate budget clamping / identical-unassessed
     let rendered_summary = render_human(
@@ -778,7 +778,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         rendered_summary.contains("Controller:   running · heartbeat 8s ago · disk 4096 MiB free")
     );
     assert!(rendered_summary.contains(
-        "Historical:   retained · unresolved_effects=3 · model_attempts=1 · background=2"
+        "Historical:   retained · unresolved_effects=3 · model_attempts=1 · retained_background=2 (nonblocking remote ops, not active polls)"
     ));
 
     let rendered_triage = render_human(
@@ -800,7 +800,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         &ui,
     );
     assert!(rendered_triage.contains(
-        "Uncertainty triage: actionable=1 · retained=0 · total_unresolved=1 · latest_epoch=161"
+        "Uncertainty triage: reviewable=1 · retained=0 · total_unresolved=1 · latest_epoch=161"
     ));
     assert!(rendered_triage.contains(
         "Historical · unbound & unacknowledged (reviewable · non-reconcilable) count=1 (mine=1) · oldest=2h · ids=[#1351]"
@@ -1327,7 +1327,9 @@ fn render_human_covers_fleet_ox_enhancements() {
     });
     let rendered_batch = render_human("simulate_answer", &sim_batch, &ui);
     assert!(rendered_batch.contains("AnswerLoop batch simulation complete: epochs 150-152"));
-    assert!(rendered_batch.contains("wins=1 losses=0 ties=1 undecided=0 errors=0"));
+    assert!(rendered_batch.contains(
+        "wins=1 losses=0 assessed_ties=1 identical_unassessed=0 undecided=0 errors=0 (local Select, not official)"
+    ));
     assert!(rendered_batch.contains("duration=45s"));
     assert!(rendered_batch.contains("Per-epoch:  /state/simulations (private 0600)"));
 
@@ -1631,7 +1633,7 @@ fn dirty_state_operator_ux_contracts() {
     });
     let rendered_triage = render_human("recovery_triage", &triage_data, &wave2_ui);
     assert!(
-        rendered_triage.contains("actionable=1 · retained=5 · total_unresolved=6"),
+        rendered_triage.contains("reviewable=1 · retained=5 · total_unresolved=6"),
         "{rendered_triage}"
     );
     assert!(
@@ -1913,12 +1915,13 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
     let rendered_summary = render_human("health_summary", &missing_summary, &ui);
     assert!(
         rendered_summary.contains(
-            "unresolved_effects=unknown · model_attempts=unknown · awaiting_finality=unknown · total=unknown · background=unknown"
+            "unresolved_effects=unknown · model_attempts=unknown · awaiting_finality=unknown · total=unknown · retained_background=unknown (nonblocking remote ops, not active polls)"
         ),
         "{rendered_summary}"
     );
     assert!(
-        !rendered_summary.contains("background=0"),
+        !rendered_summary.contains("retained_background=0")
+            && !rendered_summary.contains("background=0"),
         "{rendered_summary}"
     );
 
@@ -1932,8 +1935,9 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
     });
     let rendered_health = render_human("health", &missing_health, &ui);
     assert!(
-        rendered_health
-            .contains("unresolved_effects=unknown · model_attempts=unknown · background=unknown"),
+        rendered_health.contains(
+            "unresolved_effects=unknown · model_attempts=unknown · retained_background=unknown (nonblocking remote ops, not active polls)"
+        ),
         "{rendered_health}"
     );
     assert!(
@@ -2175,4 +2179,654 @@ fn update_trust_and_version_conflict_codes_render_bounded_diagnostics() {
             "{advisory_view}"
         );
     }
+}
+
+#[test]
+fn typed_views_deserialize_partial_and_null_fixtures_cleanly() {
+    use super::views::{
+        DoctorView, EpochView, HealthSummaryView, HealthView, HistoricalUncertaintyView,
+        InstallServiceView, OperationsListView, PendingTotalsView, ReadsView, RecoveryAckView,
+        RecoveryInspectView, RecoveryTriageView, ReleasesListView, ReleasesPruneView,
+        SimulateAnswerView, SimulateBatchView, SimulateFailedSlotView, StatusView, UpdateView,
+    };
+
+    let empty = json!({});
+    let _health: HealthView = serde_json::from_value(empty.clone()).unwrap();
+    let _summary: HealthSummaryView = serde_json::from_value(empty.clone()).unwrap();
+    let _status: StatusView = serde_json::from_value(empty.clone()).unwrap();
+    let _doctor: DoctorView = serde_json::from_value(empty.clone()).unwrap();
+    let _epoch: EpochView = serde_json::from_value(empty.clone()).unwrap();
+    let _reads: ReadsView = serde_json::from_value(empty.clone()).unwrap();
+    let _ops: OperationsListView = serde_json::from_value(empty.clone()).unwrap();
+    let _triage: RecoveryTriageView = serde_json::from_value(empty.clone()).unwrap();
+    let _inspect: RecoveryInspectView = serde_json::from_value(empty.clone()).unwrap();
+    let _ack: RecoveryAckView = serde_json::from_value(empty.clone()).unwrap();
+    let _sim: SimulateAnswerView = serde_json::from_value(empty.clone()).unwrap();
+    let _batch: SimulateBatchView = serde_json::from_value(empty.clone()).unwrap();
+    let _update: UpdateView = serde_json::from_value(empty.clone()).unwrap();
+    let _releases: ReleasesListView = serde_json::from_value(empty.clone()).unwrap();
+    let _prune: ReleasesPruneView = serde_json::from_value(empty.clone()).unwrap();
+    let _svc: InstallServiceView = serde_json::from_value(empty).unwrap();
+
+    let nullable = json!({
+        "healthy": null,
+        "issues": null,
+        "warnings": null,
+        "work": {"answer": null, "judge": null, "mine": null},
+        "components": {"controller": null, "api": {"lanes": null}},
+        "risk": null,
+        "pending_work_totals": {"total": 10, "current": 1, "blocker": 1, "nonblocking_background": 9, "historical_retired_404": 4},
+        "repairs": {"counts": null, "failure": null, "restoration": null, "applied": null, "eligible": null, "skipped": null, "ineligible": null}
+    });
+    let doctor: DoctorView = serde_json::from_value(nullable.clone()).unwrap();
+    let totals: PendingTotalsView =
+        serde_json::from_value(nullable["pending_work_totals"].clone()).unwrap();
+    assert_eq!(totals.total, Some(10));
+    assert_eq!(totals.historical_retired_404, Some(4));
+    assert!(doctor.repairs.ineligible.is_empty());
+
+    let hist: HistoricalUncertaintyView = serde_json::from_value(json!({
+        "status": "retained",
+        "unresolved_effects": null,
+        "unresolved_model_attempts": 1,
+        "background_remote_work": 3,
+        "uncertainty_summary": null
+    }))
+    .unwrap();
+    assert_eq!(hist.status.as_deref(), Some("retained"));
+    assert!(hist.uncertainty_summary.is_none());
+
+    let failed_slot: SimulateFailedSlotView = serde_json::from_value(json!({
+        "slot_index": 2,
+        "stage": "select",
+        "execution": "unknown",
+        "outcome": "timeout",
+        "reason_code": null,
+        "timeout_seconds": 120
+    }))
+    .unwrap();
+    assert_eq!(failed_slot.slot_index, Some(2));
+    assert_eq!(failed_slot.timeout_seconds, Some(120));
+}
+
+#[test]
+fn unbound_current_work_routes_to_recover_triage_and_renders_plain_guidance() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let mut unbound = json!({
+        "checked_at": 1_700_000_000,
+        "initialized": true,
+        "paused": false,
+        "operational": {"status": "blocked", "issues": []},
+        "components": {
+            "controller": {"state": "ok", "reasons": []},
+            "answer": {"state": "blocked", "mode": "active", "reasons": ["unbound_outcome_requires_evidence"]},
+            "judge": {"state": "ok", "mode": "active", "reasons": []},
+            "mine": {"state": "disabled", "mode": "off", "reasons": []}
+        },
+        "intervention": {
+            "status": "operator_required",
+            "reason": "unbound_outcome_requires_evidence",
+            "next_action": "inspect_operations",
+            "controller": {"ready": true, "status": "none_required", "reason": "controller_recent", "owner": "managed", "run_mode": "continuous", "state": "running"}
+        },
+        "work": {
+            "answer": {
+                "progress": "blocked",
+                "admission": {"state": "closed"},
+                "intervention": {
+                    "status": "operator_required",
+                    "reason": "unbound_outcome_requires_evidence",
+                    "next_action": "inspect_operations",
+                    "next_observation": {"status": "no_safe_binding"}
+                }
+            },
+            "judge": {
+                "progress": "blocked",
+                "admission": {"state": "closed"},
+                "intervention": {
+                    "status": "operator_required",
+                    "reason": "pending_work_overdue",
+                    "next_action": "inspect_operations",
+                    "next_observation": {"status": "no_safe_binding"}
+                }
+            },
+            "mine": {
+                "progress": "disabled",
+                "admission": {"state": "closed"},
+                "intervention": {"status": "none_required"}
+            }
+        },
+        "risk": {"unresolved_effects": 1, "unresolved_model_attempts": 0}
+    });
+    diagnostics(&mut unbound, Some(Path::new("/selected/config.toml")));
+
+    let answer_actions = unbound["work"]["answer"]["next_actions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        answer_actions[0]["argv"],
+        json!([
+            "agmi",
+            "--config",
+            "/selected/config.toml",
+            "recover",
+            "triage"
+        ])
+    );
+    assert_eq!(answer_actions[0]["authorization_required"], false);
+
+    // Other reasons using `inspect_operations` must keep routing to `operations list`.
+    let judge_actions = unbound["work"]["judge"]["next_actions"].as_array().unwrap();
+    assert_eq!(
+        judge_actions[0]["argv"],
+        json!([
+            "agmi",
+            "--config",
+            "/selected/config.toml",
+            "operations",
+            "list"
+        ])
+    );
+
+    let root_actions = unbound["next_actions"].as_array().unwrap();
+    assert_eq!(
+        root_actions[0]["argv"],
+        json!([
+            "agmi",
+            "--config",
+            "/selected/config.toml",
+            "recover",
+            "triage"
+        ])
+    );
+
+    let rendered = render_human("status", &unbound, &ui);
+    let answer_line = rendered
+        .lines()
+        .find(|line| line.starts_with("- answer:"))
+        .expect("answer row");
+    assert!(
+        answer_line.contains(
+            "no safe job or transaction lookup is available; review retained evidence and do not replay"
+        ),
+        "{answer_line}"
+    );
+    let judge_line = rendered
+        .lines()
+        .find(|line| line.starts_with("- judge:"))
+        .expect("judge row");
+    assert!(
+        judge_line.contains("no safe reconciliation read")
+            && !judge_line.contains("no safe job or transaction lookup"),
+        "non-unbound no_safe_binding must keep existing wording: {judge_line}"
+    );
+    assert!(
+        rendered.contains("agmi --config /selected/config.toml recover triage"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn doctor_compact_collapses_non_repair_ineligible_rows_while_verbose_and_repair_list_all() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let base = json!({
+        "repair_requested": false,
+        "repair_outcome": "not_requested",
+        "intervention": {"unattended": true, "status": "none_required", "controller": {"ready": true}},
+        "components": {"controller": {"state": "ok"}, "answer": {"state": "ok"}, "judge": {"state": "ok"}, "mine": {"state": "disabled"}},
+        "work": {
+            "answer": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}},
+            "judge": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}},
+            "mine": {"progress": "disabled", "admission": {"state": "closed"}, "intervention": {"status": "none_required"}}
+        },
+        "risk": {"unresolved_effects": 3, "unresolved_model_attempts": 0},
+        "next_actions": [{"kind": "command", "argv": ["agmi", "doctor", "--repair"], "authorization_required": true}],
+        "repairs": {
+            "counts": {"eligible": 1, "ineligible": 2, "applied": 0, "skipped": 1},
+            "failure": null,
+            "applied": [],
+            "eligible": [{"operation_id": 11, "kind": "judge", "classification": "submit_429_pre_enqueue", "reason": "eligible"}],
+            "skipped": [{"operation_id": 12, "kind": "answer", "classification": "locked", "reason": "writer_active"}],
+            "ineligible": [
+                {"operation_id": 21, "kind": "answer", "classification": "legacy_429_policy_refusal", "reason": "body_missing"},
+                {"operation_id": 22, "kind": "judge", "classification": "bound_unknown", "reason": "outcome_uncertain"}
+            ]
+        }
+    });
+
+    // Compact `doctor` collapses ineligible rows when repair_requested == false.
+    let compact = render_human("doctor", &base, &ui);
+    assert!(
+        compact
+            .contains("Repairs: requested=false; eligible=1, ineligible=2, applied=0, skipped=1"),
+        "{compact}"
+    );
+    assert!(
+        compact.contains("eligible: op #11 submit_429_pre_enqueue"),
+        "{compact}"
+    );
+    assert!(
+        compact.contains("skipped: op #12 writer_active"),
+        "{compact}"
+    );
+    assert!(
+        compact.contains(
+            "  ineligible: 2 non-repair items omitted (re-run with --verbose to list all)"
+        ),
+        "{compact}"
+    );
+    assert!(
+        !compact.contains("ineligible: op #21") && !compact.contains("ineligible: op #22"),
+        "compact non-repair doctor must hide individual ineligible rows:\n{compact}"
+    );
+    assert!(
+        compact.contains("Skipped and ineligible outcomes remain unresolved evidence."),
+        "{compact}"
+    );
+
+    // `doctor_verbose` lists every ineligible row without duplicating Next actions.
+    let verbose = render_human("doctor_verbose", &base, &ui);
+    assert!(
+        verbose.contains("ineligible: op #21 answer legacy 429 policy refusal"),
+        "{verbose}"
+    );
+    assert!(
+        verbose.contains("ineligible: op #22 bound_unknown"),
+        "{verbose}"
+    );
+    assert!(!verbose.contains("non-repair items omitted"), "{verbose}");
+    assert_eq!(
+        verbose.matches("agmi doctor --repair").count(),
+        1,
+        "doctor_verbose must not duplicate next_actions:\n{verbose}"
+    );
+
+    // `doctor --repair` (`repair_requested: true`) lists every ineligible row even when non-verbose.
+    let mut repair_mode = base;
+    repair_mode["repair_requested"] = json!(true);
+    repair_mode["repair_outcome"] = json!("partial");
+    let repaired = render_human("doctor", &repair_mode, &ui);
+    assert!(
+        repaired.contains("ineligible: op #21") && repaired.contains("ineligible: op #22"),
+        "{repaired}"
+    );
+    assert!(!repaired.contains("non-repair items omitted"), "{repaired}");
+}
+
+#[test]
+fn status_and_reads_distinguish_retired_from_decay_eligible_and_never_claim_due_now() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let status_data = json!({
+        "checked_at": 1_700_000_000,
+        "initialized": true,
+        "paused": false,
+        "operational": {"status": "clear", "issues": []},
+        "components": {
+            "controller": {"state": "ok"},
+            "answer": {"state": "ok", "mode": "active"},
+            "judge": {"state": "ok", "mode": "active"},
+            "mine": {"state": "ok", "mode": "active"}
+        },
+        "intervention": {"status": "none_required", "controller": {"ready": true}},
+        "work": {
+            "answer": {
+                "progress": "idle",
+                "admission": {"state": "open"},
+                "intervention": {"status": "none_required"},
+                "background_recovery": {
+                    "missing_observation": {
+                        "owner": "answer",
+                        "purpose": "job",
+                        "operation_id": 101,
+                        "status": "retired",
+                        "not_before": null,
+                        "floor_kind": "missing_job_retired",
+                        "http_status": 404,
+                        "scope": "background",
+                        "historical_cadence_qualified": true,
+                        "cadence_seconds": 0
+                    }
+                }
+            },
+            "judge": {
+                "progress": "idle",
+                "admission": {"state": "open"},
+                "intervention": {"status": "none_required"},
+                "background_recovery": {
+                    "missing_observation": {
+                        "owner": "judge",
+                        "purpose": "job",
+                        "operation_id": 102,
+                        "status": "waiting",
+                        "not_before": 1_700_021_600,
+                        "floor_kind": "historical_missing_binding",
+                        "http_status": 404,
+                        "scope": "background",
+                        "historical_cadence_qualified": true,
+                        "cadence_seconds": 21_600
+                    }
+                }
+            },
+            "mine": {
+                "progress": "idle",
+                "admission": {"state": "open"},
+                "intervention": {"status": "none_required"},
+                "background_recovery": {
+                    "missing_observation": {
+                        "owner": "mine",
+                        "purpose": "job",
+                        "operation_id": 103,
+                        "status": "eligible",
+                        "not_before": 1_699_999_000,
+                        "http_status": 404,
+                        "scope": "background",
+                        "historical_cadence_qualified": true,
+                        "cadence_seconds": 0,
+                        "polling_retired": true
+                    }
+                }
+            }
+        },
+        "pending_work_totals": {
+            "total": 10,
+            "current": 1,
+            "blocker": 1,
+            "nonblocking_background": 9,
+            "historical_retired_404": 2
+        },
+        "risk": {"unresolved_effects": 3, "unresolved_model_attempts": 0, "background_remote_work": 9}
+    });
+    let rendered = render_human("status", &status_data, &ui);
+    let answer_line = rendered
+        .lines()
+        .find(|l| l.starts_with("- answer:"))
+        .unwrap();
+    assert!(
+        answer_line.contains("polling retired (14d 404)")
+            && !answer_line.contains("decay-eligible")
+            && !answer_line.contains("due now")
+            && !answer_line.contains("historical polling eligible"),
+        "{answer_line}"
+    );
+    let judge_line = rendered
+        .lines()
+        .find(|l| l.starts_with("- judge:"))
+        .unwrap();
+    assert!(
+        judge_line.contains("decay-eligible 6h")
+            && judge_line.contains("historical job polling cadence")
+            && !judge_line.contains("polling retired"),
+        "{judge_line}"
+    );
+    let mine_line = rendered.lines().find(|l| l.starts_with("- mine:")).unwrap();
+    assert!(
+        mine_line.contains("polling retired (14d 404)")
+            && !mine_line.contains("due now")
+            && !mine_line.contains("not before"),
+        "{mine_line}"
+    );
+    assert!(
+        rendered.contains(
+            "Background follow-up: 9 retained nonblocking remote operations (2 retired 14d 404) (not active polls)"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered
+            .contains("Pending work: total=10 · current=1 · blocking=1 · retained_background=9"),
+        "{rendered}"
+    );
+
+    // Reads row with retired=true or decay_cadence_seconds=0 must never print `due now`.
+    let retired_read = render_human(
+        "reads",
+        &json!({
+            "reads_truncated": false,
+            "reads": [{
+                "owner": "answer",
+                "purpose": "job",
+                "operation_id": 205,
+                "state": "idle",
+                "status": 404,
+                "failures": 50,
+                "retired": true,
+                "decay_cadence_seconds": 0,
+                "next_at": 1_699_999_000
+            }]
+        }),
+        &ui,
+    );
+    assert!(
+        retired_read.contains("polling retired (14d 404)") && !retired_read.contains("due now"),
+        "{retired_read}"
+    );
+}
+
+#[test]
+fn epoch_notes_local_finality_does_not_establish_public_settlement_only_when_unknown() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let unsettled = render_human(
+        "epoch",
+        &json!({
+            "work_epoch": 197,
+            "close_epoch": null,
+            "summary": {"graded": 0, "passed": 0, "failed": 0, "expired": 0, "pending_as_of_close": 0, "unknown_answer_outcomes": 1},
+            "account_close_reward": {"status": "unknown"},
+            "rows": [{
+                "operation_id": 501,
+                "kind": "answer",
+                "work_epoch": 197,
+                "local_effect": "final",
+                "settlement": {"status": "unknown"},
+                "mining": {}
+            }]
+        }),
+        &ui,
+    );
+    assert!(
+        unsettled.contains("Local finality does not establish public settlement."),
+        "{unsettled}"
+    );
+
+    let settled = render_human(
+        "epoch",
+        &json!({
+            "work_epoch": 197,
+            "close_epoch": 197,
+            "summary": {"graded": 1, "passed": 1, "failed": 0, "expired": 0, "pending_as_of_close": 0, "unknown_answer_outcomes": 0},
+            "account_close_reward": {"status": "reported", "amount": "5.0"},
+            "rows": [{
+                "operation_id": 501,
+                "kind": "answer",
+                "work_epoch": 197,
+                "local_effect": "final",
+                "settlement": {"status": "passed"},
+                "mining": {}
+            }]
+        }),
+        &ui,
+    );
+    assert!(
+        !settled.contains("Local finality does not establish public settlement."),
+        "{settled}"
+    );
+}
+
+#[test]
+fn simulate_batch_and_single_truthfully_render_halted_skipped_ties_and_failed_slot() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let runs = vec![
+        json!({
+            "epoch": 190,
+            "operation_id": 901,
+            "verdict": "win",
+            "calls_used": 3,
+            "duration_seconds": 25,
+            "stop_reason": "plan_completed",
+            "generation_requested_route": {"harness": "omp", "model": "gpt-5"}
+        }),
+        json!({
+            "epoch": 191,
+            "operation_id": 902,
+            "verdict": "tie",
+            "assessed_tie": true,
+            "identical_unassessed": false,
+            "calls_used": 3,
+            "duration_seconds": 30,
+            "stop_reason": "plan_completed",
+            "generation_requested_route": {"harness": "omp", "model": "gpt-5"}
+        }),
+        json!({
+            "epoch": 192,
+            "operation_id": 903,
+            "verdict": "tie",
+            "assessed_tie": false,
+            "identical_unassessed": true,
+            "calls_used": 3,
+            "duration_seconds": 15,
+            "stop_reason": "plan_completed",
+            "generation_requested_route": {"harness": "omp", "model": "gpt-5"}
+        }),
+        json!({
+            "epoch": 193,
+            "operation_id": 904,
+            "verdict": "error",
+            "failure_stage": "slot_execution_unknown",
+            "calls_used": null,
+            "calls_attempted": 1,
+            "duration_seconds": 110,
+            "failed_slot": {
+                "slot_index": 2,
+                "stage": "select",
+                "execution": "unknown",
+                "outcome": "timeout",
+                "reason_code": "slot_timeout",
+                "timeout_seconds": 120
+            }
+        }),
+        json!({
+            "epoch": 194,
+            "operation_id": 905,
+            "verdict": "skipped",
+            "failure_stage": "halted_after_unknown_slot",
+            "calls_used": 0,
+            "calls_attempted": 0,
+            "duration_seconds": 0
+        }),
+    ];
+    let halted_batch = json!({
+        "batch": true,
+        "confirmed": true,
+        "start_from": "fresh",
+        "epoch_range": {"start": 190, "end": 195},
+        "epochs_simulated": 3,
+        "halted_after_unknown": true,
+        "skipped_after_unknown": 2,
+        "skipped_epochs": [],
+        "partial": true,
+        "all_failed": false,
+        "wins": 1,
+        "losses": 0,
+        "ties": 2,
+        "assessed_ties": 1,
+        "identical_unassessed": 1,
+        "assessed_comparisons": 2,
+        "undecided": 0,
+        "errors": 1,
+        "total_calls": null,
+        "total_calls_used_known": 9,
+        "epochs_with_unknown_calls_used": 1,
+        "total_calls_attempted": 10,
+        "total_duration_seconds": 180,
+        "report_path": "/tmp/batch-halted.json",
+        "child_report_dir": "/state/simulations",
+        "runs": runs
+    });
+    let rendered = render_human("simulate_answer", &halted_batch, &ui);
+    assert!(
+        rendered
+            .contains("AnswerLoop batch simulation halted (partial; halted after unknown slot):"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("AnswerLoop batch simulation complete:"),
+        "halted batch must never claim uncomplicated completion:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("unmatched_epochs=0 · skipped_after_unknown=2")
+            && !rendered.contains("skipped=0"),
+        "halted batch must distinguish unmatched epochs from skipped_after_unknown:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "wins=1 losses=0 assessed_ties=1 identical_unassessed=1 undecided=0 errors=1 · skipped_after_unknown=2 · assessed_comparisons=2 (local Select, not official)"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("epoch 191    op #902   assessed_tie"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("epoch 192    op #903   identical_unassessed"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "failed_slot=slot #2 (select) unknown/timeout reason=slot_timeout timeout=120s"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("epoch 194    op #905   skipped · reason=halted_after_unknown_slot"),
+        "{rendered}"
+    );
+
+    let mut all_failed_halted = halted_batch;
+    all_failed_halted["all_failed"] = json!(true);
+    all_failed_halted["partial"] = json!(false);
+    let rendered_all_failed = render_human("simulate_answer", &all_failed_halted, &ui);
+    assert!(
+        rendered_all_failed
+            .contains("AnswerLoop batch simulation failed (halted after unknown slot):"),
+        "{rendered_all_failed}"
+    );
+
+    let single_with_slot = json!({
+        "confirmed": true,
+        "operation_id": 77,
+        "start_from": "fresh",
+        "stop_reason": "slot_unknown",
+        "calls_used": 2,
+        "winner_slot_id": 1,
+        "assessed_tie": true,
+        "identical_unassessed": false,
+        "failed_slot": {
+            "slot_index": 1,
+            "stage": "sharpen",
+            "execution": "unknown",
+            "outcome": "timeout",
+            "reason_code": "slot_timeout",
+            "timeout_seconds": 90
+        },
+        "simulated_local_comparison": {
+            "preferred": "tie",
+            "decision": "keep_incumbent",
+            "reason_code": "equivalent_quality",
+            "requested_route": {"harness": "omp", "model": "gpt-5"}
+        }
+    });
+    let rendered_single = render_human("simulate_answer", &single_with_slot, &ui);
+    assert!(
+        rendered_single.contains(
+            "Failed slot: slot #1 (sharpen) unknown/timeout reason=slot_timeout timeout=90s"
+        ),
+        "{rendered_single}"
+    );
+    assert!(
+        rendered_single.contains(
+            "Comparison: preferred=assessed_tie · decision=keep_incumbent · reason=equivalent_quality · route=omp:gpt-5 (local Select, not official; official_grade=false)"
+        ),
+        "{rendered_single}"
+    );
 }

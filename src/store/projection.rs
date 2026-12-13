@@ -2603,14 +2603,16 @@ impl Store {
                 let retired_404 = has_job && !has_tx && disp.retired;
                 let historical_unbound_unknown = if state == "unknown" && !has_job && !has_tx {
                     self.is_historical_unbound_unknown_with_batch(
-                        effective_config.as_ref(),
-                        kind.as_str(),
-                        &fact.key,
-                        op_epoch,
-                        fact.updated_at,
-                        latest_observed_epoch,
-                        judge_assessment,
-                        status_at,
+                        HistoricalUnboundCheck {
+                            config: effective_config.as_ref(),
+                            kind: kind.as_str(),
+                            work_key: &fact.key,
+                            op_epoch,
+                            op_updated_at: fact.updated_at,
+                            latest_observed_epoch,
+                            judge_assessment,
+                            at: status_at,
+                        },
                         page_answer_blocked.as_ref(),
                     )?
                 } else {

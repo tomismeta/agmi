@@ -9,6 +9,7 @@ use crate::solver::{
     InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart, ReceivedInference,
     SelectRequest, SharpenRequest, new_invocation_id, start_preflight_with_invocation,
 };
+use crate::store::LaneAdmissionContext;
 use crate::store::answerloop::{
     AnswerLoopRunDraft, AnswerLoopSlotOutcome, AnswerLoopSlotReservation,
 };
@@ -268,10 +269,12 @@ impl AnswerLoopSlot {
             return Ok(false);
         };
         let Some((op, binding)) = host.store.begin_answerloop_preparation_with_deadlines(
-            &host.config,
-            &account,
-            &lane,
-            &stamp,
+            LaneAdmissionContext {
+                config: &host.config,
+                account: &account,
+                lane_guard: &lane,
+                stamp: &stamp,
+            },
             AnswerLoopRunDraft {
                 work_key: key,
                 epoch: challenge.epoch,
@@ -1200,10 +1203,12 @@ impl AnswerLoopSlot {
             );
         };
         if !host.store.admit_answerloop_slot_launch(
-            &host.config,
-            &account,
-            &lane,
-            &stamp,
+            LaneAdmissionContext {
+                config: &host.config,
+                account: &account,
+                lane_guard: &lane,
+                stamp: &stamp,
+            },
             &run.binding,
             slot.slot_id,
             deadline.unix_seconds,

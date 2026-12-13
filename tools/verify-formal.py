@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Authoritative Lean 4 and Kani formal-verification inventory checks for agmi."""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+
+FORBIDDEN_LEAN_RE = re.compile(r"\b(sorry|admit|native_decide|axiom|unsafe)\b")
+ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+# Authoritative CI-enforced Lean 4 theorem inventory across all 6 pure decision kernels.
+EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
+    # AnswerLoop (16)
+    "Agmi.AnswerLoop.reservation_unique",
+    "Agmi.AnswerLoop.no_launch_at_zero_headroom",
+    "Agmi.AnswerLoop.zero_deadline_no_launch",
+    "Agmi.AnswerLoop.charge_exact",
+    "Agmi.AnswerLoop.launch_to_unknown_conserves_charge",
+    "Agmi.AnswerLoop.unknown_stops_inference",
+    "Agmi.AnswerLoop.unknown_only_verified_incumbent",
+    "Agmi.AnswerLoop.veto_excludes_winner",
+    "Agmi.AnswerLoop.swap_preserves_ruling",
+    "Agmi.AnswerLoop.rule_failure_overrides_grade",
+    "Agmi.AnswerLoop.equal_passing_promotes",
+    "Agmi.AnswerLoop.strict_equal_low_keeps",
+    "Agmi.AnswerLoop.lower_grade_blocked_if_incumbent_valid",
+    "Agmi.AnswerLoop.allowance_includes_comparison",
+    "Agmi.AnswerLoop.debit_step_bounded",
+    "Agmi.AnswerLoop.debit_trace_bounded",
+    # Fairness (13)
+    "Agmi.Fairness.empty_iff_no_choice",
+    "Agmi.Fairness.winner_is_eligible",
+    "Agmi.Fairness.unserved_precedes_served",
+    "Agmi.Fairness.minimum_freshness_due_lane",
+    "Agmi.Fairness.reset_exactly_eligible",
+    "Agmi.Fairness.excluded_bits_preserved",
+    "Agmi.Fairness.winner_marked_served",
+    "Agmi.Fairness.failed_admission_stutters",
+    "Agmi.Fairness.miss_rank_decreases",
+    "Agmi.Fairness.unserved_within_three",
+    "Agmi.Fairness.continuous_within_five",
+    "Agmi.Fairness.five_bound_tight",
+    "Agmi.Fairness.infinite_opportunities_recur",
+    # Reconciliation (14)
+    "Agmi.Reconciliation.streak_bounded",
+    "Agmi.Reconciliation.complete_404_advances",
+    "Agmi.Reconciliation.transient_preserves_only_two",
+    "Agmi.Reconciliation.other_resets",
+    "Agmi.Reconciliation.retirement_requires_provenance_age_and_relevance",
+    "Agmi.Reconciliation.blocking_never_decays",
+    "Agmi.Reconciliation.retirement_no_replay_or_certainty_change",
+    "Agmi.Reconciliation.closed_not_automatic",
+    "Agmi.Reconciliation.cadence_floor_monotone",
+    "Agmi.Reconciliation.child_depth_bounded",
+    "Agmi.Reconciliation.complete_target_before_refresh",
+    "Agmi.Reconciliation.partial_never_absent",
+    "Agmi.Reconciliation.dispatch_requires_all_live_fences",
+    "Agmi.Reconciliation.send_requires_commit_and_witness",
+    # Lifecycle (24)
+    "Agmi.Lifecycle.cancel_monotone",
+    "Agmi.Lifecycle.rejected_preserves_restoration",
+    "Agmi.Lifecycle.inherited_never_self_cancels",
+    "Agmi.Lifecycle.cancelled_never_restores",
+    "Agmi.Lifecycle.startup_requires_ready_selected_compatible",
+    "Agmi.Lifecycle.clear_source_requires_no_commit",
+    "Agmi.Lifecycle.approval_preserves_target_authority",
+    "Agmi.Lifecycle.shift_preserves_inodes_and_token",
+    "Agmi.Lifecycle.established_never_fresh",
+    "Agmi.Lifecycle.crash_preserves_committed_prefix",
+    "Agmi.Lifecycle.supported_nonterminal_enabled",
+    "Agmi.Lifecycle.progress_step_decreases",
+    "Agmi.Lifecycle.progress_reachable_of_invariant",
+    "Agmi.Lifecycle.preconversion_completable",
+    "Agmi.Lifecycle.cancelled_preconversion_cleanup_reachable",
+    "Agmi.Lifecycle.cancelled_after_switch_reachable",
+    "Agmi.Lifecycle.approved_conversion_pinned_reachable",
+    "Agmi.Lifecycle.preseal_shift_repreview_reachable",
+    "Agmi.Lifecycle.sealed_uniform_shift_resume_reachable",
+    "Agmi.Lifecycle.first_init_interruption_reachable",
+    "Agmi.Lifecycle.supported_deadlock_free",
+    "Agmi.Lifecycle.fair_run_eventually_terminal",
+    "Agmi.Lifecycle.switch_crash_leaves_unloaded_supported",
+    "Agmi.Lifecycle.post_switch_unloaded_recovery_reachable",
+    # Outcome (18)
+    "Agmi.Outcome.contradiction_no_replay",
+    "Agmi.Outcome.malformed_no_authority",
+    "Agmi.Outcome.mismatch_not_usable",
+    "Agmi.Outcome.queue_implies_pending",
+    "Agmi.Outcome.resource_scope_requires_bound_pending",
+    "Agmi.Outcome.expiry_only_bound_undisputed",
+    "Agmi.Outcome.dispute_survives_clean_expiry",
+    "Agmi.Outcome.failure_not_receipt_final",
+    "Agmi.Outcome.processed_requires_nonce",
+    "Agmi.Outcome.unknown_registration_no_retry",
+    "Agmi.Outcome.minimum_dominates_both",
+    "Agmi.Outcome.registration_floor_saturates",
+    "Agmi.Outcome.clean_refusal_reachable",
+    "Agmi.Outcome.canonical_expiry_reachable",
+    "Agmi.Outcome.usable_iff_authority",
+    "Agmi.Outcome.terminal_markers_block_pending_refusal_expiry",
+    "Agmi.Outcome.duplicate_flight_nonpending_conflict",
+    "Agmi.Outcome.terminal_rejection_strict",
+    # UpdatePolicy (16)
+    "Agmi.UpdatePolicy.unsupported_precedes_identity",
+    "Agmi.UpdatePolicy.identical_never_replaces",
+    "Agmi.UpdatePolicy.older_dirty_unreleased_preserved",
+    "Agmi.UpdatePolicy.same_commit_no_rebuild",
+    "Agmi.UpdatePolicy.equal_version_no_replacement",
+    "Agmi.UpdatePolicy.compare_requires_strict_successor",
+    "Agmi.UpdatePolicy.available_iff_exact_descendant",
+    "Agmi.UpdatePolicy.inverse_requires_exact_ancestry",
+    "Agmi.UpdatePolicy.bad_compare_never_available",
+    "Agmi.UpdatePolicy.foreign_pins_hide_good",
+    "Agmi.UpdatePolicy.fresh_requires_active_success_and_time",
+    "Agmi.UpdatePolicy.selected_digest_never_offers_self",
+    "Agmi.UpdatePolicy.failed_or_elapsed_never_fresh",
+    "Agmi.UpdatePolicy.comparison_finishes_in_two_steps",
+    "Agmi.UpdatePolicy.eligible_successor_reachable",
+    "Agmi.UpdatePolicy.fresh_good_visible_until_due",
+)
+
+# Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
+EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
+    {
+        # answer_loop (12)
+        "decision::answer_loop::kani_proofs::a_approve",
+        "decision::answer_loop::kani_proofs::a_charge",
+        "decision::answer_loop::kani_proofs::a_clamp",
+        "decision::answer_loop::kani_proofs::a_comparison_inductive",
+        "decision::answer_loop::kani_proofs::a_comparison33_witness",
+        "decision::answer_loop::kani_proofs::a_debit",
+        "decision::answer_loop::kani_proofs::a_directive",
+        "decision::answer_loop::kani_proofs::a_eligible",
+        "decision::answer_loop::kani_proofs::a_run_inductive",
+        "decision::answer_loop::kani_proofs::a_run32_witness",
+        "decision::answer_loop::kani_proofs::a_swap",
+        "decision::answer_loop::kani_proofs::a_verdict",
+        # fairness (5)
+        "decision::fairness::kani_proofs::f_bound5",
+        "decision::fairness::kani_proofs::f_choice",
+        "decision::fairness::kani_proofs::f_priority",
+        "decision::fairness::kani_proofs::f_rank",
+        "decision::fairness::kani_proofs::f_reset",
+        # lifecycle (6)
+        "decision::lifecycle::kani_proofs::l_cancel",
+        "decision::lifecycle::kani_proofs::l_fresh",
+        "decision::lifecycle::kani_proofs::l_migration",
+        "decision::lifecycle::kani_proofs::l_progress_action",
+        "decision::lifecycle::kani_proofs::l_startup",
+        "decision::lifecycle::kani_proofs::l_terminal",
+        # outcome (7)
+        "decision::outcome::kani_proofs::o_expiry",
+        "decision::outcome::kani_proofs::o_minima",
+        "decision::outcome::kani_proofs::o_processed",
+        "decision::outcome::kani_proofs::o_queue_scope",
+        "decision::outcome::kani_proofs::o_receipt",
+        "decision::outcome::kani_proofs::o_refusal",
+        "decision::outcome::kani_proofs::o_registration",
+        # reconciliation (7)
+        "decision::reconciliation::kani_proofs::r_cadence",
+        "decision::reconciliation::kani_proofs::r_child",
+        "decision::reconciliation::kani_proofs::r_retired",
+        "decision::reconciliation::kani_proofs::r_send",
+        "decision::reconciliation::kani_proofs::r_settlement",
+        "decision::reconciliation::kani_proofs::r_streak",
+        "decision::reconciliation::kani_proofs::r_target",
+        # update_policy (6)
+        "decision::update_policy::kani_proofs::u_descendant",
+        "decision::update_policy::kani_proofs::u_inverse",
+        "decision::update_policy::kani_proofs::u_notice_scope",
+        "decision::update_policy::kani_proofs::u_notice_time",
+        "decision::update_policy::kani_proofs::u_precedence",
+        "decision::update_policy::kani_proofs::u_progress",
+    }
+)
+
+
+def strip_lean_comments_and_protocol_strings(src: str, allow_protocol_literals: bool) -> str:
+    out: list[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        if src[i : i + 2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if src[i : i + 2] == "/-":
+            depth, i = 1, i + 2
+            while i < n and depth > 0:
+                if src[i : i + 2] == "/-":
+                    depth += 1
+                    i += 2
+                elif src[i : i + 2] == "-/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        if src[i] == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif src[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            lit = src[i:j]
+            if allow_protocol_literals and lit in ('"R.admit"', '"R.admit expects 1 argument"'):
+                out.append('""')
+            else:
+                out.append(lit)
+            i = j
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def cmd_lean(args: argparse.Namespace) -> int:
+    lean_dir = pathlib.Path(args.lean_dir)
+    if not lean_dir.is_dir():
+        raise SystemExit(f"Lean directory not found: {lean_dir}")
+
+    lean_files = [p for p in sorted(lean_dir.rglob("*.lean")) if ".lake" not in p.parts]
+    if not lean_files:
+        raise SystemExit(f"No .lean files found under {lean_dir}")
+
+    for path in lean_files:
+        code_only = strip_lean_comments_and_protocol_strings(
+            path.read_text(encoding="utf-8"),
+            path.name == "Main.lean",
+        )
+        match = FORBIDDEN_LEAN_RE.search(code_only)
+        if match:
+            raise SystemExit(f"forbidden Lean construct {match.group(0)!r} in {path}")
+
+    check_input = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in EXPECTED_LEAN_THEOREMS])
+    proc = subprocess.run(
+        ["lake", "env", "lean", "--stdin"],
+        cwd=lean_dir,
+        input=check_input,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        raise SystemExit(f"lake env lean --stdin failed with rc={proc.returncode}")
+
+    # Join Lean pretty-printed continuation lines (indented with leading whitespace) onto their header line.
+    entries: list[str] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        if line[0].isspace() and entries:
+            entries[-1] = f"{entries[-1]} {line.strip()}"
+        else:
+            entries.append(line.strip())
+
+    seen: set[str] = set()
+    for entry in entries:
+        match_no_ax = re.fullmatch(r"'([^']+)' does not depend on any axioms", entry)
+        if match_no_ax:
+            seen.add(match_no_ax.group(1))
+            continue
+        match_ax = re.fullmatch(r"'([^']+)' depends on axioms:\s*\[([^\]]*)\]", entry)
+        if match_ax:
+            theorem, raw_axioms = match_ax.group(1), match_ax.group(2)
+            seen.add(theorem)
+            extra = {x.strip() for x in raw_axioms.split(",") if x.strip()} - ALLOWED_LEAN_AXIOMS
+            if extra:
+                raise SystemExit(f"disallowed Lean axioms for {theorem}: {sorted(extra)}")
+            continue
+        raise SystemExit(f"unexpected Lean #print axioms output: {entry!r}")
+
+    missing = sorted(set(EXPECTED_LEAN_THEOREMS) - seen)
+    if missing:
+        raise SystemExit(f"missing verified Lean theorem outputs: {missing}")
+
+    total = len(EXPECTED_LEAN_THEOREMS)
+    print(f"Verified exact Lean 4 proof inventory ({total}/{total} theorems, standard axioms only).")
+    return 0
+
+
+def cmd_kani(args: argparse.Namespace) -> int:
+    output_path = pathlib.Path(args.kani_output_file)
+    if not output_path.is_file():
+        raise SystemExit(f"Kani output file not found: {output_path}")
+    text = output_path.read_text(encoding="utf-8")
+    seen = set(re.findall(r"Checking harness ([A-Za-z0-9_:]+)\.\.\.", text))
+    missing = sorted(EXPECTED_KANI_HARNESSES - seen)
+    extra = sorted(seen - EXPECTED_KANI_HARNESSES)
+    if missing or extra:
+        raise SystemExit(f"Kani harness inventory drift: missing={missing} extra={extra}")
+
+    total = len(EXPECTED_KANI_HARNESSES)
+    summary = f"Complete - {total} successfully verified harnesses, 0 failures, {total} total."
+    if summary not in text:
+        raise SystemExit(f"Missing expected Kani summary line: {summary}")
+    print(f"Verified exact Kani harness inventory ({total}/{total}).")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Verify exact Lean 4 theorem and Kani harness proof inventories for agmi."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_lean = sub.add_parser(
+        "lean",
+        help="Scan Lean sources for forbidden constructs and verify exact #print axioms inventory",
+    )
+    p_lean.add_argument("lean_dir", help="Path to formal/lean directory")
+    p_lean.set_defaults(func=cmd_lean)
+
+    p_kani = sub.add_parser(
+        "kani",
+        help="Verify exact Kani harness inventory and zero-failure summary line from cargo kani output",
+    )
+    p_kani.add_argument("kani_output_file", help="Path to captured cargo kani terse output log")
+    p_kani.set_defaults(func=cmd_kani)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

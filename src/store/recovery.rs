@@ -1266,17 +1266,17 @@ impl Store {
                         if let Some(&cached) = answer_epoch_ineligible.get(&op_ep) {
                             cached
                         } else {
-                            let computed = self.is_historical_unbound_unknown_op(
-                                Some(policy),
-                                id,
-                                kind.as_str(),
-                                &work_key,
-                                epoch,
-                                updated_at,
-                                latest_epoch,
-                                &judge_assessment,
-                                at,
-                            )?;
+                            let computed =
+                                self.is_historical_unbound_unknown_op(HistoricalUnboundCheck {
+                                    config: Some(policy),
+                                    kind: kind.as_str(),
+                                    work_key: &work_key,
+                                    op_epoch: epoch,
+                                    op_updated_at: updated_at,
+                                    latest_observed_epoch: latest_epoch,
+                                    judge_assessment: &judge_assessment,
+                                    at,
+                                })?;
                             answer_epoch_ineligible.insert(op_ep, computed);
                             computed
                         }
@@ -1284,17 +1284,16 @@ impl Store {
                     _ => false,
                 }
             } else {
-                self.is_historical_unbound_unknown_op(
-                    effective_config.as_ref(),
-                    id,
-                    kind.as_str(),
-                    &work_key,
-                    epoch,
-                    updated_at,
-                    latest_epoch,
-                    &judge_assessment,
+                self.is_historical_unbound_unknown_op(HistoricalUnboundCheck {
+                    config: effective_config.as_ref(),
+                    kind: kind.as_str(),
+                    work_key: &work_key,
+                    op_epoch: epoch,
+                    op_updated_at: updated_at,
+                    latest_observed_epoch: latest_epoch,
+                    judge_assessment: &judge_assessment,
                     at,
-                )?
+                })?
             };
             if !eligible {
                 continue;
@@ -2312,14 +2311,16 @@ impl Store {
                 }
                 let is_historical = if row.state_raw == "unknown" && !bound {
                     self.is_historical_unbound_unknown_with_batch(
-                        effective_config.as_ref(),
-                        &row.kind_raw,
-                        &row.work_key,
-                        row.epoch,
-                        row.updated_at,
-                        latest_epoch,
-                        &judge_assessment,
-                        at,
+                        HistoricalUnboundCheck {
+                            config: effective_config.as_ref(),
+                            kind: &row.kind_raw,
+                            work_key: &row.work_key,
+                            op_epoch: row.epoch,
+                            op_updated_at: row.updated_at,
+                            latest_observed_epoch: latest_epoch,
+                            judge_assessment: &judge_assessment,
+                            at,
+                        },
                         page_answer_blocked.as_ref(),
                     )?
                 } else {

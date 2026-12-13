@@ -11,7 +11,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 mod accounting;
 mod authority;
@@ -59,7 +58,7 @@ use lane_control::{
     LaneGateSet, LaneStateMatch, classify_required_lane_state, initialize_lane_state,
     open_required_lane_gates, provision_lane_gates, validate_required_lane_state,
 };
-pub(crate) use model_attempt::{ModelProducerDraft, ModelProducerProvenance};
+pub(crate) use model_attempt::{ModelAttemptRequest, ModelProducerDraft, ModelProducerProvenance};
 mod epoch;
 mod inspection;
 pub mod migration;
@@ -70,6 +69,7 @@ mod schema;
 pub(crate) mod state;
 pub(crate) use reads::{
     DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey, ReconciliationPass,
+    ReconciliationReadCompletion,
 };
 
 use schema::initialize_schema;
@@ -123,13 +123,29 @@ impl std::fmt::Display for MissingRefusalOperation {
 }
 impl std::error::Error for MissingRefusalOperation {}
 
+#[derive(Clone, Copy)]
+pub(crate) struct LaneAdmissionContext<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) account: &'a AccountAdmissionGuard,
+    pub(crate) lane_guard: &'a LaneAdmissionGuard,
+    pub(crate) stamp: &'a AdmissionStampSnapshot,
+}
+
+pub(crate) struct HistoricalUnboundCheck<'a> {
+    pub(crate) config: Option<&'a Config>,
+    pub(crate) kind: &'a str,
+    pub(crate) work_key: &'a str,
+    pub(crate) op_epoch: Option<u64>,
+    pub(crate) op_updated_at: i64,
+    pub(crate) latest_observed_epoch: Option<u64>,
+    pub(crate) judge_assessment: &'a Value,
+    pub(crate) at: i64,
+}
+
 /// Local-only extension of recover resolve. A preview never opens a writer;
 /// application requires its exact snapshot token and excludes a live controller.
 pub(crate) fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    crate::fs_util::now_unix_seconds()
 }
 
 /// Durable observations are diagnostics, never a submission permit.
@@ -169,7 +185,7 @@ pub(crate) fn not_before(seconds: u64) -> i64 {
 }
 
 pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes.as_ref()))
+    crate::fs_util::sha256_hex(bytes.as_ref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1388,60 +1404,33 @@ impl Store {
     /// - an Answer unbound `unknown` lacks applied policy (`config.is_none()`) or is NOT
     ///   permanently ineligible for retry (temporary global pause, timers, and server floors
     ///   never count as permanent ineligibility).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn is_historical_unbound_unknown_op(
         &self,
-        config: Option<&Config>,
-        _op_id: i64,
-        kind: &str,
-        work_key: &str,
-        op_epoch: Option<u64>,
-        op_updated_at: i64,
-        latest_observed_epoch: Option<u64>,
-        judge_assessment: &Value,
-        at: i64,
+        check: HistoricalUnboundCheck<'_>,
     ) -> Result<bool> {
-        self.is_historical_unbound_unknown_with_batch(
-            config,
-            kind,
-            work_key,
-            op_epoch,
-            op_updated_at,
-            latest_observed_epoch,
-            judge_assessment,
-            at,
-            None,
-        )
+        self.is_historical_unbound_unknown_with_batch(check, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn is_historical_unbound_unknown_with_batch(
         &self,
-        config: Option<&Config>,
-        kind: &str,
-        work_key: &str,
-        op_epoch: Option<u64>,
-        op_updated_at: i64,
-        latest_observed_epoch: Option<u64>,
-        judge_assessment: &Value,
-        at: i64,
+        check: HistoricalUnboundCheck<'_>,
         answer_batch: Option<&std::collections::HashMap<u64, bool>>,
     ) -> Result<bool> {
         if !is_strictly_historical_unbound_unknown(
-            kind,
-            work_key,
-            op_epoch,
-            op_updated_at,
-            latest_observed_epoch,
-            judge_assessment,
-            at,
+            check.kind,
+            check.work_key,
+            check.op_epoch,
+            check.op_updated_at,
+            check.latest_observed_epoch,
+            check.judge_assessment,
+            check.at,
         ) {
             return Ok(false);
         }
-        if kind != "answer" {
+        if check.kind != "answer" {
             return Ok(true);
         }
-        let (Some(policy), Some(op_ep)) = (config, op_epoch) else {
+        let (Some(policy), Some(op_ep)) = (check.config, check.op_epoch) else {
             return Ok(false);
         };
         if let Some(batch) = answer_batch
@@ -1614,18 +1603,17 @@ impl Store {
                 ))
             })?;
             for row in rows {
-                let (op_id, kind, work_key, op_epoch, updated_at) = row?;
-                if !self.is_historical_unbound_unknown_op(
-                    effective_config.as_ref(),
-                    op_id,
-                    &kind,
-                    &work_key,
+                let (_op_id, kind, work_key, op_epoch, updated_at) = row?;
+                if !self.is_historical_unbound_unknown_op(HistoricalUnboundCheck {
+                    config: effective_config.as_ref(),
+                    kind: &kind,
+                    work_key: &work_key,
                     op_epoch,
-                    updated_at,
-                    latest_epoch,
-                    &judge_assessment,
-                    check_at,
-                )? {
+                    op_updated_at: updated_at,
+                    latest_observed_epoch: latest_epoch,
+                    judge_assessment: &judge_assessment,
+                    at: check_at,
+                })? {
                     return Ok(true);
                 }
             }

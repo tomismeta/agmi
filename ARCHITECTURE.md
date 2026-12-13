@@ -1,196 +1,121 @@
-# agmi
-
-**Agents Gonna Mine (Make) It** — an agent network harness. Schedule, submit, recover. One Rust binary coordinates native agent execution and participation in MinePOA, the first supported agent network.
-
-## Product contract
-
-- One Cargo package, one binary, one durable state authority per identity.
-- Existing accounts and credentials remain local. Shared code does not mean shared identity, answers or state.
-- Fresh accounts start paused. Existing agmi configuration and journals cross the atomic-capability boundary only through explicit stopped-writer migration; there is no arbitrary bot-state importer. Historical uncertainty remains recorded, never silently declared resolved. Explicit lane policy can authorize bounded active overlapping work without clearing uncertain operations; opt-in accepted-linked answer accounting does not bound accumulated eligible historical unknowns.
-- Public source contains no operator identities, machine paths, credentials or private answer histories.
-- No transfers, swaps or governance automation. Registration is explicit CLI administration, never a participation-loop or startup action.
-
-## Boundaries
-
-`config` owns validated operator policy. `protocol` owns MinePOA transport, payload decoding, immutable request context and scoped restrictions. `solver` owns typed native answer/judge execution and sourced completion facts, not lane eligibility. Lane controllers own their semantic matchers, scheduling and retained tasks through role-specific services; they cannot obtain the Store, Protocol client or sibling mutation ports. The private runtime host loads canonical operations from bindings and owns opaque ready effects. One coordinator arbitrates; Store alone validates guarded transitions and durable accounting. `health` is a local read-only projection and the CLI adapts these same capabilities. Adding a standard native lane extends the registry and explicit state provisioning, not existing lane controllers; this is not a plugin framework.
-
-Models generate answers and judgments; they never own mining credentials, schedule work or submit transactions. Deterministic orchestration means the same recorded inputs produce the same state decisions, not that model output or the remote network is deterministic.
-
-## Configuration
-
-Answer, judge and mine each have `active`, `read_only` and `off` modes. Read-only permits observations/reconciliation but no new model calls or submissions. Off prevents new participation and ordinary capability polling; account-safety identity/job/receipt reads continue for possibly-sent work, including while paused. Stop the controller for no agmi network activity. Durable local diagnostics remain available.
-
-The current configuration puts mode, deadlines, schedule and participation policy under each `capabilities.<lane>`. Answer and judge additionally own independent model, harness, reasoning, guidance and preparation settings. Mining is deterministic and has no model route. Identity policy and shutdown timing remain account/runtime concerns. There are no global solver, schedule or participation aliases, configurable schema versions or parallel runtime generations.
-
-Each lane owns its polling and retry cadence. Mining owns its interval or per-epoch mode. Protocol observations provide epoch, challenge words/constraints, assignments, eligibility and receipt state. Answer and mine observations are independently attributed; a late mine response cannot overwrite newer answer evidence. Identity-derived staggering needs no peer coordination.
-
-Durable read keys distinguish identity, lane discovery, assignment and operation binding revision/phase. Local failure backoff belongs to that key, not a shared endpoint bucket. Reload may rebase only locally derived delay; absolute server and conservative legacy floors never move earlier or renew merely because configuration changed. A cooled or in-flight judge assignment does not prevent selecting another eligible assignment.
-
-Transport captures response evidence with request identity and scope. Shared restrictions are ingested before stale local-result checks, while operation updates require the captured binding revision. Headers remain private until the response body completes or its deadline expires; there is no provisional header-only shared gate. A bare 429 without a valid minimum receives a locally sourced, versioned 30-second floor anchored to the original observation. Valid body/header minima suppress that fallback.
-
-Ready effects use served-in-round fairness: among eligible unserved lanes, choose the earliest monotonic local observation-freshness deadline, then due time and stable lane ID. A round resets only when no eligible unserved lane remains; its flags commit atomically with dispatch intent. A continuously eligible lane is served within at most `2N−1` successful dispatch opportunities for `N` registered lanes. This is not a wall-clock SLA or a guarantee that upstream work will remain eligible. No lane reserves future capacity or bypasses shared identity, uncertainty, pause, server restrictions or the single effect gate. Admission records the offered lanes, eligibility/exclusions, round and selected deadline.
-
-Reload validates the whole configuration before swapping it. Invalid edits retain the previous valid configuration and surface an event. Identity, chain, origin and credential reference are fixed for existing state; the canonical account binding also fixes its state directory across process lifetimes. Each model call records its chosen configuration; changed modes and pause state are rechecked before submission. No silent provider/model fallback.
-
-API origins and route templates are full configuration, with bundled defaults in `defaults/network.toml`. Typed endpoints retain authentication, method, payload and effect semantics; paths cannot change those permissions. Templates are same-origin, chain-scoped paths with validated single-segment parameters. Configured routes remain trusted policy: a client cannot prove the remote semantics of an arbitrary path. Response-provided URLs are never followed.
-
-The journal binds the effective routing profile before HTTP. Route changes require a stopped controller and no unresolved effects, confirmed operations still awaiting finality, or reusable model/prepared/retry work. Model-only rejected or superseded attempts remain reusable while their configured attempt budget permits another generation. Restart and recovery enforce the same boundary; restoring the recorded profile permits reconciliation without erasing uncertainty. Legacy journals with pending work accept only the frozen legacy routing fingerprint. Drained changes, including the first custom binding of a legacy journal, invalidate identity/eligibility observations and advance control generation so old manual grants cannot authorize new-profile work; server and conservative retry floors remain. Origin remains part of the immutable account binding; adding a trusted origin is explicit authority to deliver credentials there, not permission to rebind an existing journal.
-
-`admin` owns schema discovery, revision-checked configuration patches and private guidance replacement. The CLI uses stdin for new configuration/guidance, validates the complete candidate and atomically replaces private files. A shared directory lock serializes cooperating administration and startup identity binding; external editors ignoring that lock are outside the guarantee. Saved source revision and controller-effective revision remain separate evidence. Reads may use a separate HTTP deadline; effectful mining GET requests always retain the write deadline.
-
-Assignment exclusions are hot-reloaded admission policy, shared by every harness. They filter new judging selection and discard only proven-unsent captured work before backoff/activity gates. Model preparation and local abstention reload policy and compare the captured inventory generation under the existing admission gate; exclusion cannot silently consume an abstention attempt. They never erase or release possibly-sent operations.
-
-Answer/judge each reference an explicit nonempty core guidance file for active model work and an optional user guidance file. Task/rubric prose is editable rather than embedded in solver policy; mechanical security and output constraints remain in Rust. Both bounded UTF-8 layers participate in configuration revisions and private attempt snapshots. Empty legacy core fields are omitted from serialization to preserve old captured request digests. Local safety controls and diagnostics load metadata without requiring either layer to be readable and do not claim a loaded revision for uninspected files.
-
-## Durable effects
-
-SQLite on local storage uses WAL and FULL synchronization. Private files and directories use restrictive permissions. Database transactions do not span HTTP or model waits. One owner commits binding-checked operation transitions. The independent account Binding retains database UUID/location, dispatch witness and immutable writer and account-admission inodes captured from held descriptors; required lane-gate inodes are journal authority. Ordinary acquisition opens existing anchored gates and revalidates after locking. Global control retains that accepted guard through commit and acknowledgment; lane-only control does not acquire the shared gate. Established missing/replaced locks fail closed, and a running Store never learns replacement anchors. First anchoring requires explicit stopped ownership and intact evidence, including stopping older controllers and native work; it cannot recreate lost established authority. No auxiliary raw database descriptor is used for inode checks. These fences detect database-only rollback across witnessed dispatch, not arbitrary history rollback, whole-host restoration or hostile same-user/root races. Journal format 5 excludes older writers that do not enforce current lane controls and AnswerLoop tables; conversion is explicit.
-
-Polling updates bounded per-scope observations and singleton controller evidence;
-diagnostic events retain at most 2,000 rows. Operation and safety history remain
-durable and grow with work, not every successful read. A covering
-`(state,kind,updated_at)` index serves active-work selection and historical health
-aggregates without scanning captured payload pages. Aggregate counts still scale
-with history. Startup normalizes only identifiers whose stored case differs;
-neither optimization prunes evidence or weakens WAL/FULL synchronization.
-
-An intent is committed before model launch or HTTP mutation. Protocol submission preconditions are checked synchronously before dispatch intent; a local rejection cannot become an uncertain write. Accepted model output is retained rather than regenerated after transport failure. A crash after dispatch intent but before recording the response leaves an unknown operation. Unknown is not failed. Strict policy never automatically retries it; separately enabled uncertain-answer retry creates a linked attempt rather than changing the original outcome.
-
-Preparation does not acquire the wallet-effect slot. The single transition owner runs bounded answer/judge tasks independently of observation; captured requests, policy, deadlines and attempt identities fence late results. A current answer can be prepared behind an unresolved effect under explicit configuration. Completed invalid drafts and uncertain inference have separate retry authority; the latter is opt-in and can duplicate remote model cost. Mining cadence governs new mining work, not reconciliation of an existing effect.
-
-Optional multi-step Answer preparation (`[capabilities.answer.preparation.answer_loop]`, default off) executes Pitch, Sharpen, and blinded pairwise Select inside the Answer lane using a pure-Rust deterministic transition policy (`src/answerloop.rs`) backed by `answerloop_run`, `answerloop_slot`, and TTL-redacted `answerloop_material` tables in `state.sqlite3` (journal format 5). Omitted, `enabled = false`, and stock 1-pitch/0-sharpen configurations normalize to the native single-shot path with identical `lane_revision` and `producer_revision` digests and zero optional guidance file reads. Sharpen receives bounded, untrusted-data-framed diagnostic context (`critique_context`) combining deterministic pure-`std` naturalness/overlap lint hints with the latest captured pairwise Select rationale (`A`/`B` resolved onto the incumbent via `presentation_order`); naturalness checks are strictly diagnostic feedback and additive `simulate`/`epoch` telemetry, never a slot gate. Intermediate drafts remain strictly non-dispatchable (`operations.state = 'loop_active'`, `payload IS NULL`) until a single atomic winner commit binds the verified incumbent payload and canonical `winner_proof_digest`; disabling or retiring AnswerLoop revokes direct and `payload_reused` origins without touching already-sent effects. `agmi simulate answer` replays historical answer operations strictly read-only against `state.sqlite3` without MinePOA submission authority.
-
-Each lane retains one discovery/freshness pipeline and two reconciliation requests; answer and judge each retain one model task. Identity and effect admission remain single shared slots. Transport tasks return results; only the collector updates journal state. Pending identity is not failure and cannot stall other lane observations. Positive identity evidence is bound to client/control generation and expires from transport completion. Shutdown aborts and joins retained reads. An effect holds the shared admission guard through response bookkeeping; preparation, abstention and native launch defer rather than reacquiring that guard, while results and reconciliation remain live.
-
-Recovery cursors advance past selected eligible work only when its request is successfully claimed, never merely inspected while slots are full. With one available slot, the older unserved recent/fair cadence wins; per-resource server floors remain authoritative. Discovery evidence has a separate finite maximum age, with successful refresh cadence clamped to half that age rather than derived from HTTP deadlines. Health uses that validity bound, not its longer controller-liveness threshold, and cannot extend a recorded deadline after a policy change.
-
-Protocol transport owns the HTTP deadline; solver owns the fixed original model deadline and prelaunch-versus-started classification. Preflight and inference start synchronously under account and selected-lane gates, before scheduling their asynchronous collectors. Pending waiting consumes the original budget: pause, revalidation and database contention cannot renew it or rerun discovery. Store captures the pending deadline immutably, commits launch authorization once, and checks observation freshness after transaction acquisition; the host rechecks freshness, deadline and continuity immediately before spawn. An expired postcommit permit produces truthful not-started evidence, not a stuck pending slot or duplicate launch. The controller owns shutdown policy without competing equal-duration wrappers. `run --once` captures a finite entry plan: at most two entry-due recoveries per lane, one model task per model lane and one effect per lane, plus bounded discovery/freshness. It does not wait for future deadlines, consume newly created grants or replenish completed work.
-
-Before dispatch, identity verification starts alongside eligibility refresh and is consumed only after freshness succeeds. This avoids repeating a slow inventory solely to start identity verification. Its completion-age, client and generation fences remain; urgent answer work may consume the single-use permit first.
-
-Selected judging input remains in the current continuation while its bounded identity request completes, with urgent answer work still serviced. This preserves usable partial inventory when a later page imposes a retry floor; it does not bypass that floor or authorize dispatch without a fresh eligibility check.
-
-Queued jobs, ledger inclusion and checkpoint claims are separate observations. A successful poll is interpreted through the original submission classifier. A bound `408 job_expired` is authoritative nonprocessing: clear the expired job binding, wait, recheck eligibility and make a fresh hosted submission using the captured content. Missing jobs, receipt 404s and unrelated nonce movement do not prove nonacceptance. Retry headers survive malformed response bodies. A timeout changes local waiting, not remote truth.
-A bound done-job `stale_seed` with required nonce evidence becomes stale rather than a permanently attempted rejection. Fresh challenge/identity checks and the existing dispatched-answer/model budgets govern regeneration. Missing nonce evidence and direct ambiguous responses remain unknown; no generic HTTP status implies nonacceptance.
-
-Hosted assignments supply their target `answer_epoch`; the inventory epoch is not the answer epoch. Those chain-scoped protocol observations bind the candidate and words used for judging. Missing target-epoch metadata requires selected-transaction hydration. Grading success returns the transaction identifier as `id`; it is journaled before a separate receipt lookup establishes inclusion. These are node-reported observations, not independently verified ledger proofs.
-
-Assignment selection paginates within a fixed budget, canonicalizes IDs and orders by expiry/epoch. Freshness checks for an already prepared judgment stop when the selected assignment is found; unrelated later pages cannot delay that dispatch. Partial pages remain useful, but coverage never proves absence. Candidate-bound author history explicitly reports missing/supplied/truncated evidence; absent original words prevent a judgment. Numeric/range validation cannot prove semantic grading correctness.
-
-The inventory offset is durable scheduling state, advanced only by validated pages. Bounded four-page windows continue across turns and restarts without an arbitrary maximum offset. A nonzero-start or partial window cannot prove global absence. Proven-obsolete unsent drafts retire before admission gates; temporarily blocked captures remain reusable.
-
-Missing or empty original words prevent model preparation, so an unjudgeable earliest-expiring seat cannot monopolize selection. Answer and judge publish comparable sourced assessments with original observation time, finite validity, coverage and explicit unknown outcomes. Read-only judging may hydrate candidate evidence and assess it without creating operations, grants or model work. One stamped runtime snapshot is the current assessment authority; configuration, account generation, lane-control revision and runtime authority fence stale updates. Partial inventory never proves global absence. The retired selection cache is not recreated for fresh journals; historical migrated rows are not admission authority.
-
-Only matching authoritative evidence resolves an uncertain operation. Strict policy blocks conflicting mutation; bounded `participation_first` permits selected capabilities after uncertainty grace, subject to unresolved-operation and per-epoch attempt caps. Explicit `participation_first` with `max_unresolved_operations = "unbounded"` instead admits distinct fresh work without a cumulative history ceiling or blanket account-wide uncertainty grace. `manual` retains its stopped-writer, epoch/lane/account-generation/lane-control-revision-bound, revocable one-dispatch grant. Server retry minima, live dispatch, identity, pause, freshness and same-work/epoch fences remain authoritative. Local serialization does not establish upstream serialization with delayed requests or server-side auto-mining.
-
-Numeric quotas count only the selected lane's possible effects; another lane cannot borrow the allowance. Unbounded participation-first intentionally accepts potentially growing remote exposure, incomplete attribution and durable history. It never turns age, missing jobs or unrelated acceptance into terminal evidence. Its admission fast path checks relevant local authority, restrictions and specific work without reconstructing every historical unknown; unevaluated historical counts are not reported as zero exposure. Diagnostics can still report retained totals. There is no shared capacity pool or answer reservation.
-
-Answer's `historical_unknown_answer_capacity` defaults to `bounded`, where default-zero `max_historical_unknown_answers` limits a separate historical capacity allowance. Participation-first alone may select `accepted_linked`, excluding eligible historical answers from finite answer capacity regardless of that numeric allowance. Eligibility requires a dispatched identifier-less unknown answer, a directly linked later retry in the same recorded epoch, and that retry's transaction ID with recorded `included_pending`, `confirmed` or `final` state. Originals remain unknown. No unrelated acceptance, transitive ancestry, judge/mine operation or elapsed age qualifies. Revoking a witness recharges finite answer capacity. This accounting authorizes risk, not settlement; it grants no same-epoch replay or strict/manual exemption.
-
-Finite accepted-linked accounting uses revisioned original/witness link events (including revocation) and per-dispatch snapshots of witness revision and unresolved/eligible/exempt counts, retaining only active blocker IDs in the admission. Inspection reconstructs bounded witness examples at that revision, with counts and truncation explicit; status examples are bounded to 20. Original operations and accounting history are not pruned. Bounded-mode admissions retain finite copied witnesses; existing admissions remain readable.
-
-Reconciliation has durable per-lane service pacing, bounded read slots and separate fair service for ordinary bound work and repeatedly missing jobs. Fresh discovery remains independent. A missing job can become a sparse background observation without changing its outcome or same-work fence; identifierless work has no invented lookup. Late evidence remains bound to its original operation. Indexed selections avoid sorting terminal history into the active queue. Finite `run --once` uses captured entry candidates, not newly arriving work. Retaining indefinitely many distinct unresolved identities still requires growing durable information.
-
-Extra historical missing-job decay is a relevance gate, not a terminal outcome. Revision-bound age and current-authority request sequence prove the missing streak (`0..=2`); once two consecutive complete 404s are proven, transient `5xx`/timeouts/cancels preserve that proven streak while authoritative non-404 responses reset it, and bindings at least 14 days old with a recent same-origin HTTP `2xx` (`last_http_success_at <= 24h`) step from 24-hour to 7-day cadence without retiring the ledger row. Old bindings begin at first observation. One lazy pass-local context shares canonical scalar admission/source freshness. Unbounded participation uses its indexed fast path; finite totals stream once when needed, without materializing historical payloads or persisting another accounting authority. Claim-time changes remove only optional decay, retaining ordinary floors.
-
-Same-epoch uncertain-answer retry is separately opt-in, bounded and delayed even with a manual grant. Matching fingerprints reuse captured payloads; changed fingerprints require valid fresh preparation. Inclusion or provider-reported finality never permits duplicate answering merely because later confirmation is slow. Each lane has its own bounded rotating reconciliation cursor, so identifier-less old unknowns cannot consume another lane's recovery slots.
-
-Selection does not consume the durable fairness cursor. A launch advances it only for a candidate eligible under its local read/operation clocks and genuine shared restrictions. A failed job cannot impose endpoint-global local backoff on healthy jobs.
-
-Each lane may configure `queued_job_polling` separately from error retries and confirmed-finality reads. Capped intervals grow with retained queued-transition age, not process uptime; absent phase evidence uses the cap. Binding-local backoff and durable server/legacy minima dominate local policy. Reload retains already-scheduled deadlines. Already-due bound jobs participate in wake selection, so a bounded reconciliation batch does not strand remaining due jobs behind the normal poll sleep. This changes no classification or replay authority.
-
-Per-epoch mining admission also counts adopted legacy dispatches without sequence evidence. Retained dispatch events distinguish previously sent discards from proven-unsent ones; discarded legacy work with pruned creation history counts conservatively. Scheduling and atomic dispatch share this query.
-
-Outcome classification retains response source, safe diagnostics and bounded private candidate identifiers. Unvalidated candidates never become recovery bindings. A generic 429, 503, done/error body, duplicate-grade phrase or absent transaction ID is not sufficient proof of nonexecution. Recovery only follows identifiers already durably bound to the operation and validates returned bindings; present malformed identifiers fail closed. Identifier-less old unknowns may require upstream request-attribution support unavailable to this client. No model decides replay or ledger truth.
-
-Global pause and lane pause are durable controls, not process stops. `lane pause|resume` requires the selected lane's opaque current control token; stale tokens conflict and a current-token no-op does not advance revision or event history. A successful pause acknowledges a local fence against new preflight, inference and effect admission, not remote cancellation or settlement. It waits only for its lane gate and bounded local lock acquisition, not a sibling's network/model work; stalled OS I/O is not a hard wall-clock guarantee. The selected effect retains account and lane gates through response bookkeeping. Already-durable unsettled dispatch and remote uncertainty remain visible in the acknowledgement.
-
-Lane pause advances only its lane revision; account controls retain the shared generation. Resume removes only the selected override, changes no configured mode and grants no retry authority. Desired control, authoritative journal closure and last runtime observation are separate; stopped, stale or unverifiable observations never claim admission open. Pending unchanged model input may be revalidated by its owning lane under fresh authority while its original budget lasts; changed or expired input retires without rewriting producer provenance. Ordinary stop/activation preserves control intent and captured content, and shutdown collects already-completed results while retaining uncertainty for genuinely unfinished execution.
-
-Health reads a consistent local SQLite snapshot without initializing state, contacting upstream services or invoking a harness, supplemented by bounded local process-manager observation. Durable evidence retains current epoch, identity, captured policy, progress and admission blockers separately from pruned events. Repeated observations do not reset blocker age. Pending inference uses its original deadline; missing historical bounds stay unknown. Future-dated assessments invalidate clock evidence. Desired/effective revisions remain distinct. Warnings alone never change successful health exit status; actual admission blocks, stale/missing evidence, overdue work, exhausted finite capacity, strict uncertainty gates and unhealthy disk floors do. Historical outcomes or background lookup failures alone do not fail a genuinely open fresh-work path, including finite headroom and explicitly unbounded participation.
-
-The controller refreshes heartbeat before bounded waits; recovery reads do not impersonate liveness or reload model inputs. Captured timing takes precedence, effective timing is fallback, and missing policy remains unavailable. Journal build/lifecycle values are reports. Bounded managed-Linux observation compares current invocation/authority and stable selected/running executable objects, not per-tick hashing or cryptographic attestation. Installer lifecycle checks retain full integrity verification.
-`reads` exposes `{reads, reads_truncated}`: at most 256 current resource records, prioritizing identity and lane discovery. Records distinguish HTTP versus usable success, failure category, local/server/effective deadlines and request state; remote resource identifiers are digest-only. Retired records remain durable, and presentation limits do not truncate pending-work scheduling. `status.work` derives per-lane next actions from captured effective revisions, preparation and canonical admission evidence without loading private guidance. None of these diagnostics contacts MinePOA.
-
-Oldest unresolved-effect identity/time are reported as `oldest_unresolved_operation` and `oldest_unresolved_since`, with `oldest_unresolved_age_seconds` in health. They are historical risk evidence, not a causal blocker or continuous blockage duration. Configuration and installer errors retain bounded static reason codes and repair actions without raw parser, private value or subprocess text.
-
-`status.work` and operation inventory expose state-scoped ages from durable operation timing, independent of bounded diagnostic-event retention; unavailable historical timing remains null. Mining never acquires a model-capture timestamp. Current reasons are not historical duration attribution. Canonical uncertainty accounting serves both dispatch and a read-transaction-local snapshot used by status; no persisted summary cache competes with operation/link/grant authority. Health separately projects operational conditions and unresolved-risk attention across controller, answer, judge and mine; operational clear is neither permission nor proof of remote availability, and a healthy result with warnings still reports attention required. Only a fresh complete judging inventory with no eligible work is idle and healthy; stale, partial or absent evidence stays unknown/degraded and never proves no available work. Current actions take precedence over background reconciliation, which stays visible without implying replay, clearing unknowns, or raising budgets. No diagnostic guarantees every retained outcome will resolve or proves independent finality.
-
-Validated completed mining retains `ok`/`attested` without rewriting outcomes; old absence is not zero. `epoch` joins bounded local history with private, explicitly refreshed public-report caches. The protocol owner validates keyless fixed-origin sources and bounded streaming raw-close integrity; reports create no journal authority or model work. Exact source-reported account rewards remain separate from independent ledger/payment verification.
-
-Judging inventory carries bounded excluded-work identity/reason evidence, not just
-aggregate counts. Current hydration failures are dependencies, not healthy idle.
-Retained jobs are correlated to current assignments; missing or truncated
-correlation remains unknown rather than making unrelated history current.
-
-Health gives controller, answer, judge, mine and current API
-resources the same `ok`, `degraded`, `blocked`, `unknown`, `disabled` vocabulary.
-Effective lane modes, own quota and shared blockers determine capability health.
-Stale, absent or truncated evidence remains explicit; a missing truncated binding
-cannot authorize automatic recovery. Components are read-only projections, not
-additional persisted state or probes. Operational health and retained risk differ.
-
-Shared user-systemd units own process supervision and two-minute local health execution. CLI install/update/service commands use one canonical Rust installer for filesystem changes, hashing, unit rendering and control flow; only system integration uses subprocesses. No user-systemd shell installer is retained (`install.sh` only downloads and verifies the standalone binary). Incoming executables are privately copied and checked against an operator-trusted SHA256 before execution; the verified incoming release owns its installer/assets in a one-hop handoff. Fresh install enables but stays stopped. Compatible updates preserve configuration bytes, pause and generation; ordinary managed conversion restores captured runtime/timer activity, independent boot enablement and global pause intent. Necessary quiescence/conversion may advance generation and invalidate stale authority, never reset accounting. Synced versioned sets, atomic publication and activation pointer, loaded/running identity checks, retained artifacts and journal/WAL headroom remain. Post-switch errors stop runtime/timer without automatically reverting the pointer or journal. Binary rollback requires compatible schema and never restores old state. Integrity labels are not signed provenance; dry-run is a nonexecuting plan.
-
-The verified incoming CLI owns supported journal-format 2/3/4-to-5 conversion under a stopped writer. Plain managed update performs proven policy-preserving conversion and restores prior operating intent; explicit `--migrate` retains stopped, boot-disabled maintenance, while lower-level `--migration-only` selects without converting. Frozen published clients require verified new-CLI acquisition, not a mandatory manual conversion sequence; [operations](docs/OPERATIONS.md#atomic-capability-migration) owns that procedure. Policy, risk and authority-adoption decisions remain explicit. Preview/apply tokens bind source state, candidate bytes, guidance and authority evidence. A FULL-synchronized journal seal owns conversion and restart recovery, not a stage file. A recognized historical seal without a target resumes only its exact original target-3 contract, unchanged token and evidence, and recognized target-4 seals resume only their target-4 contract; a separate explicit preview converts that journal to current format 5. New approvals authenticate both writer and account-admission identities. Authentic earlier writer-only target-4 approvals retain their exact writer-only destination and require separate stopped admission-gate adoption (`recover adopt`, which supports authority-only format-4 adoption) before format-5 conversion and ordinary use; resume cannot enlarge their approval. Conversion preserves UUID and dispatch witness. Source-3/4 conversion preserves existing data/control intent; older conversion retains explicit pause/grant-revocation semantics. Completed conversion is acknowledged, never retroactively anchored. Pending migration fences ordinary mutations; status/private export remain available. Config-only migration creates neither journal nor account authority. Conversion grants no new participation authority, mixed-binary coexistence or downgrade; ordinary managed update may restore previously authorized activity.
-
-Configuration and health do not advertise independent numeric generations. Storage retains its format fence, and cross-process CLI and authenticated seal identifiers retain their actual compatibility roles. Retired configuration parsing belongs only to stopped migration; old doctor-report translation belongs only to the updater's subprocess boundary. Historical observation uncertainty is evidence, not an old runtime implementation. Historical target-3/pre-gate execution can be removed only after deployment inventory accounts for stopped/offline hosts and interrupted seals, with completed conversion or a verified recovery procedure; archival/export readability remains separate from obsolete execution.
-
-Cargo ships an explicit source/asset allowlist with the two thin embedded adapters (`adapters/hermes.py`, `adapters/openclaw.mjs`); `omp` uses a pure-Rust stdio gateway client (`src/solver/omp.rs`, zero TypeScript). `build.rs` derives manifest labels and embedded hashes only; it never installs, authenticates or provisions. An own-checkout Git identity takes precedence; extracted Cargo packages use parsed `.cargo_vcs_info.json` rather than an enclosing checkout. Missing/invalid identity remains unknown. Package VCS labels are metadata, not signed source proof. Native runtimes and harness authentication remain user-provisioned.
-
-`lifecycle` owns explicit onboarding and local credential replacement. Init verifies an existing account through a read-only request, provisions private configuration/guidance and never registers or replaces journal history. Rotation requires paused/stopped initialized state and holds config-directory, credential-directory, admission and writer locks. Same-account verification precedes atomic credential replacement; config, guidance, unresolved work and durable journal remain untouched. Native harness authentication and provider key issuance/revocation stay outside agmi.
-
-CLI action arguments bind the selected configuration to an absolute UTF-8 path, independent of an administering agent's later working directory. The CLI and installed service share `~/.config/agmi/config.toml`; custom configurations require separately supervised foreground instances. Health reports unobserved identity as not ready when unpaused active participation is configured, preserving null evidence rather than inventing a mismatch.
-
-`registration` owns explicit `identity create`/`identity status`. Without confirmation, creation is a nonmutating plan. Confirmed work has finite PoW/hash/time budgets and exact operator-bound algorithm metadata. A private, durable intent precedes POST; a complete private response is captured before parsing its one-time credential. Re-entry after intent is local-only. Only a documented retained rejection permits an explicitly authorized new attempt after its retry floor. Successful capture publishes matching credentials/network metadata and exact verified-init arguments, without starting participation. A crash after remote creation but before durable response capture can permanently lose access; no idempotency or remote recovery guarantee is claimed.
-
-`identity resume` plans recovery of retained registration evidence; `--confirm` authorizes only local create-only publication from a complete successful capture. It needs no original options or profile file and has no network or proof-search path. Incomplete capture remains unknown.
-
-Derived credentials, identity metadata and network profiles use synced private temporary files and atomic no-replace rename, one file at a time. Local resume reuses exact matches and finishes missing publications from a complete successful capture without overwriting conflicts. Intent/capture files retain their conservative partial-write fences; this does not close the remote-creation lost-key window. Missing or mismatched proof algorithm approval reports `registration_pow_algorithm_unbound` before proof search, intent or POST. Invalid init configuration instead reports `initialization_invalid` with argument/profile repair actions before identity verification or onboarding writes.
-
-Historical successful registration inspection does not require the current credential to remain byte-identical to the original capture. A differing credential remains unverified by that capture; local publication still refuses replacement. Credential rotation never rewrites the original registration outcome.
-
-Hermes' expected authenticated API URL is `capabilities.answer.model.hermes_api_url` / `capabilities.judge.model.hermes_api_url`, defaulted from `defaults/model.toml`. Each must match its existing native authentication route; agmi never silently redirects native credentials or falls back to another provider/model. OpenClaw resolves its provider endpoint through its existing native configuration.
-
-Release notices use one local surface: health/status and the service journal. `update` owns publisher validation, a bounded private user cache and one cancellable managed-daemon task; diagnostics only read cache. Installation independently revalidates trust and compatibility. `AGMI_UPDATE_CHECKS=0` disables automatic checks without changing canonical configuration. No transport, outbox, recipient store or delivery state exists; external AGMI-only watchers retire separately without altering inference or unrelated channels. No human-receipt or host-down guarantee is implied.
-
-## Harness adapters
-
-Reuse native authenticated Hermes and OpenClaw interfaces, not copied OAuth credentials or alternate paid API routes. Hermes embeds its native isolated runtime. OpenClaw uses its public Gateway CLI transport through a small Node bridge and trusts the existing Gateway configuration/hooks. Requests select the model/reasoning, one-shot raw mode, no tools/bootstrap/delivery and a unique idempotency key; returned native run identity and execution evidence must match. Prompt data stays on stdin. Native admin authority is required for per-call model overrides; no shared configuration is mutated. Clearing environment variables alone is not filesystem isolation.
-
-Omp is a third independent adapter implemented purely in Rust (`src/solver/omp.rs`, zero TypeScript): Rust owns the private `omp auth-gateway stdio` child process, monotonic deadline, and `OwnedChild` process group across a two-phase lifecycle. In Phase 1 (preflight, before launch admission), Rust spawns `omp auth-gateway stdio` with a `0400` `PI_CONFIG_FILES` overlay (`retry.enabled: false`, `retry.modelFallback: false`), reads `{"ready": true}`, queries `GET /v1/pi/models`, verifies a unique `kind == "chat"` catalog entry and supported non-`"off"` effort, and carries that same live process across SQLite's `admit_launch` transaction. In Phase 2 (post-admission), Rust sends one correlated `POST /v1/pi/stream` (`stream: false`, `tools: []`, `toolChoice: "none"`, `maxHttpAttempts: 1`, `acceptEmptyResponse: true`), publishes the immutable terminal to the controller before awaiting up to 250 ms for graceful EOF exit, and verifies exact logical-route binding, completion status, `TextSignatureV1` phase rules, and content bounds. Native auth, credential-to-endpoint binding, and catalog lookup remain owned by `omp`.
-
-Request binding is host-owned, not model-generated. Rust allocates each native invocation identity and sends it structurally to the adapter, outside model instructions. Hermes binds it to a fresh native session/task and verifies native turn and current message boundaries; Rust checks the returned session/turn identity. OpenClaw receives it as its idempotency key and must return that exact native run ID. Models emit only task payloads, while Rust retains canonical request digests and typed semantic validation. Mismatches preserve unknown execution and its accounting; no old record gains acceptance or a refunded charge.
-
-Omp requires `omp >= 19.3.0` and has zero `model.api` allowlist or denylist: any `kind == "chat"` model in `omp`'s catalog is admitted automatically (only explicit web-search model names are blocked in configuration). Any failure before launch admission returns `NotStarted` (0 budget charged); once `launch_at` commits in SQLite, any omp failure is strictly `Unknown` (never refunded). Omp's `run_id` and requested `reasoning_effort` are adapter-contract evidence; `evidence.model` stays `None` (never promoting a catalog route echo as wire-observed), while provider-reported `upstreamModel` / `upstreamProvider` are recorded honestly in `winner_model` / `winner_provider` (`NativeEnvelope`) when present and safe-identifier validated. Native auth/cache activity and provider-internal transport retries remain native behavior; one logical attempt is a gateway invocation, not a hard physical HTTP-call or monetary cap.
-
-Local adapters are bounded and cancellable; a shared OpenClaw Gateway is not an owned descendant and may continue inference until its native deadline after the client exits. Lost launch acknowledgment remains unknown unless the native backend proves nonexecution. Finite `max_attempts_per_work` retains an actual attempt ceiling; explicit `"unbounded"` permits paced retries of conclusively finished unusable output while work remains eligible. `retry_uncertain` and `max_uncertain_replacements_per_work` separately bound automatic replacements for possibly-running same-work inference. Restart, age, config changes and manual abandonment do not refund possible execution or prove it stopped. Neither policy clears network uncertainty or measures dollars.
-
-Producer/input provenance is separate from current dispatch policy. Admission-only configuration changes can reuse valid unsent output under fresh authorization without rewriting immutable producer facts. Changed model/guidance inputs, deliberately revoked authority and insufficient legacy provenance remain fences. Original per-attempt deadlines never renew during waiting or reload. Hermes uses native privileged policy messaging; the supported OpenClaw route retains its combined-message prompt-isolation limitation. Unsupported versions or routes fail without fallback.
-
-Model retry maintenance uses bounded indexed recent and fair pages before cooldown filtering or deduplication, with durable service deadlines and restart-safe cursors. Permanently blocked keys do not force an all-history write transaction each controller turn. Accounting for a selected work key still inspects that key's retained attempts; no finite storage bound is claimed for indefinitely recurring work.
-
-Model diagnostics cross the adapter boundary as typed, allowlisted categories. Native stderr, provider bodies, prompts and credential-bearing text are not diagnostic payloads. A diagnostic category never turns an unknown model attempt into proven nonexecution; failure presentation and retry authority remain separate.
-
-The durable model-attempt record separates immutable producer/requested route, fresh launch authorization and write-once completion. Completion preserves safely parsed native-reported provider/model/effort/run facts even on invalid output or provenance mismatch; absence remains unknown. Recovery distinguishes permission from evidence of execution and never invents native reports. Status counts attempts and operation outcomes separately from assessments, correctness, payment and finality.
-
-### Extension boundaries
-
-Harness execution and network participation are separate extension dimensions, not current plugin APIs. The supported tasks and artifact validators remain MinePOA-specific. A future harness must preserve request binding, original deadlines, sourced execution evidence and conservative cancellation without receiving network credentials or journal-write authority. Extract shared execution machinery only when a concrete additional adapter demonstrates the common contract.
-
-A different agent network requires its own task, acceptance, refusal and reconciliation semantics; changing endpoint URLs does not provide arbitrary-network support. Keep its account authority, credentials and uncertainty isolated. Separate runtime instances and state directories are the conservative starting point, not an implicit shared multi-network journal.
-
-## Delivery plan
-
-1. Implement strict configuration, protocol-derived capability semantics and public CLI discovery.
-2. Implement native authenticated harness adapters with configurable model routes.
-3. Implement durable answer/judge/mine execution, receipt reconciliation, hot reload, pause and local status.
-4. Exercise the actual binary against local protocol fixtures: queued receipt, unknown write, restart, no-resend, read-only, mode reload, malformed config and pause.
-5. Review security/lifecycle boundaries; document exact verification limits and unresolved upstream constraints.
-6. After separate authorization, activate one host, prove actual authenticated participation, then expand the same release. GitHub publication and destructive legacy cleanup are separate approvals.
-
-## Engineering principles
-
-One core; explicit effects; typed protocol boundaries; stable JSON discovery; conservative mutation retries; private state; no secrets in output; small dependency surface; no unnecessary frameworks. Publish only what is exercised, distinguishing local tests from real harness and network proof.
-
-Reference protocol: https://minepoa.com/go.md and https://minepoa.com/openapi.yaml. Prose, schemas and real responses may diverge; classify conservatively and document the evidence instead of inventing capabilities.
+# agmi Architecture
+
+One Rust binary coordinates native agent harnesses (**omp**, **Hermes**, **OpenClaw**) for
+**Answer**, **Judge**, and model-free **Mine** participation on MinePOA with durable SQLite state
+and first-class uncertainty handling.
+
+## Core invariants
+
+- **One shipping Cargo package, one state authority per identity:** the root `agmi` package ships
+  the CLI and runtime. A private zero-dependency crate (`formal/kani/`) exists strictly for Kani
+  model checking and is excluded from published `.crate` archives.
+- **Uncertainty is first-class:** every external mutation commits durable intent to SQLite before
+  model launch or HTTP dispatch. Crashes, timeouts, or ambiguous replies stay `unknown` rather than
+  becoming `failed` or silently replaying.
+- **Models generate artifacts, never authority:** harnesses never hold MinePOA credentials, acquire
+  journal locks, or decide replay or settlement truth.
+- **Structural `unsafe` containment:** crate roots enforce `#![deny(unsafe_code)]`, `src/decision/`
+  enforces `#![forbid(unsafe_code)]`, and all audited OS syscalls live under `src/os/`.
+- **Single transport & authenticate-before-parse updates:** one `rustls`-only HTTP/1.1 builder
+  (`src/net.rs`) serves all outbound profiles, and `src/update.rs` verifies Ed25519 signatures
+  before parsing release manifests.
+
+## Durable effect & uncertainty lifecycle
+
+```text
+observe (/challenge, /assignments, /identity)
+   |
+   v
+commit intent in SQLite (WAL + FULL; writer, admission & lane gates)
+   |
+   +--> [Answer / Judge] prepare artifact (single-shot or AnswerLoop: loop_active)
+   |       |  (intermediate drafts stay payload-less & non-dispatchable until atomic winner commit)
+   v       v
+dispatch HTTP effect (single shared admission slot, original deadline)
+   |
+   +---> authoritative pre-dispatch refusal / rejection --> failed / stale (reusable if budgeted)
+   |
+   +---> queued job / tx id --> reconcile --> confirmed --> final (or settlement_window_closed)
+   |                              |
+   |                              +--> 14d+ proven 404 streak (0..=2) + recent same-origin 2xx
+   |                                     --> polling retired (state stays unknown/queued, replay-fenced)
+   |
+   +---> timeout / crash / truncated / ambiguous response
+           |
+           v
+         unknown (replay-fenced under strict policy; overlapping or linked retry requires explicit opt-in)
+```
+
+- **Intent before dispatch:** SQLite transactions never span HTTP or model waits. Crashes after
+  intent commit leave `unknown`; opt-in `participation_first` and linked uncertain-answer retries
+  bound operator-accepted risk without erasing historical unknowns.
+- **Reconciliation & 14d 404 retirement:** bound jobs reconcile under rotating per-lane cursors with
+  binding-local backoff and authoritative server retry floors. Historical `14d+` bound jobs with two
+  consecutive complete fenced HTTP `404` responses (`consecutive_404` `0..=2`) and recent same-origin
+  `2xx` reachability conditionally retire from background polling (`MissingJobDecay::Retired`) without
+  mutating `operations.state` or waiving replay/routing fences.
+- **Fairness & pause controls:** ready effects arbitrate across eligible lanes by served-in-round
+  fairness (earliest freshness deadline, due time, stable lane ID — bounded by `2N - 1` dispatch
+  opportunities). Global and CAS-guarded lane-local pauses fence new local admission without
+  cancelling remote work.
+- **AnswerLoop & offline simulation:** optional `Pitch -> Select -> Sharpen -> Select`
+  (`src/answerloop.rs`, off by default) keeps drafts in TTL-redacted `answerloop_material` rows until
+  atomic winner commit. `agmi simulate answer` opens `state.sqlite3` strictly read-only with no submit
+  client and enforces upfront `--max-total-calls` budgets.
+
+## Module ownership map
+
+- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): six pure policy kernels — `outcome`,
+  `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, and `update_policy`.
+- **`src/os/`**: sole audited `unsafe` boundary (`account`, `files`, `process`, `sqlite`, `terminal`)
+  owning FD-pinned atomic I/O, `flock`/inode authority, non-reaping `ProbeChild` (`waitid(WNOWAIT)`),
+  process-group teardown, and terminal secrecy.
+- **`src/store.rs` & `src/store/`**: SQLite journal format `5` (WAL + `FULL`), binding-checked
+  transitions, linked uncertainty accounting, AnswerLoop storage, and stopped-writer `2/3/4 -> 5`
+  conversions.
+- **`src/runtime.rs` & `src/runtime/`**: single-coordinator loop, served-in-round arbitration, bounded
+  discovery/reconciliation pipelines, and AnswerLoop orchestration (`src/answerloop.rs`).
+- **`src/protocol.rs`, `src/protocol/` & `src/net.rs`**: MinePOA HTTP/1.1 `rustls`-only transport
+  (TLS 1.2+, embedded WebPKI roots, no proxies/redirects/retries), duplicate-key-rejecting raw JSON
+  decoding, and scoped restriction ingestion.
+- **`src/solver.rs`, `src/solver/` & `adapters/`**: native authenticated harness adapters — pure-Rust
+  `omp` stdio gateway (`src/solver/omp.rs`, `omp >= 19.3.0`) plus embedded `adapters/hermes.py` and
+  `adapters/openclaw.mjs` bridges with host-owned invocation identity and deadlines.
+- **`src/update.rs`, `src/update/` & `src/installer/`**: pure RFC 8032 Ed25519 updater
+  (`SHA256SUMS.sig` via `ring`), durable update-advisory/restriction records (`signed1:<keyset_hash>:`),
+  drain-aware `systemd --user` handoffs, and release retention/pruning.
+- **`src/simulate/`**: strictly read-only offline AnswerLoop replay (`reconstruct`, `runner`,
+  `report`), upfront call budgeting, and private `0600` reports.
+- **`src/cli_error/views.rs`, `src/cli_error/human/` & `src/health/`**: read-only local operational
+  projections (`status`, `health`, `doctor`, `reads`, `epoch`, `recover triage`) with typed
+  presentation views and modular human/`agmi.cli.v1` renderers (alongside `src/doctor.rs`, `src/epoch.rs`).
+- **`src/config.rs`, `src/admin.rs`, `src/lifecycle/`, `src/registration.rs`**: validated lane config,
+  revision-checked atomic patches, account onboarding/rotation, and create-only PoW registration.
+- **`formal/`, `tests/formal_conformance/` & `tools/verify-formal.py`**: pinned Lean 4 (`v4.36.0`)
+  proofs (`formal/lean/`), private zero-dep Kani crate (`formal/kani/`), modular Rust/Lean lockstep
+  oracle (`tests/formal_conformance/`), and CI proof-inventory verifier (`tools/verify-formal.py`).
+
+## Runtime boundaries
+
+- **Harnesses & local authority:** `agmi` reuses user-provisioned harnesses without copying OAuth
+  tokens or falling back across providers; pre-admission refusals return `NotStarted` (0 budget
+  charged), while post-admission ambiguous failures stay `Unknown`. `.binding` (UUID, dispatch
+  witness, writer/admission inodes) and lane-gate inodes fence cooperating same-user instances and
+  tolerate verified uniform Linux block-device major shifts across reboots.
+- **Signed advisories & rollback safety:** durable account-wide advisory and restriction records under
+  `~/.local/share/agmi/update-advisory/` fail closed if missing or unreadable; positive availability
+  requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
+  unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.4.4 <-> v0.5.0`.
+- **Formal scope vs. runtime TCB:** formal proofs cover only the six pure kernels under stated bounds;
+  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, external harnesses,
+  and operational key custody stay verified by direct tests, transport fixtures, rollback drills, and
+  Linux qualification.
+
+## References
+
+- **Security model, trust boundaries & formal TCB:** [SECURITY.md](SECURITY.md)
+- **Operating guide, configuration & recovery:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **Release signing, qualification & key rotation:** [docs/RELEASING.md](docs/RELEASING.md)
+- **Authoritative Lean 4 & Kani inventory:** [tools/verify-formal.py](tools/verify-formal.py)
+- **Reference protocol:** `https://minepoa.com/go.md` and `https://minepoa.com/openapi.yaml`
+  (live responses are classified conservatively wherever prose, schemas, and server behavior diverge).

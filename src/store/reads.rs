@@ -84,11 +84,19 @@ struct ReconciliationClaim {
 }
 
 #[derive(Default)]
-struct ReconciliationReadCompletion<'a> {
-    status: Option<u16>,
-    category: Option<&'a str>,
-    complete: bool,
-    usable: bool,
+pub(crate) struct ReconciliationReadCompletion<'a> {
+    pub(crate) status: Option<u16>,
+    pub(crate) category: Option<&'a str>,
+    pub(crate) complete: bool,
+    pub(crate) usable: bool,
+}
+
+struct DelayedFactContext<'a> {
+    config: &'a Config,
+    lane: LaneId,
+    fact: &'a inspection::PageFact,
+    snapshot: &'a inspection::SnapshotFacts,
+    at: i64,
 }
 
 #[derive(Default)]
@@ -438,28 +446,14 @@ impl Store {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_reconciliation_read(
         &self,
         key: &ReadKey,
         stamp: (u64, u64),
-        status: Option<u16>,
-        category: Option<&str>,
-        complete: bool,
-        usable: bool,
+        completion: ReconciliationReadCompletion<'_>,
         evidence: &[RestrictionEvidence],
     ) -> Result<bool> {
-        self.finish_reconciliation_read_inner(
-            key,
-            stamp,
-            Some(ReconciliationReadCompletion {
-                status,
-                category,
-                complete,
-                usable,
-            }),
-            evidence,
-        )
+        self.finish_reconciliation_read_inner(key, stamp, Some(completion), evidence)
     }
 
     pub(crate) fn cancel_reconciliation_read(
@@ -1261,20 +1255,32 @@ impl Store {
             return Ok(false);
         };
         let snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
-        self.reconciliation_delayed_fact_in(config, lane, &fact, &snapshot, at, pass, None)
+        self.reconciliation_delayed_fact_in(
+            DelayedFactContext {
+                config,
+                lane,
+                fact: &fact,
+                snapshot: &snapshot,
+                at,
+            },
+            pass,
+            None,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn reconciliation_delayed_fact_in(
         &self,
-        config: &Config,
-        lane: LaneId,
-        fact: &inspection::PageFact,
-        snapshot: &inspection::SnapshotFacts,
-        at: i64,
+        ctx: DelayedFactContext<'_>,
         pass: &mut ReconciliationPass,
         mut tx_state: Option<&mut SelectionDecayTxState>,
     ) -> Result<bool> {
+        let DelayedFactContext {
+            config,
+            lane,
+            fact,
+            snapshot,
+            at,
+        } = ctx;
         if pass.invalidated {
             return Ok(false);
         }
@@ -1480,11 +1486,13 @@ impl Store {
                     let fact = inspection::PageFact::from_row_with_id(id, row, 3)?;
                     if !snapshot.eval_settlement_closed(&fact)
                         && !self.reconciliation_delayed_fact_in(
-                            config,
-                            lane,
-                            &fact,
-                            &snapshot,
-                            at,
+                            DelayedFactContext {
+                                config,
+                                lane,
+                                fact: &fact,
+                                snapshot: &snapshot,
+                                at,
+                            },
                             pass,
                             Some(&mut tx_state),
                         )?

@@ -85,7 +85,17 @@ fn inspection_reports_only_recorded_binding_checks_not_reservations_or_cancellat
             if completed {
                 assert!(
                     store
-                        .finish_reconciliation_read(&key, (7, 1), Some(404), None, true, false, &[])
+                        .finish_reconciliation_read(
+                            &key,
+                            (7, 1),
+                            ReconciliationReadCompletion {
+                                status: Some(404),
+                                category: None,
+                                complete: true,
+                                usable: false,
+                            },
+                            &[],
+                        )
                         .unwrap()
                 );
                 let checked = inspect();
@@ -1013,10 +1023,12 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
             .finish_reconciliation_read(
                 &key,
                 (7, 1),
-                Some(404),
-                Some("not_found"),
-                true,
-                false,
+                ReconciliationReadCompletion {
+                    status: Some(404),
+                    category: Some("not_found"),
+                    complete: true,
+                    usable: false,
+                },
                 &[],
             )
             .unwrap()
@@ -1025,7 +1037,17 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
     claim(2, at + 1);
     assert!(
         !store
-            .finish_reconciliation_read(&key, (7, 1), Some(202), None, true, true, &[])
+            .finish_reconciliation_read(
+                &key,
+                (7, 1),
+                ReconciliationReadCompletion {
+                    status: Some(202),
+                    category: None,
+                    complete: true,
+                    usable: true,
+                },
+                &[],
+            )
             .unwrap()
     );
     assert!(!store.cancel_reconciliation_read(&key, 7, 1).unwrap());
@@ -1038,13 +1060,33 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
     );
     assert!(
         store
-            .finish_reconciliation_read(&key, (7, 2), Some(404), None, true, false, &[])
+            .finish_reconciliation_read(
+                &key,
+                (7, 2),
+                ReconciliationReadCompletion {
+                    status: Some(404),
+                    category: None,
+                    complete: true,
+                    usable: false,
+                },
+                &[],
+            )
             .unwrap()
     );
     assert_eq!(count(), 2);
     assert!(
         !store
-            .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, true, &[])
+            .finish_reconciliation_read(
+                &key,
+                (7, 2),
+                ReconciliationReadCompletion {
+                    status: Some(202),
+                    category: None,
+                    complete: true,
+                    usable: true,
+                },
+                &[],
+            )
             .unwrap()
     );
     assert_eq!(count(), 2);
@@ -1060,10 +1102,12 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
             .finish_reconciliation_read(
                 &key,
                 (7, sequence),
-                status,
-                category,
-                complete,
-                usable,
+                ReconciliationReadCompletion {
+                    status,
+                    category,
+                    complete,
+                    usable,
+                },
                 &[],
             )
             .unwrap();
@@ -1071,7 +1115,17 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
     }
     claim(7, at + 7);
     store
-        .finish_reconciliation_read(&key, (7, 7), Some(404), None, true, false, &[])
+        .finish_reconciliation_read(
+            &key,
+            (7, 7),
+            ReconciliationReadCompletion {
+                status: Some(404),
+                category: None,
+                complete: true,
+                usable: false,
+            },
+            &[],
+        )
         .unwrap();
     claim(8, at + 8);
     store.cancel_reconciliation_read(&key, 7, 8).unwrap();
@@ -1080,7 +1134,17 @@ fn reconciliation_streak_requires_consecutive_complete_fenced_responses() {
     store.set_authority_epoch(8).unwrap();
     assert!(
         !store
-            .finish_reconciliation_read(&key, (7, 9), Some(404), None, true, false, &[])
+            .finish_reconciliation_read(
+                &key,
+                (7, 9),
+                ReconciliationReadCompletion {
+                    status: Some(404),
+                    category: None,
+                    complete: true,
+                    usable: false,
+                },
+                &[],
+            )
             .unwrap()
     );
     assert!(!store.cancel_reconciliation_read(&key, 7, 9).unwrap());
@@ -1166,10 +1230,12 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
                 .finish_reconciliation_read(
                     &key,
                     (7, 1),
-                    Some(401),
-                    Some("unauthorized"),
-                    true,
-                    false,
+                    ReconciliationReadCompletion {
+                        status: Some(401),
+                        category: Some("unauthorized"),
+                        complete: true,
+                        usable: false,
+                    },
                     &[],
                 )
                 .unwrap()
@@ -1187,13 +1253,33 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
         );
         assert!(
             store
-                .finish_reconciliation_read(&key, (7, 2), Some(404), None, true, false, &[])
+                .finish_reconciliation_read(
+                    &key,
+                    (7, 2),
+                    ReconciliationReadCompletion {
+                        status: Some(404),
+                        category: None,
+                        complete: true,
+                        usable: false,
+                    },
+                    &[],
+                )
                 .unwrap()
         );
         let completed = evidence();
         assert!(
             !store
-                .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, true, &[])
+                .finish_reconciliation_read(
+                    &key,
+                    (7, 2),
+                    ReconciliationReadCompletion {
+                        status: Some(202),
+                        category: None,
+                        complete: true,
+                        usable: true,
+                    },
+                    &[],
+                )
                 .unwrap()
         );
         assert!(!store.cancel_reconciliation_read(&key, 7, 2).unwrap());
@@ -1211,10 +1297,12 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
                 .finish_reconciliation_read(
                     &key,
                     (7, 3),
-                    Some(401),
-                    Some("unauthorized"),
-                    true,
-                    false,
+                    ReconciliationReadCompletion {
+                        status: Some(401),
+                        category: Some("unauthorized"),
+                        complete: true,
+                        usable: false,
+                    },
                     &[],
                 )
                 .unwrap()
@@ -1254,7 +1342,17 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
         assert!(!store.cancel_reconciliation_read(&key, 8, 4).unwrap());
         assert!(
             !store
-                .finish_reconciliation_read(&key, (7, 3), Some(401), None, true, false, &[])
+                .finish_reconciliation_read(
+                    &key,
+                    (7, 3),
+                    ReconciliationReadCompletion {
+                        status: Some(401),
+                        category: None,
+                        complete: true,
+                        usable: false,
+                    },
+                    &[],
+                )
                 .unwrap()
         );
         assert!(in_flight());
@@ -1268,10 +1366,12 @@ fn operation_flights_fence_receipt_and_job_stale_completion_cancellation_and_aut
                 .finish_reconciliation_read(
                     &key,
                     (9, 5),
-                    Some(408),
-                    Some(BOUND_JOB_EXPIRY_CONFLICT),
-                    true,
-                    false,
+                    ReconciliationReadCompletion {
+                        status: Some(408),
+                        category: Some(BOUND_JOB_EXPIRY_CONFLICT),
+                        complete: true,
+                        usable: false,
+                    },
                     &[],
                 )
                 .unwrap()
@@ -1529,7 +1629,17 @@ fn rebound_and_restarted_observers_cannot_inherit_missing_continuity() {
     );
     assert!(
         !store
-            .finish_reconciliation_read(&old, (1, 1), Some(404), None, true, false, &[])
+            .finish_reconciliation_read(
+                &old,
+                (1, 1),
+                ReconciliationReadCompletion {
+                    status: Some(404),
+                    category: None,
+                    complete: true,
+                    usable: false,
+                },
+                &[],
+            )
             .unwrap()
     );
     assert_eq!(
@@ -1541,7 +1651,17 @@ fn rebound_and_restarted_observers_cannot_inherit_missing_continuity() {
         Some(2)
     );
     store
-        .finish_reconciliation_read(&new, (1, 2), Some(404), None, true, false, &[])
+        .finish_reconciliation_read(
+            &new,
+            (1, 2),
+            ReconciliationReadCompletion {
+                status: Some(404),
+                category: None,
+                complete: true,
+                usable: false,
+            },
+            &[],
+        )
         .unwrap();
     let mut p = store.reconciliation_provenance(1, 2).unwrap().unwrap();
     p.bound_since = Some(at - 2 * 86_400);
@@ -1569,7 +1689,17 @@ fn rebound_and_restarted_observers_cannot_inherit_missing_continuity() {
     );
     assert_eq!(p.consecutive_404, 0);
     store
-        .finish_reconciliation_read(&new, (2, 3), Some(404), None, true, false, &[])
+        .finish_reconciliation_read(
+            &new,
+            (2, 3),
+            ReconciliationReadCompletion {
+                status: Some(404),
+                category: None,
+                complete: true,
+                usable: false,
+            },
+            &[],
+        )
         .unwrap();
     assert_eq!(
         store
@@ -2251,10 +2381,12 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
             .finish_reconciliation_read(
                 &key,
                 (1, 10),
-                Some(502),
-                Some("server_error"),
-                true,
-                false,
+                ReconciliationReadCompletion {
+                    status: Some(502),
+                    category: Some("server_error"),
+                    complete: true,
+                    usable: false,
+                },
                 &[],
             )
             .unwrap()
@@ -2285,7 +2417,17 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .unwrap();
     assert!(
         store
-            .finish_reconciliation_read(&key, (1, 105), None, Some("timeout"), false, false, &[])
+            .finish_reconciliation_read(
+                &key,
+                (1, 105),
+                ReconciliationReadCompletion {
+                    status: None,
+                    category: Some("timeout"),
+                    complete: false,
+                    usable: false,
+                },
+                &[],
+            )
             .unwrap()
     );
     let check_at = now().max(check_at);
@@ -2317,10 +2459,12 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
             .finish_reconciliation_read(
                 &key,
                 (1, 11),
-                Some(404),
-                Some("not_found"),
-                true,
-                false,
+                ReconciliationReadCompletion {
+                    status: Some(404),
+                    category: Some("not_found"),
+                    complete: true,
+                    usable: false,
+                },
                 &[],
             )
             .unwrap()
@@ -2375,7 +2519,17 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         .unwrap();
     assert!(
         store
-            .finish_reconciliation_read(&key, (1, 12), Some(200), None, true, true, &[])
+            .finish_reconciliation_read(
+                &key,
+                (1, 12),
+                ReconciliationReadCompletion {
+                    status: Some(200),
+                    category: None,
+                    complete: true,
+                    usable: true,
+                },
+                &[],
+            )
             .unwrap()
     );
     assert_eq!(
@@ -2697,7 +2851,17 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
         let usable = complete && status.is_some_and(|code| (200..300).contains(&code));
         assert!(
             store
-                .finish_reconciliation_read(&key, (1, seq), status, cat, complete, usable, &[])
+                .finish_reconciliation_read(
+                    &key,
+                    (1, seq),
+                    ReconciliationReadCompletion {
+                        status,
+                        category: cat,
+                        complete,
+                        usable,
+                    },
+                    &[],
+                )
                 .unwrap()
         );
     };
@@ -3367,10 +3531,12 @@ fn unusable_reconciliation_2xx_preserves_clocks_failures_and_ingests_restriction
             .finish_reconciliation_read(
                 &key,
                 (7, 1),
-                Some(200),
-                Some("unusable_response"),
-                true,
-                false,
+                ReconciliationReadCompletion {
+                    status: Some(200),
+                    category: Some("unusable_response"),
+                    complete: true,
+                    usable: false,
+                },
                 &restrictions,
             )
             .unwrap()
@@ -3420,7 +3586,17 @@ fn unusable_reconciliation_2xx_preserves_clocks_failures_and_ingests_restriction
     );
     assert!(
         store
-            .finish_reconciliation_read(&key, (7, 2), Some(202), None, true, true, &[])
+            .finish_reconciliation_read(
+                &key,
+                (7, 2),
+                ReconciliationReadCompletion {
+                    status: Some(202),
+                    category: None,
+                    complete: true,
+                    usable: true,
+                },
+                &[],
+            )
             .unwrap()
     );
     let updated_http_ok: Option<i64> = store

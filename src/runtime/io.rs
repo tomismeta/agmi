@@ -1,6 +1,6 @@
 use super::*;
 use crate::protocol::{BOUND_JOB_EXPIRY_CONFLICT, ReadFailure};
-use crate::store::{LaneObservation, LaneObservationStamp};
+use crate::store::{LaneObservation, LaneObservationStamp, ReconciliationReadCompletion};
 
 pub(in crate::runtime) struct ReadFlight {
     pub(in crate::runtime) key: ReadKey,
@@ -463,10 +463,12 @@ impl HostContext {
                     if !self.store.finish_reconciliation_read(
                         &flight.key,
                         (flight.authority_epoch, flight.sequence),
-                        Some(hosted.response.status),
-                        category,
-                        complete,
-                        usable,
+                        ReconciliationReadCompletion {
+                            status: Some(hosted.response.status),
+                            category,
+                            complete,
+                            usable,
+                        },
                         &restrictions,
                     )? {
                         return Ok(None);
@@ -520,10 +522,12 @@ impl HostContext {
                         if !self.store.finish_reconciliation_read(
                             &flight.key,
                             (flight.authority_epoch, flight.sequence),
-                            None,
-                            Some(category.as_str()),
-                            false,
-                            false,
+                            ReconciliationReadCompletion {
+                                status: None,
+                                category: Some(category.as_str()),
+                                complete: false,
+                                usable: false,
+                            },
                             &[],
                         )? {
                             return Ok(None);
