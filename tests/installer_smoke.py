@@ -128,6 +128,8 @@ elif args[0] == 'enable':
 elif args[0] == 'disable':
     if not (root / 'refuse-disable').exists():
         for unit in args[1:]:
+            if unit.startswith('-'):
+                continue
             (root / ('enabled-' + unit)).unlink(missing_ok=True)
             (home / '.config/systemd/user' / unit).unlink(missing_ok=True)
 else:

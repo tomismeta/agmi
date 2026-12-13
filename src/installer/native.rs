@@ -843,11 +843,24 @@ impl Installation {
             || self.property("agmi-health.timer", "UnitFileState", true)? == "enabled-runtime";
         // Remove runtime links while persistent definitions still exist for lookup.
         let disabled = (if runtime_enabled {
-            self.control(&["disable", "--runtime", "agmi.service", "agmi-health.timer"])
+            self.control(&[
+                "disable",
+                "--runtime",
+                "--no-reload",
+                "agmi.service",
+                "agmi-health.timer",
+            ])
         } else {
             Ok(())
         })
-        .and_then(|()| self.control(&["disable", "agmi.service", "agmi-health.timer"]));
+        .and_then(|()| {
+            self.control(&[
+                "disable",
+                "--no-reload",
+                "agmi.service",
+                "agmi-health.timer",
+            ])
+        });
         // systemd can remove definition links even when disable fails.
         // Restore their original targets before reporting failure or cancellation.
         let mut restored = Ok(());

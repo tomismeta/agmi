@@ -874,9 +874,16 @@ show)
 disable)
   [ ! -e "$root/refuse-disable" ] || exit 0
   shift
+  no_reload=0
   for unit in "$@"; do
+    case "$unit" in
+      --no-reload) no_reload=1; continue;;
+      --*) continue;;
+    esac
     rm -f "$units/$unit" "$units/default.target.wants/$unit" "$units/timers.target.wants/$unit"
-    printf 'not-found\n' > "$root/manager-$unit"
+    if [ "$no_reload" = 0 ]; then
+      printf 'not-found\n' > "$root/manager-$unit"
+    fi
     [ ! -e "$root/partial-disable" ] || exit 1
   done
   if [ -e "$root/replace-definition" ]; then
@@ -1069,7 +1076,7 @@ esac
         );
         assert_eq!(
             installation.property("agmi.service", "LoadState", false)?,
-            "not-found"
+            "loaded"
         );
         assert!(installation.units.join("agmi.service").is_file());
     }

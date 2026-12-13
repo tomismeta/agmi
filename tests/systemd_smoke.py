@@ -1839,8 +1839,11 @@ def main():
                 ), masked_status
             finally:
                 systemctl('unmask', '--runtime', 'agmi-health.timer')
+                systemctl('reset-failed', 'agmi-health.timer')
+                systemctl('start', 'agmi-health.timer')
         finally:
             cli('service', 'enable')
+        selected(first, runtime=True, timer=True)
         scratch_marker = scratch / 'fixture-before-native-update'
         scratch_marker.write_text('must disappear with the old invocation')
         install('update', second)
