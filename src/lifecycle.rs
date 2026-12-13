@@ -35,6 +35,16 @@ impl std::fmt::Display for LifecycleError {
 }
 impl std::error::Error for LifecycleError {}
 
+fn answerloop_deferral_message(verified_current: bool, has_operation: bool) -> &'static str {
+    if verified_current {
+        "An AnswerLoop run is currently active. Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately."
+    } else if has_operation {
+        "An AnswerLoop run was last observed active (latest journal probe was busy; current run state unverified). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately."
+    } else {
+        "Could not verify whether an AnswerLoop run is active (Answer admission gate busy). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to override."
+    }
+}
+
 #[derive(Debug)]
 struct ActiveAnswerLoopDeferral {
     operation_id: Option<i64>,
@@ -44,13 +54,10 @@ struct ActiveAnswerLoopDeferral {
 }
 impl std::fmt::Display for ActiveAnswerLoopDeferral {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.verified_current {
-            f.write_str("An AnswerLoop run is currently active. Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately.")
-        } else if self.operation_id.is_some() {
-            f.write_str("An AnswerLoop run was last observed active (latest journal probe was busy; current run state unverified). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately.")
-        } else {
-            f.write_str("Could not verify whether an AnswerLoop run is active (Answer admission gate busy). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to override.")
-        }
+        f.write_str(answerloop_deferral_message(
+            self.verified_current,
+            self.operation_id.is_some(),
+        ))
     }
 }
 impl std::error::Error for ActiveAnswerLoopDeferral {}
@@ -99,13 +106,7 @@ pub(crate) fn update_deferred_error_with_certainty(
 ) -> anyhow::Error {
     let inner = LifecycleError {
         code: "update_deferred_active_answerloop",
-        message: if verified_current {
-            "An AnswerLoop run is currently active. Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately."
-        } else if active.is_some() {
-            "An AnswerLoop run was last observed active (latest journal probe was busy; current run state unverified). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to interrupt immediately."
-        } else {
-            "Could not verify whether an AnswerLoop run is active (Answer admission gate busy). Rerun with --drain-seconds <SECONDS> to wait for it to finish cleanly, or pass --force to override."
-        },
+        message: answerloop_deferral_message(verified_current, active.is_some()),
     };
     if let Some(summary) = active {
         anyhow::Error::new(inner).context(ActiveAnswerLoopDeferral {

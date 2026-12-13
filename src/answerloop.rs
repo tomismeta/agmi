@@ -272,10 +272,8 @@ pub(crate) fn decode_select_rule_disqualifications(
     raw: &str,
     order: PresentationOrder,
 ) -> Option<(bool, bool)> {
-    let verdict = decode_select_verdict(raw)?;
-    let preserves_a = verdict.get("preserves_rules_a")?.as_bool()?;
-    let preserves_b = verdict.get("preserves_rules_b")?.as_bool()?;
-    Some(order.rule_disqualifications(preserves_a, preserves_b))
+    let verdict = decode_select_verdict_typed(raw)?;
+    Some(order.rule_disqualifications(verdict.preserves_rules_a, verdict.preserves_rules_b))
 }
 
 pub(crate) const MAX_SHARPEN_CRITIQUE_FORMAT_BYTES: usize = 2400;

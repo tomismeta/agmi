@@ -35,21 +35,6 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-#[allow(dead_code)]
-pub(crate) fn open_file_nofollow_rdonly(path: &Path, nonblock: bool) -> io::Result<File> {
-    let cpath = c_os(path.as_os_str())?;
-    let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    if nonblock {
-        flags |= libc::O_NONBLOCK;
-    }
-    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
 pub(crate) fn openat_dir_nofollow(dir: &File, name: &OsStr) -> io::Result<File> {
     let cname = c_os(name)?;
     let fd = unsafe {
@@ -193,26 +178,6 @@ pub(crate) fn fstat_identity(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(unix)]
-#[allow(dead_code)]
-pub(crate) fn fstatat_is_dir_nofollow(dir: &File, name: &OsStr) -> io::Result<bool> {
-    let cname = c_os(name)?;
-    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            cname.as_ptr(),
-            stat_buf.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let stat = unsafe { stat_buf.assume_init() };
-    Ok((stat.st_mode & libc::S_IFMT) == libc::S_IFDIR)
-}
-
-#[cfg(unix)]
 pub(crate) fn fstatat_identity_nofollow(dir: &File, name: &OsStr) -> io::Result<(u64, u64)> {
     let cname = c_os(name)?;
     let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -268,15 +233,11 @@ pub(crate) fn close_raw_fd(fd: RawFd) {
     }
 }
 
-#[cfg(unix)]
-#[allow(dead_code)]
+#[cfg(target_os = "linux")]
 pub(crate) fn syncfs(file: &File) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
     if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = file;
     Ok(())
 }
 
@@ -300,7 +261,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = open_dir_nofollow(root.path()).unwrap();
         mkdirat_mode(&dir, OsStr::new("sub"), 0o700).unwrap();
-        assert!(fstatat_is_dir_nofollow(&dir, OsStr::new("sub")).unwrap());
         let mut f = openat_create_new(&dir, OsStr::new("a.tmp"), 0o600, false).unwrap();
         f.write_all(b"first").unwrap();
         drop(f);

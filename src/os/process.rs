@@ -90,8 +90,7 @@ pub(crate) fn kill_process(pid: u32, signal: i32) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-#[allow(dead_code)]
+#[cfg(all(unix, test))]
 pub(crate) fn process_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -115,12 +114,13 @@ pub(crate) fn configure_inherit_fd(cmd: &mut Command, fd: RawFd) {
 }
 
 #[cfg(unix)]
-#[allow(dead_code)]
 pub(crate) struct ProbeOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    #[cfg(test)]
     pub stdout_truncated: bool,
+    #[cfg(test)]
     pub stderr_truncated: bool,
 }
 
@@ -565,7 +565,9 @@ pub(crate) fn run_bounded_probe(
     let deadline = Instant::now() + opts.timeout;
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
+    #[cfg(test)]
     let mut stdout_truncated = false;
+    #[cfg(test)]
     let mut stderr_truncated = false;
     let mut total_bytes: usize = 0;
     let mut stdout_open = true;
@@ -610,7 +612,10 @@ pub(crate) fn run_bounded_probe(
                                 stdout_buf.extend_from_slice(&chunk[..remaining]);
                                 total_bytes = opts.max_bytes;
                             }
-                            stdout_truncated = true;
+                            #[cfg(test)]
+                            {
+                                stdout_truncated = true;
+                            }
                         } else {
                             stdout_buf.extend_from_slice(&chunk[..n]);
                             total_bytes = total_bytes.checked_add(n).unwrap_or(opts.max_bytes);
@@ -657,7 +662,10 @@ pub(crate) fn run_bounded_probe(
                                 stderr_buf.extend_from_slice(&chunk[..remaining]);
                                 total_bytes = opts.max_bytes;
                             }
-                            stderr_truncated = true;
+                            #[cfg(test)]
+                            {
+                                stderr_truncated = true;
+                            }
                         } else {
                             stderr_buf.extend_from_slice(&chunk[..n]);
                             total_bytes = total_bytes.checked_add(n).unwrap_or(opts.max_bytes);
@@ -695,7 +703,9 @@ pub(crate) fn run_bounded_probe(
                 status,
                 stdout: stdout_buf,
                 stderr: stderr_buf,
+                #[cfg(test)]
                 stdout_truncated,
+                #[cfg(test)]
                 stderr_truncated,
             });
         }

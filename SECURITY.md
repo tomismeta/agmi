@@ -53,7 +53,7 @@ Onboarding accepts a private existing credential reference, bounded stdin or hid
 
 ## Passive operational signals
 
-`health`, `status` and `doctor` are local: no network/model calls, credential/guidance reads or state initialization. Release notices read only a private cache; unavailable, stale or throttled publisher evidence does not change health or participation admission.
+`health`, `status` and `doctor` are local: no network/model calls, credential/guidance reads or state initialization. Release notices read only private durable evidence; unavailable, stale or throttled publisher evidence does not change health or participation admission.
 
 A managed daemon may refresh public publisher metadata asynchronously; `AGMI_UPDATE_CHECKS=0` disables automatic checks. Explicit `update --check` and background checks share durable account-wide advisory and restriction evidence under `~/.local/share/agmi/update-advisory/` (not a disposable cache; loss or inaccessibility fails closed rather than recreating an unrestricted record, and graceful shutdown allows 2,500 ms for local finalization). Signed discoveries namespace their opaque context with `signed1:<sha256(sorted raw pinned public keys)>:` inside the unchanged record schema so unsigned legacy records (including prior `v0.4.4` entries) and foreign keysets never confer positive availability while preserving durable retry floors and unfinished-attempt fences. Explicit `update --check` never mutates account configuration, SQLite journal state, or installation selection. Actual updates independently revalidate publisher signatures, build identity, and archive integrity. Neither a cached notice nor local executable-object matching is cryptographic provenance.
 
