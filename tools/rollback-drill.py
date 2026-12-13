@@ -1111,8 +1111,8 @@ mode = "off"
             floor_deadline = int(time.time()) + 180
 
             def run_prior_until_ready_and_hold(
-                cfg_path: pathlib.Path,
-                db_path: pathlib.Path,
+                cfg_path: Path,
+                db_path: Path,
                 phase_name: str,
                 epoch_num: int,
                 hold_seconds: float,

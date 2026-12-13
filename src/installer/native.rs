@@ -1514,6 +1514,16 @@ impl Installation {
                 if !started {
                     return Err(error);
                 }
+                if request.action == "stage" {
+                    if error.downcast_ref::<InstallerError>().is_some() {
+                        return Err(error);
+                    }
+                    let mut evidence = installer_evidence(None);
+                    if CANCELLED.load(Ordering::Relaxed) != 0 {
+                        evidence["failure_code"] = json!("interrupted");
+                    }
+                    return Err(InstallerError { evidence }.into());
+                }
                 let manager = self.manager_snapshot();
                 self.manager = manager.clone();
                 if let Some(le) = error.downcast_ref::<crate::lifecycle::LifecycleError>()

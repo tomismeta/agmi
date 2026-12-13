@@ -3506,6 +3506,39 @@ fn delegated_installer_interruption_reobserves_selection_and_units() -> Result<(
     assert_eq!(perm["stage"], "preflight");
     assert_eq!(perm["failure_code"], "candidate_execution_unavailable");
     assert!(perm.get("manager").is_none());
+
+    let stage_ctl_marker = temporary.path.join("stage-contacted-systemctl");
+    let stage_ctl_trap = temporary.path.join("systemctl-stage-trap");
+    write_owned_file(
+        &mut scripts,
+        &stage_ctl_trap,
+        format!(
+            "#!/bin/sh\n: > \"{}\"\nexit 1\n",
+            stage_ctl_marker.display()
+        )
+        .as_bytes(),
+        0o700,
+    )?;
+    let stage_fail_child = temporary.path.join("stage-fail-agmi");
+    write_owned_file(
+        &mut scripts,
+        &stage_fail_child,
+        b"#!/bin/sh\nif [ \"$2\" = \"--installer-capabilities\" ]; then\n  printf 'protocol=1\\njournal_schema=5\\ntarget=x86_64-unknown-linux-musl\\n'\n  exit 0\nfi\nprintf '{\"schema\":\"agmi.cli.v1\",\"ok\":false,\"type\":\"error\",\"error\":{\"code\":\"installer_failed\",\"message\":\"unit invalid\",\"details\":{\"stage\":\"staging\",\"staging\":\"published\",\"activation\":\"not_started\",\"failure_code\":\"unit_invalid\"}}}\\n' >&2\nexit 1\n",
+        0o700,
+    )?;
+    let prev_ctl = std::mem::replace(&mut inst.systemctl, stage_ctl_trap);
+    let stage_fail_req = Request {
+        target: stage_fail_child.to_str().unwrap(),
+        ..stage_req
+    };
+    let sf_err = inst
+        .delegate(&stage_fail_child, &stage_fail_req)
+        .unwrap_err();
+    inst.systemctl = prev_ctl;
+    let sf = &sf_err.downcast_ref::<InstallerError>().unwrap().evidence;
+    assert_eq!(sf["failure_code"], "unit_invalid");
+    assert!(sf.get("manager").is_none());
+    assert!(!stage_ctl_marker.exists());
     Ok(())
 }
 
