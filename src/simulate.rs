@@ -2365,6 +2365,7 @@ where
                         "requested_route": route_summary(&inputs.select_model),
                         "observed_route": observed_route,
                         "preferred": preferred,
+                        "execution": exec.as_str(),
                         "decision": dec.as_str(),
                         "reason_code": rsn,
                         "grade_a": sel.grade_a,
@@ -4034,10 +4035,29 @@ mod tests {
         assert_eq!(select_calls, 3); // pitch compare + sharpen compare + blind comparison vs historical submitted
         assert_eq!(res["stop_reason"], "plan_completed");
         assert_eq!(res["simulated_local_comparison"]["official_grade"], false);
+        assert_eq!(res["simulated_local_comparison"]["execution"], "completed");
         assert!(res["simulated_local_comparison"]["observed_route"].is_object());
         let report_path = PathBuf::from(res["report_path"].as_str().unwrap());
         let report_json: Value =
             serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        assert_eq!(
+            report_json["simulated_local_comparison"]["execution"],
+            "completed"
+        );
+        let counted_slots = report_json["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|slot| matches!(slot["execution"].as_str(), Some("completed" | "unknown")))
+            .count();
+        let counted_cmp = usize::from(matches!(
+            report_json["simulated_local_comparison"]["execution"].as_str(),
+            Some("completed" | "unknown")
+        ));
+        assert_eq!(
+            report_json["calls_used"].as_u64(),
+            Some((counted_slots + counted_cmp) as u64)
+        );
         for slot in report_json["slots"].as_array().unwrap() {
             let obs = &slot["observed_route"];
             assert!(obs.is_object(), "slot missing observed_route: {slot}");

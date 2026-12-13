@@ -1876,7 +1876,7 @@ fn render_releases_list(out: &mut String, data: &Value, ui: &Ui) {
     if let Some(orphans) = data["orphaned_temp_count"].as_u64().filter(|n| *n > 0) {
         let _ = writeln!(
             out,
-            "  Orphaned staging entries: {orphans} (reclaimed on next `agmi releases prune`)"
+            "  Orphaned staging entries: {orphans} (preserved by `agmi releases prune`; inspect and remove manually if blocking a managed rollback/handoff)"
         );
     }
     let rows = data["releases"].as_array().map_or(&[][..], Vec::as_slice);
@@ -1961,6 +1961,12 @@ fn render_releases_prune(out: &mut String, data: &Value, ui: &Ui) {
             short_chars(str_or(&row["id"], "?"), 16, false),
             str_or(&row["version"], "?"),
             ui::format_bytes(row["size_bytes"].as_u64().unwrap_or(0))
+        );
+    }
+    if let Some(unowned) = data["unowned_temp_entries"].as_u64().filter(|n| *n > 0) {
+        let _ = writeln!(
+            out,
+            "  Unowned staging entries preserved: {unowned} (not deleted by prune; inspect and remove manually if blocking a managed rollback/handoff)"
         );
     }
     if dry_run {

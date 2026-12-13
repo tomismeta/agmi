@@ -727,16 +727,29 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     );
     assert!(rendered_releases.contains("Managed releases: 2"));
     assert!(rendered_releases.contains("Orphaned staging entries: 1"));
+    assert!(rendered_releases.contains("preserved by `agmi releases prune`"));
+    assert!(!rendered_releases.contains("reclaimed on next"));
     assert!(rendered_releases.contains("[current, active_proc]"));
     assert!(rendered_releases.contains("[rollback]"));
 
     let rendered_prune = render_human(
         "releases_prune",
-        &json!({"dry_run": true, "keep": 2, "kept_count": 2, "pruned_count": 1, "reclaimed_bytes": 5_242_880, "orphans_swept": 0, "would_sweep_orphans": 1, "pruned": [{"id": format!("r-{}", "c".repeat(64)), "version": semver::Version::new(1, 0, 0).to_string(), "size_bytes": 5_242_880}]}),
+        &json!({"dry_run": true, "keep": 2, "kept_count": 2, "pruned_count": 1, "reclaimed_bytes": 5_242_880, "orphans_swept": 0, "would_sweep_orphans": 0, "unowned_temp_entries": 2, "pruned": [{"id": format!("r-{}", "c".repeat(64)), "version": semver::Version::new(1, 0, 0).to_string(), "size_bytes": 5_242_880}]}),
         &ui,
     );
-    assert!(rendered_prune.contains("Release prune preview (dry run): keep=2 · kept=2 · would_prune=1 (5.0 MiB) · would_sweep_orphans=1"));
+    assert!(rendered_prune.contains("Release prune preview (dry run): keep=2 · kept=2 · would_prune=1 (5.0 MiB) · would_sweep_orphans=0"));
+    assert!(rendered_prune.contains("Unowned staging entries preserved: 2 (not deleted by prune; inspect and remove manually if blocking a managed rollback/handoff)"));
     assert!(rendered_prune.contains("No files were deleted."));
+
+    let rendered_prune_apply = render_human(
+        "releases_prune",
+        &json!({"dry_run": false, "keep": 2, "kept_count": 2, "pruned_count": 1, "reclaimed_bytes": 5_242_880, "orphans_swept": 0, "would_sweep_orphans": 0, "unowned_temp_entries": 1, "pruned": [{"id": format!("r-{}", "c".repeat(64)), "version": semver::Version::new(1, 0, 0).to_string(), "size_bytes": 5_242_880}]}),
+        &ui,
+    );
+    assert!(rendered_prune_apply.contains(
+        "Release prune complete: keep=2 · kept=2 · pruned=1 (5.0 MiB) · orphans_swept=0"
+    ));
+    assert!(rendered_prune_apply.contains("Unowned staging entries preserved: 1 (not deleted by prune; inspect and remove manually if blocking a managed rollback/handoff)"));
 
     let rendered_sim = render_human(
         "simulate_answer",

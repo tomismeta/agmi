@@ -171,22 +171,57 @@ def route_key_for_select(entry, requested_route):
         if isinstance(h, str) and h.strip():
             harness = h.strip()
     obs = entry.get("observed_route")
-    if not isinstance(obs, dict):
+    if not harness or not isinstance(obs, dict):
         return None
-    provider = obs.get("provider")
-    model = obs.get("model")
+    sources = obs.get("sources")
+    if sources is not None and not isinstance(sources, dict):
+        return None
     reasoning = obs.get("reasoning_effort") or obs.get("reasoning")
-    if not (
-        harness
-        and isinstance(provider, str)
-        and provider.strip()
-        and isinstance(model, str)
-        and model.strip()
-        and isinstance(reasoning, str)
-        and reasoning.strip()
-    ):
+    if not isinstance(reasoning, str) or not reasoning.strip():
         return None
-    return f"{harness}:{provider.strip()}/{model.strip()}@{reasoning.strip()}"
+    if isinstance(sources, dict):
+        rsrc = sources.get("reasoning_effort") or sources.get("reasoning")
+        if rsrc not in ("native_envelope", "adapter_contract"):
+            return None
+    reasoning_s = reasoning.strip()
+
+    def nonempty_str(val):
+        return val.strip() if isinstance(val, str) and val.strip() else None
+
+    def verified_envelope(field):
+        if sources is None:
+            return True
+        return sources.get(field) == "native_envelope"
+
+    logical_provider = nonempty_str(obs.get("provider"))
+    if logical_provider is not None and isinstance(sources, dict):
+        if sources.get("provider") not in ("native_envelope", "adapter_contract"):
+            logical_provider = None
+
+    winner_provider = nonempty_str(obs.get("winner_provider"))
+    winner_model = nonempty_str(obs.get("winner_model"))
+    if winner_provider is not None or winner_model is not None:
+        if (
+            winner_provider is not None
+            and winner_model is not None
+            and verified_envelope("winner_provider")
+            and verified_envelope("winner_model")
+        ):
+            if logical_provider is not None and logical_provider != winner_provider:
+                return f"{harness}:{logical_provider}->{winner_provider}/{winner_model}@{reasoning_s}"
+            return f"{harness}:{winner_provider}/{winner_model}@{reasoning_s}"
+        return None
+
+    provider = nonempty_str(obs.get("provider"))
+    model = nonempty_str(obs.get("model"))
+    if (
+        provider is not None
+        and model is not None
+        and verified_envelope("provider")
+        and verified_envelope("model")
+    ):
+        return f"{harness}:{provider}/{model}@{reasoning_s}"
+    return None
 
 
 def check_select_hard_gates(entry, label, failures):
@@ -605,14 +640,20 @@ def main():
                     "skipped_run_deadline_reached",
                     "skipped_after_unknown_slot",
                 ):
-                    if cmp_data.get("execution") != "not_started":
+                    cmp_exec = cmp_data.get("execution")
+                    if cmp_exec not in ("completed", "unknown", "not_started"):
+                        hard_failures.append(
+                            f"op #{op_id}: comparison missing or invalid execution={cmp_exec!r}"
+                        )
+                        op_terminal = True
+                    elif cmp_exec in ("completed", "unknown"):
                         cmp_req = cmp_data.get("requested_route") or select_requested
                         rk = route_key_for_select(cmp_data, cmp_req)
                         bucket = route_stats[rk] if rk is not None else unattributed
                         if rk is None:
                             op_terminal = True
                         bucket["executed"] += 1
-                        if cmp_data.get("execution") == "unknown":
+                        if cmp_exec == "unknown":
                             bucket["unknown"] += 1
                             op_terminal = True
                         elif (

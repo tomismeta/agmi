@@ -488,6 +488,310 @@ class TestLiveQualifyGates(unittest.TestCase):
             invocations = [json.loads(line) for line in log_file.read_text().splitlines()]
             self.assertEqual(len([c for c in invocations if "--confirm" in c]), 1)
 
+    def test_route_key_for_select_handles_omp_winner_pair_and_rejects_partial_or_fabricated(self):
+        # 1. Authentic OMP projection with null model + native_envelope upstream winner pair
+        omp_entry = {
+            "observed_route": {
+                "provider": "openrouter",
+                "model": None,
+                "winner_provider": "anthropic",
+                "winner_model": "claude-sonnet-4-5",
+                "run_id": "inv-123",
+                "reasoning_effort": "high",
+                "sources": {
+                    "provider": "adapter_contract",
+                    "winner_provider": "native_envelope",
+                    "winner_model": "native_envelope",
+                    "reasoning_effort": "adapter_contract",
+                    "run_id": "adapter_contract",
+                },
+            }
+        }
+        self.assertEqual(
+            self.mod.route_key_for_select(omp_entry, {"harness": "omp", "model": "ignored-cfg"}),
+            "omp:openrouter->anthropic/claude-sonnet-4-5@high",
+        )
+
+        # 2. OMP with same logical and upstream provider omits redundant arrow
+        omp_same = {
+            "observed_route": {
+                "provider": "opencode-go",
+                "model": None,
+                "winner_provider": "opencode-go",
+                "winner_model": "qwen3-coder",
+                "reasoning_effort": "medium",
+                "sources": {
+                    "provider": "adapter_contract",
+                    "winner_provider": "native_envelope",
+                    "winner_model": "native_envelope",
+                    "reasoning_effort": "adapter_contract",
+                },
+            }
+        }
+        self.assertEqual(
+            self.mod.route_key_for_select(omp_same, {"harness": "omp", "model": "qwen3-coder"}),
+            "omp:opencode-go/qwen3-coder@medium",
+        )
+
+        # 3. OMP without upstream winner pair (null model) stays unattributed — never fabricates from requested_route
+        omp_no_upstream = {
+            "observed_route": {
+                "provider": "opencode-go",
+                "model": None,
+                "winner_provider": None,
+                "winner_model": None,
+                "reasoning_effort": "high",
+                "sources": {
+                    "provider": "adapter_contract",
+                    "reasoning_effort": "adapter_contract",
+                },
+            }
+        }
+        self.assertIsNone(
+            self.mod.route_key_for_select(omp_no_upstream, {"harness": "omp", "model": "qwen3-coder"})
+        )
+
+        # 4. Partial winner pair must never splice logical provider with winner_model
+        partial_winner = {
+            "observed_route": {
+                "provider": "opencode-go",
+                "model": None,
+                "winner_provider": None,
+                "winner_model": "qwen3-coder",
+                "reasoning_effort": "high",
+                "sources": {
+                    "provider": "adapter_contract",
+                    "winner_model": "native_envelope",
+                    "reasoning_effort": "adapter_contract",
+                },
+            }
+        }
+        self.assertIsNone(self.mod.route_key_for_select(partial_winner, {"harness": "omp"}))
+
+        # 5. Non-envelope source for winner_model or model is rejected
+        forged_source = {
+            "observed_route": {
+                "provider": "openrouter",
+                "model": None,
+                "winner_provider": "anthropic",
+                "winner_model": "claude-sonnet-4-5",
+                "reasoning_effort": "high",
+                "sources": {
+                    "provider": "adapter_contract",
+                    "winner_provider": "native_envelope",
+                    "winner_model": "adapter_contract",
+                    "reasoning_effort": "adapter_contract",
+                },
+            }
+        }
+        self.assertIsNone(self.mod.route_key_for_select(forged_source, {"harness": "omp"}))
+
+        # 6. Hermes authentic native_envelope (provider, model) pair still works
+        hermes_entry = {
+            "observed_route": {
+                "provider": "opencode-go",
+                "model": "deepseek-v3",
+                "winner_provider": None,
+                "winner_model": None,
+                "reasoning_effort": "high",
+                "sources": {
+                    "provider": "native_envelope",
+                    "model": "native_envelope",
+                    "reasoning_effort": "native_envelope",
+                },
+            }
+        }
+        self.assertEqual(
+            self.mod.route_key_for_select(hermes_entry, {"harness": "hermes"}),
+            "hermes:opencode-go/deepseek-v3@high",
+        )
+
+    def test_recompute_charged_calls_and_end_to_end_successful_omp_comparison(self):
+        # Direct recomputation checks: completed, unknown, not_started, identical, skipped, missing-execution
+        base_slots = [
+            {"slot_id": 1, "stage": "pitch", "execution": "completed", "outcome": "captured"},
+            {"slot_id": 2, "stage": "pitch", "execution": "completed", "outcome": "captured"},
+            {"slot_id": 3, "stage": "select", "execution": "completed", "outcome": "valid"},
+            {"slot_id": 4, "stage": "sharpen", "execution": "completed", "outcome": "captured"},
+            {"slot_id": 5, "stage": "select", "execution": "completed", "outcome": "valid"},
+        ]
+        self.assertEqual(
+            self.mod.recompute_charged_calls(
+                {"slots": base_slots, "simulated_local_comparison": {"execution": "completed", "preferred": "simulated_winner"}}
+            ),
+            6,
+        )
+        self.assertEqual(
+            self.mod.recompute_charged_calls(
+                {"slots": base_slots, "simulated_local_comparison": {"execution": "unknown", "preferred": "undecided"}}
+            ),
+            6,
+        )
+        self.assertEqual(
+            self.mod.recompute_charged_calls(
+                {"slots": base_slots, "simulated_local_comparison": {"execution": "not_started", "preferred": "undecided"}}
+            ),
+            5,
+        )
+        self.assertEqual(
+            self.mod.recompute_charged_calls(
+                {"slots": base_slots, "simulated_local_comparison": {"basis": "identical_to_historical_baseline"}}
+            ),
+            5,
+        )
+        self.assertEqual(
+            self.mod.recompute_charged_calls(
+                {"slots": base_slots, "simulated_local_comparison": {"basis": "skipped_run_deadline_reached"}}
+            ),
+            5,
+        )
+
+        # End-to-end live-qualify.py run with successful OMP 6-call fresh simulation + comparison
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            log_file = root / "invocations.jsonl"
+            report1 = root / "sim-omp.json"
+            omp_obs = {
+                "provider": "openrouter",
+                "model": None,
+                "winner_provider": "anthropic",
+                "winner_model": "claude-sonnet-4-5",
+                "run_id": "inv-omp-1",
+                "reasoning_effort": "high",
+                "sources": {
+                    "provider": "adapter_contract",
+                    "winner_provider": "native_envelope",
+                    "winner_model": "native_envelope",
+                    "reasoning_effort": "adapter_contract",
+                    "run_id": "adapter_contract",
+                },
+            }
+            cmp_payload = {
+                "official_grade": False,
+                "eligibility_assessed": True,
+                "historical_payload_status": "confirmed_submitted",
+                "presentation_order": "incumbent_first",
+                "requested_route": {"harness": "omp", "provider": "openrouter", "model": "alias"},
+                "observed_route": omp_obs,
+                "preferred": "simulated_winner",
+                "execution": "completed",
+                "decision": "promote_challenger",
+                "reason_code": "clearer_argument",
+                "grade_a": 2,
+                "grade_b": 3,
+                "preserves_rules_a": True,
+                "preserves_rules_b": True,
+                "rationale": "private rationale omitted on stdout",
+            }
+            report1.write_text(
+                json.dumps(
+                    {
+                        "operation_id": 1,
+                        "run_id": "sim-omp-1",
+                        "epoch": 100,
+                        "work_key": "100:abc",
+                        "start_from": "fresh",
+                        "historical_payload_status": "confirmed_submitted",
+                        "stop_reason": "plan_completed",
+                        "calls_used": 6,
+                        "planned_max_calls": 6,
+                        "approved_max_total_calls": 6,
+                        "execution_disposition": "completed",
+                        "submits_to_minepoa": False,
+                        "mutates_production_journal": False,
+                        "simulated_local_comparison": cmp_payload,
+                        "slots": [
+                            {"slot_id": 1, "stage": "pitch", "execution": "completed", "outcome": "captured"},
+                            {"slot_id": 2, "stage": "pitch", "execution": "completed", "outcome": "captured"},
+                            {
+                                "slot_id": 3,
+                                "stage": "select",
+                                "execution": "completed",
+                                "outcome": "valid",
+                                "decision": "promote_challenger",
+                                "reason_code": "clearer_argument",
+                                "presentation_order": "incumbent_first",
+                                "rubric_verdict": {"preserves_rules_a": True, "preserves_rules_b": True},
+                                "requested_route": {"harness": "omp", "provider": "openrouter", "model": "alias"},
+                                "observed_route": omp_obs,
+                            },
+                            {"slot_id": 4, "stage": "sharpen", "execution": "completed", "outcome": "captured"},
+                            {
+                                "slot_id": 5,
+                                "stage": "select",
+                                "execution": "completed",
+                                "outcome": "valid",
+                                "decision": "keep_incumbent",
+                                "reason_code": "incumbent_kept_tie",
+                                "presentation_order": "challenger_first",
+                                "rubric_verdict": {"preserves_rules_a": True, "preserves_rules_b": True},
+                                "requested_route": {"harness": "omp", "provider": "openrouter", "model": "alias"},
+                                "observed_route": omp_obs,
+                            },
+                        ],
+                    }
+                )
+            )
+            os.chmod(report1, 0o600)
+            stdout_cmp = {k: v for k, v in cmp_payload.items() if k != "rationale"}
+            fake = self.make_fake_qualify_binary(
+                root,
+                log_file,
+                report1,
+                {
+                    "schema": "agmi.cli.v1",
+                    "ok": True,
+                    "type": "simulate_answer",
+                    "data": {
+                        "confirmed": True,
+                        "operation_id": 1,
+                        "run_id": "sim-omp-1",
+                        "epoch": 100,
+                        "start_from": "fresh",
+                        "historical_payload_status": "confirmed_submitted",
+                        "stop_reason": "plan_completed",
+                        "calls_used": 6,
+                        "planned_max_calls": 6,
+                        "approved_max_total_calls": 6,
+                        "execution_disposition": "completed",
+                        "report_published": True,
+                        "report_path_verified": True,
+                        "report_durability_confirmed": True,
+                        "report_path": str(report1),
+                        "simulated_local_comparison": stdout_cmp,
+                        "stage_routes": {"select": {"harness": "omp", "provider": "openrouter", "model": "alias"}},
+                    },
+                },
+                0,
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/live-qualify.py"),
+                    "--agmi",
+                    str(fake),
+                    "--operations",
+                    "1",
+                    "--max-total-calls",
+                    "6",
+                    "--unmanaged",
+                    "--confirm",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["hard_failures"], [])
+            self.assertEqual(payload["qualification_status"], "smoke_only")
+            self.assertEqual(payload["select_telemetry"]["rate_gate"], "insufficient_evidence")
+            self.assertEqual(payload["select_telemetry"]["unattributed"]["executed"], 0)
+            self.assertEqual(
+                payload["select_telemetry"]["routes"]["omp:openrouter->anthropic/claude-sonnet-4-5@high"]["executed"],
+                3,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
