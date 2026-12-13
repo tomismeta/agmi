@@ -623,9 +623,197 @@ mod kani_proofs {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct RunState {
+        run_cap: u8,
+        work_cap: u64,
+        work_used_init: u64,
+        pitch_limit: u8,
+        sharpen_limit: u8,
+        unknown: bool,
+        expired: bool,
+        incumbent: bool,
+        challenger: bool,
+        select_not_started: bool,
+        pitch_not_started: bool,
+        sharpen_not_started: bool,
+        pitches: u8,
+        sharpens: u8,
+        run_used: u8,
+        completed_paid: u8,
+    }
+
+    impl RunState {
+        fn inv(&self) -> bool {
+            self.run_cap <= 32
+                && self.pitch_limit <= 32
+                && self.sharpen_limit <= 32
+                && self.work_used_init <= self.work_cap
+                && self.run_used <= self.run_cap
+                && self.completed_paid <= self.run_cap
+                && u64::from(self.run_used) <= self.work_cap - self.work_used_init
+                && self.run_used == self.completed_paid + u8::from(self.unknown)
+                && self.pitches <= self.pitch_limit
+                && self.sharpens <= self.sharpen_limit
+        }
+
+        fn progress(&self) -> Progress {
+            Progress {
+                reserved: false,
+                unknown: self.unknown,
+                expired: self.expired,
+                incumbent: self.incumbent,
+                challenger: self.challenger,
+                select_not_started: self.select_not_started,
+                pitch_not_started: self.pitch_not_started,
+                sharpen_not_started: self.sharpen_not_started,
+                pitches: self.pitches,
+                pitch_limit: self.pitch_limit,
+                sharpens: self.sharpens,
+                sharpen_limit: self.sharpen_limit,
+                exposure: Exposure {
+                    run_cap: u64::from(self.run_cap),
+                    work_cap: self.work_cap,
+                    run_used: u64::from(self.run_used),
+                    work_used: self.work_used_init + u64::from(self.run_used),
+                },
+            }
+        }
+    }
+
+    struct StepEvents {
+        halted: bool,
+        saw_unknown_commit: bool,
+        saw_plan_completed: bool,
+        saw_not_started: bool,
+        saw_budget_stop: bool,
+    }
+
+    fn run_step(s: &mut RunState, allow_expire: bool) -> StepEvents {
+        let mut ev = StepEvents {
+            halted: false,
+            saw_unknown_commit: false,
+            saw_plan_completed: false,
+            saw_not_started: false,
+            saw_budget_stop: false,
+        };
+        let work_rem_init = s.work_cap - s.work_used_init;
+        let p = s.progress();
+        let rem_before = remaining(p.exposure);
+        let d = next_directive(&p);
+        if s.unknown || rem_before == 0 {
+            assert!(!matches!(d, Directive::Run(_)));
+        }
+        match d {
+            Directive::Wait => {
+                assert!(false);
+            }
+            Directive::Run(st) => {
+                assert!(!s.unknown && !s.expired && rem_before >= 1);
+                let p_reserved = Progress {
+                    reserved: true,
+                    ..p
+                };
+                assert!(next_directive(&p_reserved) == Directive::Wait);
+
+                let do_launch: bool = kani::any();
+                if !do_launch {
+                    assert!(!charged(Exec::Reserved, false));
+                    assert!(!charged(Exec::NotStarted, false));
+                    ev.saw_not_started = true;
+                    match st {
+                        Stage::Select => s.select_not_started = true,
+                        Stage::Pitch => {
+                            s.pitch_not_started = true;
+                            s.pitches += 1;
+                        }
+                        Stage::Sharpen => {
+                            s.sharpen_not_started = true;
+                            s.sharpens += 1;
+                        }
+                    }
+                } else {
+                    assert!(!charged(Exec::Reserved, false));
+                    assert!(charged(Exec::Reserved, true));
+                    assert!(u64::from(s.run_used) < work_rem_init);
+                    s.run_used += 1;
+                    assert!(s.run_used <= s.run_cap);
+                    let next_work_used = s.work_used_init + u64::from(s.run_used);
+                    assert!(next_work_used <= s.work_cap);
+                    assert!(next_work_used - s.work_used_init == u64::from(s.run_used));
+
+                    let goes_unknown: bool = kani::any();
+                    if goes_unknown {
+                        assert!(charged(Exec::Reserved, true) == charged(Exec::Unknown, true));
+                        s.unknown = true;
+                    } else {
+                        assert!(charged(Exec::Reserved, true) == charged(Exec::Completed, true));
+                        s.completed_paid += 1;
+                        match st {
+                            Stage::Pitch => {
+                                s.pitches += 1;
+                                let valid: bool = kani::any();
+                                if valid {
+                                    if s.incumbent {
+                                        s.challenger = true;
+                                    } else {
+                                        s.incumbent = true;
+                                    }
+                                }
+                            }
+                            Stage::Sharpen => {
+                                s.sharpens += 1;
+                                let valid: bool = kani::any();
+                                if valid {
+                                    s.challenger = true;
+                                }
+                            }
+                            Stage::Select => {
+                                let disq: bool = kani::any();
+                                s.challenger = false;
+                                if disq {
+                                    s.incumbent = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Directive::Commit(stop) => {
+                assert!(s.incumbent);
+                ev.halted = true;
+                if stop == Stop::IncumbentKeptAfterSlotUnknown {
+                    ev.saw_unknown_commit = true;
+                }
+                if stop == Stop::PlanCompleted {
+                    ev.saw_plan_completed = true;
+                }
+                if stop == Stop::BudgetHeadroomExhausted {
+                    ev.saw_budget_stop = true;
+                }
+                return ev;
+            }
+            Directive::Close(stop) => {
+                assert!(!s.incumbent);
+                ev.halted = true;
+                if stop == Stop::AbortedBudget {
+                    ev.saw_budget_stop = true;
+                }
+                return ev;
+            }
+        }
+        assert!(s.run_used <= s.run_cap);
+        assert!(u64::from(s.run_used) <= work_rem_init);
+        assert!(s.run_used == s.completed_paid + u8::from(s.unknown));
+        if allow_expire && !s.expired && kani::any() {
+            s.expired = true;
+        }
+        ev
+    }
+
     #[kani::proof]
-    #[kani::unwind(33)]
-    fn a_run32() {
+    #[kani::unwind(1)]
+    fn a_run_inductive() {
         let run_cap: u8 = kani::any();
         kani::assume(run_cap <= 32);
         let work_cap: u64 = kani::any();
@@ -635,258 +823,249 @@ mod kani_proofs {
         kani::assume(pitch_limit <= 32);
         let sharpen_limit: u8 = kani::any();
         kani::assume(sharpen_limit <= 32);
-        let max_steps: u8 = kani::any();
-        kani::assume(max_steps <= 32);
 
-        let mut unknown = false;
-        let mut expired = false;
-        let mut incumbent = false;
-        let mut challenger = false;
-        let mut select_not_started = false;
-        let mut pitch_not_started = false;
-        let mut sharpen_not_started = false;
-        let work_rem_init = work_cap - work_used_init;
-        let mut pitches: u8 = 0;
-        let mut sharpens: u8 = 0;
-        let mut run_used: u8 = 0;
-        let mut completed_paid: u8 = 0;
+        if kani::any() {
+            let init = RunState {
+                run_cap,
+                work_cap,
+                work_used_init,
+                pitch_limit,
+                sharpen_limit,
+                unknown: false,
+                expired: false,
+                incumbent: false,
+                challenger: false,
+                select_not_started: false,
+                pitch_not_started: false,
+                sharpen_not_started: false,
+                pitches: 0,
+                sharpens: 0,
+                run_used: 0,
+                completed_paid: 0,
+            };
+            assert!(init.inv());
+            return;
+        }
+
+        let mut s = RunState {
+            run_cap,
+            work_cap,
+            work_used_init,
+            pitch_limit,
+            sharpen_limit,
+            unknown: kani::any(),
+            expired: kani::any(),
+            incumbent: kani::any(),
+            challenger: kani::any(),
+            select_not_started: kani::any(),
+            pitch_not_started: kani::any(),
+            sharpen_not_started: kani::any(),
+            pitches: kani::any(),
+            sharpens: kani::any(),
+            run_used: kani::any(),
+            completed_paid: kani::any(),
+        };
+        kani::assume(s.inv());
+        let ev = run_step(&mut s, true);
+        assert!(s.inv());
+
+        let final_work_used = s.work_used_init + u64::from(s.run_used);
+        assert!(final_work_used <= s.work_cap);
+        assert!(final_work_used - s.work_used_init == u64::from(s.run_used));
+        assert!(s.run_used == s.completed_paid + u8::from(s.unknown));
+        if s.unknown {
+            assert!(!matches!(next_directive(&s.progress()), Directive::Run(_)));
+        }
+        kani::cover!(ev.saw_plan_completed);
+        kani::cover!(ev.saw_unknown_commit);
+        kani::cover!(ev.saw_not_started);
+        kani::cover!(ev.saw_budget_stop);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn a_run32_witness() {
+        let mut s = RunState {
+            run_cap: 16,
+            work_cap: 32,
+            work_used_init: 0,
+            pitch_limit: 5,
+            sharpen_limit: 4,
+            unknown: false,
+            expired: false,
+            incumbent: false,
+            challenger: false,
+            select_not_started: false,
+            pitch_not_started: false,
+            sharpen_not_started: false,
+            pitches: 0,
+            sharpens: 0,
+            run_used: 0,
+            completed_paid: 0,
+        };
         let mut saw_unknown_commit = false;
         let mut saw_plan_completed = false;
         let mut saw_not_started = false;
         let mut saw_budget_stop = false;
-
         let mut step: u8 = 0;
-        while step < max_steps {
-            let work_used = work_used_init + u64::from(run_used);
-            let p = Progress {
-                reserved: false,
-                unknown,
-                expired,
-                incumbent,
-                challenger,
-                select_not_started,
-                pitch_not_started,
-                sharpen_not_started,
-                pitches,
-                pitch_limit,
-                sharpens,
-                sharpen_limit,
-                exposure: Exposure {
-                    run_cap: u64::from(run_cap),
-                    work_cap,
-                    run_used: u64::from(run_used),
-                    work_used,
-                },
-            };
-            let rem_before = remaining(p.exposure);
-            let d = next_directive(&p);
-            if unknown || rem_before == 0 {
-                assert!(!matches!(d, Directive::Run(_)));
-            }
-            match d {
-                Directive::Wait => {
-                    assert!(false);
-                }
-                Directive::Run(st) => {
-                    assert!(!unknown && !expired && rem_before >= 1);
-                    let p_reserved = Progress {
-                        reserved: true,
-                        ..p
-                    };
-                    assert!(next_directive(&p_reserved) == Directive::Wait);
-
-                    let do_launch: bool = kani::any();
-                    if !do_launch {
-                        assert!(!charged(Exec::Reserved, false));
-                        assert!(!charged(Exec::NotStarted, false));
-                        saw_not_started = true;
-                        match st {
-                            Stage::Select => select_not_started = true,
-                            Stage::Pitch => {
-                                pitch_not_started = true;
-                                pitches += 1;
-                            }
-                            Stage::Sharpen => {
-                                sharpen_not_started = true;
-                                sharpens += 1;
-                            }
-                        }
-                    } else {
-                        assert!(!charged(Exec::Reserved, false));
-                        assert!(charged(Exec::Reserved, true));
-                        assert!(u64::from(run_used) < work_rem_init);
-                        run_used += 1;
-                        assert!(run_used <= run_cap);
-                        let next_work_used = work_used_init + u64::from(run_used);
-                        assert!(next_work_used <= work_cap);
-                        assert!(next_work_used - work_used_init == u64::from(run_used));
-
-                        let goes_unknown: bool = kani::any();
-                        if goes_unknown {
-                            assert!(charged(Exec::Reserved, true) == charged(Exec::Unknown, true));
-                            unknown = true;
-                        } else {
-                            assert!(
-                                charged(Exec::Reserved, true) == charged(Exec::Completed, true)
-                            );
-                            completed_paid += 1;
-                            match st {
-                                Stage::Pitch => {
-                                    pitches += 1;
-                                    let valid: bool = kani::any();
-                                    if valid {
-                                        if incumbent {
-                                            challenger = true;
-                                        } else {
-                                            incumbent = true;
-                                        }
-                                    }
-                                }
-                                Stage::Sharpen => {
-                                    sharpens += 1;
-                                    let valid: bool = kani::any();
-                                    if valid {
-                                        challenger = true;
-                                    }
-                                }
-                                Stage::Select => {
-                                    let disq: bool = kani::any();
-                                    challenger = false;
-                                    if disq {
-                                        incumbent = false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Directive::Commit(stop) => {
-                    assert!(incumbent);
-                    if stop == Stop::IncumbentKeptAfterSlotUnknown {
-                        saw_unknown_commit = true;
-                    }
-                    if stop == Stop::PlanCompleted {
-                        saw_plan_completed = true;
-                    }
-                    if stop == Stop::BudgetHeadroomExhausted {
-                        saw_budget_stop = true;
-                    }
-                    break;
-                }
-                Directive::Close(stop) => {
-                    assert!(!incumbent);
-                    if stop == Stop::AbortedBudget {
-                        saw_budget_stop = true;
-                    }
-                    break;
-                }
-            }
-            assert!(run_used <= run_cap);
-            assert!(u64::from(run_used) <= work_rem_init);
-            assert!(run_used == completed_paid + u8::from(unknown));
-            if !expired && kani::any() {
-                expired = true;
+        while step < 32 {
+            let ev = run_step(&mut s, false);
+            saw_unknown_commit |= ev.saw_unknown_commit;
+            saw_plan_completed |= ev.saw_plan_completed;
+            saw_not_started |= ev.saw_not_started;
+            saw_budget_stop |= ev.saw_budget_stop;
+            if ev.halted {
+                break;
             }
             step += 1;
         }
-        let final_work_used = work_used_init + u64::from(run_used);
-        assert!(final_work_used <= work_cap);
-        assert!(final_work_used - work_used_init == u64::from(run_used));
-        assert!(run_used == completed_paid + u8::from(unknown));
-        if unknown {
-            let p_end = Progress {
-                reserved: false,
-                unknown: true,
-                expired,
-                incumbent,
-                challenger,
-                select_not_started,
-                pitch_not_started,
-                sharpen_not_started,
-                pitches,
-                pitch_limit,
-                sharpens,
-                sharpen_limit,
-                exposure: Exposure {
-                    run_cap: u64::from(run_cap),
-                    work_cap,
-                    run_used: u64::from(run_used),
-                    work_used: final_work_used,
-                },
-            };
-            assert!(!matches!(next_directive(&p_end), Directive::Run(_)));
-        }
+        assert!(s.inv());
         kani::cover!(saw_plan_completed);
         kani::cover!(saw_unknown_commit);
         kani::cover!(saw_not_started);
         kani::cover!(saw_budget_stop);
-        kani::cover!(completed_paid >= 12);
+        kani::cover!(s.completed_paid >= 12);
+    }
+
+    fn cmp_inv(
+        start: Allowance,
+        slots: u64,
+        comparison: bool,
+        idx: u64,
+        cur: Allowance,
+        saw_unknown: bool,
+    ) -> bool {
+        let Some(planned) = slots.checked_add(u64::from(comparison)) else {
+            return false;
+        };
+        let Some(rem_slots) = slots.checked_sub(idx) else {
+            return false;
+        };
+        let Some(need) = rem_slots.checked_add(u64::from(comparison)) else {
+            return false;
+        };
+        cur.approved == start.approved
+            && start.spent <= cur.spent
+            && cur.spent <= cur.approved
+            && cur.spent - start.spent <= idx
+            && cur.spent - start.spent <= planned
+            && (saw_unknown || cur.approved - cur.spent >= need)
+    }
+
+    fn cmp_slot_step(cur: Allowance, not_started: bool, unknown: bool) -> (Allowance, bool) {
+        let next = debit(cur);
+        assert!(next.is_some());
+        let debited = next.unwrap();
+        if not_started && !unknown {
+            (
+                Allowance {
+                    approved: debited.approved,
+                    spent: debited.spent - 1,
+                },
+                false,
+            )
+        } else {
+            (debited, unknown)
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_comparison_inductive() {
+        let start = Allowance {
+            approved: kani::any(),
+            spent: kani::any(),
+        };
+        let slots: u64 = kani::any();
+        let comparison: bool = kani::any();
+        let mode: u8 = kani::any();
+        kani::assume(mode < 3);
+        if mode == 0 {
+            let admitted = approve(start, slots, comparison);
+            kani::cover!(admitted && comparison && slots > 0);
+            kani::cover!(!admitted);
+            if admitted {
+                assert!(cmp_inv(start, slots, comparison, 0, start, false));
+            }
+        } else if mode == 1 {
+            let idx: u64 = kani::any();
+            let cur = Allowance {
+                approved: kani::any(),
+                spent: kani::any(),
+            };
+            kani::assume(cmp_inv(start, slots, comparison, idx, cur, false) && idx < slots);
+            let not_started: bool = kani::any();
+            let unknown: bool = kani::any();
+            let (next_cur, next_unknown) = cmp_slot_step(cur, not_started, unknown);
+            assert!(next_cur.spent <= next_cur.approved);
+            assert!(cmp_inv(
+                start,
+                slots,
+                comparison,
+                idx + 1,
+                next_cur,
+                next_unknown
+            ));
+            kani::cover!(not_started && !unknown);
+            kani::cover!(!not_started && !unknown);
+            kani::cover!(!not_started && unknown);
+            kani::cover!(not_started && unknown);
+        } else {
+            let idx: u64 = kani::any();
+            let cur = Allowance {
+                approved: kani::any(),
+                spent: kani::any(),
+            };
+            let saw_unknown: bool = kani::any();
+            kani::assume(
+                cmp_inv(start, slots, comparison, idx, cur, saw_unknown)
+                    && (idx == slots || saw_unknown),
+            );
+            let final_cur = if comparison && !saw_unknown {
+                let (c, _) = cmp_slot_step(cur, kani::any(), kani::any());
+                c
+            } else {
+                cur
+            };
+            assert_eq!(final_cur.approved, start.approved);
+            assert!(final_cur.spent <= final_cur.approved);
+            assert!(final_cur.spent >= start.spent);
+            assert!(final_cur.spent - start.spent <= slots + u64::from(comparison));
+            kani::cover!(comparison && !saw_unknown);
+            kani::cover!(comparison && saw_unknown);
+        }
     }
 
     #[kani::proof]
     #[kani::unwind(34)]
-    fn a_comparison33() {
-        let initial_approved: u64 = kani::any();
-        let initial_spent: u64 = kani::any();
-        let slot_count: u8 = kani::any();
-        kani::assume(slot_count <= 32);
-        let comparison: bool = kani::any();
+    fn a_comparison33_witness() {
         let start = Allowance {
-            approved: initial_approved,
-            spent: initial_spent,
+            approved: 100,
+            spent: 67,
         };
-        let admitted = approve(start, u64::from(slot_count), comparison);
-        kani::cover!(admitted && comparison && slot_count > 0);
-        kani::cover!(!admitted);
-        if !admitted {
-            return;
-        }
+        assert!(approve(start, 32, true));
         let mut cur = start;
         let mut saw_unknown = false;
         let mut idx: u8 = 0;
-        while idx < slot_count {
+        while idx < 32 {
             if saw_unknown {
                 break;
             }
-            let next = debit(cur);
-            assert!(next.is_some());
-            let debited = next.unwrap();
-            let not_started: bool = kani::any();
-            let unknown: bool = kani::any();
-            if not_started && !unknown {
-                cur = Allowance {
-                    approved: debited.approved,
-                    spent: debited.spent - 1,
-                };
-            } else {
-                cur = debited;
-                if unknown {
-                    saw_unknown = true;
-                }
-            }
+            let (next_cur, next_unknown) = cmp_slot_step(cur, kani::any(), kani::any());
+            cur = next_cur;
+            saw_unknown = next_unknown;
             assert!(cur.spent <= cur.approved);
             idx += 1;
         }
-        if comparison && !saw_unknown {
-            let next = debit(cur);
-            assert!(next.is_some());
-            let debited = next.unwrap();
-            let not_started: bool = kani::any();
-            let unknown: bool = kani::any();
-            if not_started && !unknown {
-                cur = Allowance {
-                    approved: debited.approved,
-                    spent: debited.spent - 1,
-                };
-            } else {
-                cur = debited;
-            }
+        if !saw_unknown {
+            let (next_cur, _) = cmp_slot_step(cur, kani::any(), kani::any());
+            cur = next_cur;
         }
-        assert_eq!(cur.approved, initial_approved);
+        assert_eq!(cur.approved, start.approved);
         assert!(cur.spent <= cur.approved);
-        assert!(cur.spent >= initial_spent);
-        assert!(cur.spent - initial_spent <= u64::from(slot_count) + u64::from(comparison));
-        kani::cover!(admitted && comparison && slot_count == 32 && cur.spent - initial_spent == 33);
-        kani::cover!(admitted && comparison && saw_unknown);
+        assert!(cur.spent >= start.spent);
+        assert!(cur.spent - start.spent <= 33);
+        kani::cover!(cur.spent - start.spent == 33);
+        kani::cover!(saw_unknown);
     }
 }

@@ -60,13 +60,65 @@ jobs:
   rustsec:
     uses: ./.github/workflows/rustsec.yml
 
+  debug-build:
+    name: Build debug binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      debug_bin_sha256: ${{ steps.build.outputs.debug_bin_sha256 }}
+      debug_bin_artifact_id: ${{ steps.upload-debug.outputs.artifact-id }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Cache Cargo registry and debug dependencies
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/deps/
+            target/debug/build/
+            target/debug/.fingerprint/
+          key: ${{ runner.os }}-debug-v2-1.96.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-debug-v2-1.96.0-
+      - name: Build binary and verify CLI identity
+        id: build
+        run: |
+          set -euo pipefail
+          cargo +1.96.0 build --locked --bin agmi
+          ./target/debug/agmi commands --json >/dev/null
+          ./target/debug/agmi build-info --manifest
+          sha="$(sha256sum target/debug/agmi | cut -d ' ' -f 1)"
+          echo "debug_bin_sha256=$sha" >> "$GITHUB_OUTPUT"
+      - name: Upload debug binary for smoke and transport jobs
+        id: upload-debug
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-debug-bin
+          path: target/debug/agmi
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   core:
     name: Core tests & lints
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    outputs:
-      debug_bin_sha256: ${{ steps.build.outputs.debug_bin_sha256 }}
-      debug_bin_artifact_id: ${{ steps.upload-debug.outputs.artifact-id }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
       run:
         shell: bash
@@ -77,17 +129,20 @@ jobs:
           fetch-depth: 0
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
-      - name: Cache Cargo registry and debug build
+      - name: Cache Cargo registry and debug dependencies
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-core-1.96.0-${{ hashFiles('Cargo.lock') }}
+            target/debug/deps/
+            target/debug/build/
+            target/debug/.fingerprint/
+          key: ${{ runner.os }}-core-v2-1.96.0-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-core-1.96.0-
+            ${{ runner.os }}-core-v2-1.96.0-
+            ${{ runner.os }}-debug-v2-1.96.0-
       - name: Formatting
         run: cargo +1.96.0 fmt --all -- --check
       - name: Stage private node fixture for strict executable trust
@@ -127,39 +182,38 @@ jobs:
           if len(versions) != 1:
               raise SystemExit(f"expected single locked ring version, got {versions}")
           PY
-      - name: Build binary and verify CLI identity
-        id: build
-        run: |
-          set -euo pipefail
-          cargo +1.96.0 build --locked --bin agmi
-          ./target/debug/agmi commands --json >/dev/null
-          ./target/debug/agmi build-info --manifest
-          sha="$(sha256sum target/debug/agmi | cut -d ' ' -f 1)"
-          echo "debug_bin_sha256=$sha" >> "$GITHUB_OUTPUT"
-      - name: Upload debug binary for smoke shards
-        id: upload-debug
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: ci-debug-bin
-          path: target/debug/agmi
-          if-no-files-found: error
-          retention-days: 1
       - name: Lints
         run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
-      - name: Behavior tests
-        run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
+      - name: Behavior tests (parallel lib and integration targets)
+        run: |
+          set -euo pipefail
+          cargo +1.96.0 test --locked --no-run
+          cargo +1.96.0 test --locked --lib -- net:: update::tests::redirect_allowlist
+          RUST_BACKTRACE=1 cargo +1.96.0 test --locked --lib --bins > "$RUNNER_TEMP/core-lib.log" 2>&1 &
+          pid_lib=$!
+          RUST_BACKTRACE=1 cargo +1.96.0 test --locked --tests > "$RUNNER_TEMP/core-tests.log" 2>&1 &
+          pid_tests=$!
+          rc=0
+          wait "$pid_lib" || rc=1
+          wait "$pid_tests" || rc=1
+          echo "=== LIB & BIN TESTS ==="
+          cat "$RUNNER_TEMP/core-lib.log"
+          echo "=== INTEGRATION TESTS ==="
+          cat "$RUNNER_TEMP/core-tests.log"
+          test "$rc" -eq 0
+          RUST_BACKTRACE=1 cargo +1.96.0 test --locked --doc
       - name: Registry publish credential boundary
         run: RUSTUP_TOOLCHAIN=1.96.0 python3 -B tests/crates_io_credential_smoke.py
 
   smoke:
     name: Black-box smoke (${{ matrix.shard }})
-    needs: core
+    needs: debug-build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: ['1/4', '2/4', '3/4', '4/4']
+        shard: ['1/6', '2/6', '3/6', '4/6', '5/6', '6/6']
     defaults:
       run:
         shell: bash
@@ -171,12 +225,12 @@ jobs:
       - name: Download debug binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.core.outputs.debug_bin_artifact_id }}
+          artifact-ids: ${{ needs.debug-build.outputs.debug_bin_artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/agmi-debug-bin
       - name: Verify debug binary digest and stage private node fixture
         env:
-          EXPECTED_SHA256: ${{ needs.core.outputs.debug_bin_sha256 }}
+          EXPECTED_SHA256: ${{ needs.debug-build.outputs.debug_bin_sha256 }}
         run: |
           set -euo pipefail
           bin="$RUNNER_TEMP/agmi-debug-bin/agmi"
@@ -339,29 +393,34 @@ jobs:
           set -euo pipefail
           zb_dir="$(mktemp -d "$RUNNER_TEMP/agmi-zigbuild.XXXXXXXX")"
           chmod 0700 "$zb_dir"
-          zb_url="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
-          zb_sha="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2"
-          curl --fail --silent --show-error --location \
-            --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            --max-redirs 5 --max-filesize 52428800 --max-time 60 \
-            "$zb_url" --output "$zb_dir/zb.tar.xz"
-          printf '%s  %s\n' "$zb_sha" "$zb_dir/zb.tar.xz" | sha256sum --strict --check
-          tar -xJf "$zb_dir/zb.tar.xz" --strip-components=1 -C "$zb_dir" \
-            cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
-          test -f "$zb_dir/cargo-zigbuild" && test ! -L "$zb_dir/cargo-zigbuild"
-          chmod 0755 "$zb_dir/cargo-zigbuild"
-          test "$("$zb_dir/cargo-zigbuild" --version)" = "cargo-zigbuild 0.24.1"
-          printf '%s\n' "$zb_dir" >> "$GITHUB_PATH"
-
           zig_dir="$(mktemp -d "$RUNNER_TEMP/agmi-zig.XXXXXXXX")"
-          zig_url="https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
-          zig_sha="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
-          curl --fail --silent --show-error --location \
-            --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "$zig_url" --output "$zig_dir/zig.tar.xz"
-          printf '%s  %s\n' "$zig_sha" "$zig_dir/zig.tar.xz" | sha256sum --strict --check
-          tar -xJf "$zig_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
-          printf '%s\n' "$zig_dir" >> "$GITHUB_PATH"
+          (
+            set -euo pipefail
+            zb_url="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+            zb_sha="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2"
+            curl --fail --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --max-redirs 5 --max-filesize 52428800 --max-time 60 \
+              "$zb_url" --output "$zb_dir/zb.tar.xz"
+            printf '%s  %s\n' "$zb_sha" "$zb_dir/zb.tar.xz" | sha256sum --strict --check
+            tar -xJf "$zb_dir/zb.tar.xz" --strip-components=1 -C "$zb_dir" \
+              cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+            test -f "$zb_dir/cargo-zigbuild" && test ! -L "$zb_dir/cargo-zigbuild"
+            chmod 0755 "$zb_dir/cargo-zigbuild"
+            test "$("$zb_dir/cargo-zigbuild" --version)" = "cargo-zigbuild 0.24.1"
+          ) &
+          pid_zb=$!
+          (
+            set -euo pipefail
+            zig_url="https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+            zig_sha="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+            curl --fail --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              "$zig_url" --output "$zig_dir/zig.tar.xz"
+            printf '%s  %s\n' "$zig_sha" "$zig_dir/zig.tar.xz" | sha256sum --strict --check
+            tar -xJf "$zig_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
+          ) &
+          pid_zig=$!
 
           llvm_key="$RUNNER_TEMP/agmi-llvm.asc"
           curl --fail --silent --show-error --location \
@@ -379,6 +438,10 @@ jobs:
           test -n "$llvm_version"
           sudo apt-get install -y --no-install-recommends \
             "clang-22=$llvm_version" "lld-22=$llvm_version" "llvm-22=$llvm_version"
+          wait "$pid_zb"
+          wait "$pid_zig"
+          printf '%s\n' "$zb_dir" >> "$GITHUB_PATH"
+          printf '%s\n' "$zig_dir" >> "$GITHUB_PATH"
           echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
       - name: Build Linux x64 musl release
         env:
@@ -409,8 +472,12 @@ jobs:
             "$sysroot/share/doc/rust/COPYRIGHT-library.html" "$version"
           cp "$root/$dependency_sources/THIRD_PARTY.md" "$root/stage/"
           cp -R "$root/$dependency_sources/third-party-licenses" "$root/stage/"
-          tar -C "$root" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-            -cf - "$dependency_sources" | gzip -n > "$root/assets/$dependency_sources.tar.gz"
+          (
+            set -euo pipefail
+            tar -C "$root" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              -cf - "$dependency_sources" | gzip -n > "$root/assets/$dependency_sources.tar.gz"
+          ) &
+          pid_sources_tar=$!
           install -m 0755 "$binary" "$root/stage/agmi"
           embedded="$root/embedded-build-info.txt"
           "$root/stage/agmi" build-info --manifest > "$embedded"
@@ -436,6 +503,7 @@ jobs:
           tar -C "$root/stage" --sort=name --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner \
             -cf - agmi BUILD-INFO.txt LICENSE THIRD_PARTY.md third-party-licenses \
             | gzip -n > "$root/assets/$archive"
+          wait "$pid_sources_tar"
           (
             cd "$root/assets"
             sha256sum BUILD-INFO.txt "$archive" "$dependency_sources.tar.gz" > SHA256SUMS
@@ -546,15 +614,17 @@ jobs:
           version="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           crate="agmi-$version.crate"
+          crate_target="$RUNNER_TEMP/agmi-crate-target"
+          mkdir -p "$crate_target"
+          rm -rf "$crate_target/package"
           dry_run_target="$(mktemp -d "$RUNNER_TEMP/agmi-publish-dry-run.XXXXXX")"
-          pkg_target="$(mktemp -d "$RUNNER_TEMP/agmi-package-target.XXXXXX")"
           cargo +1.96.0 publish --locked --registry crates-io --dry-run --no-verify \
             --target-dir "$dry_run_target"
-          cargo +1.96.0 package --locked --registry crates-io --target-dir "$pkg_target"
+          cargo +1.96.0 package --locked --registry crates-io --target-dir "$crate_target"
           crate_out="$RUNNER_TEMP/agmi-crate-out"
           mkdir -p "$crate_out"
           qualified_crate="$crate_out/$crate"
-          install -m 0644 "$pkg_target/package/$crate" "$qualified_crate"
+          install -m 0644 "$crate_target/package/$crate" "$qualified_crate"
           # Cargo 1.96 puts the actual dry-run archive under package/tmp-crate.
           cmp -- "$dry_run_target/package/tmp-crate/$crate" "$qualified_crate"
           crate_sha="$(sha256sum "$qualified_crate" | cut -d ' ' -f 1)"
@@ -568,7 +638,6 @@ jobs:
           test "$vcs_sha" = "$head_sha"
 
           # Capture the exact extracted-crate libtest executable for updater-verify (zero 4th compile).
-          crate_target="$RUNNER_TEMP/agmi-crate-target"
           libtest_json="$package_root/libtest-artifacts.jsonl"
           cargo +1.96.0 test --manifest-path "$extracted/Cargo.toml" --locked --lib --no-run \
             --target-dir "$crate_target" --message-format=json > "$libtest_json"
@@ -605,8 +674,12 @@ jobs:
           grep -Fx 'source_dirty=clean' "$manifest"
           grep -Fx 'profile=release' "$manifest"
           install_sha="$(sha256sum "$installed" | cut -d ' ' -f 1)"
-          python3 -B tests/lifecycle_smoke.py "$installed" --scenario init
-          python3 -B tests/lifecycle_smoke.py "$installed" --scenario prompt
+          python3 -B tests/lifecycle_smoke.py "$installed" --scenario init &
+          pid_init=$!
+          python3 -B tests/lifecycle_smoke.py "$installed" --scenario prompt &
+          pid_prompt=$!
+          wait "$pid_init"
+          wait "$pid_prompt"
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "crate_sha256=$crate_sha" >> "$GITHUB_OUTPUT"
@@ -846,7 +919,7 @@ jobs:
             '
 
   acceptance-omp-musl:
-    name: Acceptance — packaged omp (musl ${{ matrix.omp_version }})
+    name: Acceptance — packaged omp (musl ${{ matrix.label }})
     needs:
       - plan
       - release-musl
@@ -858,12 +931,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - omp_version: '19.3.0'
+          - label: '19.3.0'
+            mode: 'supported'
+            omp_version: '19.3.0'
             omp_sha256: '426c08121237d300912ae86359bc3d5c56feb52e0b8b2159d7ec782468faed96'
-            include_unsupported_and_lifecycle: true
-          - omp_version: '19.4.3'
+          - label: '19.4.3'
+            mode: 'supported'
+            omp_version: '19.4.3'
             omp_sha256: 'ea713a087e5627cc4aecfba4385e6a47c8f428df85cf1ba61a8ec103e2f7388d'
-            include_unsupported_and_lifecycle: false
+          - label: '19.0.1 + lifecycle'
+            mode: 'unsupported-and-lifecycle'
+            omp_version: '19.0.1'
+            omp_sha256: '6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415'
     defaults:
       run:
         shell: bash
@@ -880,55 +959,46 @@ jobs:
           fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
           fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
           fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
-      - name: Fetch pinned omp fixture(s)
+      - name: Fetch pinned omp fixture
         env:
           OMP_VERSION: ${{ matrix.omp_version }}
           OMP_SHA256: ${{ matrix.omp_sha256 }}
-          INCLUDE_EXTRA: ${{ matrix.include_unsupported_and_lifecycle }}
         run: |
           set -euo pipefail
           omp_dir="$HOME/.agmi-ci-omp"
           install -d -m 0700 "$omp_dir"
-          fetch_omp() {
-            local version="$1" digest="$2" output="$omp_dir/omp-$1"
-            curl --fail --silent --show-error --location \
-              --proto '=https' --proto-redir '=https' --tlsv1.2 \
-              "https://github.com/can1357/oh-my-pi/releases/download/v$version/omp-linux-x64" \
-              --output "$output"
-            printf '%s  %s\n' "$digest" "$output" | sha256sum --strict --check
-            chmod 0755 "$output"
-          }
-          fetch_omp "$OMP_VERSION" "$OMP_SHA256"
-          if [[ "$INCLUDE_EXTRA" == "true" ]]; then
-            fetch_omp 19.0.1 6ceef04430851bb1050c6fda3af467412eb44a11df0a6ff8121fe601013c5415
-          fi
+          output="$omp_dir/omp-$OMP_VERSION"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/can1357/oh-my-pi/releases/download/v$OMP_VERSION/omp-linux-x64" \
+            --output "$output"
+          printf '%s  %s\n' "$OMP_SHA256" "$output" | sha256sum --strict --check
+          chmod 0755 "$output"
       - name: Test musl binary against pinned omp
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
           OMP_VERSION: ${{ matrix.omp_version }}
-          INCLUDE_EXTRA: ${{ matrix.include_unsupported_and_lifecycle }}
+          OMP_MODE: ${{ matrix.mode }}
         run: |
           docker run --rm --init --pull=never --network=none --tmpfs /tmp:exec,mode=1777 \
             -e OMP_VERSION="$OMP_VERSION" \
-            -e INCLUDE_EXTRA="$INCLUDE_EXTRA" \
+            -e OMP_MODE="$OMP_MODE" \
             -v "$PWD/tests:/tests:ro" \
             -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
             -v "$HOME/.agmi-ci-omp:/input/omp:ro" \
             --entrypoint /bin/sh "$FIXTURE_IMAGE_ID" -ec '
               install -d -m 0755 /usr/local/libexec/agmi-omp
               install -m 0755 "/input/omp/omp-$OMP_VERSION" "/usr/local/libexec/agmi-omp/omp-$OMP_VERSION"
-              if [ "$INCLUDE_EXTRA" = "true" ]; then
-                install -m 0755 /input/omp/omp-19.0.1 /usr/local/libexec/agmi-omp/omp-19.0.1
+              if [ "$OMP_MODE" = "unsupported-and-lifecycle" ]; then
                 runuser -u agmi-systemd-fixture -- \
-                  python3 -B -u /tests/packaged_omp_smoke.py /input/agmi --omp /usr/local/libexec/agmi-omp/omp-19.0.1 --expect-unsupported
-              fi
-              runuser -u agmi-systemd-fixture -- \
-                python3 -B -u /tests/packaged_omp_smoke.py /input/agmi --omp "/usr/local/libexec/agmi-omp/omp-$OMP_VERSION"
-              if [ "$INCLUDE_EXTRA" = "true" ]; then
+                  python3 -B -u /tests/packaged_omp_smoke.py /input/agmi --omp "/usr/local/libexec/agmi-omp/omp-$OMP_VERSION" --expect-unsupported
                 runuser -u agmi-systemd-fixture -- \
                   python3 -B -u /tests/lifecycle_smoke.py /input/agmi --scenario init
                 runuser -u agmi-systemd-fixture -- \
                   python3 -B -u /tests/lifecycle_smoke.py /input/agmi --scenario prompt
+              else
+                runuser -u agmi-systemd-fixture -- \
+                  python3 -B -u /tests/packaged_omp_smoke.py /input/agmi --omp "/usr/local/libexec/agmi-omp/omp-$OMP_VERSION"
               fi
             '
 
@@ -1144,14 +1214,21 @@ jobs:
             --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
 
   acceptance-systemd-seamless:
-    name: Acceptance — systemd seamless transitions
+    name: Acceptance — systemd seamless (${{ matrix.suite }})
     needs:
       - plan
       - release-musl
       - acceptance-fixture
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - seamless
+          - seamless-maintenance
+          - seamless-config-only
     defaults:
       run:
         shell: bash
@@ -1182,30 +1259,26 @@ jobs:
           chmod 0755 "$v032_dir/agmi"
           v032_sha=$(sha256sum "$v032_dir/agmi" | cut -d ' ' -f 1)
           printf 'AGMI_V032_BINARY=%s\nAGMI_V032_SHA256=%s\n' "$v032_dir/agmi" "$v032_sha" >> "$GITHUB_ENV"
-      - name: Isolated systemd seamless suites
-        timeout-minutes: 12
+      - name: Isolated systemd seamless suite
+        timeout-minutes: 8
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
+          SUITE: ${{ matrix.suite }}
         run: |
           set -euo pipefail
-          for suite in seamless seamless-maintenance seamless-config-only; do
-            name="agmi-${suite}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
-              --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
-              -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
-              -v "$AGMI_V032_BINARY:/input/agmi-v032:ro" "$FIXTURE_IMAGE_ID"
-            timeout 60 docker exec "$name" sh -c \
-              'until systemctl start user@17321.service; do sleep 1; done'
-            if ! timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
-              HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
-              DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
-              python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite "$suite" \
-              --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"; then
-              docker rm -f "$name" >/dev/null 2>&1 || true
-              exit 1
-            fi
-            docker rm -f "$name" >/dev/null 2>&1 || true
-          done
+          name="agmi-${SUITE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --pull=never --privileged --cgroupns=private \
+            --network=none --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec,mode=1777 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/musl-bin/agmi:/input/agmi:ro" \
+            -v "$AGMI_V032_BINARY:/input/agmi-v032:ro" "$FIXTURE_IMAGE_ID"
+          timeout 60 docker exec "$name" sh -c \
+            'until systemctl start user@17321.service; do sleep 1; done'
+          timeout 180 docker exec "$name" runuser -u agmi-systemd-fixture -- env \
+            HOME=/home/agmi-systemd-fixture XDG_RUNTIME_DIR=/run/user/17321 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/17321/bus \
+            python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite "$SUITE" \
+            --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
 
   acceptance-systemd-managed-n-minus-one:
     name: Acceptance — systemd managed N-1 (v0.4.4)
@@ -1320,6 +1393,7 @@ jobs:
     needs:
       - plan
       - rustsec
+      - debug-build
       - core
       - smoke
       - formal-lean
@@ -1442,6 +1516,9 @@ jobs:
     name: Formal — Lean 4 proofs & differential oracle
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
       run:
         shell: bash
@@ -1452,19 +1529,27 @@ jobs:
           fetch-depth: 1
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal
-      - name: Cache Cargo and Lean build artifacts
+      - name: Cache Lean .lake build artifacts
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: formal/lean/.lake/build/
+          key: ${{ runner.os }}-lean-lake-4.36.0-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.toml', 'formal/lean/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-lake-4.36.0-
+      - name: Cache Cargo registry and debug dependencies
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-            formal/lean/.lake/build/
-          key: ${{ runner.os }}-formal-lean-1.96.0-${{ hashFiles('Cargo.lock', 'formal/lean/lean-toolchain', 'formal/lean/lakefile.toml', 'formal/lean/**/*.lean') }}
+            target/debug/deps/
+            target/debug/build/
+            target/debug/.fingerprint/
+          key: ${{ runner.os }}-formal-lean-cargo-v2-1.96.0-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-formal-lean-1.96.0-
-            ${{ runner.os }}-core-1.96.0-
+            ${{ runner.os }}-formal-lean-cargo-v2-1.96.0-
+            ${{ runner.os }}-debug-v2-1.96.0-
       - name: Cache Lean 4.36.0 toolchain
         id: lean-cache
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
@@ -1485,7 +1570,12 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.agmi-lean-4.36.0/bin:$PATH"
           lean --version
-          (cd formal/lean && lake build)
+          (cd formal/lean && lake build) &
+          pid_lake=$!
+          cargo +1.96.0 test --locked --test formal_conformance --no-run &
+          pid_rust=$!
+          wait "$pid_lake"
+          wait "$pid_rust"
           python3 -B - formal/lean <<'PY'
           import pathlib, re, subprocess, sys
           lean_dir = pathlib.Path(sys.argv[1])
@@ -1668,23 +1758,9 @@ jobs:
           printf '%s\n' "$lockstep_out" | grep -Fq "test result: ok. 1 passed; 0 failed;"
 
   formal-kani:
-    name: Formal — Kani bounded Rust proofs (${{ matrix.shard }})
+    name: Formal — Kani Rust proofs (43 harnesses)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: answer-loop-fast
-            harnesses: a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit
-          - shard: answer-loop-run32
-            harnesses: a_run32
-          - shard: answer-loop-cmp
-            harnesses: a_comparison33
-          - shard: fairness-reconciliation-update
-            harnesses: f_choice f_priority f_reset f_rank f_bound5 r_streak r_retired r_cadence r_settlement r_child r_target r_send u_precedence u_descendant u_inverse u_progress u_notice_scope u_notice_time
-          - shard: lifecycle-outcome
-            harnesses: l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed
+    timeout-minutes: 10
     defaults:
       run:
         shell: bash
@@ -1703,18 +1779,6 @@ jobs:
             ~/.cargo/bin/kani
             ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
           key: linux-x86_64-kani-0.68.0-32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
-      - name: Cache Cargo registry and Kani target
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-kani-${{ matrix.shard }}-0.68.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-kani-${{ matrix.shard }}-0.68.0-
-            ${{ runner.os }}-registry-1.96.0-
       - name: Install verified Kani 0.68.0
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: |
@@ -1724,17 +1788,73 @@ jobs:
           curl -fsSL -o "$archive" https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz
           printf '%s  %s\n' "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3" "$archive" | sha256sum --strict --check
           cargo kani setup --use-local-bundle "$archive"
-      - name: Run Kani proof harnesses
-        env:
-          HARNESSES: ${{ matrix.harnesses }}
+      - name: Run all 43 Kani proof harnesses (private zero-dep crate) and verify exact inventory
         run: |
           set -euo pipefail
-          for h in $HARNESSES; do
-            cargo kani --lib --harness "$h"
-          done
+          out="$RUNNER_TEMP/kani-all.log"
+          cargo kani --manifest-path formal/kani/Cargo.toml --jobs 4 --output-format terse | tee "$out"
+          python3 -B - "$out" <<'PY'
+          import re, sys
+          text = open(sys.argv[1], encoding="utf-8").read()
+          expected = {
+              "decision::answer_loop::kani_proofs::a_approve",
+              "decision::answer_loop::kani_proofs::a_charge",
+              "decision::answer_loop::kani_proofs::a_clamp",
+              "decision::answer_loop::kani_proofs::a_comparison_inductive",
+              "decision::answer_loop::kani_proofs::a_comparison33_witness",
+              "decision::answer_loop::kani_proofs::a_debit",
+              "decision::answer_loop::kani_proofs::a_directive",
+              "decision::answer_loop::kani_proofs::a_eligible",
+              "decision::answer_loop::kani_proofs::a_run_inductive",
+              "decision::answer_loop::kani_proofs::a_run32_witness",
+              "decision::answer_loop::kani_proofs::a_swap",
+              "decision::answer_loop::kani_proofs::a_verdict",
+              "decision::fairness::kani_proofs::f_bound5",
+              "decision::fairness::kani_proofs::f_choice",
+              "decision::fairness::kani_proofs::f_priority",
+              "decision::fairness::kani_proofs::f_rank",
+              "decision::fairness::kani_proofs::f_reset",
+              "decision::lifecycle::kani_proofs::l_cancel",
+              "decision::lifecycle::kani_proofs::l_fresh",
+              "decision::lifecycle::kani_proofs::l_migration",
+              "decision::lifecycle::kani_proofs::l_progress_action",
+              "decision::lifecycle::kani_proofs::l_startup",
+              "decision::lifecycle::kani_proofs::l_terminal",
+              "decision::outcome::kani_proofs::o_expiry",
+              "decision::outcome::kani_proofs::o_minima",
+              "decision::outcome::kani_proofs::o_processed",
+              "decision::outcome::kani_proofs::o_queue_scope",
+              "decision::outcome::kani_proofs::o_receipt",
+              "decision::outcome::kani_proofs::o_refusal",
+              "decision::outcome::kani_proofs::o_registration",
+              "decision::reconciliation::kani_proofs::r_cadence",
+              "decision::reconciliation::kani_proofs::r_child",
+              "decision::reconciliation::kani_proofs::r_retired",
+              "decision::reconciliation::kani_proofs::r_send",
+              "decision::reconciliation::kani_proofs::r_settlement",
+              "decision::reconciliation::kani_proofs::r_streak",
+              "decision::reconciliation::kani_proofs::r_target",
+              "decision::update_policy::kani_proofs::u_descendant",
+              "decision::update_policy::kani_proofs::u_inverse",
+              "decision::update_policy::kani_proofs::u_notice_scope",
+              "decision::update_policy::kani_proofs::u_notice_time",
+              "decision::update_policy::kani_proofs::u_precedence",
+              "decision::update_policy::kani_proofs::u_progress",
+          }
+          seen = set(re.findall(r"Checking harness ([A-Za-z0-9_:]+)\.\.\.", text))
+          missing = sorted(expected - seen)
+          extra = sorted(seen - expected)
+          if missing or extra:
+              raise SystemExit(f"Kani harness inventory drift: missing={missing} extra={extra}")
+          summary = f"Complete - {len(expected)} successfully verified harnesses, 0 failures, {len(expected)} total."
+          if summary not in text:
+              raise SystemExit(f"Missing expected Kani summary line: {summary}")
+          print(f"Verified exact Kani harness inventory ({len(expected)}/{len(expected)}).")
+          PY
 
   transport-boundaries:
     name: Transport — TLS, proxy, redirect & non-replay boundaries
+    needs: debug-build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -1745,26 +1865,22 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Install Rust
-        run: rustup toolchain install 1.96.0 --profile minimal
-      - name: Cache Cargo registry and debug build
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - name: Download verified debug binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-transport-1.96.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-transport-1.96.0-
-            ${{ runner.os }}-core-1.96.0-
-      - name: Build binary and run transport boundary tests
+          artifact-ids: ${{ needs.debug-build.outputs.debug_bin_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/agmi-debug-bin
+      - name: Verify debug binary digest and run transport boundary tests
+        env:
+          EXPECTED_SHA256: ${{ needs.debug-build.outputs.debug_bin_sha256 }}
         run: |
           set -euo pipefail
-          cargo +1.96.0 test --locked --lib -- net:: update::tests::redirect_allowlist
-          cargo +1.96.0 build --locked --bin agmi
-          python3 -B tests/transport_fixture.py --binary target/debug/agmi
+          bin="$RUNNER_TEMP/agmi-debug-bin/agmi"
+          test -f "$bin" && test ! -L "$bin"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$bin" | sha256sum --strict --check
+          chmod 0755 "$bin"
+          python3 -B tests/transport_fixture.py --binary "$bin"
 
   acceptance-n-minus-one:
     name: Acceptance — bidirectional N-1 rollback drill (v0.4.4)
@@ -1835,6 +1951,7 @@ jobs:
     needs:
       - plan
       - rustsec
+      - debug-build
       - core
       - smoke
       - formal-lean
@@ -1870,7 +1987,7 @@ jobs:
           import json, os, sys
           full = os.environ["FULL_TIER"]
           needs = json.loads(os.environ["NEEDS_JSON"])
-          fast_jobs = ["plan", "rustsec", "core", "smoke", "formal-lean", "formal-kani", "transport-boundaries"]
+          fast_jobs = ["plan", "rustsec", "debug-build", "core", "smoke", "formal-lean", "formal-kani", "transport-boundaries"]
           full_jobs = [
               "acceptance-fixture",
               "build-rollback-fixture",
