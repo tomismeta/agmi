@@ -41,6 +41,10 @@ openssl pkey -in agmi-release-key.pem -pubout -out agmi-release-key.pub.pem
 ```
 Derive the raw 32-byte public key hex and 64-lowerhex `key_id` (`sha256(raw_32_bytes)`) from the verified 44-byte Ed25519 SPKI DER (`302a300506032b6570032100` + 32 bytes). Keep an encrypted backup of the private key under separate physical custody with a tested recovery procedure. Only the public key, key ID fingerprint, and final detached `SHA256SUMS.sig` may leave offline custody.
 
+Active production release public key fingerprint (`v0.5.0+`):
+- `key_id` (`sha256(raw_ed25519_pubkey)`): `ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038`
+- Raw Ed25519 public key (hex): `d3f9a8c1bf3641cc9248a21d1447331db94b1e9d51cdff5ef9d5968ef551b46e`
+
 ## 4. Tag, Offline Signing, Draft-Before-Publish & `crates.io` Publish
 1. After explicit canary sign-off, fast-forward `main` to the exact qualified canary SHA and push annotated tag `vX.Y.Z` on that identical SHA.
 2. Wait for all required `vX.Y.Z` tag CI jobs (`ci-gate` green, including `updater-verify` pin check against `AGMI_EXPECT_RELEASE_KEY_IDS`) to pass. Download the **5 unsigned CI-produced release artifacts** from `agmi-linux-x64-qualified`:

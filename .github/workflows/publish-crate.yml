@@ -19,7 +19,7 @@ env:
   # Workflow-pinned Ed25519 release signing public keys, independent of downloaded assets and tag code.
   # JSON array of 1 or 2 objects: {"key_id": "<64-lowerhex-sha256-of-raw-pubkey>", "pubkey_hex": "<64-lowerhex-raw-ed25519-pubkey>"}.
   # An empty array fails closed until the offline release signing key is provisioned and audited.
-  PINNED_RELEASE_KEYS_JSON: '[]'
+  PINNED_RELEASE_KEYS_JSON: '[{"key_id":"ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038","pubkey_hex":"d3f9a8c1bf3641cc9248a21d1447331db94b1e9d51cdff5ef9d5968ef551b46e"}]'
 
 concurrency:
   group: publish-crate-${{ inputs.tag }}
