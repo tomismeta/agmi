@@ -403,6 +403,35 @@ pub(super) struct ReleaseAdvisoryView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct OriginDeliveryView {
+    pub(super) enabled: Option<bool>,
+    pub(super) configured_origins: Option<u64>,
+    pub(super) preferred_index: Option<u64>,
+    pub(super) preference_until: Option<i64>,
+    pub(super) last_switch_reason: Option<String>,
+    pub(super) failover_count: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct OriginPolicyView {
+    pub(super) status: Option<String>,
+    pub(super) enabled: Option<bool>,
+    pub(super) fallback_count: Option<u64>,
+    pub(super) reason: Option<String>,
+    pub(super) runtime_matches_configured: Option<bool>,
+    pub(super) multi_origin_trust_without_companion: Option<bool>,
+    pub(super) shipped_minepoa: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct EpochDeliveryView {
+    pub(super) alternate_used: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct DiagnosticView {
     pub(super) checked_at: Option<i64>,
     pub(super) healthy: Option<bool>,
@@ -436,6 +465,8 @@ pub(super) struct DiagnosticView {
     pub(super) warnings: Vec<String>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) release_advisory: Option<ReleaseAdvisoryView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) next_actions: Vec<Value>,
 }
@@ -558,6 +589,8 @@ pub(super) struct HealthSummaryView {
     pub(super) historical_reconciliation: HistoricalUncertaintyView,
     #[serde(deserialize_with = "de_obj")]
     pub(super) answerloop: Option<AnswerLoopStripView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) issues: Vec<String>,
     #[serde(deserialize_with = "de_vec")]
@@ -644,6 +677,8 @@ pub(super) struct DoctorView {
     pub(super) prelaunch_storms: Vec<PrelaunchStormView>,
     #[serde(deserialize_with = "de_default")]
     pub(super) repairs: RepairsView,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) origin_policy: Option<OriginPolicyView>,
     #[serde(flatten)]
     pub(super) diag: DiagnosticView,
 }
@@ -791,6 +826,8 @@ pub(super) struct EpochView {
     #[serde(deserialize_with = "de_default")]
     pub(super) account_close_reward: AccountCloseRewardView,
     pub(super) refresh_ok: Option<bool>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) delivery: Option<EpochDeliveryView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) rows: Vec<EpochRowView>,
     pub(super) next_before: Option<i64>,
@@ -931,6 +968,8 @@ impl ReadRowView {
 #[serde(default)]
 pub(super) struct ReadsView {
     pub(super) reads_truncated: Option<bool>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) reads: Vec<ReadRowView>,
 }

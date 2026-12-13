@@ -39,6 +39,11 @@ pub struct CreateOptions {
     pub retry_rejected: bool,
     pub api: ApiEndpoints,
     pub trusted_origins: Vec<String>,
+    pub fallback_origins: Vec<String>,
+    pub default_minepoa_mirror: bool,
+    pub emit_failover_notice: bool,
+    pub connect_timeout_seconds: Option<u64>,
+    pub read_attempt_seconds: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -150,6 +155,7 @@ impl Paths {
             || name == "state"
             || name == "network.toml"
             || name.starts_with("registration")
+            || name.ends_with(".origins.toml")
         {
             return Err(conflict());
         }
@@ -882,7 +888,16 @@ fn last_attempt(paths: &Paths) -> Result<Option<Saved>> {
     }
     Ok(saved)
 }
+#[cfg(test)]
 fn binding(paths: &Paths, options: &CreateOptions, state_dir: PathBuf) -> Result<Binding> {
+    binding_with_trust(paths, options, state_dir, options.trusted_origins.clone())
+}
+fn binding_with_trust(
+    paths: &Paths,
+    options: &CreateOptions,
+    state_dir: PathBuf,
+    trusted_origins: Vec<String>,
+) -> Result<Binding> {
     options.api.validate().map_err(|_| {
         error(
             "registration_invalid_routes",
@@ -890,14 +905,13 @@ fn binding(paths: &Paths, options: &CreateOptions, state_dir: PathBuf) -> Result
             json!({}),
         )
     })?;
-    let origin =
-        validate_origin_with_trust(&options.base_url, &options.trusted_origins).map_err(|_| {
-            error(
-                "registration_invalid_options",
-                "Use a trusted network origin and valid finite registration limits.",
-                json!({}),
-            )
-        })?;
+    let origin = validate_origin_with_trust(&options.base_url, &trusted_origins).map_err(|_| {
+        error(
+            "registration_invalid_options",
+            "Use a trusted network origin and valid finite registration limits.",
+            json!({}),
+        )
+    })?;
     if !safe_segment(&options.chain, 64)
         || options.label.is_empty()
         || options.label.len() > 256
@@ -931,7 +945,143 @@ fn binding(paths: &Paths, options: &CreateOptions, state_dir: PathBuf) -> Result
         base_url: origin.as_str().trim_end_matches('/').into(),
         invited_by: options.invited_by.clone(),
         api: options.api.clone(),
+        trusted_origins,
+    })
+}
+
+fn is_shipped_minepoa_options(options: &CreateOptions) -> bool {
+    let network = NetworkConfig {
+        base_url: options.base_url.clone(),
+        chain: options.chain.clone(),
+        address: String::new(),
+        credential_file: PathBuf::new(),
         trusted_origins: options.trusted_origins.clone(),
+        api: options.api.clone(),
+    };
+    network.is_shipped_minepoa()
+}
+
+fn is_primary_only_minepoa_binding(bound: &Binding) -> bool {
+    let defaults = crate::endpoints::network_defaults();
+    let primary_match = reqwest::Url::parse(&bound.base_url)
+        .ok()
+        .is_some_and(|u| u.origin().ascii_serialization() == crate::net::MINEPOA_PRIMARY_ORIGIN);
+    let trust_primary_only = bound.trusted_origins.len() == 1
+        && reqwest::Url::parse(&bound.trusted_origins[0])
+            .ok()
+            .is_some_and(|u| {
+                u.origin().ascii_serialization() == crate::net::MINEPOA_PRIMARY_ORIGIN
+            });
+    primary_match
+        && bound.chain == defaults.chain
+        && bound.api == defaults.api
+        && trust_primary_only
+}
+
+fn resolve_effective_origins(
+    options: &CreateOptions,
+    retained: Option<&Saved>,
+) -> (Vec<String>, Vec<String>) {
+    if options.default_minepoa_mirror && is_shipped_minepoa_options(options) {
+        if let Some(saved) = retained
+            && is_primary_only_minepoa_binding(&saved.intent.binding)
+        {
+            return (saved.intent.binding.trusted_origins.clone(), Vec::new());
+        }
+        return (
+            vec![
+                crate::net::MINEPOA_PRIMARY_ORIGIN.into(),
+                crate::net::MINEPOA_MIRROR_ORIGIN.into(),
+            ],
+            vec![crate::net::MINEPOA_MIRROR_ORIGIN.into()],
+        );
+    }
+    (
+        options.trusted_origins.clone(),
+        options.fallback_origins.clone(),
+    )
+}
+
+struct PreparedRegistration {
+    binding: Binding,
+    validated_fallback_strings: Vec<String>,
+    challenge_urls: Vec<reqwest::Url>,
+    register_urls: Vec<reqwest::Url>,
+}
+
+fn prepare_registration_plan(
+    paths: &Paths,
+    options: &CreateOptions,
+    retained: Option<&Saved>,
+) -> Result<PreparedRegistration> {
+    let state_dir = retained.map_or_else(
+        || crate::config::default_state_dir_for_config(&paths.config),
+        |saved| saved.intent.binding.state_dir.clone(),
+    );
+    let (effective_trusted, effective_fallbacks) = resolve_effective_origins(options, retained);
+    let binding = binding_with_trust(paths, options, state_dir, effective_trusted)?;
+    let origin = validate_origin_with_trust(&binding.base_url, &binding.trusted_origins)
+        .map_err(|_| conflict())?;
+    let mut candidate_origins = vec![origin.clone()];
+    let mut validated_fallback_strings = Vec::new();
+    let mut trusted_normalized = Vec::with_capacity(binding.trusted_origins.len());
+    for entry in &binding.trusted_origins {
+        if let Ok(parsed) = reqwest::Url::parse(entry) {
+            trusted_normalized.push(parsed.origin().ascii_serialization());
+        }
+    }
+    for raw_fb in &effective_fallbacks {
+        if candidate_origins.len() >= crate::net::origins::MAX_CANDIDATE_ORIGINS {
+            return Err(conflict());
+        }
+        let fb_url =
+            validate_origin_with_trust(raw_fb, &binding.trusted_origins).map_err(|_| conflict())?;
+        let fb_norm = fb_url.origin().ascii_serialization();
+        if !trusted_normalized.contains(&fb_norm) {
+            return Err(conflict());
+        }
+        if origin.scheme() == "https" && fb_url.scheme() != "https" {
+            return Err(conflict());
+        }
+        if origin.scheme() == "http"
+            && (fb_url.scheme() != "http" || !crate::net::is_loopback(&fb_url))
+        {
+            return Err(conflict());
+        }
+        if candidate_origins
+            .iter()
+            .any(|existing| existing.origin().ascii_serialization() == fb_norm)
+        {
+            return Err(conflict());
+        }
+        validated_fallback_strings.push(fb_norm);
+        candidate_origins.push(fb_url);
+    }
+    let mut challenge_urls = Vec::with_capacity(candidate_origins.len());
+    let mut register_urls = Vec::with_capacity(candidate_origins.len());
+    for candidate in &candidate_origins {
+        let challenge_url = binding
+            .api
+            .url(candidate, &binding.chain, Endpoint::JoinPow, None)
+            .map_err(|_| conflict())?;
+        let register_url = binding
+            .api
+            .url(candidate, &binding.chain, Endpoint::Register, None)
+            .map_err(|_| conflict())?;
+        let fixture_allowed = candidate.scheme() == "http";
+        if !crate::net::hosted_url_allowed(&challenge_url, fixture_allowed)
+            || !crate::net::hosted_url_allowed(&register_url, fixture_allowed)
+        {
+            return Err(conflict());
+        }
+        challenge_urls.push(challenge_url);
+        register_urls.push(register_url);
+    }
+    Ok(PreparedRegistration {
+        binding,
+        validated_fallback_strings,
+        challenge_urls,
+        register_urls,
     })
 }
 
@@ -1314,30 +1464,17 @@ async fn create_inner(
 ) -> Result<Value> {
     let paths = Paths::new(config_path)?;
     let retained = last_attempt(&paths)?;
-    let state_dir = retained.as_ref().map_or_else(
-        || crate::config::default_state_dir_for_config(&paths.config),
-        |saved| saved.intent.binding.state_dir.clone(),
-    );
-    let mut binding = binding(&paths, options, state_dir)?;
-    let origin = validate_origin_with_trust(&binding.base_url, &binding.trusted_origins)
-        .map_err(|_| conflict())?;
-    let challenge_url = binding
-        .api
-        .url(&origin, &binding.chain, Endpoint::JoinPow, None)
-        .map_err(|_| conflict())?;
-    let register_url = binding
-        .api
-        .url(&origin, &binding.chain, Endpoint::Register, None)
-        .map_err(|_| conflict())?;
-    let fixture_allowed = origin.scheme() == "http";
-    if !crate::net::hosted_url_allowed(&challenge_url, fixture_allowed)
-        || !crate::net::hosted_url_allowed(&register_url, fixture_allowed)
-    {
-        return Err(conflict());
-    }
+    let initial_plan = prepare_registration_plan(&paths, options, retained.as_ref())?;
     if !confirmed {
+        if options.emit_failover_notice && !initial_plan.validated_fallback_strings.is_empty() {
+            eprintln!(
+                "MinePOA failover enabled. Registration requests may contact {} and {}. Use --no-mirror for primary-only operation.",
+                initial_plan.binding.base_url,
+                initial_plan.validated_fallback_strings.join(" and "),
+            );
+        }
         return Ok(
-            json!({"stage":"plan","confirmed":false,"created":false,"credential_saved":false,"risk":RISK,"status":status_inner(config_path)?,"chain":binding.chain,"base_url":binding.base_url,"credential_file":paths.credential,"max_pow_bits":options.max_pow_bits,"max_pow_hashes":options.max_pow_hashes,"pow_seconds":options.pow_seconds,"http_seconds":options.http_seconds,"expected_pow_algo":options.expected_pow_algo,"effects":["one challenge GET and bounded SHA256 search","private durable intent before at most one registration POST per attempt","private complete response capture before parsing","create-only credential and identity metadata; no init or participation"]}),
+            json!({"stage":"plan","confirmed":false,"created":false,"credential_saved":false,"risk":RISK,"status":status_inner(config_path)?,"chain":initial_plan.binding.chain,"base_url":initial_plan.binding.base_url,"trusted_origins":initial_plan.binding.trusted_origins,"fallback_origins":initial_plan.validated_fallback_strings,"credential_file":paths.credential,"max_pow_bits":options.max_pow_bits,"max_pow_hashes":options.max_pow_hashes,"pow_seconds":options.pow_seconds,"http_seconds":options.http_seconds,"expected_pow_algo":options.expected_pow_algo,"effects":["one challenge GET and bounded SHA256 search","private durable intent before at most one registration POST per attempt","private complete response capture before parsing","create-only credential and identity metadata; no init or participation"]}),
         );
     }
     if !parent_exists(&paths)? {
@@ -1353,9 +1490,12 @@ async fn create_inner(
     parent_exists(&paths)?;
     let _guard = admin::lock_config_directory(&paths.config).map_err(|_| io_error())?;
     let saved = last_attempt(&paths)?;
-    if let Some(last) = saved.as_ref() {
-        binding.state_dir = last.intent.binding.state_dir.clone();
-    }
+    let PreparedRegistration {
+        binding,
+        validated_fallback_strings,
+        challenge_urls,
+        register_urls,
+    } = prepare_registration_plan(&paths, options, saved.as_ref())?;
     let next_attempt = if let Some(last) = saved.as_ref() {
         if last.intent.binding != binding {
             return Err(conflict());
@@ -1428,9 +1568,34 @@ async fn create_inner(
         ensure_absent(path)?;
     }
     ensure_no_journal(&binding.state_dir)?;
+    if options.emit_failover_notice && !validated_fallback_strings.is_empty() {
+        eprintln!(
+            "MinePOA failover enabled. Registration requests may contact {} and {}. Use --no-mirror for primary-only operation.",
+            binding.base_url,
+            validated_fallback_strings.join(" and "),
+        );
+    }
     let timeout = Duration::from_secs(options.http_seconds);
-    let client = crate::net::client(crate::net::ClientKind::Registration(timeout))
-        .map_err(|_| io_error())?;
+    let client_kind = match options.connect_timeout_seconds {
+        Some(secs) => crate::net::ClientKind::RegistrationWithConnectTimeout(
+            timeout,
+            Duration::from_secs(secs.clamp(
+                crate::net::origins::MIN_CONNECT_TIMEOUT_SECONDS,
+                crate::net::origins::MAX_CONNECT_TIMEOUT_SECONDS,
+            )),
+        ),
+        None => crate::net::ClientKind::Registration(timeout),
+    };
+    let client = crate::net::client(client_kind).map_err(|_| io_error())?;
+    let read_attempt_timeout = Duration::from_secs(
+        options
+            .read_attempt_seconds
+            .unwrap_or(crate::net::origins::DEFAULT_READ_ATTEMPT_SECONDS)
+            .clamp(
+                crate::net::origins::MIN_READ_ATTEMPT_SECONDS,
+                crate::net::origins::MAX_READ_ATTEMPT_SECONDS,
+            ),
+    );
     let interrupted = || {
         error(
             "registration_interrupted",
@@ -1438,9 +1603,15 @@ async fn create_inner(
             json!({}),
         )
     };
-    let (proof, nonce) = tokio::select! {
+    let (proof, nonce, chosen_origin_idx) = tokio::select! {
         res = async {
-            let challenge = protocol::complete_raw_response(client.get(challenge_url)).await.map_err(|_| error("registration_challenge_unavailable", "Admission challenge unavailable; no registration was sent and no retry was attempted.", json!({})))?;
+            let (challenge, chosen_idx) = fetch_registration_challenge(
+                &client,
+                &challenge_urls,
+                timeout,
+                read_attempt_timeout,
+            )
+            .await?;
             if challenge.status != 200 {
                 return Err(error(
                     "registration_challenge_unavailable",
@@ -1450,7 +1621,7 @@ async fn create_inner(
             }
             let proof = proof(&challenge.bytes, options)?;
             let nonce = mine(&proof, options).await?;
-            Ok((proof, nonce))
+            Ok((proof, nonce, chosen_idx))
         } => res?,
         _ = tokio::signal::ctrl_c() => return Err(interrupted()),
     };
@@ -1466,6 +1637,9 @@ async fn create_inner(
     if let Some(invited_by) = &binding.invited_by {
         payload["invited_by"] = json!(invited_by);
     }
+    // Pin POST /register strictly to the origin that issued the PoW challenge so a
+    // one-shot durable intent is never wasted on cross-origin PoW state divergence.
+    let register_url = register_urls[chosen_origin_idx].clone();
     let request = client.post(register_url).json(&payload);
     let intent = Intent {
         schema: 1,
@@ -1525,6 +1699,108 @@ async fn create_inner(
     promote_pending_capture(&paths, next_attempt)?;
     saved.capture_staged = false;
     summary(&paths, &saved, outcome, true, None)
+}
+
+async fn fetch_registration_challenge(
+    client: &reqwest::Client,
+    urls: &[reqwest::Url],
+    timeout: Duration,
+    read_attempt_timeout: Duration,
+) -> Result<(protocol::RawResponse, usize)> {
+    let unavailable = || {
+        error(
+            "registration_challenge_unavailable",
+            "Admission challenge unavailable; no registration was sent and no retry was attempted.",
+            json!({}),
+        )
+    };
+    let deadline_at = Instant::now() + timeout;
+    for (idx, url) in urls.iter().enumerate() {
+        let remaining = deadline_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(unavailable());
+        }
+        let k = urls.len() - idx;
+        let header_budget = if k > 1 {
+            (remaining / u32::try_from(k).unwrap_or(u32::MAX))
+                .min(read_attempt_timeout)
+                .max(Duration::from_millis(1).min(remaining))
+        } else {
+            remaining
+        };
+        let req = client.get(url.clone()).timeout(remaining);
+        // Apply the per-origin header budget ONLY to `send()` (headers receipt).
+        let send_res = if k > 1 && header_budget < remaining {
+            match tokio::time::timeout(header_budget, req.send()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    continue;
+                }
+            }
+        } else {
+            req.send().await
+        };
+        let response = match send_res {
+            Ok(response) => response,
+            Err(err) => {
+                let failure = protocol::request_failure(&err);
+                let transport_eligible = k > 1
+                    && matches!(
+                        failure,
+                        protocol::ReadFailure::Connect | protocol::ReadFailure::Timeout
+                    );
+                if transport_eligible {
+                    continue;
+                }
+                return Err(unavailable());
+            }
+        };
+        // Headers arrived: capture authoritative status and Retry-After immediately, then
+        // consume the body under the original logical deadline. Body timeout, interruption,
+        // truncation, or oversize is strictly terminal and NEVER advances to another origin.
+        let status = response.status().as_u16();
+        let (header_retry_after, _) =
+            protocol::parse_retry_after_headers_at(response.headers(), SystemTime::now());
+        let terminal_header_error = || {
+            if status != 200 || header_retry_after.is_some() {
+                error(
+                    "registration_challenge_unavailable",
+                    "Admission challenge unavailable; no registration was sent and no retry was attempted.",
+                    json!({
+                        "http_status": status,
+                        "retry_after_seconds": header_retry_after
+                    }),
+                )
+            } else {
+                unavailable()
+            }
+        };
+        let body_remaining = deadline_at.saturating_duration_since(Instant::now());
+        if body_remaining.is_zero() {
+            return Err(terminal_header_error());
+        }
+        let raw =
+            match tokio::time::timeout(body_remaining, protocol::finish_raw_response(response))
+                .await
+            {
+                Ok(Ok(raw)) => raw,
+                Ok(Err(_)) | Err(_) => return Err(terminal_header_error()),
+            };
+        let edge_failover = k > 1
+            && crate::net::is_mirror_failover_status(raw.status)
+            && raw.retry_after_seconds.is_none()
+            && !raw.retry_after_invalid
+            && protocol::is_edge_failover_response_safe(
+                raw.content_type.as_deref(),
+                &raw.bytes,
+                None,
+            );
+        if edge_failover {
+            continue;
+        }
+        return Ok((raw, idx));
+    }
+    Err(unavailable())
 }
 
 #[cfg(test)]

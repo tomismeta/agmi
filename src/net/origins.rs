@@ -1,0 +1,920 @@
+//! Bounded, explicitly authorized origin fallback routing and retry-admission fencing.
+//!
+//! Delivery mirrors remain purely a transport concern: canonical backend identity,
+//! credential authorization, SQLite restrictions, and operation bindings never change
+//! when a request is delivered to an authorized alternate origin.
+use crate::decision::origin_routing as kernel;
+use anyhow::{Result, ensure};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const MAX_FALLBACK_ORIGINS: usize = 3;
+pub const MAX_CANDIDATE_ORIGINS: usize = 1 + MAX_FALLBACK_ORIGINS;
+pub const MAX_ATTEMPTS_CAP: u8 = 5;
+pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 5;
+pub const MIN_CONNECT_TIMEOUT_SECONDS: u64 = 1;
+pub const MAX_CONNECT_TIMEOUT_SECONDS: u64 = 15;
+pub const DEFAULT_READ_ATTEMPT_SECONDS: u64 = 15;
+pub const MIN_READ_ATTEMPT_SECONDS: u64 = 1;
+pub const MAX_READ_ATTEMPT_SECONDS: u64 = 60;
+pub const DEFAULT_STICKY_SECONDS: u64 = 300;
+pub const MAX_STICKY_SECONDS: u64 = 3600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginFailure {
+    Connect,
+    HeaderTimeout,
+    StaleConnection,
+    EdgeUnavailable,
+}
+
+impl OriginFailure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::HeaderTimeout => "header_timeout",
+            Self::StaleConnection => "stale_connection",
+            Self::EdgeUnavailable => "edge_unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginPlan {
+    origins: Vec<Url>,
+    max_attempts: u8,
+    connect_timeout_seconds: u64,
+    read_attempt_seconds: u64,
+    sticky_seconds: u64,
+    configured: bool,
+    effective_revision: String,
+    membership_fingerprint: String,
+}
+
+impl OriginPlan {
+    pub fn primary_only(primary: Url) -> Self {
+        let origins = vec![primary];
+        let membership_fingerprint = compute_membership_fingerprint(&origins);
+        let effective_revision = compute_effective_revision(
+            &origins,
+            2,
+            super::DEFAULT_HOSTED_CONNECT_TIMEOUT_SECONDS,
+            DEFAULT_READ_ATTEMPT_SECONDS,
+            0,
+            false,
+        );
+        Self {
+            origins,
+            max_attempts: 2,
+            connect_timeout_seconds: super::DEFAULT_HOSTED_CONNECT_TIMEOUT_SECONDS,
+            read_attempt_seconds: DEFAULT_READ_ATTEMPT_SECONDS,
+            sticky_seconds: 0,
+            configured: false,
+            effective_revision,
+            membership_fingerprint,
+        }
+    }
+
+    pub fn validated(
+        primary: Url,
+        fallbacks: Vec<Url>,
+        max_attempts: Option<u8>,
+        connect_timeout_seconds: u64,
+        read_attempt_seconds: u64,
+        sticky_seconds: u64,
+        configured: bool,
+    ) -> Result<Self> {
+        ensure!(
+            fallbacks.len() <= MAX_FALLBACK_ORIGINS,
+            "at most {MAX_FALLBACK_ORIGINS} fallback origins are supported"
+        );
+        ensure!(
+            (MIN_CONNECT_TIMEOUT_SECONDS..=MAX_CONNECT_TIMEOUT_SECONDS)
+                .contains(&connect_timeout_seconds),
+            "connect_timeout_seconds must be within {MIN_CONNECT_TIMEOUT_SECONDS}..={MAX_CONNECT_TIMEOUT_SECONDS}"
+        );
+        ensure!(
+            (MIN_READ_ATTEMPT_SECONDS..=MAX_READ_ATTEMPT_SECONDS).contains(&read_attempt_seconds),
+            "read_attempt_seconds must be within {MIN_READ_ATTEMPT_SECONDS}..={MAX_READ_ATTEMPT_SECONDS}"
+        );
+        ensure!(
+            sticky_seconds <= MAX_STICKY_SECONDS,
+            "sticky_seconds must be within 0..={MAX_STICKY_SECONDS}"
+        );
+
+        let primary_is_https = primary.scheme() == "https";
+        let primary_is_loopback_http = primary.scheme() == "http" && super::is_loopback(&primary);
+        ensure!(
+            primary_is_https || primary_is_loopback_http,
+            "primary origin must be HTTPS or loopback HTTP"
+        );
+
+        let mut origins = Vec::with_capacity(1 + fallbacks.len());
+        origins.push(primary);
+        for fb in fallbacks {
+            if primary_is_https {
+                ensure!(
+                    fb.scheme() == "https",
+                    "HTTPS plans cannot downgrade to an HTTP fallback origin"
+                );
+            } else {
+                ensure!(
+                    fb.scheme() == "http" && super::is_loopback(&fb),
+                    "loopback fixture plans accept only loopback HTTP fallback origins"
+                );
+            }
+            let normalized = fb.origin().ascii_serialization();
+            ensure!(
+                !origins
+                    .iter()
+                    .any(|existing| existing.origin().ascii_serialization() == normalized),
+                "fallback origins must be distinct from the primary and each other"
+            );
+            origins.push(fb);
+        }
+
+        let count = u8::try_from(origins.len()).unwrap_or(u8::MAX);
+        let max_allowed = count.saturating_add(1).min(MAX_ATTEMPTS_CAP);
+        let resolved_attempts = max_attempts.unwrap_or(max_allowed);
+        ensure!(
+            kernel::valid_budget_bounds(count, resolved_attempts),
+            "max_attempts must be within {count}..={max_allowed}"
+        );
+
+        let effective_connect = if configured {
+            connect_timeout_seconds
+        } else {
+            super::DEFAULT_HOSTED_CONNECT_TIMEOUT_SECONDS
+        };
+        let effective_sticky = if origins.len() > 1 { sticky_seconds } else { 0 };
+        let membership_fingerprint = compute_membership_fingerprint(&origins);
+        let effective_revision = compute_effective_revision(
+            &origins,
+            resolved_attempts,
+            effective_connect,
+            read_attempt_seconds,
+            effective_sticky,
+            configured,
+        );
+        Ok(Self {
+            origins,
+            max_attempts: resolved_attempts,
+            connect_timeout_seconds: effective_connect,
+            read_attempt_seconds,
+            sticky_seconds: effective_sticky,
+            configured,
+            effective_revision,
+            membership_fingerprint,
+        })
+    }
+
+    /// Intersect an authorized origin plan with the shipped official MinePOA public-report origins.
+    pub fn intersect_official_reports(&self) -> Option<Self> {
+        let primary = self.origins.first()?;
+        let primary_str = primary.origin().ascii_serialization();
+        if !matches!(
+            primary_str.as_str(),
+            super::MINEPOA_PRIMARY_ORIGIN | super::MINEPOA_MIRROR_ORIGIN
+        ) {
+            return None;
+        }
+        let fallbacks: Vec<Url> = self
+            .origins
+            .iter()
+            .skip(1)
+            .filter(|url| {
+                matches!(
+                    url.origin().ascii_serialization().as_str(),
+                    super::MINEPOA_PRIMARY_ORIGIN | super::MINEPOA_MIRROR_ORIGIN
+                )
+            })
+            .cloned()
+            .collect();
+        let count = u8::try_from(1 + fallbacks.len()).unwrap_or(1);
+        let clamped_attempts = self
+            .max_attempts
+            .clamp(count, count.saturating_add(1).min(MAX_ATTEMPTS_CAP));
+        Self::validated(
+            primary.clone(),
+            fallbacks,
+            Some(clamped_attempts),
+            self.connect_timeout_seconds,
+            self.read_attempt_seconds,
+            self.sticky_seconds,
+            self.configured,
+        )
+        .ok()
+    }
+
+    pub fn origins(&self) -> &[Url] {
+        &self.origins
+    }
+
+    pub fn primary(&self) -> &Url {
+        &self.origins[0]
+    }
+
+    pub fn origin_at(&self, index: usize) -> Option<&Url> {
+        self.origins.get(index)
+    }
+
+    pub fn has_fallbacks(&self) -> bool {
+        self.origins.len() > 1
+    }
+
+    pub fn configured(&self) -> bool {
+        self.configured
+    }
+
+    pub fn max_attempts(&self) -> u8 {
+        self.max_attempts
+    }
+
+    pub fn connect_timeout_seconds(&self) -> u64 {
+        self.connect_timeout_seconds
+    }
+
+    pub fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.connect_timeout_seconds)
+    }
+
+    pub fn read_attempt_seconds(&self) -> u64 {
+        self.read_attempt_seconds
+    }
+
+    pub fn read_attempt_timeout(&self) -> Duration {
+        Duration::from_secs(self.read_attempt_seconds)
+    }
+
+    pub fn sticky_seconds(&self) -> u64 {
+        self.sticky_seconds
+    }
+
+    pub fn sticky_duration(&self) -> Duration {
+        Duration::from_secs(self.sticky_seconds)
+    }
+
+    pub fn effective_revision(&self) -> &str {
+        &self.effective_revision
+    }
+
+    pub fn membership_fingerprint(&self) -> &str {
+        &self.membership_fingerprint
+    }
+}
+
+fn compute_membership_fingerprint(origins: &[Url]) -> String {
+    let list: Vec<String> = origins
+        .iter()
+        .map(|url| url.origin().ascii_serialization())
+        .collect();
+    let bytes = serde_json::to_vec(&list).unwrap_or_default();
+    crate::fs_util::sha256_hex(&bytes)
+}
+
+fn compute_effective_revision(
+    origins: &[Url],
+    max_attempts: u8,
+    connect_timeout_seconds: u64,
+    read_attempt_seconds: u64,
+    sticky_seconds: u64,
+    configured: bool,
+) -> String {
+    let list: Vec<String> = origins
+        .iter()
+        .map(|url| url.origin().ascii_serialization())
+        .collect();
+    let payload = json!({
+        "configured": configured,
+        "origins": list,
+        "max_attempts": max_attempts,
+        "connect_timeout_seconds": connect_timeout_seconds,
+        "read_attempt_seconds": read_attempt_seconds,
+        "sticky_seconds": sticky_seconds,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    crate::fs_util::sha256_hex(&bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryFenceToken {
+    generation: u64,
+    eligible: bool,
+}
+
+#[derive(Default)]
+struct FenceState {
+    generation: u64,
+    pending_restrictions: u64,
+}
+
+/// Account-scoped fence spanning router replacements. Any newly observed HTTP restriction
+/// or authority/policy revocation immediately invalidates in-flight secondary origin attempts
+/// across concurrent lanes before the coordinator even finishes draining/persisting state.
+#[derive(Default)]
+pub struct RetryAdmissionFence {
+    state: Mutex<FenceState>,
+}
+
+impl RetryAdmissionFence {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn capture_token(&self) -> RetryFenceToken {
+        match self.state.lock() {
+            Ok(guard) => {
+                let (generation, eligible) =
+                    kernel::fence_capture(guard.generation, guard.pending_restrictions);
+                RetryFenceToken {
+                    generation,
+                    eligible,
+                }
+            }
+            Err(_) => RetryFenceToken {
+                generation: 0,
+                eligible: false,
+            },
+        }
+    }
+
+    /// Call immediately upon receiving restriction headers or body-only restriction floors
+    /// to veto secondary attempts on sibling lanes until durable persistence drains.
+    pub fn note_restriction_received(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            let (next_gen, next_pending) =
+                kernel::fence_note_restriction(guard.generation, guard.pending_restrictions);
+            guard.generation = next_gen;
+            guard.pending_restrictions = next_pending;
+        }
+    }
+
+    /// Call on authority changes, mirror revocations, or fail-closed policy downgrades to
+    /// immediately invalidate every outstanding secondary-attempt token across in-flight tasks.
+    pub fn revoke_authority(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            let (next_gen, next_pending) =
+                kernel::fence_revoke_authority(guard.generation, guard.pending_restrictions);
+            guard.generation = next_gen;
+            guard.pending_restrictions = next_pending;
+        }
+    }
+
+    /// Call once the coordinator has persisted or finalized a previously noted restriction.
+    pub fn acknowledge_restriction_drained(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            let (next_gen, next_pending) =
+                kernel::fence_ack_drain(guard.generation, guard.pending_restrictions);
+            guard.generation = next_gen;
+            guard.pending_restrictions = next_pending;
+        }
+    }
+
+    pub fn secondary_attempt_allowed(&self, token: RetryFenceToken) -> bool {
+        self.state.lock().is_ok_and(|guard| {
+            kernel::fence_allows(
+                token.generation,
+                token.eligible,
+                guard.generation,
+                guard.pending_restrictions,
+            )
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginDeliverySnapshot {
+    pub enabled: bool,
+    pub policy_revision: String,
+    pub configured_origins: usize,
+    pub preferred_index: usize,
+    pub last_switch_at: Option<i64>,
+    pub preference_until: Option<i64>,
+    pub last_switch_reason: Option<String>,
+    pub failover_count: u64,
+}
+
+#[derive(Default)]
+struct RouterState {
+    preferred: usize,
+    sticky_until: Option<Instant>,
+    preference_until_unix: Option<i64>,
+    last_switch_at: Option<i64>,
+    last_switch_reason: Option<OriginFailure>,
+    failover_count: u64,
+    generation: u64,
+    router_epoch: u64,
+    observation_generation: u64,
+    probe_in_flight: bool,
+}
+
+pub struct ProbeClaim {
+    state: Arc<Mutex<RouterState>>,
+    generation: u64,
+    released: bool,
+}
+
+impl ProbeClaim {
+    fn disarm(&mut self) {
+        self.released = true;
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(mut guard) = self.state.lock() {
+            let ks = kernel::StickyState {
+                origin_count: MAX_CANDIDATE_ORIGINS as u8,
+                preferred: u8::try_from(guard.preferred).unwrap_or(0),
+                sticky_active: guard.sticky_until.is_some(),
+                sticky_expired: false,
+                probe_in_flight: guard.probe_in_flight,
+                generation: guard.generation,
+            };
+            guard.probe_in_flight =
+                kernel::release_cancelled_probe(ks, self.generation).probe_in_flight;
+        }
+    }
+}
+
+impl Drop for ProbeClaim {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+pub struct AttemptPlan {
+    candidates: [usize; MAX_CANDIDATE_ORIGINS],
+    budget: kernel::AttemptBudget,
+    generation: u64,
+    is_primary_probe: bool,
+    probe_claim: Option<ProbeClaim>,
+}
+
+impl AttemptPlan {
+    pub fn is_primary_probe(&self) -> bool {
+        self.is_primary_probe
+    }
+
+    pub(crate) fn budget(&self) -> kernel::AttemptBudget {
+        self.budget
+    }
+
+    pub fn take_next_origin(&mut self) -> Option<usize> {
+        let idx = usize::from(self.budget.visited_origins);
+        let next = kernel::take_next_origin(self.budget)?;
+        self.budget = next;
+        Some(self.candidates[idx])
+    }
+
+    pub fn unvisited_distinct(&self) -> usize {
+        usize::from(kernel::unvisited_distinct(self.budget))
+    }
+
+    /// True iff a single stale-pooled-socket recovery attempt is permitted on the
+    /// current origin without consuming budget reserved for remaining distinct origins.
+    pub fn try_claim_stale_socket_retry(&mut self) -> bool {
+        let Some(next) = kernel::claim_stale_socket_retry(self.budget) else {
+            return false;
+        };
+        self.budget = next;
+        true
+    }
+
+    /// Compute the per-attempt header budget for an eligible read:
+    /// - When alternate distinct origins remain (`k > 1`), bound to `min(remaining / k, read_attempt_timeout)`.
+    /// - For the final candidate origin (`k <= 1`), grant the full `remaining` logical deadline.
+    pub fn read_header_budget(
+        &self,
+        remaining: Duration,
+        read_attempt_timeout: Duration,
+    ) -> Duration {
+        let k = self.unvisited_distinct().saturating_add(1);
+        if k <= 1 {
+            return remaining;
+        }
+        let share = remaining / u32::try_from(k).unwrap_or(u32::MAX);
+        let bounded = share.min(read_attempt_timeout);
+        if bounded.is_zero() && !remaining.is_zero() {
+            Duration::from_millis(1).min(remaining)
+        } else {
+            bounded
+        }
+    }
+
+    /// Disarm the RAII probe claim without reacquiring the router mutex.
+    /// Must only be called while the caller already holds `RouterState`'s mutex lock.
+    fn disarm_probe(&mut self) {
+        if let Some(mut claim) = self.probe_claim.take() {
+            claim.disarm();
+        }
+    }
+
+    pub fn release_probe(&mut self) {
+        if let Some(mut claim) = self.probe_claim.take() {
+            claim.release();
+        }
+    }
+}
+
+pub struct OriginRouter {
+    plan: OriginPlan,
+    state: Arc<Mutex<RouterState>>,
+    fence: Arc<RetryAdmissionFence>,
+    router_epoch: u64,
+}
+
+impl OriginRouter {
+    pub fn new(plan: OriginPlan, fence: Arc<RetryAdmissionFence>) -> Self {
+        Self {
+            plan,
+            state: Arc::new(Mutex::new(RouterState::default())),
+            fence,
+            router_epoch: 0,
+        }
+    }
+
+    pub fn plan(&self) -> &OriginPlan {
+        &self.plan
+    }
+
+    pub fn fence(&self) -> &Arc<RetryAdmissionFence> {
+        &self.fence
+    }
+
+    /// Reconfigure the router across a hot reload while ALWAYS retaining the account's
+    /// shared `RetryAdmissionFence`. Preserves sticky preference only when membership
+    /// and order are unchanged and `reset_preference` is false. Authority/membership
+    /// changes revoke outstanding secondary-attempt tokens immediately; same-membership
+    /// tuning changes advance routing generation so obsolete plans cannot reapply old TTLs.
+    pub fn reconfigure(&self, new_plan: OriginPlan, reset_preference: bool) -> Self {
+        let same_membership =
+            self.plan.membership_fingerprint() == new_plan.membership_fingerprint();
+        if !reset_preference && same_membership && new_plan.has_fallbacks() {
+            let policy_changed = self.plan.sticky_seconds() != new_plan.sticky_seconds()
+                || self.plan.max_attempts() != new_plan.max_attempts()
+                || self.plan.read_attempt_seconds() != new_plan.read_attempt_seconds()
+                || self.plan.connect_timeout_seconds() != new_plan.connect_timeout_seconds();
+            let mut next_epoch = self.router_epoch;
+            if let Ok(mut guard) = self.state.lock() {
+                if policy_changed {
+                    guard.router_epoch = guard.router_epoch.saturating_add(1);
+                    guard.generation = guard.generation.saturating_add(1);
+                    guard.probe_in_flight = false;
+                }
+                next_epoch = guard.router_epoch;
+                if new_plan.sticky_seconds() == 0 {
+                    guard.preferred = 0;
+                    guard.sticky_until = None;
+                    guard.preference_until_unix = None;
+                    guard.probe_in_flight = false;
+                } else if let Some(until) = guard.sticky_until {
+                    let max_until = Instant::now() + new_plan.sticky_duration();
+                    if until > max_until {
+                        guard.sticky_until = Some(max_until);
+                        let now_unix = crate::fs_util::now_unix_seconds();
+                        guard.preference_until_unix = Some(now_unix.saturating_add(
+                            i64::try_from(new_plan.sticky_seconds()).unwrap_or(i64::MAX),
+                        ));
+                    }
+                }
+                guard.observation_generation = guard.observation_generation.saturating_add(1);
+            }
+            Self {
+                plan: new_plan,
+                state: Arc::clone(&self.state),
+                fence: Arc::clone(&self.fence),
+                router_epoch: next_epoch,
+            }
+        } else {
+            self.fence.revoke_authority();
+            let mut fresh = RouterState::default();
+            if let Ok(mut prev) = self.state.lock() {
+                prev.router_epoch = prev.router_epoch.saturating_add(1);
+                prev.probe_in_flight = false;
+                fresh.observation_generation = prev.observation_generation.saturating_add(1);
+            }
+            Self {
+                plan: new_plan,
+                state: Arc::new(Mutex::new(fresh)),
+                fence: Arc::clone(&self.fence),
+                router_epoch: 0,
+            }
+        }
+    }
+
+    pub fn begin(&self, allow_probe: bool) -> AttemptPlan {
+        self.begin_at(Instant::now(), allow_probe)
+    }
+
+    pub fn begin_at(&self, now: Instant, allow_probe: bool) -> AttemptPlan {
+        let len = self.plan.origins.len().min(MAX_CANDIDATE_ORIGINS);
+        let mut candidates = [0usize; MAX_CANDIDATE_ORIGINS];
+        for (slot, index) in candidates.iter_mut().take(len).enumerate() {
+            *index = slot;
+        }
+        let origin_count = u8::try_from(len).unwrap_or(1);
+        let fresh_budget = kernel::AttemptBudget {
+            origin_count,
+            max_attempts: self.plan.max_attempts,
+            visited_origins: 0,
+            attempts_used: 0,
+            stale_retry_used: false,
+        };
+        if len <= 1 {
+            return AttemptPlan {
+                candidates,
+                budget: fresh_budget,
+                generation: 0,
+                is_primary_probe: false,
+                probe_claim: None,
+            };
+        }
+
+        let (start_origin, sticky_mirror, generation, is_primary_probe, probe_claim) =
+            match self.state.lock() {
+                Ok(mut guard) if self.router_epoch == guard.router_epoch => {
+                    let preferred = guard.preferred.min(len - 1);
+                    let sticky_active = self.plan.sticky_seconds > 0
+                        && guard.sticky_until.is_some_and(|until| now < until);
+                    let sticky_expired = self.plan.sticky_seconds > 0
+                        && preferred != 0
+                        && guard.sticky_until.is_none_or(|until| now >= until);
+                    let ks = kernel::StickyState {
+                        origin_count,
+                        preferred: u8::try_from(preferred).unwrap_or(0),
+                        sticky_active,
+                        sticky_expired,
+                        probe_in_flight: guard.probe_in_flight,
+                        generation: guard.generation,
+                    };
+                    let begun = kernel::begin_route(ks, allow_probe);
+                    guard.probe_in_flight = begun.state.probe_in_flight;
+                    let claim = begun.claimed_probe.then(|| ProbeClaim {
+                        state: Arc::clone(&self.state),
+                        generation: begun.state.generation,
+                        released: false,
+                    });
+                    (
+                        usize::from(begun.start_origin),
+                        preferred,
+                        begun.state.generation,
+                        begun.claimed_probe,
+                        claim,
+                    )
+                }
+                Ok(_) | Err(_) => (0, 0, 0, false, None),
+            };
+
+        if start_origin != 0 {
+            candidates[0] = start_origin;
+            let mut pos = 1;
+            for index in 0..len {
+                if index != start_origin {
+                    candidates[pos] = index;
+                    pos += 1;
+                }
+            }
+        } else if is_primary_probe && sticky_mirror != 0 {
+            // Probe primary first, then prefer the currently sticky mirror before other alternates.
+            candidates[0] = 0;
+            candidates[1] = sticky_mirror;
+            let mut pos = 2;
+            for index in 1..len {
+                if index != sticky_mirror {
+                    candidates[pos] = index;
+                    pos += 1;
+                }
+            }
+        }
+
+        AttemptPlan {
+            candidates,
+            budget: fresh_budget,
+            generation,
+            is_primary_probe,
+            probe_claim,
+        }
+    }
+
+    pub fn record_success(
+        &self,
+        plan: &mut AttemptPlan,
+        origin_index: usize,
+        failed_over: bool,
+        reason: Option<OriginFailure>,
+    ) {
+        self.record_success_at(
+            Instant::now(),
+            crate::fs_util::now_unix_seconds(),
+            plan,
+            origin_index,
+            failed_over,
+            reason,
+        );
+    }
+
+    pub fn record_success_at(
+        &self,
+        now: Instant,
+        wall_now: i64,
+        plan: &mut AttemptPlan,
+        origin_index: usize,
+        failed_over: bool,
+        reason: Option<OriginFailure>,
+    ) {
+        let was_probe = plan.is_primary_probe;
+        let start_gen = plan.generation;
+        if !self.plan.has_fallbacks() || origin_index >= self.plan.origins.len() {
+            plan.release_probe();
+            return;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            plan.disarm_probe();
+            return;
+        };
+        // Disarm the RAII probe claim atomically under the same mutex lock used to commit.
+        plan.disarm_probe();
+        if self.router_epoch != guard.router_epoch {
+            return;
+        }
+        let origin_count = u8::try_from(self.plan.origins.len()).unwrap_or(1);
+        let prev_gen = guard.generation;
+        let prev_preferred = guard.preferred;
+        let sticky_enabled = self.plan.sticky_seconds > 0;
+        let ks = kernel::StickyState {
+            origin_count,
+            preferred: u8::try_from(guard.preferred).unwrap_or(0),
+            sticky_active: sticky_enabled && guard.sticky_until.is_some_and(|until| now < until),
+            sticky_expired: sticky_enabled
+                && guard.preferred != 0
+                && guard.sticky_until.is_none_or(|until| now >= until),
+            probe_in_flight: guard.probe_in_flight,
+            generation: guard.generation,
+        };
+        let next = kernel::complete_route(
+            ks,
+            start_gen,
+            was_probe,
+            u8::try_from(origin_index).unwrap_or(u8::MAX),
+            failed_over,
+            sticky_enabled,
+        );
+        guard.probe_in_flight = next.probe_in_flight;
+        if next.generation == prev_gen {
+            if failed_over && origin_index != 0 && !sticky_enabled && start_gen == prev_gen {
+                guard.failover_count = guard.failover_count.saturating_add(1);
+                guard.last_switch_at = Some(wall_now);
+                guard.last_switch_reason = reason;
+                guard.observation_generation = guard.observation_generation.saturating_add(1);
+            }
+            return;
+        }
+        guard.preferred = usize::from(next.preferred);
+        guard.generation = next.generation;
+        guard.observation_generation = guard.observation_generation.saturating_add(1);
+        guard.last_switch_at = Some(wall_now);
+        if next.preferred != 0 {
+            if usize::from(next.preferred) != prev_preferred {
+                guard.failover_count = guard.failover_count.saturating_add(1);
+            }
+            if next.sticky_active {
+                guard.sticky_until = Some(now + self.plan.sticky_duration());
+                guard.preference_until_unix =
+                    Some(wall_now.saturating_add(
+                        i64::try_from(self.plan.sticky_seconds).unwrap_or(i64::MAX),
+                    ));
+            } else {
+                guard.sticky_until = None;
+                guard.preference_until_unix = None;
+            }
+            guard.last_switch_reason = reason;
+        } else {
+            guard.sticky_until = None;
+            guard.preference_until_unix = None;
+            if failed_over && origin_index != 0 {
+                guard.failover_count = guard.failover_count.saturating_add(1);
+                guard.last_switch_reason = reason;
+            } else {
+                guard.last_switch_reason = None;
+            }
+        }
+    }
+
+    pub fn record_probe_outage(&self, plan: &mut AttemptPlan, reason: OriginFailure) {
+        self.record_probe_outage_at(
+            Instant::now(),
+            crate::fs_util::now_unix_seconds(),
+            plan,
+            reason,
+        );
+    }
+
+    pub fn record_probe_outage_at(
+        &self,
+        now: Instant,
+        wall_now: i64,
+        plan: &mut AttemptPlan,
+        reason: OriginFailure,
+    ) {
+        if !plan.is_primary_probe {
+            return;
+        }
+        let start_gen = plan.generation;
+        let Ok(mut guard) = self.state.lock() else {
+            plan.disarm_probe();
+            return;
+        };
+        plan.disarm_probe();
+        if self.router_epoch != guard.router_epoch {
+            return;
+        }
+        if start_gen < guard.generation || guard.preferred == 0 {
+            if start_gen == guard.generation {
+                guard.probe_in_flight = false;
+            }
+            return;
+        }
+        if self.plan.sticky_seconds > 0 {
+            guard.sticky_until = Some(now + self.plan.sticky_duration());
+            guard.preference_until_unix = Some(
+                wall_now
+                    .saturating_add(i64::try_from(self.plan.sticky_seconds).unwrap_or(i64::MAX)),
+            );
+        }
+        guard.last_switch_reason = Some(reason);
+        guard.probe_in_flight = false;
+        guard.generation = guard.generation.saturating_add(1);
+        guard.observation_generation = guard.observation_generation.saturating_add(1);
+    }
+
+    pub fn delivery_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|guard| guard.observation_generation)
+            .unwrap_or(0)
+    }
+
+    pub fn delivery_snapshot(&self) -> OriginDeliverySnapshot {
+        let enabled = self.plan.has_fallbacks();
+        let configured_origins = self.plan.origins.len();
+        let policy_revision = self.plan.effective_revision.clone();
+        match self.state.lock() {
+            Ok(guard) => OriginDeliverySnapshot {
+                enabled,
+                policy_revision,
+                configured_origins,
+                preferred_index: if enabled { guard.preferred } else { 0 },
+                last_switch_at: guard.last_switch_at,
+                preference_until: guard.preference_until_unix,
+                last_switch_reason: guard.last_switch_reason.map(|r| r.as_str().to_owned()),
+                failover_count: guard.failover_count,
+            },
+            Err(_) => OriginDeliverySnapshot {
+                enabled,
+                policy_revision,
+                configured_origins,
+                preferred_index: 0,
+                last_switch_at: None,
+                preference_until: None,
+                last_switch_reason: None,
+                failover_count: 0,
+            },
+        }
+    }
+}
+
+/// Conservative pre-send connector failure check for effectful mutations
+/// (`Answer` POST, `Grade` POST, `Mine` GET). Intentionally excludes timeouts,
+/// body/decode/redirect/builder errors so any potentially transmitted request stays terminal.
+pub(crate) fn is_effect_preconnect_failure(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        && !error.is_timeout()
+        && !error.is_builder()
+        && !error.is_redirect()
+        && !error.is_body()
+        && !error.is_decode()
+}
+
+/// Read-only transport failure classifier prior to receiving HTTP response headers.
+pub(crate) fn classify_read_transport_failure(error: &reqwest::Error) -> Option<OriginFailure> {
+    if error.is_builder() || error.is_redirect() || error.is_body() || error.is_decode() {
+        return None;
+    }
+    if error.is_connect() {
+        Some(OriginFailure::Connect)
+    } else if error.is_timeout() {
+        Some(OriginFailure::HeaderTimeout)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "origins_tests.rs"]
+mod tests;

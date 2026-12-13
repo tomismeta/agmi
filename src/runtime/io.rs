@@ -47,10 +47,13 @@ impl ReadFlight {
         self.task.abort();
         let _ = tokio::time::timeout_at(deadline, &mut self.task).await;
     }
-    pub(in crate::runtime) fn take_header_restrictions(
+    pub(in crate::runtime) fn take_header_restrictions_evidence(
         &self,
     ) -> Vec<crate::protocol::RestrictionEvidence> {
-        self.header_restrictions.take()
+        self.header_restrictions.take_evidence()
+    }
+    pub(in crate::runtime) fn acknowledge_header_fence(&self) {
+        self.header_restrictions.acknowledge_fence();
     }
     #[cfg(test)]
     pub(in crate::runtime) async fn wait_header_restrictions(&self) {
@@ -182,22 +185,24 @@ impl Recovery {
         runtime: &mut HostContext,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
+        let mut first_error: Option<anyhow::Error> = None;
         for read in &mut self.reads {
             read.flight.abort(deadline).await;
         }
-        self.collect(runtime)?;
-        for read in self.reads.drain(..) {
-            let restrictions = read.flight.take_header_restrictions();
-            if !restrictions.is_empty() {
-                runtime.store.ingest_restrictions(&restrictions)?;
-            }
-            runtime.store.cancel_reconciliation_read(
-                &read.flight.key,
-                read.flight.authority_epoch,
-                read.flight.sequence,
-            )?;
+        if let Err(error) = self.collect(runtime) {
+            first_error = Some(error);
         }
-        Ok(())
+        for read in self.reads.drain(..) {
+            if let Err(error) = runtime.cancel_read_flight(&read.flight)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -319,21 +324,32 @@ impl HostContext {
             Some(self.admission_stamp(kind)?)
         };
         self.heartbeat()?;
+        // F3: Capture retry-admission token synchronously after the SQLite admission check
+        // and BEFORE handing off to the spawned async task.
+        let fence_token = protocol.capture_fence_token();
         let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
         let header_slot = header_restrictions.clone();
         let task = tokio::spawn(async move {
             let result = if let Some(offset) = offset {
                 protocol
-                    .assignment_page_with_header_slot(offset, 100, deadline, meta, header_slot)
+                    .assignment_page_with_header_slot_and_token(
+                        offset,
+                        100,
+                        deadline,
+                        meta,
+                        header_slot,
+                        fence_token,
+                    )
                     .await
             } else {
                 protocol
-                    .get_with_header_slot(
+                    .get_with_header_slot_and_token(
                         endpoint,
                         resource.as_deref(),
                         deadline,
                         meta,
                         header_slot,
+                        fence_token,
                     )
                     .await
             };
@@ -356,6 +372,44 @@ impl HostContext {
         })
     }
 
+    /// Drain any retained header restriction evidence from an aborted/cancelled read flight,
+    /// persist it to the store (releasing the `RetryAdmissionFence` pending counter), and
+    /// cancel the matching ordinary or reconciliation flight.
+    pub(in crate::runtime) fn cancel_read_flight(&mut self, flight: &ReadFlight) -> Result<()> {
+        let restrictions = flight.take_header_restrictions_evidence();
+        let ingest_result = if !restrictions.is_empty() {
+            self.store.ingest_restrictions(&restrictions)
+        } else {
+            Ok(())
+        };
+        flight.acknowledge_header_fence();
+        let cancel_result = if matches!(flight.key, ReadKey::Operation { .. }) {
+            self.store
+                .cancel_reconciliation_read(&flight.key, flight.authority_epoch, flight.sequence)
+                .map(|_| ())
+        } else {
+            self.store.cancel_read(&flight.key)
+        };
+        ingest_result?;
+        cancel_result
+    }
+
+    /// Abort an in-flight read up to `deadline`, finalizing any response that completed
+    /// before cancellation or otherwise draining header restrictions and cancelling the flight.
+    pub(in crate::runtime) async fn abort_and_finalize_read(
+        &mut self,
+        flight: &mut ReadFlight,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        flight.abort(deadline).await;
+        if let Some(result) = flight.take() {
+            let _ = self.finish_read(flight, result)?;
+            Ok(())
+        } else {
+            self.cancel_read_flight(flight)
+        }
+    }
+
     pub(in crate::runtime) fn finish_read(
         &mut self,
         flight: &ReadFlight,
@@ -367,6 +421,8 @@ impl HostContext {
                 let restrictions = hosted.restrictions();
                 if !reconciliation {
                     self.store.ingest_restrictions(&restrictions)?;
+                    let _ = flight.take_header_restrictions_evidence();
+                    flight.acknowledge_header_fence();
                     if !self.observation_current(flight)? {
                         self.store.cancel_read(&flight.key)?;
                         return Ok(None);
@@ -460,7 +516,7 @@ impl HostContext {
                     } else {
                         false
                     };
-                    if !self.store.finish_reconciliation_read(
+                    let finished = self.store.finish_reconciliation_read(
                         &flight.key,
                         (flight.authority_epoch, flight.sequence),
                         ReconciliationReadCompletion {
@@ -470,7 +526,10 @@ impl HostContext {
                             usable,
                         },
                         &restrictions,
-                    )? {
+                    )?;
+                    let _ = flight.take_header_restrictions_evidence();
+                    flight.acknowledge_header_fence();
+                    if !finished {
                         return Ok(None);
                     }
                 } else {
@@ -498,10 +557,11 @@ impl HostContext {
                 Ok(Some(hosted.response))
             }
             Err(error) => {
-                let header_evidence = flight.take_header_restrictions();
+                let header_evidence = flight.take_header_restrictions_evidence();
                 if !header_evidence.is_empty() {
                     self.store.ingest_restrictions(&header_evidence)?;
                 }
+                flight.acknowledge_header_fence();
                 if !matches!(flight.key, ReadKey::Operation { .. })
                     && !self.observation_current(flight)?
                 {

@@ -385,6 +385,7 @@ struct VerificationEvidence {
     reason: &'static str,
     retry_minimum: Option<(u64, RestrictionBasis)>,
     transient: bool,
+    header_retry_after_invalid: bool,
 }
 
 impl std::fmt::Display for VerificationEvidence {
@@ -450,16 +451,19 @@ async fn verify_once(protocol: &Protocol, config: &Config) -> Result<String> {
                     reason: transport_failure(&error).as_str(),
                     retry_minimum: None,
                     transient: true,
+                    header_retry_after_invalid: false,
                 },
             )
         })?;
     let retry_minimum = hosted.authenticated_retry_minimum();
+    let header_retry_after_invalid = hosted.header_retry_after_invalid;
     let response = &hosted.response;
     let evidence = |reason, transient| VerificationEvidence {
         http_status: Some(response.status),
         reason,
         retry_minimum,
         transient,
+        header_retry_after_invalid,
     };
     let (code, message, facts) = match response.status {
         401 => (
@@ -520,8 +524,13 @@ async fn verify_once(protocol: &Protocol, config: &Config) -> Result<String> {
     Err(verification_error(code, message, facts))
 }
 
-async fn verify(config: &Config, bytes: &[u8], interactive: bool) -> Result<String> {
-    let protocol = Protocol::with_credential(config, bytes).map_err(|error| {
+async fn verify(
+    config: &Config,
+    bytes: &[u8],
+    origin_plan: crate::net::origins::OriginPlan,
+    interactive: bool,
+) -> Result<String> {
+    let protocol = Protocol::with_credential_and_plan(config, bytes, origin_plan).map_err(|error| {
         if error.downcast_ref::<crate::protocol::CredentialFormatError>().is_some() {
             LifecycleError {
                 code: "credential_format_invalid",
@@ -545,6 +554,7 @@ async fn verify(config: &Config, bytes: &[u8], interactive: bool) -> Result<Stri
         && interactive
         && let Some(facts) = error.downcast_ref::<VerificationEvidence>()
         && facts.transient
+        && !facts.header_retry_after_invalid
     {
         // Keep the key in this process only. Never shorten either the server
         // minimum or the local bare-429 cooldown to fit the interactive budget.
@@ -589,6 +599,7 @@ pub struct InitOptions<'a> {
     pub key_stdin: bool,
     pub state_dir: Option<&'a Path>,
     pub dry_run: bool,
+    pub no_mirror: bool,
 }
 
 pub async fn init(path: &Path, options: InitOptions<'_>) -> Result<Value> {
@@ -604,13 +615,60 @@ pub async fn init_with_guard(
         "initialization_failed", "Initialization did not complete. Private files may already exist; inspect configuration before retrying."))
 }
 
+fn inspect_existing_companion(
+    companion_path: &Path,
+    expected_policy: Option<&crate::config::OriginFallbackPolicy>,
+    expected_bytes: Option<&[u8]>,
+) -> Result<bool> {
+    match fs::symlink_metadata(companion_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => {
+            return Err(LifecycleError {
+                code: "initialization_failed",
+                message: "Cannot inspect existing origin fallback companion; initialization never overwrites it.",
+            }
+            .into());
+        }
+        Ok(_) => {}
+    }
+    let Some(expected) = expected_bytes else {
+        return Err(LifecycleError {
+            code: "initialization_failed",
+            message: "An existing origin fallback companion conflicts with primary-only initialization; inspect or remove it before retrying.",
+        }
+        .into());
+    };
+    let existing = admin::read_optional(companion_path, false)?.ok_or(LifecycleError {
+        code: "initialization_failed",
+        message: "Origin fallback companion changed during initialization; inspect configuration before retrying.",
+    })?;
+    let matches = existing.as_slice() == expected
+        || expected_policy.is_some_and(|policy| {
+            crate::config::OriginFallbackPolicy::parse_bytes(&existing)
+                .ok()
+                .as_ref()
+                == Some(policy)
+        });
+    if !matches {
+        return Err(LifecycleError {
+            code: "initialization_failed",
+            message: "An existing origin fallback companion differs from the requested policy; initialization never overwrites it.",
+        }
+        .into());
+    }
+    Ok(true)
+}
+
 async fn init_inner(
     path: &Path,
     options: InitOptions<'_>,
     mut guard: Option<&mut ManagedMutationGuard>,
 ) -> Result<Value> {
     let path = absolute(path)?;
-    if crate::fs_util::is_reserved_system_namespace(&path) {
+    let companion_path = crate::fs_util::origins_companion_path(&path);
+    if crate::fs_util::is_reserved_system_namespace(&path)
+        || crate::fs_util::is_reserved_system_namespace(&companion_path)
+    {
         return Err(LifecycleError {
             code: "initialization_invalid",
             message: "Configuration cannot target reserved account-lock or managed release namespaces.",
@@ -626,7 +684,7 @@ async fn init_inner(
     let parent = path.parent().context("configuration parent missing")?;
     let mut config = Config {
         network: options.network,
-        ..Config::for_onboarding()
+        ..Config::for_onboarding_with_mirror(!options.no_mirror)
     };
     config.network.address = options.account.unwrap_or_default().into();
     config.network.credential_file = match options.credential_file {
@@ -671,14 +729,20 @@ async fn init_inner(
     config.capabilities.judge.model.core_guidance_file = Some(guidance[2].0.clone());
     config.capabilities.judge.model.guidance_file = Some(guidance[3].0.clone());
     let norm_path = crate::fs_util::canonicalize_existing_prefix(&path);
+    let norm_companion = crate::fs_util::canonicalize_existing_prefix(&companion_path);
     let norm_cred = crate::fs_util::canonicalize_existing_prefix(&config.network.credential_file);
     let norm_state = crate::fs_util::canonicalize_existing_prefix(&config.state_dir);
     ensure!(
         norm_cred != norm_path
+            && norm_cred != norm_companion
+            && norm_companion != norm_path
             && !norm_cred.starts_with(&norm_state)
+            && !norm_companion.starts_with(&norm_state)
             && guidance.iter().all(|(target, _)| {
                 let norm_target = crate::fs_util::canonicalize_existing_prefix(target);
-                norm_target != norm_cred && !norm_target.starts_with(&norm_state)
+                norm_target != norm_cred
+                    && norm_target != norm_companion
+                    && !norm_target.starts_with(&norm_state)
             }),
         "configuration, guidance and credentials must be outside durable state and use distinct files"
     );
@@ -704,12 +768,54 @@ async fn init_inner(
         code: "initialization_invalid",
         message: "Initialization inputs are invalid; no identity verification was requested and no onboarding files were written.",
     })?;
+    let companion_policy = if !options.no_mirror
+        && config.network.is_shipped_minepoa()
+        && config
+            .network
+            .trusts_origin(crate::net::MINEPOA_MIRROR_ORIGIN)
+    {
+        Some(crate::config::OriginFallbackPolicy::minepoa_default())
+    } else {
+        None
+    };
+    let companion_bytes = companion_policy
+        .as_ref()
+        .map(|policy| toml::to_string_pretty(policy).map(String::into_bytes))
+        .transpose()?;
+    let origin_policy = crate::config::LoadedOriginPolicy::from_optional_bytes(
+        &config,
+        &path,
+        companion_bytes.as_deref(),
+    )
+    .context(LifecycleError {
+        code: "initialization_invalid",
+        message: "Initialization inputs are invalid; no identity verification was requested and no onboarding files were written.",
+    })?;
+    crate::config::ensure_companion_target_safe(&config, &path, &companion_path)?;
+    let _ = inspect_existing_companion(
+        &companion_path,
+        companion_policy.as_ref(),
+        companion_bytes.as_deref(),
+    )?;
     ensure!(
         config.network.address.is_empty() || !admin_identity_initialized(&config)?,
         "existing account state requires its existing configuration; onboarding never replaces identity/history"
     );
     let bytes = credential_input(options.credential_file, options.key_stdin)?;
-    let verified_address = verify(&config, &bytes.0, interactive).await?;
+    if origin_policy.plan.has_fallbacks() {
+        let origins: Vec<String> = origin_policy
+            .plan
+            .origins()
+            .iter()
+            .map(|url| url.origin().ascii_serialization())
+            .collect();
+        eprintln!(
+            "MinePOA failover enabled. Your hosted credential may be sent to {}. Use --no-mirror for primary-only operation.",
+            origins.join(" and ")
+        );
+    }
+    let verified_address =
+        verify(&config, &bytes.0, origin_policy.plan.clone(), interactive).await?;
     config.network.address = verified_address;
     // Check the discovered account's writer marker before offering to save.
     if options.account.is_none() {
@@ -826,8 +932,17 @@ async fn init_inner(
             }
             anyhow::bail!("missing directory guard for onboarding publication")
         };
+        crate::config::ensure_companion_target_safe(&config, &path, &companion_path)?;
+        let existing_companion = inspect_existing_companion(
+            &companion_path,
+            companion_policy.as_ref(),
+            companion_bytes.as_deref(),
+        )?;
         let config_toml = toml::to_string_pretty(&config)?;
         _directory.check_not_reserved(&path)?;
+        if companion_bytes.is_some() && !existing_companion {
+            _directory.check_not_reserved(&companion_path)?;
+        }
         if options.credential_file.is_none() && existing_credential.is_none() {
             _credential_directory
                 .as_ref()
@@ -845,12 +960,20 @@ async fn init_inner(
         if options.credential_file.is_none() && existing_credential.is_none() {
             persist_locked(&config.network.credential_file, &bytes.0)?;
         }
+        if let Some(companion) = companion_bytes.as_deref()
+            && !existing_companion
+        {
+            _directory.persist_file(&companion_path, companion)?;
+        }
         _directory.persist_file(&path, config_toml.as_bytes())?;
     }
     Ok(
         json!({"path":path,"dry_run":options.dry_run,"identity_verified":true,"account":config.network.address,"paused":true,
         "journal_initialized":false,"credential_referenced":options.credential_file.is_some(),
-        "ready_for_participation":false,"capabilities":config.capabilities,"service_state":"not_inspected",
+        "ready_for_participation":false,"capabilities":config.capabilities,
+        "trusted_origins":config.network.trusted_origins,
+        "origin_policy":origin_policy.read_summary_json(true),
+        "service_state":"not_inspected",
         "note":"No account was registered. Configuration alone does not initialize the journal, configure native model authentication, start a controller or authorize participation."}),
     )
 }
@@ -902,10 +1025,13 @@ async fn rotate_inner(
         );
         let config_target =
             fs::canonicalize(path).context("cannot resolve configuration target")?;
+        let companion_path = crate::fs_util::origins_companion_path(path);
         let state =
             fs::canonicalize(&config.state_dir).context("cannot resolve state directory")?;
         ensure!(
-            target != config_target && !target.starts_with(state),
+            target != config_target
+                && fs::canonicalize(&companion_path).ok().as_ref() != Some(&target)
+                && !target.starts_with(state),
             "credential target overlaps configuration or durable state"
         );
         for model in [
@@ -972,20 +1098,22 @@ async fn rotate_inner(
         Ok(config)
     };
     // Phase 1: fast-fail preconditions under locks, then release ALL locks before network I/O.
-    let (config, initial_target, old) = {
+    let (config, initial_origin_policy, initial_target, old) = {
         let _directory = admin::lock_config_directory(path)?;
         let config = load_rotation_config(path)?;
+        let initial_origin_policy = config.load_origin_policy(path)?;
         let _credential_directory = _directory.additional(&config.network.credential_file)?;
         let _admission = AccountLock::rotation_admission(&config)?;
         let _writer = acquire_stopped(&config)?;
         let (target, old) = check_rotation_preconditions(&config, path)?;
-        (config, target, old)
+        (config, initial_origin_policy, target, old)
     };
     // Phase 2: perform remote identity verification without holding any filesystem or account locks.
-    verify(&config, bytes, false).await?;
+    verify(&config, bytes, initial_origin_policy.plan.clone(), false).await?;
     // Phase 3: re-acquire exclusive locks, re-verify preconditions and unchanged identity/routing/credential, and persist.
     let _directory = admin::lock_config_directory(path)?;
     let rechecked_config = load_rotation_config(path)?;
+    let rechecked_origin_policy = rechecked_config.load_origin_policy(path)?;
     let _credential_directory = _directory.additional(&rechecked_config.network.credential_file)?;
     let _admission = AccountLock::rotation_admission(&rechecked_config)?;
     let _writer = acquire_stopped(&rechecked_config)?;
@@ -996,6 +1124,8 @@ async fn rotate_inner(
             && rechecked_config.network.base_url == config.network.base_url
             && rechecked_config.network.api == config.network.api
             && rechecked_config.network.trusted_origins == config.network.trusted_origins
+            && rechecked_origin_policy.effective_revision
+                == initial_origin_policy.effective_revision
             && rechecked_config.state_dir == config.state_dir
             && target == initial_target
             && current_old.0.as_slice() == old.0.as_slice(),
@@ -1757,6 +1887,7 @@ mod repair_tests {
                     key_stdin: false,
                     state_dir: Some(&config.state_dir),
                     dry_run: false,
+                    no_mirror: false,
                 },
                 Some(&mut guard),
             )
@@ -1830,5 +1961,143 @@ mod repair_tests {
         let lane_after =
             crate::store::lane_control_status(&config, crate::capability::LaneId::Judge).unwrap();
         assert_eq!(lane_before["desired"], lane_after["desired"]);
+    }
+
+    #[tokio::test]
+    async fn init_refuses_orphaned_companion_under_no_mirror_and_resumes_matching_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let companion = crate::fs_util::origins_companion_path(&cfg_path);
+        let state_dir = dir.path().join("state");
+        let cred = dir.path().join("credential");
+        fs::write(&cred, "pk_fixture_secret_key").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cred, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let address = format!("poa1{}", "1".repeat(32));
+
+        let default_policy = crate::config::OriginFallbackPolicy::minepoa_default();
+        let default_bytes = toml::to_string_pretty(&default_policy)
+            .unwrap()
+            .into_bytes();
+
+        // Simulate interrupted default initialization: companion published, config.toml absent.
+        fs::write(&companion, &default_bytes).unwrap();
+
+        // Retrying init with --no-mirror MUST fail cleanly in both dry-run and real mode,
+        // including when a dual-trust network profile is supplied, without modifying files.
+        for (dry_run, network) in [
+            (true, Config::for_onboarding_with_mirror(false).network),
+            (false, Config::for_onboarding_with_mirror(false).network),
+            (true, Config::for_onboarding().network),
+            (false, Config::for_onboarding().network),
+        ] {
+            let err = init(
+                &cfg_path,
+                InitOptions {
+                    account: Some(&address),
+                    network,
+                    credential_file: Some(&cred),
+                    key_stdin: false,
+                    state_dir: Some(&state_dir),
+                    dry_run,
+                    no_mirror: true,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<LifecycleError>().unwrap().code,
+                "initialization_failed"
+            );
+            assert_eq!(fs::read(&companion).unwrap(), default_bytes);
+            assert!(!cfg_path.exists());
+        }
+
+        // Direct companion-inspection contract:
+        // - Exact matching companion is cleanly resumable.
+        assert!(
+            inspect_existing_companion(&companion, Some(&default_policy), Some(&default_bytes))
+                .unwrap()
+        );
+        // - Equivalent canonical companion TOML is also cleanly resumable.
+        let commented = format!(
+            "# interrupted init\n{}",
+            String::from_utf8_lossy(&default_bytes)
+        );
+        fs::write(&companion, commented.as_bytes()).unwrap();
+        assert!(
+            inspect_existing_companion(&companion, Some(&default_policy), Some(&default_bytes))
+                .unwrap()
+        );
+        // - Absent companion returns Ok(false) in both modes.
+        fs::remove_file(&companion).unwrap();
+        assert!(!inspect_existing_companion(&companion, None, None).unwrap());
+        assert!(
+            !inspect_existing_companion(&companion, Some(&default_policy), Some(&default_bytes))
+                .unwrap()
+        );
+        // - Different companion contents are rejected cleanly (and init fails preflight).
+        let mismatched = b"base_url = \"https://minepoa.com\"\nchain = \"poa-mainnet-1\"\nfallback_origins = []\n";
+        fs::write(&companion, mismatched).unwrap();
+        assert!(
+            inspect_existing_companion(&companion, Some(&default_policy), Some(&default_bytes))
+                .is_err()
+        );
+        let mismatch_err = init(
+            &cfg_path,
+            InitOptions {
+                account: Some(&address),
+                network: Config::for_onboarding().network,
+                credential_file: Some(&cred),
+                key_stdin: false,
+                state_dir: Some(&state_dir),
+                dry_run: true,
+                no_mirror: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            mismatch_err.downcast_ref::<LifecycleError>().unwrap().code,
+            "initialization_failed"
+        );
+        assert_eq!(fs::read(&companion).unwrap(), mismatched);
+        assert!(!cfg_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Hardlinked companion is refused as unsafe.
+            fs::write(&companion, &default_bytes).unwrap();
+            let hard = dir.path().join("hard-companion.toml");
+            fs::hard_link(&companion, &hard).unwrap();
+            assert!(
+                inspect_existing_companion(
+                    &companion,
+                    Some(&default_policy),
+                    Some(&default_bytes),
+                )
+                .is_err()
+            );
+            fs::remove_file(&hard).unwrap();
+            fs::remove_file(&companion).unwrap();
+
+            // Symlinked companion is refused in both mirror and --no-mirror modes.
+            let target = dir.path().join("target.toml");
+            fs::write(&target, &default_bytes).unwrap();
+            symlink(&target, &companion).unwrap();
+            assert!(inspect_existing_companion(&companion, None, None).is_err());
+            assert!(
+                inspect_existing_companion(
+                    &companion,
+                    Some(&default_policy),
+                    Some(&default_bytes),
+                )
+                .is_err()
+            );
+        }
     }
 }

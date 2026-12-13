@@ -100,12 +100,67 @@ fn json_fits_compact_budget(value: &Value) -> bool {
     serde_json::to_writer(&mut count, value).is_ok() && count.0 <= COMPACT_DIAGNOSTIC_BUDGET
 }
 
+fn compact_origin_policy_summary(policy: &Value) -> Option<Value> {
+    let obj = policy.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let mut summary = serde_json::Map::new();
+    for key in [
+        "status",
+        "reason",
+        "field",
+        "file_revision",
+        "effective_revision",
+        "runtime_policy_revision",
+        "note",
+    ] {
+        if let Some(text) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= 240)
+        {
+            summary.insert(key.to_owned(), json!(text));
+        }
+    }
+    for key in [
+        "configured",
+        "enabled",
+        "actionable_error",
+        "runtime_matches_configured",
+        "multi_origin_trust_without_companion",
+        "shipped_minepoa",
+    ] {
+        if let Some(flag) = obj.get(key).and_then(Value::as_bool) {
+            summary.insert(key.to_owned(), json!(flag));
+        }
+    }
+    for key in [
+        "fallback_count",
+        "max_attempts",
+        "connect_timeout_seconds",
+        "read_attempt_seconds",
+        "sticky_seconds",
+    ] {
+        if let Some(num) = obj.get(key).and_then(Value::as_u64) {
+            summary.insert(key.to_owned(), json!(num));
+        }
+    }
+    (!summary.is_empty()).then_some(Value::Object(summary))
+}
+
 /// Compact ordinary diagnostics while preserving a bounded `release_advisory`
-/// summary (including refusal `reason`, e.g. `update_signature_missing`) when
-/// extended-details compaction clears the object and budget remains.
+/// summary (including refusal `reason`, e.g. `update_signature_missing`) and
+/// bounded `origin_delivery` / `origin_policy` summaries when budget remains.
 pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
     let saved_full = compact_release_advisory_summary(&report["release_advisory"], false);
     let saved_min = compact_release_advisory_summary(&report["release_advisory"], true);
+    let saved_delivery = report
+        .get("origin_delivery")
+        .and_then(health::sanitize_origin_delivery);
+    let saved_origin_policy = report
+        .get("origin_policy")
+        .and_then(compact_origin_policy_summary);
     health::compact_diagnostics(report);
     if report["release_advisory"]
         .as_object()
@@ -114,10 +169,26 @@ pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
         for candidate in [saved_full, saved_min].into_iter().flatten() {
             report["release_advisory"] = candidate;
             if json_fits_compact_budget(report) {
-                return;
+                break;
             }
+            report["release_advisory"] = json!({});
         }
-        report["release_advisory"] = json!({});
+    }
+    if let Some(delivery) = saved_delivery {
+        report["origin_delivery"] = delivery;
+        if !json_fits_compact_budget(report)
+            && let Some(obj) = report.as_object_mut()
+        {
+            obj.remove("origin_delivery");
+        }
+    }
+    if let Some(policy) = saved_origin_policy {
+        report["origin_policy"] = policy;
+        if !json_fits_compact_budget(report)
+            && let Some(obj) = report.as_object_mut()
+        {
+            obj.remove("origin_policy");
+        }
     }
 }
 
@@ -289,6 +360,177 @@ fn unknown_report(reason: &str) -> Value {
         "work":health::unknown_work(reason),"intervention":health::unknown_intervention(reason)})
 }
 
+fn push_unique_str(target: &mut Value, code: &str) {
+    if let Some(list) = target.as_array_mut()
+        && !list.iter().any(|item| item == code)
+    {
+        list.push(json!(code));
+    }
+}
+
+/// Purely local origin-fallback policy inspection (zero network calls, zero raw URLs).
+/// Disabled mirror or active alternate preference never fails doctor; only an invalid
+/// or mismatched companion produces an actionable error finding.
+fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
+    let runtime_policy_revision = health::extract_origin_delivery(report)
+        .and_then(|d| d["policy_revision"].as_str().map(str::to_owned));
+    let shipped_minepoa = config.network.is_shipped_minepoa();
+    match config.load_origin_policy(path) {
+        Err(err) => {
+            let diag_json = err
+                .downcast_ref::<crate::config::ConfigDiagnostic>()
+                .and_then(|diag| serde_json::to_value(diag).ok());
+            let reason = diag_json
+                .as_ref()
+                .and_then(|v| v["reason"].as_str())
+                .unwrap_or("origin_policy_invalid")
+                .to_owned();
+            let field = diag_json
+                .as_ref()
+                .and_then(|v| v["field"].as_str())
+                .map(str::to_owned);
+            report["origin_policy"] = json!({
+                "status": "invalid",
+                "configured": true,
+                "enabled": false,
+                "reason": reason,
+                "field": field,
+                "actionable_error": true,
+                "shipped_minepoa": shipped_minepoa,
+                "note": "Companion .origins.toml is invalid or does not match config.toml; inspect `agmi config check` and repair or remove it with `agmi config apply --origins`.",
+            });
+            push_unique_str(&mut report["issues"], "origin_policy_invalid");
+            push_unique_str(
+                &mut report["operational"]["issues"],
+                "origin_policy_invalid",
+            );
+            report["healthy"] = json!(false);
+            report["attention_required"] = json!(true);
+            if report["operational"]["status"] == "clear" {
+                report["operational"]["status"] = json!("degraded");
+                report["operational_now"] = json!("degraded");
+                report["severity"] = json!("degraded");
+            }
+            if report["intervention"]["unattended"] == true {
+                report["intervention"]["unattended"] = json!(false);
+                report["intervention"]["status"] = json!("operator_required");
+                report["intervention"]["reason"] = json!("origin_policy_invalid");
+                report["intervention"]["next_action"] = json!("repair_config");
+                report["operator_action_required"] = json!(true);
+            }
+            let fix_step = json!({
+                "kind": "instruction",
+                "disposition": "inspect",
+                "authorization_required": false,
+                "message": "Repair or remove the invalid .origins.toml companion with `agmi config apply --origins --expected-revision <file_revision> --expected-origins-revision <origins_file_revision>`."
+            });
+            if let Some(actions) = report["next_actions"].as_array_mut() {
+                if !actions.contains(&fix_step) {
+                    actions.push(fix_step);
+                }
+            } else {
+                report["next_actions"] = json!([fix_step]);
+            }
+        }
+        Ok(loaded) => {
+            let runtime_matches = runtime_policy_revision
+                .as_deref()
+                .map(|rt| rt == loaded.effective_revision);
+            let runtime_mismatch = runtime_matches == Some(false);
+            if loaded.multi_origin_trust_without_companion {
+                push_unique_str(
+                    &mut report["warnings"],
+                    "multi_origin_trust_without_companion",
+                );
+                report["attention_required"] = json!(true);
+                if report["severity"] == "clear" {
+                    report["severity"] = json!("warning");
+                }
+                report["origin_policy"] = json!({
+                    "status": "warning",
+                    "reason": "multi_origin_trust_without_companion",
+                    "configured": false,
+                    "enabled": false,
+                    "fallback_count": 0,
+                    "file_revision": loaded.file_revision,
+                    "effective_revision": loaded.effective_revision,
+                    "runtime_policy_revision": runtime_policy_revision,
+                    "runtime_matches_configured": runtime_matches,
+                    "multi_origin_trust_without_companion": true,
+                    "shipped_minepoa": shipped_minepoa,
+                    "note": "Multiple origins are trusted in config.toml but the .origins.toml companion is missing (possible incomplete backup/restore); failover is disabled and primary-only operation is active.",
+                });
+            } else if loaded.plan.has_fallbacks() {
+                if runtime_mismatch {
+                    push_unique_str(&mut report["warnings"], "origin_policy_reload_pending");
+                    report["attention_required"] = json!(true);
+                    if report["severity"] == "clear" {
+                        report["severity"] = json!("warning");
+                    }
+                }
+                let fallback_count = loaded.plan.origins().len().saturating_sub(1);
+                let mut obj = json!({
+                    "status": "enabled",
+                    "configured": true,
+                    "enabled": true,
+                    "fallback_count": fallback_count,
+                    "max_attempts": loaded.plan.max_attempts(),
+                    "connect_timeout_seconds": loaded.plan.connect_timeout_seconds(),
+                    "read_attempt_seconds": loaded.plan.read_attempt_seconds(),
+                    "sticky_seconds": loaded.plan.sticky_seconds(),
+                    "file_revision": loaded.file_revision,
+                    "effective_revision": loaded.effective_revision,
+                    "runtime_policy_revision": runtime_policy_revision,
+                    "runtime_matches_configured": runtime_matches,
+                    "multi_origin_trust_without_companion": false,
+                    "shipped_minepoa": shipped_minepoa,
+                });
+                if runtime_mismatch {
+                    obj["reason"] = json!("origin_policy_reload_pending");
+                    obj["note"] = json!(
+                        "Saved .origins.toml policy revision differs from the running controller's loaded policy revision; wait for the next reload cycle or inspect controller status."
+                    );
+                }
+                report["origin_policy"] = obj;
+            } else {
+                if runtime_mismatch {
+                    push_unique_str(&mut report["warnings"], "origin_policy_reload_pending");
+                    report["attention_required"] = json!(true);
+                    if report["severity"] == "clear" {
+                        report["severity"] = json!("warning");
+                    }
+                }
+                let note = if runtime_mismatch {
+                    "Saved primary-only origin policy differs from the running controller's loaded policy revision; wait for the next reload cycle or inspect controller status."
+                } else if shipped_minepoa && !loaded.configured {
+                    "Only the canonical origin is authorized; enable official mirror failover with `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing`."
+                } else if loaded.configured {
+                    "Companion .origins.toml is present with zero fallback origins; primary-only operation is active."
+                } else {
+                    "Only the canonical origin is authorized; primary-only operation is active."
+                };
+                let mut obj = json!({
+                    "status": "disabled",
+                    "configured": loaded.configured,
+                    "enabled": false,
+                    "fallback_count": 0,
+                    "file_revision": loaded.file_revision,
+                    "effective_revision": loaded.effective_revision,
+                    "runtime_policy_revision": runtime_policy_revision,
+                    "runtime_matches_configured": runtime_matches,
+                    "multi_origin_trust_without_companion": false,
+                    "shipped_minepoa": shipped_minepoa,
+                    "note": note,
+                });
+                if runtime_mismatch {
+                    obj["reason"] = json!("origin_policy_reload_pending");
+                }
+                report["origin_policy"] = obj;
+            }
+        }
+    }
+}
+
 /// No network/model calls. Repair may restore a previously running managed service;
 /// that service resumes its existing participation policy, not a doctor replay.
 pub fn check(path: &Path, repair: bool) -> Value {
@@ -305,6 +547,7 @@ pub fn check(path: &Path, repair: bool) -> Value {
     // Refresh after repair/restoration. A changed or invalid configuration is not
     // silently diagnosed using the old account's state.
     let mut prelaunch_storms = Vec::new();
+    let mut loaded_config: Option<Config> = None;
     let mut report = match Config::load_metadata(path) {
         Ok(current) => {
             if let Ok(Some(store)) = store::Store::read_only(&current)
@@ -312,8 +555,10 @@ pub fn check(path: &Path, repair: bool) -> Value {
             {
                 prelaunch_storms = storms;
             }
-            health::check(path, &current, health::Options::default())
-                .unwrap_or_else(|_| unknown_report("local_evidence_unavailable"))
+            let checked = health::check(path, &current, health::Options::default())
+                .unwrap_or_else(|_| unknown_report("local_evidence_unavailable"));
+            loaded_config = Some(current);
+            checked
         }
         Err(_) => unknown_report("config_changed_during_doctor"),
     };
@@ -343,6 +588,9 @@ pub fn check(path: &Path, repair: bool) -> Value {
             .as_str().is_some_and(|action| action != "none")});
     health::qualify_doctor(&mut report, &repairs);
     report["repairs"] = repairs;
+    if let Some(current) = &loaded_config {
+        attach_origin_policy(path, current, &mut report);
+    }
     if !prelaunch_storms.is_empty() {
         report["prelaunch_storms"] = Value::Array(prelaunch_storms);
     }

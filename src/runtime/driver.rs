@@ -1,5 +1,15 @@
 use super::*;
 
+fn read_credential_digest(config: &Config) -> Result<Option<String>> {
+    if config.network.credential_file.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let bytes =
+        crate::fs_util::read_bounded_regular_scrubbed(&config.network.credential_file, 4096, true)
+            .map_err(|_| anyhow::anyhow!("cannot read credential file"))?;
+    Ok(Some(crate::fs_util::sha256_hex(&bytes)))
+}
+
 impl HostAccess {
     pub(super) fn new(
         config_path: PathBuf,
@@ -10,6 +20,10 @@ impl HostAccess {
         controller: bool,
     ) -> Result<Self> {
         let authority = authority_fingerprint(&config, &protocol)?;
+        let origin_policy_revision = protocol.origin_plan().effective_revision().to_owned();
+        let origin_membership_fingerprint =
+            protocol.origin_plan().membership_fingerprint().to_owned();
+        let credential_digest = read_credential_digest(&config).ok().flatten();
         let authority_epoch = u64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -37,6 +51,9 @@ impl HostAccess {
                 authority,
                 authority_instance,
                 authority_epoch,
+                origin_policy_revision,
+                origin_membership_fingerprint,
+                credential_digest,
                 sequence: 0,
                 wake: Arc::new(Notify::new()),
                 recovery: LaneId::ALL
@@ -88,6 +105,53 @@ impl HostContext {
         Ok(())
     }
 
+    fn fail_closed_origin_protocol(&mut self) -> Result<()> {
+        // F1: Immediately revoke outstanding secondary-attempt tokens before downgrading.
+        self.protocol.origin_router().fence().revoke_authority();
+        if !self.protocol.origin_plan().has_fallbacks() && !self.protocol.origin_plan().configured()
+        {
+            return Ok(());
+        }
+        let Ok(primary) = self.config.network.origin() else {
+            return Ok(());
+        };
+        let plan = crate::net::origins::OriginPlan::primary_only(primary);
+        let downgraded =
+            match Protocol::reload_with_plan(&self.config, &self.protocol, plan.clone(), true) {
+                Ok(protocol) => Some((protocol, false)),
+                Err(_) => {
+                    let mut keyless = self.config.clone();
+                    keyless.capabilities.answer.mode = Mode::Off;
+                    keyless.capabilities.judge.mode = Mode::Off;
+                    keyless.capabilities.mine.mode = Mode::Off;
+                    keyless.network.credential_file = PathBuf::new();
+                    Protocol::reload_with_plan(&keyless, &self.protocol, plan, true)
+                        .ok()
+                        .map(|protocol| (protocol, true))
+                }
+            };
+        if let Some((downgraded, cleared_credential)) = downgraded {
+            let authority = authority_fingerprint(&self.config, &downgraded)?;
+            if authority != self.authority {
+                self.authority_epoch = self
+                    .authority_epoch
+                    .checked_add(1)
+                    .filter(|epoch| *epoch <= i64::MAX as u64)
+                    .context("authority epoch exhausted")?;
+                self.store.set_authority_epoch(self.authority_epoch)?;
+                self.authority = authority;
+            }
+            self.origin_policy_revision = downgraded.origin_plan().effective_revision().to_owned();
+            self.origin_membership_fingerprint =
+                downgraded.origin_plan().membership_fingerprint().to_owned();
+            if cleared_credential {
+                self.credential_digest = None;
+            }
+            self.protocol = Arc::new(downgraded);
+        }
+        Ok(())
+    }
+
     pub(in crate::runtime) fn reload(&mut self) -> Result<()> {
         if !self.controller {
             return Ok(());
@@ -97,14 +161,39 @@ impl HostContext {
             if !same_identity(&self.config, &config) {
                 bail!("immutable runtime identity changed");
             }
-            let protocol = Protocol::reload(&config, &self.protocol)?;
-            let authority = authority_fingerprint(&config, &protocol)?;
-            Ok((config, protocol, authority))
+            let origin_policy = config.load_origin_policy(&self.config_path)?;
+            let credential_digest = read_credential_digest(&config)?;
+            let origin_changed = origin_policy.effective_revision != self.origin_policy_revision;
+            let membership_changed =
+                origin_policy.plan.membership_fingerprint() != self.origin_membership_fingerprint;
+            let credential_changed = credential_digest != self.credential_digest;
+            let protocol = if origin_changed || credential_changed {
+                Some(Protocol::reload_with_plan(
+                    &config,
+                    &self.protocol,
+                    origin_policy.plan.clone(),
+                    membership_changed,
+                )?)
+            } else {
+                None
+            };
+            let effective_protocol = protocol.as_ref().unwrap_or(self.protocol.as_ref());
+            let authority = authority_fingerprint(&config, effective_protocol)?;
+            Ok((
+                config,
+                origin_policy,
+                credential_digest,
+                protocol,
+                authority,
+            ))
         });
         match candidate {
-            Ok((config, protocol, authority)) => {
+            Ok((config, origin_policy, credential_digest, protocol, authority)) => {
                 let changed = config.revision()? != self.config.revision()?;
+                let origin_changed =
+                    origin_policy.effective_revision != self.origin_policy_revision;
                 if authority != self.authority {
+                    self.protocol.origin_router().fence().revoke_authority();
                     self.authority_epoch = self
                         .authority_epoch
                         .checked_add(1)
@@ -112,9 +201,17 @@ impl HostContext {
                         .context("authority epoch exhausted")?;
                     self.store.set_authority_epoch(self.authority_epoch)?;
                     self.authority = authority;
-                    self.protocol = Arc::new(protocol);
                     self.permit = None;
                 }
+                if let Some(protocol) = protocol {
+                    self.protocol = Arc::new(protocol);
+                }
+                if origin_changed {
+                    self.origin_policy_revision = origin_policy.effective_revision;
+                    self.origin_membership_fingerprint =
+                        origin_policy.plan.membership_fingerprint().to_owned();
+                }
+                self.credential_digest = credential_digest;
                 if changed {
                     let was_loop = self.config.effective_answer_loop().is_some();
                     self.config = config;
@@ -126,6 +223,8 @@ impl HostContext {
                     }
                     self.store.reschedule_all_reads(&self.config)?;
                     self.store.event("config_reloaded", None)?;
+                } else if origin_changed {
+                    self.store.event("config_reloaded", None)?;
                 }
                 if self.reload_blocked {
                     self.store.event("config_reload_recovered", None)?;
@@ -133,6 +232,7 @@ impl HostContext {
                 self.reload_blocked = false;
             }
             Err(_) => {
+                self.fail_closed_origin_protocol()?;
                 if !self.reload_blocked {
                     self.store.event("config_reload_rejected", None)?;
                 }
@@ -520,6 +620,8 @@ impl HostAccess {
             once,
             account_generation: self.ctx.store.control()?.generation,
             authority_epoch: self.ctx.authority_epoch,
+            origin_policy_revision: self.ctx.origin_policy_revision.clone(),
+            origin_delivery_generation: self.ctx.protocol.delivery_generation(),
         };
         let now_instant = Instant::now();
         match &mut self.ctx.last_runtime_state {
@@ -530,11 +632,13 @@ impl HostAccess {
                 }
             }
             _ => {
+                let delivery = self.ctx.protocol.delivery_snapshot();
                 self.ctx.store.runtime_state_for_instance(
                     &self.ctx.config,
                     self.ctx.reload_blocked,
                     once,
                     Some(&self.ctx.authority_instance),
+                    Some(&delivery),
                 )?;
                 self.ctx.last_runtime_state = Some((key, now_instant));
                 self.ctx.last_admission_observations = std::array::from_fn(|_| None);
@@ -638,11 +742,7 @@ impl HostAccess {
         }
         record(self.collect_identity());
         if let Some(read) = self.identity.take() {
-            let restrictions = read.flight.take_header_restrictions();
-            if !restrictions.is_empty() {
-                record(self.store.ingest_restrictions(&restrictions));
-            }
-            record(self.store.cancel_read(&read.flight.key));
+            record(self.ctx.cancel_read_flight(&read.flight));
         }
         self.permit = None;
         for mut lane in self.lanes.iter_mut() {

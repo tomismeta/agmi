@@ -115,6 +115,77 @@ impl Default for Options {
     }
 }
 
+/// Strictly allowlist sanitized origin-delivery fields (bounded indices, counts,
+/// timestamps, and static failure codes — never raw URLs, credentials, or HTTP text).
+pub(crate) fn sanitize_origin_delivery(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let enabled = obj.get("enabled")?.as_bool()?;
+    let configured_origins = obj
+        .get("configured_origins")
+        .and_then(Value::as_u64)
+        .filter(|&n| (1..=crate::net::origins::MAX_CANDIDATE_ORIGINS as u64).contains(&n))?;
+    let preferred_index = obj
+        .get("preferred_index")
+        .and_then(Value::as_u64)
+        .filter(|&idx| idx < configured_origins)
+        .unwrap_or(0);
+    let policy_revision = obj
+        .get("policy_revision")
+        .and_then(Value::as_str)
+        .filter(|s| crate::fs_util::is_lower_hex(s, 64))
+        .map(str::to_owned);
+    let last_switch_at = obj
+        .get("last_switch_at")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts >= 0);
+    let preference_until = obj
+        .get("preference_until")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts >= 0);
+    let last_switch_reason = obj
+        .get("last_switch_reason")
+        .and_then(Value::as_str)
+        .and_then(|code| match code {
+            "connect" => Some("connect"),
+            "header_timeout" => Some("header_timeout"),
+            "stale_connection" => Some("stale_connection"),
+            "edge_unavailable" => Some("edge_unavailable"),
+            _ => None,
+        });
+    let failover_count = obj
+        .get("failover_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(json!({
+        "enabled": enabled,
+        "policy_revision": policy_revision,
+        "configured_origins": configured_origins,
+        "preferred_index": if enabled { preferred_index } else { 0 },
+        "last_switch_at": last_switch_at,
+        "preference_until": preference_until,
+        "last_switch_reason": last_switch_reason,
+        "failover_count": failover_count,
+    }))
+}
+
+/// Extract the store-validated top-level `origin_delivery` snapshot.
+/// Never falls back to raw `effective_runtime.policy.origin_delivery`, because
+/// store projection deliberately omits the top-level field whenever authority,
+/// account generation, runtime instance, or schema validation rejects it.
+pub(crate) fn extract_origin_delivery(status: &Value) -> Option<Value> {
+    if status["controller_stopped"] == true
+        || matches!(
+            status["process_identity"].as_str(),
+            Some("stopped" | "mismatch")
+        )
+    {
+        return None;
+    }
+    status
+        .get("origin_delivery")
+        .and_then(sanitize_origin_delivery)
+}
+
 /// Project the same local readiness/risk evaluation as health and doctor.
 /// Status does not probe filesystem capacity; health qualifies that separately.
 pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
@@ -140,6 +211,11 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
         "severity",
     ] {
         status[field] = report[field].take();
+    }
+    if let Some(delivery) = report.get("origin_delivery").filter(|v| v.is_object()) {
+        status["origin_delivery"] = delivery.clone();
+    } else if let Some(obj) = status.as_object_mut() {
+        obj.remove("origin_delivery");
     }
 }
 
@@ -375,6 +451,12 @@ fn local_status_with(
     } else {
         json!({"enabled":null,"reason":"current_runtime_policy_unavailable"})
     };
+    if (status["controller_stopped"] == true
+        || matches!(process["state"].as_str(), Some("stopped" | "mismatch")))
+        && let Some(object) = status.as_object_mut()
+    {
+        object.remove("origin_delivery");
+    }
     status["process_observation"] = process;
     status["selected_image"] = selected;
     Ok(status)
@@ -398,14 +480,25 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
         Ok(status) => {
             let mut reads = status["reads"].clone();
             api::annotate_read_dependencies(&mut reads, &status);
-            Ok(json!({
+            let mut out = json!({
                 "reads": reads,
                 "reads_truncated": status["reads_truncated"] == true
-            }))
+            });
+            if let Some(delivery) = extract_origin_delivery(&status) {
+                out["origin_delivery"] = delivery;
+            }
+            Ok(out)
         }
         Err(_) => {
             let mut data = runtime::reads(config)?;
             api::annotate_read_dependencies(&mut data["reads"], &json!({}));
+            if let Some(raw_delivery) = data.get("origin_delivery").cloned() {
+                if let Some(sanitized) = sanitize_origin_delivery(&raw_delivery) {
+                    data["origin_delivery"] = sanitized;
+                } else if let Some(obj) = data.as_object_mut() {
+                    obj.remove("origin_delivery");
+                }
+            }
             Ok(data)
         }
     }
@@ -917,6 +1010,9 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     result["process_observation"] = status["process_observation"].clone();
     result["selected_image"] = status["selected_image"].clone();
     result["release_advisory"] = status["release_advisory"].clone();
+    if let Some(delivery) = extract_origin_delivery(status) {
+        result["origin_delivery"] = delivery;
+    }
     result["evidence"] = json!("local_only");
     result["notifications"] = json!("local_exit_status_and_journal");
     result["assessment_scope"] = json!({"evidence":"local_only","state_filesystem":"not_assessed"});
@@ -1423,7 +1519,7 @@ pub fn summary_report(report: &Value) -> Value {
             }),
         );
     }
-    json!({
+    let mut summary = json!({
         "summary": true,
         "healthy": report["healthy"],
         "attention_required": report["attention_required"],
@@ -1457,7 +1553,14 @@ pub fn summary_report(report: &Value) -> Value {
         "warnings": report["warnings"],
         "next_actions": report["next_actions"],
         "evidence": "local_only",
-    })
+    });
+    if let Some(delivery) = extract_origin_delivery(report)
+        && delivery["enabled"] == true
+        && delivery["preferred_index"].as_u64().unwrap_or(0) > 0
+    {
+        summary["origin_delivery"] = delivery;
+    }
+    summary
 }
 
 fn operational_summary(report: &mut Value) {
@@ -2434,3 +2537,102 @@ mod tests;
 
 #[cfg(test)]
 mod hardening_tests;
+
+#[cfg(test)]
+mod origin_delivery_tests {
+    use super::*;
+
+    fn sample_delivery() -> Value {
+        json!({
+            "enabled": true,
+            "policy_revision": "a".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 1,
+            "last_switch_at": 9990,
+            "preference_until": 10290,
+            "last_switch_reason": "edge_unavailable",
+            "failover_count": 2,
+        })
+    }
+
+    #[test]
+    fn rejected_nested_origin_delivery_is_never_resurrected_from_raw_policy() {
+        let (_, options, mut status) = tests::fixture();
+        status["generation"] = json!(2);
+        status["effective_runtime"]["policy"]["process"] = json!({
+            "account_generation": 1,
+        });
+        status["effective_runtime"]["policy"]["origin_delivery"] = sample_delivery();
+        assert!(status.get("origin_delivery").is_none());
+
+        assert!(extract_origin_delivery(&status).is_none());
+
+        let report = evaluate_evidence(options, &status, 10000);
+        assert!(report.get("origin_delivery").is_none());
+        assert!(report["components"]["api"].get("origin_delivery").is_none());
+        assert!(summary_report(&report).get("origin_delivery").is_none());
+
+        enrich_status(&mut status, options, 10000);
+        assert!(status.get("origin_delivery").is_none());
+        assert!(status["components"]["api"].get("origin_delivery").is_none());
+    }
+
+    #[test]
+    fn store_validated_top_level_origin_delivery_surfaces_only_when_controller_active() {
+        let (_, options, mut status) = tests::fixture();
+        let expected = sample_delivery();
+        status["origin_delivery"] = expected.clone();
+        status["process_identity"] = json!("observed_match");
+
+        assert_eq!(extract_origin_delivery(&status), Some(expected.clone()));
+
+        let report = evaluate_evidence(options, &status, 10000);
+        assert_eq!(report.get("origin_delivery"), Some(&expected));
+        assert_eq!(
+            report["components"]["api"].get("origin_delivery"),
+            Some(&expected)
+        );
+        assert_eq!(
+            summary_report(&report).get("origin_delivery"),
+            Some(&expected)
+        );
+
+        let mut active = status.clone();
+        enrich_status(&mut active, options, 10000);
+        assert_eq!(active.get("origin_delivery"), Some(&expected));
+
+        let mut stopped = status.clone();
+        stopped["controller_stopped"] = json!(true);
+        stopped["effective_runtime"]["policy"]["origin_delivery"] = expected.clone();
+        assert!(extract_origin_delivery(&stopped).is_none());
+        let stopped_report = evaluate_evidence(options, &stopped, 10000);
+        assert!(stopped_report.get("origin_delivery").is_none());
+        assert!(
+            stopped_report["components"]["api"]
+                .get("origin_delivery")
+                .is_none()
+        );
+        assert!(
+            summary_report(&stopped_report)
+                .get("origin_delivery")
+                .is_none()
+        );
+        enrich_status(&mut stopped, options, 10000);
+        assert!(stopped.get("origin_delivery").is_none());
+
+        for process_state in ["stopped", "mismatch"] {
+            let mut observed = status.clone();
+            observed["process_identity"] = json!(process_state);
+            assert!(extract_origin_delivery(&observed).is_none());
+            let observed_report = evaluate_evidence(options, &observed, 10000);
+            assert!(observed_report.get("origin_delivery").is_none());
+            assert!(
+                observed_report["components"]["api"]
+                    .get("origin_delivery")
+                    .is_none()
+            );
+            enrich_status(&mut observed, options, 10000);
+            assert!(observed.get("origin_delivery").is_none());
+        }
+    }
+}

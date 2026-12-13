@@ -2903,6 +2903,361 @@ mode = "manual"
                     except OSError:
                         pass
 
+        # 14. Configured non-default origin-fallback companion (<config>.origins.toml) bidirectional rollback:
+        # Subcase 14a: Candidate enables 2-origin trust + non-default .origins.toml, fails over answer
+        # discovery to mirror B, and captures a 429 Retry-After restriction stored under canonical primary A.
+        # Prior (v0.4.4) parses config.toml cleanly, enables judge (read_only, zero independent judge backoff),
+        # preserves .origins.toml untouched, enforces Candidate's canonical account_authenticated 429 floor on
+        # the otherwise-due judge read, and sends 0 requests to mirror B.
+        # Subcase 14b (positive due-read control + roll-forward): Identical 2-origin + .origins.toml setup
+        # without 429 proves Candidate fails over answer (epoch 501) A(502)->B(200), rolling back to Prior
+        # actually dispatches that exact same due judge read directly to primary A (proving the read was due
+        # and not suppressed by backoff, with 0 hits to mirror B), and rolling forward to Candidate resumes
+        # .origins.toml failover on due mine discovery A(502)->B(200, epoch 502).
+        fb_addr = "poa1" + ("1" * 32)
+        fb_chain = f"poa-rollback-fb-{run_tag}"
+        fb_pos_chain = f"poa-rollback-fbpos-{run_tag}"
+        fb_a_state = {
+            "mode": "init",
+            "chain": fb_chain,
+            "hits": 0,
+            "challenge_hits": 0,
+            "assignments_hits": 0,
+        }
+        fb_b_state = {
+            "mode": "failover_429",
+            "chain": fb_chain,
+            "hits": 0,
+            "challenge_hits": 0,
+            "assignments_hits": 0,
+        }
+
+        class FbPrimaryHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                clean_path = self.path.split("?", 1)[0]
+                chain = fb_a_state["chain"]
+                fb_a_state["hits"] += 1
+                if clean_path.endswith("/api/hosted/challenge"):
+                    fb_a_state["challenge_hits"] += 1
+                elif clean_path.endswith("/api/hosted/assignments"):
+                    fb_a_state["assignments_hits"] += 1
+
+                if fb_a_state["mode"] == "edge_502":
+                    body = b"Bad Gateway"
+                    self.send_response(502)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if clean_path.endswith("/api/hosted/me"):
+                    payload = {"ok": True, "address": fb_addr, "chain_id": chain}
+                elif clean_path.endswith("/api/hosted/assignments"):
+                    payload = {"assignments": [], "has_more": False}
+                elif clean_path.endswith("/api/hosted/challenge"):
+                    payload = {"epoch": 500, "words": ["alpha", "beta"], "answered": False}
+                else:
+                    payload = {"ok": True}
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class FbMirrorHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                clean_path = self.path.split("?", 1)[0]
+                chain = fb_b_state["chain"]
+                fb_b_state["hits"] += 1
+                if clean_path.endswith("/api/hosted/challenge"):
+                    fb_b_state["challenge_hits"] += 1
+                elif clean_path.endswith("/api/hosted/assignments"):
+                    fb_b_state["assignments_hits"] += 1
+
+                if clean_path.endswith("/api/hosted/me"):
+                    body = json.dumps({"ok": True, "address": fb_addr, "chain_id": chain}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if fb_b_state["mode"] == "failover_429":
+                    body = json.dumps({"error": "rate_limited"}).encode()
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Retry-After", "120")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                epoch = 502 if fb_b_state["mode"] == "ok_epoch_502" else 501
+                if clean_path.endswith("/api/hosted/assignments"):
+                    payload = {"assignments": [], "has_more": False}
+                elif clean_path.endswith("/api/hosted/challenge"):
+                    payload = {"epoch": epoch, "words": ["alpha", "beta"], "answered": False}
+                else:
+                    payload = {"ok": True}
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        fb_srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FbPrimaryHandler)
+        fb_srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FbMirrorHandler)
+        threading.Thread(target=fb_srv_a.serve_forever, daemon=True).start()
+        threading.Thread(target=fb_srv_b.serve_forever, daemon=True).start()
+        fb_a_url = f"http://127.0.0.1:{fb_srv_a.server_address[1]}"
+        fb_b_url = f"http://127.0.0.1:{fb_srv_b.server_address[1]}"
+
+        def init_fb_fixture(dir_name: str, chain_name: str):
+            d = Path(td) / dir_name
+            d.mkdir(mode=0o700)
+            cfg = d / "config.toml"
+            comp = d / "config.toml.origins.toml"
+            st = d / "state"
+            key = d / "credential"
+            key.write_text("pk_origins_rollback_fixture_key\n")
+            key.chmod(0o600)
+            fb_a_state["chain"] = chain_name
+            fb_b_state["chain"] = chain_name
+            fb_a_state["mode"] = "init"
+            run_json(
+                cand,
+                [
+                    "--config", str(cfg), "init", "--no-mirror",
+                    "--base-url", fb_a_url, "--chain", chain_name, "--account", fb_addr,
+                    "--api-key-file", str(key), "--state-dir", str(st),
+                ],
+                expect_ok=True,
+            )
+            sh_c = run_json(cand, ["--config", str(cfg), "config", "show"], expect_ok=True)
+            rev_c = sh_c["data"]["file_revision"]
+            check(sh_c["data"]["origins_file_revision"] == "missing", f"expected missing companion: {sh_c}")
+
+            p_trust = subprocess.run(
+                [cand, "--json", "--config", str(cfg), "config", "apply", "--expected-revision", rev_c],
+                input=json.dumps({
+                    "network": {"trusted_origins": [fb_a_url, fb_b_url]},
+                    "capabilities": {
+                        "answer": {"mode": "read_only"},
+                        "judge": {"mode": "off"},
+                        "mine": {"mode": "off"},
+                    },
+                }),
+                capture_output=True, text=True,
+            )
+            check(p_trust.returncode == 0, f"candidate trust patch failed: {p_trust.stderr} {p_trust.stdout}")
+            rev_c = json.loads(p_trust.stdout)["data"]["file_revision"]
+
+            p_orig = subprocess.run(
+                [
+                    cand, "--json", "--config", str(cfg), "config", "apply",
+                    "--origins", "--expected-revision", rev_c, "--expected-origins-revision", "missing",
+                ],
+                input=json.dumps({
+                    "base_url": fb_a_url,
+                    "chain": chain_name,
+                    "fallback_origins": [fb_b_url],
+                    "max_attempts": 2,
+                    "connect_timeout_seconds": 3,
+                    "read_attempt_seconds": 4,
+                    "sticky_seconds": 120,
+                }),
+                capture_output=True, text=True,
+            )
+            check(p_orig.returncode == 0, f"candidate origins patch failed: {p_orig.stderr} {p_orig.stdout}")
+            check(comp.is_file(), f"companion .origins.toml was not created for {dir_name}")
+            return cfg, comp, st, comp.read_bytes()
+
+        try:
+            # Subcase 14a: Failover 429 restriction written by Candidate under canonical primary A,
+            # enforced by Prior even on a fresh lane (judge) that has zero independent backoff.
+            fb_cfg, fb_comp, fb_state, comp_bytes_before = init_fb_fixture("origins-rollback", fb_chain)
+            run_json(cand, ["--config", str(fb_cfg), "resume"], expect_ok=True)
+            fb_a_state["mode"] = "edge_502"
+            fb_b_state["mode"] = "failover_429"
+            b_ch_before = fb_b_state["challenge_hits"]
+            run_json(cand, ["--config", str(fb_cfg), "run", "--once"], expect_ok=True)
+            check(fb_b_state["challenge_hits"] > b_ch_before, f"candidate did not fail over to mirror B: {fb_b_state}")
+            con = sqlite3.connect(fb_state / "state.sqlite3")
+            restriction_rows = con.execute(
+                "SELECT origin, scope, not_before FROM request_restrictions"
+            ).fetchall()
+            judge_reads_14a = con.execute("SELECT COUNT(*) FROM read_state WHERE owner='judge'").fetchone()[0]
+            judge_sched_next_14a = con.execute("SELECT COALESCE(MAX(next_at), 0) FROM schedule WHERE kind='judge'").fetchone()[0]
+            con.close()
+            stored_origins = sorted({r[0] for r in restriction_rows})
+            check(stored_origins == [fb_a_url], f"expected canonical restriction origin {fb_a_url}, got {stored_origins}")
+            check(
+                any(r[1] == "account_authenticated" and r[2] > int(time.time()) for r in restriction_rows),
+                f"expected active account_authenticated restriction, got {restriction_rows}",
+            )
+            check(
+                judge_reads_14a == 0 and judge_sched_next_14a <= int(time.time()),
+                f"expected due judge with zero independent backoff before rollback: reads={judge_reads_14a}, sched_next={judge_sched_next_14a}",
+            )
+
+            # Prior (v0.4.4) must accept config.toml with 2 trusted_origins + sibling .origins.toml on disk!
+            for prior_cmd in (
+                ["--config", str(fb_cfg), "config", "check"],
+                ["--config", str(fb_cfg), "config", "show"],
+                ["--config", str(fb_cfg), "status"],
+                ["--config", str(fb_cfg), "reads"],
+            ):
+                run_json(prior, prior_cmd, expect_ok=True)
+            doc_p = run_json(prior, ["--config", str(fb_cfg), "doctor"], expect_ok=None)
+            check(doc_p.get("type") == "doctor", f"prior doctor returned unexpected envelope: {doc_p}")
+            run_json(prior, ["--config", str(fb_cfg), "health", "--min-free-mib", "0"], expect_ok=None)
+
+            # Compatible prior config apply enables judge (read_only, zero independent backoff) and leaves
+            # companion .origins.toml untouched.
+            sh_p = run_json(prior, ["--config", str(fb_cfg), "config", "show"], expect_ok=True)
+            rev_p = sh_p["data"]["file_revision"]
+            p_prior_edit = subprocess.run(
+                [prior, "--json", "--config", str(fb_cfg), "config", "apply", "--expected-revision", rev_p],
+                input=json.dumps({
+                    "capabilities": {
+                        "answer": {"schedule": {"poll_seconds": 125}},
+                        "judge": {"mode": "read_only"},
+                    }
+                }),
+                capture_output=True, text=True,
+            )
+            check(p_prior_edit.returncode == 0, f"prior compatible config apply failed: {p_prior_edit.stderr}")
+            check(fb_comp.read_bytes() == comp_bytes_before, "prior config apply mutated .origins.toml")
+
+            # Prior runs --once against the same state: judge's /assignments read has ZERO independent backoff,
+            # so ONLY Candidate's canonical account_authenticated 429 floor suppresses it (0 hits on A and B).
+            b_hits_before_prior = fb_b_state["hits"]
+            a_hits_before_prior = fb_a_state["hits"]
+            fb_a_state["mode"] = "ok"
+            run_json(prior, ["--config", str(fb_cfg), "run", "--once"], expect_ok=True)
+            check(fb_b_state["hits"] == b_hits_before_prior, f"{p_lbl} contacted mirror B unexpectedly!")
+            check(fb_a_state["hits"] == a_hits_before_prior, f"{p_lbl} bypassed candidate-written canonical 429 floor!")
+            chk_after = run_json(cand, ["--config", str(fb_cfg), "config", "check"], expect_ok=True)
+            check(chk_after["data"]["origin_policy"]["enabled"] is True, f"candidate lost companion after prior edit: {chk_after}")
+
+            # Subcase 14b (due-read positive control + bidirectional cand -> prior -> cand failover resumption):
+            # Identical 2-origin + .origins.toml fixture without 429 proves:
+            #  1) Candidate fails over due answer discovery A(502) -> B(200, epoch 501).
+            #  2) Rolling back to Prior with the exact same due-judge precondition (0 judge read_state/schedule)
+            #     ACTUALLY dispatches judge's due /assignments read directly to primary A while ignoring
+            #     .origins.toml (0 new mirror B requests).
+            #  3) Rolling forward again to Candidate resumes .origins.toml failover on due mine discovery
+            #     A(502) -> B(200, epoch 502).
+            pos_cfg, pos_comp, pos_state, pos_comp_bytes = init_fb_fixture("origins-rollback-due-control", fb_pos_chain)
+            run_json(cand, ["--config", str(pos_cfg), "resume"], expect_ok=True)
+
+            # Step 1 (Candidate): answer discovery fails over A(502) -> B(200, epoch 501).
+            fb_a_state["mode"] = "edge_502"
+            fb_b_state["mode"] = "ok_epoch_501"
+            a_before_1 = fb_a_state["hits"]
+            b_ch_before_1 = fb_b_state["challenge_hits"]
+            run_json(cand, ["--config", str(pos_cfg), "run", "--once"], expect_ok=True)
+            check(fb_a_state["hits"] > a_before_1, f"candidate did not attempt primary A first: {fb_a_state}")
+            check(fb_b_state["challenge_hits"] > b_ch_before_1, f"candidate did not fail over to mirror B: {fb_b_state}")
+            st_pos_1 = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)
+            check(
+                st_pos_1["data"]["observations"]["answer"]["epoch"] == 501,
+                f"expected candidate answer epoch 501 from mirror B: {st_pos_1}",
+            )
+
+            # Step 2 (Rollback to Prior): enable judge (read_only) via Prior; verify zero judge backoff/restrictions
+            # and prove Prior actually dispatches judge's due /assignments read to primary A with 0 mirror B hits.
+            sh_pos_p = run_json(prior, ["--config", str(pos_cfg), "config", "show"], expect_ok=True)
+            rev_pos_p = sh_pos_p["data"]["file_revision"]
+            p_pos_judge = subprocess.run(
+                [prior, "--json", "--config", str(pos_cfg), "config", "apply", "--expected-revision", rev_pos_p],
+                input=json.dumps({"capabilities": {"judge": {"mode": "read_only"}}}),
+                capture_output=True, text=True,
+            )
+            check(p_pos_judge.returncode == 0, f"prior judge enable failed: {p_pos_judge.stderr}")
+            check(pos_comp.read_bytes() == pos_comp_bytes, "prior config apply mutated .origins.toml in positive control")
+
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            pos_judge_reads = con.execute("SELECT COUNT(*) FROM read_state WHERE owner='judge'").fetchone()[0]
+            pos_judge_sched_next = con.execute("SELECT COALESCE(MAX(next_at), 0) FROM schedule WHERE kind='judge'").fetchone()[0]
+            pos_restrictions = con.execute("SELECT COUNT(*) FROM request_restrictions").fetchone()[0]
+            con.close()
+            check(
+                pos_judge_reads == 0 and pos_judge_sched_next <= int(time.time()) and pos_restrictions == 0,
+                f"positive control precondition mismatch: reads={pos_judge_reads}, sched_next={pos_judge_sched_next}, restrictions={pos_restrictions}",
+            )
+
+            fb_a_state["mode"] = "ok"
+            a_assign_before = fb_a_state["assignments_hits"]
+            b_hits_before_pos = fb_b_state["hits"]
+            run_json(prior, ["--config", str(pos_cfg), "run", "--once"], expect_ok=True)
+            check(
+                fb_a_state["assignments_hits"] > a_assign_before,
+                f"positive control failed: {p_lbl} did not dispatch due judge /assignments read to primary A: {fb_a_state}",
+            )
+            check(
+                fb_b_state["hits"] == b_hits_before_pos,
+                f"positive control failed: {p_lbl} contacted mirror B while ignoring .origins.toml: {fb_b_state}",
+            )
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            pos_judge_ok = con.execute(
+                "SELECT last_success_at FROM read_state WHERE owner='judge' AND purpose='discovery' AND retired=0"
+            ).fetchone()
+            con.close()
+            check(
+                pos_judge_ok is not None and pos_judge_ok[0] is not None,
+                f"positive control failed: judge discovery success not recorded by {p_lbl}: {pos_judge_ok}",
+            )
+
+            # Step 3 (Roll forward to Candidate): verify .origins.toml resumes cleanly and fails over due mine
+            # discovery A(502) -> B(200, epoch 502).
+            chk_pos_cand = run_json(cand, ["--config", str(pos_cfg), "config", "check"], expect_ok=True)
+            check(
+                chk_pos_cand["data"]["origin_policy"]["enabled"] is True,
+                f"candidate lost companion on roll-forward: {chk_pos_cand}",
+            )
+            sh_pos_c = run_json(cand, ["--config", str(pos_cfg), "config", "show"], expect_ok=True)
+            rev_pos_c = sh_pos_c["data"]["file_revision"]
+            p_pos_mine = subprocess.run(
+                [cand, "--json", "--config", str(pos_cfg), "config", "apply", "--expected-revision", rev_pos_c],
+                input=json.dumps({"capabilities": {"mine": {"mode": "read_only"}}}),
+                capture_output=True, text=True,
+            )
+            check(p_pos_mine.returncode == 0, f"candidate mine enable failed: {p_pos_mine.stderr}")
+
+            fb_a_state["mode"] = "edge_502"
+            fb_b_state["mode"] = "ok_epoch_502"
+            a_before_3 = fb_a_state["hits"]
+            b_ch_before_3 = fb_b_state["challenge_hits"]
+            run_json(cand, ["--config", str(pos_cfg), "run", "--once"], expect_ok=True)
+            check(fb_a_state["hits"] > a_before_3, f"candidate did not attempt primary A on roll-forward: {fb_a_state}")
+            check(
+                fb_b_state["challenge_hits"] > b_ch_before_3,
+                f"candidate did not resume .origins.toml failover to mirror B on roll-forward: {fb_b_state}",
+            )
+            st_pos_3 = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)
+            check(
+                st_pos_3["data"]["observations"]["mine"]["epoch"] == 502,
+                f"expected candidate mine epoch 502 from mirror B after roll-forward: {st_pos_3}",
+            )
+
+            print(
+                f"PASS [14/14]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
+                f"(canonical 429 floor enforced on zero-backoff due read, positive due-read control dispatched to primary A by {p_lbl} with 0 mirror hits, companion preserved and resumed on roll-forward)"
+            )
+        finally:
+            fb_srv_a.shutdown()
+            fb_srv_b.shutdown()
+
 
 if __name__ == "__main__":
     main()

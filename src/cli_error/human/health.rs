@@ -1,5 +1,6 @@
 use super::common::{
     anchor_ui, epoch_label, fmt_opt_bool, join_slice, opt_u64, render_answerloop_strip,
+    render_origin_delivery,
 };
 use super::doctor::render_diagnostic_tail;
 use super::{render_actions, sanitized_step};
@@ -399,6 +400,9 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     );
     if let Some(al) = &view.answerloop {
         render_answerloop_strip(out, al, ui);
+    }
+    if let Some(delivery) = &view.origin_delivery {
+        render_origin_delivery(out, delivery, ui);
     }
     if let Some(list) = join_slice(&view.issues, ", ") {
         let _ = writeln!(out, "  Issues:   {}", ui.err(&list));

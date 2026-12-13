@@ -1,0 +1,16 @@
+# Optional strict companion file for configurable origin fallback (<config>.origins.toml).
+# Copy beside your config.toml (e.g. ~/.config/agmi/config.toml.origins.toml) and back up
+# both files together. Every fallback origin must also appear in network.trusted_origins
+# inside config.toml and serve the same canonical backend and ledger.
+#
+# Keeping fallback settings in this companion preserves full v0.4.4 rollback compatibility
+# for config.toml (v0.4.4 ignores this file and continues using base_url).
+base_url = "https://minepoa.com"
+chain = "poa-mainnet-1"
+fallback_origins = ["https://minepoa.org"]
+
+# Optional tuning overrides (defaults shown; omit to keep defaults):
+# max_attempts = 3             # N..=min(N+1, 5), where N = 1 + fallback_origins.len()
+# connect_timeout_seconds = 5  # 1..=15
+# read_attempt_seconds = 15    # 1..=60 (header budget for non-final read origins)
+# sticky_seconds = 300         # 0..=3600 (0 disables sticky mirror preference)

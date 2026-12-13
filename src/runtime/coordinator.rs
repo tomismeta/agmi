@@ -220,7 +220,12 @@ impl HostContext {
         )?;
         let deadline = EffectDeadline::seconds(self.config.timeouts(selected_lane).http_seconds)?;
         let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
-        let prepared = match ready.intent.prepare_with_header_slot(
+        let cutoff = crate::protocol::EffectDispatchCutoff {
+            observation_admit_before: Some(ready.observation.admit_before),
+            identity_permit_admit_before: permit_admit_before,
+            stop: Some(self.stop.clone()),
+        };
+        let prepared = match ready.intent.prepare_with_header_slot_and_cutoff(
             &self.protocol,
             ready
                 .op
@@ -230,6 +235,7 @@ impl HostContext {
             deadline,
             meta,
             header_restrictions.clone(),
+            Some(cutoff),
         ) {
             Ok(prepared) => prepared,
             Err(_) => {
@@ -333,24 +339,29 @@ impl HostContext {
                     // fall through to conservative unknown bookkeeping, then return the error.
                     deferred_error = Some(error);
                     None
-                } else if hosted.context.meta.dispatch_sequence
-                    != Some(effect.dispatch_sequence as u64)
-                {
-                    deferred_error = Some(anyhow::anyhow!(
-                        "effect response dispatch identity mismatch"
-                    ));
-                    None
                 } else {
-                    Some(hosted.response)
+                    let _ = effect.header_restrictions.take_evidence();
+                    effect.header_restrictions.acknowledge_fence();
+                    if hosted.context.meta.dispatch_sequence
+                        != Some(effect.dispatch_sequence as u64)
+                    {
+                        deferred_error = Some(anyhow::anyhow!(
+                            "effect response dispatch identity mismatch"
+                        ));
+                        None
+                    } else {
+                        Some(hosted.response)
+                    }
                 }
             }
             Err(_) => {
-                let restrictions = effect.header_restrictions.take();
+                let restrictions = effect.header_restrictions.take_evidence();
                 if !restrictions.is_empty()
                     && let Err(error) = self.store.ingest_restrictions(&restrictions)
                 {
                     deferred_error = Some(error);
                 }
+                effect.header_restrictions.acknowledge_fence();
                 None
             }
         };

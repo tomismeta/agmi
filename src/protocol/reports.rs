@@ -1,50 +1,91 @@
 //! Keyless, fixed-authority report evidence. Never a participation client.
 use super::{canonical_txid, valid_txid};
 use crate::config::Config;
+use crate::net::origins::{OriginPlan, classify_read_transport_failure};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const ORIGIN: &str = "https://minepoa.com";
+pub const ORIGIN: &str = crate::net::MINEPOA_PRIMARY_ORIGIN;
+pub const MIRROR_ORIGIN: &str = crate::net::MINEPOA_MIRROR_ORIGIN;
 pub const MAX_MATCHES: usize = 4096;
 #[derive(Clone)]
 pub struct ReportSource {
     client: reqwest::Client,
-    #[cfg(test)]
-    test_origin: Option<String>,
+    origins: Vec<String>,
+    read_attempt_timeout: Duration,
+    alternate_used: Arc<AtomicBool>,
 }
 impl ReportSource {
     pub fn new(config: &Config) -> anyhow::Result<Self> {
+        let primary = config
+            .network
+            .origin()
+            .map_err(|_| FailureReason::UnsupportedSource)?;
+        let plan = OriginPlan::primary_only(primary);
+        Self::new_with_plan(config, &plan)
+    }
+
+    /// Construct a keyless public-report source intersecting the validated origin plan
+    /// with the shipped official MinePOA report replicas (`.com`, `.org`).
+    pub fn new_with_plan(config: &Config, plan: &OriginPlan) -> anyhow::Result<Self> {
+        let intersected = plan
+            .intersect_official_reports()
+            .ok_or(FailureReason::UnsupportedSource)?;
         anyhow::ensure!(
             config.network.chain == "poa-mainnet-1"
-                && config.network.base_url.trim_end_matches('/') == ORIGIN
+                && intersected.primary().origin().ascii_serialization() == ORIGIN
                 && config.network.api == crate::config::NetworkConfig::default().api
                 && crate::config::valid_address(&config.network.address),
             FailureReason::UnsupportedSource
         );
+        let origins = intersected
+            .origins()
+            .iter()
+            .map(|url| url.origin().ascii_serialization())
+            .collect();
         Ok(Self {
             client: crate::net::client(crate::net::ClientKind::PublicReports)?,
-            #[cfg(test)]
-            test_origin: None,
+            origins,
+            read_attempt_timeout: intersected.read_attempt_timeout().min(REQUEST_TIMEOUT),
+            alternate_used: Arc::new(AtomicBool::new(false)),
         })
     }
+
+    pub fn alternate_used(&self) -> bool {
+        self.alternate_used.load(Ordering::Relaxed)
+    }
+
+    pub fn configured_origins(&self) -> usize {
+        self.origins.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(origin: String) -> Self {
         Self {
             client: crate::net::test_http_client(Duration::from_secs(5)).unwrap(),
-            test_origin: Some(origin),
+            origins: vec![origin],
+            read_attempt_timeout: REQUEST_TIMEOUT,
+            alternate_used: Arc::new(AtomicBool::new(false)),
         }
     }
-    fn origin(&self) -> &str {
-        #[cfg(test)]
-        if let Some(origin) = &self.test_origin {
-            return origin;
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_origins(origins: Vec<String>) -> Self {
+        Self {
+            client: crate::net::test_http_client(Duration::from_secs(5)).unwrap(),
+            origins,
+            read_attempt_timeout: REQUEST_TIMEOUT,
+            alternate_used: Arc::new(AtomicBool::new(false)),
         }
-        ORIGIN
     }
 }
 #[derive(Clone, Default)]
@@ -131,46 +172,151 @@ fn hash(bytes: &[u8]) -> String {
 }
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn response(
-    source: &ReportSource,
+async fn response_from_origin(
+    client: &reqwest::Client,
+    origin: &str,
     path: &str,
-    deadline: Instant,
-) -> Result<reqwest::Response, Failure> {
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .min(REQUEST_TIMEOUT);
-    if remaining.is_zero() {
-        return Err(Failure::new("deadline"));
+    header_budget: Duration,
+    outer_timeout: Duration,
+) -> Result<reqwest::Response, (Failure, bool)> {
+    if outer_timeout.is_zero() {
+        return Err((Failure::new("deadline"), false));
     }
-    let response = source
-        .client
-        .get(format!("{}{path}", source.origin()))
-        .timeout(remaining)
-        .send()
-        .await
-        .map_err(|_| Failure::new("transport"))?;
+    let send_fut = client
+        .get(format!("{origin}{path}"))
+        .timeout(outer_timeout)
+        .send();
+    let response = if header_budget < outer_timeout {
+        match tokio::time::timeout(header_budget, send_fut).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                let eligible = classify_read_transport_failure(&err).is_some();
+                return Err((Failure::new("transport"), eligible));
+            }
+            Err(_) => return Err((Failure::new("transport"), true)),
+        }
+    } else {
+        send_fut.await.map_err(|err| {
+            let eligible = classify_read_transport_failure(&err).is_some();
+            (Failure::new("transport"), eligible)
+        })?
+    };
     if !response.status().is_success() {
+        let status = response.status().as_u16();
         let mut failure = Failure::new("http_status");
-        if matches!(response.status().as_u16(), 429 | 503) {
-            let observed = SystemTime::now();
-            let (delay, _) = super::parse_retry_after_headers_at(response.headers(), observed);
+        let observed = SystemTime::now();
+        let (delay, retry_after_invalid) =
+            super::parse_retry_after_headers_at(response.headers(), observed);
+        if matches!(status, 429 | 503) {
             failure.retry_not_before = delay.map(|seconds| {
                 super::retry_observed_at(observed)
                     .saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
             });
         }
-
-        return Err(failure);
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let header_eligible = crate::net::is_mirror_failover_status(status)
+            && delay.is_none()
+            && !retry_after_invalid;
+        if header_eligible {
+            // Bounded check that an edge 5xx body does not carry a retry/halt/JSON directive.
+            let mut preview = Vec::new();
+            let mut resp = response;
+            let mut readable = resp.content_length().is_none_or(|n| n <= 64 * 1024);
+            while readable {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) if preview.len().saturating_add(chunk.len()) <= 64 * 1024 => {
+                        preview.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    _ => {
+                        readable = false;
+                        break;
+                    }
+                }
+            }
+            let body_eligible = readable
+                && super::is_edge_failover_response_safe(content_type.as_deref(), &preview, None);
+            return Err((failure, body_eligible));
+        }
+        return Err((failure, false));
     }
     Ok(response)
 }
-async fn body(
+
+async fn response_with_preferred(
+    source: &ReportSource,
+    path: &str,
+    deadline: Instant,
+    preferred_start: usize,
+) -> Result<(reqwest::Response, usize), Failure> {
+    let count = source.origins.len();
+    if count == 0 {
+        return Err(Failure::new("unsupported_report_source"));
+    }
+    let start = preferred_start.min(count - 1);
+    let mut order = Vec::with_capacity(count);
+    order.push(start);
+    for idx in 0..count {
+        if idx != start {
+            order.push(idx);
+        }
+    }
+    let mut last_err = Failure::new("deadline");
+    for (pos, &origin_idx) in order.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(if pos == 0 {
+                Failure::new("deadline")
+            } else {
+                last_err
+            });
+        }
+        let outer = remaining.min(REQUEST_TIMEOUT);
+        let k = order.len() - pos;
+        let header_budget = if k > 1 {
+            (outer / u32::try_from(k).unwrap_or(u32::MAX))
+                .min(source.read_attempt_timeout)
+                .max(Duration::from_millis(1).min(outer))
+        } else {
+            outer
+        };
+        match response_from_origin(
+            &source.client,
+            &source.origins[origin_idx],
+            path,
+            header_budget,
+            outer,
+        )
+        .await
+        {
+            Ok(resp) => {
+                if origin_idx != 0 {
+                    source.alternate_used.store(true, Ordering::Relaxed);
+                }
+                return Ok((resp, origin_idx));
+            }
+            Err((err, true)) if pos + 1 < order.len() => {
+                last_err = err;
+            }
+            Err((err, _)) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
+async fn body_with_preferred(
     source: &ReportSource,
     path: &str,
     cap: usize,
     deadline: Instant,
-) -> Result<Vec<u8>, Failure> {
-    let mut response = response(source, path, deadline).await?;
+    preferred_start: usize,
+) -> Result<(Vec<u8>, usize), Failure> {
+    let (mut response, origin_idx) =
+        response_with_preferred(source, path, deadline, preferred_start).await?;
     if response.content_length().is_some_and(|n| n > cap as u64) {
         return Err(Failure::new("body_limit"));
     }
@@ -188,7 +334,18 @@ async fn body(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok((bytes, origin_idx))
+}
+
+async fn body(
+    source: &ReportSource,
+    path: &str,
+    cap: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, Failure> {
+    body_with_preferred(source, path, cap, deadline, 0)
+        .await
+        .map(|(bytes, _)| bytes)
 }
 #[derive(Deserialize)]
 struct Settled {
@@ -422,7 +579,8 @@ pub async fn fetch_raw(
     deadline: Instant,
     directory: &std::path::Path,
 ) -> RawAttempt {
-    let index_bytes = body(source, "/api/epochs", 1024 * 1024, deadline).await?;
+    let (index_bytes, index_origin_idx) =
+        body_with_preferred(source, "/api/epochs", 1024 * 1024, deadline, 0).await?;
     let index: Index =
         serde_json::from_slice(&index_bytes).map_err(|_| Failure::new("invalid_index"))?;
     if index.chain_id != "poa-mainnet-1" || index.v != 1 || index.count != index.epochs.len() {
@@ -446,7 +604,15 @@ pub async fn fetch_raw(
     {
         return Err(Failure::new("invalid_index_entry"));
     }
-    let mut response = response(source, &format!("/api/epochs/{epoch}"), deadline).await?;
+    // Prefer the origin that supplied the verified index; permit only pre-body failover
+    // to another approved replica while verifying downloaded bytes against this exact index entry.
+    let (mut response, _) = response_with_preferred(
+        source,
+        &format!("/api/epochs/{epoch}"),
+        deadline,
+        index_origin_idx,
+    )
+    .await?;
     if response.content_length().is_some_and(|n| n != entry.bytes) {
         return Err(Failure::new("length_mismatch"));
     }
@@ -739,14 +905,14 @@ mod tests {
         });
         (source, task)
     }
-    fn raw_fixture() -> (ReportInterest, Vec<u8>) {
+    pub(super) fn raw_fixture() -> (ReportInterest, Vec<u8>) {
         let account = format!("poa1{}", "1".repeat(32));
         let mut interest = ReportInterest::new(account.clone());
         interest.add_answer(&"a".repeat(64));
         let body=serde_json::to_vec(&json!({"epoch":9,"rewards":{account:"0.000000"},"basis":{"pending":{"a".repeat(64):{"since":4,"grades":{"ignored":"large"}}}}})).unwrap();
         (interest, body)
     }
-    fn index(body: &[u8], digest: &str) -> Vec<u8> {
+    pub(super) fn index(body: &[u8], digest: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({"chain_id":"poa-mainnet-1","v":1,"count":1,"epochs":[{"n":9,"sha256":digest,"bytes":body.len(),"key":"epochs/poa-mainnet-1/9.json"}]})).unwrap()
     }
     #[tokio::test]
@@ -778,7 +944,7 @@ mod tests {
             vec!["GET /api/epochs HTTP/1.1", "GET /api/epochs/9 HTTP/1.1"]
         );
     }
-    fn fs_count(path: &std::path::Path) -> usize {
+    pub(super) fn fs_count(path: &std::path::Path) -> usize {
         std::fs::read_dir(path).unwrap().count()
     }
     #[tokio::test]
@@ -967,5 +1133,214 @@ mod index_bounds_tests {
             assert_eq!(task.await.unwrap().len(), 1);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn reports_failover_respects_official_intersection_retry_after_and_hash_integrity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. ReportSource::new_with_plan intersects ONLY shipped official origins (.com, .org).
+        let mut cfg = Config::for_onboarding();
+        cfg.network.address = format!("poa1{}", "1".repeat(32));
+        cfg.network
+            .trusted_origins
+            .push("https://custom.invalid".into());
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(ORIGIN).unwrap(),
+            vec![
+                reqwest::Url::parse(MIRROR_ORIGIN).unwrap(),
+                reqwest::Url::parse("https://custom.invalid").unwrap(),
+            ],
+            None,
+            5,
+            15,
+            300,
+            true,
+        )
+        .unwrap();
+        let src = ReportSource::new_with_plan(&cfg, &plan).unwrap();
+        assert_eq!(src.configured_origins(), 2);
+
+        // 2. Two-server fixture: 502 without Retry-After fails over; 503 + Retry-After does NOT.
+        let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let m = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_url = format!("http://{}", p.local_addr().unwrap());
+        let m_url = format!("http://{}", m.local_addr().unwrap());
+
+        let p_task = tokio::spawn(async move {
+            // Request 1: 502 Bad Gateway -> eligible for failover.
+            let (mut s1, _) = p.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf).await;
+            s1.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Request 2: 503 + Retry-After: 90 -> terminal, MUST NOT touch mirror.
+            let (mut s2, _) = p.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            s2.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let m_task = tokio::spawn(async move {
+            let (mut s1, _) = m.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s1.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..n]);
+            // Public reports must never send X-Api-Key.
+            assert!(!text.to_ascii_lowercase().contains("x-api-key"));
+            let body = br#"{"epoch":9,"count":0,"rows":[]}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s1.write_all(body).await.unwrap();
+
+            let extra = tokio::time::timeout(Duration::from_millis(200), m.accept()).await;
+            assert!(
+                extra.is_err(),
+                "503 + Retry-After must never fail over to mirror"
+            );
+        });
+
+        let source = ReportSource::fixture_with_origins(vec![p_url, m_url]);
+        let ok = fetch_compact(
+            &source,
+            "settled",
+            9,
+            &ReportInterest::default(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["coverage"], "complete_source");
+        assert_eq!(ok["rows"], json!([]));
+        assert!(source.alternate_used());
+
+        let blocked = fetch_compact(
+            &source,
+            "settled",
+            9,
+            &ReportInterest::default(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked.reason, FailureReason::HttpStatus);
+        assert!(blocked.retry_not_before.is_some());
+
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_raw_failover_index_affinity_and_hash_rejection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (interest, body) = super::tests::raw_fixture();
+        let good_digest = hash(&body);
+        let good_index = super::tests::index(&body, &good_digest);
+        let bad_index = super::tests::index(&body, &"0".repeat(64));
+
+        // 1. Primary returns 502 on /api/epochs; mirror serves /api/epochs AND receives
+        //    the subsequent /api/epochs/9 fetch directly (index-origin affinity, 0 extra hits on primary).
+        let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let m = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_url = format!("http://{}", p.local_addr().unwrap());
+        let m_url = format!("http://{}", m.local_addr().unwrap());
+        let body_clone = body.clone();
+        let good_index_clone = good_index.clone();
+        let bad_index_clone = bad_index.clone();
+
+        let p_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            // Request 1 (run 1 /api/epochs): 502 -> fails over to mirror.
+            let (mut s1, _) = p.accept().await.unwrap();
+            let n = s1.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /api/epochs "));
+            s1.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Request 2 (run 2 /api/epochs): 502 -> fails over to mirror with mismatched hash.
+            let (mut s2, _) = p.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..n2]).starts_with("GET /api/epochs "),
+                "primary must not receive /api/epochs/9 when mirror served /api/epochs"
+            );
+            s2.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let m_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            // Run 1: mirror serves /api/epochs AND /api/epochs/9 (affinity).
+            for (expected_prefix, payload) in [
+                ("GET /api/epochs ", good_index_clone),
+                ("GET /api/epochs/9 ", body_clone.clone()),
+                ("GET /api/epochs ", bad_index_clone),
+                ("GET /api/epochs/9 ", body_clone),
+            ] {
+                let (mut s, _) = m.accept().await.unwrap();
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(expected_prefix), "unexpected req: {req}");
+                assert!(!req.to_ascii_lowercase().contains("x-api-key"));
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                s.write_all(&payload).await.unwrap();
+            }
+        });
+
+        let source = ReportSource::fixture_with_origins(vec![p_url, m_url]);
+        let dir = tempfile::tempdir().unwrap();
+        let ok = fetch_raw(
+            &source,
+            9,
+            &interest,
+            Instant::now() + Duration::from_secs(5),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["close_epoch"], 9);
+        assert!(source.alternate_used());
+
+        // Run 2: alternate serves raw payload whose SHA-256 does not match index -> HashOrLengthMismatch.
+        let dir2 = tempfile::tempdir().unwrap();
+        let err = fetch_raw(
+            &source,
+            9,
+            &interest,
+            Instant::now() + Duration::from_secs(5),
+            dir2.path(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.reason, FailureReason::HashOrLengthMismatch);
+        assert_eq!(super::tests::fs_count(dir2.path()), 0);
+
+        p_task.await.unwrap();
+        m_task.await.unwrap();
     }
 }

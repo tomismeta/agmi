@@ -107,6 +107,13 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
             }
         );
     }
+    if view
+        .delivery
+        .as_ref()
+        .is_some_and(|d| d.alternate_used == Some(true))
+    {
+        let _ = writeln!(out, "Delivery: alternate official mirror");
+    }
     let mut has_unsettled_local_final = false;
     if view.rows.is_empty() {
         let msg = if view.work_epoch.is_none() && view.close_epoch.is_none() {

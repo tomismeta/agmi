@@ -475,6 +475,16 @@ pub async fn refresh(config: &Config, query: EpochQuery, raw: bool) -> Result<Va
     let source = ReportSource::new(config)?;
     refresh_with_source(config, query, raw, source).await
 }
+
+pub async fn refresh_with_plan(
+    config: &Config,
+    query: EpochQuery,
+    raw: bool,
+    plan: &crate::net::origins::OriginPlan,
+) -> Result<Value> {
+    let source = ReportSource::new_with_plan(config, plan)?;
+    refresh_with_source(config, query, raw, source).await
+}
 async fn refresh_with_source(
     config: &Config,
     query: EpochQuery,
@@ -649,6 +659,12 @@ async fn refresh_with_source(
     .context("epoch render task panicked")??;
     output["refresh_ok"] = json!(errors.is_empty());
     output["errors"] = json!(errors);
+    if source.configured_origins() > 1 || source.alternate_used() {
+        output["delivery"] = json!({
+            "alternate_used": source.alternate_used(),
+            "configured_origins": source.configured_origins(),
+        });
+    }
     drop(lease);
     Ok(output)
 }

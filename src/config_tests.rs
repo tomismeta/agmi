@@ -1465,3 +1465,237 @@ fn load_enforces_strictest_role_rules_across_aliased_guidance_files() {
     std::fs::write(&shared, vec![b'x'; MAX_ANSWERLOOP_GUIDANCE_BYTES]).unwrap();
     assert!(Config::load(&cfg_path).is_ok());
 }
+
+#[test]
+fn origin_fallback_companion_policy_validation_and_defaults() {
+    // Config::default() stays strictly primary-only; Config::for_onboarding() authorizes both MinePOA origins.
+    assert_eq!(
+        Config::default().network.trusted_origins,
+        vec!["https://minepoa.com".to_owned()]
+    );
+    assert_eq!(
+        Config::for_onboarding().network.trusted_origins,
+        vec![
+            "https://minepoa.com".to_owned(),
+            "https://minepoa.org".to_owned(),
+        ]
+    );
+    assert_eq!(
+        Config::for_onboarding_with_mirror(false)
+            .network
+            .trusted_origins,
+        vec!["https://minepoa.com".to_owned()]
+    );
+
+    // Minimal default MinePOA companion omits default tuning knobs.
+    let minimal = toml::to_string(&OriginFallbackPolicy::minepoa_default()).unwrap();
+    assert!(minimal.contains("base_url = \"https://minepoa.com\""));
+    assert!(minimal.contains("chain = \"poa-mainnet-1\""));
+    assert!(minimal.contains("https://minepoa.org"));
+    assert!(!minimal.contains("max_attempts"));
+    assert!(!minimal.contains("sticky_seconds"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let companion = crate::fs_util::origins_companion_path(&cfg_path);
+
+    // Single-origin config with missing companion -> disabled, no warning.
+    let single = Config::default();
+    let loaded_single = single.load_origin_policy(&cfg_path).unwrap();
+    assert!(!loaded_single.configured);
+    assert!(!loaded_single.plan.has_fallbacks());
+    assert_eq!(loaded_single.file_revision, "missing");
+    assert!(!loaded_single.multi_origin_trust_without_companion);
+
+    // Multi-origin trust without companion -> disabled + drift warning (never implicit failover).
+    let multi = Config::for_onboarding();
+    let loaded_multi = multi.load_origin_policy(&cfg_path).unwrap();
+    assert!(!loaded_multi.configured);
+    assert!(!loaded_multi.plan.has_fallbacks());
+    assert!(loaded_multi.multi_origin_trust_without_companion);
+
+    // Companion with untrusted fallback rejected against single-origin config.
+    std::fs::write(&companion, &minimal).unwrap();
+    assert!(single.load_origin_policy(&cfg_path).is_err());
+
+    // Valid companion loads cleanly against multi-origin config (including 0644 permissions)
+    // and leaves Config::revision() unchanged.
+    let loaded_active = multi.load_origin_policy(&cfg_path).unwrap();
+    assert!(loaded_active.configured);
+    assert!(loaded_active.plan.has_fallbacks());
+    assert_eq!(loaded_active.plan.origins().len(), 2);
+    assert!(!loaded_active.multi_origin_trust_without_companion);
+
+    // Unknown field rejected without leaking parser internals.
+    std::fs::write(
+        &companion,
+        format!("{minimal}secret_field = 'do-not-leak'\n"),
+    )
+    .unwrap();
+    let err = multi.load_origin_policy(&cfg_path).unwrap_err().to_string();
+    assert!(!err.contains("do-not-leak"));
+
+    // Base URL or chain mismatch rejected.
+    std::fs::write(
+        &companion,
+        "base_url = \"https://minepoa.org\"\nchain = \"poa-mainnet-1\"\nfallback_origins = []\n",
+    )
+    .unwrap();
+    assert!(multi.load_origin_policy(&cfg_path).is_err());
+
+    // Companion is protected by reserved-target aliasing checks.
+    assert!(crate::fs_util::is_reserved_target(
+        &cfg_path,
+        Path::new(""),
+        &dir.path().join("state"),
+        &companion
+    ));
+}
+
+#[test]
+fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let companion = crate::fs_util::origins_companion_path(&cfg_path);
+    let state_dir = dir.path().join("state");
+    let cred = dir.path().join("credential.txt");
+    let guidance = dir.path().join("guidance.md");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(&cfg_path, "").unwrap();
+    std::fs::write(&cred, "pk_dummy_secret_value_for_alias_test").unwrap();
+    std::fs::write(&guidance, "Core guidance text.").unwrap();
+
+    let mut base = Config {
+        state_dir: state_dir.clone(),
+        ..Config::for_onboarding()
+    };
+    base.network.credential_file = cred.clone();
+    base.capabilities.answer.model.core_guidance_file = Some(guidance.clone());
+
+    // Distinct companion path is safe.
+    ensure_companion_target_safe(&base, &cfg_path, &companion).unwrap();
+
+    // Aliasing credential_file is rejected before reading (whether present or absent).
+    let mut cred_alias = base.clone();
+    cred_alias.network.credential_file = companion.clone();
+    let err = ensure_companion_target_safe(&cred_alias, &cfg_path, &companion).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+        "origin_policy_unsafe_target"
+    );
+    std::fs::write(&companion, "pk_never_read_this_secret_token").unwrap();
+    let load_err = cred_alias.load_origin_policy(&cfg_path).unwrap_err();
+    assert_eq!(
+        load_err
+            .downcast_ref::<ConfigDiagnostic>()
+            .unwrap()
+            .reason(),
+        "origin_policy_unsafe_target"
+    );
+    assert!(
+        !load_err
+            .to_string()
+            .contains("pk_never_read_this_secret_token")
+    );
+    std::fs::remove_file(&companion).unwrap();
+
+    // Aliasing config_path itself is rejected.
+    let err = ensure_companion_target_safe(&base, &cfg_path, &cfg_path).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+        "origin_policy_unsafe_target"
+    );
+
+    // Aliasing answer/judge/answer_loop guidance files is rejected.
+    for mut bad in [
+        {
+            let mut c = base.clone();
+            c.capabilities.answer.model.core_guidance_file = Some(companion.clone());
+            c
+        },
+        {
+            let mut c = base.clone();
+            c.capabilities.answer.model.guidance_file = Some(companion.clone());
+            c
+        },
+        {
+            let mut c = base.clone();
+            c.capabilities.judge.model.core_guidance_file = Some(companion.clone());
+            c
+        },
+        {
+            let mut c = base.clone();
+            c.capabilities.judge.model.guidance_file = Some(companion.clone());
+            c
+        },
+        {
+            let mut c = base.clone();
+            c.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+                enabled: false,
+                rubric_file: Some(companion.clone()),
+                ..AnswerLoopConfig::default()
+            });
+            c
+        },
+    ] {
+        let err = ensure_companion_target_safe(&bad, &cfg_path, &companion).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+            "origin_policy_unsafe_target"
+        );
+        // Relative path form against config parent is also rejected.
+        bad.capabilities.answer.model.guidance_file =
+            Some(PathBuf::from("config.toml.origins.toml"));
+        let rel_err = ensure_companion_target_safe(&bad, &cfg_path, &companion).unwrap_err();
+        assert_eq!(
+            rel_err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+            "origin_policy_unsafe_target"
+        );
+    }
+
+    // Companion equal to or inside state_dir is rejected.
+    let err = ensure_companion_target_safe(&base, &cfg_path, &state_dir).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+        "origin_policy_unsafe_target"
+    );
+    let inside_state = state_dir.join("config.toml.origins.toml");
+    let err = ensure_companion_target_safe(&base, &cfg_path, &inside_state).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+        "origin_policy_unsafe_target"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // Symlinked companion is rejected immediately.
+        let other = dir.path().join("other.toml");
+        std::fs::write(&other, "").unwrap();
+        symlink(&other, &companion).unwrap();
+        let err = ensure_companion_target_safe(&base, &cfg_path, &companion).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+            "origin_policy_unsafe_target"
+        );
+        std::fs::remove_file(&companion).unwrap();
+
+        // Hardlink from companion to credential_file is caught by (dev, ino) identity.
+        std::fs::hard_link(&cred, &companion).unwrap();
+        let err = ensure_companion_target_safe(&base, &cfg_path, &companion).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+            "origin_policy_unsafe_target"
+        );
+        std::fs::remove_file(&companion).unwrap();
+
+        // Hardlink from companion to guidance_file is caught by (dev, ino) identity.
+        std::fs::hard_link(&guidance, &companion).unwrap();
+        let err = ensure_companion_target_safe(&base, &cfg_path, &companion).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
+            "origin_policy_unsafe_target"
+        );
+        std::fs::remove_file(&companion).unwrap();
+    }
+}

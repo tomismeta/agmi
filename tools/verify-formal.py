@@ -22,7 +22,7 @@ LEAN_THEOREM_RE = re.compile(
 LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
 LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
-# Authoritative CI-enforced Lean 4 theorem inventory across all 6 pure decision kernels.
+# Authoritative CI-enforced Lean 4 theorem inventory across all 7 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     # AnswerLoop (16)
     "Agmi.AnswerLoop.reservation_unique",
@@ -133,6 +133,23 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.UpdatePolicy.comparison_finishes_in_two_steps",
     "Agmi.UpdatePolicy.eligible_successor_reachable",
     "Agmi.UpdatePolicy.fresh_good_visible_until_due",
+    # OriginRouting (14)
+    "Agmi.OriginRouting.effect_never_advances_on_http_or_post_send",
+    "Agmi.OriginRouting.effect_never_stale_retries",
+    "Agmi.OriginRouting.effect_advance_requires_preconnect_and_all_guards",
+    "Agmi.OriginRouting.restriction_and_post_send_always_stop",
+    "Agmi.OriginRouting.stale_retry_preserves_distinct_origin_budget",
+    "Agmi.OriginRouting.attempt_budget_never_exceeds_cap",
+    "Agmi.OriginRouting.fence_note_vetoes_prior_token",
+    "Agmi.OriginRouting.fence_pending_blocks_all_secondary",
+    "Agmi.OriginRouting.fence_capture_while_pending_never_allows",
+    "Agmi.OriginRouting.fence_revoke_invalidates_prior_token",
+    "Agmi.OriginRouting.effect_never_claims_primary_probe",
+    "Agmi.OriginRouting.single_flight_probe_exclusive",
+    "Agmi.OriginRouting.cancelled_probe_releases_exclusivity",
+    "Agmi.OriginRouting.ordinary_mirror_success_preserves_state",
+    "Agmi.OriginRouting.stale_generation_ignored",
+    "Agmi.OriginRouting.probe_success_restores_primary",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
@@ -187,6 +204,13 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::update_policy::kani_proofs::u_notice_time",
         "decision::update_policy::kani_proofs::u_precedence",
         "decision::update_policy::kani_proofs::u_progress",
+        # origin_routing (6)
+        "decision::origin_routing::kani_proofs::or_budget_bounds",
+        "decision::origin_routing::kani_proofs::or_effect_conservation",
+        "decision::origin_routing::kani_proofs::or_fence_monotone",
+        "decision::origin_routing::kani_proofs::or_single_flight_probe",
+        "decision::origin_routing::kani_proofs::or_stale_and_ordinary_invariance",
+        "decision::origin_routing::kani_proofs::or_terminal_restriction",
     }
 )
 

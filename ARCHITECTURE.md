@@ -66,8 +66,8 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 
 ## Module ownership map
 
-- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): six pure policy kernels — `outcome`,
-  `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, and `update_policy`.
+- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): seven pure policy kernels — `outcome`,
+  `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, `update_policy`, and `origin_routing`.
 - **`src/os/`**: sole audited `unsafe` boundary (`account`, `files`, `process`, `sqlite`, `terminal`)
   owning FD-pinned atomic I/O, `flock`/inode authority, non-reaping `ProbeChild` (`waitid(WNOWAIT)`),
   process-group teardown, and terminal secrecy.
@@ -76,9 +76,10 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   conversions.
 - **`src/runtime.rs` & `src/runtime/`**: single-coordinator loop, served-in-round arbitration, bounded
   discovery/reconciliation pipelines, and AnswerLoop orchestration (`src/answerloop.rs`).
-- **`src/protocol.rs`, `src/protocol/` & `src/net.rs`**: MinePOA HTTP/1.1 `rustls`-only transport
-  (TLS 1.2+, embedded WebPKI roots, no proxies/redirects/retries), duplicate-key-rejecting raw JSON
-  decoding, and scoped restriction ingestion.
+- **`src/protocol.rs`, `src/protocol/`, `src/net.rs` & `src/net/origins.rs`**: MinePOA HTTP/1.1 `rustls`-only transport
+  (TLS 1.2+, embedded WebPKI roots, no proxies/redirects/retries), bounded authorized origin-fallback
+  routing (`<config>.origins.toml`, pre-send-only for mutations, concurrent restriction fencing, single-flight
+  failback probe), duplicate-key-rejecting raw JSON decoding, and scoped restriction ingestion.
 - **`src/solver.rs`, `src/solver/` & `adapters/`**: native authenticated harness adapters — pure-Rust
   `omp` stdio gateway (`src/solver/omp.rs`, `omp >= 19.3.0`) plus embedded `adapters/hermes.py` and
   `adapters/openclaw.mjs` bridges with host-owned invocation identity and deadlines.
@@ -107,7 +108,7 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   `~/.local/share/agmi/update-advisory/` fail closed if missing or unreadable; positive availability
   requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
   unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.4.4 <-> v0.5.0`.
-- **Formal scope vs. runtime TCB:** formal proofs cover only the six pure kernels under stated bounds;
+- **Formal scope vs. runtime TCB:** formal proofs cover only the seven pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, and external harnesses
   are verified by direct tests, transport fixtures, rollback drills, and Linux qualification.
   Operational signing-key custody is a maintainer responsibility outside software verification.

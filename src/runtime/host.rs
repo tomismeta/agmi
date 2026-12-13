@@ -171,6 +171,7 @@ pub async fn recovery_resolve(
     let mut managed_control = crate::lifecycle::guard_managed_recovery_mutation(config_path)?;
     let config_guard = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load_metadata(config_path)?;
+    let origin_policy = config.load_origin_policy(config_path)?;
     let check_op = |op: &crate::store::Operation| -> Result<()> {
         if !matches!(
             op.state.as_str(),
@@ -202,7 +203,7 @@ pub async fn recovery_resolve(
         check_op(&op_ro)?;
     }
     let protocol = Arc::new(
-        Protocol::new(&config)
+        Protocol::new_with_plan(&config, origin_policy.plan)
             .map_err(|_| anyhow::anyhow!("cannot initialize recovery protocol"))?,
     );
     let (_account, gate, mut store) =
@@ -234,12 +235,7 @@ pub async fn recovery_resolve(
             _ = tokio::signal::ctrl_c() => {
                 if let Some(mut read) = runtime.identity.take() {
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                    read.flight.abort(deadline).await;
-                    if let Some(res) = read.flight.take() {
-                        let _ = runtime.finish_read(&read.flight, res);
-                    } else {
-                        let _ = runtime.store.cancel_read(&read.flight.key);
-                    }
+                    let _ = runtime.abort_and_finalize_read(&mut read.flight, deadline).await;
                 }
                 bail!("recovery interrupted");
             }
@@ -285,16 +281,7 @@ pub async fn recovery_resolve(
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 _ = tokio::signal::ctrl_c() => {
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                    flight.abort(deadline).await;
-                    if let Some(res) = flight.take() {
-                        let _ = runtime.finish_read(&flight, res);
-                    } else {
-                        let _ = runtime.store.cancel_reconciliation_read(
-                            &flight.key,
-                            flight.authority_epoch,
-                            flight.sequence,
-                        );
-                    }
+                    let _ = runtime.abort_and_finalize_read(&mut flight, deadline).await;
                     bail!("recovery interrupted");
                 }
             }
@@ -522,6 +509,8 @@ pub(super) struct RuntimeStateKey {
     pub(super) once: bool,
     pub(super) account_generation: i64,
     pub(super) authority_epoch: u64,
+    pub(super) origin_policy_revision: String,
+    pub(super) origin_delivery_generation: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -543,6 +532,9 @@ pub(super) struct HostContext {
     authority: String,
     authority_instance: String,
     authority_epoch: u64,
+    origin_policy_revision: String,
+    origin_membership_fingerprint: String,
+    credential_digest: Option<String>,
     sequence: u64,
     wake: Arc<Notify>,
     recovery: Vec<Recovery>,
@@ -592,11 +584,13 @@ fn authority_fingerprint(config: &Config, protocol: &Protocol) -> Result<String>
         .collect::<std::result::Result<Vec<_>, _>>()?;
     trusted.sort_unstable();
     trusted.dedup();
+    let origin_membership_fingerprint = protocol.origin_plan().membership_fingerprint();
     Ok(digest(serde_json::to_vec(
         &json!({"origin":origin,"chain":config.network.chain,
         "address":config.network.address,"state":std::fs::canonicalize(&config.state_dir)?,
         "credential_reference":config.network.credential_file,"credential_instance":protocol.credential_instance(),
-        "api":config.network.api,"trusted_origins":trusted,"identity":config.identity}),
+        "api":config.network.api,"trusted_origins":trusted,
+        "origin_membership_fingerprint":origin_membership_fingerprint,"identity":config.identity}),
     )?))
 }
 
@@ -642,11 +636,14 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
     let config_guard = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load(config_path)?;
     config.validate()?;
-    let protocol = Arc::new(Protocol::new(&config).map_err(|_| {
-        anyhow::anyhow!(
-            "cannot initialize protocol client; check local identity and credential permissions"
-        )
-    })?);
+    let origin_policy = config.load_origin_policy(config_path)?;
+    let protocol = Arc::new(
+        Protocol::new_with_plan(&config, origin_policy.plan).map_err(|_| {
+            anyhow::anyhow!(
+                "cannot initialize protocol client; check local identity and credential permissions"
+            )
+        })?,
+    );
     let (_account, mut store) = AccountLock::acquire(&config)?;
     drop(config_guard);
     {
@@ -655,7 +652,13 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
         if config.effective_answer_loop().is_none() {
             store.retire_answerloop_runs(&config, "answerloop_disabled")?;
         }
-        store.runtime_state_with_mode(&config, false, once)?;
+        store.runtime_state_for_instance(
+            &config,
+            false,
+            once,
+            None,
+            Some(&protocol.delivery_snapshot()),
+        )?;
     }
     let (stop_tx, stop) = watch::channel(false);
     let mut runtime = HostAccess::new(config_path.to_owned(), config, protocol, store, stop, true)?;

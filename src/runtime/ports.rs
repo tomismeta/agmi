@@ -153,7 +153,7 @@ impl HostContext {
         flight: &ReadFlight,
     ) -> Result<()> {
         self.validate_read(lane, flight)?;
-        self.store.cancel_read(&flight.key)
+        self.cancel_read_flight(flight)
     }
     pub(in crate::runtime) fn begin_challenge(
         &mut self,

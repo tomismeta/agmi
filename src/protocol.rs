@@ -3,11 +3,16 @@
 //! HTTP success is not ledger finality. Unknown write outcomes never authorize replay.
 use crate::capability::LaneId;
 use crate::config::{Config, safe_segment};
+use crate::decision::origin_routing as routing_kernel;
 use crate::endpoints::{ApiEndpoints, Endpoint};
+use crate::net::origins::{
+    OriginDeliverySnapshot, OriginFailure, OriginPlan, OriginRouter, RetryAdmissionFence,
+    RetryFenceToken, classify_read_transport_failure, is_effect_preconnect_failure,
+};
 use anyhow::{Result, ensure};
 use reqwest::{
     Client, Url,
-    header::{HeaderValue, RETRY_AFTER},
+    header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER},
 };
 use serde::{Deserialize, Serialize, de};
 use serde_json::Value;
@@ -15,7 +20,8 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::Path,
-    time::{Duration, SystemTime},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub mod reports;
@@ -23,8 +29,8 @@ mod transport;
 use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use transport::HostedIdentityBody;
 pub(crate) use transport::{
-    EffectDeadline, HeaderRestrictionsSlot, HostedResponse, ReadDeadline, RequestContext,
-    RequestMeta, RestrictionBasis, RestrictionEvidence, RestrictionScope,
+    EffectDeadline, EffectDispatchCutoff, HeaderRestrictionsSlot, HostedResponse, ReadDeadline,
+    RequestContext, RequestMeta, RestrictionBasis, RestrictionEvidence, RestrictionScope,
 };
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -101,13 +107,14 @@ impl EffectIntent {
             Self::Mine(_) => Endpoint::Mine,
         }
     }
-    pub(crate) fn prepare_with_header_slot(
+    pub(crate) fn prepare_with_header_slot_and_cutoff(
         &self,
         protocol: &Protocol,
         payload: &Value,
         deadline: EffectDeadline,
         meta: RequestMeta,
         header_slot: HeaderRestrictionsSlot,
+        cutoff: Option<EffectDispatchCutoff>,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
         protocol.prepare_submission_with_slot(
             self.lane(),
@@ -115,6 +122,7 @@ impl EffectIntent {
             deadline,
             meta,
             Some(header_slot),
+            cutoff,
         )
     }
 }
@@ -165,7 +173,7 @@ pub(crate) fn transport_failure(error: &anyhow::Error) -> ReadFailure {
         .unwrap_or(ReadFailure::Request)
 }
 
-fn request_failure(error: &reqwest::Error) -> ReadFailure {
+pub(crate) fn request_failure(error: &reqwest::Error) -> ReadFailure {
     if error.is_timeout() {
         ReadFailure::Timeout
     } else if error.is_connect() {
@@ -179,17 +187,19 @@ pub(crate) struct RawResponse {
     pub status: u16,
     pub retry_after_seconds: Option<u64>,
     pub retry_after_invalid: bool,
+    pub content_type: Option<String>,
     pub bytes: Vec<u8>,
 }
 
-pub(crate) async fn complete_raw_response(request: reqwest::RequestBuilder) -> Result<RawResponse> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|error| anyhow::Error::new(request_failure(&error)))?;
+pub(crate) async fn finish_raw_response(mut response: reqwest::Response) -> Result<RawResponse> {
     let status = response.status().as_u16();
     let (retry_after_seconds, retry_after_invalid) =
         parse_retry_after_headers_at(response.headers(), SystemTime::now());
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -218,16 +228,27 @@ pub(crate) async fn complete_raw_response(request: reqwest::RequestBuilder) -> R
         status,
         retry_after_seconds,
         retry_after_invalid,
+        content_type,
         bytes,
     })
+}
+
+pub(crate) async fn complete_raw_response(request: reqwest::RequestBuilder) -> Result<RawResponse> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| anyhow::Error::new(request_failure(&error)))?;
+    finish_raw_response(response).await
 }
 
 // Deliberately no Debug: authentication and queued-job identifiers must not enter logs.
 pub(crate) struct Protocol {
     client: Client,
+    connect_timeout: Duration,
     credential_reference: String,
     credential_instance: u64,
     origin: Url,
+    router: Arc<OriginRouter>,
     api: ApiEndpoints,
     chain: String,
     address: String,
@@ -373,36 +394,98 @@ struct QueryRequest<'a> {
     deadline: Duration,
     meta: RequestMeta,
     header_slot: Option<HeaderRestrictionsSlot>,
+    effect_cutoff: Option<EffectDispatchCutoff>,
+    fence_token: Option<RetryFenceToken>,
+}
+
+struct RequestExecutionPlan {
+    urls: Vec<Url>,
+    method: reqwest::Method,
+    authenticated: bool,
+    body_bytes: Option<Vec<u8>>,
+    deadline: Duration,
+    is_effect: bool,
+    allow_status_failover: bool,
+    fence_token: RetryFenceToken,
+    effect_cutoff: Option<EffectDispatchCutoff>,
 }
 
 impl Protocol {
+    #[cfg(test)]
     pub fn new(config: &Config) -> Result<Self> {
+        config.validate()?;
+        let plan = OriginPlan::primary_only(config.network.origin()?);
+        Self::new_with_plan(config, plan)
+    }
+
+    pub(crate) fn new_with_plan(config: &Config, plan: OriginPlan) -> Result<Self> {
         config.validate()?;
         let key = if config.network.credential_file.as_os_str().is_empty() {
             None
         } else {
             Some(read_credential(&config.network.credential_file)?)
         };
-        Self::with_key(config, key)
+        let router = Arc::new(OriginRouter::new(
+            plan,
+            Arc::new(RetryAdmissionFence::new()),
+        ));
+        Self::with_key_client_and_router(config, key, None, router)
     }
 
-    /// Read-only administration can validate a replacement without persisting it.
-    pub(crate) fn with_credential(config: &Config, bytes: &[u8]) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn with_key(config: &Config, key: Option<HeaderValue>) -> Result<Self> {
+        let plan = OriginPlan::primary_only(config.network.origin()?);
+        let router = Arc::new(OriginRouter::new(
+            plan,
+            Arc::new(RetryAdmissionFence::new()),
+        ));
+        Self::with_key_client_and_router(config, key, None, router)
+    }
+
+    pub(crate) fn with_credential_and_plan(
+        config: &Config,
+        bytes: &[u8],
+        plan: OriginPlan,
+    ) -> Result<Self> {
         config.validate()?;
-        Self::with_key(config, Some(parse_credential(bytes)?))
+        let router = Arc::new(OriginRouter::new(
+            plan,
+            Arc::new(RetryAdmissionFence::new()),
+        ));
+        Self::with_key_client_and_router(config, Some(parse_credential(bytes)?), None, router)
     }
 
     /// Reloading an unchanged credential retains its opaque authority instance
     /// and reuses the existing HTTP client / TLS root store.
+    #[cfg(test)]
     pub(crate) fn reload(config: &Config, previous: &Self) -> Result<Self> {
+        let plan = OriginPlan::primary_only(config.network.origin()?);
+        Self::reload_with_plan(config, previous, plan, false)
+    }
+
+    pub(crate) fn reload_with_plan(
+        config: &Config,
+        previous: &Self,
+        plan: OriginPlan,
+        reset_preference: bool,
+    ) -> Result<Self> {
         config.validate()?;
         let key = if config.network.credential_file.as_os_str().is_empty() {
             None
         } else {
             Some(read_credential(&config.network.credential_file)?)
         };
-        let mut protocol = Self::with_key_and_client(config, key, Some(previous.client.clone()))?;
-        if protocol.key == previous.key {
+        let origin = config.network.origin()?;
+        let credential_changed = key != previous.key;
+        let origin_changed = origin != previous.origin;
+        let router = Arc::new(previous.router.reconfigure(
+            plan,
+            reset_preference || credential_changed || origin_changed,
+        ));
+        let existing_client = (router.plan().connect_timeout() == previous.connect_timeout)
+            .then(|| previous.client.clone());
+        let mut protocol = Self::with_key_client_and_router(config, key, existing_client, router)?;
+        if !credential_changed {
             protocol.credential_instance = previous.credential_instance;
         }
         Ok(protocol)
@@ -412,22 +495,41 @@ impl Protocol {
         self.credential_instance
     }
 
-    fn with_key(config: &Config, key: Option<HeaderValue>) -> Result<Self> {
-        Self::with_key_and_client(config, key, None)
+    pub(crate) fn delivery_snapshot(&self) -> OriginDeliverySnapshot {
+        self.router.delivery_snapshot()
     }
 
-    fn with_key_and_client(
+    pub(crate) fn delivery_generation(&self) -> u64 {
+        self.router.delivery_generation()
+    }
+
+    pub(crate) fn origin_plan(&self) -> &OriginPlan {
+        self.router.plan()
+    }
+
+    fn with_key_client_and_router(
         config: &Config,
         key: Option<HeaderValue>,
         existing_client: Option<Client>,
+        router: Arc<OriginRouter>,
     ) -> Result<Self> {
         static NEXT_CREDENTIAL_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        let connect_timeout = router.plan().connect_timeout();
         let client = match existing_client {
             Some(client) => client,
-            None => crate::net::client(crate::net::ClientKind::Hosted)?,
+            None => {
+                if router.plan().configured() {
+                    crate::net::client(crate::net::ClientKind::HostedWithConnectTimeout(
+                        connect_timeout,
+                    ))?
+                } else {
+                    crate::net::client(crate::net::ClientKind::Hosted)?
+                }
+            }
         };
         Ok(Self {
             client,
+            connect_timeout,
             credential_reference: config
                 .network
                 .credential_file
@@ -435,12 +537,21 @@ impl Protocol {
                 .into_owned(),
             credential_instance: NEXT_CREDENTIAL_INSTANCE.fetch_add(1, Ordering::Relaxed),
             origin: config.network.origin()?,
+            router,
             api: config.network.api.clone(),
             chain: config.network.chain.clone(),
             address: config.network.address.clone(),
             key,
         })
     }
+    pub(crate) fn capture_fence_token(&self) -> RetryFenceToken {
+        self.router.fence().capture_token()
+    }
+
+    pub(crate) fn origin_router(&self) -> &OriginRouter {
+        &self.router
+    }
+
     pub async fn get(
         &self,
         endpoint: Endpoint,
@@ -448,20 +559,28 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
     ) -> Result<HostedResponse> {
-        self.get_with_slot(endpoint, parameter, deadline, meta, None)
+        self.get_with_slot(endpoint, parameter, deadline, meta, None, None)
             .await
     }
 
-    pub(crate) async fn get_with_header_slot(
+    pub(crate) async fn get_with_header_slot_and_token(
         &self,
         endpoint: Endpoint,
         parameter: Option<&str>,
         deadline: ReadDeadline,
         meta: RequestMeta,
         header_slot: HeaderRestrictionsSlot,
+        fence_token: RetryFenceToken,
     ) -> Result<HostedResponse> {
-        self.get_with_slot(endpoint, parameter, deadline, meta, Some(header_slot))
-            .await
+        self.get_with_slot(
+            endpoint,
+            parameter,
+            deadline,
+            meta,
+            Some(header_slot),
+            Some(fence_token),
+        )
+        .await
     }
 
     async fn get_with_slot(
@@ -471,6 +590,7 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
         header_slot: Option<HeaderRestrictionsSlot>,
+        fence_token: Option<RetryFenceToken>,
     ) -> Result<HostedResponse> {
         ensure!(
             !endpoint.is_effect(),
@@ -493,6 +613,8 @@ impl Protocol {
             deadline: deadline.0,
             meta,
             header_slot,
+            effect_cutoff: None,
+            fence_token,
         })?
         .await
     }
@@ -505,20 +627,28 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
     ) -> Result<HostedResponse> {
-        self.assignment_page_with_slot(offset, limit, deadline, meta, None)
+        self.assignment_page_with_slot(offset, limit, deadline, meta, None, None)
             .await
     }
 
-    pub(crate) async fn assignment_page_with_header_slot(
+    pub(crate) async fn assignment_page_with_header_slot_and_token(
         &self,
         offset: u64,
         limit: u64,
         deadline: ReadDeadline,
         meta: RequestMeta,
         header_slot: HeaderRestrictionsSlot,
+        fence_token: RetryFenceToken,
     ) -> Result<HostedResponse> {
-        self.assignment_page_with_slot(offset, limit, deadline, meta, Some(header_slot))
-            .await
+        self.assignment_page_with_slot(
+            offset,
+            limit,
+            deadline,
+            meta,
+            Some(header_slot),
+            Some(fence_token),
+        )
+        .await
     }
 
     async fn assignment_page_with_slot(
@@ -528,6 +658,7 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
         header_slot: Option<HeaderRestrictionsSlot>,
+        fence_token: Option<RetryFenceToken>,
     ) -> Result<HostedResponse> {
         ensure!((1..=100).contains(&limit), "invalid inventory page bounds");
         self.request_query(QueryRequest {
@@ -538,6 +669,8 @@ impl Protocol {
             deadline: deadline.0,
             meta,
             header_slot,
+            effect_cutoff: None,
+            fence_token,
         })?
         .await
     }
@@ -550,7 +683,7 @@ impl Protocol {
         deadline: EffectDeadline,
         meta: RequestMeta,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
-        self.prepare_submission_with_slot(kind, payload, deadline, meta, None)
+        self.prepare_submission_with_slot(kind, payload, deadline, meta, None, None)
     }
 
     fn prepare_submission_with_slot(
@@ -560,6 +693,7 @@ impl Protocol {
         deadline: EffectDeadline,
         meta: RequestMeta,
         header_slot: Option<HeaderRestrictionsSlot>,
+        effect_cutoff: Option<EffectDispatchCutoff>,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
         ensure!(
             self.key.is_some() && !self.address.is_empty(),
@@ -588,7 +722,63 @@ impl Protocol {
             deadline: deadline.0,
             meta,
             header_slot,
+            effect_cutoff,
+            fence_token: None,
         })
+    }
+
+    fn build_candidate_urls(
+        &self,
+        endpoint: Endpoint,
+        parameter: Option<&str>,
+        page: Option<(u64, u64)>,
+    ) -> Result<Vec<Url>> {
+        let mut urls = Vec::with_capacity(self.router.plan().origins().len());
+        for candidate_origin in self.router.plan().origins() {
+            let mut url = self
+                .api
+                .url(candidate_origin, &self.chain, endpoint, parameter)?;
+            if let Some((offset, limit)) = page {
+                url.query_pairs_mut()
+                    .append_pair("offset", &offset.to_string())
+                    .append_pair("limit", &limit.to_string());
+            }
+            ensure!(
+                crate::net::hosted_url_allowed(&url, candidate_origin.scheme() == "http"),
+                "hosted request URL refused"
+            );
+            urls.push(url);
+        }
+        ensure!(!urls.is_empty(), "hosted request has no authorized origins");
+        Ok(urls)
+    }
+
+    fn build_attempt_request(
+        client: &Client,
+        plan: &RequestExecutionPlan,
+        key: Option<&HeaderValue>,
+        origin_index: usize,
+        timeout: Duration,
+    ) -> Result<reqwest::Request> {
+        let url = plan
+            .urls
+            .get(origin_index)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("invalid hosted request origin index"))?;
+        let mut request = client.request(plan.method.clone(), url).timeout(timeout);
+        if plan.authenticated {
+            let key =
+                key.ok_or_else(|| anyhow::anyhow!("hosted read requires a credential file"))?;
+            request = request.header("X-Api-Key", key);
+        }
+        if let Some(body) = &plan.body_bytes {
+            request = request
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(body.clone());
+        }
+        request
+            .build()
+            .map_err(|_| anyhow::anyhow!("invalid hosted request"))
     }
 
     fn request_query(
@@ -603,46 +793,39 @@ impl Protocol {
             deadline,
             meta,
             header_slot,
+            effect_cutoff,
+            fence_token,
         } = req;
-        let mut url = self
-            .api
-            .url(&self.origin, &self.chain, endpoint, parameter)?;
-        if let Some((offset, limit)) = page {
-            url.query_pairs_mut()
-                .append_pair("offset", &offset.to_string())
-                .append_pair("limit", &limit.to_string());
+        let urls = self.build_candidate_urls(endpoint, parameter, page)?;
+        if endpoint.authenticated() && self.key.is_none() {
+            anyhow::bail!("hosted read requires a credential file");
         }
-        ensure!(
-            crate::net::hosted_url_allowed(&url, self.origin.scheme() == "http"),
-            "hosted request URL refused"
-        );
+        let body_bytes = payload
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("invalid hosted request payload"))?;
         let context = RequestContext::capture(self, endpoint, parameter, meta);
-        let mut request = self
-            .client
-            .request(endpoint.method(), url)
-            .timeout(deadline);
-        if endpoint.authenticated() {
-            let key = self
-                .key
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("hosted read requires a credential file"))?;
-            request = request.header("X-Api-Key", key);
-        }
-        if let Some(payload) = payload {
-            request = request.json(payload);
-        }
-        let request = request
-            .build()
-            .map_err(|_| anyhow::anyhow!("invalid hosted request"))?;
-        let retryable_stale_pool =
-            !endpoint.is_effect() && endpoint.method() == reqwest::Method::GET;
+        let is_effect = endpoint.is_effect();
+        let allow_status_failover = !is_effect && endpoint.method() == reqwest::Method::GET;
+        let plan = RequestExecutionPlan {
+            urls,
+            method: endpoint.method(),
+            authenticated: endpoint.authenticated(),
+            body_bytes,
+            deadline,
+            is_effect,
+            allow_status_failover,
+            fence_token: fence_token.unwrap_or_else(|| self.router.fence().capture_token()),
+            effect_cutoff,
+        };
+        // Validate request construction synchronously before returning (preserves dispatch preflight).
+        let _ = Self::build_attempt_request(&self.client, &plan, self.key.as_ref(), 0, deadline)?;
         Ok(Self::complete_request(
             self.client.clone(),
-            request,
+            Arc::clone(&self.router),
+            plan,
             self.key.clone(),
             context,
-            deadline,
-            retryable_stale_pool,
             header_slot,
         ))
     }
@@ -682,106 +865,490 @@ impl Protocol {
         false
     }
 
-    async fn complete_request(
-        client: Client,
-        request: reqwest::Request,
-        key: Option<HeaderValue>,
-        context: RequestContext,
-        deadline: Duration,
-        retryable_stale_pool: bool,
-        header_slot: Option<HeaderRestrictionsSlot>,
-    ) -> Result<HostedResponse> {
-        let started = std::time::Instant::now();
-        let retry_request = retryable_stale_pool.then(|| request.try_clone()).flatten();
-        let mut response = match client.execute(request).await {
-            Ok(response) => response,
-            Err(error)
-                if retryable_stale_pool
-                    && Self::is_stale_pooled_connection_error(&error)
-                    && let Some(mut cloned) = retry_request
-                    && let Some(remaining) = deadline.checked_sub(started.elapsed())
-                    && !remaining.is_zero() =>
-            {
-                *cloned.timeout_mut() = Some(remaining);
-                client
-                    .execute(cloned)
-                    .await
-                    .map_err(|retry_err| anyhow::Error::new(request_failure(&retry_err)))?
-            }
-            Err(error) => return Err(anyhow::Error::new(request_failure(&error))),
-        };
-        let status = response.status().as_u16();
-        let observed_at = context.monotonic_observed_at();
-        let (header_delay, _) = parse_retry_after_headers_at(response.headers(), SystemTime::now());
-        if let Some(slot) = &header_slot {
-            slot.record(transport::header_restrictions(
-                &context,
-                status,
-                header_delay,
-                observed_at,
-            ));
-        }
-        let assembled = |response| {
-            let completed_at = context.monotonic_completed_at();
-            HostedResponse {
-                context: context.clone(),
-                response,
-                header_retry_after_seconds: header_delay,
-                observed_at,
-                completed_at,
-            }
-        };
-        let unavailable = |failure| {
-            assembled(Response {
-                status,
-                body: Value::Null,
-                retry_after_seconds: header_delay,
-                read_failure: Some(failure),
-            })
-        };
+    async fn read_bounded_body(
+        response: &mut reqwest::Response,
+        deadline_at: Instant,
+    ) -> std::result::Result<Vec<u8>, ReadFailure> {
         if response
             .content_length()
             .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
         {
-            return Ok(unavailable(ReadFailure::ResponseTooLarge));
+            return Err(ReadFailure::ResponseTooLarge);
         }
         let mut bytes = Vec::new();
         loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if chunk.len() <= MAX_RESPONSE_BYTES - bytes.len() => {
+            let remaining = deadline_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ReadFailure::Timeout);
+            }
+            match tokio::time::timeout(remaining, response.chunk()).await {
+                Err(_) => return Err(ReadFailure::Timeout),
+                Ok(Ok(Some(chunk))) if chunk.len() <= MAX_RESPONSE_BYTES - bytes.len() => {
                     bytes.extend_from_slice(&chunk);
                 }
-                Ok(None) => break,
-                Ok(Some(_)) => return Ok(unavailable(ReadFailure::ResponseTooLarge)),
-                Err(error) => {
-                    return Ok(unavailable(if error.is_timeout() {
+                Ok(Ok(None)) => return Ok(bytes),
+                Ok(Ok(Some(_))) => return Err(ReadFailure::ResponseTooLarge),
+                Ok(Err(error)) => {
+                    return Err(if error.is_timeout() {
                         ReadFailure::Timeout
                     } else {
                         ReadFailure::BodyInterrupted
-                    }));
+                    });
                 }
             }
         }
+    }
+
+    async fn complete_request(
+        client: Client,
+        router: Arc<OriginRouter>,
+        plan: RequestExecutionPlan,
+        key: Option<HeaderValue>,
+        context: RequestContext,
+        header_slot: Option<HeaderRestrictionsSlot>,
+    ) -> Result<HostedResponse> {
+        let started = Instant::now();
+        let deadline_at = started + plan.deadline;
         let credential = key
             .as_ref()
             .map(HeaderValue::to_str)
             .transpose()
             .map_err(|_| anyhow::anyhow!("invalid internal credential encoding"))?;
-        let (body, body_delay) = match decode_hosted_body(
-            &bytes,
-            context.endpoint,
-            context.meta.owner,
-            status,
-            credential,
-        ) {
-            Ok(decoded) => decoded,
-            Err(failure) => return Ok(unavailable(failure)),
+        let mut attempt_plan = router.begin(!plan.is_effect);
+        let Some(mut current_origin) = attempt_plan.take_next_origin() else {
+            return Err(anyhow::anyhow!(ReadFailure::Request));
         };
-        Ok(assembled(body.into_response(
-            status,
-            max_delay(header_delay, body_delay),
-        )))
+        // F1: Require current authority/fence admission before initial dispatch to any
+        // alternate origin (e.g. a sticky mirror revoked between task spawn and first poll).
+        if current_origin != 0 && !router.fence().secondary_attempt_allowed(plan.fence_token) {
+            return Err(anyhow::Error::new(ReadFailure::Request));
+        }
+        let mut visited_alternate = false;
+        let mut last_outage_reason: Option<OriginFailure> = None;
+        let mut probe_primary_failure: Option<OriginFailure> = None;
+
+        let request_kind = if plan.is_effect {
+            routing_kernel::RequestKind::Effect
+        } else if plan.allow_status_failover {
+            routing_kernel::RequestKind::ReadGet
+        } else {
+            routing_kernel::RequestKind::ReadNonGet
+        };
+        let step_guard = |now: Instant| routing_kernel::StepGuard {
+            fence_allows_secondary: router.fence().secondary_attempt_allowed(plan.fence_token),
+            deadline_remaining: !deadline_at.saturating_duration_since(now).is_zero(),
+            effect_cutoff_valid: plan
+                .effect_cutoff
+                .as_ref()
+                .is_none_or(|cutoff| cutoff.allows_preconnect_advance(now)),
+        };
+
+        loop {
+            let remaining = deadline_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if let Some(reason) = probe_primary_failure {
+                    router.record_probe_outage(&mut attempt_plan, reason);
+                }
+                return Err(anyhow::Error::new(ReadFailure::Timeout));
+            }
+            let request = Self::build_attempt_request(
+                &client,
+                &plan,
+                key.as_ref(),
+                current_origin,
+                remaining,
+            )?;
+            let use_header_budget = !plan.is_effect && attempt_plan.unvisited_distinct() > 0;
+            let execute_result = if use_header_budget {
+                let header_budget = attempt_plan
+                    .read_header_budget(remaining, router.plan().read_attempt_timeout());
+                match tokio::time::timeout(header_budget, client.execute(request)).await {
+                    Ok(res) => Ok(res),
+                    Err(_) => Err(()),
+                }
+            } else {
+                Ok(client.execute(request).await)
+            };
+
+            let mut response = match execute_result {
+                Err(()) => {
+                    if attempt_plan.is_primary_probe() && current_origin == 0 {
+                        probe_primary_failure.get_or_insert(OriginFailure::HeaderTimeout);
+                    }
+                    let disp = routing_kernel::decide_step(
+                        request_kind,
+                        routing_kernel::AttemptOutcome::ReadConnectOrHeaderTimeout,
+                        step_guard(Instant::now()),
+                        attempt_plan.budget(),
+                    );
+                    if disp == routing_kernel::Disposition::AdvanceOrigin
+                        && let Some(next) = attempt_plan.take_next_origin()
+                    {
+                        last_outage_reason = Some(OriginFailure::HeaderTimeout);
+                        visited_alternate = true;
+                        current_origin = next;
+                        continue;
+                    }
+                    if let Some(reason) = probe_primary_failure {
+                        router.record_probe_outage(&mut attempt_plan, reason);
+                    }
+                    return Err(anyhow::Error::new(ReadFailure::Timeout));
+                }
+                Ok(Err(error)) => {
+                    let (outcome, outage_reason) = if is_effect_preconnect_failure(&error) {
+                        (
+                            routing_kernel::AttemptOutcome::PreConnectFailure,
+                            Some(OriginFailure::Connect),
+                        )
+                    } else if Self::is_stale_pooled_connection_error(&error) {
+                        (
+                            routing_kernel::AttemptOutcome::StalePooledSocket,
+                            Some(OriginFailure::StaleConnection),
+                        )
+                    } else if let Some(failure) = classify_read_transport_failure(&error) {
+                        (
+                            routing_kernel::AttemptOutcome::ReadConnectOrHeaderTimeout,
+                            Some(failure),
+                        )
+                    } else {
+                        (routing_kernel::AttemptOutcome::PostSendOrBodyFailure, None)
+                    };
+                    if let Some(failure) = outage_reason
+                        && !plan.is_effect
+                        && failure != OriginFailure::StaleConnection
+                        && attempt_plan.is_primary_probe()
+                        && current_origin == 0
+                    {
+                        probe_primary_failure.get_or_insert(failure);
+                    }
+                    match routing_kernel::decide_step(
+                        request_kind,
+                        outcome,
+                        step_guard(Instant::now()),
+                        attempt_plan.budget(),
+                    ) {
+                        routing_kernel::Disposition::RetryStaleSocket
+                            if attempt_plan.try_claim_stale_socket_retry() =>
+                        {
+                            continue;
+                        }
+                        routing_kernel::Disposition::AdvanceOrigin => {
+                            if let Some(next) = attempt_plan.take_next_origin() {
+                                last_outage_reason = outage_reason;
+                                visited_alternate = true;
+                                current_origin = next;
+                                continue;
+                            }
+                            if let Some(reason) = probe_primary_failure {
+                                router.record_probe_outage(&mut attempt_plan, reason);
+                            }
+                            return Err(anyhow::Error::new(request_failure(&error)));
+                        }
+                        _ => {
+                            if let Some(reason) = probe_primary_failure {
+                                router.record_probe_outage(&mut attempt_plan, reason);
+                            }
+                            return Err(anyhow::Error::new(request_failure(&error)));
+                        }
+                    }
+                }
+                Ok(Ok(response)) => response,
+            };
+
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let observed_at = context.monotonic_observed_at();
+            let (header_delay, header_retry_after_invalid) =
+                parse_retry_after_headers_at(response.headers(), SystemTime::now());
+            let header_restrictions =
+                transport::header_restrictions(&context, status, header_delay, observed_at);
+            let has_header_restriction =
+                !header_restrictions.is_empty() || header_retry_after_invalid;
+            if let Some(slot) = &header_slot {
+                slot.record_with_fence(
+                    header_restrictions,
+                    router.fence(),
+                    header_retry_after_invalid,
+                );
+            } else if has_header_restriction {
+                router.fence().note_restriction_received();
+                router.fence().acknowledge_restriction_drained();
+            }
+
+            let assembled = |resp| {
+                let completed_at = context.monotonic_completed_at();
+                HostedResponse {
+                    context: context.clone(),
+                    response: resp,
+                    header_retry_after_seconds: header_delay,
+                    header_retry_after_invalid,
+                    observed_at,
+                    completed_at,
+                }
+            };
+            let unavailable = |failure| {
+                assembled(Response {
+                    status,
+                    body: Value::Null,
+                    retry_after_seconds: header_delay,
+                    read_failure: Some(failure),
+                })
+            };
+
+            let bytes = match Self::read_bounded_body(&mut response, deadline_at).await {
+                Ok(bytes) => bytes,
+                Err(failure) => {
+                    if let Some(reason) = probe_primary_failure {
+                        router.record_probe_outage(&mut attempt_plan, reason);
+                    }
+                    return Ok(unavailable(failure));
+                }
+            };
+
+            // Read-only edge outage check delegated to the formally verified routing kernel.
+            let http_outcome = if status < 500 && !has_header_restriction {
+                routing_kernel::AttemptOutcome::Success
+            } else if crate::net::is_mirror_failover_status(status)
+                && !has_header_restriction
+                && header_delay.is_none()
+                && is_edge_failover_response_safe(content_type.as_deref(), &bytes, credential)
+            {
+                routing_kernel::AttemptOutcome::EdgeOutageHttp
+            } else {
+                routing_kernel::AttemptOutcome::RestrictionOrTerminalHttp
+            };
+            let http_disp = routing_kernel::decide_step(
+                request_kind,
+                http_outcome,
+                step_guard(Instant::now()),
+                attempt_plan.budget(),
+            );
+            if http_outcome == routing_kernel::AttemptOutcome::EdgeOutageHttp
+                && !plan.is_effect
+                && attempt_plan.is_primary_probe()
+                && current_origin == 0
+            {
+                probe_primary_failure.get_or_insert(OriginFailure::EdgeUnavailable);
+            }
+            if http_disp == routing_kernel::Disposition::AdvanceOrigin
+                && let Some(next) = attempt_plan.take_next_origin()
+            {
+                last_outage_reason = Some(OriginFailure::EdgeUnavailable);
+                visited_alternate = true;
+                current_origin = next;
+                continue;
+            }
+
+            let (body, body_delay) = match decode_hosted_body(
+                &bytes,
+                context.endpoint,
+                context.meta.owner,
+                status,
+                credential,
+            ) {
+                Ok(decoded) => decoded,
+                Err(failure) => {
+                    if let Some(reason) = probe_primary_failure {
+                        router.record_probe_outage(&mut attempt_plan, reason);
+                    }
+                    if body_contains_secret(&bytes, credential) {
+                        return Ok(unavailable(ReadFailure::CredentialEchoRedacted));
+                    }
+                    return Ok(unavailable(failure));
+                }
+            };
+            let hosted = assembled(body.into_response(status, max_delay(header_delay, body_delay)));
+            // F2: Publish any body-derived retry restriction to the shared concurrent fence
+            // BEFORE returning the assembled response to the coordinator.
+            let discovered_restrictions = hosted.restrictions();
+            if !discovered_restrictions.is_empty() {
+                if let Some(slot) = &header_slot {
+                    slot.record_with_fence(
+                        discovered_restrictions,
+                        router.fence(),
+                        header_retry_after_invalid,
+                    );
+                } else if !has_header_restriction {
+                    router.fence().note_restriction_received();
+                    router.fence().acknowledge_restriction_drained();
+                }
+            }
+            // F8 + F13: Only usable 2xx responses qualify for sticky routing promotion;
+            // commit any failed-probe outcome once at exit rather than mid-loop.
+            let usable_origin_response =
+                (200..=299).contains(&status) && hosted.response.read_failure.is_none();
+            if usable_origin_response {
+                router.record_success(
+                    &mut attempt_plan,
+                    current_origin,
+                    visited_alternate,
+                    last_outage_reason,
+                );
+            } else if let Some(reason) = probe_primary_failure {
+                router.record_probe_outage(&mut attempt_plan, reason);
+            }
+            return Ok(hosted);
+        }
     }
+}
+
+fn body_contains_secret(bytes: &[u8], credential: Option<&str>) -> bool {
+    let Some(secret) = credential.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let needle = secret.as_bytes();
+    bytes.windows(needle.len()).any(|window| window == needle)
+}
+
+fn content_type_is_json(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let media = ct
+        .split(';')
+        .next()
+        .unwrap_or(ct)
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json" || media == "text/json" || media.ends_with("+json")
+}
+
+fn looks_like_json_body(trimmed: &[u8]) -> bool {
+    let Some(&first) = trimmed.first() else {
+        return false;
+    };
+    if matches!(first, b'{' | b'[' | b'"' | b'\'') {
+        return true;
+    }
+    if matches!(first, b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
+        && serde_json::from_slice::<Value>(trimmed).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+/// Conservative positive classifier for read-only `502/503/504/520..=530` edge failover:
+/// - Credential echoes, JSON Content-Types, and any JSON-shaped / scalar / malformed JSON
+///   bodies are strictly rejected (fail closed).
+/// - Empty gateway responses are permitted.
+/// - Non-empty UTF-8 bodies must contain NO application halt/pause/rate-limit/retry markers
+///   and MUST match an unambiguous HTML or concise plain-text gateway/proxy outage page.
+pub(crate) fn is_edge_failover_response_safe(
+    content_type: Option<&str>,
+    bytes: &[u8],
+    credential: Option<&str>,
+) -> bool {
+    if body_contains_secret(bytes, credential) || content_type_is_json(content_type) {
+        return false;
+    }
+    let trimmed = bytes.trim_ascii();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if looks_like_json_body(trimmed) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(trimmed) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    for forbidden in [
+        HALT_MIDDLEWARE_ERROR,
+        "endpoint temporarily halted",
+        "halt",
+        "pause",
+        "maintenance",
+        "hardening",
+        "disabled",
+        "read-only",
+        "read_only",
+        "readonly",
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "ratelimit",
+        "throttle",
+        "too many requests",
+        "retry after",
+        "retry-after",
+        "retry_after",
+        "backoff",
+        "cooldown",
+        "suspend",
+        "quota",
+        "banned",
+        "revoked",
+        "unauthorized",
+        "forbidden",
+        "rejected",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    if trimmed.starts_with(b"<") {
+        let is_html = lower.contains("<html") || lower.contains("<!doctype html");
+        if !is_html {
+            return false;
+        }
+        return [
+            "502 bad gateway",
+            "503 service temporarily unavailable",
+            "503 service unavailable",
+            "504 gateway time",
+            "bad gateway",
+            "gateway timeout",
+            "gateway time-out",
+            "cloudflare",
+            "cf-ray",
+            "error code: 52",
+            "origin is unreachable",
+            "web server is down",
+            "connection timed out",
+            "<title>502",
+            "<title>503",
+            "<title>504",
+            "<title>52",
+            "<html>502",
+            "<html>503",
+            "<html>504",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    }
+    if trimmed.len() > 256 {
+        return false;
+    }
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        normalized.as_str(),
+        "502 bad gateway"
+            | "bad gateway"
+            | "503 service unavailable"
+            | "503 service temporarily unavailable"
+            | "service unavailable"
+            | "service temporarily unavailable"
+            | "504 gateway timeout"
+            | "504 gateway time-out"
+            | "gateway timeout"
+            | "gateway time-out"
+            | "no healthy upstream"
+            | "origin is unreachable"
+            | "web server is down"
+            | "connection timed out"
+    ) || normalized.starts_with("upstream connect error")
+        || normalized.starts_with("upstream request timeout")
+        || normalized.starts_with("error code: 52")
+}
+
+#[cfg(test)]
+pub(crate) fn is_edge_failover_body_safe(bytes: &[u8], credential: Option<&str>) -> bool {
+    is_edge_failover_response_safe(None, bytes, credential)
 }
 
 #[derive(Debug, PartialEq)]

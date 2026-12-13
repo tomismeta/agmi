@@ -337,6 +337,29 @@ pub(super) fn upgrade_inputs(config: &Path) -> Result<String> {
         }
         Ok(())
     }
+    fn collect_guidance_paths(value: &toml::Value, base: &Path, out: &mut Vec<PathBuf>) {
+        if let Some(table) = value.as_table() {
+            for (key, value) in table {
+                if matches!(
+                    key.as_str(),
+                    "guidance_file"
+                        | "core_guidance_file"
+                        | "rubric_file"
+                        | "sharpen_guidance_file"
+                        | "select_guidance_file"
+                ) {
+                    if let Some(raw) = value
+                        .as_str()
+                        .filter(|s| !s.is_empty() && !s.starts_with('~'))
+                    {
+                        out.push(crate::config::resolve_path(base, Path::new(raw)));
+                    }
+                } else {
+                    collect_guidance_paths(value, base, out);
+                }
+            }
+        }
+    }
     let bytes = crate::config::Config::read_file_bytes(config)?;
     let value: toml::Value = toml::from_str(std::str::from_utf8(&bytes)?)?;
     let mut hash = Sha256::new();
@@ -348,6 +371,55 @@ pub(super) fn upgrade_inputs(config: &Path) -> Result<String> {
         include_al,
         &mut hash,
     )?;
+    let companion = crate::fs_util::origins_companion_path(config);
+    if let Ok(parsed) = crate::config::Config::parse_bytes(config, &bytes, false) {
+        crate::config::ensure_companion_target_safe(&parsed, config, &companion)
+            .context("origin fallback companion targets a protected artifact during update")?;
+    } else {
+        let absolute_config = if config.is_absolute() {
+            config.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(config)
+        };
+        let root = absolute_config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("missing config parent")?;
+        let cred_file = value
+            .get("network")
+            .and_then(|v| v.get("credential_file"))
+            .and_then(toml::Value::as_str)
+            .filter(|s| !s.is_empty() && !s.starts_with('~'))
+            .map(|s| crate::config::resolve_path(root, Path::new(s)))
+            .unwrap_or_default();
+        let state_dir = value
+            .get("state_dir")
+            .and_then(toml::Value::as_str)
+            .filter(|s| !s.is_empty() && !s.starts_with('~'))
+            .map(|s| crate::config::resolve_path(root, Path::new(s)))
+            .unwrap_or_else(|| crate::config::default_state_dir_for_config(&absolute_config));
+        let mut guidance_paths = Vec::new();
+        collect_guidance_paths(&value, root, &mut guidance_paths);
+        let guidance_refs: Vec<&Path> = guidance_paths.iter().map(PathBuf::as_path).collect();
+        ensure!(
+            !crate::fs_util::is_companion_target_reserved(
+                &absolute_config,
+                &cred_file,
+                &state_dir,
+                &guidance_refs,
+                &companion,
+            ),
+            "origin fallback companion targets a protected artifact during update"
+        );
+    }
+    match crate::fs_util::read_bounded_regular(&companion, 65536, false) {
+        Ok(companion_bytes) => {
+            hash.update(b"\0agmi.origins.v1\0");
+            hash.update(&companion_bytes);
+        }
+        Err(crate::fs_util::RegularReadError::NotFound) => {}
+        Err(_) => anyhow::bail!("cannot read origin fallback companion during update"),
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 

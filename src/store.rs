@@ -3503,13 +3503,14 @@ impl Store {
         self.runtime_state_with_mode(config, reload_blocked, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn runtime_state_with_mode(
         &self,
         config: &Config,
         reload_blocked: bool,
         once: bool,
     ) -> Result<()> {
-        self.runtime_state_for_instance(config, reload_blocked, once, None)
+        self.runtime_state_for_instance(config, reload_blocked, once, None, None)
     }
 
     pub(crate) fn runtime_state_for_instance(
@@ -3518,6 +3519,7 @@ impl Store {
         reload_blocked: bool,
         once: bool,
         instance: Option<&str>,
+        origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
     ) -> Result<()> {
         self.continuity()?;
         // Reserve the writer before reading metadata that concurrent lane controls can change.
@@ -3547,6 +3549,9 @@ impl Store {
                 id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         });
         policy["update_background"] = crate::update::advisory::background_policy();
+        if let Some(delivery) = origin_delivery {
+            policy["origin_delivery"] = serde_json::to_value(delivery)?;
+        }
         let mut revisions = serde_json::Map::new();
         for lane in LaneId::ALL {
             revisions.insert(

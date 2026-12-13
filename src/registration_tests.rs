@@ -14,6 +14,11 @@ fn options() -> CreateOptions {
         retry_rejected: false,
         api: ApiEndpoints::default(),
         trusted_origins: NetworkConfig::default().trusted_origins,
+        fallback_origins: Vec::new(),
+        default_minepoa_mirror: false,
+        emit_failover_notice: false,
+        connect_timeout_seconds: None,
+        read_attempt_seconds: None,
     }
 }
 fn fixture(paths: &Paths, body: Value, status: u16, header_delay: Option<u64>) -> Saved {
@@ -501,4 +506,573 @@ async fn predecessor_ambiguous_canonical_capture_enforces_rollback_hold_without_
     assert_eq!(fs::read(paths.capture(1)).unwrap(), canonical_bytes);
     assert!(!paths.intent(2).exists());
     assert!(!paths.pending_capture(1).exists());
+}
+
+#[tokio::test]
+async fn registration_challenge_failover_pins_register_to_challenge_origin_and_rejects_origins_filename()
+ {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Reject `.origins.toml` as a registration config path.
+    assert!(Paths::new(&dir.path().join("config.toml.origins.toml")).is_err());
+
+    // Primary returns 502 Bad Gateway (no Retry-After); mirror serves challenge AND receives pinned POST /register.
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_url = format!("http://{}", primary.local_addr().unwrap());
+    let mirror_url = format!("http://{}", mirror.local_addr().unwrap());
+
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let ph = Arc::clone(&primary_hits);
+    let p_task = tokio::spawn(async move {
+        let (mut sock, _) = primary.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        ph.fetch_add(1, Ordering::SeqCst);
+        sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway")
+            .await
+            .unwrap();
+        // Primary must NOT receive the POST /register after challenge succeeded on mirror.
+        let extra = tokio::time::timeout(Duration::from_millis(250), primary.accept()).await;
+        assert!(
+            extra.is_err(),
+            "primary must not receive POST after mirror issued challenge"
+        );
+    });
+
+    let mh = Arc::clone(&mirror_hits);
+    let m_task = tokio::spawn(async move {
+        let expires = now().unwrap() + 120;
+        let pow_body = serde_json::to_vec(&json!({
+            "challenge": "mirror-challenge-1",
+            "bits": 1,
+            "expires_ts": expires,
+            "algo": "fixture-sha256-bits"
+        }))
+        .unwrap();
+        let (mut s1, _) = mirror.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s1.read(&mut buf).await;
+        mh.fetch_add(1, Ordering::SeqCst);
+        s1.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                pow_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        s1.write_all(&pow_body).await.unwrap();
+
+        let (mut s2, _) = mirror.accept().await.unwrap();
+        let mut req_bytes = Vec::new();
+        while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s2.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            req_bytes.extend_from_slice(&buf[..n]);
+        }
+        let header_end = req_bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head_str = String::from_utf8_lossy(&req_bytes[..header_end]).to_string();
+        assert!(head_str.starts_with("POST "));
+        let content_len = head_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while req_bytes.len() < header_end + content_len {
+            let n = s2.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            req_bytes.extend_from_slice(&buf[..n]);
+        }
+        mh.fetch_add(1, Ordering::SeqCst);
+        let addr = format!("poa1{}", "1".repeat(32));
+        let reg_body = serde_json::to_vec(&json!({
+            "ok": true,
+            "address": addr,
+            "api_key": "pk_mirror_registered_key_123456"
+        }))
+        .unwrap();
+        s2.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reg_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        s2.write_all(&reg_body).await.unwrap();
+        let _ = s2.shutdown().await;
+    });
+
+    let cfg_path = dir.path().join("acct").join("config.toml");
+    let mut opts = options();
+    opts.base_url = primary_url.clone();
+    opts.trusted_origins = vec![primary_url.clone(), mirror_url.clone()];
+    opts.fallback_origins = vec![mirror_url];
+    opts.connect_timeout_seconds = Some(2);
+    opts.read_attempt_seconds = Some(3);
+
+    let out = create(&cfg_path, opts, true).await.unwrap();
+    assert_eq!(out["created"], true);
+    assert_eq!(out["base_url"], primary_url);
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_hits.load(Ordering::SeqCst), 2);
+    p_task.await.unwrap();
+    m_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn registration_challenge_does_not_failover_on_retry_after_503() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_url = format!("http://{}", primary.local_addr().unwrap());
+    let mirror_url = format!("http://{}", mirror.local_addr().unwrap());
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let mh = Arc::clone(&mirror_hits);
+
+    let p_task = tokio::spawn(async move {
+        let (mut sock, _) = primary.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let m_task = tokio::spawn(async move {
+        if let Ok(Ok((mut s, _))) =
+            tokio::time::timeout(Duration::from_millis(250), mirror.accept()).await
+        {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            mh.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let cfg_path = dir.path().join("acct").join("config.toml");
+    let mut opts = options();
+    opts.base_url = primary_url.clone();
+    opts.trusted_origins = vec![primary_url, mirror_url.clone()];
+    opts.fallback_origins = vec![mirror_url];
+
+    let err = create(&cfg_path, opts, true).await.unwrap_err();
+    let (code, _, details) = error_details(&err).unwrap();
+    assert_eq!(code, "registration_challenge_unavailable");
+    assert_eq!(details["http_status"], 503);
+    assert_eq!(details["retry_after_seconds"], 45);
+    p_task.await.unwrap();
+    m_task.await.unwrap();
+    assert_eq!(mirror_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn registration_challenge_preserves_restriction_headers_on_slow_and_stalled_bodies() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Case 1: Slow body exceeding `read_attempt_seconds` (1s) but finishing within `http_seconds` (5s).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let mirror_url = format!("http://{}", mirror.local_addr().unwrap());
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let p_task = tokio::spawn(async move {
+            let (mut sock, _) = primary.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 45\r\nContent-Length: 32\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            let _ = sock
+                .write_all(b"{\"error\":\"service_unavailable!\"}")
+                .await;
+            let _ = sock.shutdown().await;
+        });
+        let m_task = tokio::spawn(async move {
+            tokio::select! {
+                res = mirror.accept() => {
+                    if let Ok((mut s, _)) = res {
+                        let mut buf = [0u8; 256];
+                        let _ = s.read(&mut buf).await;
+                        mh.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ = &mut stop_rx => {}
+            }
+        });
+
+        let cfg_path = dir.path().join("acct").join("config.toml");
+        let mut opts = options();
+        opts.base_url = primary_url.clone();
+        opts.trusted_origins = vec![primary_url, mirror_url.clone()];
+        opts.fallback_origins = vec![mirror_url];
+        opts.read_attempt_seconds = Some(1);
+        opts.http_seconds = 5;
+
+        let err = create(&cfg_path, opts, true).await.unwrap_err();
+        let _ = stop_tx.send(());
+        let (code, _, details) = error_details(&err).unwrap();
+        assert_eq!(code, "registration_challenge_unavailable");
+        assert_eq!(details["http_status"], 503);
+        assert_eq!(details["retry_after_seconds"], 45);
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 0);
+    }
+
+    // Case 2: Slow body stalling past overall `http_seconds` (2s) after restriction headers arrived.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let mirror_url = format!("http://{}", mirror.local_addr().unwrap());
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (p_stop_tx, mut p_stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let p_task = tokio::spawn(async move {
+            let (mut sock, _) = primary.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 32\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                _ = &mut p_stop_rx => {}
+            }
+        });
+        let m_task = tokio::spawn(async move {
+            tokio::select! {
+                res = mirror.accept() => {
+                    if let Ok((mut s, _)) = res {
+                        let mut buf = [0u8; 256];
+                        let _ = s.read(&mut buf).await;
+                        mh.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ = &mut stop_rx => {}
+            }
+        });
+
+        let cfg_path = dir.path().join("acct").join("config.toml");
+        let mut opts = options();
+        opts.base_url = primary_url.clone();
+        opts.trusted_origins = vec![primary_url, mirror_url.clone()];
+        opts.fallback_origins = vec![mirror_url];
+        opts.read_attempt_seconds = Some(1);
+        opts.http_seconds = 2;
+
+        let err = create(&cfg_path, opts, true).await.unwrap_err();
+        let _ = stop_tx.send(());
+        let _ = p_stop_tx.send(());
+        let (code, _, details) = error_details(&err).unwrap();
+        assert_eq!(code, "registration_challenge_unavailable");
+        assert_eq!(details["http_status"], 429);
+        assert_eq!(details["retry_after_seconds"], 45);
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn registration_default_mirror_preserves_n_minus_1_retained_binding_and_keeps_explicit_conflicts()
+ {
+    let shipped = NetworkConfig::default();
+    let make_minepoa_opts = |default_minepoa_mirror: bool, retry_rejected: bool| CreateOptions {
+        label: "retained-node".into(),
+        chain: shipped.chain.clone(),
+        base_url: shipped.base_url.clone(),
+        invited_by: None,
+        pow_seconds: 30,
+        http_seconds: 30,
+        max_pow_bits: 24,
+        max_pow_hashes: 67_108_864,
+        expected_pow_algo: Some("fixture-sha256-bits".into()),
+        retry_rejected,
+        api: shipped.api.clone(),
+        trusted_origins: shipped.trusted_origins.clone(),
+        fallback_origins: Vec::new(),
+        default_minepoa_mirror,
+        emit_failover_notice: false,
+        connect_timeout_seconds: None,
+        read_attempt_seconds: None,
+    };
+
+    // 1. Fresh MinePOA registration applies the new dual-origin default.
+    let fresh_root = private_root();
+    let fresh_cfg = fresh_root.path().join("config.toml");
+    let fresh_plan = create(&fresh_cfg, make_minepoa_opts(true, false), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh_plan["trusted_origins"],
+        json!([
+            crate::net::MINEPOA_PRIMARY_ORIGIN,
+            crate::net::MINEPOA_MIRROR_ORIGIN,
+        ])
+    );
+    assert_eq!(
+        fresh_plan["fallback_origins"],
+        json!([crate::net::MINEPOA_MIRROR_ORIGIN])
+    );
+
+    // 2. N-1 retained rejected registration (primary-only trust) preserves single-origin binding
+    //    under default candidate options, while explicit conflicting --network-config still rejects.
+    let n1_root = private_root();
+    let n1_paths = Paths::new(&n1_root.path().join("config.toml")).unwrap();
+    let n1_opts = make_minepoa_opts(false, false);
+    let n1_binding = binding(
+        &n1_paths,
+        &n1_opts,
+        crate::config::default_state_dir_for_config(&n1_paths.config),
+    )
+    .unwrap();
+    let n1_intent = Intent {
+        schema: 1,
+        attempt: 1,
+        created_at: now().unwrap(),
+        binding: n1_binding,
+        challenge: "n1-challenge".into(),
+        nonce: "1".into(),
+        bits: 3,
+        expires_ts: now().unwrap() + 120,
+        algo: "fixture-sha256-bits".into(),
+    };
+    let n1_intent_hash = digest(&serde_json::to_vec(&n1_intent).unwrap());
+    let n1_body = serde_json::to_vec(&json!({"ok":false,"retry_after_seconds":3600})).unwrap();
+    let n1_capture = Capture {
+        schema: 1,
+        intent_sha256: n1_intent_hash.clone(),
+        status: 429,
+        received_at: now().unwrap(),
+        retry_after_seconds: Some(3600),
+        retry_after_invalid: false,
+        body_sha256: digest(&n1_body),
+        body_len: n1_body.len(),
+        body: n1_body,
+        complete: true,
+    };
+    let n1_saved = Saved {
+        intent: n1_intent,
+        intent_hash: n1_intent_hash,
+        capture: Some(n1_capture),
+        capture_staged: false,
+    };
+    write_saved(&n1_paths, &n1_saved);
+
+    // Plan preserves single-origin binding with no fallback.
+    let plan = create(&n1_paths.config, make_minepoa_opts(true, true), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan["trusted_origins"],
+        json!([crate::net::MINEPOA_PRIMARY_ORIGIN])
+    );
+    assert_eq!(plan["fallback_origins"], json!([]));
+
+    // Confirmed call without --retry-rejected returns retained rejection (no conflict).
+    let summary_out = create(&n1_paths.config, make_minepoa_opts(true, false), true)
+        .await
+        .unwrap();
+    assert_eq!(summary_out["stage"], "rejected");
+
+    // Confirmed call with --retry-rejected passes binding equality and reaches the retry floor
+    // gate (not registration_conflict), keeping single-origin delivery.
+    let floor_err = create(&n1_paths.config, make_minepoa_opts(true, true), true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_details(&floor_err).unwrap().0,
+        "registration_retry_floor"
+    );
+    let (resolved_trust, resolved_fb) =
+        resolve_effective_origins(&make_minepoa_opts(true, true), Some(&n1_saved));
+    assert_eq!(
+        resolved_trust,
+        vec![crate::net::MINEPOA_PRIMARY_ORIGIN.to_owned()]
+    );
+    assert!(resolved_fb.is_empty());
+
+    // Explicit conflicting --network-config (dual-origin without default_minepoa_mirror) MUST still conflict.
+    let mut explicit_dual = make_minepoa_opts(false, true);
+    explicit_dual.trusted_origins = vec![
+        crate::net::MINEPOA_PRIMARY_ORIGIN.into(),
+        crate::net::MINEPOA_MIRROR_ORIGIN.into(),
+    ];
+    explicit_dual.fallback_origins = vec![crate::net::MINEPOA_MIRROR_ORIGIN.into()];
+    let conflict_err = create(&n1_paths.config, explicit_dual, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_details(&conflict_err).unwrap().0,
+        "registration_conflict"
+    );
+
+    // 3. Retained N-1 single-origin Created capture succeeds cleanly on confirmed `create` with default mirror enabled.
+    let created_root = private_root();
+    let created_paths = Paths::new(&created_root.path().join("config.toml")).unwrap();
+    let created_binding = binding(
+        &created_paths,
+        &n1_opts,
+        crate::config::default_state_dir_for_config(&created_paths.config),
+    )
+    .unwrap();
+    let created_intent = Intent {
+        schema: 1,
+        attempt: 1,
+        created_at: now().unwrap(),
+        binding: created_binding,
+        challenge: "n1-created-challenge".into(),
+        nonce: "1".into(),
+        bits: 3,
+        expires_ts: now().unwrap() + 120,
+        algo: "fixture-sha256-bits".into(),
+    };
+    let created_intent_hash = digest(&serde_json::to_vec(&created_intent).unwrap());
+    let created_body = serde_json::to_vec(&json!({
+        "ok": true,
+        "address": format!("poa1{}", "1".repeat(32)),
+        "api_key": "pk_n1_retained_created_key"
+    }))
+    .unwrap();
+    let created_capture = Capture {
+        schema: 1,
+        intent_sha256: created_intent_hash.clone(),
+        status: 200,
+        received_at: now().unwrap(),
+        retry_after_seconds: None,
+        retry_after_invalid: false,
+        body_sha256: digest(&created_body),
+        body_len: created_body.len(),
+        body: created_body,
+        complete: true,
+    };
+    write_saved(
+        &created_paths,
+        &Saved {
+            intent: created_intent,
+            intent_hash: created_intent_hash,
+            capture: Some(created_capture),
+            capture_staged: false,
+        },
+    );
+    let created_out = create(&created_paths.config, make_minepoa_opts(true, false), true)
+        .await
+        .unwrap();
+    assert_eq!(created_out["stage"], "created");
+    assert_eq!(
+        fs::read(&created_paths.credential).unwrap(),
+        b"pk_n1_retained_created_key"
+    );
+
+    // 4. Retained dual-origin binding still rejects explicit `--no-mirror` (`default_minepoa_mirror = false`).
+    let dual_root = private_root();
+    let dual_paths = Paths::new(&dual_root.path().join("config.toml")).unwrap();
+    let mut dual_init_opts = make_minepoa_opts(false, false);
+    dual_init_opts.trusted_origins = vec![
+        crate::net::MINEPOA_PRIMARY_ORIGIN.into(),
+        crate::net::MINEPOA_MIRROR_ORIGIN.into(),
+    ];
+    let dual_binding = binding(
+        &dual_paths,
+        &dual_init_opts,
+        crate::config::default_state_dir_for_config(&dual_paths.config),
+    )
+    .unwrap();
+    let dual_intent = Intent {
+        schema: 1,
+        attempt: 1,
+        created_at: now().unwrap(),
+        binding: dual_binding,
+        challenge: "dual-origin-challenge".into(),
+        nonce: "1".into(),
+        bits: 3,
+        expires_ts: now().unwrap() + 120,
+        algo: "fixture-sha256-bits".into(),
+    };
+    let dual_intent_hash = digest(&serde_json::to_vec(&dual_intent).unwrap());
+    let dual_body = serde_json::to_vec(&json!({"ok":false,"retry_after_seconds":3600})).unwrap();
+    let dual_capture = Capture {
+        schema: 1,
+        intent_sha256: dual_intent_hash.clone(),
+        status: 429,
+        received_at: now().unwrap(),
+        retry_after_seconds: Some(3600),
+        retry_after_invalid: false,
+        body_sha256: digest(&dual_body),
+        body_len: dual_body.len(),
+        body: dual_body,
+        complete: true,
+    };
+    write_saved(
+        &dual_paths,
+        &Saved {
+            intent: dual_intent,
+            intent_hash: dual_intent_hash,
+            capture: Some(dual_capture),
+            capture_staged: false,
+        },
+    );
+
+    // Default mirror options match the dual-origin retained binding.
+    let dual_floor = create(&dual_paths.config, make_minepoa_opts(true, true), true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_details(&dual_floor).unwrap().0,
+        "registration_retry_floor"
+    );
+
+    // Explicit `--no-mirror` against dual-origin retained binding MUST still reject.
+    let no_mirror_conflict = create(&dual_paths.config, make_minepoa_opts(false, true), true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_details(&no_mirror_conflict).unwrap().0,
+        "registration_conflict"
+    );
 }

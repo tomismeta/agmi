@@ -1,11 +1,19 @@
+pub mod origins;
+
 use anyhow::Result;
 use reqwest::{Client, ClientBuilder, Url};
 use std::time::Duration;
 
+pub const MINEPOA_PRIMARY_ORIGIN: &str = "https://minepoa.com";
+pub const MINEPOA_MIRROR_ORIGIN: &str = "https://minepoa.org";
+pub(crate) const DEFAULT_HOSTED_CONNECT_TIMEOUT_SECONDS: u64 = 15;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientKind {
     Hosted,
+    HostedWithConnectTimeout(Duration),
     Registration(Duration),
+    RegistrationWithConnectTimeout(Duration, Duration),
     PublicReports,
     Release,
     Advisory,
@@ -24,7 +32,14 @@ fn base_builder() -> ClientBuilder {
 pub(crate) fn client(kind: ClientKind) -> Result<Client> {
     let builder = match kind {
         ClientKind::Hosted => base_builder()
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(DEFAULT_HOSTED_CONNECT_TIMEOUT_SECONDS))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_keepalive_interval(Duration::from_secs(10))
+            .tcp_keepalive_retries(3)
+            .pool_idle_timeout(Duration::from_secs(45))
+            .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION"))),
+        ClientKind::HostedWithConnectTimeout(connect_timeout) => base_builder()
+            .connect_timeout(connect_timeout)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_keepalive_interval(Duration::from_secs(10))
             .tcp_keepalive_retries(3)
@@ -33,6 +48,10 @@ pub(crate) fn client(kind: ClientKind) -> Result<Client> {
         ClientKind::Registration(timeout) => base_builder()
             .timeout(timeout)
             .connect_timeout(timeout)
+            .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION"))),
+        ClientKind::RegistrationWithConnectTimeout(timeout, connect_timeout) => base_builder()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(connect_timeout))
             .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION"))),
         ClientKind::PublicReports => base_builder()
             .https_only(true)
@@ -53,6 +72,10 @@ pub(crate) fn client(kind: ClientKind) -> Result<Client> {
     builder
         .build()
         .map_err(|_| anyhow::anyhow!("HTTP client initialization failed"))
+}
+
+pub(crate) fn is_mirror_failover_status(status: u16) -> bool {
+    matches!(status, 502..=504 | 520..=530)
 }
 
 pub(crate) fn is_loopback(url: &Url) -> bool {

@@ -79,6 +79,13 @@ pub enum RegularReadError {
     Io,
 }
 
+/// Derive the optional strict companion origin-fallback policy path (`<config>.origins.toml`).
+pub fn origins_companion_path(config_path: &Path) -> PathBuf {
+    let mut name = config_path.as_os_str().to_os_string();
+    name.push(".origins.toml");
+    PathBuf::from(name)
+}
+
 /// Reserved configuration, credential, and durable-state boundaries checked
 /// both by path/parent identity and against an opened file descriptor's inode.
 pub(crate) struct ReservedContext<'a> {
@@ -1012,6 +1019,12 @@ fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>
     if config_id == Some(opened_id) {
         return true;
     }
+    let companion = origins_companion_path(reserved.config_path);
+    let resolved_companion = canonicalize_existing_prefix(&companion);
+    let companion_id = file_identity(&companion).or_else(|| file_identity(&resolved_companion));
+    if companion_id == Some(opened_id) {
+        return true;
+    }
     if !reserved.credential_file.as_os_str().is_empty() {
         let resolved_cred = fs::canonicalize(reserved.credential_file)
             .unwrap_or_else(|_| canonicalize_existing_prefix(reserved.credential_file));
@@ -1067,12 +1080,15 @@ pub(crate) fn is_reserved_target(
 ) -> bool {
     let resolved_target = canonicalize_existing_prefix(target);
     let resolved_config = canonicalize_existing_prefix(config_path);
+    let companion = origins_companion_path(config_path);
+    let resolved_companion = canonicalize_existing_prefix(&companion);
     let resolved_state = canonicalize_existing_prefix(state_dir);
     let resolved_cred = (!credential_file.as_os_str().is_empty()).then(|| {
         fs::canonicalize(credential_file)
             .unwrap_or_else(|_| canonicalize_existing_prefix(credential_file))
     });
     if resolved_target == resolved_config
+        || resolved_target == resolved_companion
         || resolved_cred.as_ref() == Some(&resolved_target)
         || resolved_target.starts_with(&resolved_state)
     {
@@ -1081,6 +1097,7 @@ pub(crate) fn is_reserved_target(
     #[cfg(unix)]
     {
         let config_id = file_identity(config_path).or_else(|| file_identity(&resolved_config));
+        let companion_id = file_identity(&companion).or_else(|| file_identity(&resolved_companion));
         let cred_id = (!credential_file.as_os_str().is_empty()).then(|| {
             file_identity(credential_file)
                 .or_else(|| resolved_cred.as_deref().and_then(file_identity))
@@ -1099,6 +1116,7 @@ pub(crate) fn is_reserved_target(
         let reg_ids = config_dir_registration_ids(config_path);
         for tid in target_ids.into_iter().flatten() {
             if config_id == Some(tid)
+                || companion_id == Some(tid)
                 || cred_id == Some(tid)
                 || state_id == Some(tid)
                 || reg_ids.contains(&tid)
@@ -1109,6 +1127,7 @@ pub(crate) fn is_reserved_target(
         // Reserve absent config/credential/registration names relative to their actual parent
         // directory so case-insensitive aliases cannot occupy a missing protected path.
         if same_parent_case_insensitive_name(&resolved_target, &resolved_config)
+            || same_parent_case_insensitive_name(&resolved_target, &resolved_companion)
             || resolved_cred
                 .as_deref()
                 .is_some_and(|cred| same_parent_case_insensitive_name(&resolved_target, cred))
@@ -1125,6 +1144,126 @@ pub(crate) fn is_reserved_target(
         }
     }
     is_reserved_system_namespace(target)
+}
+
+/// Companion-specific reserved-target policy for `<config>.origins.toml`.
+/// Excludes the companion's own reservation (unlike `is_reserved_target`), while
+/// rejecting reserved system namespaces, symlinks, `config_path`, `credential_file`,
+/// `state_dir` (and any descendant), registration evidence, and all configured
+/// guidance/rubric files via canonical paths, case-insensitive same-parent checks,
+/// and OS `(dev, ino)` identity.
+pub(crate) fn is_companion_target_reserved(
+    config_path: &Path,
+    credential_file: &Path,
+    state_dir: &Path,
+    guidance_paths: &[&Path],
+    companion_path: &Path,
+) -> bool {
+    if is_reserved_system_namespace(companion_path) {
+        return true;
+    }
+    if let Ok(meta) = fs::symlink_metadata(companion_path)
+        && meta.file_type().is_symlink()
+    {
+        return true;
+    }
+    let resolved_companion = canonicalize_existing_prefix(companion_path);
+    let resolved_config = canonicalize_existing_prefix(config_path);
+    let resolved_state = canonicalize_existing_prefix(state_dir);
+    let resolved_cred = (!credential_file.as_os_str().is_empty()).then(|| {
+        fs::canonicalize(credential_file)
+            .unwrap_or_else(|_| canonicalize_existing_prefix(credential_file))
+    });
+    let resolved_guidance: Vec<PathBuf> = guidance_paths
+        .iter()
+        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| canonicalize_existing_prefix(path)))
+        .collect();
+    if resolved_companion == resolved_config
+        || resolved_cred.as_ref() == Some(&resolved_companion)
+        || (!credential_file.as_os_str().is_empty()
+            && canonicalize_existing_prefix(credential_file) == resolved_companion)
+        || resolved_companion == resolved_state
+        || resolved_companion.starts_with(&resolved_state)
+        || resolved_guidance
+            .iter()
+            .any(|path| path == &resolved_companion)
+        || guidance_paths
+            .iter()
+            .any(|path| canonicalize_existing_prefix(path) == resolved_companion)
+    {
+        return true;
+    }
+    if let Some(name) = resolved_companion.file_name()
+        && is_registration_artifact_name(name)
+        && resolved_companion.parent() == resolved_config.parent()
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let symlink_id = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        let companion_ids = [
+            symlink_id(companion_path),
+            file_identity(companion_path),
+            file_identity(&resolved_companion),
+        ];
+        let config_ids = [
+            symlink_id(config_path),
+            file_identity(config_path),
+            file_identity(&resolved_config),
+        ];
+        let cred_ids = if credential_file.as_os_str().is_empty() {
+            [None, None, None]
+        } else {
+            [
+                symlink_id(credential_file),
+                file_identity(credential_file),
+                resolved_cred.as_deref().and_then(file_identity),
+            ]
+        };
+        let state_id = reserved_state_identity(state_dir);
+        let reg_ids = config_dir_registration_ids(config_path);
+        let mut guidance_ids = Vec::with_capacity(guidance_paths.len() * 3);
+        for (raw, resolved) in guidance_paths.iter().zip(&resolved_guidance) {
+            guidance_ids.extend(
+                [symlink_id(raw), file_identity(raw), file_identity(resolved)]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        for cid in companion_ids.into_iter().flatten() {
+            if config_ids.into_iter().flatten().any(|id| id == cid)
+                || cred_ids.into_iter().flatten().any(|id| id == cid)
+                || state_id == Some(cid)
+                || reg_ids.contains(&cid)
+                || guidance_ids.contains(&cid)
+            {
+                return true;
+            }
+        }
+        if same_parent_case_insensitive_name(&resolved_companion, &resolved_config)
+            || resolved_cred
+                .as_deref()
+                .is_some_and(|cred| same_parent_case_insensitive_name(&resolved_companion, cred))
+            || resolved_guidance
+                .iter()
+                .any(|path| same_parent_case_insensitive_name(&resolved_companion, path))
+            || target_is_registration_artifact(config_path, &resolved_companion)
+        {
+            return true;
+        }
+        if let Some(sid) = state_id
+            && path_ancestors_match_id(companion_path, sid)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolve symlinks component-by-component before collapsing `..` (including missing tails),

@@ -1,6 +1,9 @@
 //! Local, private administration. No journal initialization, provider or network calls.
 use crate::capability::LaneId;
-use crate::config::{Config, resolve_path, validate_guidance_bytes};
+use crate::config::{
+    Config, LoadedOriginPolicy, OriginFallbackPolicy, resolve_path, validate_guidance_bytes,
+};
+pub use crate::net::{MINEPOA_MIRROR_ORIGIN, MINEPOA_PRIMARY_ORIGIN};
 use crate::store::{AccountAdmissionGuard, AccountLock, Store, admin_identity_initialized};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -43,6 +46,7 @@ fn io_error() -> anyhow::Error {
 #[derive(Debug)]
 enum RevisionField {
     ConfigFile,
+    OriginsFile,
     GuidanceConfigFile,
     GuidanceContent,
 }
@@ -85,6 +89,11 @@ pub fn revision_conflict_details(error: &anyhow::Error) -> Option<Value> {
     let conflict = error.downcast_ref::<RevisionConflict>()?;
     let (flag, revision_field, refresh) = match conflict.field {
         RevisionField::ConfigFile => ("--expected-revision", "file_revision", "config"),
+        RevisionField::OriginsFile => (
+            "--expected-origins-revision",
+            "origins_file_revision",
+            "config",
+        ),
         RevisionField::GuidanceConfigFile => (
             "--expected-config-revision",
             "config_file_revision",
@@ -262,6 +271,35 @@ impl DirectoryLock {
         #[cfg(not(unix))]
         {
             persist(&target, bytes)
+        }
+    }
+    fn unlink_file(&self, target: &Path) -> Result<bool> {
+        self.check_not_reserved(target)?;
+        let target = absolute_target(target)?;
+        #[cfg(unix)]
+        {
+            let file_name = target.file_name().ok_or_else(unsafe_file)?;
+            match crate::os::files::unlink_in_dir(&self._file, file_name, false) {
+                Ok(()) => {
+                    self._file.sync_all().map_err(|_| io_error())?;
+                    Ok(true)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(io_error()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::remove_file(&target) {
+                Ok(()) => {
+                    if let Some(parent) = target.parent() {
+                        let _ = crate::fs_util::sync_directory(parent);
+                    }
+                    Ok(true)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(io_error()),
+            }
         }
     }
 }
@@ -886,6 +924,25 @@ pub fn schema() -> Value {
             "core":"Required nonempty core_guidance_file for active answer/judge routes; no embedded fallback.",
             "user":"Optional guidance_file; voice and preferences subordinate to core guidance.",
             "reload":"Both files reload with configuration; each model attempt captures both layers privately."},
+        "origin_policy":{
+            "companion_path":"<config>.origins.toml",
+            "companion_path_rule":"Append `.origins.toml` to the selected configuration file path (never inline in config.toml).",
+            "fields":{
+                "base_url":{"type":"string","required":true,"constraint":"Must canonically equal network.base_url."},
+                "chain":{"type":"string","required":true,"constraint":"Must exactly match network.chain."},
+                "fallback_origins":{"type":"array<string>","default":[],"min_items":0,"max_items":crate::net::origins::MAX_FALLBACK_ORIGINS,"constraint":"0..=3 distinct, explicitly trusted alternate origins without paths, credentials, query, or fragment."},
+                "max_attempts":{"type":"integer|null","default":null,"derived_default":"min(N + 1, 5) where N = 1 + fallback_origins.len()","constraint":"N..=min(N + 1, 5); extra attempt is reserved exclusively for eligible stale pooled socket recovery."},
+                "connect_timeout_seconds":{"type":"integer","default":crate::net::origins::DEFAULT_CONNECT_TIMEOUT_SECONDS,"minimum":crate::net::origins::MIN_CONNECT_TIMEOUT_SECONDS,"maximum":crate::net::origins::MAX_CONNECT_TIMEOUT_SECONDS},
+                "read_attempt_seconds":{"type":"integer","default":crate::net::origins::DEFAULT_READ_ATTEMPT_SECONDS,"minimum":crate::net::origins::MIN_READ_ATTEMPT_SECONDS,"maximum":crate::net::origins::MAX_READ_ATTEMPT_SECONDS},
+                "sticky_seconds":{"type":"integer","default":crate::net::origins::DEFAULT_STICKY_SECONDS,"minimum":0,"maximum":crate::net::origins::MAX_STICKY_SECONDS,"constraint":"0 disables sticky alternate preference."}
+            },
+            "trust_requirement":"Every fallback origin must already be explicitly authorized in network.trusted_origins. HTTPS plans cannot downgrade to HTTP; loopback HTTP is permitted only within an entirely loopback test fixture.",
+            "backend_equivalence_warning":"Configuring a fallback origin asserts that it serves the same canonical backend, account, job, receipt, and rate-limit authority. Authorizing an origin in network.trusted_origins alone does not assert equivalence or activate failover.",
+            "missing_file_semantics":"A missing <config>.origins.toml companion or an empty fallback_origins list selects legacy primary-only transport behavior.",
+            "rollback_behavior":"Main config.toml remains strictly compatible with prior N-1 releases. On rollback, prior releases ignore <config>.origins.toml and continue primary-only operation against network.base_url.",
+            "patch_command":"agmi config apply --origins --expected-revision <file_revision> --expected-origins-revision <origins_file_revision|missing> (JSON null removes the companion)",
+            "minepoa_mirror_command":"agmi config apply --minepoa-mirror enable|disable --expected-revision <file_revision> --expected-origins-revision <origins_file_revision|missing> (shipped MinePOA profile only)"
+        },
         "max_input_bytes":MAX_INPUT_BYTES,"patch":"nested JSON merge patch; null removes a field; the resulting TOML must pass Config validation",
         "persistence":"canonical TOML; comments and formatting are not preserved",
         "runtime_applied":null,"runtime_application":"unverified","note":"Defaults describe omitted fields; onboarding_default shows differences saved into new files. Status reports the runtime's effective revision."})
@@ -929,6 +986,19 @@ pub fn file_revision(path: &Path) -> Result<String> {
     let _lock = DirectoryLock::acquire_shared(&path, true)?;
     Ok(digest(&config_bytes(&path)?))
 }
+fn check_companion_target_safe(
+    config: &Config,
+    config_path: &Path,
+    companion_path: &Path,
+) -> Result<()> {
+    crate::config::ensure_companion_target_safe(config, config_path, companion_path).map_err(|_| {
+        error(
+            "admin_unsafe_target",
+            "Origin fallback companion cannot target configuration, credentials, guidance, registration evidence, durable state, symlinks, or reserved system namespaces.",
+        )
+    })
+}
+
 pub fn show(path: &Path) -> Result<Value> {
     let source_path = path;
     let path = absolute_target(path)?;
@@ -936,11 +1006,40 @@ pub fn show(path: &Path) -> Result<Value> {
     let bytes = config_bytes(&path)?;
     let config = parse(source_path, &bytes)?;
     let revision = config.optional_revision().map_err(|_| invalid())?;
-    Ok(json!({"config":config,"file_revision":digest(&bytes),
-        "revision":revision,"effective_revision":revision,"guidance_validation":"not_loaded",
+    let companion = crate::fs_util::origins_companion_path(&path);
+    check_companion_target_safe(&config, &path, &companion)?;
+    let loaded = config.load_origin_policy(&path)?;
+    let mut out = json!({"config":config,"file_revision":digest(&bytes),
+        "revision":revision,"effective_revision":revision,
+        "origins_file_revision":loaded.file_revision,
+        "origin_policy":loaded.read_summary_json(true),
+        "guidance_validation":"not_loaded",
         "guidance_assessment":"not_checked_by_config_show",
         "guidance_note":"Guidance was not read by config show. Use config check to validate saved guidance; runtime application is unverified.",
-        "configuration_state":"desired_saved","runtime_application":"unverified","fence_acknowledged":false}))
+        "configuration_state":"desired_saved","runtime_application":"unverified","fence_acknowledged":false});
+    if loaded.multi_origin_trust_without_companion {
+        out["warnings"] = json!(["multi_origin_trust_without_companion"]);
+    }
+    Ok(out)
+}
+pub fn check(path: &Path) -> Result<Value> {
+    let (config, file_revision) = Config::load_with_file_revision(path)?;
+    let effective_revision = config.revision()?;
+    let loaded = config.load_origin_policy(path)?;
+    let mut out = json!({
+        "valid": true,
+        "file_revision": file_revision,
+        "revision": effective_revision,
+        "effective_revision": effective_revision,
+        "origins_file_revision": loaded.file_revision,
+        "origin_policy": loaded.read_summary_json(true),
+        "network_verified": false,
+        "auth_verified": false,
+    });
+    if loaded.multi_origin_trust_without_companion {
+        out["warnings"] = json!(["multi_origin_trust_without_companion"]);
+    }
+    Ok(out)
 }
 pub fn apply(
     path: &Path,
@@ -981,6 +1080,23 @@ pub fn apply_with_guard(
     let bytes = encode(value)?;
     let mut candidate = parse(source_path, &bytes)?;
     validate_complete(&path, &mut candidate)?;
+    let companion = crate::fs_util::origins_companion_path(&path);
+    check_companion_target_safe(&old, &path, &companion)?;
+    check_companion_target_safe(&candidate, &path, &companion)?;
+    lock.check_not_reserved(&companion)?;
+    if let Some(companion_bytes) = read_optional(&companion, false)? {
+        let companion_invalid = || {
+            error(
+                "admin_validation",
+                "Existing .origins.toml companion is invalid or incompatible with this configuration; update or remove it with `agmi config apply --origins` first.",
+            )
+        };
+        let policy =
+            OriginFallbackPolicy::parse_bytes(&companion_bytes).map_err(|_| companion_invalid())?;
+        policy
+            .validate_against(&candidate.network)
+            .map_err(|_| companion_invalid())?;
+    }
     let revision = candidate.revision().map_err(|_| invalid())?;
     let _identity = identity_guard(&old, &candidate, dry_run)?;
     mutation_fence(&old)?;
@@ -1001,6 +1117,401 @@ pub fn apply_with_guard(
         "fence_acknowledged":false,
         "note":"Saved desired configuration only, not a lane admission fence. Runtime status reports the effective loaded revision; dry-run validates a snapshot only."}),
     )
+}
+
+fn origins_patch_shape() -> Value {
+    json!({
+        "base_url": "",
+        "chain": "",
+        "fallback_origins": [],
+        "max_attempts": null,
+        "connect_timeout_seconds": crate::net::origins::DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        "read_attempt_seconds": crate::net::origins::DEFAULT_READ_ATTEMPT_SECONDS,
+        "sticky_seconds": crate::net::origins::DEFAULT_STICKY_SECONDS,
+    })
+}
+
+fn same_origin(raw: &str, canonical: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .ok()
+        .is_some_and(|url| url.origin().ascii_serialization() == canonical)
+}
+
+fn serialize_origin_policy(
+    policy: &OriginFallbackPolicy,
+    network: &crate::config::NetworkConfig,
+) -> Result<Vec<u8>> {
+    policy.validate_against(network).map_err(|_| invalid())?;
+    let bytes = toml::to_string_pretty(policy)
+        .map_err(|_| invalid())?
+        .into_bytes();
+    check_input(&bytes)?;
+    let roundtrip = OriginFallbackPolicy::parse_bytes(&bytes).map_err(|_| invalid())?;
+    roundtrip.validate_against(network).map_err(|_| invalid())?;
+    Ok(bytes)
+}
+
+pub fn apply_origins(
+    config_path: &Path,
+    patch_bytes: &[u8],
+    expected_config_revision: &str,
+    expected_origins_revision: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    apply_origins_with_guard(
+        config_path,
+        patch_bytes,
+        expected_config_revision,
+        expected_origins_revision,
+        dry_run,
+        None,
+    )
+}
+
+pub fn apply_origins_with_guard(
+    config_path: &Path,
+    patch_bytes: &[u8],
+    expected_config_revision: &str,
+    expected_origins_revision: &str,
+    dry_run: bool,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    check_input(patch_bytes)?;
+    let patch: Value = serde_json::from_slice(patch_bytes).map_err(|_| invalid())?;
+    if !patch.is_null() {
+        if !patch.is_object() {
+            return Err(invalid());
+        }
+        validate_patch(&patch, &origins_patch_shape(), 0)?;
+    }
+    let source_path = config_path;
+    let path = absolute_target(config_path)?;
+    let companion = crate::fs_util::origins_companion_path(&path);
+    let lock = DirectoryLock::acquire(&path, true)?;
+    let config_raw = config_bytes(&path)?;
+    let current_config_rev = check_revision(
+        expected_config_revision,
+        digest(&config_raw),
+        RevisionField::ConfigFile,
+        None,
+    )?;
+    let config = parse(source_path, &config_raw)?;
+    mutation_fence(&config)?;
+    check_companion_target_safe(&config, &path, &companion)?;
+    lock.check_not_reserved(&companion)?;
+    let old_companion_bytes = read_optional(&companion, false)?;
+    let old_origins_rev = old_companion_bytes
+        .as_deref()
+        .map(digest)
+        .unwrap_or_else(|| "missing".into());
+    let old_origins_rev = check_revision(
+        expected_origins_revision,
+        old_origins_rev,
+        RevisionField::OriginsFile,
+        None,
+    )?;
+    let _identity = identity_guard(&config, &config, dry_run)?;
+    mutation_fence(&config)?;
+    lock.check_not_reserved(&companion)?;
+
+    let (next_bytes, changed) = if patch.is_null() {
+        let existed = old_companion_bytes.is_some();
+        (None, existed)
+    } else {
+        let mut base = match &old_companion_bytes {
+            Some(bytes) => raw_config(bytes)?,
+            None => json!({}),
+        };
+        merge(&mut base, patch);
+        let policy: OriginFallbackPolicy = serde_json::from_value(base).map_err(|_| invalid())?;
+        let encoded = serialize_origin_policy(&policy, &config.network)?;
+        let changed = old_companion_bytes.as_deref() != Some(encoded.as_slice());
+        (Some(encoded), changed)
+    };
+
+    let candidate_loaded =
+        LoadedOriginPolicy::from_optional_bytes(&config, &path, next_bytes.as_deref())
+            .map_err(|_| invalid())?;
+    let candidate_origins_rev = candidate_loaded.file_revision.clone();
+
+    if !dry_run && changed {
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
+        match &next_bytes {
+            Some(bytes) => lock.persist_file(&companion, bytes)?,
+            None => {
+                lock.unlink_file(&companion)?;
+            }
+        }
+    }
+
+    Ok(json!({
+        "saved": !dry_run,
+        "dry_run": dry_run,
+        "changed": changed,
+        "file_revision": current_config_rev,
+        "origins_file_revision": if dry_run { &old_origins_rev } else { &candidate_origins_rev },
+        "previous_origins_file_revision": old_origins_rev,
+        "candidate_origins_file_revision": candidate_origins_rev,
+        "origin_policy": candidate_loaded.read_summary_json(true),
+        "runtime_applied": Value::Null,
+        "runtime_application": "unverified",
+        "fence_acknowledged": false,
+        "note": "Saved desired origin fallback policy only, not a lane admission fence. Runtime status reports the effective loaded policy revision; dry-run validates a snapshot only.",
+    }))
+}
+
+pub fn apply_minepoa_mirror(
+    config_path: &Path,
+    enable: bool,
+    expected_config_revision: &str,
+    expected_origins_revision: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    apply_minepoa_mirror_with_guard(
+        config_path,
+        enable,
+        expected_config_revision,
+        expected_origins_revision,
+        dry_run,
+        None,
+    )
+}
+
+pub fn apply_minepoa_mirror_with_guard(
+    config_path: &Path,
+    enable: bool,
+    expected_config_revision: &str,
+    expected_origins_revision: &str,
+    dry_run: bool,
+    mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    let source_path = config_path;
+    let path = absolute_target(config_path)?;
+    let companion = crate::fs_util::origins_companion_path(&path);
+    let lock = DirectoryLock::acquire(&path, true)?;
+    let old_config_bytes = config_bytes(&path)?;
+    let old_config_rev = check_revision(
+        expected_config_revision,
+        digest(&old_config_bytes),
+        RevisionField::ConfigFile,
+        None,
+    )?;
+    let old_config = parse(source_path, &old_config_bytes)?;
+    mutation_fence(&old_config)?;
+    if !old_config.network.is_shipped_minepoa() {
+        return Err(error(
+            "admin_validation",
+            "MinePOA mirror toggle requires the shipped MinePOA network profile (https://minepoa.com, poa-mainnet-1, default API routes); use `agmi config apply --origins` for custom profiles.",
+        ));
+    }
+    check_companion_target_safe(&old_config, &path, &companion)?;
+    lock.check_not_reserved(&companion)?;
+    let old_companion_bytes = read_optional(&companion, false)?;
+    let old_origins_rev = old_companion_bytes
+        .as_deref()
+        .map(digest)
+        .unwrap_or_else(|| "missing".into());
+    let old_origins_rev = check_revision(
+        expected_origins_revision,
+        old_origins_rev,
+        RevisionField::OriginsFile,
+        None,
+    )?;
+
+    let (
+        next_config_bytes,
+        candidate_config,
+        config_changed,
+        next_companion_bytes,
+        companion_changed,
+    ) = if enable {
+        let (next_cfg_bytes, mut candidate_cfg, cfg_changed) =
+            if old_config.network.trusts_origin(MINEPOA_MIRROR_ORIGIN) {
+                (None, old_config.clone(), false)
+            } else {
+                let mut trusted = old_config.network.trusted_origins.clone();
+                if !trusted
+                    .iter()
+                    .any(|o| same_origin(o, MINEPOA_PRIMARY_ORIGIN))
+                {
+                    trusted.insert(0, MINEPOA_PRIMARY_ORIGIN.into());
+                }
+                trusted.push(MINEPOA_MIRROR_ORIGIN.into());
+                let mut raw = raw_config(&old_config_bytes)?;
+                merge(&mut raw, json!({"network": {"trusted_origins": trusted}}));
+                let encoded = encode(raw)?;
+                let parsed = parse(source_path, &encoded)?;
+                let changed = encoded != old_config_bytes;
+                (Some(encoded), parsed, changed)
+            };
+        if cfg_changed {
+            validate_complete(&path, &mut candidate_cfg)?;
+        }
+        let policy = match &old_companion_bytes {
+            Some(bytes) => {
+                let mut existing =
+                    OriginFallbackPolicy::parse_bytes(bytes).map_err(|_| invalid())?;
+                if !existing
+                    .fallback_origins
+                    .iter()
+                    .any(|o| same_origin(o, MINEPOA_MIRROR_ORIGIN))
+                {
+                    existing.fallback_origins.push(MINEPOA_MIRROR_ORIGIN.into());
+                    let n = u8::try_from(1 + existing.fallback_origins.len()).unwrap_or(1);
+                    if let Some(attempts) = existing.max_attempts
+                        && attempts < n
+                    {
+                        existing.max_attempts = Some(n);
+                    }
+                }
+                existing
+            }
+            None => OriginFallbackPolicy::minepoa_default(),
+        };
+        let encoded_companion = serialize_origin_policy(&policy, &candidate_cfg.network)?;
+        let comp_changed = old_companion_bytes.as_deref() != Some(encoded_companion.as_slice());
+        (
+            next_cfg_bytes,
+            candidate_cfg,
+            cfg_changed,
+            Some(encoded_companion),
+            comp_changed,
+        )
+    } else {
+        let (next_cfg_bytes, mut candidate_cfg, cfg_changed) =
+            if old_config.network.trusts_origin(MINEPOA_MIRROR_ORIGIN) {
+                let trusted: Vec<String> = old_config
+                    .network
+                    .trusted_origins
+                    .iter()
+                    .filter(|o| !same_origin(o, MINEPOA_MIRROR_ORIGIN))
+                    .cloned()
+                    .collect();
+                let mut raw = raw_config(&old_config_bytes)?;
+                merge(&mut raw, json!({"network": {"trusted_origins": trusted}}));
+                let encoded = encode(raw)?;
+                let parsed = parse(source_path, &encoded)?;
+                let changed = encoded != old_config_bytes;
+                (Some(encoded), parsed, changed)
+            } else {
+                (None, old_config.clone(), false)
+            };
+        if cfg_changed {
+            validate_complete(&path, &mut candidate_cfg)?;
+        }
+        let (next_comp, comp_changed) = match &old_companion_bytes {
+            Some(bytes) => {
+                let mut existing =
+                    OriginFallbackPolicy::parse_bytes(bytes).map_err(|_| invalid())?;
+                let before_len = existing.fallback_origins.len();
+                existing
+                    .fallback_origins
+                    .retain(|o| !same_origin(o, MINEPOA_MIRROR_ORIGIN));
+                if existing.fallback_origins.len() != before_len {
+                    if existing.fallback_origins.is_empty() {
+                        (None, true)
+                    } else {
+                        let n = u8::try_from(1 + existing.fallback_origins.len()).unwrap_or(1);
+                        let max_allowed = n
+                            .saturating_add(1)
+                            .min(crate::net::origins::MAX_ATTEMPTS_CAP);
+                        if let Some(attempts) = existing.max_attempts
+                            && attempts > max_allowed
+                        {
+                            existing.max_attempts = Some(max_allowed);
+                        }
+                        let encoded = serialize_origin_policy(&existing, &candidate_cfg.network)?;
+                        let changed = encoded.as_slice() != bytes.as_slice();
+                        (Some(encoded), changed)
+                    }
+                } else {
+                    existing
+                        .validate_against(&candidate_cfg.network)
+                        .map_err(|_| invalid())?;
+                    (Some(bytes.clone()), false)
+                }
+            }
+            None => (None, false),
+        };
+        (
+            next_cfg_bytes,
+            candidate_cfg,
+            cfg_changed,
+            next_comp,
+            comp_changed,
+        )
+    };
+
+    let _identity = identity_guard(&old_config, &candidate_config, dry_run)?;
+    mutation_fence(&old_config)?;
+    mutation_fence(&candidate_config)?;
+    lock.check_not_reserved(&path)?;
+    check_companion_target_safe(&candidate_config, &path, &companion)?;
+    lock.check_not_reserved(&companion)?;
+
+    let candidate_loaded = LoadedOriginPolicy::from_optional_bytes(
+        &candidate_config,
+        &path,
+        next_companion_bytes.as_deref(),
+    )
+    .map_err(|_| invalid())?;
+    let candidate_config_rev = next_config_bytes
+        .as_deref()
+        .map(digest)
+        .unwrap_or_else(|| old_config_rev.clone());
+    let candidate_origins_rev = candidate_loaded.file_revision.clone();
+    let changed = config_changed || companion_changed;
+
+    if !dry_run && changed {
+        if let Some(g) = guard.as_mut() {
+            g.cancel_before_effect()?;
+        }
+        // Conservative safe ordering (never a fragile 2-file transaction):
+        // - Enable: authorize `.org` in config.toml first, then activate companion.
+        // - Disable: deactivate/update companion first, then remove `.org` trust.
+        if enable {
+            if config_changed && let Some(bytes) = &next_config_bytes {
+                lock.persist_file(&path, bytes)?;
+            }
+            if companion_changed && let Some(bytes) = &next_companion_bytes {
+                lock.persist_file(&companion, bytes)?;
+            }
+        } else {
+            if companion_changed {
+                match &next_companion_bytes {
+                    Some(bytes) => lock.persist_file(&companion, bytes)?,
+                    None => {
+                        lock.unlink_file(&companion)?;
+                    }
+                }
+            }
+            if config_changed && let Some(bytes) = &next_config_bytes {
+                lock.persist_file(&path, bytes)?;
+            }
+        }
+    }
+
+    Ok(json!({
+        "action": if enable { "enable" } else { "disable" },
+        "saved": !dry_run,
+        "dry_run": dry_run,
+        "changed": changed,
+        "config_changed": config_changed,
+        "origins_changed": companion_changed,
+        "file_revision": if dry_run { &old_config_rev } else { &candidate_config_rev },
+        "previous_file_revision": old_config_rev,
+        "candidate_file_revision": candidate_config_rev,
+        "origins_file_revision": if dry_run { &old_origins_rev } else { &candidate_origins_rev },
+        "previous_origins_file_revision": old_origins_rev,
+        "candidate_origins_file_revision": candidate_origins_rev,
+        "origin_policy": candidate_loaded.read_summary_json(true),
+        "runtime_applied": Value::Null,
+        "runtime_application": "unverified",
+        "fence_acknowledged": false,
+        "note": "Saved desired MinePOA mirror policy only, not a lane admission fence. Runtime status reports the effective loaded policy revision; dry-run validates a snapshot only.",
+    }))
 }
 fn model<'a>(config: &'a Config, kind: &str) -> Result<&'a crate::config::ModelConfig> {
     match kind {

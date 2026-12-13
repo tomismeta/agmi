@@ -26,6 +26,7 @@ fn observed(endpoint: Endpoint, body: Value, status: u16, delay: Option<u64>) ->
             read_failure: None,
         },
         header_retry_after_seconds: delay,
+        header_retry_after_invalid: false,
         observed_at: 100,
         completed_at: 120,
     }
@@ -561,5 +562,1166 @@ mod authority_tests {
         );
         server.await.unwrap();
         assert_eq!(challenge_hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn origin_failover_read_and_restriction_matrix_preserves_canonical_origin() {
+        use crate::net::origins::OriginPlan;
+        use crate::protocol::ReadFailure;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("credential");
+        std::fs::write(&cred, "pk_secret_failover_token_999\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let mirror_url = format!("http://{}", mirror.local_addr().unwrap());
+        let trap_url = format!("http://{}", trap.local_addr().unwrap());
+
+        let mut config = Config::default();
+        config.network.base_url = primary_url.clone();
+        config.network.trusted_origins = vec![primary_url.clone(), mirror_url.clone()];
+        config.network.credential_file = cred;
+        config.network.address = format!("poa1{}", "1".repeat(32));
+
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(&primary_url).unwrap(),
+            vec![reqwest::Url::parse(&mirror_url).unwrap()],
+            Some(3),
+            2,
+            2,
+            0, // disable stickiness so each case exercises primary first
+            true,
+        )
+        .unwrap();
+        let protocol = Protocol::new_with_plan(&config, plan).unwrap();
+
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+        let th = Arc::clone(&trap_hits);
+
+        // Unauthorized trap C must NEVER receive a single connection.
+        let trap_task = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(600), trap.accept())
+                .await
+                .is_ok()
+            {
+                th.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let primary_responses: Vec<(&'static str, String)> = vec![
+            // 1. 502 HTML edge outage -> advances to mirror.
+            ("502 Bad Gateway", "<html>502</html>".into()),
+            // 2. 522 Cloudflare edge outage -> advances to mirror.
+            ("522 Origin Timed Out", String::new()),
+            // 3. 503 with Retry-After header -> MUST STOP (mirror_hits unchanged).
+            ("503 Service Unavailable\r\nRetry-After: 45", "{}".into()),
+            // 4. 503 with malformed Retry-After header -> MUST STOP.
+            ("503 Service Unavailable\r\nRetry-After: nope", "{}".into()),
+            // 5. 503 with body retry_after_seconds -> MUST STOP.
+            (
+                "503 Service Unavailable",
+                r#"{"retry_after_seconds":30}"#.into(),
+            ),
+            // 6. 503 with HALT_MIDDLEWARE_ERROR -> MUST STOP.
+            (
+                "503 Service Unavailable",
+                format!(
+                    r#"{{"error":"{}"}}"#,
+                    crate::protocol::HALT_MIDDLEWARE_ERROR
+                ),
+            ),
+            // 7. 502 with duplicate-key JSON -> MUST STOP.
+            ("502 Bad Gateway", r#"{"error":"a","error":"b"}"#.into()),
+            // 8. 502 echoing API key in plain HTML -> MUST STOP and redact!
+            (
+                "502 Bad Gateway",
+                "oops pk_secret_failover_token_999".into(),
+            ),
+            // 9. 500 internal error -> MUST STOP.
+            ("500 Internal Server Error", r#"{"error":"boom"}"#.into()),
+            // 10. 429 rate limit -> MUST STOP.
+            ("429 Too Many Requests", r#"{"error":"slow down"}"#.into()),
+            // 11. 404 not found -> MUST STOP.
+            ("404 Not Found", r#"{"error":"missing"}"#.into()),
+            // 12. 302 redirect to trap C -> NEVER follow and MUST STOP.
+            ("302 Found", format!("redirect:{trap_url}")),
+        ];
+
+        let trap_for_header = trap_url.clone();
+        let primary_task = tokio::spawn(async move {
+            for (idx, (status_line, body)) in primary_responses.into_iter().enumerate() {
+                let (mut s, _) = primary.accept().await.unwrap();
+                receive_headers(&mut s).await;
+                let extra_hdr = if idx == 11 {
+                    format!("Location: {trap_for_header}/steal\r\n")
+                } else {
+                    String::new()
+                };
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 {status_line}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mirror_task = tokio::spawn(async move {
+            let ok_body = r#"{"epoch":11,"words":["alpha","beta"],"answered":false}"#;
+            for _ in 0..2 {
+                let (mut s, _) = mirror.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let headers = String::from_utf8_lossy(&raw);
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("x-api-key: pk_secret_failover_token_999")
+                );
+                mh.fetch_add(1, Ordering::SeqCst);
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                        ok_body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+            let extra = tokio::time::timeout(Duration::from_millis(250), mirror.accept()).await;
+            assert!(extra.is_err(), "terminal statuses must never reach mirror");
+        });
+
+        let req_meta = |id: &str| RequestMeta {
+            request_id: id.into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Answer),
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+
+        // Cases 1 & 2 succeed via mirror while preserving canonical primary RequestContext.origin!
+        for case_id in ["c1", "c2"] {
+            let resp = protocol
+                .get(
+                    Endpoint::Challenge,
+                    None,
+                    ReadDeadline::seconds(3).unwrap(),
+                    req_meta(case_id),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.response.status, 200);
+            assert_eq!(resp.context.origin, primary_url);
+        }
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 2);
+
+        // Cases 3..=12 MUST stay terminal on primary with ZERO additional mirror hits.
+        let r3 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                req_meta("c3"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.response.status, 503);
+        assert_eq!(r3.header_retry_after_seconds, Some(45));
+
+        let r4 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                req_meta("c4"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.response.status, 503);
+        assert!(r4.header_retry_after_invalid);
+
+        let r5 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                req_meta("c5"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r5.response.status, 503);
+        assert_eq!(r5.response.retry_after_seconds, Some(30));
+
+        let r6 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                req_meta("c6"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r6.response.status, 503);
+
+        let r7 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                req_meta("c7"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r7.response.read_failure, Some(ReadFailure::InvalidJson));
+
+        let r8 = protocol
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                req_meta("c8"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r8.response.read_failure,
+            Some(ReadFailure::CredentialEchoRedacted)
+        );
+
+        for (id, expected_status) in [("c9", 500), ("c10", 429), ("c11", 404), ("c12", 302)] {
+            let resp = protocol
+                .get(
+                    Endpoint::Challenge,
+                    None,
+                    ReadDeadline::seconds(3).unwrap(),
+                    req_meta(id),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.response.status, expected_status);
+        }
+
+        primary_task.await.unwrap();
+        mirror_task.await.unwrap();
+        trap_task.await.unwrap();
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn effect_mutations_advance_only_on_preconnect_and_never_after_delivery_or_expired_cutoff()
+     {
+        use crate::net::origins::OriginPlan;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("credential");
+        std::fs::write(&cred, "pk_mutation_conservation_key\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Part 1: Closed primary port (immediate TCP ECONNREFUSED) -> Answer POST advances once to mirror,
+        // UNLESS EffectDispatchCutoff is already expired (then 0 mirror hits).
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_primary_url = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+
+        let mirror1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror1_url = format!("http://{}", mirror1.local_addr().unwrap());
+        let mirror1_hits = Arc::new(AtomicUsize::new(0));
+        let m1h = Arc::clone(&mirror1_hits);
+
+        let mirror1_task = tokio::spawn(async move {
+            let (mut s, _) = mirror1.accept().await.unwrap();
+            receive_headers(&mut s).await;
+            m1h.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"ok":true,"job_id":"job_123"}"#;
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let extra = tokio::time::timeout(Duration::from_millis(200), mirror1.accept()).await;
+            assert!(
+                extra.is_err(),
+                "expired cutoff must prevent alternate mutation delivery"
+            );
+        });
+
+        let mut cfg1 = Config::default();
+        cfg1.network.base_url = dead_primary_url.clone();
+        cfg1.network.trusted_origins = vec![dead_primary_url.clone(), mirror1_url.clone()];
+        cfg1.network.credential_file = cred.clone();
+        cfg1.network.address = format!("poa1{}", "1".repeat(32));
+        let plan1 = OriginPlan::validated(
+            reqwest::Url::parse(&dead_primary_url).unwrap(),
+            vec![reqwest::Url::parse(&mirror1_url).unwrap()],
+            None,
+            2,
+            3,
+            0,
+            true,
+        )
+        .unwrap();
+        let proto1 = Protocol::new_with_plan(&cfg1, plan1).unwrap();
+        let answer_payload = serde_json::json!({"answer":"A sufficiently long valid test answer for conservation check."});
+        let intent = crate::protocol::EffectIntent::Answer(
+            crate::protocol::AnswerIntent::new(&answer_payload).unwrap(),
+        );
+        let meta = RequestMeta {
+            request_id: "eff-1".into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Answer),
+            operation_id: Some("op-1".into()),
+            read_key: None,
+            binding_revision: Some(1),
+            dispatch_sequence: Some(1),
+        };
+        let ok = intent
+            .prepare_with_header_slot_and_cutoff(
+                &proto1,
+                &answer_payload,
+                EffectDeadline::seconds(3).unwrap(),
+                meta.clone(),
+                HeaderRestrictionsSlot::new(),
+                Some(EffectDispatchCutoff {
+                    observation_admit_before: Some(
+                        std::time::Instant::now() + Duration::from_secs(10),
+                    ),
+                    identity_permit_admit_before: Some(
+                        std::time::Instant::now() + Duration::from_secs(10),
+                    ),
+                    stop: None,
+                }),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(ok.response.status, 200);
+        assert_eq!(ok.context.origin, dead_primary_url);
+
+        // Expired cutoff blocks pre-connect advance completely.
+        let blocked = intent
+            .prepare_with_header_slot_and_cutoff(
+                &proto1,
+                &answer_payload,
+                EffectDeadline::seconds(3).unwrap(),
+                meta,
+                HeaderRestrictionsSlot::new(),
+                Some(EffectDispatchCutoff {
+                    observation_admit_before: Some(std::time::Instant::now()),
+                    identity_permit_admit_before: None,
+                    stop: None,
+                }),
+            )
+            .unwrap()
+            .await;
+        assert!(blocked.is_err());
+        mirror1_task.await.unwrap();
+        assert_eq!(mirror1_hits.load(Ordering::SeqCst), 1);
+
+        // Part 2: Live primary accepts connection, reads headers, then drops socket OR returns 502:
+        // Answer POST, Grade POST, and Mine GET MUST NEVER touch mirror (0 mirror hits)!
+        let primary2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2_url = format!("http://{}", primary2.local_addr().unwrap());
+        let m2_url = format!("http://{}", mirror2.local_addr().unwrap());
+        let mirror2_hits = Arc::new(AtomicUsize::new(0));
+        let m2h = Arc::clone(&mirror2_hits);
+
+        let p2_task = tokio::spawn(async move {
+            // 1. Answer POST: read then drop socket abruptly.
+            let (mut s1, _) = primary2.accept().await.unwrap();
+            receive_headers(&mut s1).await;
+            drop(s1);
+            // 2. Grade POST: return 502 Bad Gateway.
+            let (mut s2, _) = primary2.accept().await.unwrap();
+            receive_headers(&mut s2).await;
+            s2.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // 3. Mine GET: read then drop socket abruptly.
+            let (mut s3, _) = primary2.accept().await.unwrap();
+            receive_headers(&mut s3).await;
+            drop(s3);
+        });
+        let m2_task = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(400), mirror2.accept())
+                .await
+                .is_ok()
+            {
+                m2h.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut cfg2 = Config::default();
+        cfg2.network.base_url = p2_url.clone();
+        cfg2.network.trusted_origins = vec![p2_url.clone(), m2_url.clone()];
+        cfg2.network.credential_file = cred;
+        cfg2.network.address = format!("poa1{}", "1".repeat(32));
+        let plan2 = OriginPlan::validated(
+            reqwest::Url::parse(&p2_url).unwrap(),
+            vec![reqwest::Url::parse(&m2_url).unwrap()],
+            None,
+            2,
+            3,
+            0,
+            true,
+        )
+        .unwrap();
+        let proto2 = Protocol::new_with_plan(&cfg2, plan2).unwrap();
+
+        let ans_err = proto2
+            .prepare_submission(
+                LaneId::Answer,
+                &answer_payload,
+                EffectDeadline::seconds(3).unwrap(),
+                RequestMeta {
+                    request_id: "e-ans".into(),
+                    database_id: "journal".into(),
+                    authority_epoch: 1,
+                    owner: Some(LaneId::Answer),
+                    operation_id: Some("op-ans".into()),
+                    read_key: None,
+                    binding_revision: Some(1),
+                    dispatch_sequence: Some(1),
+                },
+            )
+            .unwrap()
+            .await;
+        assert!(ans_err.is_err());
+
+        let grade_payload = serde_json::json!({
+            "assignment": "a".repeat(64),
+            "score": 2,
+            "reasoning": "Clear and accurate reasoning for conservation check."
+        });
+        let grade_resp = proto2
+            .prepare_submission(
+                LaneId::Judge,
+                &grade_payload,
+                EffectDeadline::seconds(3).unwrap(),
+                RequestMeta {
+                    request_id: "e-grade".into(),
+                    database_id: "journal".into(),
+                    authority_epoch: 1,
+                    owner: Some(LaneId::Judge),
+                    operation_id: Some("op-grade".into()),
+                    read_key: None,
+                    binding_revision: Some(1),
+                    dispatch_sequence: Some(2),
+                },
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(grade_resp.response.status, 502);
+
+        let mine_err = proto2
+            .prepare_submission(
+                LaneId::Mine,
+                &serde_json::json!({}),
+                EffectDeadline::seconds(3).unwrap(),
+                RequestMeta {
+                    request_id: "e-mine".into(),
+                    database_id: "journal".into(),
+                    authority_epoch: 1,
+                    owner: Some(LaneId::Mine),
+                    operation_id: Some("op-mine".into()),
+                    read_key: None,
+                    binding_revision: Some(1),
+                    dispatch_sequence: Some(3),
+                },
+            )
+            .unwrap()
+            .await;
+        assert!(mine_err.is_err());
+
+        p2_task.await.unwrap();
+        m2_task.await.unwrap();
+        assert_eq!(
+            mirror2_hits.load(Ordering::SeqCst),
+            0,
+            "post-connect failure or 502 on any mutation must NEVER touch mirror"
+        );
+    }
+
+    #[test]
+    fn edge_classifier_rejects_json_halt_rate_limit_and_unknown_plain_text() {
+        use crate::protocol::{is_edge_failover_body_safe, is_edge_failover_response_safe};
+
+        // Positive unambiguous gateway pages / empty responses allowed.
+        assert!(is_edge_failover_response_safe(None, b"", None));
+        assert!(is_edge_failover_response_safe(
+            Some("text/html; charset=utf-8"),
+            b"<!DOCTYPE html><html><title>502 Bad Gateway</title></html>",
+            None,
+        ));
+        assert!(is_edge_failover_response_safe(
+            Some("text/plain"),
+            b"502 Bad Gateway",
+            None,
+        ));
+        assert!(is_edge_failover_response_safe(
+            Some("text/plain"),
+            b"upstream connect error or disconnect/reset before headers",
+            None,
+        ));
+
+        // JSON content-type, structured errors, scalars, malformed JSON, and halt/rate-limit text rejected.
+        assert!(!is_edge_failover_response_safe(
+            Some("application/json"),
+            b"",
+            None,
+        ));
+        for body in [
+            br#"{"status":"halted"}"#.as_slice(),
+            br#"{"status":"paused"}"#,
+            br#"{"code":"rate_limited"}"#,
+            br#"{"error":{"nested":"unavailable"}}"#,
+            br#"{"retry_after_seconds":120}"#,
+            b"\"error\"",
+            b"503",
+            b"true",
+            b"null",
+            b"{malformed",
+            b"[1, 2]",
+            b"endpoint temporarily halted",
+            b"service halted by operator",
+            b"Service unavailable: emergency halt in effect.",
+            b"Service unavailable: API hardening in progress",
+            b"rate limit exceeded",
+            b"<html><body>service halted for maintenance</body></html>",
+            b"<html><body>origin application notice</body></html>",
+            b"<html><body>origin paused</body></html>",
+            b"arbitrary unrecognised application text",
+        ] {
+            assert!(
+                !is_edge_failover_body_safe(body, None),
+                "body must NOT pass edge failover classifier: {:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert!(!is_edge_failover_response_safe(
+            Some("text/html"),
+            b"<html>502 Bad Gateway pk_secret_123</html>",
+            Some("pk_secret_123"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn authority_revocation_blocks_inflight_read_from_contacting_revoked_mirror() {
+        use crate::net::origins::OriginPlan;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_url = format!("http://{}", primary.local_addr().unwrap());
+        let m_url = format!("http://{}", mirror.local_addr().unwrap());
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let p_task = tokio::spawn(async move {
+            let (mut s, _) = primary.accept().await.unwrap();
+            receive_headers(&mut s).await;
+            let _ = arrived_tx.send(());
+            let _ = release_rx.await;
+            let body = b"<html>502 Bad Gateway</html>";
+            s.write_all(
+                format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s.write_all(body).await.unwrap();
+        });
+        let m_task = tokio::spawn(async move {
+            if let Ok(Ok((mut s, _))) =
+                tokio::time::timeout(Duration::from_millis(400), mirror.accept()).await
+            {
+                mh.fetch_add(1, Ordering::SeqCst);
+                receive_headers(&mut s).await;
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.network.base_url = p_url.clone();
+        config.network.address = format!("poa1{}", "1".repeat(32));
+        config.network.trusted_origins = vec![p_url.clone(), m_url.clone()];
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(&p_url).unwrap(),
+            vec![reqwest::Url::parse(&m_url).unwrap()],
+            None,
+            5,
+            15,
+            300,
+            true,
+        )
+        .unwrap();
+        let old_proto = Arc::new(
+            Protocol::with_credential_and_plan(&config, b"pk_f1_revoke_secret", plan).unwrap(),
+        );
+        let token = old_proto.capture_fence_token();
+        let slot = HeaderRestrictionsSlot::new();
+        let old_clone = Arc::clone(&old_proto);
+        let inflight = tokio::spawn(async move {
+            old_clone
+                .get_with_header_slot_and_token(
+                    Endpoint::Identity,
+                    None,
+                    ReadDeadline::seconds(5).unwrap(),
+                    RequestMeta {
+                        request_id: "f1-inflight".into(),
+                        database_id: "journal".into(),
+                        authority_epoch: 1,
+                        owner: None,
+                        operation_id: None,
+                        read_key: None,
+                        binding_revision: None,
+                        dispatch_sequence: None,
+                    },
+                    slot,
+                    token,
+                )
+                .await
+        });
+
+        arrived_rx.await.unwrap();
+        // Reload revokes mirror B while old_proto's request is in flight on A.
+        let mut downgraded_cfg = config.clone();
+        downgraded_cfg.network.trusted_origins = vec![p_url.clone()];
+        let primary_only = OriginPlan::primary_only(reqwest::Url::parse(&p_url).unwrap());
+        let _new_proto =
+            Protocol::reload_with_plan(&downgraded_cfg, &old_proto, primary_only, true).unwrap();
+        let _ = release_tx.send(());
+
+        let resp = inflight.await.unwrap().unwrap();
+        assert_eq!(resp.response.status, 502);
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+        assert_eq!(
+            mirror_hits.load(Ordering::SeqCst),
+            0,
+            "F1: revoked mirror must never receive credentials from outstanding reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_only_restriction_trips_shared_fence_for_concurrent_reads() {
+        use crate::net::origins::OriginPlan;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_url = format!("http://{}", primary.local_addr().unwrap());
+        let m_url = format!("http://{}", mirror.local_addr().unwrap());
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+
+        let (y_arrived_tx, y_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (y_release_tx, y_release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let p_task = tokio::spawn(async move {
+            // Connection 1 (read Y): hold until read X completes with body-only retry_after_seconds.
+            let (mut sy, _) = primary.accept().await.unwrap();
+            receive_headers(&mut sy).await;
+            let _ = y_arrived_tx.send(());
+
+            // Connection 2 (read X): return 503 with NO Retry-After header and body retry_after_seconds: 120.
+            let (mut sx, _) = primary.accept().await.unwrap();
+            receive_headers(&mut sx).await;
+            let body_x = br#"{"retry_after_seconds":120}"#;
+            sx.write_all(
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_x.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            sx.write_all(body_x).await.unwrap();
+
+            // Wait until X has finished decoding and returned (slot still uncollected!).
+            let _ = y_release_rx.await;
+            let body_y = b"<html>502 Bad Gateway</html>";
+            sy.write_all(
+                format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_y.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            sy.write_all(body_y).await.unwrap();
+        });
+        let m_task = tokio::spawn(async move {
+            if let Ok(Ok((mut s, _))) =
+                tokio::time::timeout(Duration::from_millis(400), mirror.accept()).await
+            {
+                mh.fetch_add(1, Ordering::SeqCst);
+                receive_headers(&mut s).await;
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.network.base_url = p_url.clone();
+        config.network.address = format!("poa1{}", "1".repeat(32));
+        config.network.trusted_origins = vec![p_url.clone(), m_url.clone()];
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(&p_url).unwrap(),
+            vec![reqwest::Url::parse(&m_url).unwrap()],
+            None,
+            5,
+            15,
+            300,
+            true,
+        )
+        .unwrap();
+        let proto = Arc::new(
+            Protocol::with_credential_and_plan(&config, b"pk_f2_body_fence_secret", plan).unwrap(),
+        );
+
+        let tok_y = proto.capture_fence_token();
+        let slot_y = HeaderRestrictionsSlot::new();
+        let py = Arc::clone(&proto);
+        let task_y = tokio::spawn(async move {
+            py.get_with_header_slot_and_token(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                RequestMeta {
+                    request_id: "f2-read-y".into(),
+                    database_id: "journal".into(),
+                    authority_epoch: 1,
+                    owner: None,
+                    operation_id: None,
+                    read_key: None,
+                    binding_revision: None,
+                    dispatch_sequence: None,
+                },
+                slot_y,
+                tok_y,
+            )
+            .await
+        });
+        y_arrived_rx.await.unwrap();
+
+        let tok_x = proto.capture_fence_token();
+        let slot_x = HeaderRestrictionsSlot::new();
+        let resp_x = proto
+            .get_with_header_slot_and_token(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                RequestMeta {
+                    request_id: "f2-read-x".into(),
+                    database_id: "journal".into(),
+                    authority_epoch: 1,
+                    owner: None,
+                    operation_id: None,
+                    read_key: None,
+                    binding_revision: None,
+                    dispatch_sequence: None,
+                },
+                slot_x.clone(),
+                tok_x,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_x.response.status, 503);
+        assert_eq!(resp_x.response.retry_after_seconds, Some(120));
+        // Even before coordinator drains slot_x, fence MUST already block sibling read Y.
+        let _ = y_release_tx.send(());
+        let resp_y = task_y.await.unwrap().unwrap();
+        assert_eq!(resp_y.response.status, 502);
+        // Drain slot_x afterward and verify captured body restriction evidence.
+        let drained = slot_x.take_evidence();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].server_minimum_seconds, Some(120));
+        slot_x.acknowledge_fence();
+
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+        assert_eq!(
+            mirror_hits.load(Ordering::SeqCst),
+            0,
+            "F2: body-only retry_after_seconds must veto sibling secondary origin failover"
+        );
+    }
+
+    #[tokio::test]
+    async fn three_origin_probe_failover_commits_c_and_4xx_never_promotes_mirror() {
+        use crate::net::origins::OriginPlan;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let make_meta = |id: &str| RequestMeta {
+            request_id: id.into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: None,
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_url = format!("http://{}", a.local_addr().unwrap());
+        let b_url = format!("http://{}", b.local_addr().unwrap());
+        let c_url = format!("http://{}", c.local_addr().unwrap());
+
+        let addr = format!("poa1{}", "1".repeat(32));
+        let ok_body = format!(r#"{{"address":"{addr}","chain_id":"poa-mainnet-1"}}"#);
+
+        let a_task = tokio::spawn(async move {
+            // Req 1: A returns 502 -> fails over to B returning 401 (F13: must NOT promote B!).
+            // Req 2: A returns 502 -> fails over to B returning 200 (promotes B with sticky_seconds=1).
+            // Req 3 (after sticky TTL expires): probe hits A -> A returns 502, B returns 502, C returns 200!
+            for _ in 0..3 {
+                let (mut s, _) = a.accept().await.unwrap();
+                receive_headers(&mut s).await;
+                let body = b"<html>502 Bad Gateway</html>";
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                s.write_all(body).await.unwrap();
+            }
+        });
+        let ok_b = ok_body.clone();
+        let b_task = tokio::spawn(async move {
+            // Req 1: 401 Unauthorized (F13: denied mirror must NOT become preferred!).
+            let (mut s1, _) = b.accept().await.unwrap();
+            receive_headers(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+            // Req 2: 200 OK (establishes B as preferred!).
+            let (mut s2, _) = b.accept().await.unwrap();
+            receive_headers(&mut s2).await;
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ok_b.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s2.write_all(ok_b.as_bytes()).await.unwrap();
+            // Req 3 (during probe): B returns 502 -> advances to C!
+            let (mut s3, _) = b.accept().await.unwrap();
+            receive_headers(&mut s3).await;
+            let body = b"<html>502 Bad Gateway</html>";
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s3.write_all(body).await.unwrap();
+        });
+        let ok_c = ok_body.clone();
+        let c_task = tokio::spawn(async move {
+            let (mut s, _) = c.accept().await.unwrap();
+            receive_headers(&mut s).await;
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ok_c.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s.write_all(ok_c.as_bytes()).await.unwrap();
+        });
+
+        let mut config = Config::default();
+        config.network.base_url = a_url.clone();
+        config.network.address = addr;
+        config.network.trusted_origins = vec![a_url.clone(), b_url.clone(), c_url.clone()];
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(&a_url).unwrap(),
+            vec![
+                reqwest::Url::parse(&b_url).unwrap(),
+                reqwest::Url::parse(&c_url).unwrap(),
+            ],
+            None,
+            5,
+            15,
+            1, // 1s sticky TTL so we can deterministically exercise expired probe
+            true,
+        )
+        .unwrap();
+        let proto = Protocol::with_credential_and_plan(&config, b"pk_f8_f13_secret", plan).unwrap();
+
+        // Req 1: A 502 -> B 401 -> preferred_index MUST remain 0 (F13).
+        let r1 = proto
+            .get(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                make_meta("f13-401"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.response.status, 401);
+        assert_eq!(proto.origin_router().delivery_snapshot().preferred_index, 0);
+
+        // Req 2: A 502 -> B 200 -> preferred_index becomes 1 (B).
+        let r2 = proto
+            .get(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                make_meta("f8-setup-b"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.response.status, 200);
+        assert_eq!(proto.origin_router().delivery_snapshot().preferred_index, 1);
+
+        // Wait for 1s sticky TTL to expire so Req 3 claims primary probe.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // Req 3: Probe tries A (502) -> B (502) -> C (200) -> F8: router MUST commit C (index 2)!
+        let r3 = proto
+            .get(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                make_meta("f8-probe-c"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.response.status, 200);
+        assert_eq!(
+            proto.origin_router().delivery_snapshot().preferred_index,
+            2,
+            "F8: failed probe A->B->C must commit C instead of renewing failing B"
+        );
+
+        a_task.await.unwrap();
+        b_task.await.unwrap();
+        c_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_sticky_mirror_is_blocked_before_initial_dispatch() {
+        use crate::net::origins::OriginPlan;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_url = format!("http://{}", primary.local_addr().unwrap());
+        let m_url = format!("http://{}", mirror.local_addr().unwrap());
+        let addr = format!("poa1{}", "1".repeat(32));
+        let ok_body = format!(r#"{{"address":"{addr}","chain_id":"poa-mainnet-1"}}"#);
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+
+        let p_task = tokio::spawn(async move {
+            // Req 1: primary returns 502 so mirror B becomes sticky-preferred.
+            let (mut s, _) = primary.accept().await.unwrap();
+            receive_headers(&mut s).await;
+            let body = b"<html>502 Bad Gateway</html>";
+            s.write_all(
+                format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s.write_all(body).await.unwrap();
+        });
+        let ok_m = ok_body.clone();
+        let m_task = tokio::spawn(async move {
+            // Req 1: mirror serves 200 OK -> establishes sticky preference for B.
+            let (mut s1, _) = mirror.accept().await.unwrap();
+            mh.fetch_add(1, Ordering::SeqCst);
+            receive_headers(&mut s1).await;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ok_m.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s1.write_all(ok_m.as_bytes()).await.unwrap();
+
+            // After revocation, NO second request may ever reach mirror B!
+            if let Ok(Ok((mut s2, _))) =
+                tokio::time::timeout(Duration::from_millis(300), mirror.accept()).await
+            {
+                mh.fetch_add(1, Ordering::SeqCst);
+                receive_headers(&mut s2).await;
+                s2.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.network.base_url = p_url.clone();
+        config.network.address = addr;
+        config.network.trusted_origins = vec![p_url.clone(), m_url.clone()];
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(&p_url).unwrap(),
+            vec![reqwest::Url::parse(&m_url).unwrap()],
+            None,
+            5,
+            15,
+            300,
+            true,
+        )
+        .unwrap();
+        let old_proto = Arc::new(
+            Protocol::with_credential_and_plan(&config, b"pk_f1_sticky_init_secret", plan).unwrap(),
+        );
+        let mk_meta = |id: &str| RequestMeta {
+            request_id: id.into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: None,
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+        // Step 1: Establish sticky preference on mirror B.
+        let r1 = old_proto
+            .get(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                mk_meta("f1-sticky-setup"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.response.status, 200);
+        assert_eq!(
+            old_proto
+                .origin_router()
+                .delivery_snapshot()
+                .preferred_index,
+            1
+        );
+
+        // Step 2: Capture token BEFORE reload (simulating queued task whose first poll runs AFTER revocation).
+        let queued_token = old_proto.capture_fence_token();
+        let slot = HeaderRestrictionsSlot::new();
+        let mut downgraded_cfg = config.clone();
+        downgraded_cfg.network.trusted_origins = vec![p_url.clone()];
+        let primary_only = OriginPlan::primary_only(reqwest::Url::parse(&p_url).unwrap());
+        let _new_proto =
+            Protocol::reload_with_plan(&downgraded_cfg, &old_proto, primary_only, true).unwrap();
+
+        // Step 3: Now poll the queued request using old_proto + queued_token:
+        // MUST refuse before sending initial credentials to revoked sticky mirror B!
+        let res = old_proto
+            .get_with_header_slot_and_token(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                mk_meta("f1-sticky-post-revoke"),
+                slot,
+                queued_token,
+            )
+            .await;
+        assert!(res.is_err());
+
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+        assert_eq!(
+            mirror_hits.load(Ordering::SeqCst),
+            1,
+            "F1: revoked sticky mirror must never receive an initial credential-bearing dispatch"
+        );
     }
 }

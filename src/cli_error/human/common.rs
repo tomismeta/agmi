@@ -3,7 +3,7 @@ use crate::cli_error::render_argv;
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
     AnswerLoopStripView, ComponentView, CurrentEpochView, DiagnosticView, InterventionView,
-    NaturalnessView, ReadinessView, ReleaseAdvisoryView, RouteView,
+    NaturalnessView, OriginDeliveryView, ReadinessView, ReleaseAdvisoryView, RouteView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
@@ -195,6 +195,54 @@ pub(super) fn render_answerloop_strip(out: &mut String, al: &AnswerLoopStripView
     let _ = writeln!(out);
 }
 
+fn origin_switch_reason_label(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "connect" => "connection failed",
+        "header_timeout" => "header timeout",
+        "stale_connection" => "stale connection",
+        "edge_unavailable" => "edge unavailable",
+        _ => return None,
+    })
+}
+
+pub(super) fn render_origin_delivery(out: &mut String, delivery: &OriginDeliveryView, ui: &Ui) {
+    if delivery.enabled != Some(true) {
+        return;
+    }
+    let Some(preferred) = delivery.preferred_index.filter(|&idx| idx > 0) else {
+        return;
+    };
+    let fallback_count = delivery
+        .configured_origins
+        .unwrap_or(preferred.saturating_add(1))
+        .saturating_sub(1)
+        .max(preferred);
+    let _ = write!(
+        out,
+        "{} alternate {preferred}/{fallback_count} preferred",
+        ui.bold("Network:")
+    );
+    if let Some(label) = delivery
+        .last_switch_reason
+        .as_deref()
+        .and_then(origin_switch_reason_label)
+    {
+        let _ = write!(out, " · {label}");
+    }
+    if let Some(count) = delivery.failover_count.filter(|&n| n > 1) {
+        let _ = write!(out, " · failovers={count}");
+    }
+    let _ = writeln!(out);
+    if let Some(until) = delivery.preference_until.filter(|&ts| ts > ui.now_unix) {
+        let remaining = until.saturating_sub(ui.now_unix) as u64;
+        let _ = writeln!(
+            out,
+            "         automatic primary check on eligible read in {}",
+            Ui::format_duration(remaining)
+        );
+    }
+}
+
 pub(super) fn render_release_notice(out: &mut String, notice: &ReleaseAdvisoryView, ui: &Ui) {
     if notice.availability.is_none()
         && notice.freshness.is_none()
@@ -319,6 +367,7 @@ fn has_core_issue(issues: &[String]) -> bool {
                 | "state_disk_space_unavailable"
                 | "config_missing"
                 | "config_invalid"
+                | "origin_policy_invalid"
                 | "config_location_unavailable"
                 | "config_changed_during_doctor"
                 | "runtime_restored_observation_pending"

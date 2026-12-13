@@ -1660,8 +1660,14 @@ impl Store {
             None,
             lane_revisions,
         )?;
+        let origin_delivery =
+            self.diagnostic_origin_delivery(policy.as_ref(), facts_snapshot.authority_epoch)?;
         snapshot.commit()?;
-        Ok(json!({"reads":reads,"reads_truncated":reads_truncated}))
+        let mut out = json!({"reads":reads,"reads_truncated":reads_truncated});
+        if let Some(delivery) = origin_delivery {
+            out["origin_delivery"] = delivery;
+        }
+        Ok(out)
     }
 
     fn work_projection(
@@ -2225,6 +2231,79 @@ impl Store {
             )
             .optional()?;
         Ok(policy.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    /// Extract and validate diagnostic `origin_delivery` from the current `runtime_policy` JSON.
+    /// Returns `None` when absent (e.g. prior-version controllers), stopped, stale/mismatched against
+    /// current runtime instance / authority epoch / account generation, or structurally invalid.
+    pub(super) fn diagnostic_origin_delivery(
+        &self,
+        policy: Option<&Value>,
+        authority_epoch: Option<u64>,
+    ) -> Result<Option<Value>> {
+        let Some(policy) = policy else {
+            return Ok(None);
+        };
+        let Some(raw_delivery) = policy.get("origin_delivery").filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
+        if !self.has_table("runtime_state")? {
+            return Ok(None);
+        }
+        let Some((stopped, runtime_instance)): Option<(bool, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT COALESCE(controller_stopped,0), runtime_instance FROM runtime_state WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if stopped {
+            return Ok(None);
+        }
+        let Some(instance) = runtime_instance.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(epoch) = authority_epoch else {
+            return Ok(None);
+        };
+        let generation = self.control()?.generation;
+        let recorded = &policy["process"];
+        if recorded["runtime_instance"].as_str() != Some(instance.as_str())
+            || recorded["authority_epoch"].as_u64() != Some(epoch)
+            || recorded["account_generation"].as_i64() != Some(generation)
+        {
+            return Ok(None);
+        }
+        let Ok(snapshot) = serde_json::from_value::<crate::net::origins::OriginDeliverySnapshot>(
+            raw_delivery.clone(),
+        ) else {
+            return Ok(None);
+        };
+        if snapshot.configured_origins == 0
+            || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
+            || snapshot.preferred_index >= snapshot.configured_origins
+            || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
+            || snapshot
+                .last_switch_reason
+                .as_deref()
+                .is_some_and(|reason| {
+                    !matches!(
+                        reason,
+                        "connect" | "header_timeout" | "stale_connection" | "edge_unavailable"
+                    )
+                })
+        {
+            return Ok(None);
+        }
+        let validated = serde_json::to_value(&snapshot)?;
+        if &validated != raw_delivery {
+            return Ok(None);
+        }
+        Ok(Some(validated))
     }
 
     pub(super) fn diagnostic_applied_config(
@@ -3044,6 +3123,9 @@ impl Store {
         status["last_progress_at"] = json!(last_progress);
         status["last_safety_observation_at"] = json!(safety);
         status["last_reported_build"] = json!(policy.as_ref().map(|p| &p["build"]));
+        if let Some(delivery) = self.diagnostic_origin_delivery(policy.as_ref(), authority_epoch)? {
+            status["origin_delivery"] = delivery;
+        }
         status["process_identity"] = json!("not_assessed");
         status["evidence"] = json!("authenticated_hosted_response");
         status["finality"] = json!("node_reported_only");

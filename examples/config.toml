@@ -6,7 +6,10 @@ state_dir = "./agmi-state"
 base_url = "https://minepoa.com"
 chain = "poa-mainnet-1"
 # Adding trust explicitly authorizes credential delivery to that origin.
-trusted_origins = ["https://minepoa.com"]
+# New MinePOA installs (`agmi init` / `agmi config init`) authorize both official origins
+# and write a companion `<config>.origins.toml` (see examples/config.toml.origins.toml);
+# pass `--no-mirror` for primary-only operation.
+trusted_origins = ["https://minepoa.com", "https://minepoa.org"]
 address = ""
 credential_file = ""
 

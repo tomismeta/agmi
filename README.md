@@ -110,7 +110,8 @@ agmi init --account ADDRESS --api-key-file /path/to/key
 `agmi init --dry-run` checks identity without writing files. A real run creates
 under `~/.config/agmi/`:
 
-- `config.toml`: participation **paused**, every lane `read_only`.
+- `config.toml`: participation **paused**, every lane `read_only`, authorizing both official MinePOA origins (`https://minepoa.com` and `https://minepoa.org`; pass `--no-mirror` for primary-only).
+- `config.toml.origins.toml`: strict optional companion configuring official mirror failover (`https://minepoa.com` -> `https://minepoa.org`) while keeping `config.toml` `v0.4.4`-rollback compatible (back up both files together).
 - `answer/core-guidance.md` & `judge/core-guidance.md`: required core task guidance.
 - `answer/user-guidance.md` & `judge/user-guidance.md`: optional, subordinate starter
   preference files.

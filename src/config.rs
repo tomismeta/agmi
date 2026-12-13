@@ -133,6 +133,10 @@ impl ConfigDiagnostic {
         self.reason == "file_missing"
     }
 
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+
     pub fn guidance_selector(&self) -> Option<(LaneId, &'static str)> {
         self.kind.zip(self.layer)
     }
@@ -532,6 +536,40 @@ impl NetworkConfig {
     pub fn origin(&self) -> Result<reqwest::Url> {
         validate_origin_with_trust(&self.base_url, &self.trusted_origins)
     }
+
+    pub fn is_shipped_minepoa(&self) -> bool {
+        let defaults = network_defaults();
+        parse_origin(&self.base_url).is_ok_and(|url| {
+            url.origin().ascii_serialization() == crate::net::MINEPOA_PRIMARY_ORIGIN
+        }) && self.chain == defaults.chain
+            && self.api == defaults.api
+    }
+
+    pub fn trusts_origin(&self, target: &str) -> bool {
+        let Ok(target_url) = parse_origin(target) else {
+            return false;
+        };
+        let target_origin = target_url.origin();
+        self.trusted_origins
+            .iter()
+            .any(|allowed| parse_origin(allowed).is_ok_and(|url| url.origin() == target_origin))
+    }
+
+    pub fn normalized_trusted_origin_count(&self) -> usize {
+        let mut origins: Vec<String> = self
+            .trusted_origins
+            .iter()
+            .filter_map(|o| {
+                parse_origin(o)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+            })
+            .collect();
+        origins.sort_unstable();
+        origins.dedup();
+        origins.len()
+    }
+
     /// A reusable network-only profile, or the network table from full configuration.
     pub fn read_profile(path: &Path) -> Result<Self> {
         let bytes =
@@ -557,6 +595,283 @@ impl NetworkConfig {
         Ok(network)
     }
 }
+fn default_origin_connect_timeout() -> u64 {
+    crate::net::origins::DEFAULT_CONNECT_TIMEOUT_SECONDS
+}
+fn is_default_origin_connect_timeout(value: &u64) -> bool {
+    *value == crate::net::origins::DEFAULT_CONNECT_TIMEOUT_SECONDS
+}
+fn default_origin_read_attempt() -> u64 {
+    crate::net::origins::DEFAULT_READ_ATTEMPT_SECONDS
+}
+fn is_default_origin_read_attempt(value: &u64) -> bool {
+    *value == crate::net::origins::DEFAULT_READ_ATTEMPT_SECONDS
+}
+fn default_origin_sticky() -> u64 {
+    crate::net::origins::DEFAULT_STICKY_SECONDS
+}
+fn is_default_origin_sticky(value: &u64) -> bool {
+    *value == crate::net::origins::DEFAULT_STICKY_SECONDS
+}
+
+/// Optional strict companion file (`<config>.origins.toml`) configuring ordered
+/// delivery mirrors and bounded attempt/timeout/stickiness settings without modifying
+/// the main `config.toml` schema (preserving full bidirectional v0.4.4 rollback).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginFallbackPolicy {
+    pub base_url: String,
+    pub chain: String,
+    #[serde(default)]
+    pub fallback_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u8>,
+    #[serde(
+        default = "default_origin_connect_timeout",
+        skip_serializing_if = "is_default_origin_connect_timeout"
+    )]
+    pub connect_timeout_seconds: u64,
+    #[serde(
+        default = "default_origin_read_attempt",
+        skip_serializing_if = "is_default_origin_read_attempt"
+    )]
+    pub read_attempt_seconds: u64,
+    #[serde(
+        default = "default_origin_sticky",
+        skip_serializing_if = "is_default_origin_sticky"
+    )]
+    pub sticky_seconds: u64,
+}
+
+impl OriginFallbackPolicy {
+    pub fn minepoa_default() -> Self {
+        Self {
+            base_url: crate::net::MINEPOA_PRIMARY_ORIGIN.into(),
+            chain: network_defaults().chain.clone(),
+            fallback_origins: vec![crate::net::MINEPOA_MIRROR_ORIGIN.into()],
+            max_attempts: None,
+            connect_timeout_seconds: default_origin_connect_timeout(),
+            read_attempt_seconds: default_origin_read_attempt(),
+            sticky_seconds: default_origin_sticky(),
+        }
+    }
+
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() <= 65536,
+            ConfigDiagnostic::new(
+                "origin_policy_too_large",
+                "Origin fallback companion exceeds 64 KiB.",
+            )
+        );
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            ConfigDiagnostic::new(
+                "origin_policy_not_utf8",
+                "Origin fallback companion must be UTF-8.",
+            )
+        })?;
+        toml::from_str(text).map_err(|_| {
+            ConfigDiagnostic::new(
+                "origin_policy_invalid",
+                "Invalid origin fallback companion syntax, field names, or types.",
+            )
+            .into()
+        })
+    }
+
+    pub fn validate_against(
+        &self,
+        network: &NetworkConfig,
+    ) -> Result<crate::net::origins::OriginPlan> {
+        let primary = network.origin().map_err(|_| {
+            ConfigDiagnostic::field(
+                "network.base_url",
+                "Inspect base_url and trusted_origins before configuring origin fallback.",
+            )
+        })?;
+        let companion_primary = parse_origin(&self.base_url).map_err(|_| {
+            ConfigDiagnostic::field(
+                "origin_policy.base_url",
+                "Companion base_url must be a valid origin matching network.base_url.",
+            )
+        })?;
+        ensure!(
+            companion_primary.origin() == primary.origin(),
+            ConfigDiagnostic::field(
+                "origin_policy.base_url",
+                "Companion base_url must match network.base_url; update or remove the .origins.toml companion with `agmi config apply --origins`.",
+            )
+        );
+        ensure!(
+            self.chain == network.chain,
+            ConfigDiagnostic::field(
+                "origin_policy.chain",
+                "Companion chain must match network.chain; update or remove the .origins.toml companion with `agmi config apply --origins`.",
+            )
+        );
+        let mut fallbacks = Vec::with_capacity(self.fallback_origins.len());
+        for raw in &self.fallback_origins {
+            let url = parse_origin(raw).map_err(|_| {
+                ConfigDiagnostic::field(
+                    "origin_policy.fallback_origins",
+                    "Fallback origins must be valid HTTPS origins (or loopback HTTP for loopback fixtures) without paths, credentials, query, or fragment.",
+                )
+            })?;
+            ensure!(
+                network.trusts_origin(url.as_str()),
+                ConfigDiagnostic::field(
+                    "origin_policy.fallback_origins",
+                    "Every fallback origin must be explicitly listed in network.trusted_origins before enabling fallback.",
+                )
+            );
+            fallbacks.push(url);
+        }
+        crate::net::origins::OriginPlan::validated(
+            primary,
+            fallbacks,
+            self.max_attempts,
+            self.connect_timeout_seconds,
+            self.read_attempt_seconds,
+            self.sticky_seconds,
+            true,
+        )
+        .map_err(|_| {
+            ConfigDiagnostic::field(
+                "origin_policy",
+                "Invalid origin fallback policy: use 0..=3 distinct trusted fallbacks, max_attempts in N..=min(N+1,5), connect_timeout_seconds in 1..=15, read_attempt_seconds in 1..=60, sticky_seconds in 0..=3600.",
+            )
+            .into()
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedOriginPolicy {
+    pub companion_path: PathBuf,
+    pub configured: bool,
+    pub policy: Option<OriginFallbackPolicy>,
+    pub plan: crate::net::origins::OriginPlan,
+    pub file_revision: String,
+    pub effective_revision: String,
+    pub multi_origin_trust_without_companion: bool,
+}
+
+impl LoadedOriginPolicy {
+    pub fn primary_only(config: &Config, config_path: &Path) -> Result<Self> {
+        let primary = config.network.origin()?;
+        let plan = crate::net::origins::OriginPlan::primary_only(primary);
+        let effective_revision = plan.effective_revision().to_owned();
+        let multi_origin_trust_without_companion =
+            config.network.normalized_trusted_origin_count() > 1;
+        Ok(Self {
+            companion_path: crate::fs_util::origins_companion_path(config_path),
+            configured: false,
+            policy: None,
+            plan,
+            file_revision: "missing".into(),
+            effective_revision,
+            multi_origin_trust_without_companion,
+        })
+    }
+
+    pub fn from_optional_bytes(
+        config: &Config,
+        config_path: &Path,
+        bytes: Option<&[u8]>,
+    ) -> Result<Self> {
+        let Some(bytes) = bytes else {
+            return Self::primary_only(config, config_path);
+        };
+        let policy = OriginFallbackPolicy::parse_bytes(bytes)?;
+        let plan = policy.validate_against(&config.network)?;
+        let file_revision = crate::fs_util::sha256_hex(bytes);
+        let effective_revision = plan.effective_revision().to_owned();
+        Ok(Self {
+            companion_path: crate::fs_util::origins_companion_path(config_path),
+            configured: true,
+            policy: Some(policy),
+            plan,
+            file_revision,
+            effective_revision,
+            multi_origin_trust_without_companion: false,
+        })
+    }
+
+    pub fn read_summary_json(&self, include_origins: bool) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "configured": self.configured,
+            "enabled": self.plan.has_fallbacks(),
+            "fallback_count": self.plan.origins().len().saturating_sub(1),
+            "max_attempts": self.plan.max_attempts(),
+            "connect_timeout_seconds": self.plan.connect_timeout_seconds(),
+            "read_attempt_seconds": self.plan.read_attempt_seconds(),
+            "sticky_seconds": self.plan.sticky_seconds(),
+            "file_revision": self.file_revision,
+            "effective_revision": self.effective_revision,
+            "multi_origin_trust_without_companion": self.multi_origin_trust_without_companion,
+        });
+        if include_origins {
+            let fallbacks: Vec<String> = self
+                .plan
+                .origins()
+                .iter()
+                .skip(1)
+                .map(|url| url.origin().ascii_serialization())
+                .collect();
+            obj["fallback_origins"] = serde_json::json!(fallbacks);
+        }
+        obj
+    }
+}
+
+/// Reject `<config>.origins.toml` targets that alias configuration, credentials,
+/// guidance/rubric files, registration evidence, durable state, symlinks, or
+/// reserved system namespaces before reading, hashing, replacing, or unlinking.
+pub fn ensure_companion_target_safe(
+    config: &Config,
+    config_path: &Path,
+    companion_path: &Path,
+) -> Result<()> {
+    let absolute_config = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(config_path)
+    } else {
+        config_path.to_path_buf()
+    };
+    let root = absolute_config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let state_dir = resolve_path(root, &config.state_dir);
+    let cred_file = if config.network.credential_file.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        resolve_path(root, &config.network.credential_file)
+    };
+    let guidance_paths: Vec<PathBuf> = config
+        .configured_guidance_roles(true)
+        .into_iter()
+        .filter(|(_, path)| !path.as_os_str().is_empty() && !path.starts_with("~"))
+        .map(|(_, path)| resolve_path(root, path))
+        .collect();
+    let guidance_refs: Vec<&Path> = guidance_paths.iter().map(PathBuf::as_path).collect();
+    if crate::fs_util::is_companion_target_reserved(
+        &absolute_config,
+        &cred_file,
+        &state_dir,
+        &guidance_refs,
+        companion_path,
+    ) {
+        return Err(ConfigDiagnostic::new(
+            "origin_policy_unsafe_target",
+            "Origin fallback companion cannot target configuration, credentials, guidance, registration evidence, durable state, symlinks, or reserved system namespaces.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capabilities {
@@ -1215,7 +1530,18 @@ impl Default for Config {
 impl Config {
     /// Set policy explicitly for new configurations without changing how older files load.
     pub fn for_onboarding() -> Self {
+        Self::for_onboarding_with_mirror(true)
+    }
+
+    /// Fresh-onboarding profile with optional official MinePOA mirror trust authorization.
+    pub fn for_onboarding_with_mirror(minepoa_mirror: bool) -> Self {
         let mut config = Self::default();
+        if minepoa_mirror && config.network.is_shipped_minepoa() {
+            config.network.trusted_origins = vec![
+                crate::net::MINEPOA_PRIMARY_ORIGIN.into(),
+                crate::net::MINEPOA_MIRROR_ORIGIN.into(),
+            ];
+        }
         let read_http_seconds = 120;
         config.identity.read_http_seconds = read_http_seconds;
         config.identity.retry_seconds = 30;
@@ -1284,6 +1610,32 @@ impl Config {
     /// Local controls must not depend on optional model-input files being usable.
     pub fn load_metadata(path: &Path) -> Result<Self> {
         Self::parse_bytes(path, &Self::read_file_bytes(path)?, false)
+    }
+
+    /// Load and validate the optional `<config>.origins.toml` companion alongside this config.
+    pub fn load_origin_policy(&self, config_path: &Path) -> Result<LoadedOriginPolicy> {
+        let companion = crate::fs_util::origins_companion_path(config_path);
+        ensure_companion_target_safe(self, config_path, &companion)?;
+        match crate::fs_util::read_bounded_regular(&companion, 65536, false) {
+            Ok(bytes) => LoadedOriginPolicy::from_optional_bytes(self, config_path, Some(&bytes)),
+            Err(crate::fs_util::RegularReadError::NotFound) => {
+                LoadedOriginPolicy::primary_only(self, config_path)
+            }
+            Err(crate::fs_util::RegularReadError::TooLarge) => Err(ConfigDiagnostic::new(
+                "origin_policy_too_large",
+                "Origin fallback companion exceeds 64 KiB.",
+            )
+            .into()),
+            Err(
+                crate::fs_util::RegularReadError::UnsafeFile
+                | crate::fs_util::RegularReadError::ReservedTarget
+                | crate::fs_util::RegularReadError::Io,
+            ) => Err(ConfigDiagnostic::new(
+                "origin_policy_unreadable",
+                "Cannot open origin fallback companion; ensure it is an owned regular file without symlinks or extra hardlinks.",
+            )
+            .into()),
+        }
     }
 
     pub(crate) fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {

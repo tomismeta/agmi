@@ -644,3 +644,193 @@ fn guidance_set_includes_bundled_answerloop_layers_and_propagates_sibling_read_f
         assert_eq!(fs::read(&shared).unwrap(), initial);
     }
 }
+
+#[test]
+fn origin_policy_admin_enable_patch_conflict_guard_and_disable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let companion = crate::fs_util::origins_companion_path(&path);
+    let config = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let lane_rev_before = Config::load(&path)
+        .unwrap()
+        .lane_revision(LaneId::Answer)
+        .unwrap();
+
+    // Schema documents origin_policy separately without adding it to config.toml patch_shape.
+    let sch = schema();
+    assert_eq!(
+        sch["origin_policy"]["companion_path"],
+        "<config>.origins.toml"
+    );
+
+    // Initial state: single-origin, companion missing.
+    let before = show(&path).unwrap();
+    let rev = before["file_revision"].as_str().unwrap().to_owned();
+    assert_eq!(before["origins_file_revision"], "missing");
+    assert_eq!(before["origin_policy"]["enabled"], false);
+
+    // Dry-run minepoa-mirror enable writes nothing.
+    let dry = apply_minepoa_mirror(&path, true, &rev, "missing", true).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["changed"], true);
+    assert!(!companion.exists());
+
+    // Real minepoa-mirror enable authorizes .org in config.toml AND writes minimal .origins.toml.
+    let enabled = apply_minepoa_mirror(&path, true, &rev, "missing", false).unwrap();
+    assert_eq!(enabled["origin_policy"]["enabled"], true);
+    assert!(companion.exists());
+    let rev2 = enabled["file_revision"].as_str().unwrap().to_owned();
+    let orig_rev2 = enabled["origins_file_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(orig_rev2, "missing");
+
+    // Stale companion revision conflict returns structured OriginsFile details.
+    let stale_err =
+        apply_origins(&path, br#"{"sticky_seconds": 60}"#, &rev2, "missing", false).unwrap_err();
+    let details = revision_conflict_details(&stale_err).unwrap();
+    assert_eq!(details["flag"], "--expected-origins-revision");
+    assert_eq!(details["revision_field"], "origins_file_revision");
+    assert_eq!(details["current_revision"], orig_rev2);
+
+    // Tuning companion leaves Answer lane_revision untouched.
+    let tuned = apply_origins(
+        &path,
+        br#"{"sticky_seconds": 120, "connect_timeout_seconds": 3, "read_attempt_seconds": 10}"#,
+        &rev2,
+        &orig_rev2,
+        false,
+    )
+    .unwrap();
+    assert_eq!(tuned["origin_policy"]["sticky_seconds"], 120);
+    assert_eq!(tuned["origin_policy"]["connect_timeout_seconds"], 3);
+    let orig_rev3 = tuned["origins_file_revision"].as_str().unwrap().to_owned();
+    assert_eq!(
+        Config::load(&path)
+            .unwrap()
+            .lane_revision(LaneId::Answer)
+            .unwrap(),
+        lane_rev_before
+    );
+
+    // Main config apply MUST refuse untrusting .org while .origins.toml still references it.
+    let untrust_err = apply(
+        &path,
+        &rev2,
+        br#"{"network":{"trusted_origins":["https://minepoa.com"]}}"#,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error_code(&untrust_err), Some("admin_validation"));
+
+    // Minepoa-mirror disable removes companion FIRST and then untrusts .org cleanly.
+    let disabled = apply_minepoa_mirror(&path, false, &rev2, &orig_rev3, false).unwrap();
+    assert_eq!(disabled["origin_policy"]["enabled"], false);
+    assert_eq!(disabled["origins_file_revision"], "missing");
+    assert!(!companion.exists());
+    let final_cfg = Config::load(&path).unwrap();
+    assert_eq!(
+        final_cfg.network.trusted_origins,
+        vec!["https://minepoa.com".to_owned()]
+    );
+}
+
+#[test]
+fn n_minus_1_credential_aliasing_origins_companion_is_preserved_across_inspection_and_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let companion = crate::fs_util::origins_companion_path(&path);
+    let secret = b"pk_n_minus_1_secret_do_not_delete_or_leak\n";
+    fs::write(&companion, secret).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&companion, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut config = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    config.network.credential_file = companion.clone();
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+    // 1. Passive companion loading rejects without reading or leaking credential bytes.
+    let loaded_cfg = Config::load(&path).unwrap();
+    let load_err = loaded_cfg.load_origin_policy(&path).unwrap_err();
+    assert_eq!(
+        load_err
+            .downcast_ref::<crate::config::ConfigDiagnostic>()
+            .unwrap()
+            .reason(),
+        "origin_policy_unsafe_target"
+    );
+    assert!(!load_err.to_string().contains("pk_n_minus_1_secret"));
+
+    // 2. admin::show and admin::check reject without treating credential as companion or leaking bytes.
+    let show_err = show(&path).unwrap_err();
+    assert_eq!(error_code(&show_err), Some("admin_unsafe_target"));
+    assert!(!show_err.to_string().contains("pk_n_minus_1_secret"));
+
+    let check_err = check(&path).unwrap_err();
+    assert_eq!(
+        check_err
+            .downcast_ref::<crate::config::ConfigDiagnostic>()
+            .unwrap()
+            .reason(),
+        "origin_policy_unsafe_target"
+    );
+    assert!(!check_err.to_string().contains("pk_n_minus_1_secret"));
+
+    let cfg_rev = file_revision(&path).unwrap();
+    let cred_rev = digest(secret);
+
+    // 3. Companion removal (null) with matching AND mismatched revision fails with admin_unsafe_target
+    //    (closing both the unlink hazard and the revision-conflict digest oracle).
+    let remove_err = apply_origins(&path, b"null", &cfg_rev, &cred_rev, false).unwrap_err();
+    assert_eq!(error_code(&remove_err), Some("admin_unsafe_target"));
+    assert_eq!(fs::read(&companion).unwrap(), secret);
+
+    let oracle_err = apply_origins(&path, b"null", &cfg_rev, "missing", false).unwrap_err();
+    assert_eq!(error_code(&oracle_err), Some("admin_unsafe_target"));
+    assert!(revision_conflict_details(&oracle_err).is_none());
+    assert_eq!(fs::read(&companion).unwrap(), secret);
+
+    // 4. Companion patch fails with admin_unsafe_target and leaves credential untouched.
+    let patch_err = apply_origins(
+        &path,
+        br#"{"base_url":"https://minepoa.com","chain":"poa-mainnet-1","fallback_origins":[]}"#,
+        &cfg_rev,
+        &cred_rev,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error_code(&patch_err), Some("admin_unsafe_target"));
+    assert_eq!(fs::read(&companion).unwrap(), secret);
+
+    // 5. MinePOA mirror enable/disable and main config apply also refuse before reading/touching it.
+    let mirror_enable_err =
+        apply_minepoa_mirror(&path, true, &cfg_rev, &cred_rev, false).unwrap_err();
+    assert_eq!(error_code(&mirror_enable_err), Some("admin_unsafe_target"));
+    assert_eq!(fs::read(&companion).unwrap(), secret);
+
+    let mirror_disable_err =
+        apply_minepoa_mirror(&path, false, &cfg_rev, &cred_rev, false).unwrap_err();
+    assert_eq!(error_code(&mirror_disable_err), Some("admin_unsafe_target"));
+    assert_eq!(fs::read(&companion).unwrap(), secret);
+
+    let main_apply_err = apply(
+        &path,
+        &cfg_rev,
+        br#"{"runtime":{"shutdown_seconds":25}}"#,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error_code(&main_apply_err), Some("admin_unsafe_target"));
+    assert_eq!(fs::read(&companion).unwrap(), secret);
+}

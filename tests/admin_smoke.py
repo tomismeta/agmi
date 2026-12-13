@@ -58,7 +58,7 @@ def startup_race(binary, root, environment, chain, address, account_keys, lock_r
     def call(*words, data=b''):
         return subprocess.run(base + list(words), input=data, capture_output=True,
                               timeout=15, env=environment)
-    assert call('config', 'init').returncode == 0
+    assert call('config', 'init', '--no-mirror').returncode == 0
     token = json.loads(call('config', 'show').stdout)['data']['file_revision']
     race_chain = chain + '-startup'
     other_address = 'poa1' + '1' * 31 + '2'
@@ -235,7 +235,7 @@ def main():
             assert settings['capabilities.answer.participation.mode']['enum'] == ['strict', 'participation_first', 'manual']
             assert schema['guidance']['layers'] == ['core', 'user']
             assert schema['guidance']['default_layer'] == 'user'
-            invoke('config', 'init')
+            invoke('config', 'init', '--no-mirror')
             assert show()['effective_revision'] is not None
             assert not state.exists()
             credential = root / 'credential'

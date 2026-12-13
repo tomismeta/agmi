@@ -1,4 +1,4 @@
-use super::common::short_chars;
+use super::common::{render_origin_delivery, short_chars};
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{self, ReadRowView, ReadsView};
 use serde_json::Value;
@@ -86,6 +86,9 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
         ui.bold("Recorded reads:"),
         view.reads.len()
     );
+    if let Some(delivery) = &view.origin_delivery {
+        render_origin_delivery(out, delivery, ui);
+    }
     if view.reads.is_empty() {
         let _ = writeln!(out, "  none recorded");
         return;

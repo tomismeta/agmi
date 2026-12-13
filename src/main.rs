@@ -97,6 +97,9 @@ enum Command {
         key_prompt: bool,
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        /// Configure primary-only MinePOA trust without the official mirror companion.
+        #[arg(long)]
+        no_mirror: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -494,6 +497,9 @@ enum IdentityCommand {
         /// Explicit new attempt only after a definitive rejection and its retry floor.
         #[arg(long, requires = "confirm")]
         retry_rejected: bool,
+        /// Configure primary-only MinePOA trust without official mirror failover.
+        #[arg(long)]
+        no_mirror: bool,
     },
     /// Inspect sanitized local registration evidence without network or file writes.
     Status,
@@ -657,17 +663,34 @@ fn work_kind(kind: &str) -> LaneId {
 enum ConfigCommand {
     /// Discover configurable fields without loading a configuration or journal.
     Schema,
-    /// Validate and atomically apply a nested JSON merge patch from stdin.
+    /// Validate and atomically apply a nested JSON merge patch from stdin, or manage origin fallback.
     Apply {
         #[arg(long)]
         expected_revision: String,
+        /// Target the optional `<config>.origins.toml` companion policy instead of `config.toml`.
+        #[arg(
+            long,
+            conflicts_with = "minepoa_mirror",
+            requires = "expected_origins_revision"
+        )]
+        origins: bool,
+        /// Expected SHA-256 of `<config>.origins.toml` (or "missing") from `config show` / `config check`.
+        #[arg(long)]
+        expected_origins_revision: Option<String>,
+        /// Explicitly enable or disable official MinePOA mirror failover (requires `--expected-origins-revision`).
+        #[arg(long, value_parser = ["enable", "disable"], conflicts_with = "origins")]
+        minepoa_mirror: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
     /// Print the absolute configured state location only; never open its journal.
     StatePath,
     /// Create a read-only example configuration; refuses to overwrite a file.
-    Init,
+    Init {
+        /// Configure primary-only MinePOA trust without the official mirror companion.
+        #[arg(long)]
+        no_mirror: bool,
+    },
     /// Show nonsecret configuration without reading guidance files.
     Show,
     /// Validate configuration and guidance without network requests or model calls.
@@ -1083,14 +1106,68 @@ fn doctor_prerequisite(code: &'static str, repair: bool) -> Value {
     report
 }
 
-fn initialize(path: &Path, guard: Option<&mut lifecycle::ManagedMutationGuard>) -> Result<Value> {
-    if agmi::fs_util::is_reserved_system_namespace(path) {
+fn write_new_private_file(path: &Path, bytes: &[u8], exists_context: &'static str) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path).context(exists_context)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn initialize(
+    path: &Path,
+    no_mirror: bool,
+    guard: Option<&mut lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("cannot resolve current working directory")?
+            .join(path)
+    };
+    let companion = agmi::fs_util::origins_companion_path(path);
+    let abs_companion = agmi::fs_util::origins_companion_path(&abs_path);
+    if agmi::fs_util::is_reserved_system_namespace(&abs_path)
+        || agmi::fs_util::is_reserved_system_namespace(&abs_companion)
+    {
         return Err(cli_error::BoundaryError(
             "admin_unsafe_target",
             "Configuration cannot target reserved account-lock or managed release namespaces.",
         )
         .into());
     }
+    let config = Config::for_onboarding_with_mirror(!no_mirror);
+    // D1: Apply the exact companion target guard in both mirror and `--no-mirror` modes
+    // BEFORE creating directories or publishing `config.toml`, preventing configs inside
+    // `state_dir` or aliasing reserved artifacts that `config check`/`config show` would reject.
+    let mut resolved = config.clone();
+    if let Some(root) = abs_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if resolved.state_dir.is_relative() {
+            resolved.state_dir = root.join(&resolved.state_dir);
+        }
+        if !resolved.network.credential_file.as_os_str().is_empty()
+            && resolved.network.credential_file.is_relative()
+        {
+            resolved.network.credential_file = root.join(&resolved.network.credential_file);
+        }
+    }
+    agmi::config::ensure_companion_target_safe(&resolved, &abs_path, &abs_companion).map_err(
+        |_| {
+            cli_error::BoundaryError(
+                "admin_unsafe_target",
+                "Configuration and its origin fallback companion cannot target reserved namespaces, durable state, or credential/guidance files.",
+            )
+        },
+    )?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -1104,33 +1181,98 @@ fn initialize(path: &Path, guard: Option<&mut lifecycle::ManagedMutationGuard>) 
             .context("cannot create configuration directory")?;
     }
     let _configuration_guard = admin::lock_config_directory(path)?;
-    if std::fs::symlink_metadata(path).is_ok() {
+    if !std::fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
         anyhow::bail!("cannot create configuration; an existing file is never overwritten");
     }
-    let text = toml::to_string_pretty(&Config::for_onboarding())?;
+    let text = toml::to_string_pretty(&config)?;
+    let (companion_policy, companion_text) = if !no_mirror {
+        let policy = agmi::config::OriginFallbackPolicy::minepoa_default();
+        policy.validate_against(&config.network)?;
+        let encoded = toml::to_string_pretty(&policy)?;
+        (Some(policy), Some(encoded))
+    } else {
+        (None, None)
+    };
+    let reuse_existing_companion = match std::fs::symlink_metadata(&companion) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            anyhow::bail!(
+                "cannot inspect origin fallback companion; existing files are never overwritten"
+            );
+        }
+        Ok(_) => match (&companion_policy, &companion_text) {
+            (Some(expected_policy), Some(expected_text)) => {
+                let existing = agmi::fs_util::read_bounded_regular(&companion, 65536, false)
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "cannot create origin fallback companion; an existing file is unsafe or unreadable and is never overwritten"
+                        )
+                    })?;
+                let matches = existing == expected_text.as_bytes()
+                    || agmi::config::OriginFallbackPolicy::parse_bytes(&existing)
+                        .ok()
+                        .as_ref()
+                        == Some(expected_policy);
+                anyhow::ensure!(
+                    matches,
+                    "cannot create origin fallback companion; an existing file differs from the requested policy and is never overwritten"
+                );
+                true
+            }
+            _ => {
+                anyhow::bail!(
+                    "an existing origin fallback companion conflicts with --no-mirror; inspect or remove it before retrying"
+                );
+            }
+        },
+    };
     if let Some(g) = guard {
         g.cancel_before_effect()?;
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
+    if let Some(companion_text) = &companion_text
+        && !reuse_existing_companion
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        write_new_private_file(
+            &companion,
+            companion_text.as_bytes(),
+            "cannot create origin fallback companion; an existing file is never overwritten",
+        )?;
     }
-    let mut file = options
-        .open(path)
-        .context("cannot create configuration; an existing file is never overwritten")?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
+    write_new_private_file(
+        path,
+        text.as_bytes(),
+        "cannot create configuration; an existing file is never overwritten",
+    )?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
     }
-    Ok(
-        json!({"path":path,"created":true,"note":"Set your existing account and local credential-file reference. New runtime state starts paused."}),
-    )
+    if !no_mirror {
+        Ok(json!({
+            "path": path,
+            "origins_companion_path": companion,
+            "created": true,
+            "minepoa_mirror_enabled": true,
+            "authorized_origins": [admin::MINEPOA_PRIMARY_ORIGIN, admin::MINEPOA_MIRROR_ORIGIN],
+            "note": format!(
+                "MinePOA failover enabled. Your hosted credential may be sent to {} and {}. Use --no-mirror for primary-only operation. Set your existing account and local credential-file reference. New runtime state starts paused.",
+                admin::MINEPOA_PRIMARY_ORIGIN,
+                admin::MINEPOA_MIRROR_ORIGIN,
+            ),
+        }))
+    } else {
+        Ok(json!({
+            "path": path,
+            "created": true,
+            "minepoa_mirror_enabled": false,
+            "authorized_origins": [admin::MINEPOA_PRIMARY_ORIGIN],
+            "note": format!(
+                "Primary-only MinePOA origin configured ({}). Set your existing account and local credential-file reference. New runtime state starts paused.",
+                admin::MINEPOA_PRIMARY_ORIGIN,
+            ),
+        }))
+    }
 }
 
 fn discovery() -> Value {
@@ -1150,12 +1292,12 @@ fn discovery() -> Value {
         json!({"name":"reads","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized read progress, failure categories and retry deadlines"}),
         json!({"name":"health","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local operational health for core and each lane; retained risk alone does not fail health; unhealthy exits nonzero; --managed-exit distinguishes a proven timed admission wait (3); --summary emits a compact 3-axis summary"}),
         json!({"name":"doctor","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --repair","confirmation_flag":"--repair","purpose":"local unattended/intervention diagnosis; --repair orchestrates existing guarded refusal recovery, preserving runtime intent; a restored runtime may resume its configured network/model work"}),
-        json!({"name":"config init","network_writes":false,"local_writes":true}),
-        json!({"name":"config show","network_writes":false,"local_writes":false}),
-        json!({"name":"config check","network_writes":false,"local_writes":false,"purpose":"validate saved configuration and guidance; file_revision is the edit token, effective_revision includes guidance and is not an observation of the running controller"}),
+        json!({"name":"config init","network_writes":false,"local_writes":true,"purpose":"create example config.toml and official MinePOA .origins.toml companion (--no-mirror for primary-only); refuses to overwrite existing files"}),
+        json!({"name":"config show","network_writes":false,"local_writes":false,"purpose":"show nonsecret configuration and validated origin fallback companion summary without reading guidance files"}),
+        json!({"name":"config check","network_writes":false,"local_writes":false,"purpose":"validate saved configuration, guidance and .origins.toml companion; file_revision and origins_file_revision are the edit tokens, effective_revision includes guidance and is not an observation of the running controller"}),
         json!({"name":"config state-path","network_writes":false,"local_writes":false,"purpose":"plain absolute state path without opening journal"}),
-        json!({"name":"config schema","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"setting types, defaults and immutable boundaries; no config required"}),
-        json!({"name":"config apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"nested JSON merge patch on stdin; --expected-revision from config check.file_revision or config show.file_revision"}),
+        json!({"name":"config schema","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"setting types, defaults, origin_policy companion schema and immutable boundaries; no config required"}),
+        json!({"name":"config apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"nested JSON merge patch on stdin; --origins patches/removes <config>.origins.toml; --minepoa-mirror enable|disable toggles official MinePOA failover; requires --expected-revision (and --expected-origins-revision for companion/mirror edits)"}),
         json!({"name":"config migrate preview","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"JSON proposal on stdin; explicit per-lane caps/candidate for legacy sources, or {} for unchanged current-shape config with format-3 or format-4 journal; requires stopped durable global pause; snapshot token binds target_journal_format","target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT}),
         json!({"name":"config migrate apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"private_output":true,"purpose":"preview request JSON on stdin; --expected-token and, when required, matching --accept-risk-change token; converts only the token-bound target while stopped and remains paused"}),
         json!({"name":"config migrate resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"--state-dir and --expected-token; finishes only the exact sealed target; recognized historical target-3/4 seals return further_migration_required=true and require separate current-format preview/apply; never resumes participation or retargets evidence"}),
@@ -1224,7 +1366,7 @@ fn managed_control_mutation(command: &Command) -> bool {
         } => !dry_run && bucket.is_none(),
         Command::Config {
             command:
-                ConfigCommand::Init
+                ConfigCommand::Init { .. }
                 | ConfigCommand::Migrate {
                     command: MigrationCommand::Apply { .. } | MigrationCommand::Resume { .. },
                 },
@@ -1331,6 +1473,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     expected_pow_algo,
                     confirm,
                     retry_rejected,
+                    no_mirror,
                 } => {
                     let network = network_options(
                         network_config.as_deref(),
@@ -1340,6 +1483,17 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         "registration_configuration_invalid",
                         "Invalid network profile, origin or API route configuration; no registration was attempted.",
                     ))?;
+                    let default_minepoa_mirror =
+                        !*no_mirror && network_config.is_none() && network.is_shipped_minepoa();
+                    let fallback_origins = if !*no_mirror
+                        && !default_minepoa_mirror
+                        && network.is_shipped_minepoa()
+                        && network.trusts_origin(admin::MINEPOA_MIRROR_ORIGIN)
+                    {
+                        vec![admin::MINEPOA_MIRROR_ORIGIN.into()]
+                    } else {
+                        Vec::new()
+                    };
                     Ok((
                         "identity_create",
                         registration::create_with_guard(
@@ -1350,6 +1504,11 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                                 base_url: network.base_url,
                                 api: network.api,
                                 trusted_origins: network.trusted_origins,
+                                fallback_origins,
+                                default_minepoa_mirror,
+                                emit_failover_notice: !cli.json,
+                                connect_timeout_seconds: None,
+                                read_attempt_seconds: None,
                                 invited_by: invited_by.clone(),
                                 max_pow_bits: *max_pow_bits,
                                 max_pow_hashes: *max_pow_hashes,
@@ -1379,14 +1538,21 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             api_key_file,
             key_stdin,
             state_dir,
+            no_mirror,
             dry_run,
             ..
         } => {
-            let network = network_options(
+            let mut network = network_options(
                 network_config.as_deref(),
                 chain.as_deref(),
                 base_url.as_deref(),
             )?;
+            if !*no_mirror && network_config.is_none() && network.is_shipped_minepoa() {
+                network.trusted_origins = vec![
+                    admin::MINEPOA_PRIMARY_ORIGIN.into(),
+                    admin::MINEPOA_MIRROR_ORIGIN.into(),
+                ];
+            }
             return Ok((
                 "init",
                 lifecycle::init_with_guard(
@@ -1397,6 +1563,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         credential_file: api_key_file.as_deref(),
                         key_stdin: *key_stdin,
                         state_dir: state_dir.as_deref(),
+                        no_mirror: *no_mirror,
                         dry_run: *dry_run,
                     },
                     managed_control.as_mut(),
@@ -1529,13 +1696,14 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         }
         _ => {}
     }
-    if matches!(
-        cli.command,
-        Command::Config {
-            command: ConfigCommand::Init
-        }
-    ) {
-        return Ok(("config_init", initialize(&path, managed_control.as_mut())?));
+    if let Command::Config {
+        command: ConfigCommand::Init { no_mirror },
+    } = &cli.command
+    {
+        return Ok((
+            "config_init",
+            initialize(&path, *no_mirror, managed_control.as_mut())?,
+        ));
     }
     match &cli.command {
         Command::Config {
@@ -1605,22 +1773,63 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         Command::Config {
             command: ConfigCommand::Check,
         } => {
-            let (config, file_revision) = Config::load_with_file_revision(&path)?;
-            let effective_revision = config.revision()?;
-            return Ok((
-                "config_check",
-                json!({"valid":true,"file_revision":file_revision,
-                    "revision":effective_revision,"effective_revision":effective_revision,
-                    "network_verified":false,"auth_verified":false}),
-            ));
+            return Ok(("config_check", admin::check(&path)?));
         }
         Command::Config {
             command:
                 ConfigCommand::Apply {
                     expected_revision,
+                    origins,
+                    expected_origins_revision,
+                    minepoa_mirror,
                     dry_run,
                 },
         } => {
+            if let Some(action) = minepoa_mirror.as_deref() {
+                let expected_origins = expected_origins_revision.as_deref().ok_or(
+                    cli_error::BoundaryError(
+                        "admin_validation",
+                        "MinePOA mirror changes require --expected-origins-revision <missing|sha256> from `agmi config show` or `agmi config check`.",
+                    ),
+                )?;
+                return Ok((
+                    "config_apply",
+                    admin::apply_minepoa_mirror_with_guard(
+                        &path,
+                        action == "enable",
+                        expected_revision,
+                        expected_origins,
+                        *dry_run,
+                        managed_control.as_mut(),
+                    )?,
+                ));
+            }
+            if *origins {
+                let expected_origins = expected_origins_revision.as_deref().ok_or(
+                    cli_error::BoundaryError(
+                        "admin_validation",
+                        "Companion origin policy changes require --expected-origins-revision <missing|sha256> from `agmi config show` or `agmi config check`.",
+                    ),
+                )?;
+                return Ok((
+                    "config_apply",
+                    admin::apply_origins_with_guard(
+                        &path,
+                        &administration_input()?,
+                        expected_revision,
+                        expected_origins,
+                        *dry_run,
+                        managed_control.as_mut(),
+                    )?,
+                ));
+            }
+            anyhow::ensure!(
+                expected_origins_revision.is_none(),
+                cli_error::BoundaryError(
+                    "admin_validation",
+                    "--expected-origins-revision is only valid with --origins or --minepoa-mirror.",
+                )
+            );
             return Ok((
                 "config_apply",
                 admin::apply_with_guard(
@@ -1888,7 +2097,8 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 private: *private,
             };
             let report = if *refresh {
-                epoch::refresh(&config, query, *raw).await?
+                let origin_policy = config.load_origin_policy(&path)?;
+                epoch::refresh_with_plan(&config, query, *raw, &origin_policy.plan).await?
             } else {
                 epoch::view(&config, query)?
             };
@@ -2109,7 +2319,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 | ConfigCommand::Migrate { .. },
         }
         | Command::Config {
-            command: ConfigCommand::Init | ConfigCommand::Check,
+            command: ConfigCommand::Init { .. } | ConfigCommand::Check,
         } => unreachable!(),
     }
 }
@@ -2811,7 +3021,7 @@ async fn main() {
                             | RecoveryCommand::Resolve { .. }
                     }
                     | Command::Config {
-                        command: ConfigCommand::Init
+                        command: ConfigCommand::Init { .. }
                             | ConfigCommand::Apply { .. }
                             | ConfigCommand::Migrate {
                                 command: MigrationCommand::Apply { .. }
@@ -2916,3 +3126,83 @@ async fn main() {
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod config_init_tests {
+    use super::*;
+
+    #[test]
+    fn config_init_refuses_orphaned_companion_under_no_mirror_and_resumes_matching_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let companion = agmi::fs_util::origins_companion_path(&cfg_path);
+        let default_bytes =
+            toml::to_string_pretty(&agmi::config::OriginFallbackPolicy::minepoa_default())
+                .unwrap()
+                .into_bytes();
+
+        // Simulate interrupted default `config init`: companion published, config.toml absent.
+        std::fs::write(&companion, &default_bytes).unwrap();
+
+        // Retrying with `--no-mirror` MUST refuse cleanly without touching the companion or creating config.toml.
+        assert!(initialize(&cfg_path, true, None).is_err());
+        assert_eq!(std::fs::read(&companion).unwrap(), default_bytes);
+        assert!(!cfg_path.exists());
+
+        // Retrying with matching mirror mode resumes cleanly without overwriting the existing companion.
+        #[cfg(unix)]
+        let before_id = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&companion).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let out = initialize(&cfg_path, false, None).unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["minepoa_mirror_enabled"], true);
+        assert!(cfg_path.exists());
+        assert_eq!(std::fs::read(&companion).unwrap(), default_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&companion).unwrap();
+            assert_eq!((meta.dev(), meta.ino()), before_id);
+        }
+
+        // Non-matching companion is refused without overwriting it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg_path2 = dir2.path().join("config.toml");
+        let companion2 = agmi::fs_util::origins_companion_path(&cfg_path2);
+        let custom = b"base_url = \"https://minepoa.com\"\nchain = \"poa-mainnet-1\"\nfallback_origins = []\n";
+        std::fs::write(&companion2, custom).unwrap();
+        assert!(initialize(&cfg_path2, false, None).is_err());
+        assert_eq!(std::fs::read(&companion2).unwrap(), custom);
+        assert!(!cfg_path2.exists());
+
+        // Symlinked companion is refused in both mirror and `--no-mirror` modes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir3 = tempfile::tempdir().unwrap();
+            let cfg_path3 = dir3.path().join("config.toml");
+            let companion3 = agmi::fs_util::origins_companion_path(&cfg_path3);
+            let target = dir3.path().join("target.toml");
+            std::fs::write(&target, &default_bytes).unwrap();
+            symlink(&target, &companion3).unwrap();
+            assert!(initialize(&cfg_path3, true, None).is_err());
+            assert!(initialize(&cfg_path3, false, None).is_err());
+            assert!(!cfg_path3.exists());
+        }
+    }
+
+    #[test]
+    fn config_init_rejects_target_inside_default_state_dir_in_both_mirror_modes() {
+        let state_dir = Config::for_onboarding().state_dir;
+        let inside_state = state_dir.join("d1-regression-probe").join("config.toml");
+        let inside_companion = agmi::fs_util::origins_companion_path(&inside_state);
+        assert!(initialize(&inside_state, false, None).is_err());
+        assert!(initialize(&inside_state, true, None).is_err());
+        assert!(!inside_state.exists());
+        assert!(!inside_companion.exists());
+        assert!(!inside_state.parent().unwrap().exists());
+    }
+}

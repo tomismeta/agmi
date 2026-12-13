@@ -910,6 +910,96 @@ private def encodeUNotice (n : Agmi.UpdatePolicy.Notice) : Json :=
     | Agmi.UpdatePolicy.Notice.available => 3
   Json.arr #[Json.num ord]
 
+private def parseORRequestKind (j : Json) : Except String Agmi.OriginRouting.RequestKind := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.OriginRouting.RequestKind.readGet
+  | 1 => pure Agmi.OriginRouting.RequestKind.readNonGet
+  | 2 => pure Agmi.OriginRouting.RequestKind.effect
+  | _ => throw "invalid OR.RequestKind ordinal"
+
+private def parseOROutcome (j : Json) : Except String Agmi.OriginRouting.AttemptOutcome := do
+  match ← parseUnitOrdinal j 7 with
+  | 0 => pure Agmi.OriginRouting.AttemptOutcome.preConnectFailure
+  | 1 => pure Agmi.OriginRouting.AttemptOutcome.readConnectOrHeaderTimeout
+  | 2 => pure Agmi.OriginRouting.AttemptOutcome.stalePooledSocket
+  | 3 => pure Agmi.OriginRouting.AttemptOutcome.edgeOutageHttp
+  | 4 => pure Agmi.OriginRouting.AttemptOutcome.restrictionOrTerminalHttp
+  | 5 => pure Agmi.OriginRouting.AttemptOutcome.postSendOrBodyFailure
+  | 6 => pure Agmi.OriginRouting.AttemptOutcome.success
+  | _ => throw "invalid OR.AttemptOutcome ordinal"
+
+private def encodeORDisposition (d : Agmi.OriginRouting.Disposition) : Json :=
+  let ord : Nat := match d with
+    | Agmi.OriginRouting.Disposition.complete => 0
+    | Agmi.OriginRouting.Disposition.retryStaleSocket => 1
+    | Agmi.OriginRouting.Disposition.advanceOrigin => 2
+    | Agmi.OriginRouting.Disposition.stop => 3
+  Json.arr #[Json.num ord]
+
+private def parseORGuard (j : Json) : Except String Agmi.OriginRouting.StepGuard := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 3 then
+      throw "OR.StepGuard expects 3 elements"
+    let fenceAllowsSecondary ← parseBool elems[0]!
+    let deadlineRemaining ← parseBool elems[1]!
+    let effectCutoffValid ← parseBool elems[2]!
+    pure { fenceAllowsSecondary, deadlineRemaining, effectCutoffValid }
+  | _ => throw "expected array for OR.StepGuard"
+
+private def parseORBudget (j : Json) : Except String Agmi.OriginRouting.AttemptBudget := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 5 then
+      throw "OR.AttemptBudget expects 5 elements"
+    let originCount := (← parseU8 elems[0]!).val
+    let maxAttempts := (← parseU8 elems[1]!).val
+    let visitedOrigins := (← parseU8 elems[2]!).val
+    let attemptsUsed := (← parseU8 elems[3]!).val
+    let staleRetryUsed ← parseBool elems[4]!
+    pure { originCount, maxAttempts, visitedOrigins, attemptsUsed, staleRetryUsed }
+  | _ => throw "expected array for OR.AttemptBudget"
+
+private def encodeORBudget (b : Agmi.OriginRouting.AttemptBudget) : Json :=
+  Json.arr #[
+    Json.str (toString b.originCount),
+    Json.str (toString b.maxAttempts),
+    Json.str (toString b.visitedOrigins),
+    Json.str (toString b.attemptsUsed),
+    Json.bool b.staleRetryUsed
+  ]
+
+private def parseORSticky (j : Json) : Except String Agmi.OriginRouting.StickyState := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 6 then
+      throw "OR.StickyState expects 6 elements"
+    let originCount := (← parseU8 elems[0]!).val
+    let preferred := (← parseU8 elems[1]!).val
+    let stickyActive ← parseBool elems[2]!
+    let stickyExpired ← parseBool elems[3]!
+    let probeInFlight ← parseBool elems[4]!
+    let generation := (← parseU64 elems[5]!).val
+    pure { originCount, preferred, stickyActive, stickyExpired, probeInFlight, generation }
+  | _ => throw "expected array for OR.StickyState"
+
+private def encodeORSticky (s : Agmi.OriginRouting.StickyState) : Json :=
+  Json.arr #[
+    Json.str (toString s.originCount),
+    Json.str (toString s.preferred),
+    Json.bool s.stickyActive,
+    Json.bool s.stickyExpired,
+    Json.bool s.probeInFlight,
+    Json.str (toString s.generation)
+  ]
+
+private def encodeORBegin (r : Agmi.OriginRouting.BeginRoute) : Json :=
+  Json.arr #[
+    encodeORSticky r.state,
+    Json.str (toString r.startOrigin),
+    Json.bool r.claimedProbe
+  ]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -1079,6 +1169,82 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       throw "U.notice expects 1 argument"
     let c ← parseUCache args[0]!
     pure (encodeUNotice (Agmi.UpdatePolicy.notice c))
+  | "OR.decide" =>
+    if args.size != 4 then
+      throw "OR.decide expects 4 arguments"
+    let k ← parseORRequestKind args[0]!
+    let o ← parseOROutcome args[1]!
+    let g ← parseORGuard args[2]!
+    let b ← parseORBudget args[3]!
+    pure (encodeORDisposition (Agmi.OriginRouting.decideStep k o g b))
+  | "OR.budget_next" =>
+    if args.size != 1 then
+      throw "OR.budget_next expects 1 argument"
+    let b ← parseORBudget args[0]!
+    pure (encodeOption encodeORBudget (Agmi.OriginRouting.takeNextOrigin b))
+  | "OR.budget_stale" =>
+    if args.size != 1 then
+      throw "OR.budget_stale expects 1 argument"
+    let b ← parseORBudget args[0]!
+    pure (encodeOption encodeORBudget (Agmi.OriginRouting.claimStaleSocketRetry b))
+  | "OR.fence_capture" =>
+    if args.size != 2 then
+      throw "OR.fence_capture expects 2 arguments"
+    let cur := (← parseU64 args[0]!).val
+    let pend := (← parseU64 args[1]!).val
+    let res := Agmi.OriginRouting.fenceCapture cur pend
+    pure (Json.arr #[Json.str (toString res.1), Json.bool res.2])
+  | "OR.fence_allows" =>
+    if args.size != 4 then
+      throw "OR.fence_allows expects 4 arguments"
+    let tok := (← parseU64 args[0]!).val
+    let elig ← parseBool args[1]!
+    let cur := (← parseU64 args[2]!).val
+    let pend := (← parseU64 args[3]!).val
+    pure (Json.bool (Agmi.OriginRouting.fenceAllows tok elig cur pend))
+  | "OR.fence_note" =>
+    if args.size != 2 then
+      throw "OR.fence_note expects 2 arguments"
+    let cur := (← parseU64 args[0]!).val
+    let pend := (← parseU64 args[1]!).val
+    let res := Agmi.OriginRouting.fenceNoteRestriction cur pend
+    pure (Json.arr #[Json.str (toString res.1), Json.str (toString res.2)])
+  | "OR.fence_revoke" =>
+    if args.size != 2 then
+      throw "OR.fence_revoke expects 2 arguments"
+    let cur := (← parseU64 args[0]!).val
+    let pend := (← parseU64 args[1]!).val
+    let res := Agmi.OriginRouting.fenceRevokeAuthority cur pend
+    pure (Json.arr #[Json.str (toString res.1), Json.str (toString res.2)])
+  | "OR.fence_ack" =>
+    if args.size != 2 then
+      throw "OR.fence_ack expects 2 arguments"
+    let cur := (← parseU64 args[0]!).val
+    let pend := (← parseU64 args[1]!).val
+    let res := Agmi.OriginRouting.fenceAckDrain cur pend
+    pure (Json.arr #[Json.str (toString res.1), Json.str (toString res.2)])
+  | "OR.begin" =>
+    if args.size != 2 then
+      throw "OR.begin expects 2 arguments"
+    let s ← parseORSticky args[0]!
+    let allowProbe ← parseBool args[1]!
+    pure (encodeORBegin (Agmi.OriginRouting.beginRoute s allowProbe))
+  | "OR.complete" =>
+    if args.size != 6 then
+      throw "OR.complete expects 6 arguments"
+    let s ← parseORSticky args[0]!
+    let startGen := (← parseU64 args[1]!).val
+    let wasProbe ← parseBool args[2]!
+    let chosen := (← parseU8 args[3]!).val
+    let failedOver ← parseBool args[4]!
+    let stickyEnabled ← parseBool args[5]!
+    pure (encodeORSticky (Agmi.OriginRouting.completeRoute s startGen wasProbe chosen failedOver stickyEnabled))
+  | "OR.release" =>
+    if args.size != 2 then
+      throw "OR.release expects 2 arguments"
+    let s ← parseORSticky args[0]!
+    let startGen := (← parseU64 args[1]!).val
+    pure (encodeORSticky (Agmi.OriginRouting.releaseCancelledProbe s startGen))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

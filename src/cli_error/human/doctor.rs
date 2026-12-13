@@ -1,14 +1,78 @@
 use super::common::{
     anchor_ui, fmt_json, fmt_opt_bool, opt_u64, render_answerloop_strip, render_core_row,
-    render_lane_row, render_next, render_release_notice, render_risk_caveat,
-    render_unrepresented_issues, unattended_label,
+    render_lane_row, render_next, render_origin_delivery, render_release_notice,
+    render_risk_caveat, render_unrepresented_issues, unattended_label,
 };
 use crate::cli_error::ui::Ui;
-use crate::cli_error::views::{self, DiagnosticView, DoctorView, RepairRowView};
+use crate::cli_error::views::{self, DiagnosticView, DoctorView, OriginPolicyView, RepairRowView};
 use agmi::capability::LaneId;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt::Write as _;
+
+fn render_origin_policy(out: &mut String, policy: &OriginPolicyView, ui: &Ui) {
+    let reload_suffix = if policy.runtime_matches_configured == Some(false) {
+        format!(" · {}", ui.warn("runtime reload pending"))
+    } else {
+        String::new()
+    };
+    match policy.status.as_deref() {
+        Some("invalid") => {
+            let reason = policy.reason.as_deref().unwrap_or("origin_policy_invalid");
+            let _ = writeln!(
+                out,
+                "{} {} · {reason} · repair or remove with `agmi config apply --origins`",
+                ui.bold("Origin fallback:"),
+                ui.err("invalid")
+            );
+        }
+        Some("warning") if policy.multi_origin_trust_without_companion == Some(true) => {
+            let _ = writeln!(
+                out,
+                "{} {} · multi-origin trust without .origins.toml companion (failover disabled; check backup/restore){reload_suffix}",
+                ui.bold("Origin fallback:"),
+                ui.warn("warning")
+            );
+        }
+        Some("enabled") => {
+            let count = policy.fallback_count.unwrap_or(0);
+            let suffix = if count == 1 { "" } else { "s" };
+            let _ = writeln!(
+                out,
+                "{} {} · {count} alternate origin{suffix}{reload_suffix}",
+                ui.bold("Origin fallback:"),
+                ui.ok("enabled")
+            );
+        }
+        Some("disabled") => {
+            if policy.shipped_minepoa == Some(true) {
+                let _ = writeln!(
+                    out,
+                    "{} {} · single trusted origin · enable with `agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision missing`{reload_suffix}",
+                    ui.bold("Origin fallback:"),
+                    ui.dim("disabled")
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{} {} · single trusted origin{reload_suffix}",
+                    ui.bold("Origin fallback:"),
+                    ui.dim("disabled")
+                );
+            }
+        }
+        _ => {
+            if policy.enabled == Some(true) {
+                let _ = writeln!(
+                    out,
+                    "{} {}{reload_suffix}",
+                    ui.bold("Origin fallback:"),
+                    ui.ok("enabled")
+                );
+            }
+        }
+    }
+}
 
 pub(super) fn render_doctor(out: &mut String, data: &Value, ui: &Ui, verbose: bool) {
     let view: DoctorView = views::from_value(data);
@@ -66,6 +130,9 @@ pub(super) fn render_doctor(out: &mut String, data: &Value, ui: &Ui, verbose: bo
             }
         }
     }
+    if let Some(policy) = &view.origin_policy {
+        render_origin_policy(out, policy, ui);
+    }
     if !view.prelaunch_storms.is_empty() {
         let _ = writeln!(
             out,
@@ -95,6 +162,9 @@ pub(super) fn render_diagnostic_tail(
     repairs: Option<(&DoctorView, bool)>,
 ) {
     render_core_row(out, diag, ui);
+    if let Some(delivery) = &diag.origin_delivery {
+        render_origin_delivery(out, delivery, ui);
+    }
     if let Some(al) = &diag.work.answer.answerloop {
         render_answerloop_strip(out, al, ui);
     }

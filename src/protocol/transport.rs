@@ -1,8 +1,39 @@
 use super::{Protocol, Response, ResponseSource, project_wallet_facts};
-use crate::{capability::LaneId, endpoints::Endpoint};
+use crate::{capability::LaneId, endpoints::Endpoint, net::origins::RetryAdmissionFence};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Immutable dispatch cutoffs rechecked before any permitted pre-connect
+/// alternate-origin delivery of an effectful request.
+#[derive(Clone)]
+pub(crate) struct EffectDispatchCutoff {
+    pub observation_admit_before: Option<Instant>,
+    pub identity_permit_admit_before: Option<Instant>,
+    pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl EffectDispatchCutoff {
+    pub(crate) fn allows_preconnect_advance(&self, now: Instant) -> bool {
+        if self.stop.as_ref().is_some_and(|stop| *stop.borrow()) {
+            return false;
+        }
+        if self
+            .observation_admit_before
+            .is_some_and(|before| now >= before)
+        {
+            return false;
+        }
+        if self
+            .identity_permit_admit_before
+            .is_some_and(|before| now >= before)
+        {
+            return false;
+        }
+        true
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReadDeadline(pub(super) Duration);
@@ -103,14 +134,32 @@ pub(crate) struct HostedResponse {
     pub context: RequestContext,
     pub response: Response,
     pub header_retry_after_seconds: Option<u64>,
+    #[serde(default)]
+    pub header_retry_after_invalid: bool,
     pub observed_at: i64,
     pub completed_at: i64,
 }
 
+#[derive(Default)]
+struct HeaderRestrictionsInner {
+    slot: Mutex<Vec<RestrictionEvidence>>,
+    notify: tokio::sync::Notify,
+    pending_fence: Mutex<Option<Arc<RetryAdmissionFence>>>,
+}
+
+impl Drop for HeaderRestrictionsInner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pending_fence.lock()
+            && let Some(fence) = guard.take()
+        {
+            fence.acknowledge_restriction_drained();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct HeaderRestrictionsSlot {
-    slot: std::sync::Arc<std::sync::Mutex<Vec<RestrictionEvidence>>>,
-    notify: std::sync::Arc<tokio::sync::Notify>,
+    inner: Arc<HeaderRestrictionsInner>,
 }
 
 impl HeaderRestrictionsSlot {
@@ -118,28 +167,56 @@ impl HeaderRestrictionsSlot {
         Self::default()
     }
 
-    pub(crate) fn record(&self, restrictions: Vec<RestrictionEvidence>) {
+    pub(crate) fn record_with_fence(
+        &self,
+        restrictions: Vec<RestrictionEvidence>,
+        fence: &Arc<RetryAdmissionFence>,
+        malformed_retry_after: bool,
+    ) {
+        let should_fence = !restrictions.is_empty() || malformed_retry_after;
+        if should_fence && let Ok(mut pending) = self.inner.pending_fence.lock() {
+            if pending.is_none() {
+                fence.note_restriction_received();
+                *pending = Some(Arc::clone(fence));
+            } else {
+                // Generation still advances if a second restriction (e.g. body floor) arrives on the same slot.
+                fence.note_restriction_received();
+                fence.acknowledge_restriction_drained();
+            }
+        }
         if restrictions.is_empty() {
             return;
         }
-        if let Ok(mut guard) = self.slot.lock() {
+        if let Ok(mut guard) = self.inner.slot.lock() {
             *guard = restrictions;
         }
-        self.notify.notify_waiters();
+        self.inner.notify.notify_waiters();
     }
 
-    pub(crate) fn take(&self) -> Vec<RestrictionEvidence> {
-        self.slot
+    /// Take retained restriction evidence WITHOUT releasing the pending fence counter yet.
+    /// Call `acknowledge_fence()` only after durable persistence completes.
+    pub(crate) fn take_evidence(&self) -> Vec<RestrictionEvidence> {
+        self.inner
+            .slot
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default()
     }
 
+    /// Release the pending fence counter once retained evidence has been durably ingested.
+    pub(crate) fn acknowledge_fence(&self) {
+        if let Ok(mut pending) = self.inner.pending_fence.lock()
+            && let Some(fence) = pending.take()
+        {
+            fence.acknowledge_restriction_drained();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_recorded(&self) {
         loop {
-            let notified = self.notify.notified();
-            if self.slot.lock().is_ok_and(|guard| !guard.is_empty()) {
+            let notified = self.inner.notify.notified();
+            if self.inner.slot.lock().is_ok_and(|guard| !guard.is_empty()) {
                 return;
             }
             notified.await;

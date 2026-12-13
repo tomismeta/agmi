@@ -171,6 +171,9 @@ pub(super) fn evaluate(status: &Value, at: i64, stale: u64) -> Value {
             })
             .collect::<Vec<_>>()
     );
+    if let Some(delivery) = super::extract_origin_delivery(status) {
+        result["origin_delivery"] = delivery;
+    }
     result
 }
 
