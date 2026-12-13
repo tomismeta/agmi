@@ -103,6 +103,8 @@ jobs:
         run: python3 -B tests/native_bridge_smoke.py
       - name: Qualification tool contracts
         run: python3 -B -m unittest discover -s tests -p test_qualification.py
+      - name: Release signing tool contracts
+        run: python3 -B -m unittest discover -s tests -p test_release_signing.py
       - name: Verify Cargo.lock transport and crypto dependency boundaries
         run: |
           set -euo pipefail
@@ -142,10 +144,10 @@ jobs:
           path: target/debug/agmi
           if-no-files-found: error
           retention-days: 1
-      - name: Behavior tests
-        run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
       - name: Lints
         run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
+      - name: Behavior tests
+        run: RUST_BACKTRACE=1 cargo +1.96.0 test --locked
       - name: Registry publish credential boundary
         run: RUSTUP_TOOLCHAIN=1.96.0 python3 -B tests/crates_io_credential_smoke.py
 
@@ -186,8 +188,6 @@ jobs:
           install -m 0700 "$(command -v node)" "$priv_bin/node"
           "$priv_bin/node" --version
           printf '%s\n' "$priv_bin" >> "$GITHUB_PATH"
-      - name: Release signing tool contracts
-        run: python3 -B -m unittest discover -s tests -p test_release_signing.py
       - name: Run balanced smoke shard
         run: python3 -B -u tools/run-smoke.py "$RUNNER_TEMP/agmi-debug-bin/agmi" --shard "${{ matrix.shard }}" --jobs 4
 
@@ -291,7 +291,6 @@ jobs:
     name: Build Linux musl release
     needs:
       - plan
-      - rustsec
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -485,7 +484,6 @@ jobs:
     name: Verify & install crates.io package
     needs:
       - plan
-      - rustsec
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -1454,6 +1452,19 @@ jobs:
           fetch-depth: 1
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Cache Cargo and Lean build artifacts
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            formal/lean/.lake/build/
+          key: ${{ runner.os }}-formal-lean-1.96.0-${{ hashFiles('Cargo.lock', 'formal/lean/lean-toolchain', 'formal/lean/lakefile.toml', 'formal/lean/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-formal-lean-1.96.0-
+            ${{ runner.os }}-core-1.96.0-
       - name: Cache Lean 4.36.0 toolchain
         id: lean-cache
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
@@ -1657,9 +1668,21 @@ jobs:
           printf '%s\n' "$lockstep_out" | grep -Fq "test result: ok. 1 passed; 0 failed;"
 
   formal-kani:
-    name: Formal — Kani bounded Rust proofs
+    name: Formal — Kani bounded Rust proofs (${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: answer-loop-core
+            harnesses: a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit a_run32
+          - shard: answer-loop-cmp
+            harnesses: a_comparison33
+          - shard: fairness-reconciliation-update
+            harnesses: f_choice f_priority f_reset f_rank f_bound5 r_streak r_retired r_cadence r_settlement r_child r_target r_send u_precedence u_descendant u_inverse u_progress u_notice_scope u_notice_time
+          - shard: lifecycle-outcome
+            harnesses: l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed
     defaults:
       run:
         shell: bash
@@ -1678,6 +1701,18 @@ jobs:
             ~/.cargo/bin/kani
             ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
           key: linux-x86_64-kani-0.68.0-32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+      - name: Cache Cargo registry and Kani target
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-kani-${{ matrix.shard }}-0.68.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-${{ matrix.shard }}-0.68.0-
+            ${{ runner.os }}-registry-1.96.0-
       - name: Install verified Kani 0.68.0
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: |
@@ -1688,9 +1723,11 @@ jobs:
           printf '%s  %s\n' "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3" "$archive" | sha256sum --strict --check
           cargo kani setup --use-local-bundle "$archive"
       - name: Run Kani proof harnesses
+        env:
+          HARNESSES: ${{ matrix.harnesses }}
         run: |
           set -euo pipefail
-          for h in a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit a_run32 a_comparison33 f_choice f_priority f_reset f_rank f_bound5 r_streak r_retired r_cadence r_settlement r_child r_target r_send l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed u_precedence u_descendant u_inverse u_progress u_notice_scope u_notice_time; do
+          for h in $HARNESSES; do
             cargo kani --lib --harness "$h"
           done
 
@@ -1708,6 +1745,18 @@ jobs:
           fetch-depth: 1
       - name: Install Rust
         run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Cache Cargo registry and debug build
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-transport-1.96.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-transport-1.96.0-
+            ${{ runner.os }}-core-1.96.0-
       - name: Build binary and run transport boundary tests
         run: |
           set -euo pipefail

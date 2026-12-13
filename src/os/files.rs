@@ -168,13 +168,25 @@ pub(crate) fn rename_noreplace_in_dir(dir: &File, from: &OsStr, to: &OsStr) -> i
 }
 
 #[cfg(unix)]
+fn stat_dev_u64(dev: libc::dev_t) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        dev as u64
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        u64::from(dev)
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn fstat_identity(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
     let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(fd.as_raw_fd(), stat_buf.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let stat = unsafe { stat_buf.assume_init() };
-    Ok((stat.st_dev as u64, stat.st_ino))
+    Ok((stat_dev_u64(stat.st_dev), stat.st_ino))
 }
 
 #[cfg(unix)]
@@ -193,7 +205,7 @@ pub(crate) fn fstatat_identity_nofollow(dir: &File, name: &OsStr) -> io::Result<
         return Err(io::Error::last_os_error());
     }
     let stat = unsafe { stat_buf.assume_init() };
-    Ok((stat.st_dev as u64, stat.st_ino))
+    Ok((stat_dev_u64(stat.st_dev), stat.st_ino))
 }
 
 #[cfg(unix)]
