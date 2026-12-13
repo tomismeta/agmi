@@ -2688,6 +2688,29 @@ async fn discover_publication_enforces_signature_before_manifest_and_six_assets(
         assert_eq!(lifecycle_code(&err), "update_asset_unavailable");
     }
 
+    let mut extra_asset = responses.clone();
+    let mut meta_extra: Value =
+        serde_json::from_slice(&extra_asset[&format!("{API}/releases/latest")]).unwrap();
+    meta_extra["assets"].as_array_mut().unwrap().push(json!({
+        "name": "extra.txt",
+        "size": 12,
+        "state": "uploaded",
+        "browser_download_url": format!("{DOWNLOAD}/{tag}/extra.txt")
+    }));
+    extra_asset.insert(
+        format!("{API}/releases/latest"),
+        serde_json::to_vec(&meta_extra).unwrap(),
+    );
+    let extra_err = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT.scope(extra_asset, discover_publication(&client, true)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(lifecycle_code(&extra_err), "update_metadata_invalid");
+
     let (_, _, _, unsupported_responses) =
         signed_release_fixture(&version, "sparc-unknown-none", 'a', &kp, pk);
     let unsupported_pub = TEST_RELEASE_KEYS
@@ -2719,4 +2742,92 @@ async fn discover_publication_enforces_signature_before_manifest_and_six_assets(
         map_order(no_compare_res),
         OrderOutcome::Refused("update_version_conflict")
     );
+}
+
+#[tokio::test]
+async fn compare_throttling_maps_to_typed_update_source_throttled_without_activation() {
+    let (kp, pk) = test_ed25519_keypair(0x55);
+    let client = Client::new();
+    let version = Version::new(2, 0, 0);
+    let target = "x86_64-unknown-linux-musl";
+    let (_, _, _, responses) = signed_release_fixture(&version, target, 'a', &kp, pk);
+    let cur = identity(Version::new(1, 0, 0), 'd', false);
+    let compare_url = format!("{API}/compare/{}...{}", cur.commit, "a".repeat(40));
+    let throttle_statuses = BTreeMap::from([(compare_url, (429u16, Some("60".to_owned())))]);
+
+    TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            TEST_COMPATIBLE_TARGET.scope(
+                target.to_owned(),
+                advisory::TEST_TRANSPORT.scope(
+                    responses.clone(),
+                    advisory::TEST_TRANSPORT_STATUS.scope(throttle_statuses, async {
+                        let publication = discover_publication(&client, false).await.unwrap();
+                        let advisory_err =
+                            evaluate_publication(&client, Some(&cur), &publication, true)
+                                .await
+                                .err()
+                                .unwrap();
+                        let sf = advisory_err
+                            .downcast_ref::<advisory::SourceFailure>()
+                            .expect("advisory boundary must preserve SourceFailure");
+                        assert!(sf.floor.is_some());
+
+                        let opts = Options {
+                            dry_run: true,
+                            ..Default::default()
+                        };
+                        let rep = report(&opts, "github_latest_stable");
+                        let installed_stub = installer::InstalledIdentity {
+                            manifest: String::new(),
+                            binary: std::path::PathBuf::from("/unused/agmi"),
+                            release: format!("r-{}", cur.digest),
+                            digest: cur.digest.clone(),
+                        };
+                        let err = complete_discovery(
+                            Path::new("/unused/config.toml"),
+                            opts,
+                            rep,
+                            Ok((installed_stub, cur.clone())),
+                            &client,
+                            publication,
+                        )
+                        .await
+                        .err()
+                        .unwrap();
+                        assert_eq!(lifecycle_code(&err), "update_source_throttled");
+                        assert!(err.downcast_ref::<advisory::SourceFailure>().is_none());
+                    }),
+                ),
+            ),
+        )
+        .await;
+
+    let latest_throttle = BTreeMap::from([(
+        format!("{API}/releases/latest"),
+        (429u16, Some("60".to_owned())),
+    )]);
+    let run_err = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT.scope(
+                responses,
+                advisory::TEST_TRANSPORT_STATUS.scope(
+                    latest_throttle,
+                    run(
+                        Path::new("/unused/config.toml"),
+                        Options {
+                            dry_run: true,
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            ),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(lifecycle_code(&run_err), "update_source_throttled");
+    assert!(run_err.downcast_ref::<advisory::SourceFailure>().is_none());
 }

@@ -33,6 +33,7 @@ const CHILD_LIMIT: usize = doctor::DIAGNOSTIC_CHILD_LIMIT;
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_RELEASE_KEYS: Vec<[u8; 32]>;
+    pub(crate) static TEST_COMPATIBLE_TARGET: String;
 }
 const IDENTITY_FIELDS: &[&str] = &[
     "build_format",
@@ -372,11 +373,22 @@ fn failure(code: &'static str) -> anyhow::Error {
         "update_version_conflict" => {
             "Published stable release matches the installed version with a different commit or digest. Online same-version replacement is refused."
         }
+        "update_source_throttled" => {
+            "Release source rate-limited or temporarily throttled the request. Wait before retrying; no release was activated."
+        }
         _ => {
             "Update could not safely complete. Inspect the update outcome; no unverified release is activated."
         }
     };
     lifecycle::LifecycleError { code, message }.into()
+}
+
+fn map_source_failure(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<advisory::SourceFailure>().is_some() {
+        failure("update_source_throttled")
+    } else {
+        error
+    }
 }
 
 fn with_active_release_keys<R>(f: impl FnOnce(&[[u8; 32]]) -> R) -> R {
@@ -419,6 +431,11 @@ fn release_key_namespace(keys: &[[u8; 32]]) -> Option<String> {
 
 pub(crate) fn active_release_key_namespace() -> Option<String> {
     with_active_release_keys(release_key_namespace)
+}
+
+#[doc(hidden)]
+pub fn pinned_release_key_count() -> usize {
+    RELEASE_KEYS.len()
 }
 
 fn trust_ready_for_network() -> Result<()> {
@@ -661,6 +678,10 @@ enum PublicationDecision {
 }
 
 fn target_compatible(target: &str) -> bool {
+    #[cfg(test)]
+    if let Ok(allowed) = TEST_COMPATIBLE_TARGET.try_with(|t| t == target) {
+        return allowed;
+    }
     cfg!(all(target_os = "linux", target_arch = "x86_64")) && target == "x86_64-unknown-linux-musl"
         || cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && target == "aarch64-unknown-linux-musl"
@@ -835,6 +856,15 @@ async fn fetch(
     #[cfg(test)]
     if let Some(result) = advisory::test_request().await {
         return result;
+    }
+    #[cfg(test)]
+    if let Ok(Some((status, retry_after))) =
+        advisory::TEST_TRANSPORT_STATUS.try_with(|statuses| statuses.get(url).cloned())
+    {
+        if let Some(err) = advisory::source_failure(status, retry_after.as_deref()) {
+            return Err(err.into());
+        }
+        return Err(failure("update_network_unavailable"));
     }
     #[cfg(test)]
     if let Ok(result) = advisory::TEST_TRANSPORT.try_with(|responses| {
@@ -2348,7 +2378,9 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
         report["update"]["current"]["release"] = json!(selected.release);
     }
     let client = client()?;
-    let publication = discover_publication(&client, false).await?;
+    let publication = discover_publication(&client, false)
+        .await
+        .map_err(map_source_failure)?;
     complete_discovery(config_path, options, report, current, &client, publication).await
 }
 
@@ -2417,6 +2449,10 @@ async fn discover_publication(client: &Client, bounded: bool) -> Result<Publicat
     release
         .asset(&signed.crate_name, ARCHIVE_LIMIT)
         .map_err(|_| failure("update_asset_unavailable"))?;
+    ensure!(
+        release.assets.len() == 6,
+        failure("update_metadata_invalid")
+    );
     let build_info_bytes = advisory::request_budget(
         bounded,
         fetch(
@@ -2471,7 +2507,8 @@ async fn complete_discovery(
         &publication,
         false,
     )
-    .await?;
+    .await
+    .map_err(map_source_failure)?;
     match decision {
         PublicationDecision::TargetIncompatible => {
             outcome(
@@ -2556,7 +2593,9 @@ async fn complete_discovery(
     let archive_path = directory.path().join("release.tar.gz");
     let mut archive =
         File::create(&archive_path).map_err(|_| failure("update_staging_unavailable"))?;
-    let mut response = response(client, &archive_url, true).await?;
+    let mut response = response(client, &archive_url, true)
+        .await
+        .map_err(map_source_failure)?;
     ensure!(
         response
             .content_length()

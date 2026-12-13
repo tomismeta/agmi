@@ -1240,30 +1240,39 @@ A registry 404 is not a reservation. Check the name again before the first
 upload and do not publish a placeholder.
 
 1. Record the successful CI run and attempt for the full tagged commit. Download
-   its `agmi-linux-x64-qualified` artifact (five files). Verify `SHA256SUMS` and
-   that `BUILD-INFO.txt` names that exact commit and version. On a controlled
-   offline signing host (outside GitHub Actions), sign `SHA256SUMS` with
-   `tools/sign-release.py sign` to produce `SHA256SUMS.sig`, and self-verify all
-   six files with `tools/sign-release.py verify --expected-commit <sha>`. Stage
-   all six assets in a GitHub release **draft** for the verified tag, re-download
-   all six while still in draft, byte-compare the five CI files with `cmp`
-   against the trusted CI artifacts and `SHA256SUMS.sig` against the offline
-   copy, and re-run `tools/sign-release.py verify` before approving publication.
-   Publish the verified draft without rebuilding.
+   its `agmi-linux-x64-qualified` artifact (the **5 unsigned CI-produced files**:
+   `BUILD-INFO.txt`, `SHA256SUMS`, the musl binary archive, the third-party
+   sources archive, and the `.crate`). Verify `SHA256SUMS` and that
+   `BUILD-INFO.txt` names that exact commit and version. On a controlled offline
+   signing host (outside GitHub Actions), sign `SHA256SUMS` with
+   `tools/sign-release.py sign` to produce the **6th public release asset**
+   (`SHA256SUMS.sig`), and self-verify all six files with
+   `tools/sign-release.py verify --expected-commit <sha>`. Stage all **6 public
+   release assets** in a GitHub release **draft** for the verified tag,
+   re-download all six while still in draft, byte-compare the five unsigned CI
+   files with `cmp` against the trusted CI artifacts and `SHA256SUMS.sig`
+   against the offline copy, and re-run `tools/sign-release.py verify` before
+   approving publication. Publish the verified draft as a stable tag release
+   **without marking Latest yet** (`--draft=false --prerelease=false
+   --latest=false`) without rebuilding.
 2. Trigger `.github/workflows/publish-crate.yml` (`workflow_dispatch`) for the
    verified tag (or use the manual bootstrap procedure below only when creating
    a brand-new crate name). The workflow splits credential-free verification
    (`verify` job, `contents: read` only) from the protected `publish` job
-   (`environment: release`, `id-token: write`): `verify` downloads all six
-   GitHub Release assets, verifies `SHA256SUMS.sig` **first** via
-   `tools/sign-release.py verify` against workflow-pinned public keys, checks
-   all four checksums, archive binary digest, `.crate` VCS commit, and
-   credential-free dry-run `.crate` byte equality. Only after `verify` passes
-   and the `release` environment gate is approved does `publish` re-check tag
-   immutability and asset digests before minting a short-lived OIDC token and
-   running `tools/publish-crate.py --publish`. A separate credential-free
-   `post-verify` job then verifies the public crates.io API checksum, sparse
-   index, owner login, downloaded `.crate` hash, and clean `cargo install`.
+   (`environment: release`, `id-token: write`): `verify` validates `tagName`,
+   `isDraft=false`, `isPrerelease=false`, non-empty `publishedAt`, and the exact
+   six-asset inventory, downloads all six GitHub Release assets, verifies
+   `SHA256SUMS.sig` **first** via `tools/sign-release.py verify` against
+   workflow-pinned public keys, checks all four checksums, archive binary
+   digest, `.crate` VCS commit, and credential-free dry-run `.crate` byte
+   equality. Only after `verify` passes and the `release` environment gate is
+   approved does `publish` re-check stable release status (`isDraft=false`,
+   `isPrerelease=false`, non-empty `publishedAt`, exact six-asset inventory),
+   tag immutability, `SHA256SUMS.sig`, and asset digests immediately before
+   minting a short-lived OIDC token and running `tools/publish-crate.py
+   --publish`. A separate credential-free `post-verify` job then verifies the
+   public crates.io API checksum, sparse index, owner login, downloaded `.crate`
+   hash, and clean `cargo install`.
    For manual bootstrap (only if Trusted Publishing is unavailable):
 
    ```bash
@@ -1307,11 +1316,18 @@ upload and do not publish a placeholder.
    Once the registry install passes, update the GitHub release notes with the
    versioned crates.io link and verified owner login. This confirms the
    official Cargo install route; a matching crate name alone does not.
-4. Before managed-channel promotion, verify the five public GitHub assets
-   against the qualifying CI files again, including `SHA256SUMS` itself.
-   Stop on any drift. After the registry install passes and promotion is
-   explicitly approved, mark the verified GitHub release Latest. Confirm
-   `/releases/latest` names that tag and that its asset digests are unchanged.
+4. Before managed-channel promotion, re-download all **6 public GitHub Release
+   assets** (`BUILD-INFO.txt`, `SHA256SUMS`, `SHA256SUMS.sig`, the musl archive,
+   the third-party sources archive, and the `.crate`), byte-compare the **5
+   unsigned CI-produced files** against the qualifying tag-CI artifacts again
+   (including `SHA256SUMS` itself), byte-compare `SHA256SUMS.sig` against the
+   offline copy, and re-run `tools/sign-release.py verify --expected-commit
+   <sha>`. Stop on any drift. Only after the registry install passes, all six
+   public assets re-verify cleanly, and promotion is explicitly approved by the
+   operator, mark the verified GitHub release **`--latest`** (`gh release edit
+   vX.Y.Z --latest`). Confirm `/releases/latest` names that tag and that all six
+   asset digests are unchanged. (See [docs/RELEASING.md](RELEASING.md) for the
+   complete end-to-end release and key-rotation runbook.)
 
 If only GitHub is available, say so and retry only the missing registry step.
 After an uncertain upload, check the registry before retrying; only a confirmed

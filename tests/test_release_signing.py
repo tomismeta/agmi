@@ -100,13 +100,13 @@ def create_valid_assets(
     return hashes
 
 
-def run_tool(*args: str) -> subprocess.CompletedProcess[str]:
+def run_tool(*args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(SIGN_TOOL), *args],
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=timeout,
     )
 
 
@@ -701,6 +701,71 @@ class ReleaseSigningTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("signature verification failed", res.stderr.lower())
+
+    def test_verify_and_sign_reject_unwritten_fifo_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo unavailable on this platform")
+        priv, pub, kid, _ = self.k_lo
+        assets = self.root / "fifo_verify"
+        create_valid_assets(assets)
+        self.assertEqual(
+            run_tool(
+                "sign",
+                "--assets", str(assets),
+                "--version", VERSION,
+                "--target", TARGET,
+                "--private-key", str(priv),
+                "--expect-key-id", kid,
+            ).returncode,
+            0,
+        )
+
+        # Unwritten FIFO supplied in place of --public-key must fail immediately without blocking.
+        fifo_pub = self.keys_dir / "pub.fifo"
+        os.mkfifo(fifo_pub, 0o600)
+        res_pub = run_tool(
+            "verify",
+            "--assets", str(assets),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--public-key", str(fifo_pub),
+            "--expect-key-id", kid,
+            timeout=5,
+        )
+        self.assertNotEqual(res_pub.returncode, 0)
+        self.assertIn("non-regular", res_pub.stderr.lower())
+
+        # Unwritten FIFO supplied in place of a release asset must also fail immediately without blocking.
+        crate_path = assets / f"agmi-{VERSION}.crate"
+        crate_path.unlink()
+        os.mkfifo(crate_path, 0o600)
+        res_asset = run_tool(
+            "verify",
+            "--assets", str(assets),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--public-key", str(pub),
+            "--expect-key-id", kid,
+            timeout=5,
+        )
+        self.assertNotEqual(res_asset.returncode, 0)
+        self.assertIn("non-regular", res_asset.stderr.lower())
+
+        # Unwritten FIFO supplied in place of SHA256SUMS.sig must also fail immediately without blocking.
+        sig_path = assets / "SHA256SUMS.sig"
+        sig_path.unlink()
+        os.mkfifo(sig_path, 0o600)
+        res_sig = run_tool(
+            "verify",
+            "--assets", str(assets),
+            "--version", VERSION,
+            "--target", TARGET,
+            "--public-key", str(pub),
+            "--expect-key-id", kid,
+            timeout=5,
+        )
+        self.assertNotEqual(res_sig.returncode, 0)
+        self.assertIn("non-regular", res_sig.stderr.lower())
 
 
 if __name__ == "__main__":

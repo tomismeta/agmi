@@ -869,13 +869,14 @@ fn record_view(context: &LocalUpdateContext, cache: Option<&Record>, at: i64) ->
             json!({"kind":"unavailable","reason":"advisory_adoption_in_progress"});
         return result;
     }
-    // Keep source floors and unfinished-attempt evidence visible during adoption.
+    let retry_active = cache.retry_not_before.is_some_and(|floor| floor > at);
     let incomplete = cache.outcome == "in_progress" && cache.finished_at.is_none();
-    result["reason"] = json!(cache.reason);
-    if cache.retry_not_before.is_some_and(|floor| floor > at) {
+    if retry_active {
         result["reason"] = json!("source_retry_not_before");
     } else if incomplete {
         result["reason"] = json!("previous_attempt_incomplete");
+    } else if cache.outcome != "success" {
+        result["reason"] = json!(cache.reason);
     }
     if incomplete {
         result["next_action"] =
@@ -912,6 +913,17 @@ fn record_view(context: &LocalUpdateContext, cache: Option<&Record>, at: i64) ->
             due: cache.next_due_at,
             at,
         });
+        if !matches!(decided, policy::Notice::Hidden)
+            && cache.outcome == "success"
+            && !retry_active
+            && !incomplete
+        {
+            result["reason"] = json!(if attempt_active {
+                &cache.reason
+            } else {
+                &good.reason
+            });
+        }
         match decided {
             policy::Notice::Hidden => {}
             policy::Notice::Stale => {
@@ -1529,11 +1541,14 @@ fn test_record_path(home: &Path) -> PathBuf {
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static TEST_TRANSPORT: BTreeMap<String, Vec<u8>>;
+    pub(super) static TEST_TRANSPORT_STATUS: BTreeMap<String, (u16, Option<String>)>;
 }
 
 #[cfg(test)]
 pub(super) fn has_test_transport() -> bool {
-    TEST_REQUEST.try_with(|_| ()).is_ok() || TEST_TRANSPORT.try_with(|_| ()).is_ok()
+    TEST_REQUEST.try_with(|_| ()).is_ok()
+        || TEST_TRANSPORT.try_with(|_| ()).is_ok()
+        || TEST_TRANSPORT_STATUS.try_with(|_| ()).is_ok()
 }
 
 async fn bounded_persist(

@@ -35,6 +35,7 @@ OPENSSL_VER_RE = re.compile(r"^OpenSSL\s+(\d+)\.(\d+)\.")
 
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 class SigningError(RuntimeError):
@@ -108,7 +109,7 @@ def validate_assets_dir(assets_dir: Path) -> Path:
 
 def open_regular_nofollow(path: Path, label: str) -> tuple[int, os.stat_result]:
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | O_CLOEXEC)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise SigningError(f"refusing symlink for {label}: {path}") from exc

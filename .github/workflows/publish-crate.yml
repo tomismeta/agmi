@@ -94,22 +94,52 @@ jobs:
           sources="agmi-${CRATE_VERSION}-third-party-sources.tar.gz"
           crate="agmi-${CRATE_VERSION}.crate"
 
-          # Verify exact 6-asset inventory on the GitHub Release before downloading.
-          release_assets_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
-          python3 -B - "$release_assets_json" "$archive" "$sources" "$crate" <<'PY'
+          # Verify stable published release status and exact 6-asset inventory before downloading.
+          release_meta_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,publishedAt,assets)"
+          python3 -B - "$release_meta_json" "$RELEASE_TAG" "$archive" "$sources" "$crate" <<'PY'
           import json, sys
           data = json.loads(sys.argv[1])
+          expected_tag = sys.argv[2]
+          if data.get("tagName") != expected_tag:
+              raise SystemExit(
+                  f"GitHub Release tagName mismatch: got {data.get('tagName')!r} != expected {expected_tag!r}"
+              )
+          if data.get("isDraft") is not False:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} must not be a draft (isDraft={data.get('isDraft')!r})"
+              )
+          if data.get("isPrerelease") is not False:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} must not be a prerelease (isPrerelease={data.get('isPrerelease')!r})"
+              )
+          published_at = data.get("publishedAt")
+          if (
+              not isinstance(published_at, str)
+              or not published_at.strip()
+              or published_at.startswith("0001-01-01")
+          ):
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} must have non-empty publishedAt (got {published_at!r})"
+              )
           expected = sorted([
               "BUILD-INFO.txt",
               "SHA256SUMS",
               "SHA256SUMS.sig",
-              sys.argv[2],
               sys.argv[3],
               sys.argv[4],
+              sys.argv[5],
           ])
-          names = [a.get("name") for a in data.get("assets", [])]
-          if sorted(names) != expected or len(names) != len(expected):
-              raise SystemExit(f"GitHub Release assets mismatch: got {sorted(names)} != expected {expected}")
+          assets = data.get("assets")
+          if not isinstance(assets, list):
+              raise SystemExit(f"GitHub Release {expected_tag} assets field is not a list: {assets!r}")
+          names = [a.get("name") for a in assets if isinstance(a, dict)]
+          if (
+              len(assets) != len(expected)
+              or len(names) != len(expected)
+              or any(not isinstance(n, str) for n in names)
+              or sorted(names) != expected
+          ):
+              raise SystemExit(f"GitHub Release assets mismatch: got {names!r} != expected {expected!r}")
           PY
 
           assets_dir="$RUNNER_TEMP/release-assets"
@@ -308,7 +338,15 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Re-verify tag immutability, Ed25519 signature, and asset digests BEFORE OIDC
+      - name: Install pinned Rust toolchain
+        env:
+          TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          cargo +"$TOOLCHAIN" --version
+
+      - name: Re-verify stable release status, tag immutability, Ed25519 signature, and asset digests BEFORE OIDC
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
@@ -332,6 +370,54 @@ jobs:
           archive="agmi-v${CRATE_VERSION}-${target}.tar.gz"
           sources="agmi-${CRATE_VERSION}-third-party-sources.tar.gz"
           crate="agmi-${CRATE_VERSION}.crate"
+
+          # Re-verify stable published release status and exact 6-asset inventory immediately before download & OIDC.
+          release_meta_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,publishedAt,assets)"
+          python3 -B - "$release_meta_json" "$RELEASE_TAG" "$archive" "$sources" "$crate" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          expected_tag = sys.argv[2]
+          if data.get("tagName") != expected_tag:
+              raise SystemExit(
+                  f"GitHub Release tagName mismatch: got {data.get('tagName')!r} != expected {expected_tag!r}"
+              )
+          if data.get("isDraft") is not False:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} must not be a draft (isDraft={data.get('isDraft')!r})"
+              )
+          if data.get("isPrerelease") is not False:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} must not be a prerelease (isPrerelease={data.get('isPrerelease')!r})"
+              )
+          published_at = data.get("publishedAt")
+          if (
+              not isinstance(published_at, str)
+              or not published_at.strip()
+              or published_at.startswith("0001-01-01")
+          ):
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} must have non-empty publishedAt (got {published_at!r})"
+              )
+          expected = sorted([
+              "BUILD-INFO.txt",
+              "SHA256SUMS",
+              "SHA256SUMS.sig",
+              sys.argv[3],
+              sys.argv[4],
+              sys.argv[5],
+          ])
+          assets = data.get("assets")
+          if not isinstance(assets, list):
+              raise SystemExit(f"GitHub Release {expected_tag} assets field is not a list: {assets!r}")
+          names = [a.get("name") for a in assets if isinstance(a, dict)]
+          if (
+              len(assets) != len(expected)
+              or len(names) != len(expected)
+              or any(not isinstance(n, str) for n in names)
+              or sorted(names) != expected
+          ):
+              raise SystemExit(f"GitHub Release assets mismatch: got {names!r} != expected {expected!r}")
+          PY
 
           assets_dir="$RUNNER_TEMP/publish-assets"
           rm -rf "$assets_dir"
@@ -364,7 +450,10 @@ jobs:
           expected_commit = sys.argv[5]
           sign_tool = sys.argv[6]
 
-          pins = json.loads(os.environ.get("PINNED_RELEASE_KEYS_JSON", ""))
+          try:
+              pins = json.loads(os.environ.get("PINNED_RELEASE_KEYS_JSON", ""))
+          except ValueError as exc:
+              raise SystemExit(f"Invalid PINNED_RELEASE_KEYS_JSON: {exc}")
           if not isinstance(pins, list) or not (1 <= len(pins) <= 2):
               raise SystemExit("PINNED_RELEASE_KEYS_JSON must contain 1 or 2 audited Ed25519 keys")
           spki_prefix = bytes.fromhex("302a300506032b6570032100")
@@ -376,14 +465,20 @@ jobs:
               "--target", target,
               "--expected-commit", expected_commit,
           ]
+          seen_ids = set()
           for idx, entry in enumerate(pins):
-              kid = entry["key_id"]
-              pub_hex = entry["pubkey_hex"]
-              if not (hex64.fullmatch(kid) and hex64.fullmatch(pub_hex)):
+              if not isinstance(entry, dict):
+                  raise SystemExit(f"Malformed key entry at index {idx}")
+              kid = entry.get("key_id", "")
+              pub_hex = entry.get("pubkey_hex", "")
+              if not (isinstance(kid, str) and hex64.fullmatch(kid) and isinstance(pub_hex, str) and hex64.fullmatch(pub_hex)):
                   raise SystemExit(f"Invalid key entry at index {idx}")
               raw_pub = bytes.fromhex(pub_hex)
               if hashlib.sha256(raw_pub).hexdigest() != kid:
                   raise SystemExit(f"Pinned key_id mismatch at index {idx}")
+              if kid in seen_ids:
+                  raise SystemExit(f"Duplicate pinned key_id: {kid}")
+              seen_ids.add(kid)
               der = spki_prefix + raw_pub
               b64 = base64.encodebytes(der).decode("ascii")
               pem = f"-----BEGIN PUBLIC KEY-----\n{b64}-----END PUBLIC KEY-----\n".encode("ascii")
@@ -396,14 +491,6 @@ jobs:
           if proc.returncode != 0:
               raise SystemExit(proc.returncode)
           PY
-
-      - name: Install pinned Rust toolchain
-        env:
-          TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
-        run: |
-          set -euo pipefail
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
-          cargo +"$TOOLCHAIN" --version
 
       - name: Exchange GitHub OIDC for short-lived crates.io token
         id: crates-auth

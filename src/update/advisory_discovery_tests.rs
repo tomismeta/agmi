@@ -577,6 +577,18 @@ fn wrong_pinset_with_matching_digest_hides_good_and_preserves_floors() {
                 assert_ne!(view["next_action"]["kind"], "update");
                 assert_eq!(view["retry_not_before"], 800);
                 assert_eq!(view["next_due_at"], 1000);
+                assert_eq!(view["reason"], "source_retry_not_before");
+
+                let expired = record_view(ctx, Some(&cache), 1600);
+                assert_eq!(expired["availability"], "unknown");
+                assert_eq!(expired["freshness"], "unavailable");
+                assert!(expired["latest_version"].is_null());
+                assert!(expired["checked_at"].is_null());
+                assert!(expired["last_good"].is_null());
+                assert_ne!(expired["next_action"]["kind"], "update");
+                assert_eq!(expired["retry_not_before"], 800);
+                assert_eq!(expired["next_due_at"], 1000);
+                assert_eq!(expired["reason"], "no_compatible_evidence");
             }
         });
     }
@@ -628,7 +640,29 @@ fn unsigned_legacy_advisory_roundtrip_hides_positive_status_and_preserves_floors
             assert_eq!(view["retry_not_before"], 1500);
             assert_eq!(view["next_due_at"], 2000);
             assert_eq!(view["reason"], "source_retry_not_before");
+
+            let expired = record_view(ctx, Some(&reloaded), 1600);
+            assert_eq!(expired["availability"], "unknown");
+            assert_eq!(expired["freshness"], "unavailable");
+            assert!(expired["latest_version"].is_null());
+            assert!(expired["checked_at"].is_null());
+            assert!(expired["last_good"].is_null());
+            assert_ne!(expired["next_action"]["kind"], "update");
+            assert_eq!(expired["retry_not_before"], 1500);
+            assert_eq!(expired["next_due_at"], 2000);
+            assert_eq!(expired["reason"], "no_compatible_evidence");
         }
+
+        let failed_with_hidden_good = Record {
+            outcome: "failure".into(),
+            reason: "update_signature_missing".into(),
+            retry_not_before: None,
+            ..reloaded.clone()
+        };
+        let failed_view = record_view(&fx.context, Some(&failed_with_hidden_good), 1600);
+        assert_eq!(failed_view["availability"], "unknown");
+        assert_eq!(failed_view["freshness"], "unavailable");
+        assert_eq!(failed_view["reason"], "update_signature_missing");
 
         let foreign_attempt_with_signed_good = Record {
             context: fx.context.raw_key(),
@@ -647,6 +681,13 @@ fn unsigned_legacy_advisory_roundtrip_hides_positive_status_and_preserves_floors
         assert_eq!(stale_view["freshness"], "stale");
         assert_eq!(stale_view["availability"], "unknown");
         assert_ne!(stale_view["next_action"]["kind"], "update");
+        assert_eq!(stale_view["reason"], "source_retry_not_before");
+
+        let expired_stale_view =
+            record_view(&fx.context, Some(&foreign_attempt_with_signed_good), 1600);
+        assert_eq!(expired_stale_view["freshness"], "stale");
+        assert_eq!(expired_stale_view["availability"], "unknown");
+        assert_eq!(expired_stale_view["reason"], "verified");
     });
 
     let incomplete = Record {

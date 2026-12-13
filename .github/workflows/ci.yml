@@ -782,18 +782,16 @@ jobs:
             --exact --ignored 2>&1 | tee "$out_log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$out_log"
 
-          if [ -n "${AGMI_EXPECT_RELEASE_KEY_IDS:-}" ] || [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
-            if [ -z "${AGMI_EXPECT_RELEASE_KEY_IDS:-}" ]; then
-              echo "ERROR: tag builds require repository variable AGMI_EXPECT_RELEASE_KEY_IDS" >&2
-              exit 1
-            fi
-            pin_log="$RUNNER_TEMP/updater-pin-test.log"
-            AGMI_EXPECT_RELEASE_KEY_IDS="$AGMI_EXPECT_RELEASE_KEY_IDS" \
-              "$RUNNER_TEMP/libtest/updater-libtest" \
-              update::tests::pinned_release_keys_match_expected_ids \
-              --exact --include-ignored 2>&1 | tee "$pin_log"
-            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$pin_log"
+          if [ -z "$(printf '%s' "${AGMI_EXPECT_RELEASE_KEY_IDS:-}" | tr -d '[:space:]')" ]; then
+            echo "ERROR: full qualification and tag builds require non-empty repository variable AGMI_EXPECT_RELEASE_KEY_IDS" >&2
+            exit 1
           fi
+          pin_log="$RUNNER_TEMP/updater-pin-test.log"
+          AGMI_EXPECT_RELEASE_KEY_IDS="$AGMI_EXPECT_RELEASE_KEY_IDS" \
+            "$RUNNER_TEMP/libtest/updater-libtest" \
+            update::tests::pinned_release_keys_match_expected_ids \
+            --exact --include-ignored 2>&1 | tee "$pin_log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$pin_log"
           echo "final_sums_sha256=$final_sums_sha" >> "$GITHUB_OUTPUT"
 
   acceptance-omp-source:

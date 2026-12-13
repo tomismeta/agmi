@@ -429,6 +429,9 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             "update_version_conflict" => {
                 "Published stable release matches the installed version with a different commit or digest. Online same-version replacement is refused; inspect installed identity before taking action."
             }
+            "update_source_throttled" => {
+                "Release source rate-limited or temporarily throttled the request. Wait before retrying; no release was activated."
+            }
             _ => {
                 "Preserve the pinned update record, retained releases and user state. Inspect the reported operation before retrying; failure never authorizes an older-journal restore, stale-intent restart, work replay or uncertainty reset."
             }
@@ -979,3 +982,25 @@ pub(crate) use human::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod update_throttle_tests {
+    use super::*;
+
+    #[test]
+    fn update_source_throttled_projects_typed_code_and_guidance() {
+        let error: anyhow::Error = agmi::lifecycle::LifecycleError {
+            code: "update_source_throttled",
+            message: "Release source rate-limited or temporarily throttled the request. Wait before retrying; no release was activated.",
+        }
+        .into();
+        let value = execution(&error, None);
+        assert_eq!(value["code"], "update_source_throttled");
+        assert!(
+            value["next_actions"]
+                .to_string()
+                .contains("rate-limited or temporarily throttled"),
+            "{value}"
+        );
+    }
+}

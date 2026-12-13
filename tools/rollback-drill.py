@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import pwd
+import re
 import secrets
 import signal
 import sqlite3
@@ -165,19 +166,27 @@ def validate_binaries(
     }
 
 
+def validate_isolated_disposable_account() -> tuple[bool, str]:
+    if os.environ.get("AGMI_ROLLBACK_ISOLATED_UID") != "1":
+        return (
+            False,
+            "requires running under a disposable OS account with AGMI_ROLLBACK_ISOLATED_UID=1",
+        )
+    if os.geteuid() == 0:
+        return False, "must run as a non-root disposable UID"
+    pw = pwd.getpwuid(os.geteuid())
+    env_home = os.environ.get("HOME", "")
+    if not env_home or os.path.realpath(env_home) != os.path.realpath(pw.pw_dir):
+        return False, f"HOME ({env_home!r}) must be set and match passwd home ({pw.pw_dir!r})"
+    return True, ""
+
+
 def check_disposable_account(allow_rehearsal: bool):
     if allow_rehearsal:
         return
-    if os.environ.get("AGMI_ROLLBACK_ISOLATED_UID") != "1":
-        raise SystemExit(
-            "release acceptance requires running under a disposable OS account with AGMI_ROLLBACK_ISOLATED_UID=1 (or pass --allow-rehearsal)"
-        )
-    pw = pwd.getpwuid(os.geteuid())
-    if os.geteuid() == 0:
-        raise SystemExit("release acceptance must run as a non-root disposable UID")
-    env_home = os.environ.get("HOME", "")
-    if not env_home or os.path.realpath(env_home) != os.path.realpath(pw.pw_dir):
-        raise SystemExit(f"HOME ({env_home!r}) must be set and match passwd home ({pw.pw_dir!r})")
+    ok, reason = validate_isolated_disposable_account()
+    if not ok:
+        raise SystemExit(f"release acceptance {reason} (or pass --allow-rehearsal)")
 
 
 def run_json(binary: str, args: list[str], expect_ok=None, env=None):
@@ -2501,32 +2510,38 @@ mode = "manual"
         finally:
             sched_srv.shutdown()
 
-        acct_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-        durable_dir = acct_home / ".local" / "share" / "agmi" / "update-advisory"
-        durable_rec = durable_dir / "update.json"
-        durable_lock = durable_dir / "update.lock"
-        legacy_dir = acct_home / ".cache" / "agmi"
-        legacy_rec = legacy_dir / "update.json"
-        legacy_lock = legacy_dir / "update.lock"
-        managed_probe_paths = (
-            acct_home / ".local" / "share" / "agmi" / "releases",
-            acct_home / ".local" / "bin" / "agmi",
-            acct_home / ".config" / "systemd" / "user" / "agmi.service",
-        )
-        preexisting_adv = any(
-            p.exists() or p.is_symlink()
-            for p in (durable_dir, legacy_rec, legacy_lock, *managed_probe_paths)
-        )
-        if preexisting_adv:
-            if not args.allow_rehearsal:
+        isolated_ok, isolated_reason = validate_isolated_disposable_account()
+        if args.allow_rehearsal:
+            print(
+                "SKIP [13/13] (rehearsal, unqualified): requires isolated disposable UID "
+                "(AGMI_ROLLBACK_ISOLATED_UID=1 without --allow-rehearsal)"
+            )
+        elif not isolated_ok:
+            raise AssertionError(
+                f"Case 13 requires isolated disposable UID ({isolated_reason}); refusing before touching account home"
+            )
+        else:
+            acct_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+            durable_dir = acct_home / ".local" / "share" / "agmi" / "update-advisory"
+            durable_rec = durable_dir / "update.json"
+            durable_lock = durable_dir / "update.lock"
+            legacy_dir = acct_home / ".cache" / "agmi"
+            legacy_rec = legacy_dir / "update.json"
+            legacy_lock = legacy_dir / "update.lock"
+            managed_probe_paths = (
+                acct_home / ".local" / "share" / "agmi" / "releases",
+                acct_home / ".local" / "bin" / "agmi",
+                acct_home / ".config" / "systemd" / "user" / "agmi.service",
+            )
+            preexisting_adv = any(
+                p.exists() or p.is_symlink()
+                for p in (durable_dir, legacy_rec, legacy_lock, *managed_probe_paths)
+            )
+            if preexisting_adv:
                 raise AssertionError(
                     f"Case 13 requires a clean disposable home without pre-existing advisory/managed state under {acct_home}"
                 )
-            print(
-                f"SKIP [13/13] (rehearsal): pre-existing account advisory or managed files under {acct_home} preserved; "
-                "run under an isolated disposable UID to execute Case 13"
-            )
-        else:
+
             created_dirs: list[Path] = []
             adv_env = dict(os.environ)
             adv_env["HOME"] = str(acct_home)
@@ -2741,7 +2756,80 @@ mode = "manual"
                 )
                 check(durable_rec.read_bytes() == durable_bytes_b, f"{c_lbl} update --check mutated unfinished advisory record")
 
-                # 13c: Reverse direction — prior (v0.4.4) cleanly reads unchanged format-2 signed1-prefixed record.
+                # 13c-1: Reverse direction (real candidate serializer) — reset isolated advisory
+                # directory cleanly, run candidate's real Rust advisory writer (`update --check`),
+                # and verify prior (v0.4.4) status and health cleanly read the candidate-written
+                # format-2 bytes without parse/schema error or mutation.
+                reset_advisory_dirs()
+                chk_c_real = run_json(cand, ["--config", str(cfg), "update", "--check"], expect_ok=None, env=adv_env)
+                check(
+                    chk_c_real["type"] == "update",
+                    f"{c_lbl} update --check returned unexpected envelope: {chk_c_real}",
+                )
+                check(
+                    durable_rec.is_file() and durable_lock.is_file(),
+                    f"{c_lbl} update --check did not persist real format-2 advisory record and lock",
+                )
+                durable_bytes_c_real = durable_rec.read_bytes()
+                parsed_c_real = json.loads(durable_bytes_c_real.decode("utf-8"))
+                real_outcome = parsed_c_real.get("outcome")
+                real_ctx = parsed_c_real.get("context")
+                real_good = parsed_c_real.get("good")
+                check(
+                    parsed_c_real.get("format") == 2
+                    and parsed_c_real.get("source") == "https://api.github.com/repos/tomismeta/agmi"
+                    and (parsed_c_real.get("adoption") or {}).get("phase") == "ready"
+                    and real_outcome in ("success", "failure")
+                    and chk_c_real["ok"] == (real_outcome == "success")
+                    and parsed_c_real.get("finished_at") is not None
+                    and bool(parsed_c_real.get("attempt_id"))
+                    and isinstance(real_ctx, str)
+                    and bool(real_ctx)
+                    and isinstance(parsed_c_real.get("next_due_at"), int)
+                    and parsed_c_real["next_due_at"] > 0,
+                    f"unexpected real {c_lbl}-serialized format-2 advisory record: {parsed_c_real}",
+                )
+                if parsed_c_real.get("reason") != "update_trust_unavailable":
+                    check(
+                        re.fullmatch(r"signed1:[0-9a-f]{64}:.+", real_ctx) is not None,
+                        f"pinned {c_lbl} serializer must write signed1 context prefix: {real_ctx!r}",
+                    )
+                if real_outcome == "success":
+                    check(
+                        isinstance(real_good, dict)
+                        and re.fullmatch(r"signed1:[0-9a-f]{64}:.+", str(real_good.get("context", ""))) is not None,
+                        f"successful {c_lbl} serializer must write signed1 good.context: {real_good!r}",
+                    )
+                expected_real_due = max(
+                    parsed_c_real["next_due_at"],
+                    parsed_c_real.get("retry_not_before") or 0,
+                )
+                for cmd_args, exp_ok in (
+                    (["--config", str(cfg), "status"], True),
+                    (["--config", str(cfg), "health", "--min-free-mib", "0"], None),
+                ):
+                    res_p_real = run_json(prior, cmd_args, expect_ok=exp_ok, env=adv_env)
+                    adv_p_real = res_p_real["data"]["release_advisory"]
+                    check(
+                        adv_p_real["storage"] == "durable"
+                        and adv_p_real["adoption_required"] is False
+                        and adv_p_real["reason"] not in (
+                            "advisory_record_invalid",
+                            "advisory_record_missing",
+                            "legacy_source_conflict",
+                            "legacy_source_unavailable",
+                        )
+                        and adv_p_real["next_due_at"] == expected_real_due,
+                        f"{p_lbl} {cmd_args[-1]} failed to read real {c_lbl}-serialized format-2 record: {adv_p_real}",
+                    )
+                check(
+                    durable_rec.read_bytes() == durable_bytes_c_real,
+                    f"{p_lbl} status/health mutated real {c_lbl}-serialized advisory record",
+                )
+
+                # 13c-2 (supplemental signed-context reader coverage): verify prior (v0.4.4)
+                # cleanly reads a synthetic signed1-prefixed format-2 Good record alongside the
+                # real candidate-written format-2 round-trip above.
                 signed_ctx = f"signed1:{'a' * 64}:{unmanaged_ctx}"
                 durable_bytes_c = write_mode600_json(
                     durable_rec,
@@ -2775,19 +2863,20 @@ mode = "manual"
                         and adv_p_c["retry_not_before"] == floor_ts
                         and adv_p_c["next_due_at"] == due_ts
                         and adv_p_c["reason"] == "source_retry_not_before",
-                        f"{p_lbl} {cmd_args[-1]} failed to read candidate signed1-prefixed advisory record: {adv_p_c}",
+                        f"{p_lbl} {cmd_args[-1]} failed to read supplemental signed1-prefixed advisory record: {adv_p_c}",
                     )
                 chk_p_c = run_json(prior, ["--config", str(cfg), "update", "--check"], expect_ok=False, env=adv_env)
                 check(
                     chk_p_c["type"] == "update"
                     and chk_p_c["data"]["update"]["reason"] == "source_retry_not_before",
-                    f"{p_lbl} update --check failed on candidate signed1-prefixed advisory record: {chk_p_c}",
+                    f"{p_lbl} update --check failed on supplemental signed1-prefixed advisory record: {chk_p_c}",
                 )
-                check(durable_rec.read_bytes() == durable_bytes_c, f"{p_lbl} mutated signed1-prefixed advisory record")
+                check(durable_rec.read_bytes() == durable_bytes_c, f"{p_lbl} mutated supplemental signed1-prefixed advisory record")
                 print(
                     f"PASS [13/13]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
                     f"({c_lbl} hid unprefixed {p_lbl} Good and preserved retry_not_before + unfinished-attempt fence with 0 mutation; "
-                    f"{p_lbl} cleanly read unchanged signed1-prefixed format-2 record)"
+                    f"{p_lbl} cleanly read real {c_lbl}-serialized format-2 record [reason={parsed_c_real.get('reason')}] "
+                    f"plus supplemental synthetic signed1-prefixed format-2 Good record with 0 mutation)"
                 )
             finally:
                 for f in (durable_rec, durable_lock, legacy_rec, legacy_lock):
@@ -2802,7 +2891,7 @@ mode = "manual"
                             d.rmdir()
                     except OSError:
                         pass
-                # Also remove .local/share/agmi / .local/share / .local if empty and newly created by prior.
+                # Also remove .local/share/agmi / .local/share / .local if empty and newly created by prior/candidate.
                 for maybe_empty in (
                     acct_home / ".local" / "share" / "agmi",
                     acct_home / ".local" / "share",

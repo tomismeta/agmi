@@ -2415,58 +2415,101 @@ fn update_production_binary_ignores_all_test_trust_environment_variables() {
     fs::write(assets_dir.join("SHA256SUMS"), &sums).unwrap();
     fs::write(assets_dir.join("SHA256SUMS.sig"), &envelope).unwrap();
 
-    let output = binary()
-        .env("HOME", &home)
-        .env("AGMI_UPDATE_TEST_ASSETS", &assets_dir)
-        .env("AGMI_UPDATE_TEST_PUBKEY_HEX", &pubkey_hex)
-        .env("AGMI_EXPECT_RELEASE_KEY_IDS", &key_id_hex)
-        .env("AGMI_RELEASE_KEYS", &pubkey_hex)
-        .env("AGMI_UPDATE_RELEASE_KEYS", &pubkey_hex)
-        .env("AGMI_UPDATE_TRUST_KEYS", &pubkey_hex)
-        .env("AGMI_UPDATE_ALLOW_UNSIGNED", "1")
-        .env("AGMI_TRUST_UNSIGNED_UPDATES", "1")
-        .args(["--json", "update", "--dry-run"])
+    let trap_marker = root.path().join("fixture-executed");
+    let local_candidate = root.path().join("local-candidate");
+    let local_script = b"#!/bin/sh\n: > \"$AGMI_FIXTURE_TRAP\"\nexit 1\n";
+    fs::write(&local_candidate, local_script).unwrap();
+    let local_digest = format!("{:x}", sha2::Sha256::digest(local_script));
+    let before_assets = (
+        fs::read(assets_dir.join("BUILD-INFO.txt")).unwrap(),
+        fs::read(assets_dir.join("SHA256SUMS")).unwrap(),
+        fs::read(assets_dir.join("SHA256SUMS.sig")).unwrap(),
+    );
+
+    let bin_bytes = fs::read(env!("CARGO_BIN_EXE_agmi")).unwrap();
+    for env_name in [
+        "AGMI_UPDATE_TEST_ASSETS",
+        "AGMI_UPDATE_TEST_PUBKEY_HEX",
+        "AGMI_EXPECT_RELEASE_KEY_IDS",
+        "AGMI_RELEASE_KEYS",
+        "AGMI_UPDATE_RELEASE_KEYS",
+        "AGMI_UPDATE_TRUST_KEYS",
+        "AGMI_UPDATE_ALLOW_UNSIGNED",
+        "AGMI_TRUST_UNSIGNED_UPDATES",
+    ] {
+        assert!(
+            !bin_bytes
+                .windows(env_name.len())
+                .any(|window| window == env_name.as_bytes()),
+            "production binary unexpectedly embeds test trust env var {env_name}"
+        );
+    }
+
+    let with_test_trust_env = || {
+        let mut cmd = binary();
+        cmd.env("HOME", &home)
+            .env("AGMI_FIXTURE_TRAP", &trap_marker)
+            .env("AGMI_UPDATE_TEST_ASSETS", &assets_dir)
+            .env("AGMI_UPDATE_TEST_PUBKEY_HEX", &pubkey_hex)
+            .env("AGMI_EXPECT_RELEASE_KEY_IDS", &key_id_hex)
+            .env("AGMI_RELEASE_KEYS", &pubkey_hex)
+            .env("AGMI_UPDATE_RELEASE_KEYS", &pubkey_hex)
+            .env("AGMI_UPDATE_TRUST_KEYS", &pubkey_hex)
+            .env("AGMI_UPDATE_ALLOW_UNSIGNED", "1")
+            .env("AGMI_TRUST_UNSIGNED_UPDATES", "1");
+        cmd
+    };
+
+    let synthetic_version_str = synthetic_version.to_string();
+    let assert_no_fixture_leak = |output: &std::process::Output| {
+        let stdout_text = String::from_utf8_lossy(&output.stdout);
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        for secret in [
+            pubkey_hex.as_str(),
+            key_id_hex.as_str(),
+            synthetic_commit.as_str(),
+            assets_dir.to_str().unwrap(),
+            synthetic_version_str.as_str(),
+        ] {
+            assert!(!stdout_text.contains(secret), "leaked fixture in stdout");
+            assert!(!stderr_text.contains(secret), "leaked fixture in stderr");
+        }
+        assert!(!trap_marker.exists());
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+        assert_eq!(
+            (
+                fs::read(assets_dir.join("BUILD-INFO.txt")).unwrap(),
+                fs::read(assets_dir.join("SHA256SUMS")).unwrap(),
+                fs::read(assets_dir.join("SHA256SUMS.sig")).unwrap(),
+            ),
+            before_assets
+        );
+    };
+
+    let local_output = with_test_trust_env()
+        .args(["--json", "update", "--dry-run", "--binary"])
+        .arg(&local_candidate)
+        .args(["--sha256", &local_digest])
         .output()
         .unwrap();
+    assert!(local_output.status.success(), "{:?}", local_output.stderr);
+    assert_no_fixture_leak(&local_output);
+    let local_value: serde_json::Value = serde_json::from_slice(&local_output.stdout).unwrap();
+    assert_eq!(local_value["data"]["update"]["status"], "planned");
+    assert_eq!(
+        local_value["data"]["update"]["source"],
+        "operator_selected_local"
+    );
 
-    let stdout_text = String::from_utf8_lossy(&output.stdout);
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    for secret in [
-        pubkey_hex.as_str(),
-        key_id_hex.as_str(),
-        synthetic_commit.as_str(),
-        assets_dir.to_str().unwrap(),
-    ] {
-        assert!(!stdout_text.contains(secret), "leaked fixture in stdout");
-        assert!(!stderr_text.contains(secret), "leaked fixture in stderr");
-    }
-    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
-    if output.status.code() == Some(1) {
+    if agmi::update::pinned_release_key_count() == 0 {
+        let output = with_test_trust_env()
+            .args(["--json", "update", "--dry-run"])
+            .output()
+            .unwrap();
+        assert_no_fixture_leak(&output);
+        assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-        let code = error["error"]["code"].as_str().unwrap();
-        assert!(
-            matches!(
-                code,
-                "update_trust_unavailable"
-                    | "update_signature_missing"
-                    | "update_signature_invalid"
-                    | "update_network_unavailable"
-                    | "update_source_throttled"
-                    | "update_metadata_invalid"
-            ),
-            "unexpected failure code: {code}"
-        );
-    } else {
-        assert!(output.status.success(), "{stderr_text}");
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_ne!(
-            value["data"]["update"]["published"]["version"],
-            synthetic_version.to_string()
-        );
-        assert_ne!(
-            value["data"]["update"]["published"]["commit"],
-            synthetic_commit
-        );
+        assert_eq!(error["error"]["code"], "update_trust_unavailable");
     }
 }
