@@ -665,6 +665,8 @@ pub(super) struct RouteView {
     pub(super) harness: Option<String>,
     pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
+    pub(super) winner_provider: Option<String>,
+    pub(super) winner_model: Option<String>,
     pub(super) reasoning: Option<String>,
 }
 
@@ -885,6 +887,8 @@ pub(super) struct ReadRowView {
     pub(super) effective_next_at: Option<i64>,
     pub(super) next_at: Option<i64>,
     pub(super) last_success_at: Option<i64>,
+    pub(super) reconfirming_404_streak: Option<u8>,
+    pub(super) reconfirming_404_required: Option<u8>,
 }
 
 impl ReadRowView {
@@ -897,6 +901,16 @@ impl ReadRowView {
     pub(super) fn is_settlement_closed(&self) -> bool {
         self.cadence_reason.as_deref() == Some("settlement_window_closed")
             || self.settlement_window_closed == Some(true)
+    }
+
+    pub(super) fn reconfirming_404(&self) -> Option<(u8, u8)> {
+        if self.is_retired() || self.is_settlement_closed() {
+            return None;
+        }
+        Some((
+            self.reconfirming_404_streak?,
+            self.reconfirming_404_required?,
+        ))
     }
 
     pub(super) fn polling_next_at(&self) -> Option<i64> {
@@ -1097,6 +1111,8 @@ pub(super) struct SimulateFailedSlotView {
     pub(super) outcome: Option<String>,
     pub(super) reason_code: Option<String>,
     pub(super) timeout_seconds: Option<u64>,
+    pub(super) elapsed_seconds: Option<u64>,
+    pub(super) effective_deadline_seconds: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

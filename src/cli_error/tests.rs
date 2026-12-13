@@ -2247,6 +2247,22 @@ fn typed_views_deserialize_partial_and_null_fixtures_cleanly() {
     .unwrap();
     assert_eq!(failed_slot.slot_index, Some(2));
     assert_eq!(failed_slot.timeout_seconds, Some(120));
+    assert_eq!(failed_slot.elapsed_seconds, None);
+    assert_eq!(failed_slot.effective_deadline_seconds, None);
+
+    let failed_slot_timed: SimulateFailedSlotView = serde_json::from_value(json!({
+        "slot_index": 3,
+        "stage": "pitch",
+        "execution": "unknown",
+        "outcome": "timeout",
+        "reason_code": "slot_timeout",
+        "timeout_seconds": 120,
+        "elapsed_seconds": 95,
+        "effective_deadline_seconds": 90
+    }))
+    .unwrap();
+    assert_eq!(failed_slot_timed.elapsed_seconds, Some(95));
+    assert_eq!(failed_slot_timed.effective_deadline_seconds, Some(90));
 }
 
 #[test]
@@ -2873,4 +2889,578 @@ fn reads_closed_settlement_window_never_falls_back_to_stale_next_at_due_now() {
         !grouped_out.contains("due now"),
         "collapsed closed settlement reads must not claim due now: {grouped_out}"
     );
+}
+
+#[test]
+fn omp_model_unreported_replaces_model_null_in_human_output_while_json_stays_null() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let epoch_data = json!({
+        "work_epoch": 205,
+        "close_epoch": null,
+        "summary": {"graded": 0, "passed": 0, "failed": 0, "expired": 0, "pending_as_of_close": 0, "unknown_answer_outcomes": 1},
+        "account_close_reward": {"status": "unknown"},
+        "rows": [{
+            "operation_id": 512,
+            "kind": "answer",
+            "work_epoch": 205,
+            "local_effect": "final",
+            "settlement": {"status": "unknown"},
+            "mining": {},
+            "answerloop": {
+                "status": "completed_winner",
+                "stop_reason": "plan_completed",
+                "slots_executed": 2,
+                "max_calls_per_run": 3,
+                "stages": {"pitch": 1, "sharpen": 0, "select": 1},
+                "stage_routes": {
+                    "pitch": {
+                        "requested": {"harness": "omp", "model": "openai-codex/gpt-5"},
+                        "observed": {"provider": "omp", "model": null}
+                    }
+                },
+                "validation_rejections": {}
+            }
+        }]
+    });
+    assert!(
+        epoch_data["rows"][0]["answerloop"]["stage_routes"]["pitch"]["observed"]["model"].is_null()
+    );
+    let epoch_out = render_human("epoch", &epoch_data, &ui);
+    assert!(
+        epoch_out.contains("pitch=req(omp:openai-codex/gpt-5)/obs(omp(model=unreported))"),
+        "{epoch_out}"
+    );
+    assert!(!epoch_out.contains("model=null"), "{epoch_out}");
+
+    let inspect_data = json!({
+        "operation_id": 512,
+        "kind": "answer",
+        "state": "final",
+        "answerloop": {
+            "epoch": 205,
+            "status": "completed_winner",
+            "stop_reason": "plan_completed",
+            "slots": [
+                {
+                    "slot_index": 0,
+                    "slot_id": 1,
+                    "stage": "pitch",
+                    "round": 0,
+                    "execution": "completed",
+                    "outcome": "captured",
+                    "requested_route": {"harness": "omp", "model": "gpt-5"},
+                    "observed_route": {"provider": "omp", "model": null}
+                },
+                {
+                    "slot_index": 1,
+                    "slot_id": 2,
+                    "stage": "select",
+                    "round": 0,
+                    "execution": "completed",
+                    "outcome": "captured",
+                    "requested_route": {"harness": "omp", "model": "gpt-5"},
+                    "observed_route": {"run_id": "only-run-id"}
+                },
+                {
+                    "slot_index": 2,
+                    "slot_id": 3,
+                    "stage": "sharpen",
+                    "round": 1,
+                    "execution": "completed",
+                    "outcome": "captured",
+                    "requested_route": {"harness": "omp", "model": "alias"},
+                    "observed_route": {
+                        "provider": "openrouter",
+                        "model": null,
+                        "winner_provider": "anthropic",
+                        "winner_model": "claude-sonnet"
+                    }
+                }
+            ]
+        }
+    });
+    let inspect_out = render_human("recovery_inspect", &inspect_data, &ui);
+    assert!(
+        inspect_out.contains("route=omp:gpt-5 -> omp(model=unreported)"),
+        "{inspect_out}"
+    );
+    assert!(
+        inspect_out.contains(
+            "route=omp:alias -> openrouter(model=unreported, winner=anthropic:claude-sonnet)"
+        ),
+        "{inspect_out}"
+    );
+    assert!(
+        !inspect_out.contains("model=null")
+            && !inspect_out.contains("omp:?")
+            && !inspect_out.contains("?:?"),
+        "{inspect_out}"
+    );
+}
+
+#[test]
+fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projection() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let single = json!({
+        "reads_truncated": false,
+        "reads": [
+            {
+                "owner": "answer",
+                "purpose": "job",
+                "operation_id": 301,
+                "state": "idle",
+                "status": 404,
+                "failures": 9,
+                "next_at": 1_700_000_120,
+                "reconfirming_404_streak": 0,
+                "reconfirming_404_required": 2
+            },
+            {
+                "owner": "judge",
+                "purpose": "job",
+                "operation_id": 302,
+                "state": "idle",
+                "status": 404,
+                "failures": 10,
+                "next_at": 1_699_999_900,
+                "reconfirming_404_streak": 1,
+                "reconfirming_404_required": 2
+            }
+        ]
+    });
+    let single_out = render_human("reads", &single, &ui);
+    assert!(
+        single_out.contains("(re-confirming 404 0/2 after restart)"),
+        "{single_out}"
+    );
+    assert!(
+        single_out.contains("due now (confirming 404 1/2)"),
+        "{single_out}"
+    );
+    assert!(
+        !single_out.contains("1/2 after restart"),
+        "current-authority streak 1 must not attribute to restart: {single_out}"
+    );
+
+    let grouped = json!({
+        "reads_truncated": false,
+        "reads": [
+            {"owner": "answer", "purpose": "job", "operation_id": 310, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 12, "next_at": 1_700_000_600, "reconfirming_404_streak": 0, "reconfirming_404_required": 2},
+            {"owner": "judge", "purpose": "job", "operation_id": 311, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 13, "next_at": 1_700_000_900, "reconfirming_404_streak": 1, "reconfirming_404_required": 2},
+            {"owner": "mine", "purpose": "job", "operation_id": 312, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 25, "cadence_reason": "historical_missing_binding", "effective_next_at": 1_700_021_600, "decay_cadence_seconds": 21_600, "next_at": 1_700_000_900},
+            {"owner": "answer", "purpose": "job", "operation_id": 313, "binding_revision": 1, "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true, "state": "idle", "status": 404, "failures": 500, "cadence_reason": "missing_job_retired", "effective_next_at": null, "next_at": 1_699_999_000, "reconfirming_404_streak": 0, "reconfirming_404_required": 2}
+        ]
+    });
+    let grouped_out = render_human("reads", &grouped, &ui);
+    assert!(
+        grouped_out.contains("· 1 re-confirming 404 after restart · 1 confirming 404"),
+        "{grouped_out}"
+    );
+    assert!(grouped_out.contains("· 1 decay-eligible"), "{grouped_out}");
+    assert!(
+        grouped_out.contains("· 1 retired (14d 404)"),
+        "{grouped_out}"
+    );
+
+    // End-to-end read-only SQLite projection verification for old-authority (0/2) and
+    // current-authority streak=1 (1/2) historical 404 job reads (and exclusion of current-epoch reads).
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = agmi::config::Config::default();
+    config.state_dir = dir.path().join("state");
+    config.capabilities.answer.mode = agmi::config::Mode::Active;
+    config.capabilities.answer.participation.mode =
+        agmi::config::ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .answer
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = agmi::config::CountLimit::Unbounded;
+    config.capabilities.judge.mode = agmi::config::Mode::Off;
+    config.capabilities.mine.mode = agmi::config::Mode::Off;
+    config.network.chain = format!(
+        "reconfirm-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    config.network.address = format!("poa1{}", "1".repeat(32));
+    config.network.credential_file = dir.path().join("cred");
+    agmi::runtime::pause(&config).unwrap();
+
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    let mut policy = serde_json::to_value(&config).unwrap();
+    policy["lane_revisions"] = json!({"answer": "rev", "judge": "rev", "mine": "rev"});
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute("INSERT OR REPLACE INTO runtime_authority VALUES(1,2)", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_policy VALUES(1,?1)",
+        [policy.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_state(singleton,effective_revision,reload_blocked,capabilities,observed_at)
+         VALUES(1,'rev',0,?1,?2)",
+        rusqlite::params![
+            json!({"answer":"active","judge":"off","mine":"off"}).to_string(),
+            at - 5
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO hosted_identity_evidence(singleton,status,observed_at,last_verified_at,rejection,legacy_failure)
+         VALUES(1,'verified',?1,?1,NULL,0)",
+        [at - 5],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO read_state(owner,purpose,resource,last_success_at,last_http_success_at,status)
+         VALUES('answer','discovery','challenge',?1,?1,200)",
+        [at - 5],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+         SELECT 'answer',2,generation,1,?1,?1,50,?1,0,'fp','{}' FROM control",
+        [at - 5],
+    )
+    .unwrap();
+
+    for (id, ep, auth_ep, streak) in [(10_i64, 1_u64, 1_u64, 2_u8), (11, 1, 2, 1), (12, 50, 1, 2)] {
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,binding_revision,generation,revision,created_at,updated_at)
+             SELECT ?1,'answer',?2,'queued',?3,?4,1,generation,'rev',?5,?5 FROM control",
+            rusqlite::params![
+                id,
+                format!("{ep}:op-{id}"),
+                json!({"solver": {"kind": "answer", "epoch": ep}}).to_string(),
+                format!("job-{id}"),
+                at - 200_000,
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,policy) VALUES(?1,?2)",
+            rusqlite::params![
+                id,
+                json!({
+                    "reconciliation": {
+                        "binding_revision": 1,
+                        "bound_since": at - 200_000,
+                        "first_observed_at": at - 200_000,
+                        "consecutive_404": streak,
+                        "last_result_at": at - 60,
+                        "last_status": 404,
+                        "observer_authority_epoch": auth_ep,
+                        "active_request_sequence": null
+                    }
+                })
+                .to_string(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,status,started_at,finished_at,last_failure_at,local_next_at)
+             VALUES('answer','job',?1,?2,1,?3,0,8,0,404,?4,?5,?5,?6)",
+            rusqlite::params![
+                format!("{id}:1"),
+                id,
+                format!("job-{id}"),
+                at - 70,
+                at - 60,
+                at + 300,
+            ],
+        )
+        .unwrap();
+    }
+
+    let projected = agmi::health::reads_projection(&config).unwrap();
+    let rows = projected["reads"].as_array().unwrap();
+    let row_old = rows.iter().find(|r| r["operation_id"] == 10).unwrap();
+    assert_eq!(row_old["reconfirming_404_streak"], 0, "{row_old}");
+    assert_eq!(row_old["reconfirming_404_required"], 2, "{row_old}");
+    let row_one = rows.iter().find(|r| r["operation_id"] == 11).unwrap();
+    assert_eq!(row_one["reconfirming_404_streak"], 1, "{row_one}");
+    assert_eq!(row_one["reconfirming_404_required"], 2, "{row_one}");
+    let row_cur = rows.iter().find(|r| r["operation_id"] == 12).unwrap();
+    assert!(
+        row_cur.get("reconfirming_404_streak").is_none(),
+        "current-epoch 404 must not emit post-restart historical reconfirmation hint: {row_cur}"
+    );
+    let rendered = render_human("reads_all", &projected, &ui::Ui::fixed(at));
+    assert!(
+        rendered.contains("(re-confirming 404 0/2 after restart)")
+            && rendered.contains("(confirming 404 1/2)")
+            && !rendered.contains("1/2 after restart"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn doctor_compact_surfaces_release_refusal_reason_clear_repairs_core_ok_and_verbose_delimiter() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let pad = "p".repeat(150);
+    let pad_reasons = vec![pad.clone(); 8];
+    let mut report = json!({
+        "checked_at": 1_700_000_000,
+        "healthy": true,
+        "attention_required": false,
+        "issues": [],
+        "warnings": [],
+        "repair_requested": false,
+        "repair_outcome": "not_requested",
+        "operational": {"status": "clear", "issues": []},
+        "components": {
+            "controller": {"state": "ok", "reasons": ["controller_recent"]},
+            "answer": {"state": "ok", "mode": "active", "reasons": pad_reasons},
+            "judge": {"state": "ok", "mode": "active", "reasons": pad_reasons},
+            "mine": {"state": "ok", "mode": "active", "reasons": pad_reasons}
+        },
+        "lane_controls": {
+            "answer": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}},
+            "judge": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}},
+            "mine": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}}
+        },
+        "migration": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+        "legacy_observation": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+        "desired_capabilities": {"answer": pad, "judge": pad, "mine": pad, "reason": pad, "issues": pad_reasons},
+        "intervention": {
+            "status": "none_required",
+            "unattended": true,
+            "controller": {
+                "ready": true,
+                "status": "none_required",
+                "reason": "controller_recent",
+                "owner": "managed",
+                "run_mode": "continuous",
+                "state": "running"
+            }
+        },
+        "work": {
+            "answer": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}},
+            "judge": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}},
+            "mine": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}}
+        },
+        "risk": {"unresolved_effects": 0, "unresolved_model_attempts": 0},
+        "release_advisory": {
+            "availability": "unknown",
+            "freshness": "unavailable",
+            "reason": "update_signature_missing",
+            "checked_at": 1_699_999_900,
+            "next_action": {"kind": "check", "argv": ["agmi", "update", "--check"]},
+            "background": {"enabled": true, "reason": "policy"}
+        },
+        "repairs": {
+            "counts": {"eligible": 0, "ineligible": 74, "applied": 0, "skipped": 0},
+            "failure": null,
+            "applied": [],
+            "eligible": [],
+            "skipped": [],
+            "ineligible": [
+                {"operation_id": 1, "kind": "answer", "classification": "legacy_429_policy_refusal", "reason": "retained_refusal_not_proven"}
+            ]
+        }
+    });
+
+    agmi::doctor::compact_report(&mut report);
+    assert!(
+        report["presentation"]["omitted_sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "extended_details"),
+        "fixture must exercise Pass-5 extended_details compaction: {}",
+        report["presentation"]
+    );
+    assert!(
+        report["components"].get("controller").is_none(),
+        "Pass-5 compaction omits components.controller: {}",
+        report["components"]
+    );
+    assert!(
+        serde_json::to_vec(&report).unwrap().len() <= 15 * 1024,
+        "compact doctor report must remain within 15 KiB budget"
+    );
+    assert_eq!(
+        report["release_advisory"]["reason"],
+        "update_signature_missing"
+    );
+
+    let rendered = render_human("doctor", &report, &ui);
+    assert!(
+        rendered
+            .contains("Release: unknown; evidence=unavailable; reason=update_signature_missing"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Release trust: Release signature (SHA256SUMS.sig) is missing"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Repairs: not requested (eligible=0, outside_repair_scope=74)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "  ineligible: 74 non-repair items omitted (re-run with --verbose to list all)"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered
+            .contains("Core: ok; none required (controller_recent); managed/continuous/running"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Core: ready=true"), "{rendered}");
+
+    // When a core issue is present and components.controller was omitted, do NOT claim Core: ok.
+    let mut degraded_core = report.clone();
+    degraded_core["issues"] = json!(["controller_stale"]);
+    let degraded_rendered = render_human("doctor", &degraded_core, &ui);
+    assert!(
+        degraded_rendered.contains("Core: ready=true") && !degraded_rendered.contains("Core: ok"),
+        "{degraded_rendered}"
+    );
+
+    let verbose_tail = format_verbose_human(&report);
+    assert!(
+        verbose_tail.starts_with("--- verbose diagnostics (json) ---\n{"),
+        "{verbose_tail}"
+    );
+}
+
+#[test]
+fn triage_mixed_epoch_labels_unbound_doctor_json_routing_and_subcommand_missing_arg_help() {
+    use clap::CommandFactory;
+    use std::ffi::OsString;
+
+    let ui = ui::Ui::fixed(1_700_000_000);
+    let triage = json!({
+        "total_unresolved": 6,
+        "latest_observed_epoch": 200,
+        "filters": {},
+        "buckets": {
+            "current_unbound": {"count": 2, "past_epoch_count": 1, "by_lane": {"answer": 2}, "oldest_age_seconds": 600, "sample_operation_ids": [1, 2]},
+            "current_bound": {"count": 2, "past_epoch_count": 1, "by_lane": {"judge": 2}, "oldest_age_seconds": 600, "sample_operation_ids": [3, 4]},
+            "current_model_unknown": {"count": 2, "past_epoch_count": 1, "by_lane": {"mine": 2}, "oldest_age_seconds": 600, "sample_operation_ids": [5, 6]}
+        }
+    });
+    let triage_out = render_human("recovery_triage", &triage, &ui);
+    assert!(
+        triage_out
+            .contains("Current & past-epoch · unbound (1 past-epoch; no safe auto-reconcile)"),
+        "{triage_out}"
+    );
+    assert!(
+        triage_out.contains("Current & past-epoch · bound (1 past-epoch; reconcilable)"),
+        "{triage_out}"
+    );
+    assert!(
+        triage_out.contains("Current & past-epoch · model_unknown (1 past-epoch)"),
+        "{triage_out}"
+    );
+    assert!(!triage_out.contains("Active/Past"), "{triage_out}");
+
+    // Doctor --json root `next_actions` and `diagnostics` route `unbound_outcome_requires_evidence`
+    // to `recover triage` even when another lane won root `intervention`.
+    let mut doctor_json = json!({
+        "checked_at": 1_700_000_000,
+        "repair_requested": false,
+        "issues": ["pending_work_overdue"],
+        "components": {
+            "controller": {"state": "ok", "reasons": []},
+            "answer": {"state": "blocked", "reasons": ["pending_work_overdue"]},
+            "judge": {"state": "blocked", "reasons": ["unbound_outcome_requires_evidence"]},
+            "mine": {"state": "disabled", "reasons": []}
+        },
+        "intervention": {
+            "status": "operator_required",
+            "owner": "answer",
+            "reason": "pending_work_overdue",
+            "next_action": "inspect_operations",
+            "controller": {"ready": true, "status": "none_required"}
+        },
+        "work": {
+            "answer": {"intervention": {"status": "operator_required", "reason": "pending_work_overdue", "next_action": "inspect_operations"}},
+            "judge": {"intervention": {"status": "operator_required", "reason": "unbound_outcome_requires_evidence", "next_action": "inspect_operations"}},
+            "mine": {"intervention": {"status": "none_required"}}
+        },
+        "repairs": {"eligible": []}
+    });
+    diagnostics(&mut doctor_json, None);
+    let root_actions = doctor_json["next_actions"].as_array().unwrap();
+    assert!(
+        root_actions
+            .iter()
+            .any(|step| step["argv"] == json!(["agmi", "recover", "triage"])),
+        "doctor --json root next_actions must include recover triage: {root_actions:?}"
+    );
+    let unbound_diag = doctor_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == "unbound_outcome_requires_evidence")
+        .expect("unbound diagnostic entry");
+    assert_eq!(
+        unbound_diag["next_actions"][0]["argv"],
+        json!(["agmi", "recover", "triage"])
+    );
+
+    // Missing-arg parser errors preserve subcommand `--help` while keeping `init`/`identity` contracts.
+    for (raw, cfg, expected) in [
+        (
+            vec!["agmi", "lane", "show"],
+            None,
+            json!(["agmi", "lane", "show", "--help"]),
+        ),
+        (
+            vec!["agmi", "guidance", "show"],
+            None,
+            json!(["agmi", "guidance", "show", "--help"]),
+        ),
+        (
+            vec!["agmi", "--config", "/tmp/c.toml", "lane", "show"],
+            Some(Path::new("/tmp/c.toml")),
+            json!(["agmi", "--config", "/tmp/c.toml", "lane", "show", "--help"]),
+        ),
+        (
+            vec!["agmi", "--config", "/tmp/c.toml", "init", "--key-stdin"],
+            Some(Path::new("/tmp/c.toml")),
+            json!(["agmi", "--config", "/tmp/c.toml", "--help"]),
+        ),
+        (
+            vec![
+                "agmi",
+                "--config",
+                "/tmp/c.toml",
+                "identity",
+                "create",
+                "--label",
+                "fixture",
+                "--max-pow-bits",
+                "private-marker",
+            ],
+            Some(Path::new("/tmp/c.toml")),
+            json!(["agmi", "--config", "/tmp/c.toml", "--help"]),
+        ),
+    ] {
+        let os_args: Vec<OsString> = raw.into_iter().map(OsString::from).collect();
+        let err = crate::Cli::command()
+            .try_get_matches_from(&os_args)
+            .unwrap_err();
+        let parsed = parser(&err, cfg, &os_args);
+        assert_eq!(parsed["next_actions"][0]["argv"], expected, "{parsed}");
+        assert!(!parsed.to_string().contains("private-marker"));
+    }
 }

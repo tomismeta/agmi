@@ -11,6 +11,16 @@ import sys
 
 FORBIDDEN_LEAN_RE = re.compile(r"\b(sorry|admit|native_decide|axiom|unsafe)\b")
 ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+LEAN_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\s*$")
+LEAN_SECTION_RE = re.compile(r"^\s*section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
+LEAN_MUTUAL_RE = re.compile(r"^\s*mutual\s*$")
+LEAN_END_RE = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
+LEAN_THEOREM_RE = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?P<mods>(?:(?:private|protected|noncomputable|local|scoped|partial|unsafe)\s+)*)"
+    r"(?P<kind>theorem|lemma)\s+(?P<name>[A-Za-z_][A-Za-z0-9_'.]*)\b"
+)
+LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
+LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
 # Authoritative CI-enforced Lean 4 theorem inventory across all 6 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
@@ -60,7 +70,7 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.Reconciliation.partial_never_absent",
     "Agmi.Reconciliation.dispatch_requires_all_live_fences",
     "Agmi.Reconciliation.send_requires_commit_and_witness",
-    # Lifecycle (24)
+    # Lifecycle (26)
     "Agmi.Lifecycle.cancel_monotone",
     "Agmi.Lifecycle.rejected_preserves_restoration",
     "Agmi.Lifecycle.inherited_never_self_cancels",
@@ -71,6 +81,8 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.Lifecycle.shift_preserves_inodes_and_token",
     "Agmi.Lifecycle.established_never_fresh",
     "Agmi.Lifecycle.crash_preserves_committed_prefix",
+    "Agmi.Lifecycle.crash_preserves_supported",
+    "Agmi.Lifecycle.stepProgress_sound",
     "Agmi.Lifecycle.supported_nonterminal_enabled",
     "Agmi.Lifecycle.progress_step_decreases",
     "Agmi.Lifecycle.progress_reachable_of_invariant",
@@ -179,7 +191,12 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
 )
 
 
-def strip_lean_comments_and_protocol_strings(src: str, allow_protocol_literals: bool) -> str:
+def strip_lean_comments_and_protocol_strings(
+    src: str,
+    allow_protocol_literals: bool,
+    *,
+    strip_all_strings: bool = False,
+) -> str:
     out: list[str] = []
     i, n = 0, len(src)
     while i < n:
@@ -197,9 +214,29 @@ def strip_lean_comments_and_protocol_strings(src: str, allow_protocol_literals: 
                     depth -= 1
                     i += 2
                 else:
+                    if src[i] == "\n":
+                        out.append("\n")
                     i += 1
             out.append(" ")
             continue
+        if src[i] == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'")):
+            end_char = None
+            if i + 2 < n and src[i + 1] == "\\":
+                j = i + 2
+                if src[j] in ("x", "u") and j + 1 < n:
+                    j += 1
+                    while j < n and src[j] not in ("'", "\n", "\r"):
+                        j += 1
+                    if j < n and src[j] == "'":
+                        end_char = j + 1
+                elif j + 1 < n and src[j] not in ("\n", "\r") and src[j + 1] == "'":
+                    end_char = j + 2
+            elif i + 2 < n and src[i + 1] not in ("'", "\n", "\r") and src[i + 2] == "'":
+                end_char = i + 3
+            if end_char is not None:
+                out.append("' '" if strip_all_strings else src[i:end_char])
+                i = end_char
+                continue
         if src[i] == '"':
             j = i + 1
             while j < n:
@@ -211,7 +248,10 @@ def strip_lean_comments_and_protocol_strings(src: str, allow_protocol_literals: 
                 else:
                     j += 1
             lit = src[i:j]
-            if allow_protocol_literals and lit in ('"R.admit"', '"R.admit expects 1 argument"'):
+            if strip_all_strings:
+                out.extend("\n" for ch in lit if ch == "\n")
+                out.append('""')
+            elif allow_protocol_literals and lit in ('"R.admit"', '"R.admit expects 1 argument"'):
                 out.append('""')
             else:
                 out.append(lit)
@@ -222,10 +262,85 @@ def strip_lean_comments_and_protocol_strings(src: str, allow_protocol_literals: 
     return "".join(out)
 
 
+def extract_declared_lean_theorems(lean_files: list[pathlib.Path]) -> set[str]:
+    declared: set[str] = set()
+    for path in lean_files:
+        stripped = strip_lean_comments_and_protocol_strings(
+            path.read_text(encoding="utf-8"),
+            allow_protocol_literals=False,
+            strip_all_strings=True,
+        )
+        scopes: list[tuple[str, str | None]] = []
+        for lineno, line in enumerate(stripped.splitlines(), start=1):
+            m_ns = LEAN_NAMESPACE_RE.match(line)
+            if m_ns:
+                for seg in m_ns.group(1).split("."):
+                    scopes.append(("ns", seg))
+                continue
+            m_sec = LEAN_SECTION_RE.match(line)
+            if m_sec:
+                if m_sec.group(1):
+                    for seg in m_sec.group(1).split("."):
+                        scopes.append(("section", seg))
+                else:
+                    scopes.append(("section", None))
+                continue
+            if LEAN_MUTUAL_RE.match(line):
+                scopes.append(("mutual", None))
+                continue
+            m_end = LEAN_END_RE.match(line)
+            if m_end:
+                target = m_end.group(1)
+                if target is None:
+                    if not scopes:
+                        raise SystemExit(f"unbalanced Lean 'end' at {path}:{lineno}")
+                    scopes.pop()
+                else:
+                    for seg in reversed(target.split(".")):
+                        if not scopes or scopes[-1][1] != seg:
+                            raise SystemExit(
+                                f"mismatched Lean 'end {target}' at {path}:{lineno} "
+                                f"(active scopes: {scopes!r})"
+                            )
+                        scopes.pop()
+                continue
+            if LEAN_SCOPE_START_RE.match(line):
+                raise SystemExit(
+                    f"unparseable Lean scope directive at {path}:{lineno}: {line.strip()!r}"
+                )
+
+            m_thm = LEAN_THEOREM_RE.match(line)
+            if m_thm:
+                mods = m_thm.group("mods").split()
+                if "private" in mods:
+                    continue
+                name = m_thm.group("name")
+                if name.startswith("_root_."):
+                    full_name = name[len("_root_.") :]
+                else:
+                    ns_parts = [seg for kind, seg in scopes if kind == "ns" and seg is not None]
+                    full_name = ".".join(ns_parts + [name])
+                if full_name in declared:
+                    raise SystemExit(
+                        f"duplicate public Lean theorem declaration {full_name!r} at {path}:{lineno}"
+                    )
+                declared.add(full_name)
+                continue
+            if LEAN_THEOREM_WORD_RE.search(line):
+                raise SystemExit(
+                    f"unparseable Lean theorem/lemma declaration at {path}:{lineno}: {line.strip()!r}"
+                )
+    return declared
+
+
 def cmd_lean(args: argparse.Namespace) -> int:
     lean_dir = pathlib.Path(args.lean_dir)
     if not lean_dir.is_dir():
         raise SystemExit(f"Lean directory not found: {lean_dir}")
+
+    expected_set = set(EXPECTED_LEAN_THEOREMS)
+    if len(expected_set) != len(EXPECTED_LEAN_THEOREMS):
+        raise SystemExit("EXPECTED_LEAN_THEOREMS contains duplicate entries")
 
     lean_files = [p for p in sorted(lean_dir.rglob("*.lean")) if ".lake" not in p.parts]
     if not lean_files:
@@ -239,6 +354,14 @@ def cmd_lean(args: argparse.Namespace) -> int:
         match = FORBIDDEN_LEAN_RE.search(code_only)
         if match:
             raise SystemExit(f"forbidden Lean construct {match.group(0)!r} in {path}")
+
+    declared = extract_declared_lean_theorems(lean_files)
+    missing_decl = sorted(expected_set - declared)
+    extra_decl = sorted(declared - expected_set)
+    if missing_decl or extra_decl:
+        raise SystemExit(
+            f"Lean theorem inventory drift: missing={missing_decl} extra={extra_decl}"
+        )
 
     check_input = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in EXPECTED_LEAN_THEOREMS])
     proc = subprocess.run(
@@ -282,9 +405,12 @@ def cmd_lean(args: argparse.Namespace) -> int:
             continue
         raise SystemExit(f"unexpected Lean #print axioms output: {entry!r}")
 
-    missing = sorted(set(EXPECTED_LEAN_THEOREMS) - seen)
-    if missing:
-        raise SystemExit(f"missing verified Lean theorem outputs: {missing}")
+    missing_ax = sorted(expected_set - seen)
+    extra_ax = sorted(seen - expected_set)
+    if missing_ax or extra_ax:
+        raise SystemExit(
+            f"Lean #print axioms output drift: missing={missing_ax} extra={extra_ax}"
+        )
 
     total = len(EXPECTED_LEAN_THEOREMS)
     print(f"Verified exact Lean 4 proof inventory ({total}/{total} theorems, standard axioms only).")

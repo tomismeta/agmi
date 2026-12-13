@@ -51,6 +51,14 @@ fn format_failed_slot(slot: &SimulateFailedSlotView) -> String {
     if let Some(secs) = slot.timeout_seconds {
         let _ = write!(out, " timeout={secs}s");
     }
+    if let Some(elapsed) = slot.elapsed_seconds {
+        let _ = write!(out, " elapsed={elapsed}s");
+    }
+    if let Some(effective) = slot.effective_deadline_seconds
+        && Some(effective) != slot.timeout_seconds
+    {
+        let _ = write!(out, " effective_budget={effective}s");
+    }
     out
 }
 

@@ -1605,6 +1605,31 @@ impl Store {
                         Value::Null
                     };
                 }
+                if !disp.retired
+                    && !disp.settlement_closed
+                    && purpose == "job"
+                    && read.status == Some(404)
+                    && row_historical
+                    && facts_snapshot.authority_epoch.is_some()
+                    && let Some(p) = fact.provenance.as_ref()
+                {
+                    let reconfirm_streak = if p.observer_authority_epoch
+                        != facts_snapshot.authority_epoch
+                        && p.consecutive_404 >= 2
+                    {
+                        Some(0_u8)
+                    } else if p.observer_authority_epoch == facts_snapshot.authority_epoch
+                        && p.consecutive_404 == 1
+                    {
+                        Some(1_u8)
+                    } else {
+                        None
+                    };
+                    if let Some(streak) = reconfirm_streak {
+                        row["reconfirming_404_streak"] = json!(streak);
+                        row["reconfirming_404_required"] = json!(2_u8);
+                    }
+                }
             }
             rows.push(row);
         }

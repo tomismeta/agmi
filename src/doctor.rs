@@ -40,10 +40,91 @@ pub(crate) fn take_legacy_repair_arrays(report: &mut Value) -> Option<LegacyRepa
     })
 }
 
+const COMPACT_DIAGNOSTIC_BUDGET: usize = 15 * 1024;
+
+fn compact_release_advisory_summary(advisory: &Value, minimal_only: bool) -> Option<Value> {
+    let obj = advisory.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let mut summary = serde_json::Map::new();
+    let str_keys: &[&str] = if minimal_only {
+        &["availability", "freshness", "reason"]
+    } else {
+        &["availability", "freshness", "reason", "latest_version"]
+    };
+    for &key in str_keys {
+        if let Some(text) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= 160)
+        {
+            summary.insert(key.to_owned(), json!(text));
+        }
+    }
+    if !minimal_only {
+        if let Some(ts) = obj.get("checked_at").and_then(Value::as_i64) {
+            summary.insert("checked_at".to_owned(), json!(ts));
+        }
+        if let Some(kind) = obj
+            .get("next_action")
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= 64)
+        {
+            summary.insert("next_action".to_owned(), json!({"kind": kind}));
+        }
+        if let Some(enabled) = obj
+            .get("background")
+            .and_then(|v| v.get("enabled"))
+            .and_then(Value::as_bool)
+        {
+            summary.insert("background".to_owned(), json!({"enabled": enabled}));
+        }
+    }
+    (!summary.is_empty()).then_some(Value::Object(summary))
+}
+
+fn json_fits_compact_budget(value: &Value) -> bool {
+    struct ByteCount(usize);
+    impl std::io::Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value).is_ok() && count.0 <= COMPACT_DIAGNOSTIC_BUDGET
+}
+
+/// Compact ordinary diagnostics while preserving a bounded `release_advisory`
+/// summary (including refusal `reason`, e.g. `update_signature_missing`) when
+/// extended-details compaction clears the object and budget remains.
+pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
+    let saved_full = compact_release_advisory_summary(&report["release_advisory"], false);
+    let saved_min = compact_release_advisory_summary(&report["release_advisory"], true);
+    health::compact_diagnostics(report);
+    if report["release_advisory"]
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        for candidate in [saved_full, saved_min].into_iter().flatten() {
+            report["release_advisory"] = candidate;
+            if json_fits_compact_budget(report) {
+                return;
+            }
+        }
+        report["release_advisory"] = json!({});
+    }
+}
+
 /// Compact ordinary diagnostics without shortening the legacy repair receipt.
 pub fn compact_report(report: &mut Value) {
     let legacy = take_legacy_repair_arrays(report);
-    health::compact_diagnostics(report);
+    compact_diagnostics_with_release_advisory(report);
     if let Some(legacy) = legacy {
         legacy.restore(report);
     }

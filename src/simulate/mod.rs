@@ -15,7 +15,7 @@ pub use runner::{simulate_answer, simulate_answer_batch};
 use crate::config::ModelConfig;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Hard ceiling on epochs simulated in one `agmi simulate answer --epochs` batch.
 pub const MAX_SIMULATE_BATCH_EPOCHS: usize = 20;
@@ -95,43 +95,140 @@ impl StartFrom {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct SimulateAnswerOptions {
-    pub operation_id: i64,
-    pub pitch_count: Option<u32>,
-    pub max_sharpen_rounds: Option<u32>,
-    pub model: Option<String>,
-    pub pitch_model: Option<String>,
-    pub sharpen_model: Option<String>,
-    pub select_model: Option<String>,
-    pub user_guidance_file: Option<PathBuf>,
-    pub rubric_file: Option<PathBuf>,
-    pub sharpen_guidance_file: Option<PathBuf>,
-    pub select_guidance_file: Option<PathBuf>,
-    pub start_from: StartFrom,
-    pub max_total_calls: Option<u64>,
-    pub output: Option<PathBuf>,
-    pub confirm: bool,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SimulateRunConfig<'a> {
+    pub(super) pitch_count: Option<u32>,
+    pub(super) max_sharpen_rounds: Option<u32>,
+    pub(super) model: Option<&'a str>,
+    pub(super) pitch_model: Option<&'a str>,
+    pub(super) sharpen_model: Option<&'a str>,
+    pub(super) select_model: Option<&'a str>,
+    pub(super) user_guidance_file: Option<&'a Path>,
+    pub(super) rubric_file: Option<&'a Path>,
+    pub(super) sharpen_guidance_file: Option<&'a Path>,
+    pub(super) select_guidance_file: Option<&'a Path>,
+    pub(super) start_from: StartFrom,
+    pub(super) max_total_calls: Option<u64>,
+    pub(super) output: Option<&'a Path>,
+    pub(super) confirm: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct SimulateAnswerBatchOptions {
-    pub start_epoch: u64,
-    pub end_epoch: u64,
-    pub pitch_count: Option<u32>,
-    pub max_sharpen_rounds: Option<u32>,
-    pub model: Option<String>,
-    pub pitch_model: Option<String>,
-    pub sharpen_model: Option<String>,
-    pub select_model: Option<String>,
-    pub user_guidance_file: Option<PathBuf>,
-    pub rubric_file: Option<PathBuf>,
-    pub sharpen_guidance_file: Option<PathBuf>,
-    pub select_guidance_file: Option<PathBuf>,
-    pub start_from: StartFrom,
-    pub max_total_calls: Option<u64>,
-    pub output: Option<PathBuf>,
-    pub confirm: bool,
+impl SimulateRunConfig<'_> {
+    pub(super) const fn for_child(self, confirm: bool, max_total_calls: Option<u64>) -> Self {
+        Self {
+            output: None,
+            confirm,
+            max_total_calls,
+            ..self
+        }
+    }
+}
+
+macro_rules! define_simulate_options {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(pub $head_field:ident: $head_ty:ty,)+
+        }
+    ) => {
+        $(#[$meta])*
+        pub struct $name {
+            $(pub $head_field: $head_ty,)+
+            pub pitch_count: Option<u32>,
+            pub max_sharpen_rounds: Option<u32>,
+            pub model: Option<String>,
+            pub pitch_model: Option<String>,
+            pub sharpen_model: Option<String>,
+            pub select_model: Option<String>,
+            pub user_guidance_file: Option<PathBuf>,
+            pub rubric_file: Option<PathBuf>,
+            pub sharpen_guidance_file: Option<PathBuf>,
+            pub select_guidance_file: Option<PathBuf>,
+            pub start_from: StartFrom,
+            pub max_total_calls: Option<u64>,
+            pub output: Option<PathBuf>,
+            pub confirm: bool,
+        }
+
+        impl $name {
+            pub(super) fn run_config(&self) -> SimulateRunConfig<'_> {
+                SimulateRunConfig {
+                    pitch_count: self.pitch_count,
+                    max_sharpen_rounds: self.max_sharpen_rounds,
+                    model: self.model.as_deref(),
+                    pitch_model: self.pitch_model.as_deref(),
+                    sharpen_model: self.sharpen_model.as_deref(),
+                    select_model: self.select_model.as_deref(),
+                    user_guidance_file: self.user_guidance_file.as_deref(),
+                    rubric_file: self.rubric_file.as_deref(),
+                    sharpen_guidance_file: self.sharpen_guidance_file.as_deref(),
+                    select_guidance_file: self.select_guidance_file.as_deref(),
+                    start_from: self.start_from,
+                    max_total_calls: self.max_total_calls,
+                    output: self.output.as_deref(),
+                    confirm: self.confirm,
+                }
+            }
+        }
+    };
+}
+
+define_simulate_options! {
+    #[derive(Clone, Debug)]
+    pub struct SimulateAnswerOptions {
+        pub operation_id: i64,
+    }
+}
+
+define_simulate_options! {
+    #[derive(Clone, Debug)]
+    pub struct SimulateAnswerBatchOptions {
+        pub start_epoch: u64,
+        pub end_epoch: u64,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SimulateFailureStage {
+    InsufficientBudgetForSharpen,
+    RunDeadlineReachedBeforeLiveExecution,
+    NoLiveExecutionAttempted,
+    NativePrelaunchRefused,
+    NativeExecutionUnknown,
+    SelectPrelaunchRefused,
+    SelectArtifactInvalid,
+    RunDeadlineReachedBeforeComparison,
+    SharpenArtifactInvalid,
+    NoValidCandidate,
+    NativeExecutionAborted,
+    ComparisonPrelaunchRefused,
+    ComparisonExecutionUnknown,
+    ComparisonArtifactInvalid,
+    ReportDurabilityUnconfirmed,
+}
+
+impl SimulateFailureStage {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InsufficientBudgetForSharpen => "insufficient_budget_for_sharpen",
+            Self::RunDeadlineReachedBeforeLiveExecution => {
+                "run_deadline_reached_before_live_execution"
+            }
+            Self::NoLiveExecutionAttempted => "no_live_execution_attempted",
+            Self::NativePrelaunchRefused => "native_prelaunch_refused",
+            Self::NativeExecutionUnknown => "native_execution_unknown",
+            Self::SelectPrelaunchRefused => "select_prelaunch_refused",
+            Self::SelectArtifactInvalid => "select_artifact_invalid",
+            Self::RunDeadlineReachedBeforeComparison => "run_deadline_reached_before_comparison",
+            Self::SharpenArtifactInvalid => "sharpen_artifact_invalid",
+            Self::NoValidCandidate => "no_valid_candidate",
+            Self::NativeExecutionAborted => "native_execution_aborted",
+            Self::ComparisonPrelaunchRefused => "comparison_prelaunch_refused",
+            Self::ComparisonExecutionUnknown => "comparison_execution_unknown",
+            Self::ComparisonArtifactInvalid => "comparison_artifact_invalid",
+            Self::ReportDurabilityUnconfirmed => "report_durability_unconfirmed",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,11 +236,7 @@ pub(super) enum SimulateRunDisposition {
     /// Native execution ran and produced a valid candidate (comparison may be win/loss/tie/undecided).
     Completed,
     /// Native execution refused or aborted before producing a valid candidate or comparison verdict.
-    ExecutionRefused { failure_stage: &'static str },
-}
-
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    crate::fs_util::sha256_hex(bytes)
+    ExecutionRefused { failure_stage: SimulateFailureStage },
 }
 
 pub(super) fn route_summary(model: &ModelConfig) -> Value {

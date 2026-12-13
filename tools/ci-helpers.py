@@ -14,6 +14,12 @@ import sys
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+DEFAULT_CI_WORKFLOW = (
+    pathlib.Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+)
+JOB_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?$")
+FULL_TIER_IF_EXPR = "needs.plan.outputs.full == 'true'"
 
 EXPECTED_CORE_TEST_TARGETS: frozenset[str] = frozenset(
     {
@@ -24,36 +30,6 @@ EXPECTED_CORE_TEST_TARGETS: frozenset[str] = frozenset(
         "test:formal_conformance",
         "test:health",
     }
-)
-
-FAST_CI_JOBS: tuple[str, ...] = (
-    "plan",
-    "rustsec",
-    "debug-build",
-    "core",
-    "smoke",
-    "formal-lean",
-    "formal-kani",
-    "transport-boundaries",
-)
-
-FULL_CI_JOBS: tuple[str, ...] = (
-    "acceptance-fixture",
-    "build-rollback-fixture",
-    "release-musl",
-    "crate-verify",
-    "updater-verify",
-    "acceptance-omp-source",
-    "acceptance-omp-musl",
-    "acceptance-systemd-lifecycle",
-    "acceptance-systemd-managed-health",
-    "acceptance-systemd-rollback",
-    "acceptance-systemd-published032",
-    "acceptance-systemd-seamless",
-    "acceptance-systemd-managed-n-minus-one",
-    "acceptance-storage-runtime",
-    "acceptance-n-minus-one",
-    "qualify-release",
 )
 
 
@@ -231,22 +207,378 @@ def cmd_check_qualify_sums(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_ci_gate(_args: argparse.Namespace) -> int:
+def _strip_yaml_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and raw[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or raw[i - 1].isspace()):
+                return raw[:i].rstrip()
+        i += 1
+    return raw.rstrip()
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        return val[1:-1]
+    return val
+
+
+def _normalize_gha_expr(expr: str) -> str:
+    val = expr.strip()
+    if val.startswith("${{") and val.endswith("}}"):
+        val = val[3:-2].strip()
+    return " ".join(val.split())
+
+
+def _parse_ci_workflow_jobs(workflow_path: pathlib.Path) -> dict[str, dict[str, object]]:
+    if not workflow_path.is_file():
+        raise SystemExit(f"CI workflow file not found: {workflow_path}")
+    lines = workflow_path.read_text(encoding="utf-8").splitlines()
+
+    jobs: dict[str, dict[str, object]] = {}
+    seen_needs: set[str] = set()
+    found_jobs = False
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    prop_indent: int | None = None
+    in_needs_seq = False
+    needs_seq_indent: int | None = None
+    block_scalar_owner_indent: int | None = None
+
+    def _finish_needs_seq(lineno: int) -> None:
+        nonlocal in_needs_seq, needs_seq_indent
+        if in_needs_seq:
+            assert current_job is not None
+            dep_list = jobs[current_job]["needs"]
+            assert isinstance(dep_list, list)
+            if not dep_list:
+                raise SystemExit(
+                    f"empty 'needs:' block for job {current_job!r} in {workflow_path} before line {lineno}"
+                )
+            in_needs_seq = False
+            needs_seq_indent = None
+
+    def _add_need(job_name: str, dep: str, lineno: int) -> None:
+        dep_clean = _unquote_yaml_scalar(dep)
+        if not JOB_ID_RE.fullmatch(dep_clean):
+            raise SystemExit(
+                f"invalid job ID {dep_clean!r} in needs for {job_name!r} at {workflow_path}:{lineno}"
+            )
+        dep_list = jobs[job_name]["needs"]
+        assert isinstance(dep_list, list)
+        if dep_clean in dep_list:
+            raise SystemExit(
+                f"duplicate needs entry {dep_clean!r} in job {job_name!r} at {workflow_path}:{lineno}"
+            )
+        dep_list.append(dep_clean)
+
+    def _maybe_start_block_scalar(content: str, indent: int) -> int | None:
+        if ":" not in content:
+            return None
+        _, _, after = content.partition(":")
+        if not YAML_BLOCK_SCALAR_RE.fullmatch(after.strip()):
+            return None
+        if content.startswith("- "):
+            return indent + (len(content) - len(content[1:].lstrip(" ")))
+        return indent
+
+    for lineno, raw_line in enumerate(lines, start=1):
+        leading_len = len(raw_line) - len(raw_line.lstrip(" \t"))
+        if "\t" in raw_line[:leading_len]:
+            raise SystemExit(f"tab indentation unsupported in {workflow_path}:{lineno}")
+
+        stripped_ws = raw_line.strip()
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if block_scalar_owner_indent is not None:
+            if not stripped_ws or indent > block_scalar_owner_indent:
+                continue
+            block_scalar_owner_indent = None
+
+        content = _strip_yaml_comment(raw_line).strip()
+        if not content:
+            continue
+
+        if not in_jobs:
+            if indent == 0 and content == "jobs:":
+                if found_jobs:
+                    raise SystemExit(
+                        f"duplicate top-level 'jobs:' section in {workflow_path}:{lineno}"
+                    )
+                found_jobs = True
+                in_jobs = True
+            else:
+                block_scalar_owner_indent = _maybe_start_block_scalar(content, indent)
+            continue
+
+        if indent == 0:
+            _finish_needs_seq(lineno)
+            in_jobs = False
+            if content == "jobs:":
+                raise SystemExit(f"duplicate top-level 'jobs:' section in {workflow_path}:{lineno}")
+            block_scalar_owner_indent = _maybe_start_block_scalar(content, indent)
+            continue
+
+        if in_needs_seq:
+            assert current_job is not None and prop_indent is not None
+            if indent >= prop_indent and (content.startswith("- ") or content == "-"):
+                if needs_seq_indent is None:
+                    needs_seq_indent = indent
+                elif indent != needs_seq_indent:
+                    raise SystemExit(
+                        f"inconsistent 'needs:' sequence indentation in job {current_job!r} "
+                        f"at {workflow_path}:{lineno}"
+                    )
+                item = content[1:].strip()
+                if not item:
+                    raise SystemExit(
+                        f"empty 'needs:' sequence item in job {current_job!r} at {workflow_path}:{lineno}"
+                    )
+                _add_need(current_job, item, lineno)
+                continue
+            _finish_needs_seq(lineno)
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent < job_indent:
+            raise SystemExit(f"unexpected indentation under 'jobs:' at {workflow_path}:{lineno}")
+
+        if indent == job_indent:
+            if not content.endswith(":"):
+                raise SystemExit(
+                    f"expected job mapping header '<job-id>:' at {workflow_path}:{lineno}: {content!r}"
+                )
+            job_name = _unquote_yaml_scalar(content[:-1])
+            if not JOB_ID_RE.fullmatch(job_name):
+                raise SystemExit(f"invalid job ID {job_name!r} at {workflow_path}:{lineno}")
+            if job_name in jobs:
+                raise SystemExit(f"duplicate job {job_name!r} at {workflow_path}:{lineno}")
+            jobs[job_name] = {"if": None, "needs": []}
+            current_job = job_name
+            prop_indent = None
+            continue
+
+        assert current_job is not None
+        if prop_indent is None:
+            prop_indent = indent
+        elif indent < prop_indent:
+            raise SystemExit(
+                f"unexpected indentation in job {current_job!r} at {workflow_path}:{lineno}"
+            )
+
+        if indent == prop_indent:
+            key, sep, rest = content.partition(":")
+            if not sep:
+                raise SystemExit(
+                    f"expected mapping key in job {current_job!r} at {workflow_path}:{lineno}: {content!r}"
+                )
+            key = key.strip()
+            val = rest.strip()
+            if key == "if":
+                if jobs[current_job]["if"] is not None:
+                    raise SystemExit(
+                        f"duplicate 'if:' key in job {current_job!r} at {workflow_path}:{lineno}"
+                    )
+                if not val or YAML_BLOCK_SCALAR_RE.fullmatch(val):
+                    raise SystemExit(
+                        f"unsupported multi-line or empty 'if:' in job {current_job!r} "
+                        f"at {workflow_path}:{lineno}"
+                    )
+                jobs[current_job]["if"] = _unquote_yaml_scalar(val)
+            elif key == "needs":
+                if current_job in seen_needs:
+                    raise SystemExit(
+                        f"duplicate 'needs:' key in job {current_job!r} at {workflow_path}:{lineno}"
+                    )
+                seen_needs.add(current_job)
+                if not val:
+                    in_needs_seq = True
+                    needs_seq_indent = None
+                elif YAML_BLOCK_SCALAR_RE.fullmatch(val):
+                    raise SystemExit(
+                        f"unsupported block scalar 'needs:' in job {current_job!r} "
+                        f"at {workflow_path}:{lineno}"
+                    )
+                elif val.startswith("[") and val.endswith("]"):
+                    inner = val[1:-1].strip()
+                    if not inner:
+                        raise SystemExit(
+                            f"empty 'needs: []' in job {current_job!r} at {workflow_path}:{lineno}"
+                        )
+                    for part in inner.split(","):
+                        _add_need(current_job, part, lineno)
+                else:
+                    _add_need(current_job, val, lineno)
+            elif YAML_BLOCK_SCALAR_RE.fullmatch(val):
+                block_scalar_owner_indent = indent
+            continue
+
+        block_scalar_owner_indent = _maybe_start_block_scalar(content, indent)
+
+    _finish_needs_seq(len(lines) + 1)
+
+    if not found_jobs or not jobs:
+        raise SystemExit(f"no jobs found in workflow {workflow_path}")
+    return jobs
+
+
+REQUIRED_FAST_CI_JOBS: frozenset[str] = frozenset(
+    {
+        "plan",
+        "rustsec",
+        "debug-build",
+        "core",
+        "smoke",
+        "formal-lean",
+        "formal-kani",
+        "transport-boundaries",
+    }
+)
+
+REQUIRED_FULL_CI_JOBS: frozenset[str] = frozenset(
+    {
+        "acceptance-fixture",
+        "build-rollback-fixture",
+        "release-musl",
+        "crate-verify",
+        "updater-verify",
+        "acceptance-omp-source",
+        "acceptance-omp-musl",
+        "acceptance-systemd-lifecycle",
+        "acceptance-systemd-managed-health",
+        "acceptance-systemd-rollback",
+        "acceptance-systemd-published032",
+        "acceptance-systemd-seamless",
+        "acceptance-systemd-managed-n-minus-one",
+        "acceptance-storage-runtime",
+        "acceptance-n-minus-one",
+        "qualify-release",
+    }
+)
+
+
+def load_ci_gate_tiers(workflow_path: pathlib.Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    jobs = _parse_ci_workflow_jobs(workflow_path)
+    if "ci-gate" not in jobs:
+        raise SystemExit(f"workflow {workflow_path} is missing required 'ci-gate' job")
+    if "plan" not in jobs:
+        raise SystemExit(f"workflow {workflow_path} is missing required 'plan' job")
+
+    gate_if = jobs["ci-gate"]["if"]
+    if not isinstance(gate_if, str) or _normalize_gha_expr(gate_if) != "always()":
+        raise SystemExit(
+            f"'ci-gate' in {workflow_path} must declare 'if: ${{{{ always() }}}}', got {gate_if!r}"
+        )
+
+    gate_needs = jobs["ci-gate"]["needs"]
+    assert isinstance(gate_needs, list)
+    if not gate_needs:
+        raise SystemExit(f"'ci-gate' in {workflow_path} has empty 'needs:' list")
+
+    defined_non_gate = set(jobs) - {"ci-gate"}
+    gate_needs_set = set(gate_needs)
+    missing_from_gate = sorted(defined_non_gate - gate_needs_set)
+    unknown_in_gate = sorted(gate_needs_set - defined_non_gate)
+    if missing_from_gate or unknown_in_gate:
+        raise SystemExit(
+            f"'ci-gate' needs mismatch in {workflow_path}: "
+            f"omitted_jobs={missing_from_gate} unknown_needs={unknown_in_gate}"
+        )
+
+    fast_jobs: list[str] = []
+    full_jobs: list[str] = []
+    for job_name in gate_needs:
+        cond = jobs[job_name]["if"]
+        if cond is None:
+            fast_jobs.append(job_name)
+        elif isinstance(cond, str) and _normalize_gha_expr(cond) == FULL_TIER_IF_EXPR:
+            full_jobs.append(job_name)
+        else:
+            raise SystemExit(
+                f"unrecognized job-level 'if:' on {job_name!r} in {workflow_path}: {cond!r}"
+            )
+
+    fast_set = set(fast_jobs)
+    full_set = set(full_jobs)
+    missing_fast = sorted(REQUIRED_FAST_CI_JOBS - fast_set)
+    missing_full = sorted(REQUIRED_FULL_CI_JOBS - full_set)
+    if missing_fast or missing_full:
+        raise SystemExit(
+            f"mandatory CI tier jobs missing or demoted in {workflow_path}: "
+            f"missing_fast={missing_fast} missing_full={missing_full}"
+        )
+
+    for job_name in fast_jobs:
+        job_needs = jobs[job_name]["needs"]
+        assert isinstance(job_needs, list)
+        bad_deps = sorted(set(job_needs) & full_set)
+        if bad_deps:
+            raise SystemExit(
+                f"fast-tier job {job_name!r} in {workflow_path} depends on full-tier job(s): {bad_deps}"
+            )
+
+    return tuple(fast_jobs), tuple(full_jobs)
+
+
+def cmd_ci_gate(args: argparse.Namespace) -> int:
+    workflow_path = pathlib.Path(args.workflow)
+    fast_jobs, full_jobs = load_ci_gate_tiers(workflow_path)
     full = os.environ["FULL_TIER"]
     needs = json.loads(os.environ["NEEDS_JSON"])
+    if not isinstance(needs, dict):
+        raise SystemExit(f"GATE FAILURE: NEEDS_JSON must decode to a JSON object, got {type(needs).__name__}")
+
     errors: list[str] = []
-    for job in FAST_CI_JOBS:
-        res = needs.get(job, {}).get("result")
+    expected_jobs = set(fast_jobs) | set(full_jobs)
+    actual_jobs = set(needs.keys())
+    missing_needs = sorted(expected_jobs - actual_jobs)
+    extra_needs = sorted(actual_jobs - expected_jobs)
+    if missing_needs:
+        errors.append(f"NEEDS_JSON missing expected ci-gate jobs: {missing_needs}")
+    if extra_needs:
+        errors.append(f"NEEDS_JSON contained unexpected jobs not in ci-gate.needs: {extra_needs}")
+
+    def _job_result(job_name: str) -> object:
+        entry = needs.get(job_name)
+        return entry.get("result") if isinstance(entry, dict) else None
+
+    for job in fast_jobs:
+        res = _job_result(job)
         if res != "success":
             errors.append(f"fast job {job} result={res!r} (expected 'success')")
     if full == "true":
-        for job in FULL_CI_JOBS:
-            res = needs.get(job, {}).get("result")
+        for job in full_jobs:
+            res = _job_result(job)
             if res != "success":
                 errors.append(f"full job {job} result={res!r} (expected 'success')")
     elif full == "false":
-        for job in FULL_CI_JOBS:
-            res = needs.get(job, {}).get("result")
+        for job in full_jobs:
+            res = _job_result(job)
             if res != "skipped":
                 errors.append(
                     f"fast-tier run had unexpected full job {job} result={res!r} (expected 'skipped')"
@@ -260,7 +592,7 @@ def cmd_ci_gate(_args: argparse.Namespace) -> int:
         raise SystemExit(1)
 
     mode = "FULL QUALIFICATION" if full == "true" else "FAST TIER"
-    print(f"CI gate passed ({mode}).")
+    print(f"CI gate passed ({mode}; {len(fast_jobs)} fast, {len(full_jobs)} full jobs).")
     return 0
 
 
@@ -331,7 +663,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gate = sub.add_parser(
         "ci-gate",
-        help="Enforce fail-closed fast/full CI tier verdict from FULL_TIER and NEEDS_JSON env vars",
+        help="Enforce fail-closed fast/full CI tier verdict derived from .github/workflows/ci.yml",
+    )
+    p_gate.add_argument(
+        "--workflow",
+        default=str(DEFAULT_CI_WORKFLOW),
+        help="Path to CI workflow YAML (default: .github/workflows/ci.yml)",
     )
     p_gate.set_defaults(func=cmd_ci_gate)
 

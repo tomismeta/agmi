@@ -792,6 +792,279 @@ class TestLiveQualifyGates(unittest.TestCase):
                 3,
             )
 
+    def test_omp_unreported_model_counter_and_strict_smoke_handling(self):
+        omp_unreported = {
+            "observed_route": {
+                "provider": "opencode-go",
+                "model": None,
+                "winner_provider": None,
+                "winner_model": None,
+                "reasoning_effort": "high",
+                "sources": {
+                    "provider": "adapter_contract",
+                    "reasoning_effort": "adapter_contract",
+                },
+            }
+        }
+        self.assertIsNone(self.mod.route_key_for_select(omp_unreported, {"harness": "omp", "model": "qwen3-coder"}))
+        self.assertTrue(self.mod.is_omp_unreported_model(omp_unreported, {"harness": "omp", "model": "qwen3-coder"}))
+
+        # Reject non-OMP, forged/missing provider source, or partial winner/model fields.
+        self.assertFalse(self.mod.is_omp_unreported_model(omp_unreported, {"harness": "hermes"}))
+        self.assertFalse(
+            self.mod.is_omp_unreported_model(
+                {
+                    "observed_route": {
+                        "provider": "opencode-go",
+                        "model": None,
+                        "winner_provider": None,
+                        "winner_model": "qwen3-coder",
+                        "reasoning_effort": "high",
+                        "sources": {"provider": "adapter_contract", "winner_model": "native_envelope"},
+                    }
+                },
+                {"harness": "omp"},
+            )
+        )
+        self.assertFalse(
+            self.mod.is_omp_unreported_model(
+                {
+                    "observed_route": {
+                        "provider": "opencode-go",
+                        "model": "qwen3-coder",
+                        "winner_provider": None,
+                        "winner_model": None,
+                        "reasoning_effort": "high",
+                        "sources": {"provider": "adapter_contract", "model": "adapter_contract"},
+                    }
+                },
+                {"harness": "omp"},
+            )
+        )
+        self.assertFalse(
+            self.mod.is_omp_unreported_model(
+                {
+                    "observed_route": {
+                        "provider": "opencode-go",
+                        "model": None,
+                        "winner_provider": None,
+                        "winner_model": None,
+                        "sources": {"provider": "config_fallback"},
+                    }
+                },
+                {"harness": "omp"},
+            )
+        )
+
+        # Official statistical rate_gate remains strictly "fail" even when all 60 calls are omp_unreported_model.
+        unattr_omp = {"executed": 60, "invalid": 0, "unknown": 0, "omp_unreported_model": 60}
+        gate, req = self.mod.evaluate_route_telemetry({}, unattr_omp, 60)
+        self.assertEqual(req, 60)
+        self.assertEqual(gate, "fail")
+
+        # Qualification outcome rules:
+        # 1. With allow_smoke=True + daemon_gate="pass" + clean invalid/unknown/hard_failures + strictly omp_unreported_model -> smoke_only (exit 0)
+        self.assertEqual(
+            self.mod.classify_qualification_outcome([], "fail", "pass", 0, 0, unattr_omp, True),
+            ("smoke_only", 0),
+        )
+        # 2. Without allow_smoke -> still failed (exit 1)
+        self.assertEqual(
+            self.mod.classify_qualification_outcome([], "fail", "pass", 0, 0, unattr_omp, False),
+            ("failed", 1),
+        )
+        # 3. Any daemon failure/unassessed, hard failure, invalid/unknown, or non-omp_unreported unattributed call -> failed (exit 1)
+        self.assertEqual(
+            self.mod.classify_qualification_outcome([], "fail", "fail", 0, 0, unattr_omp, True),
+            ("failed", 1),
+        )
+        self.assertEqual(
+            self.mod.classify_qualification_outcome([], "fail", "unassessed", 0, 0, unattr_omp, True),
+            ("failed", 1),
+        )
+        self.assertEqual(
+            self.mod.classify_qualification_outcome(["err"], "fail", "pass", 0, 0, unattr_omp, True),
+            ("failed", 1),
+        )
+        self.assertEqual(
+            self.mod.classify_qualification_outcome([], "fail", "pass", 1, 0, unattr_omp, True),
+            ("failed", 1),
+        )
+        self.assertEqual(
+            self.mod.classify_qualification_outcome([], "fail", "pass", 0, 1, unattr_omp, True),
+            ("failed", 1),
+        )
+        # Unknown non-Select (generation) slot must also exclude the OMP smoke exception (R1-03).
+        self.assertEqual(
+            self.mod.classify_qualification_outcome(
+                [], "fail", "pass", 0, 0, unattr_omp, True, any_unknown_slot=True
+            ),
+            ("failed", 1),
+        )
+        mixed_unattr = {"executed": 3, "invalid": 0, "unknown": 0, "omp_unreported_model": 2}
+        self.assertEqual(
+            self.mod.classify_qualification_outcome([], "fail", "pass", 0, 0, mixed_unattr, True),
+            ("failed", 1),
+        )
+
+        # End-to-end live-qualify.py run verifying omp_unreported_model counter is emitted and rate_gate stays "fail".
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            log_file = root / "invocations.jsonl"
+            report1 = root / "sim-omp-unreported.json"
+            obs = omp_unreported["observed_route"]
+            cmp_payload = {
+                "official_grade": False,
+                "eligibility_assessed": True,
+                "historical_payload_status": "confirmed_submitted",
+                "presentation_order": "incumbent_first",
+                "requested_route": {"harness": "omp", "model": "qwen3-coder"},
+                "observed_route": obs,
+                "preferred": "simulated_winner",
+                "execution": "completed",
+                "decision": "promote_challenger",
+                "reason_code": "clearer_argument",
+                "grade_a": 2,
+                "grade_b": 3,
+                "preserves_rules_a": True,
+                "preserves_rules_b": True,
+                "rationale": "private",
+            }
+            report1.write_text(
+                json.dumps(
+                    {
+                        "operation_id": 1,
+                        "run_id": "sim-omp-unrep",
+                        "epoch": 100,
+                        "work_key": "100:abc",
+                        "start_from": "fresh",
+                        "historical_payload_status": "confirmed_submitted",
+                        "stop_reason": "plan_completed",
+                        "calls_used": 6,
+                        "planned_max_calls": 6,
+                        "approved_max_total_calls": 6,
+                        "execution_disposition": "completed",
+                        "submits_to_minepoa": False,
+                        "mutates_production_journal": False,
+                        "simulated_local_comparison": cmp_payload,
+                        "slots": [
+                            {"slot_id": 1, "stage": "pitch", "execution": "completed", "outcome": "captured"},
+                            {"slot_id": 2, "stage": "pitch", "execution": "completed", "outcome": "captured"},
+                            {
+                                "slot_id": 3,
+                                "stage": "select",
+                                "execution": "completed",
+                                "outcome": "captured",
+                                "decision": "promote_challenger",
+                                "reason_code": "clearer_argument",
+                                "presentation_order": "incumbent_first",
+                                "rubric_verdict": {"preserves_rules_a": True, "preserves_rules_b": True},
+                                "requested_route": {"harness": "omp", "model": "qwen3-coder"},
+                                "observed_route": obs,
+                            },
+                            {"slot_id": 4, "stage": "sharpen", "execution": "completed", "outcome": "captured"},
+                            {
+                                "slot_id": 5,
+                                "stage": "select",
+                                "execution": "completed",
+                                "outcome": "captured",
+                                "decision": "keep_incumbent",
+                                "reason_code": "incumbent_kept_tie",
+                                "presentation_order": "challenger_first",
+                                "rubric_verdict": {"preserves_rules_a": True, "preserves_rules_b": True},
+                                "requested_route": {"harness": "omp", "model": "qwen3-coder"},
+                                "observed_route": obs,
+                            },
+                        ],
+                    }
+                )
+            )
+            os.chmod(report1, 0o600)
+            stdout_cmp = {k: v for k, v in cmp_payload.items() if k != "rationale"}
+            fake = self.make_fake_qualify_binary(
+                root,
+                log_file,
+                report1,
+                {
+                    "schema": "agmi.cli.v1",
+                    "ok": True,
+                    "type": "simulate_answer",
+                    "data": {
+                        "confirmed": True,
+                        "operation_id": 1,
+                        "run_id": "sim-omp-unrep",
+                        "epoch": 100,
+                        "start_from": "fresh",
+                        "historical_payload_status": "confirmed_submitted",
+                        "stop_reason": "plan_completed",
+                        "calls_used": 6,
+                        "planned_max_calls": 6,
+                        "approved_max_total_calls": 6,
+                        "execution_disposition": "completed",
+                        "report_published": True,
+                        "report_path_verified": True,
+                        "report_durability_confirmed": True,
+                        "report_path": str(report1),
+                        "simulated_local_comparison": stdout_cmp,
+                        "stage_routes": {"select": {"harness": "omp", "model": "qwen3-coder"}},
+                    },
+                },
+                0,
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/live-qualify.py"),
+                    "--agmi",
+                    str(fake),
+                    "--operations",
+                    "1",
+                    "--max-total-calls",
+                    "6",
+                    "--unmanaged",
+                    "--confirm",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["hard_failures"], [])
+            self.assertEqual(payload["qualification_status"], "failed")
+            self.assertEqual(payload["select_telemetry"]["rate_gate"], "fail")
+            self.assertEqual(payload["select_telemetry"]["unattributed"]["executed"], 3)
+            self.assertEqual(payload["select_telemetry"]["unattributed"]["omp_unreported_model"], 3)
+
+            # Unmanaged --allow-smoke with 2 ops must halt after op 1 without spending calls on op 2 (R1-04).
+            log_file.write_text("")
+            proc2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/live-qualify.py"),
+                    "--agmi",
+                    str(fake),
+                    "--operations",
+                    "1",
+                    "2",
+                    "--max-total-calls",
+                    "12",
+                    "--unmanaged",
+                    "--allow-smoke",
+                    "--confirm",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc2.returncode, 1, proc2.stdout + proc2.stderr)
+            payload2 = json.loads(proc2.stdout)
+            self.assertEqual(payload2["qualification_status"], "failed")
+            self.assertEqual(len(payload2["runs"]), 1)
+            invocations = [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
+            confirm_invocations = [args for args in invocations if "--confirm" in args]
+            self.assertEqual(len(confirm_invocations), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,11 +3,12 @@
 
 use super::reconstruct::ReconstructedInputs;
 use super::{
-    SimulateAnswerBatchOptions, SimulateAnswerOptions, SimulateRunDisposition, StartFrom,
-    route_summary, sha256_hex,
+    SimulateAnswerBatchOptions, SimulateFailureStage, SimulateRunConfig, SimulateRunDisposition,
+    StartFrom, route_summary,
 };
 use crate::answerloop::{SlotDecision, SlotExecution, SlotOutcome, StopReason};
 use crate::config::Config;
+use crate::fs_util::sha256_hex;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -417,14 +418,35 @@ pub(super) struct ChildReportRef {
     pub(super) published_file: crate::fs_util::PublishedFile,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TelemetryStage {
+    Pitch,
+    Sharpen,
+    Select,
+    ComparisonSelect,
+}
+
+impl TelemetryStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pitch => "pitch",
+            Self::Sharpen => "sharpen",
+            Self::Select => "select",
+            Self::ComparisonSelect => "comparison_select",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SlotTelemetry {
     pub(super) slot_index: u32,
-    pub(super) stage: &'static str,
+    pub(super) stage: TelemetryStage,
     pub(super) execution: SlotExecution,
     pub(super) outcome: SlotOutcome,
     pub(super) decision: Option<SlotDecision>,
     pub(super) reason_code: Option<String>,
+    pub(super) elapsed_seconds: Option<u64>,
+    pub(super) effective_deadline_seconds: Option<u64>,
 }
 
 impl SlotTelemetry {
@@ -436,14 +458,21 @@ impl SlotTelemetry {
 
     fn to_json(&self, timeout_seconds: u64) -> Value {
         let reason = self.reason_code.as_deref().filter(|s| !s.is_empty());
-        json!({
+        let mut out = json!({
             "slot_index": self.slot_index,
-            "stage": self.stage,
+            "stage": self.stage.as_str(),
             "execution": self.execution.as_str(),
             "outcome": self.outcome.as_str(),
             "reason_code": reason,
             "timeout_seconds": timeout_seconds,
-        })
+        });
+        if let Some(elapsed) = self.elapsed_seconds {
+            out["elapsed_seconds"] = json!(elapsed);
+        }
+        if let Some(effective) = self.effective_deadline_seconds {
+            out["effective_deadline_seconds"] = json!(effective);
+        }
+        out
     }
 }
 
@@ -476,35 +505,39 @@ pub(super) fn extract_failed_slot(
     );
     let triggering = match disposition {
         SimulateRunDisposition::ExecutionRefused { failure_stage } => match failure_stage {
-            "comparison_prelaunch_refused"
-            | "comparison_execution_unknown"
-            | "comparison_artifact_invalid" => comparison_slot,
-            "select_prelaunch_refused" | "select_artifact_invalid" => live_slots
+            SimulateFailureStage::ComparisonPrelaunchRefused
+            | SimulateFailureStage::ComparisonExecutionUnknown
+            | SimulateFailureStage::ComparisonArtifactInvalid => comparison_slot,
+            SimulateFailureStage::SelectPrelaunchRefused
+            | SimulateFailureStage::SelectArtifactInvalid => live_slots
                 .iter()
                 .rev()
-                .find(|s| s.stage == "select" && s.is_failed()),
-            "sharpen_artifact_invalid" => live_slots
+                .find(|s| s.stage == TelemetryStage::Select && s.is_failed()),
+            SimulateFailureStage::SharpenArtifactInvalid => live_slots
                 .iter()
                 .rev()
-                .find(|s| s.stage == "sharpen" && s.is_failed()),
-            "native_prelaunch_refused" => live_slots
+                .find(|s| s.stage == TelemetryStage::Sharpen && s.is_failed()),
+            SimulateFailureStage::NativePrelaunchRefused => live_slots
                 .iter()
                 .rev()
                 .find(|s| s.execution == SlotExecution::NotStarted),
-            "native_execution_unknown" => live_slots
+            SimulateFailureStage::NativeExecutionUnknown => live_slots
                 .iter()
                 .rev()
                 .find(|s| s.execution == SlotExecution::Unknown),
-            "no_valid_candidate"
-            | "native_execution_aborted"
-            | "run_deadline_reached_before_comparison" => {
+            SimulateFailureStage::NoValidCandidate
+            | SimulateFailureStage::NativeExecutionAborted
+            | SimulateFailureStage::RunDeadlineReachedBeforeComparison => {
                 live_slots.iter().rev().find(|s| s.is_failed())
             }
-            "report_durability_unconfirmed" if prelaunch_stopped => live_slots
+            SimulateFailureStage::ReportDurabilityUnconfirmed if prelaunch_stopped => live_slots
                 .iter()
                 .rev()
                 .find(|s| s.execution == SlotExecution::NotStarted),
-            _ => None,
+            SimulateFailureStage::InsufficientBudgetForSharpen
+            | SimulateFailureStage::RunDeadlineReachedBeforeLiveExecution
+            | SimulateFailureStage::NoLiveExecutionAttempted
+            | SimulateFailureStage::ReportDurabilityUnconfirmed => None,
         },
         SimulateRunDisposition::Completed if prelaunch_stopped => live_slots
             .iter()
@@ -513,6 +546,63 @@ pub(super) fn extract_failed_slot(
         SimulateRunDisposition::Completed => None,
     };
     triggering.map_or(Value::Null, |slot| slot.to_json(slot_timeout_seconds))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComparisonVerdict {
+    Win,
+    Loss,
+    Tie,
+    Undecided,
+}
+
+impl ComparisonVerdict {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Win => "win",
+            Self::Loss => "loss",
+            Self::Tie => "tie",
+            Self::Undecided => "undecided",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ComparisonClassification<'a> {
+    pub(super) preferred: Option<&'a str>,
+    pub(super) basis: Option<&'a str>,
+    pub(super) eligibility_assessed: Option<bool>,
+    pub(super) verdict: ComparisonVerdict,
+    pub(super) assessed_tie: bool,
+    pub(super) identical_unassessed: bool,
+}
+
+pub(super) fn classify_comparison(comparison: &Value) -> ComparisonClassification<'_> {
+    let preferred = comparison.get("preferred").and_then(Value::as_str);
+    let basis = comparison.get("basis").and_then(Value::as_str);
+    let eligibility_assessed = comparison
+        .get("eligibility_assessed")
+        .and_then(Value::as_bool);
+    let verdict = match preferred {
+        Some("simulated_winner") => ComparisonVerdict::Win,
+        Some("historical_submitted" | "historical_possibly_sent" | "historical_prepared") => {
+            ComparisonVerdict::Loss
+        }
+        Some("tie") => ComparisonVerdict::Tie,
+        _ => ComparisonVerdict::Undecided,
+    };
+    let identical_unassessed = verdict == ComparisonVerdict::Tie
+        && eligibility_assessed == Some(false)
+        && basis == Some("identical_to_historical_baseline");
+    let assessed_tie = verdict == ComparisonVerdict::Tie && eligibility_assessed == Some(true);
+    ComparisonClassification {
+        preferred,
+        basis,
+        eligibility_assessed,
+        verdict,
+        assessed_tie,
+        identical_unassessed,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -547,7 +637,7 @@ impl NaturalnessSummary {
 
 pub(super) fn build_single_preview_bundle(
     inputs: &ReconstructedInputs,
-    opts: &SimulateAnswerOptions,
+    run_cfg: SimulateRunConfig<'_>,
     comparison_planned: bool,
     planned_total_calls: u64,
 ) -> (Value, Option<Value>, Value) {
@@ -572,38 +662,38 @@ pub(super) fn build_single_preview_bundle(
         "loop_max_calls": inputs.max_calls,
         "comparison_select_planned": comparison_planned,
         "planned_total_calls": planned_total_calls,
-        "approved_max_total_calls": opts.max_total_calls,
+        "approved_max_total_calls": run_cfg.max_total_calls,
         "slot_timeout_seconds": inputs.slot_timeout_seconds,
         "run_timeout_seconds": inputs.run_timeout_seconds,
         "work_attempt_cap": inputs.work_attempt_cap,
         "configured_max_calls_per_run": inputs.configured_max_calls_per_run,
     });
     let preview = json!({
-        "mode": if opts.confirm { "confirmed" } else { "dry_run" },
-        "confirmed": opts.confirm,
-        "dry_run": !opts.confirm,
+        "mode": if run_cfg.confirm { "confirmed" } else { "dry_run" },
+        "confirmed": run_cfg.confirm,
+        "dry_run": !run_cfg.confirm,
         "private": true,
         "submits_to_minepoa": false,
         "mutates_production_journal": false,
         "operation_id": inputs.operation_id,
         "work_key": inputs.work_key,
         "epoch": inputs.epoch,
-        "start_from": opts.start_from.as_str(),
+        "start_from": run_cfg.start_from.as_str(),
         "historical_was_answerloop": inputs.historical_was_answerloop,
         "historical_submitted_present": inputs.submitted_answer.is_some(),
         "historical_payload_status": inputs.payload_status.as_str(),
-        "pitch_count": if opts.start_from == StartFrom::Submitted { 0 } else { inputs.pitch_count },
+        "pitch_count": if run_cfg.start_from == StartFrom::Submitted { 0 } else { inputs.pitch_count },
         "max_sharpen_rounds": inputs.max_sharpen_rounds,
         "loop_max_calls": inputs.max_calls,
         "planned_max_calls": planned_total_calls,
-        "approved_max_total_calls": opts.max_total_calls,
+        "approved_max_total_calls": run_cfg.max_total_calls,
         "comparison_select_planned": comparison_planned,
         "effective_limits": effective_limits,
         "budget_clamped": budget_clamped,
         "budget_override": inputs.budget_override,
         "source_provenance": inputs.provenance,
         "stage_routes": {
-            "pitch": if opts.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&inputs.pitch_model) },
+            "pitch": if run_cfg.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&inputs.pitch_model) },
             "sharpen": route_summary(&inputs.sharpen_model),
             "select": route_summary(&inputs.select_model),
         }
@@ -613,7 +703,7 @@ pub(super) fn build_single_preview_bundle(
 
 pub(super) struct SingleReportParams<'a> {
     pub(super) config: &'a Config,
-    pub(super) opts: &'a SimulateAnswerOptions,
+    pub(super) run_cfg: SimulateRunConfig<'a>,
     pub(super) inputs: &'a ReconstructedInputs,
     pub(super) run_id: &'a str,
     pub(super) effective_limits: Value,
@@ -647,11 +737,11 @@ pub(super) fn publish_single_report(
     let (mut disposition_label, mut failure_stage_opt) = match disposition {
         SimulateRunDisposition::Completed => ("completed", None),
         SimulateRunDisposition::ExecutionRefused { failure_stage } => {
-            ("execution_refused", Some(failure_stage))
+            ("execution_refused", Some(failure_stage.as_str()))
         }
     };
-    let report_path = if let Some(path) = &params.opts.output {
-        path.clone()
+    let report_path = if let Some(path) = params.run_cfg.output {
+        path.to_path_buf()
     } else {
         params
             .config
@@ -674,29 +764,16 @@ pub(super) fn publish_single_report(
             &params.inputs.history,
         )
     });
-    let cmp_preferred = params
-        .simulated_local_comparison
-        .get("preferred")
-        .and_then(Value::as_str);
-    let cmp_basis = params
-        .simulated_local_comparison
-        .get("basis")
-        .and_then(Value::as_str);
-    let cmp_eligibility_assessed = params
-        .simulated_local_comparison
-        .get("eligibility_assessed")
-        .and_then(Value::as_bool);
-    let identical_unassessed = cmp_preferred == Some("tie")
-        && cmp_eligibility_assessed == Some(false)
-        && cmp_basis == Some("identical_to_historical_baseline");
-    let assessed_tie = cmp_preferred == Some("tie") && cmp_eligibility_assessed == Some(true);
+    let cmp = classify_comparison(&params.simulated_local_comparison);
+    let identical_unassessed = cmp.identical_unassessed;
+    let assessed_tie = cmp.assessed_tie;
     let report = json!({
         "private": true,
         "run_id": params.run_id,
         "operation_id": params.inputs.operation_id,
         "work_key": params.inputs.work_key,
         "epoch": params.inputs.epoch,
-        "start_from": params.opts.start_from.as_str(),
+        "start_from": params.run_cfg.start_from.as_str(),
         "submits_to_minepoa": false,
         "mutates_production_journal": false,
         "historical_payload_status": params.inputs.payload_status.as_str(),
@@ -710,7 +787,7 @@ pub(super) fn publish_single_report(
         "identical_unassessed": identical_unassessed,
         "stop_reason": params.stop_reason.as_str(),
         "planned_max_calls": params.planned_total_calls,
-        "approved_max_total_calls": params.opts.max_total_calls,
+        "approved_max_total_calls": params.run_cfg.max_total_calls,
         "calls_used": params.calls_used,
         "duration_seconds": params.duration_seconds,
         "winner_slot_id": params.winner_slot_id,
@@ -772,10 +849,10 @@ pub(super) fn publish_single_report(
     };
     if !report_durability_confirmed && matches!(disposition, SimulateRunDisposition::Completed) {
         disposition = SimulateRunDisposition::ExecutionRefused {
-            failure_stage: "report_durability_unconfirmed",
+            failure_stage: SimulateFailureStage::ReportDurabilityUnconfirmed,
         };
         disposition_label = "execution_refused";
-        failure_stage_opt = Some("report_durability_unconfirmed");
+        failure_stage_opt = Some(SimulateFailureStage::ReportDurabilityUnconfirmed.as_str());
     }
     #[cfg(unix)]
     let report_path_verified = published_path_matches_file(
@@ -834,7 +911,7 @@ pub(super) fn publish_single_report(
         "published_filename": report_name_str,
         "operation_id": params.inputs.operation_id,
         "epoch": params.inputs.epoch,
-        "start_from": params.opts.start_from.as_str(),
+        "start_from": params.run_cfg.start_from.as_str(),
         "historical_payload_status": params.inputs.payload_status.as_str(),
         "budget_clamped": params.budget_clamped,
         "source_provenance": params.inputs.provenance,
@@ -845,14 +922,14 @@ pub(super) fn publish_single_report(
         "identical_unassessed": identical_unassessed,
         "stop_reason": params.stop_reason.as_str(),
         "planned_max_calls": params.planned_total_calls,
-        "approved_max_total_calls": params.opts.max_total_calls,
+        "approved_max_total_calls": params.run_cfg.max_total_calls,
         "calls_used": params.calls_used,
         "duration_seconds": params.duration_seconds,
         "winner_slot_id": params.winner_slot_id,
         "winner_digest": params.winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
         "winner_naturalness": winner_naturalness,
         "stage_routes": {
-            "pitch": if params.opts.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&params.inputs.pitch_model) },
+            "pitch": if params.run_cfg.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&params.inputs.pitch_model) },
             "sharpen": route_summary(&params.inputs.sharpen_model),
             "select": route_summary(&params.inputs.select_model),
         },

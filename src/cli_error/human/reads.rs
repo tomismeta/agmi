@@ -4,6 +4,14 @@ use crate::cli_error::views::{self, ReadRowView, ReadsView};
 use serde_json::Value;
 use std::fmt::Write as _;
 
+fn format_confirming_404_label(streak: u8, required: u8) -> String {
+    if streak == 0 {
+        format!("re-confirming 404 {streak}/{required} after restart")
+    } else {
+        format!("confirming 404 {streak}/{required}")
+    }
+}
+
 pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
     let purpose = row.purpose.as_deref().unwrap_or("unknown");
     let op_part = if let Some(id) = row.operation_id {
@@ -39,19 +47,25 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
     } else if row.is_settlement_closed() {
         let _ = write!(out, " · {}", ui.dim("settlement window closed"));
     } else if let Some(next_at) = row.polling_next_at() {
-        let decay = if cadence == Some("historical_missing_binding") {
+        let note = if cadence == Some("historical_missing_binding") {
             row.decay_cadence_seconds.filter(|&c| c > 0).map_or_else(
                 || " (decay-eligible)".to_owned(),
                 |c| format!(" (decay-eligible {})", Ui::format_duration(c)),
             )
+        } else if let Some((streak, required)) = row.reconfirming_404() {
+            format!(" ({})", format_confirming_404_label(streak, required))
         } else {
             String::new()
         };
         if next_at > ui.now_unix {
-            let _ = write!(out, " · next {}{decay}", ui.format_ts(next_at));
+            let _ = write!(out, " · next {}{note}", ui.format_ts(next_at));
         } else if next_at > 0 {
-            let _ = write!(out, " · due now{decay}");
+            let _ = write!(out, " · due now{note}");
+        } else if let Some((streak, required)) = row.reconfirming_404() {
+            let _ = write!(out, " · {}", format_confirming_404_label(streak, required));
         }
+    } else if let Some((streak, required)) = row.reconfirming_404() {
+        let _ = write!(out, " · {}", format_confirming_404_label(streak, required));
     }
     if let Some(last_ok) = row.last_success_at {
         let _ = write!(out, " · last_ok {}", ui.format_relative(last_ok));
@@ -119,6 +133,20 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
                 && r.cadence_reason.as_deref() == Some("historical_missing_binding")
         })
         .count();
+    let reconfirming_restart_404 = bg
+        .iter()
+        .filter(|r| {
+            r.cadence_reason.as_deref() != Some("historical_missing_binding")
+                && matches!(r.reconfirming_404(), Some((0, _)))
+        })
+        .count();
+    let confirming_404 = bg
+        .iter()
+        .filter(|r| {
+            r.cadence_reason.as_deref() != Some("historical_missing_binding")
+                && matches!(r.reconfirming_404(), Some((s, _)) if s > 0)
+        })
+        .count();
     let effective_ts = |r: &&ReadRowView| -> Option<i64> { r.polling_next_at() };
     let any_due_now = bg
         .iter()
@@ -150,6 +178,15 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
     }
     if decayed > 0 {
         let _ = write!(out, " · {decayed} decay-eligible");
+    }
+    if reconfirming_restart_404 > 0 {
+        let _ = write!(
+            out,
+            " · {reconfirming_restart_404} re-confirming 404 after restart"
+        );
+    }
+    if confirming_404 > 0 {
+        let _ = write!(out, " · {confirming_404} confirming 404");
     }
     if let Some((f, op)) = worst(false) {
         let _ = write!(out, " · max_failures={f} on op #{op}");

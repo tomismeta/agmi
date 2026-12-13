@@ -132,16 +132,29 @@ pub(super) fn render_doctor_repairs(out: &mut String, view: &DoctorView, ui: &Ui
         let _ = writeln!(out, "{} not requested (0 eligible).", ui.bold("Repairs:"));
         return;
     }
-    let _ = writeln!(
-        out,
-        "{} requested={}; eligible={}, ineligible={}, applied={}, skipped={}",
-        ui.bold("Repairs:"),
-        fmt_opt_bool(view.repair_requested),
-        opt_u64(counts.eligible, "unknown"),
-        opt_u64(counts.ineligible, "unknown"),
-        opt_u64(counts.applied, "unknown"),
-        opt_u64(counts.skipped, "unknown")
-    );
+    if view.repair_requested == Some(false)
+        && counts.eligible == Some(0)
+        && counts.applied == Some(0)
+        && counts.skipped == Some(0)
+        && let Some(ineligible) = counts.ineligible.filter(|&n| n > 0)
+    {
+        let _ = writeln!(
+            out,
+            "{} not requested (eligible=0, outside_repair_scope={ineligible})",
+            ui.bold("Repairs:")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{} requested={}; eligible={}, ineligible={}, applied={}, skipped={}",
+            ui.bold("Repairs:"),
+            fmt_opt_bool(view.repair_requested),
+            opt_u64(counts.eligible, "unknown"),
+            opt_u64(counts.ineligible, "unknown"),
+            opt_u64(counts.applied, "unknown"),
+            opt_u64(counts.skipped, "unknown")
+        );
+    }
     if let Some(failure) = repairs.failure.as_ref().filter(|v| !v.is_null()) {
         let _ = writeln!(out, "Repair failure: {}", fmt_json(failure));
     }

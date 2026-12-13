@@ -1,7 +1,9 @@
 //! Read-only SQLite historical epoch, challenge, prior-history, guidance, and baseline
 //! reconstruction plus upfront task validation for `agmi simulate answer`.
 
-use super::{SimulateAnswerBatchOptions, SimulateAnswerOptions, StartFrom};
+#[cfg(test)]
+use super::SimulateAnswerOptions;
+use super::{SimulateAnswerBatchOptions, SimulateRunConfig, StartFrom};
 use crate::answerloop::{
     BUNDLED_RUBRIC, BUNDLED_SELECT_GUIDANCE, BUNDLED_SHARPEN_GUIDANCE, layer_stage_guidance,
 };
@@ -172,18 +174,25 @@ pub(super) fn reconstruct_inputs(
     config: &Config,
     opts: &SimulateAnswerOptions,
 ) -> Result<ReconstructedInputs> {
-    reconstruct_inputs_pinned(config_path, config, opts, None)
+    reconstruct_inputs_pinned(
+        config_path,
+        config,
+        opts.operation_id,
+        opts.run_config(),
+        None,
+    )
 }
 
 pub(super) fn reconstruct_inputs_pinned(
     config_path: &Path,
     config: &Config,
-    opts: &SimulateAnswerOptions,
+    operation_id: i64,
+    run_cfg: SimulateRunConfig<'_>,
     pin: Option<&BatchSelectionPin>,
 ) -> Result<ReconstructedInputs> {
-    if opts.start_from == StartFrom::Submitted {
+    if run_cfg.start_from == StartFrom::Submitted {
         ensure!(
-            opts.pitch_count.is_none() && opts.pitch_model.is_none(),
+            run_cfg.pitch_count.is_none() && run_cfg.pitch_model.is_none(),
             "--start-from submitted cannot specify --pitch-count or --pitch-model"
         );
     }
@@ -196,7 +205,7 @@ pub(super) fn reconstruct_inputs_pinned(
         );
     }
     let op = store
-        .operation(opts.operation_id)?
+        .operation(operation_id)?
         .context("historical operation not found")?;
     ensure!(
         op.kind == LaneId::Answer,
@@ -210,8 +219,7 @@ pub(super) fn reconstruct_inputs_pinned(
     if let Some(pin) = pin {
         ensure!(
             epoch == pin.epoch,
-            "operation #{} epoch ({epoch}) changed since batch selection (expected {})",
-            opts.operation_id,
+            "operation #{operation_id} epoch ({epoch}) changed since batch selection (expected {})",
             pin.epoch
         );
     }
@@ -266,7 +274,7 @@ pub(super) fn reconstruct_inputs_pinned(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
     let payload_status = classify_historical_answer_payload(&op, submitted_answer.is_some());
-    if opts.start_from == StartFrom::Submitted {
+    if run_cfg.start_from == StartFrom::Submitted {
         ensure!(
             submitted_answer.is_some()
                 && payload_status == HistoricalPayloadStatus::ConfirmedSubmitted,
@@ -275,8 +283,8 @@ pub(super) fn reconstruct_inputs_pinned(
         );
     }
 
-    let origin_operation_id = store.payload_origin_operation_id(opts.operation_id)?;
-    let origin_op = if origin_operation_id == opts.operation_id {
+    let origin_operation_id = store.payload_origin_operation_id(operation_id)?;
+    let origin_op = if origin_operation_id == operation_id {
         op.clone()
     } else {
         store
@@ -312,7 +320,7 @@ pub(super) fn reconstruct_inputs_pinned(
                 preloaded.and_then(|g| g.user_guidance.as_ref())
             {
                 (text.clone(), "cli_override")
-            } else if let Some(path) = &opts.user_guidance_file {
+            } else if let Some(path) = run_cfg.user_guidance_file {
                 (
                     read_cli_guidance_file(config_path, config, path, false, MAX_GUIDANCE_BYTES)?,
                     "cli_override",
@@ -323,7 +331,7 @@ pub(super) fn reconstruct_inputs_pinned(
             let (rubric, rubric_src) = if let Some(text) = preloaded.and_then(|g| g.rubric.as_ref())
             {
                 (text.clone(), "cli_override")
-            } else if let Some(path) = &opts.rubric_file {
+            } else if let Some(path) = run_cfg.rubric_file {
                 (
                     read_cli_guidance_file(
                         config_path,
@@ -340,7 +348,7 @@ pub(super) fn reconstruct_inputs_pinned(
             let (sharpen, sharpen_src) =
                 if let Some(text) = preloaded.and_then(|g| g.sharpen_guidance.as_ref()) {
                     (text.clone(), "cli_override")
-                } else if let Some(path) = &opts.sharpen_guidance_file {
+                } else if let Some(path) = run_cfg.sharpen_guidance_file {
                     let user = read_cli_guidance_file(
                         config_path,
                         config,
@@ -358,7 +366,7 @@ pub(super) fn reconstruct_inputs_pinned(
             let (select, select_src) =
                 if let Some(text) = preloaded.and_then(|g| g.select_guidance.as_ref()) {
                     (text.clone(), "cli_override")
-                } else if let Some(path) = &opts.select_guidance_file {
+                } else if let Some(path) = run_cfg.select_guidance_file {
                     let user = read_cli_guidance_file(
                         config_path,
                         config,
@@ -407,7 +415,7 @@ pub(super) fn reconstruct_inputs_pinned(
                 preloaded.and_then(|g| g.user_guidance.as_ref())
             {
                 (text.clone(), "cli_override")
-            } else if let Some(path) = &opts.user_guidance_file {
+            } else if let Some(path) = run_cfg.user_guidance_file {
                 (
                     read_cli_guidance_file(config_path, config, path, false, MAX_GUIDANCE_BYTES)?,
                     "cli_override",
@@ -426,7 +434,7 @@ pub(super) fn reconstruct_inputs_pinned(
             let (rubric, rubric_src) = if let Some(text) = preloaded.and_then(|g| g.rubric.as_ref())
             {
                 (text.clone(), "cli_override")
-            } else if let Some(path) = &opts.rubric_file {
+            } else if let Some(path) = run_cfg.rubric_file {
                 (
                     read_cli_guidance_file(
                         config_path,
@@ -462,7 +470,7 @@ pub(super) fn reconstruct_inputs_pinned(
             let (sharpen, sharpen_src) =
                 if let Some(text) = preloaded.and_then(|g| g.sharpen_guidance.as_ref()) {
                     (text.clone(), "cli_override")
-                } else if let Some(path) = &opts.sharpen_guidance_file {
+                } else if let Some(path) = run_cfg.sharpen_guidance_file {
                     let user = read_cli_guidance_file(
                         config_path,
                         config,
@@ -508,7 +516,7 @@ pub(super) fn reconstruct_inputs_pinned(
             let (select, select_src) =
                 if let Some(text) = preloaded.and_then(|g| g.select_guidance.as_ref()) {
                     (text.clone(), "cli_override")
-                } else if let Some(path) = &opts.select_guidance_file {
+                } else if let Some(path) = run_cfg.select_guidance_file {
                     let user = read_cli_guidance_file(
                         config_path,
                         config,
@@ -573,12 +581,12 @@ pub(super) fn reconstruct_inputs_pinned(
         .filter(|al| al.pitch_count > 1 || al.max_sharpen_rounds > 0)
         .map_or(1, |al| al.max_sharpen_rounds);
 
-    let pitch_count = if opts.start_from == StartFrom::Submitted {
+    let pitch_count = if run_cfg.start_from == StartFrom::Submitted {
         1
     } else {
-        opts.pitch_count.unwrap_or(default_pitches)
+        run_cfg.pitch_count.unwrap_or(default_pitches)
     };
-    let max_sharpen_rounds = opts.max_sharpen_rounds.unwrap_or(default_sharpens);
+    let max_sharpen_rounds = run_cfg.max_sharpen_rounds.unwrap_or(default_sharpens);
     ensure!(
         (1..=8).contains(&pitch_count),
         "pitch_count must be between 1 and 8"
@@ -587,14 +595,14 @@ pub(super) fn reconstruct_inputs_pinned(
         max_sharpen_rounds <= 6,
         "max_sharpen_rounds must be between 0 and 6"
     );
-    if opts.start_from == StartFrom::Submitted {
+    if run_cfg.start_from == StartFrom::Submitted {
         ensure!(
             max_sharpen_rounds >= 1,
             "--start-from submitted requires max_sharpen_rounds >= 1"
         );
     }
 
-    let derived_calls = if opts.start_from == StartFrom::Submitted {
+    let derived_calls = if run_cfg.start_from == StartFrom::Submitted {
         max_sharpen_rounds.saturating_mul(2).clamp(2, 32)
     } else {
         pitch_count
@@ -603,7 +611,7 @@ pub(super) fn reconstruct_inputs_pinned(
             .saturating_add(max_sharpen_rounds.saturating_mul(2))
             .clamp(1, 32)
     };
-    let cli_count_override = opts.pitch_count.is_some() || opts.max_sharpen_rounds.is_some();
+    let cli_count_override = run_cfg.pitch_count.is_some() || run_cfg.max_sharpen_rounds.is_some();
     let configured_cap = configured_al.and_then(|al| al.max_calls_per_run);
     let work_attempt_cap = config
         .capabilities
@@ -662,13 +670,13 @@ pub(super) fn reconstruct_inputs_pinned(
             |m| m.to_model_config(base_answer_model),
         );
 
-    let pitch_override = if opts.start_from == StartFrom::Submitted {
+    let pitch_override = if run_cfg.start_from == StartFrom::Submitted {
         None
     } else {
-        opts.pitch_model.as_deref().or(opts.model.as_deref())
+        run_cfg.pitch_model.or(run_cfg.model)
     };
-    let sharpen_override = opts.sharpen_model.as_deref().or(opts.model.as_deref());
-    let select_override = opts.select_model.as_deref().or(opts.model.as_deref());
+    let sharpen_override = run_cfg.sharpen_model.or(run_cfg.model);
+    let select_override = run_cfg.select_model.or(run_cfg.model);
 
     let pitch_model = resolve_override_model(&base_pitch, pitch_override)?;
     let sharpen_model = resolve_override_model(&base_sharpen, sharpen_override)?;
@@ -809,21 +817,19 @@ pub(super) fn select_batch_epochs(
     let database_id = store.database_identity()?.0;
     let mut matched: Vec<(u64, i64)> = Vec::new();
     let mut skipped_epochs: Vec<u64> = Vec::new();
-    let resolved_user_override = opts
+    let run_cfg = opts.run_config();
+    let resolved_user_override = run_cfg
         .user_guidance_file
-        .as_deref()
         .map(|p| read_cli_guidance_file(config_path, config, p, false, MAX_GUIDANCE_BYTES))
         .transpose()?;
-    let resolved_rubric_override = opts
+    let resolved_rubric_override = run_cfg
         .rubric_file
-        .as_deref()
         .map(|p| {
             read_cli_guidance_file(config_path, config, p, true, MAX_ANSWERLOOP_GUIDANCE_BYTES)
         })
         .transpose()?;
-    let resolved_sharpen_override = opts
+    let resolved_sharpen_override = run_cfg
         .sharpen_guidance_file
-        .as_deref()
         .map(|p| {
             let user = read_cli_guidance_file(
                 config_path,
@@ -835,9 +841,8 @@ pub(super) fn select_batch_epochs(
             Ok::<_, anyhow::Error>(layer_stage_guidance(BUNDLED_SHARPEN_GUIDANCE, &user))
         })
         .transpose()?;
-    let resolved_select_override = opts
+    let resolved_select_override = run_cfg
         .select_guidance_file
-        .as_deref()
         .map(|p| {
             let user = read_cli_guidance_file(
                 config_path,
@@ -924,7 +929,7 @@ pub(super) fn select_batch_epochs(
         default_rubric_unavailable,
         default_sharpen_guidance: default_sharpen.as_deref(),
         default_sharpen_unavailable,
-        require_submitted: opts.start_from == StartFrom::Submitted,
+        require_submitted: run_cfg.start_from == StartFrom::Submitted,
     };
     for epoch in opts.start_epoch..=opts.end_epoch {
         if let Some(op_id) =

@@ -82,14 +82,24 @@ pub(super) fn token_lane(argv: &Value) -> Option<&str> {
         .then_some(lane)
 }
 
-fn recognized_epoch_subcommand(args: &[std::ffi::OsString]) -> bool {
+fn recognized_help_subcommand_path(
+    args: &[std::ffi::OsString],
+    root: &clap::Command,
+) -> Vec<String> {
+    // Keep top-level `--help` for `init` and `identity` so existing parser
+    // contracts remain unchanged while other recognized commands (such as
+    // `lane show`, `guidance show`, `epoch`, `recover inspect`) route to their
+    // specific subcommand `--help` using only static clap command names.
+    const ROOT_HELP_TOP_LEVEL: [&str; 2] = ["init", "identity"];
+    let mut current = root;
+    let mut path = Vec::new();
     let mut skip_next = false;
     for arg in args.iter().skip(1) {
         if skip_next {
             skip_next = false;
             continue;
         }
-        let Some(text) = arg.to_str() else { continue };
+        let Some(text) = arg.to_str() else { break };
         if text == "--" {
             break;
         }
@@ -97,11 +107,25 @@ fn recognized_epoch_subcommand(args: &[std::ffi::OsString]) -> bool {
             skip_next = true;
             continue;
         }
-        if !text.starts_with('-') {
-            return text == "epoch";
+        if text == "--json" || text.starts_with("--config=") {
+            continue;
         }
+        if text.starts_with('-') {
+            break;
+        }
+        if path.is_empty() && ROOT_HELP_TOP_LEVEL.contains(&text) {
+            break;
+        }
+        let Some(sub) = current
+            .get_subcommands()
+            .find(|candidate| candidate.get_name() == text)
+        else {
+            break;
+        };
+        path.push(sub.get_name().to_owned());
+        current = sub;
     }
-    false
+    path
 }
 
 pub(crate) fn parser(
@@ -121,8 +145,9 @@ pub(crate) fn parser(
             collect_fields(child, names);
         }
     }
+    let root = super::Cli::command();
     let mut known = Vec::new();
-    collect_fields(&super::Cli::command(), &mut known);
+    collect_fields(&root, &mut known);
     known.sort();
     known.dedup();
     let supplied = match error.get(ContextKind::InvalidArg) {
@@ -146,11 +171,10 @@ pub(crate) fn parser(
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => "invalid_field_value",
         _ => "invalid_arguments",
     };
-    let help = if recognized_epoch_subcommand(args) {
-        action(config, &["epoch", "--help"], false)
-    } else {
-        action(config, &["--help"], false)
-    };
+    let mut help_path = recognized_help_subcommand_path(args, &root);
+    help_path.push("--help".to_owned());
+    let help_refs: Vec<&str> = help_path.iter().map(String::as_str).collect();
+    let help = action(config, &help_refs, false);
     json!({
         "code": "invalid_arguments",
         "message": "Invalid command arguments.",
@@ -559,6 +583,7 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                 "pending_outcome_uncertain" | "dispatch_outcome_uncertain" | "pending_work_overdue"
                 | "model_work_overdue" | "model_execution_unresolved" | "participation_risk_admitted"
                 | "admission_blocked" => (&["operations", "list"], false),
+                "unbound_outcome_requires_evidence" => (&["recover", "triage"], false),
                 "challenge_unobserved" | "challenge_observation_stale" | "current_epoch_unanswered"
                 | "answer_evidence_unavailable" | "work_evidence_unavailable" | "hosted_identity_unverified"
                 | "hosted_identity_unobserved" | "hosted_identity_unavailable"
@@ -711,6 +736,17 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
             .is_some_and(|r| !r.is_empty())
     {
         actions.push(action(config, &["doctor", "--repair"], true));
+    }
+    if !gated
+        && (data["intervention"]["reason"] == "unbound_outcome_requires_evidence"
+            || agmi::capability::LaneId::NAMES.into_iter().any(|lane| {
+                data["work"][lane]["intervention"]["reason"] == "unbound_outcome_requires_evidence"
+            }))
+    {
+        let triage = action(config, &["recover", "triage"], false);
+        if !actions.contains(&triage) {
+            actions.push(triage);
+        }
     }
     if ["eligible", "ineligible", "applied", "skipped"]
         .iter()

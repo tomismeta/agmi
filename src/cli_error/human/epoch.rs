@@ -212,7 +212,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                                 } else if let Some(w) = o.winner_model.as_deref() {
                                     format!("winner:{w}")
                                 } else if let Some(p) = o.provider.as_deref() {
-                                    format!("{p}(model=null)")
+                                    format!("{p}(model=unreported)")
                                 } else {
                                     "unreported".to_owned()
                                 }

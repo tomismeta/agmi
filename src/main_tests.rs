@@ -1390,4 +1390,22 @@ fn status_watch_verbose_redacts_control_tokens_and_mutation_argv() {
         frame.contains("<redacted; inspect via agmi lane show>"),
         "status --watch --verbose must emit standard redaction marker:\n{frame}"
     );
+    assert!(
+        frame.contains("--- verbose diagnostics (json) ---\n"),
+        "status --watch --verbose must delimit its raw JSON tail:\n{frame}"
+    );
+}
+
+#[test]
+fn explicit_action_config_omits_default_path_and_preserves_explicit_config() {
+    let implicit = Cli::try_parse_from(["agmi", "doctor"]).unwrap();
+    assert!(
+        explicit_action_config(&implicit).is_none(),
+        "default auto-discovered config must not inject --config into Next hints"
+    );
+
+    let explicit = Cli::try_parse_from(["agmi", "--config", "account.toml", "doctor"]).unwrap();
+    let resolved = explicit_action_config(&explicit).expect("explicit --config must be preserved");
+    assert!(resolved.is_absolute(), "{resolved:?}");
+    assert!(resolved.ends_with("account.toml"), "{resolved:?}");
 }

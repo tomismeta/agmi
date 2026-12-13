@@ -1034,6 +1034,22 @@ fn update_consequences(data: &Value) -> std::io::Result<()> {
     }
 }
 
+fn explicit_action_config(cli: &Cli) -> Option<PathBuf> {
+    cli.config
+        .as_deref()
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn compact_status_or_health(data: &mut Value) {
+    let pending_total = data["pending_work_totals"]["total"].as_u64();
+    doctor::compact_diagnostics_with_release_advisory(data);
+    if let Some(total) = pending_total
+        && data.get("pending_work_count").is_some()
+    {
+        data["pending_work_count"] = json!(total);
+    }
+}
+
 fn config_path(cli: &Cli) -> Result<PathBuf> {
     if let Some(path) = &cli.config {
         return Ok(std::path::absolute(path)?);
@@ -2065,7 +2081,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 "revision": config.optional_revision()?,
                 "verified": false,
                 "lane_descriptors": agmi::capability::DESCRIPTORS,
-                "note": "Desired routes only; inspect status for effective loaded routes and operations for sourced native reports. Mine has no model or guidance route. No harness, authentication secret or guidance content is inspected.",
+                "note": "Desired routes only; inspect `agmi epoch` or `agmi operations list` for observed routes and sourced native reports, and `agmi status --verbose` for the loaded config revision. Mine has no model or guidance route. No harness, authentication secret or guidance content is inspected.",
             });
             if let Some(summary) = config.answer_loop_route_summary() {
                 body["answer_loop"] = summary;
@@ -2504,6 +2520,7 @@ fn format_status_watch_ndjson(data: &Value) -> Result<String> {
 
 async fn status_watch(
     path: &Path,
+    action_config: Option<&Path>,
     interval_seconds: u64,
     verbose: bool,
     json_mode: bool,
@@ -2528,17 +2545,11 @@ async fn status_watch(
         } else {
             runtime::status_compact(path, &config)?
         };
-        cli_error::diagnostics(&mut data, Some(path));
+        cli_error::diagnostics(&mut data, action_config);
         if json_mode {
             let full_safe = sanitize_status_watch_json(&data);
             if !verbose {
-                let pending_total = data["pending_work_totals"]["total"].as_u64();
-                health::compact_diagnostics(&mut data);
-                if let Some(total) = pending_total
-                    && data.get("pending_work_count").is_some()
-                {
-                    data["pending_work_count"] = json!(total);
-                }
+                compact_status_or_health(&mut data);
             }
             let emitted_safe = if verbose {
                 full_safe.clone()
@@ -2555,13 +2566,7 @@ async fn status_watch(
             }
         } else {
             if !verbose {
-                let pending_total = data["pending_work_totals"]["total"].as_u64();
-                health::compact_diagnostics(&mut data);
-                if let Some(total) = pending_total
-                    && data.get("pending_work_count").is_some()
-                {
-                    data["pending_work_count"] = json!(total);
-                }
+                compact_status_or_health(&mut data);
             }
             let ui = cli_error::ui::Ui::detect();
             let frame =
@@ -2693,7 +2698,7 @@ async fn main() {
         }
         return;
     }
-    let action_config = config_path(&cli).ok();
+    let action_config = explicit_action_config(&cli);
     if let Command::Status {
         verbose,
         watch: true,
@@ -2702,7 +2707,7 @@ async fn main() {
     {
         let result = async {
             let path = config_path(&cli)?;
-            status_watch(&path, interval, verbose, cli.json).await
+            status_watch(&path, action_config.as_deref(), interval, verbose, cli.json).await
         }
         .await;
         if let Err(error) = result {
@@ -2855,17 +2860,9 @@ async fn main() {
             if health_summary && kind == "health" {
                 data = health::summary_report(&data);
             } else if !verbose {
-                let pending_total = data["pending_work_totals"]["total"].as_u64();
                 match kind {
                     "doctor" => doctor::compact_report(&mut data),
-                    "status" | "health" => {
-                        health::compact_diagnostics(&mut data);
-                        if let Some(total) = pending_total
-                            && data.get("pending_work_count").is_some()
-                        {
-                            data["pending_work_count"] = json!(total);
-                        }
-                    }
+                    "status" | "health" => compact_status_or_health(&mut data),
                     _ => {}
                 }
             }

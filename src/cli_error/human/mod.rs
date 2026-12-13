@@ -200,7 +200,7 @@ pub(crate) fn sanitize_for_human(value: &Value) -> Value {
 
 pub(crate) fn format_verbose_human(value: &Value) -> String {
     format!(
-        "{}\n",
+        "--- verbose diagnostics (json) ---\n{}\n",
         serde_json::to_string_pretty(&sanitize_for_human(value)).expect("diagnostic JSON")
     )
 }

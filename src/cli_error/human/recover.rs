@@ -1,8 +1,34 @@
 use super::common::{fmt_opt_bool, format_route_short, op_hash, opt_dur, opt_u64};
 use crate::cli_error::ui::{self, Ui};
-use crate::cli_error::views::{self, RecoveryAckView, RecoveryInspectView, RecoveryTriageView};
+use crate::cli_error::views::{
+    self, RecoveryAckView, RecoveryInspectView, RecoveryTriageView, RouteView,
+};
 use serde_json::Value;
 use std::fmt::Write as _;
+
+fn format_observed_route_short(route: Option<&RouteView>) -> String {
+    let Some(route) = route else {
+        return "-".to_owned();
+    };
+    if route.model.is_some() {
+        return format_route_short(Some(route));
+    }
+    let winner = match (
+        route.winner_provider.as_deref().filter(|s| !s.is_empty()),
+        route.winner_model.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        (Some(wp), Some(wm)) => Some(format!("{wp}:{wm}")),
+        (None, Some(wm)) => Some(wm.to_owned()),
+        _ => None,
+    };
+    let provider = route.provider.as_deref().or(route.harness.as_deref());
+    match (provider, winner) {
+        (Some(p), Some(w)) => format!("{p}(model=unreported, winner={w})"),
+        (Some(p), None) => format!("{p}(model=unreported)"),
+        (None, Some(w)) => format!("winner:{w}"),
+        (None, None) => "-".to_owned(),
+    }
+}
 
 fn fmt_rubric_grade(val: Option<&Value>) -> String {
     match val {
@@ -120,7 +146,7 @@ pub(super) fn render_recovery_inspect(out: &mut String, data: &Value, ui: &Ui) {
             }
             let (req_r, obs_r) = (
                 format_route_short(slot.requested_route.as_ref()),
-                format_route_short(slot.observed_route.as_ref()),
+                format_observed_route_short(slot.observed_route.as_ref()),
             );
             if req_r != "-" {
                 if obs_r != "-" && obs_r != req_r {
@@ -372,19 +398,19 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                     .to_owned()
             }
             ("current_unbound", p) if p > 0 => {
-                format!("Active/Past · unbound ({p} past-epoch; no safe auto-reconcile)")
+                format!("Current & past-epoch · unbound ({p} past-epoch; no safe auto-reconcile)")
             }
             ("current_bound", p) if p > 0 && p == count => {
                 "Past-epoch · bound (reconcilable)".to_owned()
             }
             ("current_bound", p) if p > 0 => {
-                format!("Active/Past · bound ({p} past-epoch; reconcilable)")
+                format!("Current & past-epoch · bound ({p} past-epoch; reconcilable)")
             }
             ("current_model_unknown", p) if p > 0 && p == count => {
                 "Past-epoch · model_unknown (unassessed)".to_owned()
             }
             ("current_model_unknown", p) if p > 0 => {
-                format!("Active/Past · model_unknown ({p} past-epoch)")
+                format!("Current & past-epoch · model_unknown ({p} past-epoch)")
             }
             _ => base_label.to_owned(),
         };

@@ -1,4 +1,7 @@
 use super::reconstruct::{read_cli_guidance_file, reconstruct_inputs};
+use super::report::{
+    ComparisonVerdict, SlotTelemetry, TelemetryStage, classify_comparison, extract_failed_slot,
+};
 use super::runner::{
     CLEANUP_TEST_LOCK, SIMULATE_CLEANUP_TIMEOUT, simulate_answer_batch_with_cleanup_timeout,
     simulate_answer_batch_with_runner, simulate_answer_with_cleanup_timeout,
@@ -13,6 +16,7 @@ use crate::capability::LaneId;
 use crate::config::{
     AnswerLoopConfig, Config, Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, MAX_GUIDANCE_BYTES, Mode,
 };
+use crate::fs_util::sha256_hex;
 use crate::solver::SolverResult;
 use crate::solver::contract::{
     AnswerArtifact, NativeArtifact, NativeAttemptCompletion, NativeCompletion, NativeExecution,
@@ -3799,23 +3803,22 @@ async fn simulate_failed_slot_reports_exact_timeout_prelaunch_and_comparison_tel
     )
     .await
     .unwrap();
-    let expected_timeout_slot = json!({
-        "slot_index": 1,
-        "stage": "pitch",
-        "execution": "unknown",
-        "outcome": "unknown",
-        "reason_code": "hermes_timeout",
-        "timeout_seconds": 90,
-    });
     assert_eq!(
         timed_out["stop_reason"],
         "incumbent_kept_after_slot_unknown"
     );
-    assert_eq!(timed_out["failed_slot"], expected_timeout_slot);
+    assert_eq!(timed_out["failed_slot"]["slot_index"], 1);
+    assert_eq!(timed_out["failed_slot"]["stage"], "pitch");
+    assert_eq!(timed_out["failed_slot"]["execution"], "unknown");
+    assert_eq!(timed_out["failed_slot"]["outcome"], "unknown");
+    assert_eq!(timed_out["failed_slot"]["reason_code"], "hermes_timeout");
+    assert_eq!(timed_out["failed_slot"]["timeout_seconds"], 90);
+    assert_eq!(timed_out["failed_slot"]["effective_deadline_seconds"], 90);
+    assert!(timed_out["failed_slot"]["elapsed_seconds"].is_u64());
     let timed_out_report: Value =
         serde_json::from_slice(&std::fs::read(timed_out["report_path"].as_str().unwrap()).unwrap())
             .unwrap();
-    assert_eq!(timed_out_report["failed_slot"], expected_timeout_slot);
+    assert_eq!(timed_out_report["failed_slot"], timed_out["failed_slot"]);
 
     // 3. Non-timeout prelaunch refusal reports exact `not_started` + `native_auth_unavailable`
     //    (never inventing timeout attribution).
@@ -3863,17 +3866,17 @@ async fn simulate_failed_slot_reports_exact_timeout_prelaunch_and_comparison_tel
     .unwrap();
     assert_eq!(prelaunch["execution_disposition"], "execution_refused");
     assert_eq!(prelaunch["failure_stage"], "native_prelaunch_refused");
+    assert_eq!(prelaunch["failed_slot"]["slot_index"], 0);
+    assert_eq!(prelaunch["failed_slot"]["stage"], "pitch");
+    assert_eq!(prelaunch["failed_slot"]["execution"], "not_started");
+    assert_eq!(prelaunch["failed_slot"]["outcome"], "not_started");
     assert_eq!(
-        prelaunch["failed_slot"],
-        json!({
-            "slot_index": 0,
-            "stage": "pitch",
-            "execution": "not_started",
-            "outcome": "not_started",
-            "reason_code": "native_auth_unavailable",
-            "timeout_seconds": 90,
-        })
+        prelaunch["failed_slot"]["reason_code"],
+        "native_auth_unavailable"
     );
+    assert_eq!(prelaunch["failed_slot"]["timeout_seconds"], 90);
+    assert_eq!(prelaunch["failed_slot"]["effective_deadline_seconds"], 90);
+    assert!(prelaunch["failed_slot"]["elapsed_seconds"].is_u64());
 
     // 4. Failed comparison Select reports exact `comparison_select` slot telemetry.
     let cmp_failed = simulate_answer_with_runner(
@@ -3926,17 +3929,17 @@ async fn simulate_failed_slot_reports_exact_timeout_prelaunch_and_comparison_tel
     .unwrap();
     assert_eq!(cmp_failed["execution_disposition"], "execution_refused");
     assert_eq!(cmp_failed["failure_stage"], "comparison_artifact_invalid");
+    assert_eq!(cmp_failed["failed_slot"]["slot_index"], 1);
+    assert_eq!(cmp_failed["failed_slot"]["stage"], "comparison_select");
+    assert_eq!(cmp_failed["failed_slot"]["execution"], "completed");
+    assert_eq!(cmp_failed["failed_slot"]["outcome"], "invalid");
     assert_eq!(
-        cmp_failed["failed_slot"],
-        json!({
-            "slot_index": 1,
-            "stage": "comparison_select",
-            "execution": "completed",
-            "outcome": "invalid",
-            "reason_code": "native_artifact_invalid",
-            "timeout_seconds": 90,
-        })
+        cmp_failed["failed_slot"]["reason_code"],
+        "native_artifact_invalid"
     );
+    assert_eq!(cmp_failed["failed_slot"]["timeout_seconds"], 90);
+    assert_eq!(cmp_failed["failed_slot"]["effective_deadline_seconds"], 90);
+    assert!(cmp_failed["failed_slot"]["elapsed_seconds"].is_u64());
 }
 
 #[tokio::test]
@@ -4155,17 +4158,20 @@ async fn simulate_batch_halted_after_unknown_marks_partial_and_distinguishes_tie
     assert_eq!(halted["unmatched_skipped_epochs"], 1);
     assert_eq!(halted["partial"], true);
     assert_eq!(halted["all_failed"], false);
+    assert_eq!(halted["runs"][0]["failed_slot"]["slot_index"], 1);
+    assert_eq!(halted["runs"][0]["failed_slot"]["stage"], "pitch");
+    assert_eq!(halted["runs"][0]["failed_slot"]["execution"], "unknown");
+    assert_eq!(halted["runs"][0]["failed_slot"]["outcome"], "unknown");
     assert_eq!(
-        halted["runs"][0]["failed_slot"],
-        json!({
-            "slot_index": 1,
-            "stage": "pitch",
-            "execution": "unknown",
-            "outcome": "unknown",
-            "reason_code": "hermes_timeout",
-            "timeout_seconds": 75,
-        })
+        halted["runs"][0]["failed_slot"]["reason_code"],
+        "hermes_timeout"
     );
+    assert_eq!(halted["runs"][0]["failed_slot"]["timeout_seconds"], 75);
+    assert_eq!(
+        halted["runs"][0]["failed_slot"]["effective_deadline_seconds"],
+        75
+    );
+    assert!(halted["runs"][0]["failed_slot"]["elapsed_seconds"].is_u64());
     assert_eq!(halted["runs"][0]["assessed_tie"], false);
     assert_eq!(halted["runs"][0]["identical_unassessed"], false);
     assert_eq!(halted["runs"][1]["verdict"], "skipped");
@@ -4178,4 +4184,256 @@ async fn simulate_batch_halted_after_unknown_marks_partial_and_distinguishes_tie
     assert_eq!(halted["runs"][1]["identical_unassessed"], false);
     assert_eq!(halted["runs"][2]["verdict"], "skipped");
     assert!(halted["runs"][2]["failed_slot"].is_null());
+}
+
+#[tokio::test]
+async fn simulate_failed_slot_reports_clamped_effective_deadline_and_elapsed_seconds() {
+    let (dir, mut config, _native_id, loop_id) = sim_fixture();
+    let al = config
+        .capabilities
+        .answer
+        .preparation
+        .answer_loop
+        .as_mut()
+        .unwrap();
+    al.slot_timeout_seconds = Some(90);
+    al.run_timeout_seconds = Some(25);
+    let config_path = dir.path().join("config.toml");
+
+    let seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seq_cb = std::sync::Arc::clone(&seq);
+    let timed_out = simulate_answer_with_runner(
+        &config_path,
+        &config,
+        &SimulateAnswerOptions {
+            operation_id: loop_id,
+            pitch_count: Some(2),
+            max_sharpen_rounds: Some(0),
+            model: None,
+            pitch_model: None,
+            sharpen_model: None,
+            select_model: None,
+            user_guidance_file: None,
+            rubric_file: None,
+            sharpen_guidance_file: None,
+            select_guidance_file: None,
+            start_from: StartFrom::Fresh,
+            max_total_calls: None,
+            output: None,
+            confirm: true,
+        },
+        move |_, _, _| {
+            let n = seq_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Ok(fake_ok_answer(
+                        "Pitch zero state and journal draft retained before clamped timeout.",
+                    ))
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1050)).await;
+                    Ok(NativeCompletion {
+                        result: Err(NativeReasonCode::HermesTimeout),
+                        evidence: NativeAttemptCompletion {
+                            phase: NativePhase::Inference,
+                            execution: NativeExecution::Unknown,
+                            outcome: NativeOutcome::Unknown,
+                            reason_code: NativeReasonCode::HermesTimeout,
+                            grade_failure: None,
+                            select_failure: None,
+                            process_failure: None,
+                            collected_at: Some(now()),
+                            preflight_started_at: Some(now()),
+                            inference_spawned_at: Some(now()),
+                            reported: Default::default(),
+                            cancellation: Default::default(),
+                        },
+                    })
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+
+    let failed = &timed_out["failed_slot"];
+    assert_eq!(failed["slot_index"], 1);
+    assert_eq!(failed["stage"], "pitch");
+    assert_eq!(failed["timeout_seconds"], 90);
+    let elapsed = failed["elapsed_seconds"]
+        .as_u64()
+        .expect("elapsed_seconds must be emitted");
+    assert!(elapsed >= 1, "expected elapsed >= 1s, got {elapsed}");
+    let effective = failed["effective_deadline_seconds"]
+        .as_u64()
+        .expect("effective_deadline_seconds must be emitted");
+    assert!(
+        (20..=25).contains(&effective),
+        "expected effective_deadline_seconds clamped to run_timeout (<=25), got {effective}"
+    );
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(timed_out["report_path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(report["failed_slot"], *failed);
+
+    // Direct unit check on `extract_failed_slot`: omits optional timing fields when unavailable,
+    // emits both when present, and uses typed `SimulateFailureStage` + `TelemetryStage` matching.
+    let sharpen_invalid = SlotTelemetry {
+        slot_index: 1,
+        stage: TelemetryStage::Sharpen,
+        execution: SlotExecution::Completed,
+        outcome: SlotOutcome::Invalid,
+        decision: Some(SlotDecision::CandidateInvalid),
+        reason_code: Some("sharpen_bad".into()),
+        elapsed_seconds: None,
+        effective_deadline_seconds: None,
+    };
+    let select_invalid = SlotTelemetry {
+        slot_index: 2,
+        stage: TelemetryStage::Select,
+        execution: SlotExecution::Completed,
+        outcome: SlotOutcome::Invalid,
+        decision: Some(SlotDecision::KeepIncumbent),
+        reason_code: Some("select_bad".into()),
+        elapsed_seconds: Some(14),
+        effective_deadline_seconds: Some(25),
+    };
+    let omitted = extract_failed_slot(
+        std::slice::from_ref(&sharpen_invalid),
+        None,
+        StopReason::Invalidated,
+        SimulateRunDisposition::ExecutionRefused {
+            failure_stage: SimulateFailureStage::SharpenArtifactInvalid,
+        },
+        90,
+    );
+    assert_eq!(omitted["stage"], "sharpen");
+    assert!(omitted.get("elapsed_seconds").is_none());
+    assert!(omitted.get("effective_deadline_seconds").is_none());
+
+    let attributed = extract_failed_slot(
+        &[sharpen_invalid, select_invalid],
+        None,
+        StopReason::Invalidated,
+        SimulateRunDisposition::ExecutionRefused {
+            failure_stage: SimulateFailureStage::SelectArtifactInvalid,
+        },
+        90,
+    );
+    assert_eq!(attributed["slot_index"], 2);
+    assert_eq!(attributed["stage"], "select");
+    assert_eq!(attributed["timeout_seconds"], 90);
+    assert_eq!(attributed["elapsed_seconds"], 14);
+    assert_eq!(attributed["effective_deadline_seconds"], 25);
+}
+
+#[test]
+fn classify_comparison_distinguishes_wins_losses_assessed_ties_and_identical_shortcuts() {
+    let win_raw = json!({
+        "preferred": "simulated_winner",
+        "eligibility_assessed": true
+    });
+    let win = classify_comparison(&win_raw);
+    assert_eq!(win.verdict, ComparisonVerdict::Win);
+    assert!(!win.assessed_tie);
+    assert!(!win.identical_unassessed);
+
+    for baseline in [
+        "historical_submitted",
+        "historical_possibly_sent",
+        "historical_prepared",
+    ] {
+        let loss_raw = json!({
+            "preferred": baseline,
+            "eligibility_assessed": true
+        });
+        let loss = classify_comparison(&loss_raw);
+        assert_eq!(loss.verdict, ComparisonVerdict::Loss);
+        assert!(!loss.assessed_tie);
+        assert!(!loss.identical_unassessed);
+    }
+
+    let assessed_tie_raw = json!({
+        "preferred": "tie",
+        "eligibility_assessed": true
+    });
+    let assessed_tie = classify_comparison(&assessed_tie_raw);
+    assert_eq!(assessed_tie.verdict, ComparisonVerdict::Tie);
+    assert!(assessed_tie.assessed_tie);
+    assert!(!assessed_tie.identical_unassessed);
+
+    let identical_raw = json!({
+        "preferred": "tie",
+        "eligibility_assessed": false,
+        "basis": "identical_to_historical_baseline"
+    });
+    let identical = classify_comparison(&identical_raw);
+    assert_eq!(identical.verdict, ComparisonVerdict::Tie);
+    assert!(!identical.assessed_tie);
+    assert!(identical.identical_unassessed);
+
+    let undecided = classify_comparison(&Value::Null);
+    assert_eq!(undecided.verdict, ComparisonVerdict::Undecided);
+    assert!(!undecided.assessed_tie);
+    assert!(!undecided.identical_unassessed);
+}
+
+#[tokio::test]
+async fn simulate_failed_slot_uses_launch_budget_after_preflight_delay() {
+    use super::runner::{SlotBudget, run_counted_slot_timed};
+    let run_deadline_at = crate::store::now() + 25;
+    let budget = SlotBudget {
+        slot_timeout: Duration::from_secs(90),
+        run_deadline_at,
+        run_deadline_instant: tokio::time::Instant::now() + Duration::from_secs(25),
+    };
+    let mut allowance = None;
+    let mut calls_used = 0_u32;
+    let spawned_after_preflight = run_deadline_at - 15;
+    let mut runner = |_req: NativeRequest, _model: ModelConfig, _b: SlotBudget| async move {
+        Ok(NativeCompletion {
+            result: Err(NativeReasonCode::ModelDeadlineExceeded),
+            evidence: NativeAttemptCompletion {
+                phase: NativePhase::Inference,
+                execution: NativeExecution::Unknown,
+                outcome: NativeOutcome::Unknown,
+                reason_code: NativeReasonCode::ModelDeadlineExceeded,
+                grade_failure: None,
+                select_failure: None,
+                process_failure: None,
+                collected_at: Some(run_deadline_at),
+                preflight_started_at: Some(run_deadline_at - 25),
+                inference_spawned_at: Some(spawned_after_preflight),
+                reported: Default::default(),
+                cancellation: Default::default(),
+            },
+        })
+    };
+    let task = crate::solver::contract::AnswerTask::new(crate::solver::SolverRequest {
+        id: "sim-preflight-delay".to_owned(),
+        kind: crate::capability::LaneId::Answer,
+        epoch: 205,
+        words: vec!["state".to_owned()],
+        min_chars: 10,
+        max_chars: 280,
+        assignment: None,
+        candidate: None,
+        history: vec![],
+        guidance: String::new(),
+        core_guidance: "Answer concisely.".to_owned(),
+        candidate_author: None,
+        author_history: None,
+    })
+    .unwrap();
+    let res = run_counted_slot_timed(
+        &mut allowance,
+        &mut calls_used,
+        &mut runner,
+        NativeRequest::Answer(task),
+        ModelConfig::default(),
+        budget,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.exec, SlotExecution::Unknown);
+    assert_eq!(res.effective_deadline_seconds, Some(15));
 }

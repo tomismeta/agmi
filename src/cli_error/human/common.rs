@@ -196,6 +196,16 @@ pub(super) fn render_answerloop_strip(out: &mut String, al: &AnswerLoopStripView
 }
 
 pub(super) fn render_release_notice(out: &mut String, notice: &ReleaseAdvisoryView, ui: &Ui) {
+    if notice.availability.is_none()
+        && notice.freshness.is_none()
+        && notice.reason.is_none()
+        && notice.latest_version.is_none()
+        && notice.checked_at.is_none()
+        && notice.next_action.kind.is_none()
+        && notice.background.enabled.is_none()
+    {
+        return;
+    }
     let availability = notice.availability.as_deref().unwrap_or("unknown");
     let freshness = notice.freshness.as_deref().unwrap_or("unavailable");
     let _ = write!(out, "Release: {availability}; evidence={freshness}");
@@ -286,6 +296,36 @@ fn intervention_label(status: Option<&str>) -> &'static str {
     }
 }
 
+fn has_core_issue(issues: &[String]) -> bool {
+    issues.iter().any(|code| {
+        matches!(
+            code.as_str(),
+            "not_initialized"
+                | "migration_pending"
+                | "identity_mismatch"
+                | "api_routing_mismatch"
+                | "process_identity_mismatch"
+                | "controller_stopped"
+                | "controller_unobserved"
+                | "controller_stale"
+                | "controller_evidence_unavailable"
+                | "participation_paused"
+                | "reload_blocked"
+                | "clock_regressed"
+                | "no_active_capabilities"
+                | "effective_policy_unavailable"
+                | "local_evidence_unavailable"
+                | "state_disk_space_low"
+                | "state_disk_space_unavailable"
+                | "config_missing"
+                | "config_invalid"
+                | "config_location_unavailable"
+                | "config_changed_during_doctor"
+                | "runtime_restored_observation_pending"
+        ) || code.starts_with("hosted_identity_")
+    })
+}
+
 pub(super) fn render_core_row(out: &mut String, diag: &DiagnosticView, ui: &Ui) {
     let component = &diag.components.controller;
     let c = &diag.intervention.controller;
@@ -294,6 +334,12 @@ pub(super) fn render_core_row(out: &mut String, diag: &DiagnosticView, ui: &Ui) 
         if state != "ok" {
             let _ = write!(out, " ({})", join_reasons(component));
         }
+    } else if c.ready == Some(true)
+        && c.status.as_deref() == Some("none_required")
+        && diag.inspection_gate().is_none()
+        && !has_core_issue(&diag.issues)
+    {
+        let _ = write!(out, "Core: {}", ui.status_badge("ok"));
     } else {
         let _ = write!(out, "Core: ready={}", fmt_opt_bool(c.ready));
     }

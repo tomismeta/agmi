@@ -224,6 +224,39 @@ def route_key_for_select(entry, requested_route):
     return None
 
 
+def is_omp_unreported_model(entry, requested_route):
+    harness = None
+    if isinstance(requested_route, dict):
+        h = requested_route.get("harness")
+        if isinstance(h, str) and h.strip():
+            harness = h.strip()
+    if harness != "omp":
+        return False
+    obs = entry.get("observed_route")
+    if not isinstance(obs, dict):
+        return False
+    sources = obs.get("sources")
+    if not isinstance(sources, dict):
+        return False
+    provider = obs.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        return False
+    if sources.get("provider") not in ("native_envelope", "adapter_contract"):
+        return False
+    reasoning = obs.get("reasoning_effort") or obs.get("reasoning")
+    if reasoning is not None:
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            return False
+        rsrc = sources.get("reasoning_effort") or sources.get("reasoning")
+        if rsrc not in ("native_envelope", "adapter_contract"):
+            return False
+    if obs.get("model") is not None or obs.get("winner_model") is not None:
+        return False
+    if obs.get("winner_provider") is not None:
+        return False
+    return True
+
+
 def check_select_hard_gates(entry, label, failures):
     before = len(failures)
     decision = entry.get("decision")
@@ -306,6 +339,40 @@ def evaluate_route_telemetry(route_stats, unattributed_stats, min_samples):
         if stats["executed"] < required:
             any_insufficient = True
     return ("insufficient_evidence" if any_insufficient else "pass"), required
+
+
+def classify_qualification_outcome(
+    hard_failures,
+    rate_gate,
+    daemon_gate,
+    total_invalid,
+    total_unknown,
+    unattributed,
+    allow_smoke,
+    any_unknown_slot=False,
+):
+    omp_unreported_only = (
+        unattributed["executed"] > 0
+        and unattributed.get("omp_unreported_model", 0) == unattributed["executed"]
+        and unattributed["invalid"] == 0
+        and unattributed["unknown"] == 0
+    )
+    if hard_failures or daemon_gate == "fail":
+        return "failed", 1
+    if rate_gate == "fail":
+        if (
+            allow_smoke
+            and daemon_gate == "pass"
+            and not any_unknown_slot
+            and total_invalid == 0
+            and total_unknown == 0
+            and omp_unreported_only
+        ):
+            return "smoke_only", 0
+        return "failed", 1
+    if rate_gate == "pass" and daemon_gate == "pass":
+        return "qualified", 0
+    return "smoke_only", (0 if allow_smoke else 2)
 
 
 def validate_rss_limit(limit: float):
@@ -479,8 +546,15 @@ def main():
     route_stats = collections.defaultdict(
         lambda: {"executed": 0, "invalid": 0, "unknown": 0, "failure_details": collections.Counter()}
     )
-    unattributed = {"executed": 0, "invalid": 0, "unknown": 0, "failure_details": collections.Counter()}
+    unattributed = {
+        "executed": 0,
+        "invalid": 0,
+        "unknown": 0,
+        "omp_unreported_model": 0,
+        "failure_details": collections.Counter(),
+    }
     runs = []
+    any_unknown_slot = False
 
     for preview in previews:
         op_id = preview["operation_id"]
@@ -609,15 +683,22 @@ def main():
                     op_terminal = True
                 if slot.get("execution") == "unknown":
                     saw_unknown = True
+                    any_unknown_slot = True
                     op_terminal = True
                 if slot.get("stage") == "select":
                     slot_req = slot.get("requested_route") or select_requested
                     rk = route_key_for_select(slot, slot_req)
                     bucket = route_stats[rk] if rk is not None else unattributed
-                    if rk is None and slot.get("execution") in ("completed", "unknown"):
-                        op_terminal = True
-                    if slot.get("execution") in ("completed", "unknown"):
+                    slot_exec = slot.get("execution")
+                    if slot_exec in ("completed", "unknown"):
                         bucket["executed"] += 1
+                        if rk is None:
+                            if slot_exec == "completed" and is_omp_unreported_model(slot, slot_req):
+                                unattributed["omp_unreported_model"] += 1
+                                if not (args.allow_smoke and not args.unmanaged):
+                                    op_terminal = True
+                            else:
+                                op_terminal = True
                     if slot.get("outcome") == "invalid":
                         bucket["invalid"] += 1
                         bucket["failure_details"][slot.get("select_failure") or "unspecified"] += 1
@@ -650,9 +731,14 @@ def main():
                         cmp_req = cmp_data.get("requested_route") or select_requested
                         rk = route_key_for_select(cmp_data, cmp_req)
                         bucket = route_stats[rk] if rk is not None else unattributed
-                        if rk is None:
-                            op_terminal = True
                         bucket["executed"] += 1
+                        if rk is None:
+                            if cmp_exec == "completed" and is_omp_unreported_model(cmp_data, cmp_req):
+                                unattributed["omp_unreported_model"] += 1
+                                if not (args.allow_smoke and not args.unmanaged):
+                                    op_terminal = True
+                            else:
+                                op_terminal = True
                         if cmp_exec == "unknown":
                             bucket["unknown"] += 1
                             op_terminal = True
@@ -716,18 +802,20 @@ def main():
         "executed": unattributed["executed"],
         "invalid": unattributed["invalid"],
         "unknown": unattributed["unknown"],
+        "omp_unreported_model": unattributed["omp_unreported_model"],
         "failure_details": dict(unattributed["failure_details"]),
     }
 
-    if hard_failures or rate_gate == "fail" or daemon_gate == "fail":
-        qualification_status = "failed"
-        exit_code = 1
-    elif rate_gate == "pass" and daemon_gate == "pass":
-        qualification_status = "qualified"
-        exit_code = 0
-    else:
-        qualification_status = "smoke_only"
-        exit_code = 0 if args.allow_smoke else 2
+    qualification_status, exit_code = classify_qualification_outcome(
+        hard_failures,
+        rate_gate,
+        daemon_gate,
+        total_invalid,
+        total_unknown,
+        unattributed,
+        args.allow_smoke,
+        any_unknown_slot=any_unknown_slot,
+    )
 
     report = {
         "mode": "confirmed",
