@@ -1827,10 +1827,14 @@ def main():
                 a.get('argv') == ['agmi', 'service', 'enable']
                 for a in disabled_status.get('next_actions', [])
             ), disabled_status
-            systemctl('mask', '--runtime', 'agmi-health.timer')
+            saved_timer_link = os.readlink(unit_dir / 'agmi-health.timer')
+            (unit_dir / 'agmi-health.timer').unlink()
+            os.symlink('/dev/null', unit_dir / 'agmi-health.timer')
+            systemctl('daemon-reload')
             try:
                 masked_status = cli('service', 'status')
-                assert masked_status['manager']['health_timer']['unit_file_state'] == 'masked-runtime', masked_status
+                assert masked_status['manager']['health_timer']['load'] == 'masked', masked_status
+                assert masked_status['manager']['health_timer']['unit_file_state'] == 'masked', masked_status
                 assert masked_status['manager']['controller']['active'] == 'active', masked_status
                 assert masked_status['manager']['controller']['unit_file_state'] in ('disabled', 'linked'), masked_status
                 assert not any(
@@ -1838,7 +1842,9 @@ def main():
                     for a in masked_status.get('next_actions', [])
                 ), masked_status
             finally:
-                systemctl('unmask', '--runtime', 'agmi-health.timer')
+                (unit_dir / 'agmi-health.timer').unlink(missing_ok=True)
+                os.symlink(saved_timer_link, unit_dir / 'agmi-health.timer')
+                systemctl('daemon-reload')
                 systemctl('reset-failed', 'agmi-health.timer')
                 systemctl('start', 'agmi-health.timer')
         finally:

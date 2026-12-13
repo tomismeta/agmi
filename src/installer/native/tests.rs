@@ -3666,3 +3666,63 @@ fn completed_migration_evidence_requires_affirmative_current_facts() {
     assert_eq!(config_only_direct["phase"], "complete");
     assert_eq!(config_only_direct["pending"], false);
 }
+
+#[test]
+fn manager_loaded_context_accepts_own_unlinked_or_masked_units_and_rejects_foreign() -> Result<()> {
+    let temporary = OwnedPath::directory(&std::env::temp_dir(), "agmi-loaded-ctx-test")?;
+    let home = temporary.path.join("home");
+    fs::create_dir(&home)?;
+    let mut inst = Installation::new(home.clone())?;
+    fs::create_dir_all(&inst.units)?;
+    let state_dir = temporary.path.join("state");
+    fs::create_dir(&state_dir)?;
+    let control = temporary.path.join("systemctl");
+    write_file(
+        &control,
+        format!(
+            r#"#!/bin/sh
+state={}
+[ "$1" = --user ] || exit 94
+shift
+[ "$1" = show ] || exit 95
+unit="$2"
+case "$3" in
+--property=LoadState) cat "$state/$unit.load";;
+--property=FragmentPath) cat "$state/$unit.frag";;
+*) exit 96;;
+esac
+"#,
+            quoted(&state_dir)
+        )
+        .as_bytes(),
+        0o700,
+    )?;
+    inst.systemctl = control;
+    for (unit, _, _) in UNITS {
+        fs::write(state_dir.join(format!("{unit}.load")), "not-found\n")?;
+        fs::write(state_dir.join(format!("{unit}.frag")), "\n")?;
+    }
+    assert!(inst.manager_loaded_context().is_ok());
+
+    fs::write(state_dir.join("agmi.service.load"), "loaded\n")?;
+    fs::write(
+        state_dir.join("agmi.service.frag"),
+        format!("{}\n", inst.units.join("agmi.service").display()),
+    )?;
+    assert!(inst.manager_loaded_context().is_ok());
+
+    fs::write(
+        state_dir.join("agmi.service.frag"),
+        format!("{}\n", temporary.path.join("other/agmi.service").display()),
+    )?;
+    assert!(inst.manager_loaded_context().is_err());
+
+    fs::write(state_dir.join("agmi.service.load"), "not-found\n")?;
+    fs::write(state_dir.join("agmi-health.timer.load"), "masked\n")?;
+    fs::write(state_dir.join("agmi-health.timer.frag"), "\n")?;
+    assert!(inst.manager_loaded_context().is_err());
+
+    symlink("/dev/null", inst.units.join("agmi-health.timer"))?;
+    assert!(inst.manager_loaded_context().is_ok());
+    Ok(())
+}

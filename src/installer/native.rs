@@ -667,8 +667,36 @@ impl Installation {
     }
     fn manager_loaded_context(&self) -> Result<()> {
         for (unit, _, _) in UNITS {
-            if self.property(unit, "LoadState", true)? != "not-found" {
-                self.unit_path(unit)?;
+            match self.property(unit, "LoadState", true)?.as_str() {
+                "not-found" => {}
+                "masked" => {
+                    let loaded = self.property(unit, "FragmentPath", true)?;
+                    if !loaded.is_empty() {
+                        self.unit_path(unit)?;
+                    } else {
+                        ensure!(
+                            fs::read_link(self.units.join(unit)).ok().as_deref()
+                                == Some(Path::new("/dev/null")),
+                            "masked unit belongs to another installation"
+                        );
+                    }
+                }
+                _ => {
+                    if let Err(err) = self.unit_path(unit) {
+                        let loaded = self.property(unit, "FragmentPath", true)?;
+                        let expected = self.units.join(unit);
+                        let both_missing = !loaded.is_empty()
+                            && fs::symlink_metadata(&loaded)
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                            && fs::symlink_metadata(&expected)
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                        if !both_missing
+                            || resolve_missing(Path::new(&loaded))? != resolve_missing(&expected)?
+                        {
+                            return Err(err);
+                        }
+                    }
+                }
             }
         }
         Ok(())
