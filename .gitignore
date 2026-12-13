@@ -20,5 +20,7 @@ __pycache__/
 *.pyc
 
 formal/lean/.lake/
+formal/kani/target/
+formal/kani/Cargo.lock
 __pycache__/
 *.pyc

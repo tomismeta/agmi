@@ -497,6 +497,10 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         else:
             assert property_value('agmi.service', 'MainPID') == '0'
 
+    def reset_journey_start_limit():
+        assert property_value('agmi.service', 'ActiveState') != 'failed'
+        systemctl('reset-failed', 'agmi.service')
+
     def prior_boot_input():
         captured = json.loads(record.read_text())
         simulated_prior_boot = '11111111-1111-4111-8111-111111111111'
@@ -602,6 +606,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
             assert not record.exists()
             assert (releases / 'current').resolve().name == 'r-' + expected_old_hash
             assert control() == before
+            reset_journey_start_limit()
             cli(old, 'service', 'enable')
             cli(old, 'service', 'start')
         old_pid = property_value('agmi.service', 'MainPID')
@@ -638,6 +643,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         cli(binary, 'pause')
         cli(binary, 'service', 'disable')
         systemctl('stop', 'agmi-health.timer', 'agmi-health.service')
+        reset_journey_start_limit()
         before = control()
         result = cli(binary, 'update', '--binary', str(alternate), '--sha256', hashes[alternate])
         assert result['restoration']['verified'] is True and control() == before
@@ -685,6 +691,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         assert not record.exists()
         assert (releases / 'current').resolve().name == 'r-' + hashes[alternate]
         assert_intent(alternate, False, False, False, 'linked', 'enabled-runtime')
+        reset_journey_start_limit()
         cli(alternate, 'service', 'start')
         cli(alternate, 'service', 'stop')
         systemctl('start', 'agmi-health.timer')
@@ -719,6 +726,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         # systemd activity is restored independently of expired runtime links.
         for runtime_only_unit, candidate in (
                 ('agmi.service', binary), ('agmi-health.timer', alternate)):
+            reset_journey_start_limit()
             cli(binary, 'service', 'disable')
             cli(binary, 'service', 'start')
             systemctl('enable', '--runtime', runtime_only_unit)
@@ -728,6 +736,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
             systemctl('stop', *UNITS)
             systemctl('disable', '--runtime', runtime_only_unit)
             systemctl('daemon-reload')
+            reset_journey_start_limit()
             result = cli(binary, 'update')
             assert result['restoration']['verified'] is True and control() == before
             assert_intent(candidate, False, True, True, 'linked', 'linked')
@@ -753,6 +762,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         before = control()
         interrupt(alternate, 'complete')
         prior_boot_input()
+        reset_journey_start_limit()
         systemctl('start', 'agmi.service', 'agmi-health.timer')
         result = cli(binary, 'update')
         assert result['restoration']['status'] == 'not_needed'

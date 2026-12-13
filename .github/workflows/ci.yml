@@ -184,23 +184,87 @@ jobs:
           PY
       - name: Lints
         run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
-      - name: Behavior tests (parallel lib and integration targets)
+      - name: Behavior tests (single build, parallel prebuilt binaries)
         run: |
           set -euo pipefail
-          cargo +1.96.0 test --locked --no-run
-          cargo +1.96.0 test --locked --lib -- net:: update::tests::redirect_allowlist
-          RUST_BACKTRACE=1 cargo +1.96.0 test --locked --lib --bins > "$RUNNER_TEMP/core-lib.log" 2>&1 &
-          pid_lib=$!
-          RUST_BACKTRACE=1 cargo +1.96.0 test --locked --tests > "$RUNNER_TEMP/core-tests.log" 2>&1 &
-          pid_tests=$!
-          rc=0
-          wait "$pid_lib" || rc=1
-          wait "$pid_tests" || rc=1
-          echo "=== LIB & BIN TESTS ==="
-          cat "$RUNNER_TEMP/core-lib.log"
-          echo "=== INTEGRATION TESTS ==="
-          cat "$RUNNER_TEMP/core-tests.log"
-          test "$rc" -eq 0
+          artifacts="$RUNNER_TEMP/core-test-artifacts.jsonl"
+          cargo +1.96.0 test --locked --no-run --message-format=json > "$artifacts"
+          mkdir -p target/tmp
+          python3 -B - "$artifacts" "$RUNNER_TEMP/core-test-logs" <<'PY'
+          import json, os, pathlib, subprocess, sys
+
+          artifacts_path = pathlib.Path(sys.argv[1])
+          log_dir = pathlib.Path(sys.argv[2])
+          log_dir.mkdir(parents=True, exist_ok=True)
+
+          found = {}
+          with artifacts_path.open() as fh:
+              for line in fh:
+                  msg = json.loads(line)
+                  if (
+                      msg.get("reason") == "compiler-artifact"
+                      and msg.get("profile", {}).get("test")
+                      and msg.get("executable")
+                  ):
+                      kind = msg["target"]["kind"][0]
+                      name = msg["target"]["name"]
+                      key = f"{kind}:{name}"
+                      if key in found:
+                          raise SystemExit(f"duplicate test executable for {key}")
+                      found[key] = msg["executable"]
+
+          expected = {
+              "lib:agmi",
+              "bin:agmi",
+              "test:cli",
+              "test:epoch",
+              "test:formal_conformance",
+              "test:health",
+          }
+          if set(found) != expected:
+              raise SystemExit(
+                  f"test target inventory mismatch: missing={sorted(expected - set(found))} "
+                  f"extra={sorted(set(found) - expected)}"
+              )
+
+          env = dict(os.environ)
+          env["RUST_BACKTRACE"] = "1"
+          env["CARGO_MANIFEST_DIR"] = os.getcwd()
+
+          print("=== TRANSPORT BOUNDARY UNIT TESTS ===", flush=True)
+          boundary = subprocess.run(
+              [found["lib:agmi"], "net::", "update::tests::redirect_allowlist"],
+              env=env,
+              check=False,
+          )
+          if boundary.returncode != 0:
+              raise SystemExit(boundary.returncode)
+
+          procs = []
+          for key in sorted(expected):
+              log_path = log_dir / f"{key.replace(':', '_')}.log"
+              fh = log_path.open("wb")
+              proc = subprocess.Popen(
+                  [found[key]],
+                  stdout=fh,
+                  stderr=subprocess.STDOUT,
+                  env=env,
+              )
+              procs.append((key, proc, fh, log_path))
+
+          failed = []
+          for key, proc, fh, log_path in procs:
+              rc = proc.wait()
+              fh.close()
+              print(f"=== {key} (rc={rc}) ===", flush=True)
+              sys.stdout.buffer.write(log_path.read_bytes())
+              sys.stdout.buffer.flush()
+              if rc != 0:
+                  failed.append((key, rc))
+
+          if failed:
+              raise SystemExit(f"failed test targets: {failed}")
+          PY
           RUST_BACKTRACE=1 cargo +1.96.0 test --locked --doc
       - name: Registry publish credential boundary
         run: RUSTUP_TOOLCHAIN=1.96.0 python3 -B tests/crates_io_credential_smoke.py
@@ -366,10 +430,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Install Rust and musl target
-        run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup target add --toolchain 1.96.0 x86_64-unknown-linux-musl
       - name: Cache Cargo registry downloads (revalidated against Cargo.lock)
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
@@ -388,9 +448,15 @@ jobs:
             ${{ runner.os }}-musl-v2-rust1.96.0-zig0.17.1-zb0.24.1-llvm22.1.8-${{
               hashFiles('Cargo.lock', 'tools/build-linux-musl.sh', 'rust-toolchain.toml')
             }}
-      - name: Install pinned Linux release tools
+      - name: Install Rust musl target and pinned Linux release tools
         run: |
           set -euo pipefail
+          (
+            set -euo pipefail
+            rustup toolchain install 1.96.0 --profile minimal
+            rustup target add --toolchain 1.96.0 x86_64-unknown-linux-musl
+          ) &
+          pid_rust=$!
           zb_dir="$(mktemp -d "$RUNNER_TEMP/agmi-zigbuild.XXXXXXXX")"
           chmod 0700 "$zb_dir"
           zig_dir="$(mktemp -d "$RUNNER_TEMP/agmi-zig.XXXXXXXX")"
@@ -432,12 +498,16 @@ jobs:
           sudo install -m 0644 "$llvm_key" /usr/share/keyrings/agmi-llvm.asc
           echo 'deb [signed-by=/usr/share/keyrings/agmi-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' \
             | sudo tee /etc/apt/sources.list.d/agmi-llvm.list
-          sudo apt-get update
+          sudo apt-get update \
+            -o Dir::Etc::sourcelist="sources.list.d/agmi-llvm.list" \
+            -o Dir::Etc::sourceparts="-" \
+            -o APT::Get::List-Cleanup="0"
           llvm_version=$(apt-cache madison clang-22 \
             | awk '$3 ~ /^(1:)?22\.1\.8([~+.-]|$)/ && $5 ~ /^https:\/\/apt\.llvm\.org\// { print $3; exit }')
           test -n "$llvm_version"
           sudo apt-get install -y --no-install-recommends \
             "clang-22=$llvm_version" "lld-22=$llvm_version" "llvm-22=$llvm_version"
+          wait "$pid_rust"
           wait "$pid_zb"
           wait "$pid_zig"
           printf '%s\n' "$zb_dir" >> "$GITHUB_PATH"
@@ -1572,7 +1642,8 @@ jobs:
           lean --version
           (cd formal/lean && lake build) &
           pid_lake=$!
-          cargo +1.96.0 test --locked --test formal_conformance --no-run &
+          formal_artifacts="$RUNNER_TEMP/formal-conformance-artifacts.jsonl"
+          cargo +1.96.0 test --locked --test formal_conformance --no-run --message-format=json > "$formal_artifacts" &
           pid_rust=$!
           wait "$pid_lake"
           wait "$pid_rust"
@@ -1753,7 +1824,25 @@ jobs:
           if missing:
               raise SystemExit(f"missing verified Lean theorem outputs: {sorted(missing)}")
           PY
-          lockstep_out="$(cargo +1.96.0 test --locked --test formal_conformance -- --ignored --exact lockstep)"
+          formal_bin="$(python3 -B - "$formal_artifacts" <<'PY'
+          import json, pathlib, sys
+          exes = []
+          with pathlib.Path(sys.argv[1]).open() as fh:
+              for line in fh:
+                  msg = json.loads(line)
+                  if (
+                      msg.get("reason") == "compiler-artifact"
+                      and msg.get("profile", {}).get("test")
+                      and msg.get("target", {}).get("name") == "formal_conformance"
+                      and msg.get("executable")
+                  ):
+                      exes.append(msg["executable"])
+          if len(exes) != 1:
+              raise SystemExit(f"expected 1 formal_conformance executable, got {exes}")
+          print(exes[0])
+          PY
+          )"
+          lockstep_out="$(CARGO_MANIFEST_DIR="$PWD" "$formal_bin" --ignored --exact lockstep)"
           printf '%s\n' "$lockstep_out"
           printf '%s\n' "$lockstep_out" | grep -Fq "test result: ok. 1 passed; 0 failed;"
 
