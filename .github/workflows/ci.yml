@@ -103,7 +103,7 @@ jobs:
         run: python3 -B tests/native_bridge_smoke.py
       - name: Qualification tool contracts
         run: python3 -B -m unittest discover -s tests -p test_qualification.py
-      - name: Verify Cargo.lock transport feature boundary
+      - name: Verify Cargo.lock transport and crypto dependency boundaries
         run: |
           set -euo pipefail
           tree="$(cargo +1.96.0 tree --locked -e features -i reqwest)"
@@ -114,6 +114,17 @@ jobs:
               exit 1
             fi
           done
+          python3 -B - <<'PY'
+          import re, subprocess
+          ring_tree = subprocess.check_output(
+              ["cargo", "+1.96.0", "tree", "--locked", "-i", "ring"],
+              text=True,
+          )
+          print(ring_tree)
+          versions = sorted(set(re.findall(r"(?m)^ring v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", ring_tree)))
+          if len(versions) != 1:
+              raise SystemExit(f"expected single locked ring version, got {versions}")
+          PY
       - name: Build binary and verify CLI identity
         id: build
         run: |
@@ -175,6 +186,8 @@ jobs:
           install -m 0700 "$(command -v node)" "$priv_bin/node"
           "$priv_bin/node" --version
           printf '%s\n' "$priv_bin" >> "$GITHUB_PATH"
+      - name: Release signing tool contracts
+        run: python3 -B -m unittest discover -s tests -p test_release_signing.py
       - name: Run balanced smoke shard
         run: python3 -B -u tools/run-smoke.py "$RUNNER_TEMP/agmi-debug-bin/agmi" --shard "${{ matrix.shard }}" --jobs 4
 
@@ -513,7 +526,25 @@ jobs:
         id: pkg
         run: |
           set -euo pipefail
-          cargo +1.96.0 package --locked --list
+          python3 -B - <<'PY'
+          import subprocess
+          files = [
+              line.strip()
+              for line in subprocess.check_output(
+                  ["cargo", "+1.96.0", "package", "--locked", "--list"],
+                  text=True,
+              ).splitlines()
+              if line.strip()
+          ]
+          for f in files:
+              print(f)
+          leaked = [
+              p for p in files
+              if p.startswith(("formal/", "tools/")) or p == "tests/formal_conformance.rs"
+          ]
+          if leaked:
+              raise SystemExit(f"forbidden files leaked into published crate: {leaked}")
+          PY
           version="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           crate="agmi-$version.crate"
@@ -625,6 +656,10 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
       - name: Download staging bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -643,7 +678,7 @@ jobs:
           artifact-ids: ${{ needs.crate-verify.outputs.libtest_artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/libtest
-      - name: Assemble final 4-entry SHA256SUMS and execute protocol-1 updater test
+      - name: Assemble final 4-entry SHA256SUMS, test-sign privately, and execute protocol-1 updater verification
         id: verify
         env:
           MUSL_VERSION: ${{ needs.release-musl.outputs.version }}
@@ -653,6 +688,7 @@ jobs:
           SOURCES_SHA256: ${{ needs.release-musl.outputs.sources_sha256 }}
           CRATE_SHA256: ${{ needs.crate-verify.outputs.crate_sha256 }}
           LIBTEST_SHA256: ${{ needs.crate-verify.outputs.libtest_sha256 }}
+          AGMI_EXPECT_RELEASE_KEY_IDS: ${{ vars.AGMI_EXPECT_RELEASE_KEY_IDS }}
         run: |
           set -euo pipefail
           test "$MUSL_VERSION" = "$CRATE_VERSION"
@@ -674,6 +710,7 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/libtest/updater-libtest"
 
           final_assets="$RUNNER_TEMP/final-assets"
+          rm -rf "$final_assets"
           mkdir -p "$final_assets"
           cp "$RUNNER_TEMP/staging/assets/BUILD-INFO.txt" "$final_assets/"
           cp "$RUNNER_TEMP/staging/assets/$archive" "$final_assets/"
@@ -699,11 +736,64 @@ jobs:
           (cd "$final_assets" && sha256sum --strict --check SHA256SUMS)
           final_sums_sha="$(sha256sum "$final_assets/SHA256SUMS" | cut -d ' ' -f 1)"
 
+          # Generate a disposable test-only Ed25519 key in RUNNER_TEMP (never uploaded to CI artifacts).
+          key_dir="$RUNNER_TEMP/test-signing-key"
+          rm -rf "$key_dir"
+          install -d -m 0700 "$key_dir"
+          openssl genpkey -algorithm ED25519 -out "$key_dir/test-private.pem"
+          chmod 0600 "$key_dir/test-private.pem"
+          openssl pkey -in "$key_dir/test-private.pem" -pubout -out "$key_dir/test-public.pem"
+          openssl pkey -pubin -in "$key_dir/test-public.pem" -outform DER -out "$key_dir/test-public.der"
+          read -r test_pubkey_hex test_key_id < <(python3 -B - "$key_dir/test-public.der" <<'PY'
+          import hashlib, pathlib, sys
+          der = pathlib.Path(sys.argv[1]).read_bytes()
+          prefix = bytes.fromhex("302a300506032b6570032100")
+          if len(der) != 44 or der[:12] != prefix:
+              raise SystemExit(f"Unexpected Ed25519 SPKI DER length/prefix: {len(der)}")
+          raw = der[12:]
+          print(raw.hex(), hashlib.sha256(raw).hexdigest())
+          PY
+          )
+
+          signed_assets="$RUNNER_TEMP/signed-test-assets"
+          rm -rf "$signed_assets"
+          cp -R "$final_assets" "$signed_assets"
+          python3 -B ./tools/sign-release.py sign \
+            --assets "$signed_assets" \
+            --version "$version" \
+            --target "$target" \
+            --private-key "$key_dir/test-private.pem" \
+            --expect-key-id "$test_key_id"
+          python3 -B ./tools/sign-release.py verify \
+            --assets "$signed_assets" \
+            --version "$version" \
+            --target "$target" \
+            --public-key "$key_dir/test-public.pem" \
+            --expect-key-id "$test_key_id" \
+            --expected-commit "$GITHUB_SHA"
+          cmp -- "$final_assets/SHA256SUMS" "$signed_assets/SHA256SUMS"
+          test ! -e "$final_assets/SHA256SUMS.sig"
+
           out_log="$RUNNER_TEMP/updater-test.log"
-          AGMI_UPDATE_TEST_ASSETS="$final_assets" "$RUNNER_TEMP/libtest/updater-libtest" \
+          AGMI_UPDATE_TEST_ASSETS="$signed_assets" \
+          AGMI_UPDATE_TEST_PUBKEY_HEX="$test_pubkey_hex" \
+            "$RUNNER_TEMP/libtest/updater-libtest" \
             update::tests::staged_release_passes_protocol_one_updater_verification \
             --exact --ignored 2>&1 | tee "$out_log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$out_log"
+
+          if [ -n "${AGMI_EXPECT_RELEASE_KEY_IDS:-}" ] || [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if [ -z "${AGMI_EXPECT_RELEASE_KEY_IDS:-}" ]; then
+              echo "ERROR: tag builds require repository variable AGMI_EXPECT_RELEASE_KEY_IDS" >&2
+              exit 1
+            fi
+            pin_log="$RUNNER_TEMP/updater-pin-test.log"
+            AGMI_EXPECT_RELEASE_KEY_IDS="$AGMI_EXPECT_RELEASE_KEY_IDS" \
+              "$RUNNER_TEMP/libtest/updater-libtest" \
+              update::tests::pinned_release_keys_match_expected_ids \
+              --exact --include-ignored 2>&1 | tee "$pin_log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$pin_log"
+          fi
           echo "final_sums_sha256=$final_sums_sha" >> "$GITHUB_OUTPUT"
 
   acceptance-omp-source:
@@ -1523,6 +1613,22 @@ jobs:
               "Agmi.Outcome.terminal_markers_block_pending_refusal_expiry",
               "Agmi.Outcome.duplicate_flight_nonpending_conflict",
               "Agmi.Outcome.terminal_rejection_strict",
+              "Agmi.UpdatePolicy.unsupported_precedes_identity",
+              "Agmi.UpdatePolicy.identical_never_replaces",
+              "Agmi.UpdatePolicy.older_dirty_unreleased_preserved",
+              "Agmi.UpdatePolicy.same_commit_no_rebuild",
+              "Agmi.UpdatePolicy.equal_version_no_replacement",
+              "Agmi.UpdatePolicy.compare_requires_strict_successor",
+              "Agmi.UpdatePolicy.available_iff_exact_descendant",
+              "Agmi.UpdatePolicy.inverse_requires_exact_ancestry",
+              "Agmi.UpdatePolicy.bad_compare_never_available",
+              "Agmi.UpdatePolicy.foreign_pins_hide_good",
+              "Agmi.UpdatePolicy.fresh_requires_active_success_and_time",
+              "Agmi.UpdatePolicy.selected_digest_never_offers_self",
+              "Agmi.UpdatePolicy.failed_or_elapsed_never_fresh",
+              "Agmi.UpdatePolicy.comparison_finishes_in_two_steps",
+              "Agmi.UpdatePolicy.eligible_successor_reachable",
+              "Agmi.UpdatePolicy.fresh_good_visible_until_due",
           ]
           check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected])
           proc = subprocess.run(
@@ -1586,7 +1692,7 @@ jobs:
       - name: Run Kani proof harnesses
         run: |
           set -euo pipefail
-          for h in a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit a_run32 a_comparison33 f_choice f_priority f_reset f_rank f_bound5 r_streak r_retired r_cadence r_settlement r_child r_target r_send l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed; do
+          for h in a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit a_run32 a_comparison33 f_choice f_priority f_reset f_rank f_bound5 r_streak r_retired r_cadence r_settlement r_child r_target r_send l_cancel l_startup l_terminal l_migration l_fresh l_progress_action o_refusal o_queue_scope o_expiry o_receipt o_registration o_minima o_processed u_precedence u_descendant u_inverse u_progress u_notice_scope u_notice_time; do
             cargo kani --lib --harness "$h"
           done
 

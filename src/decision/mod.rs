@@ -5,3 +5,4 @@ pub(crate) mod fairness;
 pub(crate) mod lifecycle;
 pub(crate) mod outcome;
 pub(crate) mod reconciliation;
+pub(crate) mod update_policy;

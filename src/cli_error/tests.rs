@@ -720,8 +720,8 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     let rendered_releases = render_human(
         "releases_list",
         &json!({"count": 2, "root": "/home/u/.local/share/agmi/releases", "update_in_progress": false, "orphaned_temp_count": 1, "releases": [
-            {"id": format!("r-{}", "a".repeat(64)), "version": "1.0.2", "target": "x86_64-unknown-linux-musl", "size_bytes": 5_242_880, "modified_at": 1_796_393_500, "current": true, "rollback_target": false, "active_process": true, "unit_or_bin_referenced": true},
-            {"id": format!("r-{}", "b".repeat(64)), "version": "1.0.1", "target": "x86_64-unknown-linux-musl", "size_bytes": 5_000_000, "modified_at": 1_796_300_000, "current": false, "rollback_target": true, "active_process": false, "unit_or_bin_referenced": false}
+            {"id": format!("r-{}", "a".repeat(64)), "version": semver::Version::new(1, 0, 2).to_string(), "target": "x86_64-unknown-linux-musl", "size_bytes": 5_242_880, "modified_at": 1_796_393_500, "current": true, "rollback_target": false, "active_process": true, "unit_or_bin_referenced": true},
+            {"id": format!("r-{}", "b".repeat(64)), "version": semver::Version::new(1, 0, 1).to_string(), "target": "x86_64-unknown-linux-musl", "size_bytes": 5_000_000, "modified_at": 1_796_300_000, "current": false, "rollback_target": true, "active_process": false, "unit_or_bin_referenced": false}
         ]}),
         &ui,
     );
@@ -732,7 +732,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
 
     let rendered_prune = render_human(
         "releases_prune",
-        &json!({"dry_run": true, "keep": 2, "kept_count": 2, "pruned_count": 1, "reclaimed_bytes": 5_242_880, "orphans_swept": 0, "would_sweep_orphans": 1, "pruned": [{"id": format!("r-{}", "c".repeat(64)), "version": "1.0.0", "size_bytes": 5_242_880}]}),
+        &json!({"dry_run": true, "keep": 2, "kept_count": 2, "pruned_count": 1, "reclaimed_bytes": 5_242_880, "orphans_swept": 0, "would_sweep_orphans": 1, "pruned": [{"id": format!("r-{}", "c".repeat(64)), "version": semver::Version::new(1, 0, 0).to_string(), "size_bytes": 5_242_880}]}),
         &ui,
     );
     assert!(rendered_prune.contains("Release prune preview (dry run): keep=2 · kept=2 · would_prune=1 (5.0 MiB) · would_sweep_orphans=1"));
@@ -1627,8 +1627,6 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_triage}"
     );
 
-    // 8. Wave 2 v0.4.4 UX: sustained upstream outage summary (exit 1 preserved, non-local label),
-    //    reads retired/decay-eligible display, and service UnitFileState / doctor Autostart warnings.
     let sustained_upstream = json!({
         "summary": true,
         "healthy": false,
@@ -1727,7 +1725,6 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_svc}"
     );
 
-    // 9. Wave 3: epoch usage rendering (page summary + per-row usage, omitted when absent).
     let epoch_with_usage = json!({
         "work_epoch": 185,
         "close_epoch": null,
@@ -1791,8 +1788,6 @@ fn dirty_state_operator_ux_contracts() {
         "older epochs without usage must omit token line:\n{rendered_ep}"
     );
 
-    // 10. Wave 4: service status header, per-unit loaded release & mismatch, releases_list totals,
-    //     and reads assignment labels / retired max_failures / aligned cadence_reason.
     let rel_cur = format!("r-{}", "a".repeat(64));
     let rel_old = format!("r-{}", "b".repeat(64));
     let mut status_svc = json!({
@@ -1841,7 +1836,7 @@ fn dirty_state_operator_ux_contracts() {
             "update_in_progress": false,
             "orphaned_temp_count": 0,
             "releases": [
-                {"id": rel_cur, "version": "0.4.4", "target": "x86_64-unknown-linux-musl", "size_bytes": 10_000_000, "modified_at": 1_796_393_500, "current": true, "rollback_target": false, "active_process": true, "unit_or_bin_referenced": true}
+                {"id": rel_cur, "version": env!("CARGO_PKG_VERSION"), "target": "x86_64-unknown-linux-musl", "size_bytes": 10_000_000, "modified_at": 1_796_393_500, "current": true, "rollback_target": false, "active_process": true, "unit_or_bin_referenced": true}
             ]
         }),
         &wave2_ui,
@@ -2107,6 +2102,64 @@ fn local_evidence_unavailable_health_report_renders_unknown_restrictions() {
         assert!(
             rendered.contains("restrictions=unknown") && !rendered.contains("restrictions=0"),
             "{rendered}"
+        );
+    }
+}
+
+#[test]
+fn update_trust_and_version_conflict_codes_render_bounded_diagnostics() {
+    let ui = ui::Ui::fixed(1_700_000_000);
+    for (code, expected_fragment) in [
+        ("update_signature_missing", "SHA256SUMS.sig"),
+        ("update_signature_invalid", "Ed25519"),
+        ("update_trust_unavailable", "pinned release signing keys"),
+        ("update_version_conflict", "different commit or digest"),
+    ] {
+        let err: anyhow::Error = agmi::lifecycle::LifecycleError {
+            code,
+            message: "bounded update failure",
+        }
+        .into();
+        let rendered_err = execution(&err, None);
+        assert_eq!(rendered_err["code"], code);
+        assert!(
+            rendered_err["next_actions"]
+                .to_string()
+                .contains(expected_fragment),
+            "{rendered_err}"
+        );
+
+        let update_view = render_human(
+            "update",
+            &json!({
+                "update": {"status": "refused", "reason": code},
+                "repair": {"status": "not_requested"},
+                "next_actions": []
+            }),
+            &ui,
+        );
+        assert!(
+            update_view.contains(code) && update_view.contains(expected_fragment),
+            "{update_view}"
+        );
+
+        let advisory_view = render_human(
+            "update",
+            &json!({
+                "release_advisory": {
+                    "availability": "unknown",
+                    "freshness": "unavailable",
+                    "reason": code,
+                    "next_action": {"kind": "check", "argv": ["agmi", "update", "--check"]},
+                    "background": {"enabled": true}
+                },
+                "next_actions": []
+            }),
+            &ui,
+        );
+        assert!(
+            advisory_view.contains(code) && advisory_view.contains(expected_fragment),
+            "{advisory_view}"
         );
     }
 }

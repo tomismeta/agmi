@@ -1486,8 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn native_usage_evidence_enforces_bounds_omits_absent_and_roundtrips_for_v043_rollback() {
-        // Empty, non-object, boolean, negative, or out-of-range fields are dropped without fabricating zeros.
+    fn native_usage_evidence_enforces_bounds_omits_absent_and_roundtrips_for_prior_rollback() {
         assert!(parse_usage(&json!({}), Some("call")).is_none());
         assert!(
             parse_usage(
@@ -1509,7 +1508,6 @@ mod tests {
         assert_eq!(parsed.cache_write_tokens, None);
         assert_eq!(parsed.reasoning_tokens, Some(150));
 
-        // Absent usage omits the JSON key completely on NativeReportedEvidence and observed_route_value.
         let without_usage =
             reported(&json!({"provider": "openai", "model": "gpt-test", "run_id": "run-1"}));
         let serialized_without = serde_json::to_value(&without_usage).unwrap();
@@ -1517,7 +1515,6 @@ mod tests {
         let route_without = observed_route_value(&without_usage, None).unwrap();
         assert!(route_without.get("usage").is_none());
 
-        // Present usage round-trips and stays readable by the v0.4.3 NativeReportedEvidence shape.
         let with_usage = reported(&json!({
             "provider": "opencode-go",
             "model": "deepseek-v4.1-flash",
@@ -1529,15 +1526,15 @@ mod tests {
         assert_eq!(route_with["usage"]["output_tokens"], 420);
 
         #[derive(Deserialize)]
-        struct V043NativeReportedEvidence {
+        struct PriorNativeReportedEvidence {
             provider: Option<Reported<String>>,
             model: Option<Reported<String>>,
             run_id: Option<Reported<String>>,
         }
         let encoded = serde_json::to_vec(&with_usage).unwrap();
-        let v043_read: V043NativeReportedEvidence = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(v043_read.provider.unwrap().value, "opencode-go");
-        assert_eq!(v043_read.model.unwrap().value, "deepseek-v4.1-flash");
-        assert_eq!(v043_read.run_id.unwrap().value, "run-2");
+        let prior_read: PriorNativeReportedEvidence = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(prior_read.provider.unwrap().value, "opencode-go");
+        assert_eq!(prior_read.model.unwrap().value, "deepseek-v4.1-flash");
+        assert_eq!(prior_read.run_id.unwrap().value, "run-2");
     }
 }

@@ -2368,3 +2368,105 @@ fn reads_cli_keeps_unclassified_judge_404s_visible_when_inventory_unavailable() 
         "unclassified judge 404s must not be hidden into background group: {text}"
     );
 }
+
+#[test]
+fn update_production_binary_ignores_all_test_trust_environment_variables() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::Digest;
+
+    let encode_hex = |bytes: &[u8]| {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let assets_dir = root.path().join("staged-fixture");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&assets_dir).unwrap();
+
+    let kp = Ed25519KeyPair::from_seed_unchecked(&[0x77; 32]).unwrap();
+    let pubkey_bytes = kp.public_key().as_ref();
+    let pubkey_hex = encode_hex(pubkey_bytes);
+    let key_id_hex = format!("{:x}", sha2::Sha256::digest(pubkey_bytes));
+
+    let synthetic_version = semver::Version::new(99, 0, 0);
+    let synthetic_commit = "9".repeat(40);
+    let target = "x86_64-unknown-linux-musl";
+    let manifest = format!(
+        "build_format=1\npackage_version={synthetic_version}\ncommit={synthetic_commit}\nsource_dirty=clean\ntarget={target}\nprofile=release\njournal_schema=5\nstop_timeout=infinity\nupdate_protocol=1\nunit_agmi_service_sha256={h}\nunit_agmi_health_service_sha256={h}\nunit_agmi_health_timer_sha256={h}\nadapter_hermes_sha256={h}\nadapter_openclaw_sha256={h}\nbinary_sha256={h}\n",
+        h = "a".repeat(64)
+    );
+    let archive_name = format!("agmi-v{synthetic_version}-{target}.tar.gz");
+    let sources_name = format!("agmi-{synthetic_version}-third-party-sources.tar.gz");
+    let crate_name = format!("agmi-{synthetic_version}.crate");
+    let sums = format!(
+        "{:x}  BUILD-INFO.txt\n{d}  {archive_name}\n{d}  {sources_name}\n{d}  {crate_name}\n",
+        sha2::Sha256::digest(manifest.as_bytes()),
+        d = "b".repeat(64),
+    );
+    let sig_hex = encode_hex(kp.sign(sums.as_bytes()).as_ref());
+    let envelope = format!("agmi-ed25519-v1\n{key_id_hex} {sig_hex}\n");
+    fs::write(assets_dir.join("BUILD-INFO.txt"), &manifest).unwrap();
+    fs::write(assets_dir.join("SHA256SUMS"), &sums).unwrap();
+    fs::write(assets_dir.join("SHA256SUMS.sig"), &envelope).unwrap();
+
+    let output = binary()
+        .env("HOME", &home)
+        .env("AGMI_UPDATE_TEST_ASSETS", &assets_dir)
+        .env("AGMI_UPDATE_TEST_PUBKEY_HEX", &pubkey_hex)
+        .env("AGMI_EXPECT_RELEASE_KEY_IDS", &key_id_hex)
+        .env("AGMI_RELEASE_KEYS", &pubkey_hex)
+        .env("AGMI_UPDATE_RELEASE_KEYS", &pubkey_hex)
+        .env("AGMI_UPDATE_TRUST_KEYS", &pubkey_hex)
+        .env("AGMI_UPDATE_ALLOW_UNSIGNED", "1")
+        .env("AGMI_TRUST_UNSIGNED_UPDATES", "1")
+        .args(["--json", "update", "--dry-run"])
+        .output()
+        .unwrap();
+
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    for secret in [
+        pubkey_hex.as_str(),
+        key_id_hex.as_str(),
+        synthetic_commit.as_str(),
+        assets_dir.to_str().unwrap(),
+    ] {
+        assert!(!stdout_text.contains(secret), "leaked fixture in stdout");
+        assert!(!stderr_text.contains(secret), "leaked fixture in stderr");
+    }
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    if output.status.code() == Some(1) {
+        assert!(output.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        let code = error["error"]["code"].as_str().unwrap();
+        assert!(
+            matches!(
+                code,
+                "update_trust_unavailable"
+                    | "update_signature_missing"
+                    | "update_signature_invalid"
+                    | "update_network_unavailable"
+                    | "update_source_throttled"
+                    | "update_metadata_invalid"
+            ),
+            "unexpected failure code: {code}"
+        );
+    } else {
+        assert!(output.status.success(), "{stderr_text}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_ne!(
+            value["data"]["update"]["published"]["version"],
+            synthetic_version.to_string()
+        );
+        assert_ne!(
+            value["data"]["update"]["published"]["commit"],
+            synthetic_commit
+        );
+    }
+}

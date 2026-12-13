@@ -1,8 +1,8 @@
-//! Explicit latest-stable discovery and verified handoff to the canonical installer.
-//! GitHub HTTPS authenticates the publisher origin; checksums are not signatures.
+use crate::decision::update_policy as policy;
 use crate::{doctor, installer, lifecycle};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,9 +23,17 @@ const API: &str = "https://api.github.com/repos/tomismeta/agmi";
 const DOWNLOAD: &str = "https://github.com/tomismeta/agmi/releases/download";
 const METADATA_LIMIT: usize = 2 * 1024 * 1024;
 const TEXT_LIMIT: usize = 64 * 1024;
+const SIG_LIMIT: usize = 512;
+const SIG_HEADER: &[u8] = b"agmi-ed25519-v1\n";
+const RELEASE_KEYS: &[[u8; 32]] = &[];
 const ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
 const EXPANDED_LIMIT: u64 = 256 * 1024 * 1024;
 const CHILD_LIMIT: usize = doctor::DIAGNOSTIC_CHILD_LIMIT;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_RELEASE_KEYS: Vec<[u8; 32]>;
+}
 const IDENTITY_FIELDS: &[&str] = &[
     "build_format",
     "package_version",
@@ -351,10 +359,174 @@ fn append_drain_arguments(
 }
 
 fn failure(code: &'static str) -> anyhow::Error {
-    lifecycle::LifecycleError {
-        code,
-        message: "Update could not safely complete. Inspect the update outcome; no unverified release is activated.",
-    }.into()
+    let message = match code {
+        "update_signature_missing" => {
+            "Published release signature (SHA256SUMS.sig) is missing. No unverified release is trusted or activated."
+        }
+        "update_signature_invalid" => {
+            "Published release signature failed Ed25519 verification against pinned release keys. No unverified release is trusted or activated."
+        }
+        "update_trust_unavailable" => {
+            "No pinned release signing keys are configured in this build. Network release discovery is disabled; use explicit verified local selection if needed."
+        }
+        "update_version_conflict" => {
+            "Published stable release matches the installed version with a different commit or digest. Online same-version replacement is refused."
+        }
+        _ => {
+            "Update could not safely complete. Inspect the update outcome; no unverified release is activated."
+        }
+    };
+    lifecycle::LifecycleError { code, message }.into()
+}
+
+fn with_active_release_keys<R>(f: impl FnOnce(&[[u8; 32]]) -> R) -> R {
+    #[cfg(test)]
+    {
+        let mut f = Some(f);
+        if let Ok(result) = TEST_RELEASE_KEYS.try_with(|keys| {
+            let f = f.take().unwrap();
+            f(keys.as_slice())
+        }) {
+            return result;
+        }
+        let f = f.take().unwrap();
+        f(RELEASE_KEYS)
+    }
+    #[cfg(not(test))]
+    f(RELEASE_KEYS)
+}
+
+fn release_key_id(key: &[u8; 32]) -> [u8; 32] {
+    let digest = Sha256::digest(key);
+    let mut id = [0u8; 32];
+    id.copy_from_slice(&digest);
+    id
+}
+
+fn release_key_namespace(keys: &[[u8; 32]]) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut unique: Vec<[u8; 32]> = keys.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut hasher = Sha256::new();
+    for key in &unique {
+        hasher.update(key);
+    }
+    Some(format!("signed1:{:x}:", hasher.finalize()))
+}
+
+pub(crate) fn active_release_key_namespace() -> Option<String> {
+    with_active_release_keys(release_key_namespace)
+}
+
+fn trust_ready_for_network() -> Result<()> {
+    #[cfg(test)]
+    if advisory::has_test_transport() {
+        return Ok(());
+    }
+    with_active_release_keys(|keys| {
+        ensure!(!keys.is_empty(), failure("update_trust_unavailable"));
+        Ok(())
+    })
+}
+
+fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_lower_hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = decode_lower_hex_nibble(bytes[idx * 2])?;
+        let lo = decode_lower_hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+struct SignatureRow {
+    key_id: [u8; 32],
+    signature: [u8; 64],
+}
+
+fn parse_signature_row(bytes: &[u8]) -> Option<SignatureRow> {
+    if bytes.len() != 194 || bytes[64] != b' ' || bytes[193] != b'\n' {
+        return None;
+    }
+    let key_id = decode_lower_hex::<32>(&bytes[..64])?;
+    let signature = decode_lower_hex::<64>(&bytes[65..193])?;
+    Some(SignatureRow { key_id, signature })
+}
+
+fn parse_signature_envelope(envelope: &[u8]) -> Result<([SignatureRow; 2], usize)> {
+    ensure!(
+        !envelope.is_empty() && envelope.len() <= SIG_LIMIT && envelope.is_ascii(),
+        failure("update_signature_invalid")
+    );
+    let body = envelope
+        .strip_prefix(SIG_HEADER)
+        .ok_or_else(|| failure("update_signature_invalid"))?;
+    let (first, second) = match body.len() {
+        194 => (body, None),
+        388 => (&body[..194], Some(&body[194..])),
+        _ => return Err(failure("update_signature_invalid")),
+    };
+    let row0 = parse_signature_row(first).ok_or_else(|| failure("update_signature_invalid"))?;
+    if let Some(second) = second {
+        let row1 =
+            parse_signature_row(second).ok_or_else(|| failure("update_signature_invalid"))?;
+        ensure!(
+            row0.key_id < row1.key_id,
+            failure("update_signature_invalid")
+        );
+        Ok(([row0, row1], 2))
+    } else {
+        Ok((
+            [
+                row0,
+                SignatureRow {
+                    key_id: [0; 32],
+                    signature: [0; 64],
+                },
+            ],
+            1,
+        ))
+    }
+}
+
+fn verify_sums_with_keys(sums: &[u8], envelope: &[u8], keys: &[[u8; 32]]) -> Result<()> {
+    ensure!(!keys.is_empty(), failure("update_trust_unavailable"));
+    let (rows, count) = parse_signature_envelope(envelope)?;
+    let mut verified = 0usize;
+    for row in &rows[..count] {
+        let mut known = false;
+        for key in keys {
+            if release_key_id(key) == row.key_id {
+                known = true;
+                UnparsedPublicKey::new(&ED25519, key)
+                    .verify(sums, &row.signature)
+                    .map_err(|_| failure("update_signature_invalid"))?;
+            }
+        }
+        if known {
+            verified += 1;
+        }
+    }
+    ensure!(verified > 0, failure("update_signature_invalid"));
+    Ok(())
+}
+
+fn verify_sums(sums: &[u8], envelope: &[u8]) -> Result<()> {
+    with_active_release_keys(|keys| verify_sums_with_keys(sums, envelope, keys))
 }
 
 fn hex(value: &str, length: usize) -> bool {
@@ -437,34 +609,61 @@ impl Identity {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Ordering {
-    Current(&'static str),
-    Available,
-    Compare,
-    Refused(&'static str),
+fn probe(current: &Identity, published: &Identity) -> policy::Probe {
+    let version = match published.version.cmp_precedence(&current.version) {
+        std::cmp::Ordering::Less => policy::Version::Older,
+        std::cmp::Ordering::Equal => policy::Version::Equal,
+        std::cmp::Ordering::Greater => policy::Version::Newer,
+    };
+    policy::Probe {
+        protocol: published.update_protocol,
+        version,
+        same_digest: current.digest == published.digest,
+        dirty: current.dirty,
+        prerelease: !current.version.pre.is_empty(),
+        metadata: !current.version.build.is_empty(),
+        same_commit: current.commit == published.commit,
+    }
 }
-fn ordering(current: &Identity, published: &Identity) -> Ordering {
-    if published.update_protocol != 1 {
-        return Ordering::Refused("published_installer_protocol_unsupported");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderOutcome {
+    Current(&'static str),
+    Refused(&'static str),
+    Available,
+}
+
+fn map_order(order: policy::Order) -> OrderOutcome {
+    match order {
+        policy::Order::Unsupported => {
+            OrderOutcome::Refused("published_installer_protocol_unsupported")
+        }
+        policy::Order::Identical => OrderOutcome::Current("published_binary_already_installed"),
+        policy::Order::InstalledNewer => OrderOutcome::Current("installed_version_newer"),
+        policy::Order::Dirty => OrderOutcome::Refused("installed_dirty_build_preserved"),
+        policy::Order::Unreleased => OrderOutcome::Refused("installed_unreleased_build_preserved"),
+        policy::Order::Rebuilt => OrderOutcome::Refused("same_commit_different_build_preserved"),
+        policy::Order::VersionConflict => OrderOutcome::Refused("update_version_conflict"),
+        policy::Order::BadBinding => OrderOutcome::Refused("update_ordering_unverified"),
+        policy::Order::Unverified => OrderOutcome::Refused("commit_ordering_unverified"),
+        policy::Order::InstalledAhead => OrderOutcome::Current("installed_commit_newer"),
+        policy::Order::Available => OrderOutcome::Available,
+        policy::Order::Compare => OrderOutcome::Refused("commit_ordering_unverified"),
     }
-    if current.digest == published.digest {
-        return Ordering::Current("published_binary_already_installed");
-    }
-    if current.version > published.version {
-        return Ordering::Current("installed_version_newer");
-    }
-    if current.dirty {
-        return Ordering::Refused("installed_dirty_build_preserved");
-    }
-    if !current.version.pre.is_empty() || !current.version.build.is_empty() {
-        return Ordering::Refused("installed_unreleased_build_preserved");
-    }
-    if current.commit == published.commit {
-        return Ordering::Refused("same_commit_different_build_preserved");
-    }
-    // Version alone does not prove source ordering, including a higher release tag.
-    Ordering::Compare
+}
+
+enum PublicationDecision {
+    TargetIncompatible,
+    CurrentUnavailable,
+    Current(&'static str),
+    Refused(&'static str),
+    Available,
+}
+
+fn target_compatible(target: &str) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64")) && target == "x86_64-unknown-linux-musl"
+        || cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && target == "aarch64-unknown-linux-musl"
 }
 
 #[derive(Deserialize)]
@@ -479,7 +678,8 @@ struct Publication {
     release: Release,
     published: Identity,
     build_info: String,
-    sums: String,
+    archive_name: String,
+    archive_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -676,38 +876,93 @@ async fn fetch(
     );
     Ok(bytes)
 }
-async fn asset_text(client: &Client, asset: &Asset) -> Result<String> {
-    let bytes = fetch(
-        client,
-        &asset.browser_download_url,
-        true,
-        TEXT_LIMIT,
-        Some(asset.size),
-    )
-    .await?;
-    String::from_utf8(bytes).map_err(|_| failure("update_metadata_invalid"))
+struct SignedSums {
+    build_info_sha256: String,
+    target: String,
+    archive_name: String,
+    archive_sha256: String,
+    sources_name: String,
+    crate_name: String,
 }
-fn checksum(sums: &str, name: &str) -> Result<String> {
-    let mut selected = None;
-    let mut names = BTreeSet::new();
-    for line in sums.lines() {
-        ensure!(line.len() >= 67 && line.is_ascii(), "invalid checksum list");
-        let hash = &line[..64];
-        let separator = &line[64..66];
-        let filename = &line[66..];
-        ensure!(
-            hex(hash, 64)
-                && matches!(separator, "  " | " *")
-                && !filename.is_empty()
-                && names.insert(filename),
-            "invalid checksum entry"
-        );
-        if filename == name {
-            selected = Some(hash.to_owned());
-        }
-    }
-    selected.context("checksum not listed")
+
+fn parse_sums_line(line: &str) -> Result<(&str, &str)> {
+    ensure!(line.len() >= 67, failure("update_metadata_invalid"));
+    let hash = &line[..64];
+    let separator = &line[64..66];
+    let filename = &line[66..];
+    ensure!(
+        hex(hash, 64)
+            && separator == "  "
+            && !filename.is_empty()
+            && !filename.contains('/')
+            && !filename.contains('\\')
+            && !filename
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
+        failure("update_metadata_invalid")
+    );
+    Ok((hash, filename))
 }
+
+fn parse_signed_sums(bytes: &[u8], version: &Version) -> Result<SignedSums> {
+    ensure!(
+        version.pre.is_empty()
+            && version.build.is_empty()
+            && !bytes.is_empty()
+            && bytes.len() <= TEXT_LIMIT
+            && bytes.is_ascii()
+            && bytes.last() == Some(&b'\n')
+            && !bytes.contains(&b'\r')
+            && !bytes.contains(&0),
+        failure("update_metadata_invalid")
+    );
+    let body = std::str::from_utf8(&bytes[..bytes.len() - 1])
+        .map_err(|_| failure("update_metadata_invalid"))?;
+    let mut lines = body.split('\n');
+    let line0 = lines
+        .next()
+        .ok_or_else(|| failure("update_metadata_invalid"))?;
+    let line1 = lines
+        .next()
+        .ok_or_else(|| failure("update_metadata_invalid"))?;
+    let line2 = lines
+        .next()
+        .ok_or_else(|| failure("update_metadata_invalid"))?;
+    let line3 = lines
+        .next()
+        .ok_or_else(|| failure("update_metadata_invalid"))?;
+    ensure!(lines.next().is_none(), failure("update_metadata_invalid"));
+    let (build_info_sha256, name0) = parse_sums_line(line0)?;
+    let (archive_sha256, name1) = parse_sums_line(line1)?;
+    let (_, name2) = parse_sums_line(line2)?;
+    let (_, name3) = parse_sums_line(line3)?;
+    let archive_prefix = format!("agmi-v{version}-");
+    let target = name1
+        .strip_prefix(&archive_prefix)
+        .and_then(|rest| rest.strip_suffix(".tar.gz"))
+        .filter(|target| {
+            !target.is_empty()
+                && target
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .ok_or_else(|| failure("update_metadata_invalid"))?;
+    let expected_sources = format!("agmi-{version}-third-party-sources.tar.gz");
+    let expected_crate = format!("agmi-{version}.crate");
+    ensure!(
+        name0 == "BUILD-INFO.txt" && name2 == expected_sources && name3 == expected_crate,
+        failure("update_metadata_invalid")
+    );
+    Ok(SignedSums {
+        build_info_sha256: build_info_sha256.to_owned(),
+        target: target.to_owned(),
+        archive_name: name1.to_owned(),
+        archive_sha256: archive_sha256.to_owned(),
+        sources_name: expected_sources,
+        crate_name: expected_crate,
+    })
+}
+
 fn verify(bytes: &[u8], expected: &str) -> Result<()> {
     ensure!(
         format!("{:x}", Sha256::digest(bytes)) == expected,
@@ -716,40 +971,103 @@ fn verify(bytes: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
-async fn ancestry(client: &Client, current: &Identity, published: &Identity) -> Result<Ordering> {
-    let bytes = fetch(
-        client,
-        &format!("{API}/compare/{}...{}", current.commit, published.commit),
-        false,
-        METADATA_LIMIT,
-        None,
+fn parse_comparison(
+    bytes: &[u8],
+    current: &Identity,
+    published: &Identity,
+) -> Result<policy::Comparison> {
+    let value = crate::protocol::decode_unique_object(bytes)
+        .map_err(|_| failure("update_ordering_unverified"))?;
+    let expected_url = format!("{API}/compare/{}...{}", current.commit, published.commit);
+    let url_exact = value.get("url").and_then(Value::as_str) == Some(expected_url.as_str());
+    let base_exact = value
+        .get("base_commit")
+        .and_then(|base| base.get("sha"))
+        .and_then(Value::as_str)
+        == Some(current.commit.as_str());
+    let merge = match value
+        .get("merge_base_commit")
+        .and_then(|merge| merge.get("sha"))
+        .and_then(Value::as_str)
+    {
+        Some(sha) if hex(sha, 40) => {
+            if sha == current.commit {
+                policy::Merge::Installed
+            } else if sha == published.commit {
+                policy::Merge::Published
+            } else {
+                policy::Merge::Other
+            }
+        }
+        _ => policy::Merge::Invalid,
+    };
+    let status = match value.get("status").and_then(Value::as_str) {
+        Some("ahead") => policy::Status::Ahead,
+        Some("behind") => policy::Status::Behind,
+        _ => policy::Status::Other,
+    };
+    Ok(policy::Comparison {
+        url_exact,
+        base_exact,
+        status,
+        merge,
+        ahead_by: value.get("ahead_by").and_then(Value::as_u64),
+        behind_by: value.get("behind_by").and_then(Value::as_u64),
+    })
+}
+
+fn ancestry_result(
+    bytes: &[u8],
+    current: &Identity,
+    published: &Identity,
+) -> Result<policy::Order> {
+    let cmp = parse_comparison(bytes, current, published)?;
+    Ok(policy::order(probe(current, published), Some(cmp)))
+}
+
+async fn resolve_order(
+    client: &Client,
+    current: &Identity,
+    published: &Identity,
+    bounded: bool,
+) -> Result<policy::Order> {
+    let p = probe(current, published);
+    let initial = policy::order(p, None);
+    if initial != policy::Order::Compare {
+        return Ok(initial);
+    }
+    let bytes = advisory::request_budget(
+        bounded,
+        fetch(
+            client,
+            &format!("{API}/compare/{}...{}", current.commit, published.commit),
+            false,
+            METADATA_LIMIT,
+            None,
+        ),
     )
     .await?;
     ancestry_result(&bytes, current, published)
 }
 
-fn ancestry_result(bytes: &[u8], current: &Identity, published: &Identity) -> Result<Ordering> {
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| failure("update_ordering_unverified"))?;
-    ensure!(
-        value["url"] == format!("{API}/compare/{}...{}", current.commit, published.commit)
-            && value["base_commit"]["sha"] == current.commit
-            && value["merge_base_commit"]["sha"]
-                .as_str()
-                .is_some_and(|value| hex(value, 40)),
-        failure("update_ordering_unverified")
-    );
-    match value["status"].as_str() {
-        Some("ahead")
-            if value["merge_base_commit"]["sha"] == current.commit
-                && value["behind_by"] == 0
-                && value["ahead_by"].as_u64().is_some_and(|n| n > 0) =>
-        {
-            Ok(Ordering::Available)
-        }
-        Some("behind") => Ok(Ordering::Current("installed_commit_newer")),
-        _ => Ok(Ordering::Refused("commit_ordering_unverified")),
+async fn evaluate_publication(
+    client: &Client,
+    current: Option<&Identity>,
+    publication: &Publication,
+    bounded: bool,
+) -> Result<PublicationDecision> {
+    if !target_compatible(&publication.published.target) {
+        return Ok(PublicationDecision::TargetIncompatible);
     }
+    let Some(current) = current else {
+        return Ok(PublicationDecision::CurrentUnavailable);
+    };
+    let decided = resolve_order(client, current, &publication.published, bounded).await?;
+    Ok(match map_order(decided) {
+        OrderOutcome::Current(reason) => PublicationDecision::Current(reason),
+        OrderOutcome::Refused(reason) => PublicationDecision::Refused(reason),
+        OrderOutcome::Available => PublicationDecision::Available,
+    })
 }
 
 // Never unpack the archive. Only copy the single regular root binary into our
@@ -901,9 +1219,14 @@ fn verify_embedded_identity(text: &str, published: &str) -> Result<()> {
 }
 
 fn report(options: &Options<'_>, source: &str) -> Value {
+    let trust = if source == "github_latest_stable" {
+        "Pinned Ed25519 release signature over canonical SHA256SUMS with GitHub HTTPS publisher origin and ancestry gate"
+    } else {
+        "Local operator-selected release or pinned pending transaction; not a signed network discovery"
+    };
     json!({"success":true,"update":{"status":"not_started","reason":"not_started","source":source,
         "check":options.check,"dry_run":options.dry_run,"migrate":options.migrate,"repository":"tomismeta/agmi",
-        "trust":"GitHub HTTPS publisher origin; SHA256 integrity is not an independent signature"},
+        "trust":trust},
         "repair":{"status":if options.repair && options.dry_run {"planned"} else if options.repair {"pending"} else {"not_requested"}},
         "compatibility":{"classification":"not_assessed","migration_required":false,"target_journal_format":null},
         "migration":{"phase":"unknown","participation_resumed":false},
@@ -2025,30 +2348,12 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
         report["update"]["current"]["release"] = json!(selected.release);
     }
     let client = client()?;
-    let Publication {
-        release,
-        published,
-        build_info,
-        sums,
-    } = discover_publication(&client, false).await?;
-    complete_discovery(
-        config_path,
-        options,
-        report,
-        current,
-        &client,
-        Publication {
-            release,
-            published,
-            build_info,
-            sums,
-        },
-    )
-    .await
+    let publication = discover_publication(&client, false).await?;
+    complete_discovery(config_path, options, report, current, &client, publication).await
 }
 
-// Installation and advisory share all publisher/manifest/checksum validation.
 async fn discover_publication(client: &Client, bounded: bool) -> Result<Publication> {
+    trust_ready_for_network()?;
     let metadata = advisory::request_budget(
         bounded,
         fetch(
@@ -2065,28 +2370,79 @@ async fn discover_publication(client: &Client, bounded: bool) -> Result<Publicat
     let version = release
         .version()
         .map_err(|_| failure("update_metadata_invalid"))?;
-    let sums = advisory::request_budget(
+    let has_sig = release
+        .assets
+        .iter()
+        .any(|asset| asset.name == "SHA256SUMS.sig");
+    ensure!(has_sig, failure("update_signature_missing"));
+    let sig_asset = release
+        .asset("SHA256SUMS.sig", SIG_LIMIT)
+        .map_err(|_| failure("update_signature_invalid"))?;
+    let sums_asset = release
+        .asset("SHA256SUMS", TEXT_LIMIT)
+        .map_err(|_| failure("update_metadata_invalid"))?;
+    let sums_bytes = advisory::request_budget(
         bounded,
-        asset_text(client, release.asset("SHA256SUMS", TEXT_LIMIT)?),
+        fetch(
+            client,
+            &sums_asset.browser_download_url,
+            true,
+            TEXT_LIMIT,
+            Some(sums_asset.size),
+        ),
     )
     .await?;
-    let build_info = advisory::request_budget(
+    let sig_bytes = advisory::request_budget(
         bounded,
-        asset_text(client, release.asset("BUILD-INFO.txt", TEXT_LIMIT)?),
+        fetch(
+            client,
+            &sig_asset.browser_download_url,
+            true,
+            SIG_LIMIT,
+            Some(sig_asset.size),
+        ),
     )
     .await?;
-    verify(build_info.as_bytes(), &checksum(&sums, "BUILD-INFO.txt")?)?;
+    verify_sums(&sums_bytes, &sig_bytes)?;
+    let signed = parse_signed_sums(&sums_bytes, &version)?;
+    let build_info_asset = release
+        .asset("BUILD-INFO.txt", TEXT_LIMIT)
+        .map_err(|_| failure("update_asset_unavailable"))?;
+    release
+        .asset(&signed.archive_name, ARCHIVE_LIMIT)
+        .map_err(|_| failure("update_asset_unavailable"))?;
+    release
+        .asset(&signed.sources_name, ARCHIVE_LIMIT)
+        .map_err(|_| failure("update_asset_unavailable"))?;
+    release
+        .asset(&signed.crate_name, ARCHIVE_LIMIT)
+        .map_err(|_| failure("update_asset_unavailable"))?;
+    let build_info_bytes = advisory::request_budget(
+        bounded,
+        fetch(
+            client,
+            &build_info_asset.browser_download_url,
+            true,
+            TEXT_LIMIT,
+            Some(build_info_asset.size),
+        ),
+    )
+    .await?;
+    verify(&build_info_bytes, &signed.build_info_sha256)?;
+    let build_info =
+        String::from_utf8(build_info_bytes).map_err(|_| failure("update_manifest_invalid"))?;
     let published =
         Identity::parse(&build_info, true).map_err(|_| failure("update_manifest_invalid"))?;
     ensure!(
-        published.version == version,
+        published.version == version && published.target == signed.target,
         failure("update_manifest_invalid")
     );
     Ok(Publication {
         release,
         published,
         build_info,
-        sums,
+        archive_name: signed.archive_name,
+        archive_sha256: signed.archive_sha256,
     })
 }
 
@@ -2098,42 +2454,38 @@ async fn complete_discovery(
     client: &Client,
     publication: Publication,
 ) -> Result<Value> {
-    let Publication {
-        release,
-        published,
-        build_info,
-        sums,
-    } = publication;
-    report["update"]["published"] = published.report();
-    report["update"]["published"]["tag"] = json!(release.tag_name);
-    // A musl Linux binary is also compatible with a glibc Linux host. Never infer
-    // compatibility merely from the architecture of an arbitrary asset filename.
-    let compatible = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && published.target == "x86_64-unknown-linux-musl"
-        || cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && published.target == "aarch64-unknown-linux-musl";
+    report["update"]["published"] = publication.published.report();
+    report["update"]["published"]["tag"] = json!(publication.release.tag_name);
+    let compatible = target_compatible(&publication.published.target);
     report["update"]["target_compatible"] = json!(compatible);
-    let archive_name = format!("agmi-v{}-{}.tar.gz", published.version, published.target);
-    let asset = release
-        .asset(&archive_name, ARCHIVE_LIMIT)
-        .map_err(|_| failure("update_asset_unavailable"))?;
-    let archive_digest =
-        checksum(&sums, &archive_name).map_err(|_| failure("update_metadata_invalid"))?;
-    if !compatible {
-        outcome(
-            &mut report,
-            options.dry_run,
-            "unavailable",
-            "published_target_incompatible",
-        );
-        if options.repair && !options.dry_run {
-            report["repair"]["status"] = json!("not_run");
+    let (archive_url, archive_size) = {
+        let asset = publication
+            .release
+            .asset(&publication.archive_name, ARCHIVE_LIMIT)
+            .map_err(|_| failure("update_asset_unavailable"))?;
+        (asset.browser_download_url.clone(), asset.size)
+    };
+    let decision = evaluate_publication(
+        client,
+        current.as_ref().ok().map(|(_, identity)| identity),
+        &publication,
+        false,
+    )
+    .await?;
+    match decision {
+        PublicationDecision::TargetIncompatible => {
+            outcome(
+                &mut report,
+                options.dry_run,
+                "unavailable",
+                "published_target_incompatible",
+            );
+            if options.repair && !options.dry_run {
+                report["repair"]["status"] = json!("not_run");
+            }
+            return Ok(report);
         }
-        return Ok(report);
-    }
-    let (selected, identity) = match current {
-        Ok(current) => current,
-        Err(_) => {
+        PublicationDecision::CurrentUnavailable => {
             outcome(
                 &mut report,
                 options.dry_run,
@@ -2142,15 +2494,8 @@ async fn complete_discovery(
             );
             return Ok(report);
         }
-    };
-    let mut order = ordering(&identity, &published);
-    if order == Ordering::Compare {
-        order = ancestry(client, &identity, &published)
-            .await
-            .unwrap_or(Ordering::Refused("commit_ordering_unverified"));
-    }
-    match order {
-        Ordering::Current(reason) => {
+        PublicationDecision::Current(reason) => {
+            let (selected, _) = current.expect("current identity verified");
             outcome(&mut report, true, "current", reason);
             if !options.dry_run {
                 let mut arguments = vec!["activate".into(), selected.release.clone()];
@@ -2182,13 +2527,19 @@ async fn complete_discovery(
             }
             return Ok(report);
         }
-        Ordering::Refused(reason) => {
+        PublicationDecision::Refused(reason) => {
             outcome(&mut report, options.dry_run, "refused", reason);
             return Ok(report);
         }
-        Ordering::Available => {}
-        Ordering::Compare => unreachable!(),
+        PublicationDecision::Available => {}
     }
+    let (selected, _) = current.expect("current identity verified");
+    let Publication {
+        published,
+        build_info,
+        archive_sha256,
+        ..
+    } = publication;
     outcome(
         &mut report,
         true,
@@ -2198,8 +2549,6 @@ async fn complete_discovery(
     if options.dry_run {
         return Ok(report);
     }
-    // Temporary download storage is separate from configuration, releases and the
-    // durable journal. The canonical installer is the only activation primitive.
     let directory = tempfile::Builder::new()
         .prefix("agmi-update-")
         .tempdir()
@@ -2207,11 +2556,11 @@ async fn complete_discovery(
     let archive_path = directory.path().join("release.tar.gz");
     let mut archive =
         File::create(&archive_path).map_err(|_| failure("update_staging_unavailable"))?;
-    let mut response = response(client, &asset.browser_download_url, true).await?;
+    let mut response = response(client, &archive_url, true).await?;
     ensure!(
         response
             .content_length()
-            .is_none_or(|size| size == asset.size),
+            .is_none_or(|size| size == archive_size),
         failure("update_download_size_invalid")
     );
     let mut count = 0u64;
@@ -2223,7 +2572,7 @@ async fn complete_discovery(
     {
         count += chunk.len() as u64;
         ensure!(
-            count <= asset.size && count <= ARCHIVE_LIMIT as u64,
+            count <= archive_size && count <= ARCHIVE_LIMIT as u64,
             failure("update_download_size_invalid")
         );
         hash.update(&chunk);
@@ -2231,9 +2580,12 @@ async fn complete_discovery(
             .write_all(&chunk)
             .map_err(|_| failure("update_staging_unavailable"))?;
     }
-    ensure!(count == asset.size, failure("update_download_size_invalid"));
     ensure!(
-        format!("{:x}", hash.finalize()) == archive_digest,
+        count == archive_size,
+        failure("update_download_size_invalid")
+    );
+    ensure!(
+        format!("{:x}", hash.finalize()) == archive_sha256,
         failure("update_digest_mismatch")
     );
     drop(archive);

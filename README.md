@@ -30,7 +30,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 ```
 
 `install.sh` verifies the release `SHA256SUMS` and refuses to overwrite a
-symlink or directory. Pin a tag with `AGMI_VERSION=v0.4.1` or choose another
+symlink or directory. Pin a tag with `AGMI_VERSION=v0.5.0` or choose another
 directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust** (needs a C compiler and linker for bundled SQLite):
@@ -65,8 +65,12 @@ MATCH="$(awk -v f="$ARCHIVE" 'NF == 2 && $2 == f { print; c++ } END { exit (c ==
   && rm -rf "$WORK"
 ```
 
-Checksums catch corrupted or altered downloads and rely on GitHub as the
-publisher (there is no separate detached signature).
+From `v0.5.0` onward, GitHub Releases ship a detached pure RFC 8032 Ed25519
+signature (`SHA256SUMS.sig`) over `SHA256SUMS` that `agmi update` verifies
+automatically against compiled release signing keys (and maintainers/operators
+can verify offline with `tools/sign-release.py verify`; see
+[SECURITY.md](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
+`install.sh` and the shell snippet above check `SHA256SUMS` over HTTPS only.
 
 </details>
 
@@ -236,9 +240,15 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: stay stopped and boot-disabled for maintenance
 ```
 
-- **Drain-safe & rollback-safe `v0.4.0 <-> v0.4.1`:** `v0.4.1` stays on journal
-  format 5 with zero schema migration; `--drain-seconds` waits for active
-  AnswerLoop runs to finish cleanly before restarting the controller.
+- **Ed25519-authenticated updates & rollback-safe `v0.4.4 <-> v0.5.0`:**
+  `v0.5.0` stays on journal format 5 with zero schema migration and verifies a
+  pure RFC 8032 Ed25519 signature (`SHA256SUMS.sig`) on every remote release
+  discovery before parsing manifests or downloading archives. Pre-signing
+  `v0.4.4` hosts do not verify `SHA256SUMS.sig` on a first network upgrade;
+  bootstrap them from independently verified assets via
+  `agmi update --binary <staged> --sha256 <digest> --drain-seconds 300`.
+  `--drain-seconds` waits for active AnswerLoop runs to finish cleanly before
+  restarting the controller.
 - **Plain `agmi update` handles journal upgrades** (e.g., v0.3.2 format 4 ->
   format 5): it stops cleanly, runs a policy-preserving conversion, and restores
   your prior service, timer, boot, and pause intent. Ordinary upgrades do not

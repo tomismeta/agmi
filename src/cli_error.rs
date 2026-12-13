@@ -416,13 +416,27 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             )
         ])
     } else if code.starts_with("update_") {
+        let guidance = match code {
+            "update_signature_missing" => {
+                "Published release is missing SHA256SUMS.sig. Do not activate unverified network artifacts; verify release publication or use an independently verified local --binary --sha256 release."
+            }
+            "update_signature_invalid" => {
+                "Published release signature failed Ed25519 verification against pinned release keys. Reject the artifact and inspect release authenticity before retrying."
+            }
+            "update_trust_unavailable" => {
+                "This build has no pinned release signing keys configured for network discovery. Use an independently verified local --binary --sha256 or retained --release activation."
+            }
+            "update_version_conflict" => {
+                "Published stable release matches the installed version with a different commit or digest. Online same-version replacement is refused; inspect installed identity before taking action."
+            }
+            _ => {
+                "Preserve the pinned update record, retained releases and user state. Inspect the reported operation before retrying; failure never authorizes an older-journal restore, stale-intent restart, work replay or uncertainty reset."
+            }
+        };
         json!([
             action(None, &["update", "--help"], false),
             action(None, &["service", "status"], false),
-            instr(
-                "Preserve the pinned update record, retained releases and user state. Inspect the reported operation before retrying; failure never authorizes an older-journal restore, stale-intent restart, work replay or uncertainty reset.",
-                false
-            )
+            instr(guidance, false)
         ])
     } else if code == "credential_rotation_requires_pause" {
         json!([

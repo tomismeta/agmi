@@ -45,9 +45,9 @@ cargo +1.96.0 fmt --all -- --check
 echo "==> cargo clippy --locked --all-targets -- -D warnings"
 cargo +1.96.0 clippy --locked --all-targets -- -D warnings
 
-echo "==> Cargo.lock transport/dependency policy check"
+echo "==> Cargo.lock transport/dependency & package-list policy check"
 python3 -B - <<'PY'
-import subprocess
+import re, subprocess
 tree = subprocess.check_output(
     ["cargo", "+1.96.0", "tree", "--locked", "-e", "features", "-i", "reqwest"],
     text=True,
@@ -55,6 +55,29 @@ tree = subprocess.check_output(
 for forbidden in ("native-tls", "default-tls", "http2", "system-proxy"):
     if forbidden in tree:
         raise SystemExit(f"forbidden reqwest feature detected: {forbidden}\n{tree}")
+
+ring_tree = subprocess.check_output(
+    ["cargo", "+1.96.0", "tree", "--locked", "-i", "ring"],
+    text=True,
+)
+ring_versions = sorted(set(re.findall(r"(?m)^ring v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", ring_tree)))
+if len(ring_versions) != 1:
+    raise SystemExit(f"expected single locked ring version, got {ring_versions}\n{ring_tree}")
+
+pkg_files = [
+    line.strip()
+    for line in subprocess.check_output(
+        ["cargo", "+1.96.0", "package", "--list", "--locked", "--allow-dirty"],
+        text=True,
+    ).splitlines()
+    if line.strip()
+]
+leaked = [
+    p for p in pkg_files
+    if p.startswith(("formal/", "tools/")) or p == "tests/formal_conformance.rs"
+]
+if leaked:
+    raise SystemExit(f"forbidden files leaked into published crate: {leaked}")
 PY
 
 echo "==> cargo test --locked --lib --bin agmi"
@@ -62,6 +85,9 @@ cargo +1.96.0 test --locked --lib --bin agmi
 
 echo "==> python3 -B -m unittest discover -s tests -p test_qualification.py"
 python3 -B -m unittest discover -s tests -p test_qualification.py
+
+echo "==> python3 -B -m unittest discover -s tests -p test_release_signing.py"
+python3 -B -m unittest discover -s tests -p test_release_signing.py
 
 if [[ "$SKIP_FORMAL" -eq 0 ]]; then
   if ! command -v lake >/dev/null 2>&1; then
@@ -206,6 +232,22 @@ expected_theorems = [
     "Agmi.Outcome.terminal_markers_block_pending_refusal_expiry",
     "Agmi.Outcome.duplicate_flight_nonpending_conflict",
     "Agmi.Outcome.terminal_rejection_strict",
+    "Agmi.UpdatePolicy.unsupported_precedes_identity",
+    "Agmi.UpdatePolicy.identical_never_replaces",
+    "Agmi.UpdatePolicy.older_dirty_unreleased_preserved",
+    "Agmi.UpdatePolicy.same_commit_no_rebuild",
+    "Agmi.UpdatePolicy.equal_version_no_replacement",
+    "Agmi.UpdatePolicy.compare_requires_strict_successor",
+    "Agmi.UpdatePolicy.available_iff_exact_descendant",
+    "Agmi.UpdatePolicy.inverse_requires_exact_ancestry",
+    "Agmi.UpdatePolicy.bad_compare_never_available",
+    "Agmi.UpdatePolicy.foreign_pins_hide_good",
+    "Agmi.UpdatePolicy.fresh_requires_active_success_and_time",
+    "Agmi.UpdatePolicy.selected_digest_never_offers_self",
+    "Agmi.UpdatePolicy.failed_or_elapsed_never_fresh",
+    "Agmi.UpdatePolicy.comparison_finishes_in_two_steps",
+    "Agmi.UpdatePolicy.eligible_successor_reachable",
+    "Agmi.UpdatePolicy.fresh_good_visible_until_due",
 ]
 check = "\n".join(["import Agmi"] + [f"#print axioms {t}" for t in expected_theorems])
 proc = subprocess.run(

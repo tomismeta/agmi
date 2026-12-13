@@ -9,32 +9,162 @@ fn compiled_manifest_keeps_fixed_protocol_one_envelope() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires staged Linux publisher assets in AGMI_UPDATE_TEST_ASSETS"]
+#[ignore = "requires staged Linux publisher assets in AGMI_UPDATE_TEST_ASSETS and AGMI_UPDATE_TEST_PUBKEY_HEX"]
 async fn staged_release_passes_protocol_one_updater_verification() -> Result<()> {
     let assets = std::path::PathBuf::from(
         std::env::var_os("AGMI_UPDATE_TEST_ASSETS").context("missing staged release assets")?,
     );
-    let manifest = std::fs::read_to_string(assets.join("BUILD-INFO.txt"))?;
-    let sums = std::fs::read_to_string(assets.join("SHA256SUMS"))?;
-    verify(manifest.as_bytes(), &checksum(&sums, "BUILD-INFO.txt")?)?;
+    let pubkey_hex =
+        std::env::var("AGMI_UPDATE_TEST_PUBKEY_HEX").context("missing test public key hex")?;
+    let test_pubkey =
+        decode_lower_hex::<32>(pubkey_hex.trim().as_bytes()).context("invalid test public key")?;
+    let sums_bytes = std::fs::read(assets.join("SHA256SUMS"))?;
+    let sig_bytes = std::fs::read(assets.join("SHA256SUMS.sig"))?;
+    verify_sums_with_keys(&sums_bytes, &sig_bytes, &[test_pubkey])?;
+    assert!(verify_sums_with_keys(&sums_bytes, &sig_bytes, RELEASE_KEYS).is_err());
+    let manifest_bytes = std::fs::read(assets.join("BUILD-INFO.txt"))?;
+    let manifest = String::from_utf8(manifest_bytes.clone())?;
     let published = Identity::parse(&manifest, true)?;
-    let archive = assets.join(format!(
-        "agmi-v{}-{}.tar.gz",
-        published.version, published.target
-    ));
+    let signed = parse_signed_sums(&sums_bytes, &published.version)?;
+    ensure!(signed.target == published.target, "signed target mismatch");
+    verify(&manifest_bytes, &signed.build_info_sha256)?;
+    let archive_path = assets.join(&signed.archive_name);
+    let sources_path = assets.join(&signed.sources_name);
+    let crate_path = assets.join(&signed.crate_name);
+    let archive_bytes = std::fs::read(&archive_path)?;
+    let sources_bytes = std::fs::read(&sources_path)?;
+    let crate_bytes = std::fs::read(&crate_path)?;
+    verify(&archive_bytes, &signed.archive_sha256)?;
+    let sums_text = std::str::from_utf8(&sums_bytes)?;
+    let sum_lines: Vec<&str> = sums_text.lines().collect();
+    assert_eq!(sum_lines.len(), 4);
+    verify(&sources_bytes, &sum_lines[2][..64])?;
+    verify(&crate_bytes, &sum_lines[3][..64])?;
+    let mut prior_seen = BTreeSet::new();
+    for line in sum_lines {
+        ensure!(
+            line.len() >= 67 && line.is_ascii(),
+            "prior sums shape invalid"
+        );
+        ensure!(
+            hex(&line[..64], 64) && &line[64..66] == "  " && prior_seen.insert(&line[66..]),
+            "prior sums entry invalid"
+        );
+    }
+    assert!(prior_seen.contains("BUILD-INFO.txt"));
+    assert!(prior_seen.contains(signed.archive_name.as_str()));
+    assert!(!prior_seen.contains("SHA256SUMS.sig"));
+    let tag = format!("v{}", published.version);
+    let asset_entries = [
+        ("SHA256SUMS", sums_bytes.len()),
+        ("SHA256SUMS.sig", sig_bytes.len()),
+        ("BUILD-INFO.txt", manifest_bytes.len()),
+        (signed.archive_name.as_str(), archive_bytes.len()),
+        (signed.sources_name.as_str(), sources_bytes.len()),
+        (signed.crate_name.as_str(), crate_bytes.len()),
+    ]
+    .map(|(name, size)| {
+        json!({
+            "name": name,
+            "size": size,
+            "state": "uploaded",
+            "browser_download_url": format!("{DOWNLOAD}/{tag}/{name}")
+        })
+    });
+    let release_json = serde_json::to_vec(&json!({
+        "tag_name": tag,
+        "draft": false,
+        "prerelease": false,
+        "published_at": "2026-01-01T00:00:00Z",
+        "assets": asset_entries
+    }))?;
+    let prior_release: Release = serde_json::from_slice(&release_json)?;
+    assert_eq!(prior_release.version()?, published.version);
+    assert!(prior_release.asset("SHA256SUMS", TEXT_LIMIT).is_ok());
+    assert!(prior_release.asset("BUILD-INFO.txt", TEXT_LIMIT).is_ok());
+    assert!(
+        prior_release
+            .asset(&signed.archive_name, ARCHIVE_LIMIT)
+            .is_ok()
+    );
+    let mut responses = BTreeMap::new();
+    responses.insert(format!("{API}/releases/latest"), release_json);
+    responses.insert(format!("{DOWNLOAD}/{tag}/SHA256SUMS"), sums_bytes);
+    responses.insert(format!("{DOWNLOAD}/{tag}/SHA256SUMS.sig"), sig_bytes);
+    responses.insert(format!("{DOWNLOAD}/{tag}/BUILD-INFO.txt"), manifest_bytes);
+    let client = Client::new();
+    let discovered = TEST_RELEASE_KEYS
+        .scope(
+            vec![test_pubkey],
+            advisory::TEST_TRANSPORT.scope(responses, discover_publication(&client, true)),
+        )
+        .await?;
+    assert_eq!(discovered.published.version, published.version);
+    assert_eq!(discovered.published.digest, published.digest);
+    assert_eq!(discovered.archive_sha256, signed.archive_sha256);
     let directory = tempfile::tempdir()?;
     let binary = directory.path().join("agmi");
-    extract(File::open(archive)?, &binary, &manifest, &published.digest)?;
+    extract(
+        File::open(archive_path)?,
+        &binary,
+        &manifest,
+        &published.digest,
+    )?;
     embedded_identity(&binary, &manifest).await
 }
 
 #[test]
+#[ignore = "requires AGMI_EXPECT_RELEASE_KEY_IDS for release qualification"]
+fn pinned_release_keys_match_expected_ids() {
+    let raw = std::env::var("AGMI_EXPECT_RELEASE_KEY_IDS")
+        .expect("AGMI_EXPECT_RELEASE_KEY_IDS must be set");
+    let mut expected = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        let parsed = decode_lower_hex::<32>(trimmed.as_bytes())
+            .expect("expected release key id must be 64 lowercase hex");
+        assert!(
+            !expected.contains(&parsed),
+            "duplicate expected release key id"
+        );
+        expected.push(parsed);
+    }
+    assert!(
+        (1..=2).contains(&expected.len()),
+        "expected 1..=2 release key ids"
+    );
+    assert!(
+        (1..=2).contains(&RELEASE_KEYS.len()),
+        "RELEASE_KEYS must contain 1..=2 pinned keys"
+    );
+    let mut actual_keys = Vec::new();
+    let mut actual_ids = Vec::new();
+    for key in RELEASE_KEYS {
+        assert!(!actual_keys.contains(key), "duplicate key in RELEASE_KEYS");
+        actual_keys.push(*key);
+        let id = release_key_id(key);
+        assert!(
+            !actual_ids.contains(&id),
+            "duplicate key id in RELEASE_KEYS"
+        );
+        actual_ids.push(id);
+    }
+    expected.sort_unstable();
+    actual_ids.sort_unstable();
+    assert_eq!(actual_ids, expected);
+    let ns = active_release_key_namespace().expect("active namespace required");
+    assert!(ns.starts_with("signed1:") && ns.ends_with(':'));
+}
+
+#[test]
 fn future_journal_keeps_fixed_embedded_protocol_one_envelope() {
+    let future_version = Version::new(2, 0, 0);
+    let current_version = Version::new(1, 0, 0);
     let mut manifest = String::new();
     for key in IDENTITY_FIELDS {
         let value = match *key {
             "build_format" | "update_protocol" => "1".to_owned(),
-            "package_version" => "0.5.0".to_owned(),
+            "package_version" => future_version.to_string(),
             "commit" => "a".repeat(40),
             "source_dirty" => "clean".to_owned(),
             "target" => "x86_64-unknown-linux-musl".to_owned(),
@@ -49,8 +179,8 @@ fn future_journal_keeps_fixed_embedded_protocol_one_envelope() {
     let future = Identity::parse(&published, true).unwrap();
     assert_eq!(future.update_protocol, 1);
     assert_eq!(
-        ordering(&identity("0.4.0", 'd', false), &future),
-        Ordering::Compare
+        policy::order(probe(&identity(current_version, 'd', false), &future), None),
+        policy::Order::Compare
     );
     assert!(verify_embedded_identity(&manifest, &published).is_ok());
     for changed in [
@@ -65,9 +195,11 @@ fn future_journal_keeps_fixed_embedded_protocol_one_envelope() {
         let unsupported =
             published.replace("update_protocol=1", &format!("update_protocol={protocol}"));
         let unsupported = Identity::parse(&unsupported, true).unwrap();
+        let decided = policy::order(probe(&unsupported, &unsupported), None);
+        assert_eq!(decided, policy::Order::Unsupported);
         assert_eq!(
-            ordering(&unsupported, &unsupported),
-            Ordering::Refused("published_installer_protocol_unsupported")
+            map_order(decided),
+            OrderOutcome::Refused("published_installer_protocol_unsupported")
         );
     }
 }
@@ -409,8 +541,10 @@ async fn token_continuation_never_resolves_latest_or_accepts_unpinned_source() {
 
 #[test]
 fn published_metadata_requires_stable_tag_fixed_origin_and_bounded_assets() {
+    let version = Version::new(2, 3, 4);
+    let tag = format!("v{version}");
     let mut release = Release {
-        tag_name: "v0.2.0".into(),
+        tag_name: tag.clone(),
         draft: false,
         prerelease: false,
         published_at: Some("published".into()),
@@ -418,35 +552,38 @@ fn published_metadata_requires_stable_tag_fixed_origin_and_bounded_assets() {
             name: "BUILD-INFO.txt".into(),
             size: 857,
             state: "uploaded".into(),
-            browser_download_url: format!("{DOWNLOAD}/v0.2.0/BUILD-INFO.txt"),
+            browser_download_url: format!("{DOWNLOAD}/{tag}/BUILD-INFO.txt"),
         }],
     };
-    assert_eq!(release.version().unwrap(), Version::new(0, 2, 0));
+    assert_eq!(release.version().unwrap(), version);
     assert!(release.asset("BUILD-INFO.txt", TEXT_LIMIT).is_ok());
     release.assets[0].browser_download_url = "https://example.invalid/BUILD-INFO.txt".into();
     assert!(release.asset("BUILD-INFO.txt", TEXT_LIMIT).is_err());
-    release.assets[0].browser_download_url = format!("{DOWNLOAD}/v0.2.0/BUILD-INFO.txt");
+    release.assets[0].browser_download_url = format!("{DOWNLOAD}/{tag}/BUILD-INFO.txt");
     release.assets[0].size = TEXT_LIMIT as u64 + 1;
     assert!(release.asset("BUILD-INFO.txt", TEXT_LIMIT).is_err());
     release.prerelease = true;
     assert!(release.version().is_err());
     release.prerelease = false;
-    release.tag_name = "v0.2.0-rc.1".into();
+    release.tag_name = format!("{tag}-rc.1");
     assert!(release.version().is_err());
-    release.tag_name = "../v0.2.0".into();
+    release.tag_name = format!("../{tag}");
     assert!(release.version().is_err());
 }
 
 #[test]
 fn ancestry_requires_an_actual_descendant_not_just_a_release_tag() {
-    let current = identity("0.1.0", 'a', false);
-    let published = identity("0.2.0", 'b', false);
+    let current = identity(Version::new(1, 0, 0), 'a', false);
+    let published = identity(Version::new(2, 0, 0), 'b', false);
     let evidence = |status: &str, base: &str, merge: &str, ahead: u64, behind: u64| {
-        serde_json::to_vec(
-            &json!({"url":format!("{API}/compare/{}...{}", current.commit, published.commit),
-            "status":status,"base_commit":{"sha":base},
-            "merge_base_commit":{"sha":merge},"ahead_by":ahead,"behind_by":behind}),
-        )
+        serde_json::to_vec(&json!({
+            "url": format!("{API}/compare/{}...{}", current.commit, published.commit),
+            "status": status,
+            "base_commit": {"sha": base},
+            "merge_base_commit": {"sha": merge},
+            "ahead_by": ahead,
+            "behind_by": behind
+        }))
         .unwrap()
     };
     assert_eq!(
@@ -456,48 +593,100 @@ fn ancestry_requires_an_actual_descendant_not_just_a_release_tag() {
             &published
         )
         .unwrap(),
-        Ordering::Available
+        policy::Order::Available
     );
     assert_eq!(
         ancestry_result(
-            &evidence("behind", &current.commit, &"b".repeat(40), 0, 1),
+            &evidence("behind", &current.commit, &published.commit, 0, 1),
             &current,
             &published
         )
         .unwrap(),
-        Ordering::Current("installed_commit_newer")
+        policy::Order::InstalledAhead
     );
     assert_eq!(
+        map_order(policy::Order::InstalledAhead),
+        OrderOutcome::Current("installed_commit_newer")
+    );
+    for contradictory in [
+        evidence("behind", &current.commit, &current.commit, 0, 1),
+        evidence("behind", &current.commit, &"9".repeat(40), 0, 1),
+        evidence("behind", &current.commit, &published.commit, 1, 1),
+        evidence("behind", &current.commit, &published.commit, 0, 0),
+    ] {
+        assert_eq!(
+            ancestry_result(&contradictory, &current, &published).unwrap(),
+            policy::Order::Unverified
+        );
+    }
+    assert_eq!(
         ancestry_result(
-            &evidence("diverged", &current.commit, &"b".repeat(40), 1, 1),
+            &evidence("diverged", &current.commit, &published.commit, 1, 1),
             &current,
             &published
         )
         .unwrap(),
-        Ordering::Refused("commit_ordering_unverified")
+        policy::Order::Unverified
     );
     assert_eq!(
         ancestry_result(
-            &evidence("ahead", &current.commit, &"b".repeat(40), 1, 0),
+            &evidence("ahead", &current.commit, &published.commit, 1, 0),
             &current,
             &published
         )
         .unwrap(),
-        Ordering::Refused("commit_ordering_unverified")
+        policy::Order::Unverified
     );
-    assert!(
+    assert_eq!(
         ancestry_result(
             &evidence("ahead", &"c".repeat(40), &current.commit, 1, 0),
             &current,
             &published
         )
-        .is_err()
+        .unwrap(),
+        policy::Order::BadBinding
     );
     let bytes = evidence("ahead", &current.commit, &current.commit, 1, 0);
-    assert!(ancestry_result(&bytes, &current, &identity("0.2.0", 'c', false)).is_err());
+    assert_eq!(
+        ancestry_result(
+            &bytes,
+            &current,
+            &identity(Version::new(2, 0, 0), 'c', false)
+        )
+        .unwrap(),
+        policy::Order::BadBinding
+    );
     let mut missing: Value = serde_json::from_slice(&bytes).unwrap();
     missing.as_object_mut().unwrap().remove("url");
-    assert!(ancestry_result(&serde_json::to_vec(&missing).unwrap(), &current, &published).is_err());
+    assert_eq!(
+        ancestry_result(&serde_json::to_vec(&missing).unwrap(), &current, &published).unwrap(),
+        policy::Order::BadBinding
+    );
+    assert_eq!(
+        map_order(policy::Order::BadBinding),
+        OrderOutcome::Refused("update_ordering_unverified")
+    );
+    let duplicate_top = format!(
+        "{{\"url\":\"{API}/compare/{}...{}\",\"status\":\"diverged\",\"status\":\"ahead\",\"base_commit\":{{\"sha\":\"{}\"}},\"merge_base_commit\":{{\"sha\":\"{}\"}},\"ahead_by\":1,\"behind_by\":0}}",
+        current.commit, published.commit, current.commit, current.commit
+    );
+    let duplicate_nested = format!(
+        "{{\"url\":\"{API}/compare/{}...{}\",\"status\":\"ahead\",\"base_commit\":{{\"sha\":\"{}\"}},\"merge_base_commit\":{{\"sha\":\"{}\",\"sha\":\"{}\"}},\"ahead_by\":1,\"behind_by\":0}}",
+        current.commit, published.commit, current.commit, published.commit, current.commit
+    );
+    let duplicate_escaped = format!(
+        "{{\"url\":\"{API}/compare/{}...{}\",\"stat\\u0075s\":\"diverged\",\"status\":\"ahead\",\"base_commit\":{{\"sha\":\"{}\"}},\"merge_base_commit\":{{\"sha\":\"{}\"}},\"ahead_by\":1,\"behind_by\":0}}",
+        current.commit, published.commit, current.commit, current.commit
+    );
+    for raw in [duplicate_top, duplicate_nested, duplicate_escaped] {
+        let err = ancestry_result(raw.as_bytes(), &current, &published).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<lifecycle::LifecycleError>()
+                .unwrap()
+                .code,
+            "update_ordering_unverified"
+        );
+    }
 }
 
 #[test]
@@ -874,9 +1063,9 @@ fn typed_readiness_keeps_independent_step_and_rejects_untyped_argv() {
     assert!(!report.to_string().contains("private-"));
 }
 
-fn identity(version: &str, commit: char, dirty: bool) -> Identity {
+fn identity(version: Version, commit: char, dirty: bool) -> Identity {
     Identity {
-        version: Version::parse(version).unwrap(),
+        version,
         commit: commit.to_string().repeat(40),
         dirty,
         target: "x86_64-unknown-linux-musl".into(),
@@ -884,55 +1073,91 @@ fn identity(version: &str, commit: char, dirty: bool) -> Identity {
         update_protocol: 1,
     }
 }
+
 #[test]
-fn never_replace_newer_dirty_or_same_commit_different_build() {
-    let published = identity("0.1.0", 'a', false);
+fn never_replace_newer_dirty_equal_version_or_same_commit_different_build() {
+    let base = Version::new(2, 0, 0);
+    let newer = Version::new(3, 0, 0);
+    let older = Version::new(1, 0, 0);
+    let published = identity(base.clone(), 'a', false);
     assert_eq!(
-        ordering(&identity("0.2.0", 'b', false), &published),
-        Ordering::Current("installed_version_newer")
+        map_order(policy::order(
+            probe(&identity(newer, 'b', false), &published),
+            None
+        )),
+        OrderOutcome::Current("installed_version_newer")
     );
     assert_eq!(
-        ordering(&identity("0.1.0", 'b', true), &published),
-        Ordering::Refused("installed_dirty_build_preserved")
+        map_order(policy::order(
+            probe(&identity(base.clone(), 'b', true), &published),
+            None
+        )),
+        OrderOutcome::Refused("installed_dirty_build_preserved")
     );
     assert_eq!(
-        ordering(&identity("0.1.0", 'b', false), &published),
-        Ordering::Compare
+        policy::order(probe(&identity(base.clone(), 'b', false), &published), None),
+        policy::Order::VersionConflict
     );
     assert_eq!(
-        ordering(&identity("0.0.1", 'b', false), &published),
-        Ordering::Compare
+        map_order(policy::Order::VersionConflict),
+        OrderOutcome::Refused("update_version_conflict")
+    );
+    assert_eq!(
+        policy::order(probe(&identity(older, 'b', false), &published), None),
+        policy::Order::Compare
     );
     let mut rebuilt = published.clone();
     rebuilt.digest = "b".repeat(64);
     assert_eq!(
-        ordering(&rebuilt, &published),
-        Ordering::Refused("same_commit_different_build_preserved")
+        map_order(policy::order(probe(&rebuilt, &published), None)),
+        OrderOutcome::Refused("same_commit_different_build_preserved")
+    );
+    let pre = Version::parse(&format!("{base}-rc.1")).unwrap();
+    assert_eq!(
+        map_order(policy::order(
+            probe(&identity(pre, 'b', false), &published),
+            None
+        )),
+        OrderOutcome::Refused("installed_unreleased_build_preserved")
+    );
+    let meta = Version::parse(&format!("{base}+local")).unwrap();
+    assert_eq!(
+        map_order(policy::order(
+            probe(&identity(meta, 'b', false), &published),
+            None
+        )),
+        OrderOutcome::Refused("installed_unreleased_build_preserved")
     );
 }
+
 #[test]
 fn incompatible_incoming_installer_is_never_offered_for_activation() {
-    let current = identity("0.1.0", 'a', false);
-    let mut published = identity("0.2.0", 'b', false);
+    let current = identity(Version::new(1, 0, 0), 'a', false);
+    let mut published = identity(Version::new(2, 0, 0), 'b', false);
     for protocol in [0, 2] {
         published.update_protocol = protocol;
         assert_eq!(
-            ordering(&current, &published),
-            Ordering::Refused("published_installer_protocol_unsupported")
+            map_order(policy::order(probe(&current, &published), None)),
+            OrderOutcome::Refused("published_installer_protocol_unsupported")
         );
     }
     published.update_protocol = 1;
-    assert_eq!(ordering(&current, &published), Ordering::Compare);
+    assert_eq!(
+        policy::order(probe(&current, &published), None),
+        policy::Order::Compare
+    );
 }
+
 #[test]
 fn redirect_allowlist_requires_exact_https_asset_hosts_and_paths() {
+    let download_url = format!("{DOWNLOAD}/v{}/agmi", Version::new(1, 0, 0));
     for url in [
         "http://release-assets.githubusercontent.com/github-production-release-asset/a",
         "https://evil.example/github-production-release-asset/a",
         "https://release-assets.githubusercontent.com.evil.example/github-production-release-asset/a",
         "https://user@release-assets.githubusercontent.com/github-production-release-asset/a",
         "https://release-assets.githubusercontent.com:444/github-production-release-asset/a",
-        "https://github.com/tomismeta/agmi/releases/download/v0.1.0/agmi",
+        download_url.as_str(),
         "https://release-assets.githubusercontent.com/other/a",
         "https://objects.githubusercontent.com/github-production-release-asset-nothex!/a",
     ] {
@@ -941,15 +1166,43 @@ fn redirect_allowlist_requires_exact_https_asset_hosts_and_paths() {
     assert!(asset_redirect(&Url::parse("https://release-assets.githubusercontent.com/github-production-release-asset/1/2?signature=opaque").unwrap()));
     assert!(asset_redirect(&Url::parse("https://objects.githubusercontent.com/github-production-release-asset-2e65be/1234?X-Amz-Signature=abc").unwrap()));
 }
+
 #[test]
 fn checksum_rejects_duplicate_malformed_and_mismatching_entries() {
-    let digest = format!("{:x}", Sha256::digest(b"hello"));
-    let sums = format!("{digest}  BUILD-INFO.txt\n");
-    assert_eq!(checksum(&sums, "BUILD-INFO.txt").unwrap(), digest);
-    assert!(checksum(&(sums.clone() + &sums), "BUILD-INFO.txt").is_err());
-    assert!(checksum("invalid", "BUILD-INFO.txt").is_err());
-    assert!(checksum(&sums, "agmi").is_err());
-    assert!(verify(b"changed", &digest).is_err());
+    let version = Version::new(2, 1, 0);
+    let target = "x86_64-unknown-linux-musl";
+    let d0 = format!("{:x}", Sha256::digest(b"hello"));
+    let d1 = "1".repeat(64);
+    let d2 = "2".repeat(64);
+    let d3 = "3".repeat(64);
+    let valid = format!(
+        "{d0}  BUILD-INFO.txt\n{d1}  agmi-v{version}-{target}.tar.gz\n{d2}  agmi-{version}-third-party-sources.tar.gz\n{d3}  agmi-{version}.crate\n"
+    );
+    let parsed = parse_signed_sums(valid.as_bytes(), &version).unwrap();
+    assert_eq!(parsed.build_info_sha256, d0);
+    assert_eq!(parsed.archive_sha256, d1);
+    assert_eq!(parsed.target, target);
+    assert_eq!(
+        parsed.archive_name,
+        format!("agmi-v{version}-{target}.tar.gz")
+    );
+    for bad in [
+        valid.trim_end_matches('\n').as_bytes().to_vec(),
+        format!("{valid}\n").into_bytes(),
+        valid.replace('\n', "\r\n").into_bytes(),
+        valid.replace("  BUILD-INFO.txt", " *BUILD-INFO.txt").into_bytes(),
+        valid.replace(&d0, &d0.to_uppercase()).into_bytes(),
+        format!("{valid}{d0}  SHA256SUMS.sig\n").into_bytes(),
+        format!("{d1}  agmi-v{version}-{target}.tar.gz\n{d0}  BUILD-INFO.txt\n{d2}  agmi-{version}-third-party-sources.tar.gz\n{d3}  agmi-{version}.crate\n").into_bytes(),
+        format!("\u{feff}{valid}").into_bytes(),
+        format!("{d0}  ./BUILD-INFO.txt\n{d1}  agmi-v{version}-{target}.tar.gz\n{d2}  agmi-{version}-third-party-sources.tar.gz\n{d3}  agmi-{version}.crate\n").into_bytes(),
+        format!("{d0}  BUILD-INFO.txt\n{d1}  agmi-v{version}-{target}.tar.gz\n{d2}  agmi-{version}-third-party-sources.tar.gz\n").into_bytes(),
+        b"invalid".to_vec(),
+    ] {
+        assert!(parse_signed_sums(&bad, &version).is_err());
+    }
+    assert!(parse_signed_sums(valid.as_bytes(), &Version::new(2, 2, 0)).is_err());
+    assert!(verify(b"changed", &d0).is_err());
 }
 #[test]
 fn manifest_requires_schema_target_digest_and_unique_identity() {
@@ -2005,5 +2258,465 @@ server.serve_forever()
             e["host"] != "evil.example" && e["path"] != "/github-production-release-asset/1/steal"
         }),
         "cross-origin non-allowlisted target must never be requested"
+    );
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn test_ed25519_keypair(seed_byte: u8) -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let kp = Ed25519KeyPair::from_seed_unchecked(&[seed_byte; 32]).unwrap();
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(kp.public_key().as_ref());
+    (kp, pk)
+}
+
+fn sign_test_envelope(
+    message: &[u8],
+    signers: &[(&ring::signature::Ed25519KeyPair, [u8; 32])],
+) -> Vec<u8> {
+    let mut rows: Vec<([u8; 32], Vec<u8>)> = signers
+        .iter()
+        .map(|(kp, pk)| (release_key_id(pk), kp.sign(message).as_ref().to_vec()))
+        .collect();
+    rows.sort_by_key(|(id, _)| *id);
+    let mut out = SIG_HEADER.to_vec();
+    for (id, sig) in rows {
+        out.extend_from_slice(encode_lower_hex(&id).as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(encode_lower_hex(&sig).as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+fn lifecycle_code(err: &anyhow::Error) -> &str {
+    err.downcast_ref::<lifecycle::LifecycleError>()
+        .unwrap()
+        .code
+}
+
+fn signed_release_fixture(
+    version: &Version,
+    target: &str,
+    commit_char: char,
+    kp: &ring::signature::Ed25519KeyPair,
+    pk: [u8; 32],
+) -> (String, Vec<u8>, Vec<u8>, BTreeMap<String, Vec<u8>>) {
+    let tag = format!("v{version}");
+    let mut manifest = String::new();
+    for key in IDENTITY_FIELDS {
+        let value = match *key {
+            "build_format" | "update_protocol" => "1".to_owned(),
+            "package_version" => version.to_string(),
+            "commit" => commit_char.to_string().repeat(40),
+            "source_dirty" => "clean".to_owned(),
+            "target" => target.to_owned(),
+            "profile" => "release".to_owned(),
+            "journal_schema" => crate::journal::CURRENT_JOURNAL_FORMAT.to_string(),
+            "stop_timeout" => "infinity".to_owned(),
+            _ => "b".repeat(64),
+        };
+        manifest.push_str(&format!("{key}={value}\n"));
+    }
+    manifest.push_str(&format!(
+        "binary_sha256={}\n",
+        commit_char.to_string().repeat(64)
+    ));
+    let archive_name = format!("agmi-v{version}-{target}.tar.gz");
+    let sources_name = format!("agmi-{version}-third-party-sources.tar.gz");
+    let crate_name = format!("agmi-{version}.crate");
+    let sums = format!(
+        "{:x}  BUILD-INFO.txt\n{}  {archive_name}\n{}  {sources_name}\n{}  {crate_name}\n",
+        Sha256::digest(manifest.as_bytes()),
+        "1".repeat(64),
+        "2".repeat(64),
+        "3".repeat(64),
+    );
+    let sums_bytes = sums.into_bytes();
+    let sig_bytes = sign_test_envelope(&sums_bytes, &[(kp, pk)]);
+    let assets = [
+        ("SHA256SUMS", sums_bytes.len()),
+        ("SHA256SUMS.sig", sig_bytes.len()),
+        ("BUILD-INFO.txt", manifest.len()),
+        (archive_name.as_str(), 128),
+        (sources_name.as_str(), 256),
+        (crate_name.as_str(), 64),
+    ]
+    .map(|(name, size)| {
+        json!({
+            "name": name,
+            "size": size,
+            "state": "uploaded",
+            "browser_download_url": format!("{DOWNLOAD}/{tag}/{name}")
+        })
+    });
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        format!("{API}/releases/latest"),
+        serde_json::to_vec(&json!({
+            "tag_name": tag,
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-01-01T00:00:00Z",
+            "assets": assets
+        }))
+        .unwrap(),
+    );
+    responses.insert(format!("{DOWNLOAD}/{tag}/SHA256SUMS"), sums_bytes.clone());
+    responses.insert(
+        format!("{DOWNLOAD}/{tag}/SHA256SUMS.sig"),
+        sig_bytes.clone(),
+    );
+    responses.insert(
+        format!("{DOWNLOAD}/{tag}/BUILD-INFO.txt"),
+        manifest.as_bytes().to_vec(),
+    );
+    (manifest, sums_bytes, sig_bytes, responses)
+}
+
+#[test]
+fn ed25519_rfc8032_vectors_and_noncanonical_signature_enforcement() {
+    let pk1 =
+        decode_lower_hex::<32>(b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            .unwrap();
+    let id1 = encode_lower_hex(&release_key_id(&pk1));
+    let sig1 = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+    let env1 = format!("agmi-ed25519-v1\n{id1} {sig1}\n");
+    verify_sums_with_keys(b"", env1.as_bytes(), &[pk1]).unwrap();
+    assert_eq!(
+        lifecycle_code(&verify_sums_with_keys(b"x", env1.as_bytes(), &[pk1]).unwrap_err()),
+        "update_signature_invalid"
+    );
+    assert_eq!(
+        lifecycle_code(&verify_sums_with_keys(b"", env1.as_bytes(), &[]).unwrap_err()),
+        "update_trust_unavailable"
+    );
+    let mut tampered_sig = sig1.to_owned();
+    tampered_sig.replace_range(0..1, "f");
+    let tampered_env = format!("agmi-ed25519-v1\n{id1} {tampered_sig}\n");
+    assert_eq!(
+        lifecycle_code(&verify_sums_with_keys(b"", tampered_env.as_bytes(), &[pk1]).unwrap_err()),
+        "update_signature_invalid"
+    );
+    let noncanon_sig = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901554c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b";
+    let noncanon_env = format!("agmi-ed25519-v1\n{id1} {noncanon_sig}\n");
+    assert_eq!(
+        lifecycle_code(&verify_sums_with_keys(b"", noncanon_env.as_bytes(), &[pk1]).unwrap_err()),
+        "update_signature_invalid"
+    );
+
+    let pk2 =
+        decode_lower_hex::<32>(b"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+            .unwrap();
+    let id2 = encode_lower_hex(&release_key_id(&pk2));
+    let sig2 = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00";
+    let env2 = format!("agmi-ed25519-v1\n{id2} {sig2}\n");
+    verify_sums_with_keys(b"\x72", env2.as_bytes(), &[pk2]).unwrap();
+    assert_eq!(
+        lifecycle_code(&verify_sums_with_keys(b"\x72", env2.as_bytes(), &[pk1]).unwrap_err()),
+        "update_signature_invalid"
+    );
+}
+
+#[test]
+fn signature_envelope_parser_enforces_strict_grammar_and_rotation_rules() {
+    let (kp_a, pk_a) = test_ed25519_keypair(0x11);
+    let (kp_b, pk_b) = test_ed25519_keypair(0x22);
+    let (kp_c, pk_c) = test_ed25519_keypair(0x33);
+    let mut ordered = [(kp_a, pk_a), (kp_b, pk_b), (kp_c, pk_c)];
+    ordered.sort_by_key(|(_, pk)| release_key_id(pk));
+    let [(kp0, pk0), (kp1, pk1), (kp2, pk2)] = ordered;
+    let msg = b"canonical-sums-payload\n";
+    let id0 = encode_lower_hex(&release_key_id(&pk0));
+    let id1 = encode_lower_hex(&release_key_id(&pk1));
+    let id2 = encode_lower_hex(&release_key_id(&pk2));
+    let sig0 = encode_lower_hex(kp0.sign(msg).as_ref());
+    let sig1 = encode_lower_hex(kp1.sign(msg).as_ref());
+    let sig2 = encode_lower_hex(kp2.sign(msg).as_ref());
+
+    let valid_one = format!("agmi-ed25519-v1\n{id0} {sig0}\n");
+    verify_sums_with_keys(msg, valid_one.as_bytes(), &[pk0]).unwrap();
+    let valid_two = format!("agmi-ed25519-v1\n{id0} {sig0}\n{id1} {sig1}\n");
+    verify_sums_with_keys(msg, valid_two.as_bytes(), &[pk0, pk1]).unwrap();
+    verify_sums_with_keys(msg, valid_two.as_bytes(), &[pk0]).unwrap();
+    verify_sums_with_keys(msg, valid_two.as_bytes(), &[pk1]).unwrap();
+    assert_eq!(
+        lifecycle_code(&verify_sums_with_keys(msg, valid_one.as_bytes(), &[pk1]).unwrap_err()),
+        "update_signature_invalid"
+    );
+    assert_eq!(
+        lifecycle_code(&verify_sums_with_keys(msg, valid_two.as_bytes(), &[pk2]).unwrap_err()),
+        "update_signature_invalid"
+    );
+
+    let mut bad_sig1 = sig1.clone();
+    bad_sig1.replace_range(
+        0..2,
+        if bad_sig1.starts_with("00") {
+            "ff"
+        } else {
+            "00"
+        },
+    );
+    let good_and_bad_known = format!("agmi-ed25519-v1\n{id0} {sig0}\n{id1} {bad_sig1}\n");
+    assert_eq!(
+        lifecycle_code(
+            &verify_sums_with_keys(msg, good_and_bad_known.as_bytes(), &[pk0, pk1]).unwrap_err()
+        ),
+        "update_signature_invalid"
+    );
+    verify_sums_with_keys(msg, good_and_bad_known.as_bytes(), &[pk0]).unwrap();
+
+    let bad_syntax_unknown = format!(
+        "agmi-ed25519-v1\n{id0} {sig0}\n{id1} {}\n",
+        sig1.to_uppercase()
+    );
+    assert_eq!(
+        lifecycle_code(
+            &verify_sums_with_keys(msg, bad_syntax_unknown.as_bytes(), &[pk0]).unwrap_err()
+        ),
+        "update_signature_invalid"
+    );
+
+    for malformed in [
+        Vec::new(),
+        b"agmi-ed25519-v1\n".to_vec(),
+        valid_one.as_bytes()[..valid_one.len() - 1].to_vec(),
+        format!("{valid_one}\n").into_bytes(),
+        valid_one.replace('\n', "\r\n").into_bytes(),
+        format!("agmi-ed25519-v1\r\n{id0} {sig0}\n").into_bytes(),
+        format!("agmi-ed25519-v2\n{id0} {sig0}\n").into_bytes(),
+        format!("agmi-ed25519-v1\n{id0}  {sig0}\n").into_bytes(),
+        format!("agmi-ed25519-v1\n{id0}\t{sig0}\n").into_bytes(),
+        format!("agmi-ed25519-v1\n{} {sig0}\n", id0.to_uppercase()).into_bytes(),
+        format!("agmi-ed25519-v1\n{id0} {}\n", sig0.to_uppercase()).into_bytes(),
+        format!("agmi-ed25519-v1\n{id0} {sig0}\n{id0} {sig0}\n").into_bytes(),
+        format!("agmi-ed25519-v1\n{id1} {sig1}\n{id0} {sig0}\n").into_bytes(),
+        format!("agmi-ed25519-v1\n{id0} {sig0}\n{id1} {sig1}\n{id2} {sig2}\n").into_bytes(),
+        format!("agmi-ed25519-v1\n{id0} {sig0}\0").into_bytes(),
+        valid_one.as_bytes()[..100].to_vec(),
+        vec![b'a'; SIG_LIMIT + 1],
+    ] {
+        assert_eq!(
+            lifecycle_code(&verify_sums_with_keys(msg, &malformed, &[pk0, pk1]).unwrap_err()),
+            "update_signature_invalid"
+        );
+    }
+
+    assert_eq!(release_key_namespace(&[]), None);
+    let ns_ab = release_key_namespace(&[pk0, pk1]).unwrap();
+    let ns_ba = release_key_namespace(&[pk1, pk0]).unwrap();
+    let ns_dup = release_key_namespace(&[pk0, pk1, pk0]).unwrap();
+    assert_eq!(ns_ab, ns_ba);
+    assert_eq!(ns_ab, ns_dup);
+    assert_ne!(ns_ab, release_key_namespace(&[pk0]).unwrap());
+    assert!(ns_ab.starts_with("signed1:") && ns_ab.ends_with(':'));
+}
+
+#[tokio::test]
+async fn discover_publication_enforces_signature_before_manifest_and_six_assets() {
+    let (kp, pk) = test_ed25519_keypair(0x44);
+    let client = Client::new();
+    assert_eq!(
+        lifecycle_code(
+            &TEST_RELEASE_KEYS
+                .sync_scope(Vec::new(), trust_ready_for_network)
+                .unwrap_err()
+        ),
+        "update_trust_unavailable"
+    );
+    TEST_RELEASE_KEYS
+        .sync_scope(vec![pk], trust_ready_for_network)
+        .unwrap();
+    let version = Version::new(2, 0, 0);
+    let tag = format!("v{version}");
+    let target = "x86_64-unknown-linux-musl";
+    let (manifest, sums_bytes, sig_bytes, responses) =
+        signed_release_fixture(&version, target, 'a', &kp, pk);
+
+    let pub_ok = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT.scope(responses.clone(), discover_publication(&client, true)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_ok.published.version, version);
+    assert_eq!(pub_ok.build_info, manifest);
+
+    let empty_trust_err = TEST_RELEASE_KEYS
+        .scope(
+            Vec::new(),
+            advisory::TEST_TRANSPORT.scope(
+                {
+                    let mut no_manifest = responses.clone();
+                    no_manifest.remove(&format!("{DOWNLOAD}/{tag}/BUILD-INFO.txt"));
+                    no_manifest
+                },
+                discover_publication(&client, true),
+            ),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(lifecycle_code(&empty_trust_err), "update_trust_unavailable");
+
+    let mut bad_sig_responses = responses.clone();
+    bad_sig_responses.remove(&format!("{DOWNLOAD}/{tag}/BUILD-INFO.txt"));
+    let mut corrupted_sig = sig_bytes.clone();
+    corrupted_sig[90] = if corrupted_sig[90] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    bad_sig_responses.insert(format!("{DOWNLOAD}/{tag}/SHA256SUMS.sig"), corrupted_sig);
+    let bad_sig_err = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT.scope(bad_sig_responses, discover_publication(&client, true)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(lifecycle_code(&bad_sig_err), "update_signature_invalid");
+
+    let mut missing_sig_responses = responses.clone();
+    let mut meta: Value =
+        serde_json::from_slice(&missing_sig_responses[&format!("{API}/releases/latest")]).unwrap();
+    meta["assets"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|asset| asset["name"] != "SHA256SUMS.sig");
+    missing_sig_responses.insert(
+        format!("{API}/releases/latest"),
+        serde_json::to_vec(&meta).unwrap(),
+    );
+    let missing_sig_err = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT
+                .scope(missing_sig_responses, discover_publication(&client, true)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(lifecycle_code(&missing_sig_err), "update_signature_missing");
+
+    let mut oversized_sig_responses = responses.clone();
+    let mut meta_big: Value =
+        serde_json::from_slice(&oversized_sig_responses[&format!("{API}/releases/latest")])
+            .unwrap();
+    for asset in meta_big["assets"].as_array_mut().unwrap() {
+        if asset["name"] == "SHA256SUMS.sig" {
+            asset["size"] = json!(SIG_LIMIT + 1);
+        }
+    }
+    oversized_sig_responses.insert(
+        format!("{API}/releases/latest"),
+        serde_json::to_vec(&meta_big).unwrap(),
+    );
+    let oversized_err = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT
+                .scope(oversized_sig_responses, discover_publication(&client, true)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(lifecycle_code(&oversized_err), "update_signature_invalid");
+
+    let mut wrong_tag_responses = BTreeMap::new();
+    let wrong_tag = format!("v{}", Version::new(3, 0, 0));
+    let mut meta_tag: Value =
+        serde_json::from_slice(&responses[&format!("{API}/releases/latest")]).unwrap();
+    meta_tag["tag_name"] = json!(wrong_tag);
+    for asset in meta_tag["assets"].as_array_mut().unwrap() {
+        let name = asset["name"].as_str().unwrap().to_owned();
+        asset["browser_download_url"] = json!(format!("{DOWNLOAD}/{wrong_tag}/{name}"));
+    }
+    wrong_tag_responses.insert(
+        format!("{API}/releases/latest"),
+        serde_json::to_vec(&meta_tag).unwrap(),
+    );
+    wrong_tag_responses.insert(format!("{DOWNLOAD}/{wrong_tag}/SHA256SUMS"), sums_bytes);
+    wrong_tag_responses.insert(format!("{DOWNLOAD}/{wrong_tag}/SHA256SUMS.sig"), sig_bytes);
+    let wrong_tag_err = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT
+                .scope(wrong_tag_responses, discover_publication(&client, true)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(lifecycle_code(&wrong_tag_err), "update_metadata_invalid");
+
+    for dropped in [
+        format!("agmi-v{version}-{target}.tar.gz"),
+        format!("agmi-{version}-third-party-sources.tar.gz"),
+        format!("agmi-{version}.crate"),
+        "BUILD-INFO.txt".to_owned(),
+    ] {
+        let mut missing_asset = responses.clone();
+        let mut m: Value =
+            serde_json::from_slice(&missing_asset[&format!("{API}/releases/latest")]).unwrap();
+        m["assets"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|asset| asset["name"] != dropped);
+        missing_asset.insert(
+            format!("{API}/releases/latest"),
+            serde_json::to_vec(&m).unwrap(),
+        );
+        let err = TEST_RELEASE_KEYS
+            .scope(
+                vec![pk],
+                advisory::TEST_TRANSPORT.scope(missing_asset, discover_publication(&client, true)),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(lifecycle_code(&err), "update_asset_unavailable");
+    }
+
+    let (_, _, _, unsupported_responses) =
+        signed_release_fixture(&version, "sparc-unknown-none", 'a', &kp, pk);
+    let unsupported_pub = TEST_RELEASE_KEYS
+        .scope(
+            vec![pk],
+            advisory::TEST_TRANSPORT
+                .scope(unsupported_responses, discover_publication(&client, true)),
+        )
+        .await
+        .unwrap();
+    let cur = identity(Version::new(1, 0, 0), 'd', false);
+    assert!(matches!(
+        evaluate_publication(&client, Some(&cur), &unsupported_pub, true)
+            .await
+            .unwrap(),
+        PublicationDecision::TargetIncompatible
+    ));
+
+    let same_ver_diff_commit = identity(version.clone(), 'e', false);
+    let no_compare_res = advisory::TEST_TRANSPORT
+        .scope(
+            BTreeMap::new(),
+            resolve_order(&client, &same_ver_diff_commit, &pub_ok.published, true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_compare_res, policy::Order::VersionConflict);
+    assert_eq!(
+        map_order(no_compare_res),
+        OrderOutcome::Refused("update_version_conflict")
     );
 }

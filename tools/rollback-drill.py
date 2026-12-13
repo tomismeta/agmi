@@ -180,8 +180,8 @@ def check_disposable_account(allow_rehearsal: bool):
         raise SystemExit(f"HOME ({env_home!r}) must be set and match passwd home ({pw.pw_dir!r})")
 
 
-def run_json(binary: str, args: list[str], expect_ok=None):
-    res = subprocess.run([binary, "--json"] + args, capture_output=True, text=True)
+def run_json(binary: str, args: list[str], expect_ok=None, env=None):
+    res = subprocess.run([binary, "--json"] + args, capture_output=True, text=True, env=env)
     out = res.stdout.strip() or (res.stderr.strip() if res.returncode != 0 else "")
     if not out:
         raise AssertionError(
@@ -280,7 +280,7 @@ def main():
             code = (untouched_chk.get("error") or {}).get("code")
             check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
-            f"PASS [1a/12]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
+            f"PASS [1a/13]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
         )
 
@@ -301,7 +301,7 @@ def main():
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
-        print(f"PASS [1b/12]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
+        print(f"PASS [1b/13]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
@@ -354,7 +354,7 @@ def main():
         check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
         check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
         check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
-        print(f"PASS [2/12]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
+        print(f"PASS [2/13]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
         check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
@@ -366,12 +366,12 @@ def main():
         check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
         check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
-        print(f"PASS [3/12]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
+        print(f"PASS [3/13]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
         check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
-        print(f"PASS [4/12]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
+        print(f"PASS [4/13]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
         addr_live = "poa1" + ("1" * 32)
@@ -598,7 +598,7 @@ mode = "off"
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
             check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
-            print(f"PASS [5/12]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
+            print(f"PASS [5/13]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET next_at=? WHERE id=20", (int(time.time()) + 3600,))
@@ -683,7 +683,7 @@ mode = "off"
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
             check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
-            print(f"PASS [6/12]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
+            print(f"PASS [6/13]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 22)")
@@ -743,7 +743,7 @@ mode = "off"
             con.close()
             check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
             check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
-            print(f"PASS [7/12]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
+            print(f"PASS [7/13]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -956,7 +956,7 @@ mode = "off"
                 run_complete_epoch(301, "equal_grade_22", cand, prior, c_lbl, p_lbl, 2)
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
                 print(
-                    f"PASS [8/12]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
+                    f"PASS [8/13]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
                 )
 
                 def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False):
@@ -1089,7 +1089,7 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/12]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
+                    f"PASS [9/13]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
@@ -1423,7 +1423,7 @@ mode = "off"
                 f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
             )
             print(
-                f"PASS [10/12]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
+                f"PASS [10/13]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
                 f"real sealed-apply before/after commit auth=0/0, single writer-open before/after commit auth="
                 f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
@@ -1584,7 +1584,7 @@ mode = "off"
                 f"isolated prior retry did not prove downgrade hazard: res={prior_retry} hits={reg_hits}",
             )
             print(
-                f"PASS [11/12]: {c_lbl} surfaced & enforced rollback_hold on predecessor duplicate-ok canonical capture "
+                f"PASS [11/13]: {c_lbl} surfaced & enforced rollback_hold on predecessor duplicate-ok canonical capture "
                 f"(bytes unchanged, 0 network hits), while isolated {p_lbl} proved last-key-wins retry hazard (attempt=2)"
             )
         finally:
@@ -2494,12 +2494,325 @@ mode = "manual"
                 f"unexpected final dispatch totals: {sched_state}",
             )
             print(
-                f"PASS [12/12]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
+                f"PASS [12/13]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
                 f"simultaneous 2-lane subset reset (ep401 {winner_401}->{loser_401}, ep402 {winner_402}->{loser_402}, hidden judge=1 preserved), "
                 f"observed bidirectional revoked-grant negative controls, and exact revision/seq/grant conservation (seq=1..7)"
             )
         finally:
             sched_srv.shutdown()
+
+        acct_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        durable_dir = acct_home / ".local" / "share" / "agmi" / "update-advisory"
+        durable_rec = durable_dir / "update.json"
+        durable_lock = durable_dir / "update.lock"
+        legacy_dir = acct_home / ".cache" / "agmi"
+        legacy_rec = legacy_dir / "update.json"
+        legacy_lock = legacy_dir / "update.lock"
+        managed_probe_paths = (
+            acct_home / ".local" / "share" / "agmi" / "releases",
+            acct_home / ".local" / "bin" / "agmi",
+            acct_home / ".config" / "systemd" / "user" / "agmi.service",
+        )
+        preexisting_adv = any(
+            p.exists() or p.is_symlink()
+            for p in (durable_dir, legacy_rec, legacy_lock, *managed_probe_paths)
+        )
+        if preexisting_adv:
+            if not args.allow_rehearsal:
+                raise AssertionError(
+                    f"Case 13 requires a clean disposable home without pre-existing advisory/managed state under {acct_home}"
+                )
+            print(
+                f"SKIP [13/13] (rehearsal): pre-existing account advisory or managed files under {acct_home} preserved; "
+                "run under an isolated disposable UID to execute Case 13"
+            )
+        else:
+            created_dirs: list[Path] = []
+            adv_env = dict(os.environ)
+            adv_env["HOME"] = str(acct_home)
+            adv_env.pop("XDG_CACHE_HOME", None)
+
+            def ensure_owned_dir(target_dir: Path, leaf_mode: int = 0o700) -> None:
+                missing: list[Path] = []
+                cur_d = target_dir
+                while cur_d != acct_home and not cur_d.exists():
+                    missing.append(cur_d)
+                    cur_d = cur_d.parent
+                for d in reversed(missing):
+                    d.mkdir(mode=0o700)
+                    os.chmod(d, 0o700)
+                    created_dirs.append(d)
+                os.chmod(target_dir, leaf_mode)
+
+            def write_mode600_json(path: Path, payload: dict) -> bytes:
+                raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, raw)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.chmod(path, 0o600)
+                return raw
+
+            def touch_mode600(path: Path) -> None:
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.chmod(path, 0o600)
+
+            def reset_advisory_dirs() -> None:
+                for f in (durable_rec, durable_lock, legacy_rec, legacy_lock):
+                    if f.exists() or f.is_symlink():
+                        f.unlink()
+                if durable_dir.is_dir():
+                    durable_dir.rmdir()
+
+            pub_manifest = "\n".join([
+                "build_format=1",
+                "package_version=9.9.9",
+                f"commit={'c' * 40}",
+                "source_dirty=clean",
+                "target=x86_64-unknown-linux-musl",
+                "profile=release",
+                "journal_schema=5",
+                "stop_timeout=infinity",
+                "update_protocol=1",
+                f"unit_agmi_service_sha256={'d' * 64}",
+                f"unit_agmi_health_service_sha256={'d' * 64}",
+                f"unit_agmi_health_timer_sha256={'d' * 64}",
+                f"adapter_hermes_sha256={'d' * 64}",
+                f"adapter_openclaw_sha256={'d' * 64}",
+                f"binary_sha256={'e' * 64}",
+            ]) + "\n"
+            unmanaged_ctx = '"unmanaged":null:null:null:null'
+            adv_now = int(time.time())
+            floor_ts = adv_now + 3600
+            due_ts = adv_now + 21600
+            good_entry_unprefixed = {
+                "checked_at": adv_now - 20,
+                "context": unmanaged_ctx,
+                "availability": "available",
+                "reason": "published_release_descends_current",
+                "manifest": pub_manifest,
+                "tag": "v9.9.9",
+                "archive_sha256": "b" * 64,
+            }
+
+            try:
+                # 13a: Prior (v0.4.4) adopts & writes unprefixed positive Good + active durable throttle/due floor.
+                ensure_owned_dir(legacy_dir, 0o700)
+                touch_mode600(legacy_lock)
+                write_mode600_json(
+                    legacy_rec,
+                    {
+                        "format": 1,
+                        "source": "https://api.github.com/repos/tomismeta/agmi",
+                        "context": unmanaged_ctx,
+                        "started_at": adv_now - 30,
+                        "finished_at": adv_now - 10,
+                        "attempt_id": f"prior-good-{run_tag}",
+                        "outcome": "success",
+                        "reason": "published_release_descends_current",
+                        "next_due_at": due_ts,
+                        "retry_not_before": floor_ts,
+                        "good": good_entry_unprefixed,
+                    },
+                )
+                chk_p_a = run_json(prior, ["--config", str(cfg), "update", "--check"], expect_ok=False, env=adv_env)
+                check(
+                    chk_p_a["type"] == "update"
+                    and chk_p_a["data"]["update"]["reason"] == "source_retry_not_before",
+                    f"{p_lbl} update --check did not adopt and enforce source_retry_not_before: {chk_p_a}",
+                )
+                check(durable_rec.is_file() and not legacy_rec.exists(), "prior did not adopt advisory record cleanly")
+                durable_bytes_a = durable_rec.read_bytes()
+                parsed_a = json.loads(durable_bytes_a.decode("utf-8"))
+                check(
+                    parsed_a.get("format") == 2
+                    and parsed_a.get("context") == unmanaged_ctx
+                    and (parsed_a.get("good") or {}).get("context") == unmanaged_ctx
+                    and parsed_a.get("retry_not_before") == floor_ts
+                    and parsed_a.get("next_due_at") == due_ts,
+                    f"unexpected {p_lbl}-written durable advisory record: {parsed_a}",
+                )
+
+                st_p_a = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True, env=adv_env)
+                adv_p_a = st_p_a["data"]["release_advisory"]
+                check(
+                    adv_p_a["storage"] == "durable"
+                    and adv_p_a["availability"] == "available"
+                    and adv_p_a["latest_version"] == "9.9.9"
+                    and adv_p_a["retry_not_before"] == floor_ts
+                    and adv_p_a["next_due_at"] == due_ts,
+                    f"{p_lbl} status did not expose unprefixed positive Good control: {adv_p_a}",
+                )
+
+                for cmd_args, exp_ok in (
+                    (["--config", str(cfg), "status"], True),
+                    (["--config", str(cfg), "health", "--min-free-mib", "0"], None),
+                ):
+                    res_c_a = run_json(cand, cmd_args, expect_ok=exp_ok, env=adv_env)
+                    adv_c_a = res_c_a["data"]["release_advisory"]
+                    check(
+                        adv_c_a["storage"] == "durable"
+                        and adv_c_a["availability"] != "available"
+                        and adv_c_a["availability"] == "unknown"
+                        and adv_c_a.get("latest_version") is None
+                        and adv_c_a.get("checked_at") is None
+                        and adv_c_a.get("last_good") is None
+                        and adv_c_a["retry_not_before"] == floor_ts
+                        and adv_c_a["next_due_at"] == due_ts
+                        and adv_c_a["reason"] == "source_retry_not_before",
+                        f"{c_lbl} {cmd_args[-1]} trusted unprefixed Good or dropped floor: {adv_c_a}",
+                    )
+                check(durable_rec.read_bytes() == durable_bytes_a, f"{c_lbl} status/health mutated advisory record")
+
+                chk_c_a = run_json(cand, ["--config", str(cfg), "update", "--check"], expect_ok=False, env=adv_env)
+                check(
+                    chk_c_a["type"] == "update"
+                    and chk_c_a["data"]["update"]["reason"] == "source_retry_not_before"
+                    and chk_c_a["data"]["release_advisory"]["availability"] != "available",
+                    f"{c_lbl} update --check did not preserve prior retry_not_before floor: {chk_c_a}",
+                )
+                check(durable_rec.read_bytes() == durable_bytes_a, f"{c_lbl} update --check mutated floored advisory record")
+
+                # 13b: Prior (v0.4.4) adopts & writes an unfinished-attempt fence carrying unprefixed positive Good.
+                reset_advisory_dirs()
+                ensure_owned_dir(legacy_dir, 0o700)
+                touch_mode600(legacy_lock)
+                write_mode600_json(
+                    legacy_rec,
+                    {
+                        "format": 1,
+                        "source": "https://api.github.com/repos/tomismeta/agmi",
+                        "context": unmanaged_ctx,
+                        "started_at": adv_now - 30,
+                        "finished_at": None,
+                        "attempt_id": f"prior-inc-{run_tag}",
+                        "outcome": "in_progress",
+                        "reason": "check_in_progress",
+                        "next_due_at": due_ts,
+                        "retry_not_before": None,
+                        "good": dict(good_entry_unprefixed, checked_at=adv_now - 120),
+                    },
+                )
+                chk_p_b = run_json(prior, ["--config", str(cfg), "update", "--check"], expect_ok=False, env=adv_env)
+                check(
+                    chk_p_b["type"] == "update"
+                    and chk_p_b["data"]["update"]["reason"] == "previous_attempt_incomplete",
+                    f"{p_lbl} update --check did not adopt unfinished-attempt record: {chk_p_b}",
+                )
+                check(durable_rec.is_file() and not legacy_rec.exists(), "prior did not adopt unfinished advisory record")
+                durable_bytes_b = durable_rec.read_bytes()
+
+                for cmd_args, exp_ok in (
+                    (["--config", str(cfg), "status"], True),
+                    (["--config", str(cfg), "health", "--min-free-mib", "0"], None),
+                ):
+                    res_c_b = run_json(cand, cmd_args, expect_ok=exp_ok, env=adv_env)
+                    adv_c_b = res_c_b["data"]["release_advisory"]
+                    check(
+                        adv_c_b["storage"] == "durable"
+                        and adv_c_b["availability"] != "available"
+                        and adv_c_b["availability"] == "unknown"
+                        and adv_c_b.get("latest_version") is None
+                        and adv_c_b.get("checked_at") is None
+                        and adv_c_b.get("last_good") is None
+                        and adv_c_b["reason"] == "previous_attempt_incomplete"
+                        and adv_c_b["next_due_at"] == due_ts
+                        and (adv_c_b.get("next_action") or {}).get("kind") == "unavailable"
+                        and (adv_c_b.get("next_action") or {}).get("reason") == "previous_attempt_incomplete",
+                        f"{c_lbl} {cmd_args[-1]} failed unfinished-attempt fence check: {adv_c_b}",
+                    )
+                check(durable_rec.read_bytes() == durable_bytes_b, f"{c_lbl} status/health mutated unfinished advisory record")
+
+                chk_c_b = run_json(cand, ["--config", str(cfg), "update", "--check"], expect_ok=False, env=adv_env)
+                check(
+                    chk_c_b["type"] == "update"
+                    and chk_c_b["data"]["update"]["reason"] == "previous_attempt_incomplete",
+                    f"{c_lbl} update --check bypassed unfinished-attempt fence: {chk_c_b}",
+                )
+                check(durable_rec.read_bytes() == durable_bytes_b, f"{c_lbl} update --check mutated unfinished advisory record")
+
+                # 13c: Reverse direction — prior (v0.4.4) cleanly reads unchanged format-2 signed1-prefixed record.
+                signed_ctx = f"signed1:{'a' * 64}:{unmanaged_ctx}"
+                durable_bytes_c = write_mode600_json(
+                    durable_rec,
+                    {
+                        "format": 2,
+                        "source": "https://api.github.com/repos/tomismeta/agmi",
+                        "context": signed_ctx,
+                        "started_at": adv_now - 30,
+                        "finished_at": adv_now - 10,
+                        "attempt_id": f"cand-signed-{run_tag}",
+                        "outcome": "success",
+                        "reason": "published_release_descends_current",
+                        "next_due_at": due_ts,
+                        "retry_not_before": floor_ts,
+                        "good": dict(good_entry_unprefixed, context=signed_ctx),
+                        "adoption": {
+                            "phase": "ready",
+                            "legacy_path": str(legacy_rec),
+                            "source_sha256": None,
+                        },
+                    },
+                )
+                for cmd_args, exp_ok in (
+                    (["--config", str(cfg), "status"], True),
+                    (["--config", str(cfg), "health", "--min-free-mib", "0"], None),
+                ):
+                    res_p_c = run_json(prior, cmd_args, expect_ok=exp_ok, env=adv_env)
+                    adv_p_c = res_p_c["data"]["release_advisory"]
+                    check(
+                        adv_p_c["storage"] == "durable"
+                        and adv_p_c["retry_not_before"] == floor_ts
+                        and adv_p_c["next_due_at"] == due_ts
+                        and adv_p_c["reason"] == "source_retry_not_before",
+                        f"{p_lbl} {cmd_args[-1]} failed to read candidate signed1-prefixed advisory record: {adv_p_c}",
+                    )
+                chk_p_c = run_json(prior, ["--config", str(cfg), "update", "--check"], expect_ok=False, env=adv_env)
+                check(
+                    chk_p_c["type"] == "update"
+                    and chk_p_c["data"]["update"]["reason"] == "source_retry_not_before",
+                    f"{p_lbl} update --check failed on candidate signed1-prefixed advisory record: {chk_p_c}",
+                )
+                check(durable_rec.read_bytes() == durable_bytes_c, f"{p_lbl} mutated signed1-prefixed advisory record")
+                print(
+                    f"PASS [13/13]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
+                    f"({c_lbl} hid unprefixed {p_lbl} Good and preserved retry_not_before + unfinished-attempt fence with 0 mutation; "
+                    f"{p_lbl} cleanly read unchanged signed1-prefixed format-2 record)"
+                )
+            finally:
+                for f in (durable_rec, durable_lock, legacy_rec, legacy_lock):
+                    if f.exists() or f.is_symlink():
+                        try:
+                            f.unlink()
+                        except OSError:
+                            pass
+                for d in (durable_dir, *reversed(created_dirs)):
+                    try:
+                        if d.is_dir():
+                            d.rmdir()
+                    except OSError:
+                        pass
+                # Also remove .local/share/agmi / .local/share / .local if empty and newly created by prior.
+                for maybe_empty in (
+                    acct_home / ".local" / "share" / "agmi",
+                    acct_home / ".local" / "share",
+                    acct_home / ".local",
+                ):
+                    try:
+                        if maybe_empty.is_dir():
+                            maybe_empty.rmdir()
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":

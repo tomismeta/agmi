@@ -4,30 +4,43 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Published release tag to upload (for example v0.4.1)'
+        description: 'Published release tag to upload (for example v0.5.0)'
         required: true
         type: string
       dry_run:
-        description: 'Verify release assets and dry-run package without minting an OIDC token or uploading'
+        description: 'Verify signed release assets and dry-run package without minting an OIDC token or uploading'
         required: false
         default: false
         type: boolean
 
 permissions: {}
 
+env:
+  # Workflow-pinned Ed25519 release signing public keys, independent of downloaded assets and tag code.
+  # JSON array of 1 or 2 objects: {"key_id": "<64-lowerhex-sha256-of-raw-pubkey>", "pubkey_hex": "<64-lowerhex-raw-ed25519-pubkey>"}.
+  # An empty array fails closed until the offline release signing key is provisioned and audited.
+  PINNED_RELEASE_KEYS_JSON: '[]'
+
 concurrency:
   group: publish-crate-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish qualified crate via Trusted Publishing
-    environment: release
+  verify:
+    name: Verify signed GitHub Release & dry-run .crate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      commit: ${{ steps.verify.outputs.commit }}
+      sums_sha256: ${{ steps.verify.outputs.sums_sha256 }}
+      sig_sha256: ${{ steps.verify.outputs.sig_sha256 }}
+      crate_sha256: ${{ steps.verify.outputs.crate_sha256 }}
+      already_published: ${{ steps.verify.outputs.already_published }}
+      toolchain: ${{ steps.verify.outputs.toolchain }}
     defaults:
       run:
         shell: bash
@@ -46,14 +59,24 @@ jobs:
           echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - name: Checkout trusted workflow verifier tools
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-tools
+          sparse-checkout: tools
+          persist-credentials: false
+          fetch-depth: 1
+
       - name: Checkout exact release tag
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: refs/tags/${{ steps.validate.outputs.tag }}
+          path: tag-src
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Verify GitHub Release assets, tag commit, and crates.io status
+      - name: Verify signed 6-asset GitHub Release, binary/crate bindings, and crates.io status
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,65 +84,143 @@ jobs:
           CRATE_VERSION: ${{ steps.validate.outputs.version }}
         run: |
           set -euo pipefail
-          test -z "$(git status --porcelain)"
-          actual_tag="$(git describe --tags --exact-match --match 'v[0-9]*')"
+          test -z "$(git -C tag-src status --porcelain)"
+          actual_tag="$(git -C tag-src describe --tags --exact-match --match 'v[0-9]*')"
           test "$actual_tag" = "$RELEASE_TAG"
-          head_commit="$(git rev-parse HEAD)"
+          head_commit="$(git -C tag-src rev-parse HEAD)"
+
+          target="x86_64-unknown-linux-musl"
+          archive="agmi-v${CRATE_VERSION}-${target}.tar.gz"
+          sources="agmi-${CRATE_VERSION}-third-party-sources.tar.gz"
+          crate="agmi-${CRATE_VERSION}.crate"
+
+          # Verify exact 6-asset inventory on the GitHub Release before downloading.
+          release_assets_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
+          python3 -B - "$release_assets_json" "$archive" "$sources" "$crate" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          expected = sorted([
+              "BUILD-INFO.txt",
+              "SHA256SUMS",
+              "SHA256SUMS.sig",
+              sys.argv[2],
+              sys.argv[3],
+              sys.argv[4],
+          ])
+          names = [a.get("name") for a in data.get("assets", [])]
+          if sorted(names) != expected or len(names) != len(expected):
+              raise SystemExit(f"GitHub Release assets mismatch: got {sorted(names)} != expected {expected}")
+          PY
 
           assets_dir="$RUNNER_TEMP/release-assets"
+          rm -rf "$assets_dir"
           mkdir -p "$assets_dir"
-          crate="agmi-${CRATE_VERSION}.crate"
           gh release download "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "BUILD-INFO.txt" \
             --pattern "SHA256SUMS" \
+            --pattern "SHA256SUMS.sig" \
+            --pattern "$archive" \
+            --pattern "$sources" \
             --pattern "$crate" \
             --dir "$assets_dir"
 
-          python3 -B - "$assets_dir" "$CRATE_VERSION" "$head_commit" <<'PY'
-          import hashlib, pathlib, sys, urllib.error, urllib.request, json
+          # Materialize workflow-pinned public keys (fail-closed if empty or invalid) and verify signature FIRST.
+          pub_dir="$RUNNER_TEMP/pinned-pubkeys"
+          rm -rf "$pub_dir"
+          install -d -m 0700 "$pub_dir"
+          python3 -B - "$pub_dir" "$assets_dir" "$CRATE_VERSION" "$target" "$head_commit" \
+            "$GITHUB_WORKSPACE/trusted-tools/tools/sign-release.py" <<'PY'
+          import base64, hashlib, json, os, pathlib, re, subprocess, sys
 
-          assets = pathlib.Path(sys.argv[1])
-          version = sys.argv[2]
-          head_commit = sys.argv[3]
-          crate_name = f"agmi-{version}.crate"
+          pub_dir = pathlib.Path(sys.argv[1])
+          assets_dir = sys.argv[2]
+          version = sys.argv[3]
+          target = sys.argv[4]
+          head_commit = sys.argv[5]
+          sign_tool = sys.argv[6]
 
-          sums = {}
-          for raw in (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
-              if not raw.strip():
-                  continue
-              parts = raw.split("  ", 1)
-              if len(parts) != 2 or len(parts[0]) != 64:
-                  raise SystemExit(f"Malformed SHA256SUMS line: {raw!r}")
-              sums[parts[1]] = parts[0]
+          raw_pins = os.environ.get("PINNED_RELEASE_KEYS_JSON", "")
+          try:
+              pins = json.loads(raw_pins)
+          except ValueError as exc:
+              raise SystemExit(f"Invalid PINNED_RELEASE_KEYS_JSON: {exc}")
+          if not isinstance(pins, list) or not (1 <= len(pins) <= 2):
+              raise SystemExit(
+                  "PINNED_RELEASE_KEYS_JSON must contain 1 or 2 audited Ed25519 release signing keys "
+                  "(failing closed while unpopulated)."
+              )
 
-          for required in ("BUILD-INFO.txt", crate_name):
-              if required not in sums:
-                  raise SystemExit(f"Missing {required} in SHA256SUMS")
-              actual = hashlib.sha256((assets / required).read_bytes()).hexdigest()
-              if actual != sums[required]:
-                  raise SystemExit(f"SHA256 mismatch for {required}: {actual} != {sums[required]}")
+          spki_prefix = bytes.fromhex("302a300506032b6570032100")
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          cmd = [
+              sys.executable, "-B", sign_tool, "verify",
+              "--assets", assets_dir,
+              "--version", version,
+              "--target", target,
+              "--expected-commit", head_commit,
+          ]
+          seen_ids = set()
+          for idx, entry in enumerate(pins):
+              if not isinstance(entry, dict):
+                  raise SystemExit(f"Malformed key entry at index {idx}")
+              kid = entry.get("key_id", "")
+              pub_hex = entry.get("pubkey_hex", "")
+              if not (isinstance(kid, str) and hex64.fullmatch(kid)):
+                  raise SystemExit(f"Invalid key_id at index {idx}: {kid!r}")
+              if not (isinstance(pub_hex, str) and hex64.fullmatch(pub_hex)):
+                  raise SystemExit(f"Invalid pubkey_hex at index {idx}")
+              raw_pub = bytes.fromhex(pub_hex)
+              derived_id = hashlib.sha256(raw_pub).hexdigest()
+              if derived_id != kid:
+                  raise SystemExit(f"Pinned key_id mismatch at index {idx}: {derived_id} != {kid}")
+              if kid in seen_ids:
+                  raise SystemExit(f"Duplicate pinned key_id: {kid}")
+              seen_ids.add(kid)
+              der = spki_prefix + raw_pub
+              b64 = base64.encodebytes(der).decode("ascii")
+              pem = f"-----BEGIN PUBLIC KEY-----\n{b64}-----END PUBLIC KEY-----\n".encode("ascii")
+              pem_path = pub_dir / f"release-key-{idx}.pem"
+              pem_path.write_bytes(pem)
+              os.chmod(pem_path, 0o600)
+              cmd.extend(["--public-key", str(pem_path), "--expect-key-id", kid])
 
-          bi = dict(
-              line.split("=", 1)
-              for line in (assets / "BUILD-INFO.txt").read_text(encoding="utf-8").splitlines()
-              if "=" in line
-          )
-          if bi.get("commit") != head_commit:
-              raise SystemExit(f"BUILD-INFO commit {bi.get('commit')!r} != tag HEAD {head_commit!r}")
-          if bi.get("package_version") != version:
-              raise SystemExit(f"BUILD-INFO package_version {bi.get('package_version')!r} != {version!r}")
-          if bi.get("source_dirty") != "clean":
-              raise SystemExit(f"BUILD-INFO source_dirty is not clean: {bi.get('source_dirty')!r}")
+          proc = subprocess.run(cmd, check=False)
+          if proc.returncode != 0:
+              raise SystemExit(proc.returncode)
+          PY
 
-          crate_sha = sums[crate_name]
+          # Signature and all 4 checksums are now verified. Cross-check archive binary, crate VCS, and crates.io.
+          grep -Fx "profile=release" "$assets_dir/BUILD-INFO.txt"
+          grep -Fx "build_format=1" "$assets_dir/BUILD-INFO.txt"
+          grep -Fx "update_protocol=1" "$assets_dir/BUILD-INFO.txt"
+          binary_sha="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$assets_dir/BUILD-INFO.txt")"
+          [[ "$binary_sha" =~ ^[0-9a-f]{64}$ ]]
+
+          extract_dir="$RUNNER_TEMP/verify-extract"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir/tar" "$extract_dir/crate"
+          tar -xzf "$assets_dir/$archive" -C "$extract_dir/tar" agmi BUILD-INFO.txt
+          cmp -- "$assets_dir/BUILD-INFO.txt" "$extract_dir/tar/BUILD-INFO.txt"
+          printf '%s  %s\n' "$binary_sha" "$extract_dir/tar/agmi" | sha256sum --strict --check
+
+          tar -xzf "$assets_dir/$crate" -C "$extract_dir/crate" "agmi-${CRATE_VERSION}/.cargo_vcs_info.json"
+          vcs_sha="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["git"]["sha1"])' \
+            "$extract_dir/crate/agmi-${CRATE_VERSION}/.cargo_vcs_info.json")"
+          test "$vcs_sha" = "$head_commit"
+
+          sums_sha="$(sha256sum "$assets_dir/SHA256SUMS" | cut -d ' ' -f 1)"
+          sig_sha="$(sha256sum "$assets_dir/SHA256SUMS.sig" | cut -d ' ' -f 1)"
+          crate_sha="$(sha256sum "$assets_dir/$crate" | cut -d ' ' -f 1)"
+
+          already="$(python3 -B - "$CRATE_VERSION" "$crate_sha" <<'PY'
+          import json, sys, urllib.error, urllib.request
+          version, crate_sha = sys.argv[1], sys.argv[2]
           url = f"https://crates.io/api/v1/crates/agmi/{version}"
           req = urllib.request.Request(url, headers={"User-Agent": "agmi-trusted-publish"})
-          already = False
           try:
               with urllib.request.urlopen(req, timeout=20) as resp:
-                  payload = json.loads(resp.read().decode("utf-8"))
-                  ver = payload.get("version", {})
+                  ver = json.loads(resp.read().decode("utf-8")).get("version", {})
                   if ver.get("checksum") != crate_sha:
                       raise SystemExit(
                           f"crates.io already has agmi {version} with different checksum "
@@ -127,20 +228,20 @@ jobs:
                       )
                   if ver.get("yanked") is True:
                       raise SystemExit(f"crates.io agmi {version} is yanked")
-                  already = True
+                  print("true")
           except urllib.error.HTTPError as err:
-              if err.code != 404:
+              if err.code == 404:
+                  print("false")
+              else:
                   raise SystemExit(f"Unexpected crates.io status for {url}: HTTP {err.code}")
-
-          print(f"Verified release assets: commit={head_commit} crate_sha256={crate_sha} already_published={already}")
-          with open(pathlib.Path(sys.argv[1]).parent / "verified.json", "w", encoding="utf-8") as fh:
-              json.dump({"commit": head_commit, "crate_sha256": crate_sha, "already_published": already}, fh)
           PY
+          )"
 
-          crate_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["crate_sha256"])' "$RUNNER_TEMP/verified.json")"
-          already="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["already_published"]).lower())' "$RUNNER_TEMP/verified.json")"
-          channel="$(python3 -c 'import tomllib; print(tomllib.loads(open("rust-toolchain.toml").read())["toolchain"]["channel"])')"
+          channel="$(python3 -B -c 'import tomllib; print(tomllib.loads(open("tag-src/rust-toolchain.toml").read())["toolchain"]["channel"])')"
+          echo "Verified signed release assets: commit=$head_commit sums_sha256=$sums_sha crate_sha256=$crate_sha already_published=$already"
           echo "commit=$head_commit" >> "$GITHUB_OUTPUT"
+          echo "sums_sha256=$sums_sha" >> "$GITHUB_OUTPUT"
+          echo "sig_sha256=$sig_sha" >> "$GITHUB_OUTPUT"
           echo "crate_sha256=$crate_sha" >> "$GITHUB_OUTPUT"
           echo "already_published=$already" >> "$GITHUB_OUTPUT"
           echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
@@ -164,38 +265,196 @@ jobs:
           dry_run_root="$(mktemp -d)"
           trap 'rm -rf -- "$dry_run_root"' EXIT
           unset AGMI_CRATES_IO_TOKEN CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN
-          CARGO_HOME="$dry_run_root/cargo-home" \
-            cargo +"$TOOLCHAIN" publish --locked --registry crates-io --dry-run --no-verify \
-              --target-dir "$dry_run_root/target"
+          (
+            cd tag-src
+            CARGO_HOME="$dry_run_root/cargo-home" \
+              cargo +"$TOOLCHAIN" publish --locked --registry crates-io --dry-run --no-verify \
+                --target-dir "$dry_run_root/target"
+          )
           crate="agmi-${CRATE_VERSION}.crate"
           dry_crate="$(find "$dry_run_root/target/package" -name "$crate" -type f | head -n 1)"
           test -n "$dry_crate"
           cmp -- "$dry_crate" "$ASSETS_DIR/$crate"
-          echo "Credential-free dry-run archive matches qualified GitHub Release .crate byte-for-byte."
+          echo "Credential-free dry-run archive matches signed GitHub Release .crate byte-for-byte."
+
+  publish:
+    name: Publish qualified crate via Trusted Publishing
+    needs: verify
+    if: ${{ !inputs.dry_run && needs.verify.outputs.already_published != 'true' }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout trusted workflow verifier tools
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-tools
+          sparse-checkout: tools
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
+          path: tag-src
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Re-verify tag immutability, Ed25519 signature, and asset digests BEFORE OIDC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          CRATE_VERSION: ${{ needs.verify.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+          EXPECTED_SUMS_SHA256: ${{ needs.verify.outputs.sums_sha256 }}
+          EXPECTED_SIG_SHA256: ${{ needs.verify.outputs.sig_sha256 }}
+          EXPECTED_CRATE_SHA256: ${{ needs.verify.outputs.crate_sha256 }}
+        run: |
+          set -euo pipefail
+          test -z "$(git -C tag-src status --porcelain)"
+          actual_tag="$(git -C tag-src describe --tags --exact-match --match 'v[0-9]*')"
+          test "$actual_tag" = "$RELEASE_TAG"
+          actual_commit="$(git -C tag-src rev-parse HEAD)"
+          if [ "$actual_commit" != "$EXPECTED_COMMIT" ]; then
+            echo "ERROR: tag $RELEASE_TAG moved from $EXPECTED_COMMIT to $actual_commit" >&2
+            exit 1
+          fi
+
+          target="x86_64-unknown-linux-musl"
+          archive="agmi-v${CRATE_VERSION}-${target}.tar.gz"
+          sources="agmi-${CRATE_VERSION}-third-party-sources.tar.gz"
+          crate="agmi-${CRATE_VERSION}.crate"
+
+          assets_dir="$RUNNER_TEMP/publish-assets"
+          rm -rf "$assets_dir"
+          mkdir -p "$assets_dir"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "BUILD-INFO.txt" \
+            --pattern "SHA256SUMS" \
+            --pattern "SHA256SUMS.sig" \
+            --pattern "$archive" \
+            --pattern "$sources" \
+            --pattern "$crate" \
+            --dir "$assets_dir"
+
+          printf '%s  %s\n' "$EXPECTED_SUMS_SHA256" "$assets_dir/SHA256SUMS" | sha256sum --strict --check
+          printf '%s  %s\n' "$EXPECTED_SIG_SHA256" "$assets_dir/SHA256SUMS.sig" | sha256sum --strict --check
+          printf '%s  %s\n' "$EXPECTED_CRATE_SHA256" "$assets_dir/$crate" | sha256sum --strict --check
+
+          pub_dir="$RUNNER_TEMP/publish-pubkeys"
+          rm -rf "$pub_dir"
+          install -d -m 0700 "$pub_dir"
+          python3 -B - "$pub_dir" "$assets_dir" "$CRATE_VERSION" "$target" "$EXPECTED_COMMIT" \
+            "$GITHUB_WORKSPACE/trusted-tools/tools/sign-release.py" <<'PY'
+          import base64, hashlib, json, os, pathlib, re, subprocess, sys
+
+          pub_dir = pathlib.Path(sys.argv[1])
+          assets_dir = sys.argv[2]
+          version = sys.argv[3]
+          target = sys.argv[4]
+          expected_commit = sys.argv[5]
+          sign_tool = sys.argv[6]
+
+          pins = json.loads(os.environ.get("PINNED_RELEASE_KEYS_JSON", ""))
+          if not isinstance(pins, list) or not (1 <= len(pins) <= 2):
+              raise SystemExit("PINNED_RELEASE_KEYS_JSON must contain 1 or 2 audited Ed25519 keys")
+          spki_prefix = bytes.fromhex("302a300506032b6570032100")
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          cmd = [
+              sys.executable, "-B", sign_tool, "verify",
+              "--assets", assets_dir,
+              "--version", version,
+              "--target", target,
+              "--expected-commit", expected_commit,
+          ]
+          for idx, entry in enumerate(pins):
+              kid = entry["key_id"]
+              pub_hex = entry["pubkey_hex"]
+              if not (hex64.fullmatch(kid) and hex64.fullmatch(pub_hex)):
+                  raise SystemExit(f"Invalid key entry at index {idx}")
+              raw_pub = bytes.fromhex(pub_hex)
+              if hashlib.sha256(raw_pub).hexdigest() != kid:
+                  raise SystemExit(f"Pinned key_id mismatch at index {idx}")
+              der = spki_prefix + raw_pub
+              b64 = base64.encodebytes(der).decode("ascii")
+              pem = f"-----BEGIN PUBLIC KEY-----\n{b64}-----END PUBLIC KEY-----\n".encode("ascii")
+              pem_path = pub_dir / f"release-key-{idx}.pem"
+              pem_path.write_bytes(pem)
+              os.chmod(pem_path, 0o600)
+              cmd.extend(["--public-key", str(pem_path), "--expect-key-id", kid])
+
+          proc = subprocess.run(cmd, check=False)
+          if proc.returncode != 0:
+              raise SystemExit(proc.returncode)
+          PY
+
+      - name: Install pinned Rust toolchain
+        env:
+          TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          cargo +"$TOOLCHAIN" --version
 
       - name: Exchange GitHub OIDC for short-lived crates.io token
         id: crates-auth
-        if: ${{ !inputs.dry_run && steps.verify.outputs.already_published != 'true' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish via checksum-bound tools/publish-crate.py
-        if: ${{ !inputs.dry_run && steps.verify.outputs.already_published != 'true' }}
         env:
-          RUSTUP_TOOLCHAIN: ${{ steps.verify.outputs.toolchain }}
-          AGMI_CRATE_VERSION: ${{ steps.validate.outputs.version }}
-          AGMI_CRATE_SHA256: ${{ steps.verify.outputs.crate_sha256 }}
+          RUSTUP_TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+          AGMI_CRATE_VERSION: ${{ needs.verify.outputs.version }}
+          AGMI_CRATE_SHA256: ${{ needs.verify.outputs.crate_sha256 }}
           AGMI_CRATES_IO_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
           set -euo pipefail
+          cd tag-src
           python3 -B ./tools/publish-crate.py --publish
 
-      - name: Verify published crate checksum, owner, and clean cargo install
-        if: ${{ !inputs.dry_run }}
+  post-verify:
+    name: Verify published crates.io release and clean install
+    needs:
+      - verify
+      - publish
+    if: >-
+      ${{
+        !failure() && !cancelled() &&
+        !inputs.dry_run &&
+        needs.verify.result == 'success' &&
+        (needs.publish.result == 'success' ||
+         (needs.publish.result == 'skipped' && needs.verify.outputs.already_published == 'true'))
+      }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install pinned Rust toolchain
         env:
-          TOOLCHAIN: ${{ steps.verify.outputs.toolchain }}
-          CRATE_VERSION: ${{ steps.validate.outputs.version }}
-          EXPECTED_COMMIT: ${{ steps.verify.outputs.commit }}
-          EXPECTED_SHA256: ${{ steps.verify.outputs.crate_sha256 }}
+          TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          cargo +"$TOOLCHAIN" --version
+
+      - name: Verify published crate checksum, sparse index, owner, and clean cargo install
+        env:
+          TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+          CRATE_VERSION: ${{ needs.verify.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+          EXPECTED_SHA256: ${{ needs.verify.outputs.crate_sha256 }}
         run: |
           set -euo pipefail
           python3 -B - "$CRATE_VERSION" "$EXPECTED_SHA256" <<'PY'

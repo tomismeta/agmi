@@ -814,25 +814,39 @@ agmi update --repair
 ```
 
 The default source is the latest published stable GitHub release in
-`tomismeta/agmi`, not the `main` branch. Discovery reads bounded release metadata,
-checksums and build identity over HTTPS. Downloads are limited to the fixed
-publisher and allowed GitHub release-asset redirects. Archive and extracted-binary
-digests, target, embedded identity and stable update protocol are checked before
-handoff. The incoming target classifies actual source data; archives cannot supply
-arbitrary extraction paths or symlinks.
-HTTPS trusts that publisher's release assets; checksums are integrity checks, not
-independent signatures or protection against a compromised publisher.
+`tomismeta/agmi`, not the `main` branch. Discovery reads bounded release metadata
+over HTTPS, requires the exact six-asset release set (`BUILD-INFO.txt`,
+`SHA256SUMS`, `SHA256SUMS.sig`, the target binary tarball, the third-party
+sources tarball, and the `.crate` archive), and verifies the pure RFC 8032
+Ed25519 signature in `SHA256SUMS.sig` over the exact raw `SHA256SUMS` bytes
+against compiled release signing public keys **before** parsing any manifest
+line, selecting hashes, trusting availability, or downloading an archive.
+Downloads remain limited to the fixed publisher and at most three manual HTTPS
+redirects to allowlisted GitHub release-asset CDN hosts. Archive and
+extracted-binary digests, target, embedded identity and stable update protocol
+are checked before handoff. The incoming target classifies actual source data;
+archives cannot supply arbitrary extraction paths or symlinks.
+
+Every new remote discovery from `v0.5.0` onward fails closed on signature or
+trust errors with bounded diagnostic codes (`update_signature_missing`,
+`update_signature_invalid`, `update_trust_unavailable`,
+`update_version_conflict`) without leaking file contents or disabling ongoing
+participation. Pre-signing `v0.4.4` binaries do not verify `SHA256SUMS.sig` on
+a first network upgrade; bootstrap them from independently verified release
+assets using local `agmi update --binary <path> --sha256 <digest>`.
 
 `--check` and `--dry-run` never execute incoming code, activate, repair or convert.
 They report operational compatibility as `not_assessed`, not installability; this
 also applies with `--migrate`. Standalone `--check` needs no configuration, journal
 or daemon, and writes only private passive release evidence. Failed/refused fresh
 checks exit nonzero. Inspect availability, reason and dated last-good evidence.
-Automatic activation requires verified host/build compatibility, protocol fencing
-and conservative version/commit ancestry evidence. Dirty, divergent or unproven
-source ordering is not resolved by downgrading. Different commits with the same
-package version are not the same build. The selected-release fence is rechecked
-under the installer lock. Explicit local sources remain operator-selected.
+Automatic activation requires verified signatures, host/build compatibility,
+protocol fencing and conservative version/commit ancestry evidence. Dirty,
+divergent or unproven source ordering is not resolved by downgrading. Equal
+stable versions with differing commits or digests refuse online replacement
+(`update_version_conflict`); different builds of the same version or commit are
+never silently substituted. The selected-release fence is rechecked under the
+installer lock. Explicit local sources remain operator-selected.
 
 
 Incoming published builds must advertise `update_protocol=1` in their verified
@@ -974,11 +988,11 @@ Human/JSON `health`, `status` and `doctor` show `release_advisory` from a local 
 
 A normal managed daemon checks asynchronously with startup staggering and at least six hours between automatic attempts. `AGMI_UPDATE_CHECKS=0` disables them; invalid values also disable them. Set it in the foreground process or a user-service environment override. Effective background policy is captured separately from TOML. Disabling it does not hide applicable cached evidence or prohibit explicit checks.
 
-Checks share a private permanent OS lease and bounded 128 KiB record under the OS account home's `.local/share/agmi/update-advisory/`. This account-wide evidence does not follow a configured journal, `HOME` override or `XDG_CACHE_HOME`; it is not disposable cache. Explicit checks have a 20-second total budget and five-second logical request budgets; source throttling floors also apply explicitly. Failed checks preserve dated good evidence, not fresh success. There is no sender, automatic install, delivery ledger or channel credential store; notices are not host-down monitoring.
+Checks share a private permanent OS lease and bounded 128 KiB durable record under the OS account home's `.local/share/agmi/update-advisory/`. This account-wide evidence does not follow a configured journal, `HOME` override or `XDG_CACHE_HOME`; it is durable restriction and attempt evidence, not a disposable cache, and its loss or inaccessibility is an error rather than permission to recreate an unrestricted record. Signed discoveries namespace their opaque attempt and good context strings with `signed1:<sha256(sorted raw pinned public keys)>:` inside the unchanged record schema so unsigned legacy records (including prior `v0.4.4` entries) and foreign keysets never confer positive availability while still preserving durable retry floors (`retry_not_before`, `next_due_at`) and unfinished-attempt fences. Explicit checks have a 20-second total budget and five-second logical request budgets; source throttling floors also apply explicitly. Failed checks preserve dated compatible good evidence, never fresh success. There is no sender, automatic install, delivery ledger or channel credential store; notices are not host-down monitoring.
 
 Ordinary automatic/explicit checks adopt the previous `~/.cache/agmi/update.json` (`XDG_CACHE_HOME` when set), preserving retry floors, due times, incomplete attempts and dated evidence. Adoption requires a stable selected owner after the native update transaction; pristine unmanaged standalone checks still need no configuration or journal. Before this one-time cutover, finish pre-cutover release-check processes, including standalone waiters. Retained old binaries thereafter are inspection/recovery artifacts, not supported controller or release-check invocations: new code cannot fence unchanged old checkers. The exact adopted source record is retired only after durable commit; its old lease is left inert. There is no separate adoption command or automatic pruning.
 
-Normal shutdown cancels discovery and allows 500 ms for local finalization, preserving prior evidence and source floors. A hard kill or failed/stalled record commit can instead leave `previous_attempt_incomplete`; further checks then refuse because a missing source floor has no provable expiry. Inspect storage before recovery—deleting evidence is not proof that a restriction expired. Missing, malformed or inaccessible durable evidence remains unknown; it is not permission to recreate an unrestricted record. This exceptional advisory failure never blocks participation or changes account health.
+Normal shutdown cancels discovery and allows 2,500 ms for local finalization, preserving prior evidence and source floors. A hard kill or failed/stalled record commit beyond that allowance can instead leave `previous_attempt_incomplete`; further checks then refuse because a missing source floor has no provable expiry. Inspect storage before recovery—deleting evidence is not proof that a restriction expired. Missing, malformed or inaccessible durable evidence remains unknown; it is not permission to recreate an unrestricted record. This exceptional advisory failure never blocks participation or changes account health.
 
 ### Help, completions and following logs
 
@@ -1180,11 +1194,14 @@ It builds the distributable with `cargo package --locked --registry crates-io`,
 requires byte-for-byte equality with the dry-run archive, then records the
 checksum before extracting, installing and exercising the staged archive.
 It also builds the archive's Rustdoc with warnings treated as errors.
-The qualified GitHub release also includes the tested source crate and a
-source companion for all locked registry dependencies. The Linux archive
-contains their license and notice texts, including Rust and musl, and points
-to the companion for MPL-covered source. The SHA256SUMS file covers all
-published download assets other than itself.
+The qualified GitHub release carries six assets: the five CI-produced files
+(`BUILD-INFO.txt`, `SHA256SUMS`, the Linux musl archive, the locked dependency
+source companion, and the tested source `.crate`) plus the offline-produced
+detached Ed25519 signature `SHA256SUMS.sig`. The Linux archive contains third-party
+license and notice texts, including Rust and musl, and points to the companion
+for MPL-covered source. The `SHA256SUMS` file covers the four ordered payload
+assets (never itself or `SHA256SUMS.sig`), and `SHA256SUMS.sig` signs the exact
+raw bytes of `SHA256SUMS`.
 
 CI also runs `tests/systemd_smoke.py` on the extracted Linux release binary in
 the disposable image defined by `tests/systemd_fixture.Dockerfile`. The
@@ -1223,28 +1240,31 @@ A registry 404 is not a reservation. Check the name again before the first
 upload and do not publish a placeholder.
 
 1. Record the successful CI run and attempt for the full tagged commit. Download
-   its `agmi-linux-x64-qualified` artifact. Verify `SHA256SUMS` and that
-   `BUILD-INFO.txt` names that commit and version. Stage the five assets in a
-   GitHub release draft for the verified tag. Verify the draft assets match CI
-   before approving publication. Publish it as stable but **not Latest**,
-   without rebuilding. Re-download the public `.crate` and compare it to the
-   qualified archive. Confirm `/releases/latest` still names the previous
-   managed release.
-   Say in the GitHub notes that Cargo installation is pending.
-2. After explicit publication approval, run the following from a clean checkout
-   of that release tag in a trusted Linux environment with Cargo 1.96.0,
-   Python 3, and no inherited Cargo registry or source overrides. Set `CI_ASSETS`
-   to the absolute path of the extracted `assets`
-   directory from the qualifying CI run, not a locally regenerated archive.
-   Rehearse a credential-free dry run on the publish host and compare its
-   archive with the qualified `.crate` before obtaining a token.
-   Record the approved crates.io login before making a token. Confirm you are
-   signed in to that account and that the name is still unclaimed. Stop if the
-   login or name status is uncertain.
-   The command isolates Cargo from existing credentials. Do not pass `--token`
-   to Cargo: it bypasses the provider. Use an expiring maintainer token scoped to
-   create the crate; [Trusted Publishing](https://crates.io/docs/trusted-publishing)
-   cannot create a new name. Revoke the bootstrap token after the attempt.
+   its `agmi-linux-x64-qualified` artifact (five files). Verify `SHA256SUMS` and
+   that `BUILD-INFO.txt` names that exact commit and version. On a controlled
+   offline signing host (outside GitHub Actions), sign `SHA256SUMS` with
+   `tools/sign-release.py sign` to produce `SHA256SUMS.sig`, and self-verify all
+   six files with `tools/sign-release.py verify --expected-commit <sha>`. Stage
+   all six assets in a GitHub release **draft** for the verified tag, re-download
+   all six while still in draft, byte-compare the five CI files with `cmp`
+   against the trusted CI artifacts and `SHA256SUMS.sig` against the offline
+   copy, and re-run `tools/sign-release.py verify` before approving publication.
+   Publish the verified draft without rebuilding.
+2. Trigger `.github/workflows/publish-crate.yml` (`workflow_dispatch`) for the
+   verified tag (or use the manual bootstrap procedure below only when creating
+   a brand-new crate name). The workflow splits credential-free verification
+   (`verify` job, `contents: read` only) from the protected `publish` job
+   (`environment: release`, `id-token: write`): `verify` downloads all six
+   GitHub Release assets, verifies `SHA256SUMS.sig` **first** via
+   `tools/sign-release.py verify` against workflow-pinned public keys, checks
+   all four checksums, archive binary digest, `.crate` VCS commit, and
+   credential-free dry-run `.crate` byte equality. Only after `verify` passes
+   and the `release` environment gate is approved does `publish` re-check tag
+   immutability and asset digests before minting a short-lived OIDC token and
+   running `tools/publish-crate.py --publish`. A separate credential-free
+   `post-verify` job then verifies the public crates.io API checksum, sparse
+   index, owner login, downloaded `.crate` hash, and clean `cargo install`.
+   For manual bootstrap (only if Trusted Publishing is unavailable):
 
    ```bash
    (

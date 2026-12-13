@@ -631,6 +631,24 @@ fn render_answerloop_strip(out: &mut String, al: &Value, ui: &Ui) {
     let _ = writeln!(out);
 }
 
+fn update_reason_note(code: &str) -> Option<&'static str> {
+    match code {
+        "update_signature_missing" => Some(
+            "Release signature (SHA256SUMS.sig) is missing; unverified network releases are rejected.",
+        ),
+        "update_signature_invalid" => {
+            Some("Release signature failed Ed25519 verification against pinned release keys.")
+        }
+        "update_trust_unavailable" => Some(
+            "No pinned release signing keys are configured; network release discovery is disabled.",
+        ),
+        "update_version_conflict" => Some(
+            "Published stable version matches the installed build with a different commit or digest; online replacement is refused.",
+        ),
+        _ => None,
+    }
+}
+
 fn render_update(out: &mut String, data: &Value, ui: &Ui) {
     if data["release_advisory"].is_object() {
         render_release_notice(out, data, ui);
@@ -641,12 +659,15 @@ fn render_update(out: &mut String, data: &Value, ui: &Ui) {
         render_actions(out, &data["next_actions"], ui);
         return;
     }
+    let reason = str_or(&data["update"]["reason"], "no_reason_reported");
     let _ = writeln!(
         out,
-        "Update: {} ({})",
+        "Update: {} ({reason})",
         ui.status_badge(str_or(&data["update"]["status"], "unknown")),
-        str_or(&data["update"]["reason"], "no_reason_reported")
     );
+    if let Some(note) = update_reason_note(reason) {
+        let _ = writeln!(out, "Trust: {note}");
+    }
     for (key, label) in [("current", "Installed"), ("published", "Published stable")] {
         let id = &data["update"][key];
         if id.is_object() {
@@ -2345,6 +2366,9 @@ fn render_release_notice(out: &mut String, data: &Value, ui: &Ui) {
         out.push_str("; automatic checks disabled");
     }
     let _ = writeln!(out);
+    if let Some(note) = notice["reason"].as_str().and_then(update_reason_note) {
+        let _ = writeln!(out, "Release trust: {note}");
+    }
 }
 
 fn fmt_json(value: &Value) -> Cow<'_, str> {

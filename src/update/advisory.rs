@@ -141,7 +141,7 @@ impl LocalUpdateContext {
             identity,
         }
     }
-    fn key(&self) -> String {
+    fn raw_key(&self) -> String {
         format!(
             "{}:{}:{}:{}:{}",
             self.selected["ownership"],
@@ -153,6 +153,12 @@ impl LocalUpdateContext {
                 .map(|i| i.report())
                 .unwrap_or(Value::Null)
         )
+    }
+    fn signed_key(&self) -> Option<String> {
+        super::active_release_key_namespace().map(|ns| format!("{ns}{}", self.raw_key()))
+    }
+    fn key(&self) -> String {
+        self.signed_key().unwrap_or_else(|| self.raw_key())
     }
     fn managed(&self) -> bool {
         self.selected["ownership"] == "managed" && self.identity.is_some()
@@ -876,44 +882,63 @@ fn record_view(context: &LocalUpdateContext, cache: Option<&Record>, at: i64) ->
             json!({"kind":"unavailable","reason":"previous_attempt_incomplete"});
     }
     result["freshness"] = json!("unavailable");
-    if let Some(good) = &cache.good {
-        let publication = Identity::parse(&good.manifest, true).ok();
-        let selected_is_publication = context
+    if let Some(good) = &cache.good
+        && let Ok(publication) = Identity::parse(&good.manifest, true)
+    {
+        let active_ns = super::active_release_key_namespace();
+        let scope = match active_ns.as_deref() {
+            Some(ns) => match good.context.strip_prefix(ns) {
+                None => policy::Scope::OtherPins,
+                Some(suffix) if suffix == context.raw_key() => policy::Scope::ActiveExact,
+                Some(_) => policy::Scope::ActiveDifferent,
+            },
+            None => policy::Scope::OtherPins,
+        };
+        let attempt_active = active_ns
+            .as_deref()
+            .is_some_and(|ns| cache.context.starts_with(ns));
+        let selected_digest = context
             .identity
             .as_ref()
-            .zip(publication.as_ref())
-            .is_some_and(|(base, published)| base.digest == published.digest);
-        if good.context == context.key() || selected_is_publication {
-            let age_valid = good.checked_at <= at && good.checked_at > 0;
-            let fresh = age_valid
-                && at < cache.next_due_at
-                && cache
-                    .finished_at
-                    .is_some_and(|t| t <= at && t >= good.checked_at)
-                && cache.outcome == "success";
-            result["freshness"] = json!(if fresh { "fresh" } else { "stale" });
-            result["checked_at"] = json!(good.checked_at);
-            result["latest_version"] = json!(
-                Identity::parse(&good.manifest, true)
-                    .unwrap()
-                    .version
-                    .to_string()
-            );
-            result["last_good"] =
-                json!({"availability":good.availability,"checked_at":good.checked_at});
-            if fresh {
-                result["availability"] = json!(if selected_is_publication {
-                    "current"
-                } else {
-                    &good.availability
-                });
+            .is_some_and(|base| base.digest == publication.digest);
+        let decided = policy::notice(&policy::Cache {
+            scope,
+            attempt_active,
+            selected_digest,
+            success: cache.outcome == "success",
+            available: good.availability == "available",
+            checked: good.checked_at,
+            finished: cache.finished_at,
+            due: cache.next_due_at,
+            at,
+        });
+        match decided {
+            policy::Notice::Hidden => {}
+            policy::Notice::Stale => {
+                result["freshness"] = json!("stale");
+                result["checked_at"] = json!(good.checked_at);
+                result["latest_version"] = json!(publication.version.to_string());
+                result["last_good"] =
+                    json!({"availability": good.availability, "checked_at": good.checked_at});
             }
-            if fresh
-                && !selected_is_publication
-                && good.availability == "available"
-                && context.managed()
-            {
-                result["next_action"] = json!({"kind":"update","argv":["agmi","update"]});
+            policy::Notice::Current => {
+                result["freshness"] = json!("fresh");
+                result["checked_at"] = json!(good.checked_at);
+                result["latest_version"] = json!(publication.version.to_string());
+                result["last_good"] =
+                    json!({"availability": good.availability, "checked_at": good.checked_at});
+                result["availability"] = json!("current");
+            }
+            policy::Notice::Available => {
+                result["freshness"] = json!("fresh");
+                result["checked_at"] = json!(good.checked_at);
+                result["latest_version"] = json!(publication.version.to_string());
+                result["last_good"] =
+                    json!({"availability": good.availability, "checked_at": good.checked_at});
+                result["availability"] = json!("available");
+                if context.managed() {
+                    result["next_action"] = json!({"kind": "update", "argv": ["agmi", "update"]});
+                }
             }
         }
     }
@@ -1007,43 +1032,40 @@ pub(crate) fn diagnostic_view(
 
 async fn discover(context: &LocalUpdateContext) -> Result<Good> {
     let client = crate::net::client(crate::net::ClientKind::Advisory)?;
-
     let publication = super::discover_publication(&client, true).await?;
-    let published = &publication.published;
-    let compatible = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && published.target == "x86_64-unknown-linux-musl"
-        || cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && published.target == "aarch64-unknown-linux-musl";
-    ensure!(compatible, failure("published_target_incompatible"));
-    let archive_name = format!("agmi-v{}-{}.tar.gz", published.version, published.target);
-    publication.release.asset(&archive_name, ARCHIVE_LIMIT)?;
-    let archive_sha256 = checksum(&publication.sums, &archive_name)?;
-    let current = context
-        .identity
-        .as_ref()
-        .context("current_identity_unavailable")?;
-    let mut order = ordering(current, published);
-    if order == Ordering::Compare {
-        order = request_budget(true, ancestry(&client, current, published)).await?;
-    }
-    let (availability, reason) = match order {
-        Ordering::Available => ("available", "published_release_descends_current"),
-        Ordering::Current(reason) => ("current", reason),
-        Ordering::Refused(reason) => return Err(failure(reason)),
-        Ordering::Compare => unreachable!(),
-    };
+    let (availability, reason) =
+        match super::evaluate_publication(&client, context.identity.as_ref(), &publication, true)
+            .await?
+        {
+            PublicationDecision::TargetIncompatible => {
+                return Err(failure("published_target_incompatible"));
+            }
+            PublicationDecision::CurrentUnavailable => {
+                return Err(failure("current_identity_unavailable"));
+            }
+            PublicationDecision::Available => ("available", "published_release_descends_current"),
+            PublicationDecision::Current(reason) => ("current", reason),
+            PublicationDecision::Refused(reason) => return Err(failure(reason)),
+        };
+    let signed_context = context
+        .signed_key()
+        .ok_or_else(|| failure("update_trust_unavailable"))?;
     Ok(Good {
         checked_at: now(),
-        context: context.key(),
+        context: signed_context,
         availability: availability.into(),
         reason: reason.into(),
         manifest: publication.build_info,
         tag: publication.release.tag_name,
-        archive_sha256,
+        archive_sha256: publication.archive_sha256,
     })
 }
 fn reason(error: &anyhow::Error) -> &'static str {
+    let code = error
+        .downcast_ref::<lifecycle::LifecycleError>()
+        .map(|err| err.code);
     let text = error.to_string();
+    let candidate = code.unwrap_or(text.as_str());
     [
         "check_cancelled",
         "current_identity_unavailable",
@@ -1051,6 +1073,10 @@ fn reason(error: &anyhow::Error) -> &'static str {
         "update_overall_timeout",
         "update_digest_mismatch",
         "update_ordering_unverified",
+        "update_signature_missing",
+        "update_signature_invalid",
+        "update_trust_unavailable",
+        "update_version_conflict",
         "published_target_incompatible",
         "installed_dirty_build_preserved",
         "installed_unreleased_build_preserved",
@@ -1059,7 +1085,7 @@ fn reason(error: &anyhow::Error) -> &'static str {
         "commit_ordering_unverified",
     ]
     .into_iter()
-    .find(|s| *s == text)
+    .find(|s| *s == candidate)
     .unwrap_or(if error.downcast_ref::<SourceFailure>().is_some() {
         "update_source_throttled"
     } else {
@@ -1172,7 +1198,7 @@ async fn check_path(
                     && (Some(&cache.attempt_id) != previous_attempt.as_ref()
                         || previous_finished.is_none())
                     && cache.finished_at.is_some_and(|t| t >= invoked_at)
-                    && cache.context == context.key()
+                    && context.signed_key().as_deref() == Some(cache.context.as_str())
                 {
                     return completed_report(&context, cache);
                 }
@@ -1205,7 +1231,7 @@ async fn check_path(
     if matches!(trigger, CheckTrigger::Explicit)
         && (Some(&cache.attempt_id) != previous_attempt.as_ref() || previous_finished.is_none())
         && cache.finished_at.is_some_and(|t| t >= invoked_at)
-        && cache.context == context.key()
+        && context.signed_key().as_deref() == Some(cache.context.as_str())
     {
         return completed_report(&context, &cache);
     }
@@ -1500,14 +1526,14 @@ fn test_record_path(home: &Path) -> PathBuf {
     path
 }
 
-// Always initiate the commit, even when HTTP consumed the caller's deadline.
-// A cancelled/timed-out fsync retains the OS lease until it finishes. If disk
-// failure/crash prevents a floor commit, the durable unfinished attempt fails
-// closed even if the record disappears while its durable ownership remains.
-// No account, installer, credential, or model state enters this blocking task.
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static TEST_TRANSPORT: BTreeMap<String, Vec<u8>>;
+}
+
+#[cfg(test)]
+pub(super) fn has_test_transport() -> bool {
+    TEST_REQUEST.try_with(|_| ()).is_ok() || TEST_TRANSPORT.try_with(|_| ()).is_ok()
 }
 
 async fn bounded_persist(

@@ -808,6 +808,108 @@ private def parseDispatch (j : Json) : Except String Agmi.Reconciliation.Dispatc
     }
   | _ => throw "expected array for R.Dispatch"
 
+private def parseUVersion (j : Json) : Except String Agmi.UpdatePolicy.Version := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.UpdatePolicy.Version.older
+  | 1 => pure Agmi.UpdatePolicy.Version.equal
+  | 2 => pure Agmi.UpdatePolicy.Version.newer
+  | _ => throw "invalid U.Version ordinal"
+
+private def parseUProbe (j : Json) : Except String Agmi.UpdatePolicy.Probe := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 7 then
+      throw "U.Probe expects 7 elements"
+    let protocol ← parseU64 elems[0]!
+    let version ← parseUVersion elems[1]!
+    let sameDigest ← parseBool elems[2]!
+    let dirty ← parseBool elems[3]!
+    let prerelease ← parseBool elems[4]!
+    let metadata ← parseBool elems[5]!
+    let sameCommit ← parseBool elems[6]!
+    pure { protocol, version, sameDigest, dirty, prerelease, metadata, sameCommit }
+  | _ => throw "expected array for U.Probe"
+
+private def parseUStatus (j : Json) : Except String Agmi.UpdatePolicy.Status := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.UpdatePolicy.Status.ahead
+  | 1 => pure Agmi.UpdatePolicy.Status.behind
+  | 2 => pure Agmi.UpdatePolicy.Status.other
+  | _ => throw "invalid U.Status ordinal"
+
+private def parseUMerge (j : Json) : Except String Agmi.UpdatePolicy.Merge := do
+  match ← parseUnitOrdinal j 4 with
+  | 0 => pure Agmi.UpdatePolicy.Merge.invalid
+  | 1 => pure Agmi.UpdatePolicy.Merge.installed
+  | 2 => pure Agmi.UpdatePolicy.Merge.published
+  | 3 => pure Agmi.UpdatePolicy.Merge.other
+  | _ => throw "invalid U.Merge ordinal"
+
+private def parseUComparison (j : Json) : Except String Agmi.UpdatePolicy.Comparison := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 6 then
+      throw "U.Comparison expects 6 elements"
+    let urlExact ← parseBool elems[0]!
+    let baseExact ← parseBool elems[1]!
+    let status ← parseUStatus elems[2]!
+    let merge ← parseUMerge elems[3]!
+    let aheadBy ← parseOption parseU64 elems[4]!
+    let behindBy ← parseOption parseU64 elems[5]!
+    pure { urlExact, baseExact, status, merge, aheadBy, behindBy }
+  | _ => throw "expected array for U.Comparison"
+
+private def encodeUOrder (o : Agmi.UpdatePolicy.Order) : Json :=
+  let ord : Nat := match o with
+    | Agmi.UpdatePolicy.Order.unsupported => 0
+    | Agmi.UpdatePolicy.Order.identical => 1
+    | Agmi.UpdatePolicy.Order.installedNewer => 2
+    | Agmi.UpdatePolicy.Order.dirty => 3
+    | Agmi.UpdatePolicy.Order.unreleased => 4
+    | Agmi.UpdatePolicy.Order.rebuilt => 5
+    | Agmi.UpdatePolicy.Order.versionConflict => 6
+    | Agmi.UpdatePolicy.Order.compare => 7
+    | Agmi.UpdatePolicy.Order.badBinding => 8
+    | Agmi.UpdatePolicy.Order.unverified => 9
+    | Agmi.UpdatePolicy.Order.installedAhead => 10
+    | Agmi.UpdatePolicy.Order.available => 11
+  Json.arr #[Json.num ord]
+
+private def parseUScope (j : Json) : Except String Agmi.UpdatePolicy.Scope := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure Agmi.UpdatePolicy.Scope.otherPins
+  | 1 => pure Agmi.UpdatePolicy.Scope.activeDifferent
+  | 2 => pure Agmi.UpdatePolicy.Scope.activeExact
+  | _ => throw "invalid U.Scope ordinal"
+
+private def parseUCache (j : Json) : Except String Agmi.UpdatePolicy.Cache := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 9 then
+      throw "U.Cache expects 9 elements"
+    let scope ← parseUScope elems[0]!
+    let attemptActive ← parseBool elems[1]!
+    let selectedDigest ← parseBool elems[2]!
+    let success ← parseBool elems[3]!
+    let available ← parseBool elems[4]!
+    let checked ← parseI64 elems[5]!
+    let finished ← parseOption parseI64 elems[6]!
+    let due ← parseI64 elems[7]!
+    let atTime ← parseI64 elems[8]!
+    pure {
+      scope, attemptActive, selectedDigest, success, available,
+      checked, finished, due, atTime
+    }
+  | _ => throw "expected array for U.Cache"
+
+private def encodeUNotice (n : Agmi.UpdatePolicy.Notice) : Json :=
+  let ord : Nat := match n with
+    | Agmi.UpdatePolicy.Notice.hidden => 0
+    | Agmi.UpdatePolicy.Notice.stale => 1
+    | Agmi.UpdatePolicy.Notice.current => 2
+    | Agmi.UpdatePolicy.Notice.available => 3
+  Json.arr #[Json.num ord]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -966,6 +1068,17 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
     let received ← parseU64 args[0]!
     let delay ← parseU64 args[1]!
     pure (encodeU64 (Agmi.Outcome.registrationFloor received delay))
+  | "U.order" =>
+    if args.size != 2 then
+      throw "U.order expects 2 arguments"
+    let p ← parseUProbe args[0]!
+    let c ← parseOption parseUComparison args[1]!
+    pure (encodeUOrder (Agmi.UpdatePolicy.order p c))
+  | "U.notice" =>
+    if args.size != 1 then
+      throw "U.notice expects 1 argument"
+    let c ← parseUCache args[0]!
+    pure (encodeUNotice (Agmi.UpdatePolicy.notice c))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

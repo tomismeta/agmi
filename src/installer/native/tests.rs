@@ -368,7 +368,8 @@ fn observed_selection_is_metadata_not_checksum_attestation() -> Result<()> {
     fs::write(&binary, b"not the claimed checksum")?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
     let manifest = format!(
-        "build_format=1\npackage_version=0.2.0\ncommit={}\nsource_dirty=clean\ntarget=test\njournal_schema=4\nupdate_protocol=1\nrelease_id={id}\nbinary_sha256={}\n",
+        "build_format=1\npackage_version={}\ncommit={}\nsource_dirty=clean\ntarget=test\njournal_schema=4\nupdate_protocol=1\nrelease_id={id}\nbinary_sha256={}\n",
+        env!("CARGO_PKG_VERSION"),
         "b".repeat(40),
         "a".repeat(64)
     );
@@ -378,12 +379,10 @@ fn observed_selection_is_metadata_not_checksum_attestation() -> Result<()> {
     symlink(root.join("current/agmi"), &launcher)?;
     let (_, label, first) = selected_metadata(temp.path(), &root, &launcher)?;
     assert_eq!(label, manifest);
-    // Same pathname and bytes on another inode are a different object.
     fs::rename(&binary, release.join("old"))?;
     fs::copy(release.join("old"), &binary)?;
     let (_, _, replacement) = selected_metadata(temp.path(), &root, &launcher)?;
     assert_ne!(first, replacement);
-    // A path escape or contradictory identity never becomes standalone/match.
     fs::remove_file(root.join("current"))?;
     symlink("../outside", root.join("current"))?;
     assert!(selected_metadata(temp.path(), &root, &launcher).is_err());
@@ -2163,8 +2162,9 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
         let id = format!("r-{bin_digest}");
         let dir = root.join(&id);
         fs::create_dir_all(&dir)?;
+        let version = semver::Version::new(1, 0, idx as u64);
         let manifest_text = format!(
-            "build_format=1\npackage_version=1.0.{idx}\ncommit={}\ntarget=x86_64-unknown-linux-musl\nrelease_id={id}\nbinary_sha256={bin_digest}\n",
+            "build_format=1\npackage_version={version}\ncommit={}\ntarget=x86_64-unknown-linux-musl\nrelease_id={id}\nbinary_sha256={bin_digest}\n",
             "a".repeat(40)
         );
         write_file(&dir.join("MANIFEST"), manifest_text.as_bytes(), 0o600)?;
@@ -2458,11 +2458,11 @@ fn releases_list_and_prune_protect_references_enforce_keep_and_refuse_active_upd
         );
         assert!(root.join(&ids[0]).is_dir());
 
-        // Wrong release_id / binary_sha256 in MANIFEST must fail closed.
         fs::write(
             &manifest_path,
             format!(
-                "build_format=1\npackage_version=1.0.0\ncommit={}\nrelease_id={}\nbinary_sha256={}\n",
+                "build_format=1\npackage_version={}\ncommit={}\nrelease_id={}\nbinary_sha256={}\n",
+                env!("CARGO_PKG_VERSION"),
                 "a".repeat(40),
                 ids[1],
                 &ids[1][2..]
@@ -3103,7 +3103,8 @@ fn finish_cancelled_preconversion_accepts_retained_format4_source() -> Result<()
         .into_owned();
     let f4_bin = temp.path.join("source-f4");
     let f4_script = format!(
-        "#!/bin/sh\nif [ \"$1\" = build-info ] && [ \"$2\" = --manifest ]; then\n  cat <<'EOF'\nbuild_format=1\npackage_version=1.0.0\ncommit={}\nsource_dirty=clean\ntarget=test\njournal_schema=4\nstop_timeout=infinity\nunit_agmi_service_sha256={:x}\nunit_agmi_health_service_sha256={:x}\nunit_agmi_health_timer_sha256={:x}\nEOF\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = build-info ] && [ \"$2\" = --manifest ]; then\n  cat <<'EOF'\nbuild_format=1\npackage_version={}\ncommit={}\nsource_dirty=clean\ntarget=test\njournal_schema=4\nstop_timeout=infinity\nunit_agmi_service_sha256={:x}\nunit_agmi_health_service_sha256={:x}\nunit_agmi_health_timer_sha256={:x}\nEOF\n  exit 0\nfi\nexit 1\n",
+        env!("CARGO_PKG_VERSION"),
         "c".repeat(40),
         Sha256::digest(UNITS[0].2.as_bytes()),
         Sha256::digest(UNITS[1].2.as_bytes()),
