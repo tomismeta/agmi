@@ -12,7 +12,9 @@ Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
 **Hermes**, or **OpenClaw**. `agmi` schedules work, commits each intent to SQLite
 before dispatch, and keeps ambiguous responses recorded as `unknown` rather than
-replaying them automatically (overlapping or linked retries require explicit opt-in).
+replaying the same uncertain operation. Omitted-field config defaults are `strict`
+(no linked uncertain retries); `agmi init` generates a paused `participation_first`
+config with bounded Answer follow-ups so you review policy before resuming.
 
 [Quickstart](#quickstart) · [AnswerLoop](#answerloop) · [Operate](#operate) · [Updates](#updates) · [Security](#security--verification)
 
@@ -236,34 +238,43 @@ commits one winning answer for submission.
 ### Upgrading from pre-signing releases (`<= v0.4.4`)
 
 Network `agmi update` on `<= v0.4.4` verifies `SHA256SUMS` over HTTPS only and
-ignores `SHA256SUMS.sig`. For signature-authenticated bootstrap onto `v0.5.0+`,
-download all 6 release assets (`BUILD-INFO.txt`, `SHA256SUMS`, `SHA256SUMS.sig`,
-the musl tarball, third-party sources, and `.crate`), materialize
-`agmi-release-key.pub.pem` from the published `v0.5.0+` public key
+ignores `SHA256SUMS.sig` (for legacy `0.1.x` migrations, see
+[Update & recovery guide](docs/OPERATIONS.md#stable-release-updates)). For
+signature-authenticated bootstrap onto `v0.5.0+`, download all 6 release assets
+(`BUILD-INFO.txt`, `SHA256SUMS`, `SHA256SUMS.sig`, the musl tarball, third-party
+sources, and `.crate`), materialize `agmi-release-key.pub.pem` from the published
+`v0.5.0+` public key
 ([SECURITY.md](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap) ·
-[docs/RELEASING.md](docs/RELEASING.md#3-ed25519-key-setup--custody)), verify
-offline (OpenSSL `>= 3`), and apply locally:
+[docs/RELEASING.md](docs/RELEASING.md#3-ed25519-key-setup--custody)), and run
+`tools/sign-release.py` from a pinned repository checkout (it is intentionally
+excluded from the `crates.io` package; requires OpenSSL `>= 3`) in a fail-closed
+shell:
 
 - Active `v0.5.0+` key fingerprint (`key_id`):
   `ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038`
 
 ```sh
-python3 -B tools/sign-release.py verify \
-  --assets /path/to/release-assets \
-  --version 0.5.0 \
-  --target x86_64-unknown-linux-musl \
-  --public-key ./agmi-release-key.pub.pem \
-  --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038
+(
+  set -euo pipefail
+  ASSETS="/path/to/release-assets"
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
 
-WORK="$(mktemp -d)"
-tar -xzf /path/to/release-assets/agmi-v0.5.0-x86_64-unknown-linux-musl.tar.gz -C "$WORK" agmi
-BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' /path/to/release-assets/BUILD-INFO.txt)"
-printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check
-agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"   # on v0.4.1-v0.4.4, you may add --drain-seconds 300
-rm -rf "$WORK"
+  python3 -B tools/sign-release.py verify \
+    --assets "$ASSETS" \
+    --version 0.5.0 \
+    --target x86_64-unknown-linux-musl \
+    --public-key ./agmi-release-key.pub.pem \
+    --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 && \
+  tar -xzf "$ASSETS/agmi-v0.5.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
+  BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$ASSETS/BUILD-INFO.txt")" && \
+  printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check && \
+  agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"
+)
 ```
 
-(Do **not** pass `--drain-seconds` on `< v0.4.1`, where that flag does not exist.)
+On `v0.4.1–v0.4.4`, you may add `--drain-seconds 300` to `agmi update`; do **not**
+pass `--drain-seconds` on `< v0.4.1`, where that flag does not exist.
 
 ### Signed updates on `v0.5.0+` managed Linux installs
 
@@ -275,7 +286,7 @@ archives:
 agmi update --check              # check for a newer signed release
 agmi update --drain-seconds 600  # wait for active AnswerLoop runs, then upgrade
 agmi update                      # verify, convert journal if needed, restore prior service/pause intent
-agmi update --migrate            # optional: stay stopped and boot-disabled for maintenance
+agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
 - **Rollback-safe `v0.4.4 <-> v0.5.0`:** stays on journal format `5` with zero

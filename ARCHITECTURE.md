@@ -43,12 +43,13 @@ dispatch HTTP effect (single shared admission slot, original deadline)
    +---> timeout / crash / truncated / ambiguous response
            |
            v
-         unknown (replay-fenced under strict policy; overlapping or linked retry requires explicit opt-in)
+         unknown (never replayed automatically; strict default vs. configured linked Answer follow-ups)
 ```
 
 - **Intent before dispatch:** SQLite transactions never span HTTP or model waits. Crashes after
-  intent commit leave `unknown`; opt-in `participation_first` and linked uncertain-answer retries
-  bound operator-accepted risk without erasing historical unknowns.
+  intent commit leave `unknown`. Omitted-field config defaults are `strict` (no linked uncertain
+  retries), while `agmi init` generates a paused `participation_first` config with bounded
+  uncertain-answer follow-ups that preserve historical unknowns without replaying the same operation.
 - **Reconciliation & 14d 404 retirement:** bound jobs reconcile under rotating per-lane cursors with
   binding-local backoff and authoritative server retry floors. Historical `14d+` bound jobs with two
   consecutive complete fenced HTTP `404` responses (`consecutive_404` `0..=2`) and recent same-origin
@@ -107,9 +108,9 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
   unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.4.4 <-> v0.5.0`.
 - **Formal scope vs. runtime TCB:** formal proofs cover only the six pure kernels under stated bounds;
-  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, external harnesses,
-  and operational key custody stay verified by direct tests, transport fixtures, rollback drills, and
-  Linux qualification.
+  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, and external harnesses
+  are verified by direct tests, transport fixtures, rollback drills, and Linux qualification.
+  Operational signing-key custody is a maintainer responsibility outside software verification.
 
 ## References
 

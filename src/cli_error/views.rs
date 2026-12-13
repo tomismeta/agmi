@@ -880,6 +880,8 @@ pub(super) struct ReadRowView {
     pub(super) cadence_reason: Option<String>,
     pub(super) decay_cadence_seconds: Option<u64>,
     pub(super) retired: Option<bool>,
+    pub(super) settlement_window_closed: Option<bool>,
+    pub(super) automatic_eligible: Option<bool>,
     pub(super) effective_next_at: Option<i64>,
     pub(super) next_at: Option<i64>,
     pub(super) last_success_at: Option<i64>,
@@ -890,6 +892,24 @@ impl ReadRowView {
         self.cadence_reason.as_deref() == Some("missing_job_retired")
             || self.retired == Some(true)
             || self.decay_cadence_seconds == Some(0)
+    }
+
+    pub(super) fn is_settlement_closed(&self) -> bool {
+        self.cadence_reason.as_deref() == Some("settlement_window_closed")
+            || self.settlement_window_closed == Some(true)
+    }
+
+    pub(super) fn polling_next_at(&self) -> Option<i64> {
+        if self.is_retired() || self.is_settlement_closed() {
+            return None;
+        }
+        if let Some(ts) = self.effective_next_at {
+            return Some(ts);
+        }
+        if self.automatic_eligible == Some(false) {
+            return None;
+        }
+        self.next_at
     }
 }
 

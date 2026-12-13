@@ -2830,3 +2830,47 @@ fn simulate_batch_and_single_truthfully_render_halted_skipped_ties_and_failed_sl
         "{rendered_single}"
     );
 }
+
+#[test]
+fn reads_closed_settlement_window_never_falls_back_to_stale_next_at_due_now() {
+    let ui = ui::Ui::fixed(1_700_050_000);
+    let make_closed = |op: i64| {
+        json!({
+            "owner": "answer",
+            "purpose": "receipt",
+            "operation_id": op,
+            "binding_revision": 1,
+            "dependency": "background_remote_work",
+            "historical": true,
+            "confirmed_finality": true,
+            "nonblocking_for_fresh_work": true,
+            "state": "idle",
+            "settlement_window_closed": true,
+            "automatic_eligible": false,
+            "cadence_reason": "settlement_window_closed",
+            "effective_next_at": null,
+            "next_at": 1_700_000_000
+        })
+    };
+    let single = json!({ "reads": [make_closed(41)] });
+    let single_out = render_human("reads", &single, &ui);
+    assert!(
+        single_out.contains("settlement window closed"),
+        "{single_out}"
+    );
+    assert!(
+        !single_out.contains("due now"),
+        "closed settlement read must not fall back to stale next_at: {single_out}"
+    );
+
+    let grouped = json!({
+        "reads": [make_closed(41), make_closed(42), make_closed(43), make_closed(44)]
+    });
+    let grouped_out = render_human("reads", &grouped, &ui);
+    assert!(grouped_out.contains("4 settlement closed"), "{grouped_out}");
+    assert!(grouped_out.contains("polling inactive"), "{grouped_out}");
+    assert!(
+        !grouped_out.contains("due now"),
+        "collapsed closed settlement reads must not claim due now: {grouped_out}"
+    );
+}

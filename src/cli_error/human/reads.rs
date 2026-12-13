@@ -36,7 +36,9 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
     let cadence = row.cadence_reason.as_deref();
     if row.is_retired() {
         let _ = write!(out, " · {}", ui.dim("polling retired (14d 404)"));
-    } else if let Some(next_at) = row.effective_next_at.or(row.next_at) {
+    } else if row.is_settlement_closed() {
+        let _ = write!(out, " · {}", ui.dim("settlement window closed"));
+    } else if let Some(next_at) = row.polling_next_at() {
         let decay = if cadence == Some("historical_missing_binding") {
             row.decay_cadence_seconds.filter(|&c| c > 0).map_or_else(
                 || " (decay-eligible)".to_owned(),
@@ -105,19 +107,19 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
     let receipts = bg.len().saturating_sub(jobs);
     let http_404 = bg.iter().filter(|r| r.status == Some(404)).count();
     let retired_404 = bg.iter().filter(|r| r.is_retired()).count();
+    let closed_settlement = bg
+        .iter()
+        .filter(|r| !r.is_retired() && r.is_settlement_closed())
+        .count();
     let decayed = bg
         .iter()
         .filter(|r| {
-            !r.is_retired() && r.cadence_reason.as_deref() == Some("historical_missing_binding")
+            !r.is_retired()
+                && !r.is_settlement_closed()
+                && r.cadence_reason.as_deref() == Some("historical_missing_binding")
         })
         .count();
-    let effective_ts = |r: &&ReadRowView| -> Option<i64> {
-        if r.is_retired() {
-            None
-        } else {
-            r.effective_next_at.or(r.next_at)
-        }
-    };
+    let effective_ts = |r: &&ReadRowView| -> Option<i64> { r.polling_next_at() };
     let any_due_now = bg
         .iter()
         .filter_map(effective_ts)
@@ -143,6 +145,9 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
     if retired_404 > 0 {
         let _ = write!(out, " · {retired_404} retired (14d 404)");
     }
+    if closed_settlement > 0 {
+        let _ = write!(out, " · {closed_settlement} settlement closed");
+    }
     if decayed > 0 {
         let _ = write!(out, " · {decayed} decay-eligible");
     }
@@ -157,6 +162,8 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
         let _ = write!(out, " · next {}", ui.format_ts(ts));
     } else if retired_404 == bg.len() {
         let _ = write!(out, " · polling retired");
+    } else if retired_404 + closed_settlement == bg.len() {
+        let _ = write!(out, " · polling inactive");
     }
     let _ = writeln!(out, ")");
     for row in bg
