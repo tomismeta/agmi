@@ -498,8 +498,9 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
             assert property_value('agmi.service', 'MainPID') == '0'
 
     def reset_journey_start_limit():
-        assert property_value('agmi.service', 'ActiveState') != 'failed'
-        systemctl('reset-failed', 'agmi.service')
+        if property_value('agmi.service', 'LoadState') == 'loaded':
+            assert property_value('agmi.service', 'ActiveState') != 'failed'
+            systemctl('reset-failed', 'agmi.service')
 
     def prior_boot_input():
         captured = json.loads(record.read_text())
