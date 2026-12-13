@@ -97,7 +97,7 @@ jobs:
           # Verify stable published release status and exact 6-asset inventory before downloading.
           release_meta_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,publishedAt,assets)"
           python3 -B - "$release_meta_json" "$RELEASE_TAG" "$archive" "$sources" "$crate" <<'PY'
-          import json, sys
+          import datetime, json, re, sys
           data = json.loads(sys.argv[1])
           expected_tag = sys.argv[2]
           if data.get("tagName") != expected_tag:
@@ -113,13 +113,24 @@ jobs:
                   f"GitHub Release {expected_tag} must not be a prerelease (isPrerelease={data.get('isPrerelease')!r})"
               )
           published_at = data.get("publishedAt")
-          if (
-              not isinstance(published_at, str)
-              or not published_at.strip()
-              or published_at.startswith("0001-01-01")
+          if not isinstance(published_at, str) or not re.fullmatch(
+              r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})",
+              published_at,
           ):
               raise SystemExit(
-                  f"GitHub Release {expected_tag} must have non-empty publishedAt (got {published_at!r})"
+                  f"GitHub Release {expected_tag} must have valid RFC 3339 publishedAt (got {published_at!r})"
+              )
+          try:
+              parsed_published = datetime.datetime.fromisoformat(
+                  published_at[:-1] + "+00:00" if published_at.endswith("Z") else published_at
+              )
+          except ValueError as exc:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} has unparseable publishedAt ({published_at!r}): {exc}"
+              )
+          if parsed_published.year < 2020:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} has sentinel/invalid publishedAt ({published_at!r})"
               )
           expected = sorted([
               "BUILD-INFO.txt",
@@ -374,7 +385,7 @@ jobs:
           # Re-verify stable published release status and exact 6-asset inventory immediately before download & OIDC.
           release_meta_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,publishedAt,assets)"
           python3 -B - "$release_meta_json" "$RELEASE_TAG" "$archive" "$sources" "$crate" <<'PY'
-          import json, sys
+          import datetime, json, re, sys
           data = json.loads(sys.argv[1])
           expected_tag = sys.argv[2]
           if data.get("tagName") != expected_tag:
@@ -390,13 +401,24 @@ jobs:
                   f"GitHub Release {expected_tag} must not be a prerelease (isPrerelease={data.get('isPrerelease')!r})"
               )
           published_at = data.get("publishedAt")
-          if (
-              not isinstance(published_at, str)
-              or not published_at.strip()
-              or published_at.startswith("0001-01-01")
+          if not isinstance(published_at, str) or not re.fullmatch(
+              r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})",
+              published_at,
           ):
               raise SystemExit(
-                  f"GitHub Release {expected_tag} must have non-empty publishedAt (got {published_at!r})"
+                  f"GitHub Release {expected_tag} must have valid RFC 3339 publishedAt (got {published_at!r})"
+              )
+          try:
+              parsed_published = datetime.datetime.fromisoformat(
+                  published_at[:-1] + "+00:00" if published_at.endswith("Z") else published_at
+              )
+          except ValueError as exc:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} has unparseable publishedAt ({published_at!r}): {exc}"
+              )
+          if parsed_published.year < 2020:
+              raise SystemExit(
+                  f"GitHub Release {expected_tag} has sentinel/invalid publishedAt ({published_at!r})"
               )
           expected = sorted([
               "BUILD-INFO.txt",

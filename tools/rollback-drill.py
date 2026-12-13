@@ -2510,17 +2510,17 @@ mode = "manual"
         finally:
             sched_srv.shutdown()
 
-        isolated_ok, isolated_reason = validate_isolated_disposable_account()
         if args.allow_rehearsal:
             print(
                 "SKIP [13/13] (rehearsal, unqualified): requires isolated disposable UID "
                 "(AGMI_ROLLBACK_ISOLATED_UID=1 without --allow-rehearsal)"
             )
-        elif not isolated_ok:
-            raise AssertionError(
-                f"Case 13 requires isolated disposable UID ({isolated_reason}); refusing before touching account home"
-            )
         else:
+            isolated_ok, isolated_reason = validate_isolated_disposable_account()
+            if not isolated_ok:
+                raise AssertionError(
+                    f"Case 13 requires isolated disposable UID ({isolated_reason}); refusing before touching account home"
+                )
             acct_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
             durable_dir = acct_home / ".local" / "share" / "agmi" / "update-advisory"
             durable_rec = durable_dir / "update.json"
