@@ -1815,6 +1815,7 @@ jobs:
           sudo install -d -m 0755 "$stage"
           sudo install -m 0755 "$cand" "$stage/cand-agmi"
           sudo install -m 0755 "$prior_bin" "$stage/prior-agmi"
+          sudo install -m 0644 "$PWD/tools/rollback-drill.py" "$stage/rollback-drill.py"
           n1_user="agmi-n1-${GITHUB_RUN_ID}"
           sudo useradd -m -s /bin/bash "$n1_user"
           trap 'sudo userdel -r "$n1_user" >/dev/null 2>&1 || true; sudo rm -rf "$stage"' EXIT
@@ -1822,7 +1823,7 @@ jobs:
             HOME="/home/$n1_user" \
             AGMI_ROLLBACK_ISOLATED_UID=1 \
             AGMI_PRIOR_BIN="$stage/prior-agmi" \
-            python3 -B "$PWD/tools/rollback-drill.py" \
+            python3 -B "$stage/rollback-drill.py" \
               --prior v0.4.4 \
               --candidate "$stage/cand-agmi" \
               --candidate-sha256 "$CAND_SHA256" \

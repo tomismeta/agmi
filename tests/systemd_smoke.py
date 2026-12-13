@@ -1499,6 +1499,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert cleaned_pre['restoration']['status'] == 'cancelled', cleaned_pre
         assert cleaned_pre['restoration']['verified'] is False, cleaned_pre
         assert not record.exists() and os.readlink(releases / 'current') == cand_id
+        systemctl('reset-failed', 'agmi.service')
         cli(binary, 'service', 'start')
         print('PASS W1-07/W1-10 cancelled prepared downgrade cleaned by candidate with CAS enforcement', flush=True)
 
@@ -1509,6 +1510,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert cleaned_conv_pre['update']['reason'] == 'update_cancelled_before_switch', cleaned_conv_pre
         assert cleaned_conv_pre['readiness'] is None, cleaned_conv_pre
         assert not record.exists() and os.readlink(releases / 'current') == cand_id
+        systemctl('reset-failed', 'agmi.service')
         cli(binary, 'service', 'start')
         print('PASS W1-07 cancelled pre-switch converting downgrade cleaned by candidate', flush=True)
 
@@ -1521,6 +1523,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert all(not active(unit) for unit in UNITS)
         print('PASS W1-07 cancelled post-switch converting downgrade cleaned by candidate without replay', flush=True)
 
+        systemctl('reset-failed', 'agmi.service')
         cli(prior, 'service', 'start')
         assert active('agmi.service') and active('agmi-health.timer')
         assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == expected_prior_hash
@@ -1530,12 +1533,14 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert os.readlink(releases / 'current') == cand_id and not record.exists()
         assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == cand_hash
 
+        systemctl('reset-failed', 'agmi.service')
         clean_down = cli(binary, 'update', '--release', prior_id)
         assert clean_down['update']['status'] == 'updated', clean_down
         assert clean_down['restoration']['verified'] is True, clean_down
         assert os.readlink(releases / 'current') == prior_id and not record.exists()
         assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == expected_prior_hash
 
+        systemctl('reset-failed', 'agmi.service')
         clean_up = cli(prior, 'update', '--release', cand_id)
         assert clean_up['update']['status'] == 'updated', clean_up
         assert clean_up['restoration']['verified'] is True, clean_up

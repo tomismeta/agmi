@@ -174,7 +174,7 @@ else:
     first_id = 'r-' + trusted
     process = subprocess.Popen([str(binary), '--json', 'install', '--stage-only', '--binary', str(candidate), '--sha256', trusted],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    wait_until(lambda: any(path.stat().st_size > 0 for path in temporary.glob('agmi-installer.*/incoming-agmi')),
+    wait_until(lambda: any(path.stat().st_size > 0 for path in temporary.glob('.agmi-owned-*/incoming-agmi')),
                process, 'private candidate copy opened')
     replacement = root / 'replacement'
     replacement.write_text('#!/bin/sh\nprintf executed > "$AGMI_ATTACK_MARKER"\nexit 1\n')
