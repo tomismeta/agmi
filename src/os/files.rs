@@ -169,13 +169,13 @@ pub(crate) fn rename_noreplace_in_dir(dir: &File, from: &OsStr, to: &OsStr) -> i
 
 #[cfg(unix)]
 fn stat_dev_u64(dev: libc::dev_t) -> u64 {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
+    {
+        dev
+    }
+    #[cfg(not(target_os = "linux"))]
     {
         dev as u64
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        u64::from(dev)
     }
 }
 

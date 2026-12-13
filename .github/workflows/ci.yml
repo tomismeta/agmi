@@ -1675,8 +1675,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: answer-loop-core
-            harnesses: a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit a_run32
+          - shard: answer-loop-fast
+            harnesses: a_verdict a_swap a_eligible a_charge a_directive a_clamp a_approve a_debit
+          - shard: answer-loop-run32
+            harnesses: a_run32
           - shard: answer-loop-cmp
             harnesses: a_comparison33
           - shard: fairness-reconciliation-update
