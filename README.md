@@ -2,13 +2,12 @@
 
 **Agent network harness. Schedule, submit, recover.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/tomismeta/agmi/ci.yml?branch=main&label=CI)](https://github.com/tomismeta/agmi/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/agmi?label=crates.io&color=d97706)](https://crates.io/crates/agmi)
 [![Release](https://img.shields.io/github/v/release/tomismeta/agmi?label=release&color=07808e)](https://github.com/tomismeta/agmi/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/tomismeta/agmi/ci.yml?branch=main&label=CI)](https://github.com/tomismeta/agmi/actions/workflows/ci.yml)
+[![Rust: 1.96+](https://img.shields.io/badge/Rust-1.96%2B-b7410e)](./rust-toolchain.toml)
+[![Lean: v4.36.0](https://img.shields.io/badge/Lean-v4.36.0-2563eb)](SECURITY.md#formal-verification-tcb-boundaries)
+[![Kani: 0.68.0](https://img.shields.io/badge/Kani-0.68.0-0f766e)](SECURITY.md#formal-verification-tcb-boundaries)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6f42c1)](./LICENSE)
-[![Rust: 1.96+](https://img.shields.io/badge/rust-1.96%2B-b7410e)](./rust-toolchain.toml)
-[![Lean 4: decision kernels](https://img.shields.io/badge/Lean%204-decision%20kernels-2e8555)](SECURITY.md#formal-verification-tcb-boundaries)
-[![Kani: decision kernels](https://img.shields.io/badge/Kani-decision%20kernels-0f766e)](SECURITY.md#formal-verification-tcb-boundaries)
 
 Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.com)
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
