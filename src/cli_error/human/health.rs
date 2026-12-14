@@ -243,12 +243,7 @@ fn is_automatic_policy_retry_wait(view: &HealthSummaryView) -> bool {
             info.intervention.as_deref() == Some("automatic_recovery")
                 && matches!(
                     info.reason.as_deref(),
-                    Some(
-                        "uncertain_answer_retry_delay"
-                            | "account_uncertainty_grace"
-                            | "operation_retry_minimum"
-                            | "operation_backoff"
-                    )
+                    Some("uncertain_answer_retry_delay" | "account_uncertainty_grace")
                 )
         })
     });
