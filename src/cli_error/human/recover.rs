@@ -1,4 +1,7 @@
-use super::common::{fmt_opt_bool, format_route_short, op_hash, opt_dur, opt_u64};
+use super::common::{
+    fmt_opt_bool, format_linked_retries, format_route_short, format_timing_diagnostics,
+    linked_answer_retry_clause, op_hash, opt_dur, opt_u64,
+};
 use crate::cli_error::ui::{self, Ui};
 use crate::cli_error::views::{
     self, RecoveryAckView, RecoveryInspectView, RecoveryTriageView, RouteView,
@@ -23,8 +26,8 @@ fn format_observed_route_short(route: Option<&RouteView>) -> String {
     };
     let provider = route.provider.as_deref().or(route.harness.as_deref());
     match (provider, winner) {
-        (Some(p), Some(w)) => format!("{p}(model=unreported, winner={w})"),
-        (Some(p), None) => format!("{p}(model=unreported)"),
+        (Some(p), Some(w)) => format!("winner:{w} (observed: unverified by {p})"),
+        (Some(p), None) => format!("observed: unverified by {p}"),
         (None, Some(w)) => format!("winner:{w}"),
         (None, None) => "-".to_owned(),
     }
@@ -73,8 +76,30 @@ pub(super) fn render_recovery_inspect(out: &mut String, data: &Value, ui: &Ui) {
             fmt_opt_bool(view.payload_reused)
         );
     }
+    if let Some(linked) = format_linked_retries(&view.linked_retries) {
+        let _ = writeln!(out, "  Retries:   linked_retries=[{linked}]");
+    }
+    if let Some(timings) = format_timing_diagnostics(
+        view.capture_to_dispatch_seconds,
+        view.dispatch_to_queue_seconds,
+        view.dispatch_to_confirm_seconds,
+    ) {
+        let _ = writeln!(out, "  Timings:   {timings}");
+    }
+    if let Some(reason) = view.active_restriction_reason.as_deref() {
+        let until = view
+            .active_restriction_not_before
+            .map_or_else(String::new, |ts| {
+                format!(" (not before {})", ui.format_ts(ts))
+            });
+        let _ = writeln!(out, "  Wait:      {reason}{until}");
+    }
     if !view.risk_admissions.is_empty() {
-        let _ = writeln!(out, "  Risk admissions: {}", view.risk_admissions.len());
+        let _ = writeln!(
+            out,
+            "  Risk admissions: {} (retained history)",
+            view.risk_admissions.len()
+        );
     }
     if let Some(al) = &view.answerloop {
         let slots_arr = al.slots.as_deref();
@@ -150,18 +175,22 @@ pub(super) fn render_recovery_inspect(out: &mut String, data: &Value, ui: &Ui) {
             );
             if req_r != "-" {
                 if obs_r != "-" && obs_r != req_r {
-                    let _ = write!(out, " · route={req_r} -> {obs_r}");
+                    if obs_r.starts_with("observed: ") {
+                        let _ = write!(out, " · route={req_r} ({obs_r})");
+                    } else {
+                        let _ = write!(out, " · route={req_r} -> {obs_r}");
+                    }
                 } else {
                     let _ = write!(out, " · route={req_r}");
                 }
             } else if obs_r != "-" {
-                let _ = write!(out, " · observed={obs_r}");
+                let _ = write!(out, " · {obs_r}");
             }
             if let Some(v) = &slot.rubric_verdict {
                 let rf = |b: Option<bool>| if b == Some(false) { "(rule_fail)" } else { "" };
                 let _ = write!(
                     out,
-                    " · rubric=A:{}{}/B:{}{}",
+                    " · rubric=A:{}{}/B:{}{} (local Select)",
                     fmt_rubric_grade(v.grade_a.as_ref()),
                     rf(v.preserves_rules_a),
                     fmt_rubric_grade(v.grade_b.as_ref()),
@@ -348,6 +377,22 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         );
         return;
     }
+    if view.active_background_bound_count.is_some() || view.retired_bound_count.is_some() {
+        let active_bg = view.active_background_bound_count.unwrap_or(0);
+        let retired_bg = view.retired_bound_count.unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "  {} active_background={active_bg} · retired_404={retired_bg} {}",
+            ui.bold("Bound polling breakdown:"),
+            ui.dim("(subset of reviewable/retained above; retired jobs perform 0 automatic polls)")
+        );
+    }
+    if let Some(clause) = linked_answer_retry_clause(
+        view.linked_answer_retry_mode.as_deref(),
+        view.linked_answer_retry_enabled,
+    ) {
+        let _ = writeln!(out, "  {} {clause}", ui.bold("Policy note:"));
+    }
     for (key, base_label) in [
         ("current_bound", "Current · bound (reconcilable)"),
         (
@@ -392,6 +437,21 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             continue;
         }
         let past = bucket.past_epoch_count.unwrap_or(0);
+        let retired_404 = bucket.missing_job_retired_count.unwrap_or(0);
+        let active_bound = bucket
+            .active_bound_count
+            .unwrap_or_else(|| count.saturating_sub(retired_404));
+        let all_retired_bound = matches!(key, "current_bound" | "historical_bound")
+            && ((retired_404 > 0 && active_bound == 0)
+                || (bucket.automatic_eligible == Some(false)
+                    && !bucket.sample_items.is_empty()
+                    && bucket.sample_items.iter().all(|item| {
+                        item.polling_retired == Some(true)
+                            || item.polling_status.as_deref() == Some("retired")
+                    })));
+        let mixed_retired_bound = matches!(key, "current_bound" | "historical_bound")
+            && retired_404 > 0
+            && active_bound > 0;
         let label = match (key, past) {
             ("current_unbound", p) if p > 0 && p == count => {
                 "Past-epoch · unbound (retry-eligible or unassessed; no safe auto-reconcile)"
@@ -400,11 +460,50 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             ("current_unbound", p) if p > 0 => {
                 format!("Current & past-epoch · unbound ({p} past-epoch; no safe auto-reconcile)")
             }
+            ("current_bound", p) if all_retired_bound && p > 0 && p == count => {
+                "Past-epoch · bound (polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
+                    .to_owned()
+            }
+            ("current_bound", p) if all_retired_bound && p > 0 => {
+                format!(
+                    "Current & past-epoch · bound ({p} past-epoch; polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
+                )
+            }
+            ("current_bound", _) if all_retired_bound => {
+                "Current · bound (polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
+                    .to_owned()
+            }
+            ("current_bound", p) if mixed_retired_bound && p > 0 && p == count => {
+                format!(
+                    "Past-epoch · bound ({active_bound} actively polled, {retired_404} retired (14d 404))"
+                )
+            }
+            ("current_bound", p) if mixed_retired_bound && p > 0 => {
+                format!(
+                    "Current & past-epoch · bound ({p} past-epoch; {active_bound} actively polled, {retired_404} retired (14d 404))"
+                )
+            }
+            ("current_bound", _) if mixed_retired_bound => {
+                format!(
+                    "Current · bound ({active_bound} actively polled, {retired_404} retired (14d 404))"
+                )
+            }
             ("current_bound", p) if p > 0 && p == count => {
                 "Past-epoch · bound (reconcilable)".to_owned()
             }
             ("current_bound", p) if p > 0 => {
                 format!("Current & past-epoch · bound ({p} past-epoch; reconcilable)")
+            }
+            ("historical_bound", _)
+                if all_retired_bound && bucket.active_bound_count.is_some() =>
+            {
+                "Historical · bound (retained · polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
+                    .to_owned()
+            }
+            ("historical_bound", _) if mixed_retired_bound => {
+                format!(
+                    "Historical · bound (retained · {active_bound} actively polled, {retired_404} retired (14d 404))"
+                )
             }
             ("current_model_unknown", p) if p > 0 && p == count => {
                 "Past-epoch · model_unknown (unassessed)".to_owned()
@@ -424,10 +523,18 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             .iter()
             .map(|id| format!("#{id}"))
             .collect();
-        let retired = bucket
-            .missing_job_retired_count
-            .filter(|n| *n > 0)
-            .map_or_else(String::new, |n| format!(" · retired_404={n}"));
+        let retired = if retired_404 > 0 {
+            if all_retired_bound && key == "historical_bound" && bucket.active_bound_count.is_none()
+            {
+                format!(
+                    " · retired_404={retired_404} · polling retired (14d 404; 0 automatic polls; on-demand resolve available)"
+                )
+            } else {
+                format!(" · retired_404={retired_404}")
+            }
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
             "  - {} count={count} ({}) · oldest={}{retired} · ids=[{}{}]",
@@ -453,18 +560,45 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                     .then(|| item.epoch.map(|e| format!("ep={e} ")))
                     .flatten()
                     .unwrap_or_default();
-                    let detail = if item.category_history.len() > 1 {
-                        format!("{ep}{}", item.category_history.join(" -> "))
+                    let mut parts = Vec::new();
+                    let base = if item.category_history.len() > 1 {
+                        Some(format!("{ep}{}", item.category_history.join(" -> ")))
                     } else {
                         match (item.last_http_status, item.last_error_category.as_deref()) {
-                            (Some(s), Some(c)) => format!("{ep}HTTP {s} · {c}"),
-                            (Some(s), None) => format!("{ep}HTTP {s}"),
-                            (None, Some(c)) => format!("{ep}{c}"),
-                            (None, None) if !ep.is_empty() => ep.trim_end().to_owned(),
-                            (None, None) => return None,
+                            (Some(s), Some(c)) => Some(format!("{ep}HTTP {s} · {c}")),
+                            (Some(s), None) => Some(format!("{ep}HTTP {s}")),
+                            (None, Some(c)) => Some(format!("{ep}{c}")),
+                            (None, None) if !ep.is_empty() => Some(ep.trim_end().to_owned()),
+                            (None, None) => None,
                         }
                     };
-                    Some(format!("#{id} ({detail})"))
+                    if let Some(base) = base {
+                        parts.push(base);
+                    }
+                    if item.polling_retired == Some(true)
+                        || item.polling_status.as_deref() == Some("retired")
+                    {
+                        parts.push("polling retired (14d 404)".to_owned());
+                    }
+                    if let Some(parent) = item.retry_of {
+                        parts.push(format!("retry_of=#{parent}"));
+                    }
+                    if !item.linked_retry_ids.is_empty() {
+                        let ids_str: Vec<String> = item
+                            .linked_retry_ids
+                            .iter()
+                            .map(|rid| format!("#{rid}"))
+                            .collect();
+                        let state_suffix = item
+                            .linked_retry_state
+                            .as_deref()
+                            .map_or_else(String::new, |st| format!(" ({st})"));
+                        parts.push(format!(
+                            "linked_retries=[{}]{state_suffix}",
+                            ids_str.join(", ")
+                        ));
+                    }
+                    (!parts.is_empty()).then(|| format!("#{id} ({})", parts.join(" · ")))
                 })
                 .collect();
             if !bits.is_empty() {
@@ -472,7 +606,13 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             }
         }
         if let Some(path) = bucket.recovery_path.as_deref() {
-            let _ = writeln!(out, "    path: {}", ui.dim(path));
+            let safe_path = if all_retired_bound && path.contains("controller polls automatically")
+            {
+                "polling retired (14d 404; 0 automatic polls; on-demand resolve available via `agmi recover resolve --operation <id>`)"
+            } else {
+                path
+            };
+            let _ = writeln!(out, "    path: {}", ui.dim(safe_path));
         }
     }
     if let Some(note) = view.note.as_deref() {

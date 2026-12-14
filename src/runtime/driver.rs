@@ -70,6 +70,7 @@ impl HostAccess {
                 answerloop_prune_needed,
                 last_table_prune_at: None,
                 last_runtime_state: None,
+                last_delivery_telemetry_revision: None,
                 last_admission_observations: std::array::from_fn(|_| None),
                 fresh_pace: std::array::from_fn(|_| None),
             },
@@ -600,7 +601,7 @@ impl HostAccess {
         self.arbitrate()
     }
 
-    fn refresh_runtime_state(&mut self, once: bool) -> Result<()> {
+    pub(super) fn refresh_runtime_state(&mut self, once: bool) -> Result<()> {
         let min_budget = LaneId::ALL
             .into_iter()
             .map(|kind| {
@@ -627,11 +628,25 @@ impl HostAccess {
         match &mut self.ctx.last_runtime_state {
             Some((last_key, last_written)) if *last_key == key => {
                 if now_instant.duration_since(*last_written) >= heartbeat_refresh {
-                    self.ctx.store.heartbeat()?;
+                    let current_rev = self.ctx.protocol.origin_router().telemetry_revision();
+                    let updated_delivery = if self.ctx.protocol.origin_plan().has_fallbacks()
+                        && self.ctx.last_delivery_telemetry_revision != Some(current_rev)
+                    {
+                        Some(self.ctx.protocol.delivery_snapshot())
+                    } else {
+                        None
+                    };
+                    self.ctx
+                        .store
+                        .heartbeat_with_origin_delivery(updated_delivery.as_ref())?;
+                    if updated_delivery.is_some() {
+                        self.ctx.last_delivery_telemetry_revision = Some(current_rev);
+                    }
                     *last_written = now_instant;
                 }
             }
             _ => {
+                let delivery_rev = self.ctx.protocol.origin_router().telemetry_revision();
                 let delivery = self.ctx.protocol.delivery_snapshot();
                 self.ctx.store.runtime_state_for_instance(
                     &self.ctx.config,
@@ -641,6 +656,7 @@ impl HostAccess {
                     Some(&delivery),
                 )?;
                 self.ctx.last_runtime_state = Some((key, now_instant));
+                self.ctx.last_delivery_telemetry_revision = Some(delivery_rev);
                 self.ctx.last_admission_observations = std::array::from_fn(|_| None);
             }
         }
@@ -649,6 +665,7 @@ impl HostAccess {
 
     pub(in crate::runtime) async fn run_loop(&mut self, once: bool) -> Result<()> {
         self.last_runtime_state = None;
+        self.last_delivery_telemetry_revision = None;
         self.identity_nonblocking = self.controller && !once;
         if self.ctx.controller && self.ctx.config.effective_answer_loop().is_none() {
             self.ctx
@@ -719,6 +736,7 @@ impl HostAccess {
         let shutdown_result = self.shutdown().await;
         let stopped_result = self.store.event("runtime_stopped", None);
         self.last_runtime_state = None;
+        self.last_delivery_telemetry_revision = None;
         loop_result?;
         shutdown_result?;
         stopped_result?;

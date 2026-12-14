@@ -483,6 +483,404 @@ fn router_sticky_disabled_never_claims_nonzero_preferred_index() {
     assert_eq!(snap.preferred_index, 0);
     assert_eq!(snap.preference_until, None);
     assert_eq!(snap.failover_count, 1);
+    assert_eq!(snap.last_failover_at, Some(3000));
+    assert_eq!(snap.last_switch_at, Some(3000));
     let mut next = router.begin_at(t0 + Duration::from_secs(1), true);
     assert_eq!(next.take_next_origin(), Some(0));
+}
+
+#[test]
+fn c1_fallback_accounting_invariants_and_generation_churn_control() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let t0 = Instant::now();
+
+    // Primary-only router keeps origins empty, counters at zero, and generation steady.
+    let primary_only = OriginRouter::new(
+        OriginPlan::primary_only(url("https://minepoa.com")),
+        Arc::clone(&fence),
+    );
+    let mut p_attempt = primary_only.begin_at(t0, true);
+    assert_eq!(p_attempt.take_next_origin(), Some(0));
+    primary_only.record_origin_failure_at(
+        900,
+        0,
+        OriginFailure::Connect,
+        OriginEndpointClass::Read,
+    );
+    primary_only.record_success_at(t0, 901, &mut p_attempt, 0, false, None);
+    let p_snap = primary_only.delivery_snapshot();
+    assert!(!p_snap.enabled);
+    assert_eq!(p_snap.logical_requests_attempting_fallback, 0);
+    assert_eq!(p_snap.usable_fallback_completions, 0);
+    assert!(p_snap.origins.is_empty());
+    assert_eq!(primary_only.delivery_generation(), 0);
+
+    // Fallback-enabled router starts untouched with empty origins and generation 0.
+    let plan = OriginPlan::validated(
+        url("https://minepoa.com"),
+        vec![url("https://minepoa.org")],
+        Some(3),
+        5,
+        15,
+        60,
+        true,
+    )
+    .unwrap();
+    let router = OriginRouter::new(plan, Arc::clone(&fence));
+    let initial = router.delivery_snapshot();
+    assert!(initial.enabled);
+    assert!(initial.origins.is_empty());
+    assert_eq!(initial.logical_requests_attempting_fallback, 0);
+    assert_eq!(initial.usable_fallback_completions, 0);
+    assert_eq!(initial.last_failover_at, None);
+    assert_eq!(router.delivery_generation(), 0);
+
+    // Healthy primary reads (including same-origin stale-socket retry) do NOT bump generation
+    // or count as fallback attempts.
+    for (offset, wall) in [(1, 910), (2, 920)] {
+        let mut healthy = router.begin_at(t0 + Duration::from_secs(offset), true);
+        assert_eq!(healthy.take_next_origin(), Some(0));
+        if offset == 2 {
+            assert!(healthy.try_claim_stale_socket_retry());
+        }
+        assert!(!healthy.attempted_fallback());
+        router.record_success_at(
+            t0 + Duration::from_secs(offset),
+            wall,
+            &mut healthy,
+            0,
+            false,
+            None,
+        );
+    }
+    assert_eq!(router.delivery_generation(), 0);
+    let after_healthy = router.delivery_snapshot();
+    assert_eq!(after_healthy.logical_requests_attempting_fallback, 0);
+    assert_eq!(after_healthy.usable_fallback_completions, 0);
+    assert_eq!(after_healthy.origins.len(), 2);
+    assert_eq!(after_healthy.origins[0].usable_completions, 2);
+    assert_eq!(after_healthy.origins[1].usable_completions, 0);
+
+    // Primary fail -> fallback usable success increments both (1/1).
+    let mut failover = router.begin_at(t0 + Duration::from_secs(10), true);
+    assert_eq!(failover.take_next_origin(), Some(0));
+    router.record_origin_failure_at(
+        1000,
+        0,
+        OriginFailure::EdgeUnavailable,
+        OriginEndpointClass::Read,
+    );
+    assert_eq!(failover.take_next_origin(), Some(1));
+    assert!(failover.attempted_fallback());
+    router.record_success_at(
+        t0 + Duration::from_secs(10),
+        1000,
+        &mut failover,
+        1,
+        true,
+        Some(OriginFailure::EdgeUnavailable),
+    );
+    // Repeated completion calls on the same AttemptPlan must NEVER double-count.
+    router.record_success_at(
+        t0 + Duration::from_secs(10),
+        1000,
+        &mut failover,
+        1,
+        true,
+        Some(OriginFailure::EdgeUnavailable),
+    );
+    router.record_unusable_completion_at(t0 + Duration::from_secs(10), 1000, &mut failover, None);
+    let after_failover = router.delivery_snapshot();
+    assert_eq!(after_failover.preferred_index, 1);
+    assert_eq!(after_failover.logical_requests_attempting_fallback, 1);
+    assert_eq!(after_failover.usable_fallback_completions, 1);
+    assert!(
+        after_failover.usable_fallback_completions
+            <= after_failover.logical_requests_attempting_fallback
+    );
+    let gen_after_failover = router.delivery_generation();
+    assert!(gen_after_failover > 0);
+
+    // Sticky-mirror single-attempt success (visited_origins == 1) does NOT increment
+    // logical_requests_attempting_fallback or churn observation_generation.
+    let mut sticky_read = router.begin_at(t0 + Duration::from_secs(20), true);
+    assert_eq!(sticky_read.take_next_origin(), Some(1));
+    assert!(!sticky_read.attempted_fallback());
+    router.record_success_at(
+        t0 + Duration::from_secs(20),
+        1010,
+        &mut sticky_read,
+        1,
+        false,
+        None,
+    );
+    let after_sticky = router.delivery_snapshot();
+    assert_eq!(after_sticky.logical_requests_attempting_fallback, 1);
+    assert_eq!(after_sticky.usable_fallback_completions, 1);
+    assert_eq!(after_sticky.origins[1].usable_completions, 2);
+    assert_eq!(router.delivery_generation(), gen_after_failover);
+
+    // Primary fail -> fallback fail increments denominator ONLY (0/1 on a fresh router).
+    let no_sticky_plan = OriginPlan::validated(
+        url("https://minepoa.com"),
+        vec![url("https://minepoa.org")],
+        Some(2),
+        5,
+        15,
+        0,
+        true,
+    )
+    .unwrap();
+    let router_fail = OriginRouter::new(no_sticky_plan, fence);
+    let mut both_fail = router_fail.begin_at(t0, true);
+    assert_eq!(both_fail.take_next_origin(), Some(0));
+    router_fail.record_origin_failure_at(
+        2000,
+        0,
+        OriginFailure::Connect,
+        OriginEndpointClass::Read,
+    );
+    assert_eq!(both_fail.take_next_origin(), Some(1));
+    router_fail.record_origin_failure_at(
+        2001,
+        1,
+        OriginFailure::HeaderTimeout,
+        OriginEndpointClass::Read,
+    );
+    router_fail.record_unusable_completion_at(t0, 2001, &mut both_fail, None);
+    // Repeated unusable call must not double-count.
+    router_fail.record_unusable_completion_at(t0, 2001, &mut both_fail, None);
+    let fail_snap = router_fail.delivery_snapshot();
+    assert_eq!(fail_snap.logical_requests_attempting_fallback, 1);
+    assert_eq!(fail_snap.usable_fallback_completions, 0);
+    assert!(
+        fail_snap.usable_fallback_completions <= fail_snap.logical_requests_attempting_fallback
+    );
+    assert_eq!(
+        fail_snap.origins[0].last_failure_reason.as_deref(),
+        Some("connect")
+    );
+    assert_eq!(
+        fail_snap.origins[1].last_failure_reason.as_deref(),
+        Some("header_timeout")
+    );
+    let gen_after_both_fail = router_fail.delivery_generation();
+    assert!(gen_after_both_fail > 0);
+
+    // Primary recovery bumps observation_generation once; subsequent healthy read does not churn.
+    let mut recover = router_fail.begin_at(t0 + Duration::from_secs(5), true);
+    assert_eq!(recover.take_next_origin(), Some(0));
+    router_fail.record_success_at(
+        t0 + Duration::from_secs(5),
+        2005,
+        &mut recover,
+        0,
+        false,
+        None,
+    );
+    let gen_after_recover = router_fail.delivery_generation();
+    assert!(gen_after_recover > gen_after_both_fail);
+
+    let mut steady = router_fail.begin_at(t0 + Duration::from_secs(6), true);
+    assert_eq!(steady.take_next_origin(), Some(0));
+    router_fail.record_success_at(
+        t0 + Duration::from_secs(6),
+        2006,
+        &mut steady,
+        0,
+        false,
+        None,
+    );
+    assert_eq!(router_fail.delivery_generation(), gen_after_recover);
+}
+
+#[test]
+fn c2_last_failover_at_survives_failback_and_origins_stay_bounded_and_url_free() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::validated(
+        url("https://primary.example"),
+        vec![
+            url("https://mirror-one.example"),
+            url("https://mirror-two.example"),
+        ],
+        None,
+        5,
+        15,
+        60,
+        true,
+    )
+    .unwrap();
+    let router = OriginRouter::new(plan.clone(), fence);
+    let t0 = Instant::now();
+
+    // Failover 0 -> 1 at t=1000.
+    let mut a1 = router.begin_at(t0, true);
+    assert_eq!(a1.take_next_origin(), Some(0));
+    router.record_origin_failure_at(
+        1000,
+        0,
+        OriginFailure::EdgeUnavailable,
+        OriginEndpointClass::Read,
+    );
+    assert_eq!(a1.take_next_origin(), Some(1));
+    router.record_success_at(
+        t0,
+        1000,
+        &mut a1,
+        1,
+        true,
+        Some(OriginFailure::EdgeUnavailable),
+    );
+    let snap1 = router.delivery_snapshot();
+    assert_eq!(snap1.preferred_index, 1);
+    assert_eq!(snap1.failover_count, 1);
+    assert_eq!(snap1.last_switch_at, Some(1000));
+    assert_eq!(snap1.last_failover_at, Some(1000));
+
+    // Sticky mirror read at t=1030 preserves both timestamps.
+    let mut a2 = router.begin_at(t0 + Duration::from_secs(30), true);
+    assert_eq!(a2.take_next_origin(), Some(1));
+    router.record_success_at(t0 + Duration::from_secs(30), 1030, &mut a2, 1, false, None);
+    assert_eq!(router.delivery_snapshot().last_failover_at, Some(1000));
+
+    // Expired probe fails on primary at t=1061 -> renews mirror preference without altering last_failover_at.
+    let t_exp = t0 + Duration::from_secs(61);
+    let mut probe_fail = router.begin_at(t_exp, true);
+    assert!(probe_fail.is_primary_probe());
+    assert_eq!(probe_fail.take_next_origin(), Some(0));
+    router.record_origin_failure_at(1061, 0, OriginFailure::Connect, OriginEndpointClass::Read);
+    router.record_probe_outage_at(t_exp, 1061, &mut probe_fail, OriginFailure::Connect);
+    let snap_renew = router.delivery_snapshot();
+    assert_eq!(snap_renew.preferred_index, 1);
+    assert_eq!(snap_renew.failover_count, 1);
+    assert_eq!(snap_renew.last_failover_at, Some(1000));
+
+    // Renewed expiry probe succeeds on primary at t=1122 -> failback updates last_switch_at
+    // while last_failover_at retains the original failover timestamp!
+    let t_exp2 = t_exp + Duration::from_secs(61);
+    let mut probe_ok = router.begin_at(t_exp2, true);
+    assert!(probe_ok.is_primary_probe());
+    assert_eq!(probe_ok.take_next_origin(), Some(0));
+    router.record_success_at(t_exp2, 1122, &mut probe_ok, 0, false, None);
+    let snap_back = router.delivery_snapshot();
+    assert_eq!(snap_back.preferred_index, 0);
+    assert_eq!(snap_back.preference_until, None);
+    assert_eq!(snap_back.last_switch_reason, None);
+    assert_eq!(snap_back.last_switch_at, Some(1122));
+    assert_eq!(snap_back.last_failover_at, Some(1000));
+    assert_eq!(snap_back.failover_count, 1);
+
+    // Bounded origins table, exact roles/fields, zero URLs, lossless JSON round-trip.
+    assert_eq!(snap_back.origins.len(), plan.origins().len());
+    assert!(snap_back.origins.len() <= MAX_CANDIDATE_ORIGINS);
+    assert_eq!(snap_back.origins[0].index, 0);
+    assert_eq!(snap_back.origins[0].role, OriginRole::Primary);
+    assert_eq!(snap_back.origins[0].last_success_at, Some(1122));
+    assert_eq!(snap_back.origins[0].last_failure_at, Some(1061));
+    assert_eq!(
+        snap_back.origins[0].last_failure_reason.as_deref(),
+        Some("connect")
+    );
+    assert_eq!(
+        snap_back.origins[0].last_endpoint_class,
+        Some(OriginEndpointClass::Read)
+    );
+    assert_eq!(snap_back.origins[0].usable_completions, 1);
+    assert_eq!(snap_back.origins[1].index, 1);
+    assert_eq!(snap_back.origins[1].role, OriginRole::Fallback);
+    assert_eq!(snap_back.origins[1].last_success_at, Some(1030));
+    assert_eq!(snap_back.origins[1].last_failure_at, None);
+    assert_eq!(snap_back.origins[1].usable_completions, 2);
+    assert_eq!(snap_back.origins[2].index, 2);
+    assert_eq!(snap_back.origins[2].role, OriginRole::Fallback);
+    assert_eq!(snap_back.origins[2].usable_completions, 0);
+
+    let json_text = serde_json::to_string(&snap_back).unwrap();
+    for forbidden in [
+        "primary.example",
+        "mirror-one.example",
+        "mirror-two.example",
+        "https://",
+        "http://",
+    ] {
+        assert!(
+            !json_text.contains(forbidden),
+            "OriginDeliverySnapshot JSON leaked forbidden URL fragment: {forbidden}"
+        );
+    }
+    let json_val = serde_json::to_value(&snap_back).unwrap();
+    let round_tripped: OriginDeliverySnapshot = serde_json::from_value(json_val.clone()).unwrap();
+    assert_eq!(round_tripped, snap_back);
+    assert_eq!(serde_json::to_value(&round_tripped).unwrap(), json_val);
+}
+
+#[test]
+fn healthy_primary_and_sticky_mirror_traffic_advance_telemetry_revision_without_bumping_delivery_generation()
+ {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::validated(
+        url("https://primary.example"),
+        vec![url("https://mirror-one.example")],
+        None,
+        5,
+        15,
+        60,
+        true,
+    )
+    .unwrap();
+    let router = OriginRouter::new(plan, fence);
+    let t0 = Instant::now();
+
+    assert_eq!(router.delivery_generation(), 0);
+    assert_eq!(router.telemetry_revision(), 0);
+
+    // Repeated healthy primary-only traffic advances telemetry_revision and per-origin counters
+    // without bumping delivery_generation (avoiding per-request SQLite write churn).
+    let mut p1 = router.begin_at(t0, true);
+    assert_eq!(p1.take_next_origin(), Some(0));
+    router.record_success_at(t0, 1000, &mut p1, 0, false, None);
+    let mut p2 = router.begin_at(t0 + Duration::from_secs(5), true);
+    assert_eq!(p2.take_next_origin(), Some(0));
+    router.record_success_at(t0 + Duration::from_secs(5), 1005, &mut p2, 0, false, None);
+
+    assert_eq!(router.delivery_generation(), 0);
+    assert_eq!(router.telemetry_revision(), 2);
+    let snap = router.delivery_snapshot();
+    assert_eq!(snap.origins.len(), 2);
+    assert_eq!(snap.origins[0].usable_completions, 2);
+    assert_eq!(snap.origins[0].last_success_at, Some(1005));
+
+    // Failover bumps both delivery_generation (for immediate persist) and telemetry_revision.
+    let mut f1 = router.begin_at(t0 + Duration::from_secs(10), true);
+    assert_eq!(f1.take_next_origin(), Some(0));
+    router.record_origin_failure_at(
+        1010,
+        0,
+        OriginFailure::EdgeUnavailable,
+        OriginEndpointClass::Read,
+    );
+    assert_eq!(f1.take_next_origin(), Some(1));
+    router.record_success_at(
+        t0 + Duration::from_secs(10),
+        1010,
+        &mut f1,
+        1,
+        true,
+        Some(OriginFailure::EdgeUnavailable),
+    );
+    let gen_after_failover = router.delivery_generation();
+    let rev_after_failover = router.telemetry_revision();
+    assert!(gen_after_failover > 0);
+
+    // Subsequent sticky-mirror traffic advances telemetry_revision and mirror counters
+    // without bumping delivery_generation.
+    let mut m2 = router.begin_at(t0 + Duration::from_secs(20), true);
+    assert_eq!(m2.take_next_origin(), Some(1));
+    router.record_success_at(t0 + Duration::from_secs(20), 1020, &mut m2, 1, false, None);
+
+    assert_eq!(router.delivery_generation(), gen_after_failover);
+    assert_eq!(router.telemetry_revision(), rev_after_failover + 1);
+    let snap2 = router.delivery_snapshot();
+    assert_eq!(snap2.origins[1].usable_completions, 2);
+    assert_eq!(snap2.origins[1].last_success_at, Some(1020));
 }

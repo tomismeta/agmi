@@ -12,16 +12,20 @@ use std::fmt::Write as _;
 
 pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
     let view: StatusView = views::from_value(data);
-    let ui = &anchor_ui(view.diag.checked_at, ui);
+    let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
     let op_status = view.diag.operational.status.as_deref().unwrap_or("unknown");
+    let sampled_part = view.diag.sampled_at.map_or_else(String::new, |ts| {
+        format!(" · sampled {}", ui.format_datetime(ts))
+    });
     let _ = writeln!(
         out,
-        "{} [{}] initialized={} paused={}{} {}",
+        "{} [{}] initialized={} paused={}{}{} {}",
         ui.bold("Local status:"),
         ui.status_badge(op_status),
         fmt_opt_bool(view.initialized),
         fmt_opt_bool(view.paused),
         epoch_label(&view.diag.current_epoch, "status unknown"),
+        sampled_part,
         ui.dim("(local evidence only)")
     );
     let mut recency = Vec::new();
@@ -46,27 +50,41 @@ pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
         "Operational: {} ({detail}).",
         ui.status_badge(op_status)
     );
-    render_diagnostic_tail(out, &view.diag, ui, None);
+    render_diagnostic_tail(out, &view.diag, ui, None, false);
 }
 
 pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
     let view: HealthView = views::from_value(data);
-    let ui = &anchor_ui(view.diag.checked_at, ui);
+    let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
+    let auto_wait_only = view.diag.healthy == Some(false)
+        && view.diag.components.controller.state.as_deref() == Some("ok")
+        && view.diag.intervention.status.as_deref() == Some("automatic_recovery");
     let verdict = match view.diag.healthy {
         Some(true) => ui.ok("healthy"),
+        Some(false)
+            if auto_wait_only
+                && view.diag.intervention.reason.as_deref()
+                    == Some("uncertain_answer_retry_delay") =>
+        {
+            ui.warn("waiting on automatic policy retry")
+        }
+        Some(false) if auto_wait_only => ui.warn("degraded (waiting automatically)"),
         Some(false) => ui.err("attention required"),
         None => ui.warn("unknown evidence"),
     };
+    let sampled_part = view.diag.sampled_at.map_or_else(String::new, |ts| {
+        format!(" · sampled {}", ui.format_datetime(ts))
+    });
     if view.expect_participation == Some(false) {
         let _ = writeln!(
             out,
-            "{} {verdict} (local evidence only; expect_participation=false opt-out, not unattended participation)",
+            "{} {verdict}{sampled_part} (local evidence only; expect_participation=false opt-out, not unattended participation)",
             ui.bold("Health:")
         );
     } else {
         let _ = writeln!(
             out,
-            "{} {verdict} {}",
+            "{} {verdict}{sampled_part} {}",
             ui.bold("Health:"),
             ui.dim("(local evidence only)")
         );
@@ -185,7 +203,21 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         let _ = write!(out, " · notes={}", risk_tags.join(","));
     }
     let _ = writeln!(out);
-    render_diagnostic_tail(out, &view.diag, ui, None);
+    if view
+        .diag
+        .warnings
+        .iter()
+        .any(|w| w == "settlement_window_closed")
+        || (view.diag.current_epoch.answered == Some(true)
+            && view.diag.risk.unresolved_effects.is_some_and(|n| n > 0))
+    {
+        let _ = writeln!(
+            out,
+            "  {}     answered != included (awaiting checkpoint) != final (checkpoint-final) != settled (close report)",
+            ui.dim("Lifecycle:")
+        );
+    }
+    render_diagnostic_tail(out, &view.diag, ui, None, true);
 }
 
 fn ctrl_upstream_ok(view: &HealthSummaryView) -> bool {
@@ -200,6 +232,53 @@ fn ctrl_upstream_ok(view: &HealthSummaryView) -> bool {
             && view.participation.hosted_identity.as_deref() == Some("unavailable")))
         && state != "stopped"
         && view.controller.reload_blocked != Some(true)
+}
+
+fn is_automatic_policy_retry_wait(view: &HealthSummaryView) -> bool {
+    if view.healthy != Some(false) || !ctrl_upstream_ok(view) {
+        return false;
+    }
+    let has_policy_retry_lane = LaneId::NAMES.iter().any(|l| {
+        view.participation.lanes.get(*l).is_some_and(|info| {
+            info.intervention.as_deref() == Some("automatic_recovery")
+                && matches!(
+                    info.reason.as_deref(),
+                    Some(
+                        "uncertain_answer_retry_delay"
+                            | "account_uncertainty_grace"
+                            | "operation_retry_minimum"
+                            | "operation_backoff"
+                    )
+                )
+        })
+    });
+    if !has_policy_retry_lane {
+        return false;
+    }
+    let all_non_ok_lanes_automatic = LaneId::NAMES.iter().all(|l| {
+        view.participation.lanes.get(*l).is_none_or(|info| {
+            matches!(info.state.as_deref(), Some("ok" | "disabled") | None)
+                || info.intervention.as_deref() == Some("automatic_recovery")
+        })
+    });
+    if !all_non_ok_lanes_automatic {
+        return false;
+    }
+    view.issues.iter().all(|i| {
+        matches!(
+            i.as_str(),
+            "uncertain_answer_retry_delay"
+                | "account_uncertainty_grace"
+                | "operation_retry_minimum"
+                | "operation_backoff"
+                | "admission_blocked"
+                | "current_epoch_unanswered"
+                | "shared_server_restriction"
+                | "api_dependency_unavailable"
+                | "challenge_observation_stale"
+                | "retained_legacy_floor"
+        )
+    })
 }
 
 fn is_automatic_upstream_wait(view: &HealthSummaryView) -> bool {
@@ -290,6 +369,15 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
     if view.healthy.is_none() {
         return "Evidence unknown · inspect host".to_owned();
     }
+    if is_automatic_policy_retry_wait(view) {
+        return match summary_wait_deadline(view, ui) {
+            Some(ts) => format!(
+                "Automatic policy retry wait · next {} · no operator action",
+                ui.format_ts(ts)
+            ),
+            None => "Automatic policy retry wait · no operator action".to_owned(),
+        };
+    }
     if is_automatic_upstream_wait(view) {
         return match summary_wait_deadline(view, ui) {
             Some(ts) => format!(
@@ -323,19 +411,26 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
 
 pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     let view: HealthSummaryView = views::from_value(data);
-    let ui = &anchor_ui(view.checked_at, ui);
+    let ui = &anchor_ui(view.sampled_at.or(view.checked_at), ui);
     let verdict = match view.healthy {
         Some(true) => ui.ok("healthy"),
-        Some(false) if is_automatic_upstream_wait(&view) => ui.warn("degraded"),
+        Some(false)
+            if is_automatic_policy_retry_wait(&view) || is_automatic_upstream_wait(&view) =>
+        {
+            ui.warn("degraded")
+        }
         Some(false) if is_sustained_upstream_outage(&view) => {
             ui.warn("degraded (sustained upstream)")
         }
         Some(false) => ui.err("attention required"),
         None => ui.warn("unknown"),
     };
+    let sampled_part = view.sampled_at.map_or_else(String::new, |ts| {
+        format!(" · sampled {}", ui.format_datetime(ts))
+    });
     let _ = writeln!(
         out,
-        "{} {verdict}{} · {}",
+        "{} {verdict}{} · {}{sampled_part}",
         ui.bold("Health summary:"),
         epoch_label(&view.current_epoch, "unknown"),
         summary_binding_axis(&view, ui)
@@ -398,6 +493,22 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         ui.bold("Historical:"),
         ui.status_badge(hist.status.as_deref().unwrap_or("unknown"))
     );
+    if hist
+        .uncertainty_summary
+        .as_ref()
+        .and_then(|u| u.awaiting_checkpoint_finality)
+        .is_some_and(|n| n > 0)
+        || view
+            .warnings
+            .iter()
+            .any(|w| w == "settlement_window_closed")
+    {
+        let _ = writeln!(
+            out,
+            "  {}    answered != included (awaiting checkpoint) != final (checkpoint-final) != settled (close report)",
+            ui.dim("Lifecycle:")
+        );
+    }
     if let Some(al) = &view.answerloop {
         render_answerloop_strip(out, al, ui);
     }

@@ -1,5 +1,6 @@
 use super::common::{
-    fmt_opt_i64, fmt_opt_u64, format_naturalness_flags, format_route_short, op_hash, opt_dur,
+    fmt_opt_i64, fmt_opt_u64, format_naturalness_flags, format_quality_telemetry,
+    format_route_short, op_hash, opt_dur,
 };
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
@@ -141,6 +142,13 @@ pub(super) fn render_simulate_answer_batch(out: &mut String, data: &Value, ui: &
             fmt_opt_u64(view.errors),
             opt_dur(view.total_duration_seconds, "?")
         );
+        if let Some(qt) = view
+            .quality_telemetry
+            .as_ref()
+            .and_then(format_quality_telemetry)
+        {
+            let _ = writeln!(out, "  Quality:    {qt}");
+        }
         for run in &view.runs {
             let verdict = run.verdict.as_deref().unwrap_or("unknown");
             let calls = match run.calls_used {
@@ -154,10 +162,20 @@ pub(super) fn render_simulate_answer_batch(out: &mut String, data: &Value, ui: &
             let failed_slot_part = run.failed_slot.as_ref().map_or_else(String::new, |slot| {
                 format!(" · failed_slot={}", format_failed_slot(slot))
             });
+            let qt_part = run
+                .quality_telemetry
+                .as_ref()
+                .filter(|qt| {
+                    qt.select_tie_count.unwrap_or(0) > 0
+                        || qt.invalid_slot_count.unwrap_or(0) > 0
+                        || !qt.lint_tags.is_empty()
+                })
+                .and_then(format_quality_telemetry)
+                .map_or_else(String::new, |qt| format!(" · quality({qt})"));
             if verdict == "error" {
                 let _ = writeln!(
                     out,
-                    "  - epoch {ep:<6} op {op:<6} {} · stage={} · calls={calls} · {rdur}{failed_slot_part}",
+                    "  - epoch {ep:<6} op {op:<6} {} · stage={} · calls={calls} · {rdur}{failed_slot_part}{qt_part}",
                     ui.status_badge(verdict),
                     run.failure_stage.as_deref().unwrap_or("failed")
                 );
@@ -186,7 +204,7 @@ pub(super) fn render_simulate_answer_batch(out: &mut String, data: &Value, ui: &
                 };
                 let _ = writeln!(
                     out,
-                    "  - epoch {ep:<6} op {op:<6} {verdict_badge} · calls={calls} · {rdur} · stop={} · route={}{failed_slot_part}",
+                    "  - epoch {ep:<6} op {op:<6} {verdict_badge} · calls={calls} · {rdur} · stop={} · route={}{failed_slot_part}{qt_part}",
                     run.stop_reason.as_deref().unwrap_or("-"),
                     format_route_short(run.generation_requested_route.as_ref())
                 );
@@ -296,6 +314,13 @@ pub(super) fn render_simulate_answer(out: &mut String, data: &Value, ui: &Ui) {
         if let Some(wn) = &view.winner_naturalness {
             let nat = format_naturalness_flags(wn).map_or_else(|| ui.ok("clean"), |f| ui.warn(&f));
             let _ = writeln!(out, "  Naturalness: {nat}");
+        }
+        if let Some(qt) = view
+            .quality_telemetry
+            .as_ref()
+            .and_then(format_quality_telemetry)
+        {
+            let _ = writeln!(out, "  Quality:    {qt}");
         }
         if let Some(cmp) = &view.simulated_local_comparison {
             let rc = match (cmp.reason_code.as_deref(), cmp.select_failure.as_deref()) {

@@ -3588,11 +3588,43 @@ impl Store {
     }
 
     pub(crate) fn heartbeat(&self) -> Result<()> {
+        self.heartbeat_with_origin_delivery(None)
+    }
+
+    pub(crate) fn heartbeat_with_origin_delivery(
+        &self,
+        origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
+    ) -> Result<()> {
         self.continuity()?;
-        self.db.execute(
+        let Some(delivery) = origin_delivery else {
+            self.db.execute(
+                "UPDATE runtime_state SET observed_at=?1 WHERE singleton=1 AND observed_at<?1",
+                [now()],
+            )?;
+            return Ok(());
+        };
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE runtime_state SET observed_at=?1 WHERE singleton=1 AND observed_at<?1",
             [now()],
         )?;
+        if let Some(raw_policy) = tx
+            .query_row(
+                "SELECT policy FROM runtime_policy WHERE singleton=1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            && let Ok(mut policy) = serde_json::from_str::<Value>(&raw_policy)
+            && let Some(obj) = policy.as_object_mut()
+        {
+            obj.insert("origin_delivery".into(), serde_json::to_value(delivery)?);
+            tx.execute(
+                "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
+                [serde_json::to_string(&policy)?],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

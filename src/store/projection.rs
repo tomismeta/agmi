@@ -1405,6 +1405,8 @@ impl Store {
             "own_remaining":policy.max_unresolved_operations.finite().map(|limit| u64::from(limit).saturating_sub(accounting.active())),
             "historical_count_limiting":policy.max_unresolved_operations.finite().is_some(),
             "retained_uncertainty_nonblocking":policy.mode==ParticipationMode::ParticipationFirst && policy.max_unresolved_operations.finite().is_none(),
+            "linked_answer_retry_enabled":kind==LaneId::Answer && inspection::linked_answer_retry_enabled(config),
+            "linked_answer_retry_mode":if kind==LaneId::Answer { inspection::linked_answer_retry_policy_mode(config) } else { "disabled" },
             "account_unresolved":accounting.total,"historical_eligible_count":accounting.eligible,
             "capacity_exempt_count":accounting.exempt,"historical_unknown_answers":accounting.historical,
             "historical_unknown_answers_truncated":accounting.exempt>accounting.historical.len() as u64});
@@ -1456,6 +1458,12 @@ impl Store {
             )?;
         let public_prefix = serde_json::to_value(Endpoint::ExplorerTx)?;
         let public_prefix = public_prefix.as_str().context("unexpected endpoint name")?;
+        let job_prefix = serde_json::to_value(Endpoint::Job)?;
+        let job_prefix = job_prefix.as_str().context("unexpected endpoint name")?;
+        let receipt_prefix = serde_json::to_value(Endpoint::Receipt)?;
+        let receipt_prefix = receipt_prefix
+            .as_str()
+            .context("unexpected endpoint name")?;
         let at = facts_snapshot.at;
         let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
         let settlement_epoch = sql_strict_solver_epoch_expr("o.request");
@@ -1464,9 +1472,17 @@ impl Store {
         let mut stmt = self.db.prepare(&format!(
             "SELECT r.owner,r.purpose,r.resource,r.operation_id,r.binding_revision,r.remote_resource,r.retired,
             r.last_failure_at,r.failure_category,
-            CASE WHEN r.purpose='assignment' THEN COALESCE((SELECT MAX(not_before)
-                FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource'
-                AND target=(?4 || ':' || r.resource) AND read_class!=0),0) ELSE 0 END,
+            CASE
+                WHEN r.purpose='assignment' THEN COALESCE((SELECT MAX(not_before)
+                    FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource'
+                    AND target=(?4 || ':' || r.resource) AND read_class!=0),0)
+                WHEN r.purpose='job' AND o.job_id IS NOT NULL THEN COALESCE((SELECT MAX(not_before)
+                    FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource'
+                    AND target=(?5 || ':' || o.job_id) AND read_class!=0),0)
+                WHEN r.purpose='receipt' AND o.txid IS NOT NULL THEN COALESCE((SELECT MAX(not_before)
+                    FROM request_restrictions WHERE authority=?1 AND origin IN (?2,?3) AND scope='resource'
+                    AND target=(?6 || ':' || o.txid) AND read_class!=0),0)
+                ELSE 0 END,
             o.kind,o.work_key,o.state,o.job_id,o.txid,o.next_at,o.binding_revision,
             {decay_epoch},{settlement_epoch},o.created_at,o.updated_at,{prov},{read_cols}
             FROM read_state r
@@ -1487,8 +1503,14 @@ impl Store {
         let mut strict_blocked: Option<bool> = None;
         let mut rows = Vec::new();
         let mut truncated = false;
-        let mut cursor =
-            stmt.query(params![authority, origin_bare, origin_slash, public_prefix])?;
+        let mut cursor = stmt.query(params![
+            authority,
+            origin_bare,
+            origin_slash,
+            public_prefix,
+            job_prefix,
+            receipt_prefix
+        ])?;
         while let Some(r) = cursor.next()? {
             if rows.len() == 256 {
                 truncated = true;
@@ -1567,6 +1589,36 @@ impl Store {
                     context,
                     at,
                 );
+                let service_floor = (fact.txid.is_some() || fact.job_id.is_some()).then(|| {
+                    inspection::reconciliation_service_floor(
+                        fact.txid.is_some(),
+                        read.status,
+                        read.failures,
+                        facts_snapshot.schedules[idx],
+                    )
+                });
+                let decay_due = match disp.decay {
+                    crate::decision::reconciliation::Decay::Paced(_, due_at) => Some(due_at),
+                    crate::decision::reconciliation::Decay::Ordinary
+                    | crate::decision::reconciliation::Decay::Retired => None,
+                };
+                let (best_floor_source, effective_gate) = [
+                    ("operation_cadence", fact.next_at),
+                    ("read_backoff", read.local.max(shared_local)),
+                    ("retained_floor", read.retained.max(shared_retained)),
+                    ("shared_restriction", shared),
+                    ("reconciliation_service", service_floor.unwrap_or(0)),
+                    ("historical_missing_binding", decay_due.unwrap_or(0)),
+                    (
+                        "server_restriction",
+                        read.server.max(shared_server).max(resource_floor),
+                    ),
+                ]
+                .into_iter()
+                .max_by_key(|(_, ts)| *ts)
+                .expect("read floors");
+                row["operation_next_at"] = json!(fact.next_at);
+                row["reconciliation_service_not_before"] = json!(service_floor);
                 row["historical"] = json!(row_historical);
                 row["confirmed_finality"] = json!(fact.state == "confirmed");
                 row["nonblocking_for_fresh_work"] = json!(nonblocking_flat == Some(true));
@@ -1575,35 +1627,63 @@ impl Store {
                 if disp.settlement_closed && !read.in_flight {
                     row["effective_next_at"] = Value::Null;
                     row["next_eligible_at"] = Value::Null;
+                    row["effective_due_in_seconds"] = Value::Null;
                     row["cadence_reason"] = json!("settlement_window_closed");
+                    row["floor_source"] = json!("settlement_window_closed");
                 } else if purpose == "job" && !read.in_flight {
                     match disp.decay {
                         crate::decision::reconciliation::Decay::Retired => {
                             row["effective_next_at"] = Value::Null;
                             row["next_eligible_at"] = Value::Null;
+                            row["effective_due_in_seconds"] = Value::Null;
                             row["cadence_reason"] = json!("missing_job_retired");
+                            row["floor_source"] = json!("missing_job_retired");
+                            row["retirement_basis"] = json!("14d_404_streak");
+                            if let Some(p) = fact.valid_provenance(at) {
+                                row["consecutive_404"] = json!(p.consecutive_404);
+                                row["binding_age_seconds"] = json!(
+                                    at.saturating_sub(p.bound_since.unwrap_or(p.first_observed_at))
+                                        .max(0)
+                                );
+                            }
                         }
-                        crate::decision::reconciliation::Decay::Paced(cadence, due_at) => {
-                            let eff = next.max(due_at);
-                            row["effective_next_at"] = json!(eff);
-                            row["next_eligible_at"] = json!(eff);
+                        crate::decision::reconciliation::Decay::Paced(cadence, _due_at) => {
+                            row["effective_next_at"] = json!(effective_gate);
+                            row["next_eligible_at"] = json!(effective_gate);
+                            row["effective_due_in_seconds"] =
+                                json!(effective_gate.saturating_sub(at).max(0));
                             row["cadence_reason"] = json!("historical_missing_binding");
                             row["decay_cadence_seconds"] = json!(cadence);
+                            row["floor_source"] =
+                                json!((effective_gate > at).then_some(best_floor_source));
                         }
                         crate::decision::reconciliation::Decay::Ordinary => {
-                            row["next_eligible_at"] = if disp.automatic_eligible {
-                                json!(next)
+                            if disp.automatic_eligible {
+                                row["effective_next_at"] = json!(effective_gate);
+                                row["next_eligible_at"] = json!(effective_gate);
+                                row["effective_due_in_seconds"] =
+                                    json!(effective_gate.saturating_sub(at).max(0));
+                                row["floor_source"] =
+                                    json!((effective_gate > at).then_some(best_floor_source));
                             } else {
-                                Value::Null
-                            };
+                                row["effective_next_at"] = Value::Null;
+                                row["next_eligible_at"] = Value::Null;
+                                row["effective_due_in_seconds"] = Value::Null;
+                                row["floor_source"] = Value::Null;
+                            }
                         }
                     }
+                } else if disp.automatic_eligible && !read.in_flight {
+                    row["effective_next_at"] = json!(effective_gate);
+                    row["next_eligible_at"] = json!(effective_gate);
+                    row["effective_due_in_seconds"] =
+                        json!(effective_gate.saturating_sub(at).max(0));
+                    row["floor_source"] = json!((effective_gate > at).then_some(best_floor_source));
                 } else {
-                    row["next_eligible_at"] = if disp.automatic_eligible && !read.in_flight {
-                        json!(next)
-                    } else {
-                        Value::Null
-                    };
+                    row["effective_next_at"] = Value::Null;
+                    row["next_eligible_at"] = Value::Null;
+                    row["effective_due_in_seconds"] = Value::Null;
+                    row["floor_source"] = Value::Null;
                 }
                 if !disp.retired
                     && !disp.settlement_closed
@@ -1630,6 +1710,26 @@ impl Store {
                         row["reconfirming_404_required"] = json!(2_u8);
                     }
                 }
+            } else if !read.in_flight {
+                let (read_floor_source, _) = [
+                    ("read_backoff", read.local.max(shared_local)),
+                    ("retained_floor", read.retained.max(shared_retained)),
+                    ("shared_restriction", shared),
+                    (
+                        "server_restriction",
+                        read.server.max(shared_server).max(resource_floor),
+                    ),
+                ]
+                .into_iter()
+                .max_by_key(|(_, ts)| *ts)
+                .expect("read floors");
+                row["effective_next_at"] = json!(next);
+                row["effective_due_in_seconds"] = json!(next.saturating_sub(at).max(0));
+                row["floor_source"] = json!((next > at).then_some(read_floor_source));
+            } else {
+                row["effective_next_at"] = Value::Null;
+                row["effective_due_in_seconds"] = Value::Null;
+                row["floor_source"] = Value::Null;
             }
             rows.push(row);
         }
@@ -1663,7 +1763,11 @@ impl Store {
         let origin_delivery =
             self.diagnostic_origin_delivery(policy.as_ref(), facts_snapshot.authority_epoch)?;
         snapshot.commit()?;
-        let mut out = json!({"reads":reads,"reads_truncated":reads_truncated});
+        let mut out = json!({
+            "sampled_at": facts_snapshot.at,
+            "reads": reads,
+            "reads_truncated": reads_truncated,
+        });
         if let Some(delivery) = origin_delivery {
             out["origin_delivery"] = delivery;
         }
@@ -2283,21 +2387,48 @@ impl Store {
         ) else {
             return Ok(None);
         };
+        let valid_failure_reason = |reason: &str| {
+            matches!(
+                reason,
+                "connect" | "header_timeout" | "stale_connection" | "edge_unavailable"
+            )
+        };
         if snapshot.configured_origins == 0
             || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
             || snapshot.preferred_index >= snapshot.configured_origins
             || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
+            || snapshot.last_switch_at.is_some_and(|ts| ts < 0)
+            || snapshot.preference_until.is_some_and(|ts| ts < 0)
+            || snapshot.last_failover_at.is_some_and(|ts| ts < 0)
             || snapshot
                 .last_switch_reason
                 .as_deref()
-                .is_some_and(|reason| {
-                    !matches!(
-                        reason,
-                        "connect" | "header_timeout" | "stale_connection" | "edge_unavailable"
-                    )
-                })
+                .is_some_and(|reason| !valid_failure_reason(reason))
+            || snapshot.usable_fallback_completions > snapshot.logical_requests_attempting_fallback
+            || snapshot.origins.len() > crate::net::origins::MAX_CANDIDATE_ORIGINS
         {
             return Ok(None);
+        }
+        let mut seen_origin_indices =
+            std::collections::HashSet::with_capacity(snapshot.origins.len());
+        for ep in &snapshot.origins {
+            let expected_role = if ep.index == 0 {
+                crate::net::origins::OriginRole::Primary
+            } else {
+                crate::net::origins::OriginRole::Fallback
+            };
+            if ep.index >= snapshot.configured_origins
+                || !seen_origin_indices.insert(ep.index)
+                || ep.role != expected_role
+                || ep.last_success_at.is_some_and(|ts| ts < 0)
+                || ep.last_failure_at.is_some_and(|ts| ts < 0)
+                || ep
+                    .last_failure_reason
+                    .as_deref()
+                    .is_some_and(|reason| !valid_failure_reason(reason))
+            {
+                return Ok(None);
+            }
         }
         let validated = serde_json::to_value(&snapshot)?;
         if &validated != raw_delivery {
@@ -2551,6 +2682,7 @@ impl Store {
         let mut omitted_count = 0_u64;
         let mut required_read_keys: Vec<Value> = Vec::new();
         let mut extra_missing = [false; LaneId::COUNT];
+        let mut judge_queue_oldest_pending_at: Option<i64> = None;
         let has_links = self.has_table("operation_links")?;
         let decay_o_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
         let strict_o_epoch = sql_strict_solver_epoch_expr("o.request");
@@ -2820,6 +2952,12 @@ impl Store {
                     || settlement_closed
                     || retired_404
                     || nonblocking_bool);
+                if kind == LaneId::Judge
+                    && (is_active_local
+                        || (is_current && matches!(state, "queued" | "included_pending")))
+                {
+                    min_opt(&mut judge_queue_oldest_pending_at, Some(fact.created_at));
+                }
                 if (is_current || is_blocker || is_selected_lane || required_for_current_work)
                     && let Some(key_json) = read_page_keys.get(&id)
                 {
@@ -3088,13 +3226,44 @@ impl Store {
         for lane in LaneId::ALL {
             lane_controls[lane.as_str()] = Self::lane_control_projection(&self.db, lane)?;
         }
+        let judge_last_progress_at: Option<i64> = self.db.query_row(
+            "SELECT MAX(ts) FROM (
+                 SELECT MAX(updated_at) AS ts FROM operations
+                 WHERE kind='judge' AND state IN ('confirmed','final','completed')
+                 UNION ALL
+                 SELECT MAX(at) AS ts FROM events
+                 WHERE kind='judge' AND code IN (
+                     'submission_queued',
+                     'transaction_included_unconfirmed',
+                     'receipt_included',
+                     'checkpoint_coverage_reported'
+                 )
+             )",
+            [],
+            |r| r.get(0),
+        )?;
+        if let Some(judge_work) = work.get_mut("judge").and_then(Value::as_object_mut) {
+            judge_work.insert(
+                "queue_oldest_pending_at".to_owned(),
+                json!(judge_queue_oldest_pending_at),
+            );
+            judge_work.insert("last_progress_at".to_owned(), json!(judge_last_progress_at));
+        }
         let lane_participation =
             self.lane_participation_projection(stopped, &counts, policy.as_ref())?;
+        let linked_answer_retry_enabled = effective_config
+            .as_ref()
+            .is_some_and(inspection::linked_answer_retry_enabled);
+        let linked_answer_retry_mode = effective_config
+            .as_ref()
+            .map_or("disabled", inspection::linked_answer_retry_policy_mode);
         let participation = json!({"policy_source":if effective_config.is_some(){"effective"}else{"unavailable"},
-            "unresolved_count":unresolved,"risk_admissions":risk_admissions,"lanes":lanes});
+            "unresolved_count":unresolved,"risk_admissions":risk_admissions,"lanes":lanes,
+            "linked_answer_retry_enabled":linked_answer_retry_enabled,
+            "linked_answer_retry_mode":linked_answer_retry_mode});
         let epoch_evidence =
             json!({"first_observed_at":answer["first_observed_at"],"answered":answer["answered"]});
-        let mut status = json!({"initialized":true,"paused":control.paused,"generation":control.generation,"journal_schema":self.schema_version()?,
+        let mut status = json!({"initialized":true,"sampled_at":status_at,"paused":control.paused,"generation":control.generation,"journal_schema":self.schema_version()?,
             "identity_fingerprint":digest(format!("{}\n{}",stored["chain"].as_str().unwrap_or_default(),stored["address"].as_str().unwrap_or_default())),
             "chain":stored["chain"],"identity_matches_config":stored_identity==identity(config)?,"capabilities":config.capabilities,
             "configured_revision":config.optional_revision()?,"effective_runtime":effective,"network_routing":self.routing_status(config)?,
@@ -3148,6 +3317,7 @@ impl Store {
             status: String,
             stop_reason: Option<String>,
             incumbent_slot_id: Option<i64>,
+            winner_slot_id: Option<i64>,
             run_deadline_at: i64,
             plan_json: String,
         }
@@ -3158,19 +3328,33 @@ impl Store {
                 status: r.get(2)?,
                 stop_reason: r.get(3)?,
                 incumbent_slot_id: r.get(4)?,
-                run_deadline_at: r.get(5)?,
-                plan_json: r.get(6)?,
+                winner_slot_id: r.get(5)?,
+                run_deadline_at: r.get(6)?,
+                plan_json: r.get(7)?,
             })
         };
-        let row = if let Some(op_id) = active_op_id {
+        let query_run = |target_id: i64| -> rusqlite::Result<Option<RunSummaryRow>> {
             self.db
                 .query_row(
-                    "SELECT operation_id, epoch, status, stop_reason, incumbent_slot_id, run_deadline_at, plan_json
+                    "SELECT operation_id, epoch, status, stop_reason, incumbent_slot_id, winner_slot_id, run_deadline_at, plan_json
                      FROM answerloop_run WHERE operation_id=?1",
-                    [op_id],
+                    [target_id],
                     map_row,
                 )
-                .optional()?
+                .optional()
+        };
+        let row = if let Some(op_id) = active_op_id {
+            if let Some(direct) = query_run(op_id)? {
+                Some(direct)
+            } else if let Some(origin_id) = Self::answerloop_origin_root_in(&self.db, op_id)
+                .ok()
+                .flatten()
+                .filter(|&root| root != op_id)
+            {
+                query_run(origin_id)?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -3180,7 +3364,7 @@ impl Store {
                 if let Some(ep) = observed_epoch.and_then(|e| i64::try_from(e).ok()) {
                     self.db
                         .query_row(
-                            "SELECT operation_id, epoch, status, stop_reason, incumbent_slot_id, run_deadline_at, plan_json
+                            "SELECT operation_id, epoch, status, stop_reason, incumbent_slot_id, winner_slot_id, run_deadline_at, plan_json
                              FROM answerloop_run WHERE epoch=?1 ORDER BY operation_id DESC LIMIT 1",
                             [ep],
                             map_row,
@@ -3197,13 +3381,25 @@ impl Store {
             status,
             stop_reason,
             incumbent_slot_id,
+            winner_slot_id,
             run_deadline_at,
             plan_json,
         }) = row
         else {
             return Ok(None);
         };
+        let op_state_raw: Option<String> = self
+            .db
+            .query_row("SELECT state FROM operations WHERE id=?1", [op_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let op_state = op_state_raw
+            .as_deref()
+            .and_then(OperationState::parse)
+            .map(OperationState::as_str);
         let plan: Value = serde_json::from_str(&plan_json).unwrap_or_else(|_| json!({}));
+        let planned_slots = plan["max_calls_per_run"].as_u64();
         let (slots_executed, slots_recorded, current_stage, current_slot_index): (
             u64,
             u64,
@@ -3219,6 +3415,68 @@ impl Store {
             [op_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        type TerminalSlotRow = (i64, String, String, String, Option<String>, Option<String>);
+        let terminal_slot: Option<TerminalSlotRow> = self
+            .db
+            .query_row(
+                "SELECT id, stage, execution, outcome, decision, reason_code
+                 FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index DESC LIMIT 1",
+                [op_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (terminal_slot_id, terminal_slot_stage, terminal_slot_outcome) = if let Some((
+            slot_id,
+            stage,
+            execution,
+            outcome,
+            decision,
+            reason_code,
+        )) = terminal_slot
+        {
+            let safe_stage = super::epoch::sanitize_public_stage(&stage);
+            let safe_outcome = if matches!(
+                reason_code.as_deref(),
+                Some("sharpen_identical_to_incumbent" | "pitch_identical_to_incumbent")
+            ) {
+                "identical_to_incumbent"
+            } else if outcome == "invalid" || decision.as_deref() == Some("candidate_invalid") {
+                "invalid"
+            } else if outcome == "unknown" || execution == "unknown" {
+                "unknown"
+            } else if outcome == "not_started" || execution == "not_started" {
+                "not_started"
+            } else if safe_stage == "select" && reason_code.as_deref() == Some("incumbent_kept_tie")
+            {
+                "tie"
+            } else if outcome == "captured" {
+                "valid"
+            } else if outcome == "pending" {
+                "pending"
+            } else if outcome == "skipped" {
+                "skipped"
+            } else {
+                "unknown"
+            };
+            (Some(slot_id), Some(safe_stage), Some(safe_outcome))
+        } else {
+            (None, None, None)
+        };
+        let winner_retained = winner_slot_id.is_some()
+            && terminal_slot_id != winner_slot_id
+            && matches!(
+                terminal_slot_outcome,
+                Some("invalid" | "unknown" | "tie" | "identical_to_incumbent" | "not_started")
+            );
         // Surface only allowlisted prelaunch reason codes from not_started slots so
         // damaged or imported journals cannot leak arbitrary text into public status.
         let last_prelaunch_fault: Option<&'static str> = self
@@ -3242,22 +3500,88 @@ impl Store {
                 .map(|code| code.as_str())
                 .unwrap_or("unknown_reason")
             });
+        let linked_retry: Option<(i64, String, bool, bool)> = if self
+            .has_table("operation_links")?
+        {
+            self.db
+                    .query_row(
+                        "WITH RECURSIVE chain(id, depth, path, payload_reused) AS (
+                             SELECT ?1, 0, ',' || CAST(?1 AS TEXT) || ',', 1
+                             UNION ALL
+                             SELECT
+                                 l.operation_id,
+                                 c.depth + 1,
+                                 c.path || CAST(l.operation_id AS TEXT) || ',',
+                                 CASE WHEN c.depth = 0 THEN l.payload_reused
+                                      ELSE CASE WHEN c.payload_reused = 1 AND l.payload_reused = 1 THEN 1 ELSE 0 END
+                                 END
+                             FROM chain c
+                             JOIN operation_links l ON l.retry_of = c.id
+                             WHERE c.depth < 64
+                               AND (c.depth = 0 OR (c.payload_reused = 1 AND l.payload_reused = 1))
+                               AND instr(c.path, ',' || CAST(l.operation_id AS TEXT) || ',') = 0
+                         )
+                         SELECT o.id, o.state, o.txid IS NOT NULL, c.payload_reused
+                         FROM chain c
+                         JOIN operations o ON o.id = c.id
+                         JOIN operations root ON root.id = ?1
+                         WHERE c.depth > 0
+                           AND o.work_key = root.work_key
+                         ORDER BY
+                             CASE o.state
+                                 WHEN 'final' THEN 4
+                                 WHEN 'confirmed' THEN 3
+                                 WHEN 'included_pending' THEN 2
+                                 WHEN 'dispatching' THEN 2
+                                 WHEN 'queued' THEN 2
+                                 WHEN 'prepared' THEN 2
+                                 WHEN 'generated' THEN 2
+                                 WHEN 'generating' THEN 2
+                                 WHEN 'loop_active' THEN 2
+                                 WHEN 'retry' THEN 2
+                                 WHEN 'unknown' THEN 1
+                                 ELSE 0
+                             END DESC,
+                             o.id DESC
+                         LIMIT 1",
+                        [op_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?
+        } else {
+            None
+        };
         let safe_stop_reason = super::epoch::sanitize_public_stop_reason(stop_reason.as_deref());
-        Ok(Some(json!({
+        let mut summary = json!({
             "operation_id": op_id,
+            "operation_state": op_state,
             "epoch": u64::try_from(ep).ok(),
             "status": status,
             "stop_reason": safe_stop_reason,
             "slots_executed": slots_executed,
             "slots_recorded": slots_recorded,
-            "max_calls_per_run": plan["max_calls_per_run"].as_u64(),
+            "executed_slots": slots_executed,
+            "planned_slots": planned_slots,
+            "max_calls_per_run": planned_slots,
             "pitch_count": plan["pitch_count"].as_u64(),
             "max_sharpen_rounds": plan["max_sharpen_rounds"].as_u64(),
             "current_stage": current_stage,
             "current_slot_index": current_slot_index,
+            "terminal_slot_stage": terminal_slot_stage,
+            "terminal_slot_outcome": terminal_slot_outcome,
+            "winner_retained": winner_retained,
             "has_incumbent": incumbent_slot_id.is_some(),
             "run_deadline_at": run_deadline_at,
             "last_prelaunch_fault": last_prelaunch_fault,
-        })))
+        });
+        if let Some((retry_id, retry_state_raw, txid_present, payload_reused)) = linked_retry {
+            let safe_retry_state =
+                OperationState::parse(&retry_state_raw).map_or("unknown", OperationState::as_str);
+            summary["linked_retry_operation_id"] = json!(retry_id);
+            summary["linked_retry_state"] = json!(safe_retry_state);
+            summary["linked_retry_txid_present"] = json!(txid_present);
+            summary["linked_retry_payload_reused"] = json!(payload_reused);
+        }
+        Ok(Some(summary))
     }
 }

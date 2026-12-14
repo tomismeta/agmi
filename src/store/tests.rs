@@ -7359,3 +7359,742 @@ fn bulk_ack_triage_and_routing_agree_under_global_pause_and_sparse_history() {
         );
     }
 }
+
+#[test]
+fn b4_u3_status_answerloop_preserves_original_op_with_linked_retry_and_terminal_slot_retention() {
+    let (_temp, mut config, store) = participation_fixture();
+    config
+        .capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    observe(&store, 199, false).unwrap();
+    store.runtime_state(&config, false).unwrap();
+
+    let at = now();
+    let req = json!({
+        "solver": {
+            "kind": "answer",
+            "epoch": 199,
+            "words": ["amber", "harbor", "compass"]
+        }
+    });
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,payload,generation,revision,created_at,updated_at)
+             VALUES (2607,'answer','199:fp','unknown',?1,'{\"answer\":\"valid winner\"}',0,'rev',?2,?2)",
+            params![req.to_string(), at - 600],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,incumbent_slot_id,winner_slot_id,created_at,updated_at)
+             VALUES (2607,'db1','199:fp',199,'rev','pdig','rdig','{\"max_calls_per_run\":5,\"pitch_count\":2,\"max_sharpen_rounds\":1}',?1,'completed_winner','plan_completed',NULL,NULL,?2,?3)",
+            params![at + 1800, at - 600, at - 500],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (1,2607,0,'pitch',0,'{}','inv-b4-0',?1,?2,'completed','captured','candidate_valid','captured',?1,?2),
+                    (2,2607,1,'sharpen',1,'{}','inv-b4-1',?2,?3,'completed','invalid','candidate_invalid','answer_too_long',?2,?3)",
+            params![at - 590, at - 550, at - 500],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_run SET incumbent_slot_id=1, winner_slot_id=1 WHERE operation_id=2607",
+            [],
+        )
+        .unwrap();
+    let tx = "c".repeat(64);
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,payload,txid,generation,revision,created_at,updated_at)
+             VALUES (2622,'answer','199:fp','confirmed',?1,'{\"answer\":\"valid winner\"}',?2,0,'rev',?3,?3)",
+            params![req.to_string(), tx, at - 120],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES (2622,2607,1)",
+            [],
+        )
+        .unwrap();
+
+    let status = store.status(&config).unwrap();
+    assert!(status["sampled_at"].is_i64());
+    assert_eq!(status["participation"]["linked_answer_retry_enabled"], true);
+    assert_eq!(
+        status["participation"]["linked_answer_retry_mode"],
+        "automatic"
+    );
+    assert_eq!(
+        status["participation"]["lanes"]["answer"]["linked_answer_retry_enabled"],
+        true
+    );
+    assert_eq!(
+        status["participation"]["lanes"]["answer"]["linked_answer_retry_mode"],
+        "automatic"
+    );
+    let al = &status["work"]["answer"]["answerloop"];
+    assert_eq!(
+        al["operation_id"], 2607,
+        "AnswerLoop headline must preserve original operation_id #2607"
+    );
+    assert_eq!(al["operation_state"], "unknown");
+    assert_eq!(al["linked_retry_operation_id"], 2622);
+    assert_eq!(al["linked_retry_state"], "confirmed");
+    assert_eq!(al["linked_retry_txid_present"], true);
+    assert_eq!(al["linked_retry_payload_reused"], true);
+    assert_eq!(al["executed_slots"], 2);
+    assert_eq!(al["planned_slots"], 5);
+    assert_eq!(al["terminal_slot_stage"], "sharpen");
+    assert_eq!(al["terminal_slot_outcome"], "invalid");
+    assert_eq!(al["winner_retained"], true);
+}
+
+#[test]
+fn b6_u6_u8_reads_projection_aligns_operation_and_reconciliation_service_floors_and_judge_progress()
+{
+    let (_temp, mut config, store) = participation_fixture();
+    config
+        .capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    config
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    let at = now();
+    observe(&store, 199, false).unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 30],
+        )
+        .unwrap();
+    store.runtime_state(&config, false).unwrap();
+
+    // 1. B6: Read floors expired (`at - 100`), but `operations.next_at` is `at + 180`.
+    let op_floor = at + 180;
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,binding_revision,next_at,created_at,updated_at,generation,revision)
+             VALUES (272,'judge','asgn-272','queued','job-272','{\"solver\":{\"kind\":\"judge\",\"epoch\":199}}',1,?1,?2,?2,0,'r')",
+            params![op_floor, at - 60],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('judge','job','272:1',272,1,'job-272',0,1,0,?1,?1,NULL,202,?2,0,0)",
+            params![at - 120, at - 100],
+        )
+        .unwrap();
+
+    let reads1 = store.reads_projection().unwrap();
+    assert!(reads1["sampled_at"].is_i64());
+    let row272_op = reads1["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["operation_id"] == 272)
+        .expect("op 272 read row");
+    assert_eq!(row272_op["next_at"], at - 100);
+    assert_eq!(row272_op["effective_next_at"], op_floor);
+    assert_eq!(row272_op["next_eligible_at"], op_floor);
+    assert_eq!(row272_op["floor_source"], "operation_cadence");
+    assert!(row272_op["effective_due_in_seconds"].as_i64().unwrap() > 0);
+
+    // 2. B6: Reconciliation service schedule floor (`at + 600`) dominates `operations.next_at`.
+    let svc_floor = at + 600;
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO schedule(kind,next_at,served_in_round) VALUES ('reconciliation:judge',?1,0),('reconciliation:fair:judge',?1,0)",
+            [svc_floor],
+        )
+        .unwrap();
+    let reads2 = store.reads_projection().unwrap();
+    let row272_svc = reads2["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["operation_id"] == 272)
+        .expect("op 272 read row with service floor");
+    assert_eq!(row272_svc["effective_next_at"], svc_floor);
+    assert_eq!(row272_svc["next_eligible_at"], svc_floor);
+    assert_eq!(row272_svc["reconciliation_service_not_before"], svc_floor);
+    assert_eq!(row272_svc["floor_source"], "reconciliation_service");
+
+    // 3. U6 (#919): 14d-404 retired job whose latest read failure is a transient timeout
+    //    must expose BOTH latest failure_category="timeout" AND retirement_basis="14d_404_streak".
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,binding_revision,next_at,created_at,updated_at,generation,revision)
+             VALUES (919,'judge','asgn-919','unknown','job-919','{\"solver\":{\"kind\":\"judge\",\"epoch\":140}}',1,0,?1,?1,0,'r')",
+            [at - 15 * 86_400],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_failure_at,failure_category,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('judge','job','919:1',919,1,'job-919',0,80,0,?1,?1,NULL,?2,'timeout',NULL,?3,0,0)",
+            params![at - 10 * 86_400, at - 30, at - 100],
+        )
+        .unwrap();
+    let mut p919 = store.binding_provenance_at(919, 1, at).unwrap();
+    p919.bound_since = Some(at - 15 * 86_400);
+    p919.first_observed_at = at - 15 * 86_400;
+    p919.consecutive_404 = 2;
+    p919.observer_authority_epoch = Some(1);
+    p919.last_status = Some(404);
+    p919.last_result_at = Some(at - 60);
+    store.save_reconciliation_provenance(919, &p919).unwrap();
+
+    let reads3 = store.reads_projection().unwrap();
+    let row919 = reads3["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["operation_id"] == 919)
+        .expect("op 919 retired read row");
+    assert_eq!(row919["failure_category"], "timeout");
+    assert_eq!(row919["cadence_reason"], "missing_job_retired");
+    assert_eq!(row919["floor_source"], "missing_job_retired");
+    assert_eq!(row919["retirement_basis"], "14d_404_streak");
+    assert!(row919["effective_next_at"].is_null());
+
+    // 4. U8: Judge lane surfaces `queue_oldest_pending_at` and `last_progress_at`.
+    let pending_created = at - 120;
+    let progress_at = at - 45;
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+             VALUES (920,'judge','asgn-920','generating','{\"solver\":{\"kind\":\"judge\",\"epoch\":199}}',?1,?1,0,'r')",
+            [pending_created],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,'submission_queued','judge',272)",
+            [progress_at],
+        )
+        .unwrap();
+    let status = store.status(&config).unwrap();
+    assert_eq!(
+        status["work"]["judge"]["queue_oldest_pending_at"],
+        pending_created
+    );
+    assert_eq!(status["work"]["judge"]["last_progress_at"], progress_at);
+}
+
+#[test]
+fn c2_origin_delivery_validator_accepts_legacy_and_extended_snapshots_and_rejects_invariants() {
+    let (_temp, config, store) = participation_fixture();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+    store
+        .runtime_state_for_instance(&config, false, false, Some("inst-c2"), None)
+        .unwrap();
+    let rev = "a".repeat(64);
+    let inject = |raw: Value| {
+        let mut policy: Value = serde_json::from_str(
+            &store
+                .db
+                .query_row(
+                    "SELECT policy FROM runtime_policy WHERE singleton=1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        policy["origin_delivery"] = raw;
+        store
+            .db
+            .execute(
+                "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
+                [policy.to_string()],
+            )
+            .unwrap();
+    };
+
+    // 1. Legacy 8-field snapshot validates cleanly on both `status` and `reads_projection`.
+    let legacy = json!({
+        "enabled": true,
+        "policy_revision": rev,
+        "configured_origins": 2,
+        "preferred_index": 1,
+        "last_switch_at": 1_700_000_000,
+        "preference_until": 1_700_000_300,
+        "last_switch_reason": "header_timeout",
+        "failover_count": 3
+    });
+    inject(legacy.clone());
+    assert_eq!(store.status(&config).unwrap()["origin_delivery"], legacy);
+    assert_eq!(store.reads_projection().unwrap()["origin_delivery"], legacy);
+
+    // 2. Full C2 snapshot with additive counters + per-origin status validates cleanly.
+    let full = serde_json::to_value(crate::net::origins::OriginDeliverySnapshot {
+        enabled: true,
+        policy_revision: rev.clone(),
+        configured_origins: 2,
+        preferred_index: 1,
+        last_switch_at: Some(1_700_000_000),
+        preference_until: Some(1_700_000_300),
+        last_switch_reason: Some("header_timeout".into()),
+        failover_count: 3,
+        last_failover_at: Some(1_700_000_000),
+        logical_requests_attempting_fallback: 5,
+        usable_fallback_completions: 4,
+        origins: vec![
+            crate::net::origins::OriginEndpointStatus {
+                index: 0,
+                role: crate::net::origins::OriginRole::Primary,
+                last_success_at: Some(1_699_999_900),
+                last_failure_at: Some(1_700_000_000),
+                last_failure_reason: Some("header_timeout".into()),
+                last_endpoint_class: Some(crate::net::origins::OriginEndpointClass::Read),
+                usable_completions: 10,
+            },
+            crate::net::origins::OriginEndpointStatus {
+                index: 1,
+                role: crate::net::origins::OriginRole::Fallback,
+                last_success_at: Some(1_700_000_002),
+                last_failure_at: None,
+                last_failure_reason: None,
+                last_endpoint_class: Some(crate::net::origins::OriginEndpointClass::Read),
+                usable_completions: 4,
+            },
+        ],
+    })
+    .unwrap();
+    inject(full.clone());
+    assert_eq!(store.status(&config).unwrap()["origin_delivery"], full);
+
+    // 3. Reject `usable_fallback_completions > logical_requests_attempting_fallback`.
+    let mut bad_usable = full.clone();
+    bad_usable["usable_fallback_completions"] = json!(6);
+    inject(bad_usable);
+    assert!(
+        store
+            .status(&config)
+            .unwrap()
+            .get("origin_delivery")
+            .is_none()
+    );
+
+    // 4. Reject `origins.len() > MAX_CANDIDATE_ORIGINS` (5 entries).
+    let mut bad_len = full.clone();
+    bad_len["configured_origins"] = json!(4);
+    bad_len["origins"] = json!([
+        {"index": 0, "role": "primary"},
+        {"index": 1, "role": "fallback"},
+        {"index": 2, "role": "fallback"},
+        {"index": 3, "role": "fallback"},
+        {"index": 4, "role": "fallback"}
+    ]);
+    inject(bad_len);
+    assert!(
+        store
+            .status(&config)
+            .unwrap()
+            .get("origin_delivery")
+            .is_none()
+    );
+
+    // 5. Reject duplicate origin indices, out-of-range index, invalid failure reason, negative ts, unknown key.
+    let mut bad_dup = full.clone();
+    bad_dup["origins"] = json!([
+        {"index": 0, "role": "primary"},
+        {"index": 0, "role": "primary"}
+    ]);
+    inject(bad_dup);
+    assert!(
+        store
+            .status(&config)
+            .unwrap()
+            .get("origin_delivery")
+            .is_none()
+    );
+
+    let mut bad_reason = full.clone();
+    bad_reason["origins"][0]["last_failure_reason"] = json!("raw_error_text");
+    inject(bad_reason);
+    assert!(
+        store
+            .status(&config)
+            .unwrap()
+            .get("origin_delivery")
+            .is_none()
+    );
+
+    let mut bad_neg_ts = full.clone();
+    bad_neg_ts["last_failover_at"] = json!(-1);
+    inject(bad_neg_ts);
+    assert!(
+        store
+            .status(&config)
+            .unwrap()
+            .get("origin_delivery")
+            .is_none()
+    );
+
+    let mut bad_extra = legacy.clone();
+    bad_extra["raw_url"] = json!("https://secret.invalid");
+    inject(bad_extra);
+    assert!(
+        store
+            .status(&config)
+            .unwrap()
+            .get("origin_delivery")
+            .is_none()
+    );
+}
+
+#[test]
+fn c4_late_job_binding_and_retry_budget_enforcement_preserve_original_unknown_and_lineage() {
+    let (_temp, mut config, mut store) = participation_fixture();
+    config
+        .capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_answer_attempts_per_epoch = 2;
+    config
+        .capabilities
+        .answer
+        .participation
+        .uncertain_answer_retry_seconds = 0;
+
+    let mut original = dispatched_unknown(&mut store, &config, LaneId::Answer, 77);
+    assert!(store.answer_retry_allowed(&config, &original).unwrap());
+
+    let mut retry = store
+        .begin_linked(
+            LaneId::Answer,
+            &original.key,
+            ("prepared", &original.request),
+            store.control().unwrap(),
+            "retry_rev",
+            Some((&original, true)),
+        )
+        .unwrap();
+    assert!(store.dispatch_intent(&mut retry, &config).unwrap());
+    retry.state = "unknown".into();
+    store.save(&retry, "dispatch_outcome_unknown").unwrap();
+
+    // Late remote job binding arrives on the original operation; both operations remain
+    // distinct, retry budget (2/2) blocks any third attempt, and lineage is preserved.
+    original.job_id = Some("late-job-77".into());
+    original.state = "queued".into();
+    store.save(&original, "submission_queued").unwrap();
+
+    assert!(!store.answer_retry_allowed(&config, &retry).unwrap());
+    let mut third = store
+        .begin_linked(
+            LaneId::Answer,
+            &original.key,
+            ("prepared", &original.request),
+            store.control().unwrap(),
+            "third_rev",
+            Some((&retry, true)),
+        )
+        .unwrap();
+    assert!(
+        !store.dispatch_intent(&mut third, &config).unwrap(),
+        "exhausted max_answer_attempts_per_epoch=2 must block third dispatch"
+    );
+
+    let orig_inspect = store.inspect(original.id).unwrap();
+    assert_eq!(orig_inspect["job_id"], "late-job-77");
+    assert_eq!(orig_inspect["linked_retries"][0]["operation_id"], retry.id);
+    assert_eq!(orig_inspect["linked_retries"][0]["state"], "unknown");
+    assert_eq!(orig_inspect["linked_retries"][0]["payload_reused"], true);
+
+    let retry_inspect = store.inspect(retry.id).unwrap();
+    assert_eq!(retry_inspect["retry_of"], original.id);
+    assert_eq!(retry_inspect["payload_reused"], true);
+}
+
+#[test]
+fn r1_5_aborted_unknown_answerloop_with_incumbent_only_sets_winner_retained_false() {
+    let (_temp, config, store) = participation_fixture();
+    let at = now();
+    observe(&store, 201, false).unwrap();
+    store.runtime_state(&config, false).unwrap();
+
+    let req = json!({"solver":{"kind":"answer","epoch":201,"words":["amber"]}});
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,created_at,updated_at)
+             VALUES (2701,'answer','201:fp','model_unknown',?1,0,'rev',?2,?3)",
+            params![req.to_string(), at - 600, at - 500],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,incumbent_slot_id,winner_slot_id,created_at,updated_at)
+             VALUES (2701,'db1','201:fp',201,'rev','pdig','rdig','{\"max_calls_per_run\":5,\"pitch_count\":2,\"max_sharpen_rounds\":1}',?1,'aborted_unknown','interrupted_recovery',NULL,NULL,?2,?3)",
+            params![at + 1800, at - 600, at - 500],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (1,2701,0,'pitch',0,'{}','inv-r1-5-0',?1,?2,'completed','captured','candidate_valid','captured',?1,?2),
+                    (2,2701,1,'sharpen',1,'{}','inv-r1-5-1',?2,?3,'unknown','unknown',NULL,'interrupted',?2,?3)",
+            params![at - 590, at - 550, at - 500],
+        )
+        .unwrap();
+    // Interrupted run had an incumbent slot (1) but NEVER committed a winner (winner_slot_id IS NULL).
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_run SET incumbent_slot_id=1, winner_slot_id=NULL WHERE operation_id=2701",
+            [],
+        )
+        .unwrap();
+
+    let status = store.status(&config).unwrap();
+    let al = &status["work"]["answer"]["answerloop"];
+    assert_eq!(al["operation_id"], 2701);
+    assert_eq!(al["status"], "aborted_unknown");
+    assert_eq!(al["has_incumbent"], true);
+    assert_eq!(
+        al["winner_retained"], false,
+        "aborted_unknown run without a committed winner_slot_id must report winner_retained=false"
+    );
+}
+
+#[test]
+fn r1_7_bound_unknown_job_ignores_effect_only_restriction_and_attaches_matching_read_restriction() {
+    let (_temp, _config, store) = participation_fixture();
+    let at = now();
+    let (_, identity) = store.diagnostic_journal_identity().unwrap();
+    let authority = format!(
+        "{}\n{}",
+        identity["chain"].as_str().unwrap(),
+        identity["address"].as_str().unwrap()
+    );
+    let origin = canonical_origin(identity["base_url"].as_str().unwrap()).unwrap();
+    let req = json!({"solver":{"kind":"answer","epoch":202,"words":["amber"]}}).to_string();
+
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,next_at,generation,revision,created_at,updated_at)
+             VALUES (2801,'answer','202:bound','unknown',?1,'job-bound-7',0,0,'rev',?2,?2),
+                    (2802,'answer','202:unbound','unknown',?1,NULL,?3,0,'rev',?2,?2),
+                    (2803,'answer','202:prep','prepared',?1,NULL,0,0,'rev',?2,?2)",
+            params![req, at - 60, at + 500],
+        )
+        .unwrap();
+
+    // 1. Effect-only halt-middleware restriction (`answer_judge_effects`) must apply to `prepared`
+    // Answer dispatch (#2803), NOT to bound `unknown` Answer job poll (#2801) or unbound `unknown` (#2802).
+    let effect_until = at + 900;
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES (?1,?2,'answer_judge_effects','','server_retry_after',?3,?4,'req-eff','test',0,1)",
+            params![authority, origin, effect_until, at],
+        )
+        .unwrap();
+
+    let insp_prep = store.inspect(2803).unwrap();
+    assert_eq!(insp_prep["active_restriction_reason"], "server_restriction");
+    assert_eq!(insp_prep["active_restriction_not_before"], effect_until);
+
+    let insp_bound_1 = store.inspect(2801).unwrap();
+    assert!(
+        insp_bound_1.get("active_restriction_reason").is_none(),
+        "effect-only answer_judge_effects restriction must not attach to bound unknown job poll"
+    );
+
+    let insp_unbound_1 = store.inspect(2802).unwrap();
+    assert!(
+        insp_unbound_1.get("active_restriction_reason").is_none(),
+        "unbound unknown operation has no scheduled next request"
+    );
+
+    // 2. Matching resource read restriction (`job:job-bound-7`) DOES attach to bound job #2801.
+    let resource_until = at + 600;
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES (?1,?2,'resource','job:job-bound-7','server_retry_after',?3,?4,'req-res','test',1,0)",
+            params![authority, origin, resource_until, at],
+        )
+        .unwrap();
+
+    let insp_bound_2 = store.inspect(2801).unwrap();
+    assert_eq!(
+        insp_bound_2["active_restriction_reason"],
+        "server_restriction"
+    );
+    assert_eq!(
+        insp_bound_2["active_restriction_not_before"],
+        resource_until
+    );
+
+    // 3. Higher `account_authenticated` read restriction also attaches to bound job #2801,
+    // while unbound `unknown` #2802 still reports no scheduled restriction.
+    let acct_read_until = at + 750;
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES (?1,?2,'account_authenticated','','server_retry_after',?3,?4,'req-acct','test',1,0)",
+            params![authority, origin, acct_read_until, at],
+        )
+        .unwrap();
+
+    let insp_bound_3 = store.inspect(2801).unwrap();
+    assert_eq!(
+        insp_bound_3["active_restriction_reason"],
+        "server_restriction"
+    );
+    assert_eq!(
+        insp_bound_3["active_restriction_not_before"],
+        acct_read_until
+    );
+    assert!(
+        store
+            .inspect(2802)
+            .unwrap()
+            .get("active_restriction_reason")
+            .is_none()
+    );
+}
+
+#[test]
+fn r1_9_answerloop_status_summary_traverses_multihop_linked_retry_chain() {
+    let (_temp, mut config, store) = participation_fixture();
+    config
+        .capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_answer_attempts_per_epoch = 3;
+    let at = now();
+    observe(&store, 199, false).unwrap();
+    store.runtime_state(&config, false).unwrap();
+
+    let req = json!({"solver":{"kind":"answer","epoch":199,"words":["amber"]}});
+    let tx = "d".repeat(64);
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,payload,txid,generation,revision,created_at,updated_at)
+             VALUES (2607,'answer','199:fp','unknown',?1,'{\"answer\":\"valid winner\"}',NULL,0,'rev',?2,?3),
+                    (2615,'answer','199:fp','unknown',?1,'{\"answer\":\"valid winner\"}',NULL,0,'rev',?4,?4),
+                    (2622,'answer','199:fp','confirmed',?1,'{\"answer\":\"valid winner\"}',?5,0,'rev',?6,?6)",
+            params![req.to_string(), at - 600, at - 500, at - 300, tx, at - 120],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,incumbent_slot_id,winner_slot_id,created_at,updated_at)
+             VALUES (2607,'db1','199:fp',199,'rev','pdig','rdig','{\"max_calls_per_run\":5,\"pitch_count\":2,\"max_sharpen_rounds\":1}',?1,'completed_winner','plan_completed',NULL,NULL,?2,?3)",
+            params![at + 1800, at - 600, at - 500],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (1,2607,0,'pitch',0,'{}','inv-r1-9-0',?1,?2,'completed','captured','candidate_valid','captured',?1,?2)",
+            params![at - 590, at - 550],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_run SET incumbent_slot_id=1, winner_slot_id=1 WHERE operation_id=2607",
+            [],
+        )
+        .unwrap();
+    // Multi-hop chain: #2607 (unknown) -> #2615 (unknown, reused) -> #2622 (confirmed, reused).
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused)
+             VALUES (2615,2607,1),(2622,2615,1)",
+            [],
+        )
+        .unwrap();
+
+    let status = store.status(&config).unwrap();
+    let al = &status["work"]["answer"]["answerloop"];
+    assert_eq!(
+        al["operation_id"], 2607,
+        "AnswerLoop summary must preserve root operation_id #2607"
+    );
+    assert_eq!(al["operation_state"], "unknown");
+    assert_eq!(
+        al["linked_retry_operation_id"], 2622,
+        "multi-hop traversal must attribute terminal confirmed retry #2622"
+    );
+    assert_eq!(al["linked_retry_state"], "confirmed");
+    assert_eq!(al["linked_retry_txid_present"], true);
+    assert_eq!(al["linked_retry_payload_reused"], true);
+
+    // Cross-payload boundary: if #2615 was a fresh (payload_reused=0) retry of #2607
+    // and #2622 reused #2615's fresh payload, traversal must NOT cross the fresh boundary
+    // or attribute #2622 as [payload reused] against #2607.
+    store
+        .db
+        .execute(
+            "UPDATE operation_links SET payload_reused=0 WHERE operation_id=2615",
+            [],
+        )
+        .unwrap();
+    let status_fresh = store.status(&config).unwrap();
+    let al_fresh = &status_fresh["work"]["answer"]["answerloop"];
+    assert_eq!(al_fresh["operation_id"], 2607);
+    assert_eq!(al_fresh["linked_retry_operation_id"], 2615);
+    assert_eq!(al_fresh["linked_retry_payload_reused"], false);
+}

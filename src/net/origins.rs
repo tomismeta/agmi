@@ -385,6 +385,40 @@ impl RetryAdmissionFence {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginRole {
+    Primary,
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginEndpointClass {
+    Read,
+    Effect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginEndpointStatus {
+    pub index: usize,
+    pub role: OriginRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_endpoint_class: Option<OriginEndpointClass>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub usable_completions: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginDeliverySnapshot {
     pub enabled: bool,
@@ -395,6 +429,32 @@ pub struct OriginDeliverySnapshot {
     pub preference_until: Option<i64>,
     pub last_switch_reason: Option<String>,
     pub failover_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failover_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub logical_requests_attempting_fallback: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub usable_fallback_completions: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<OriginEndpointStatus>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct OriginStatusState {
+    last_success_at: Option<i64>,
+    last_failure_at: Option<i64>,
+    last_failure_reason: Option<OriginFailure>,
+    last_endpoint_class: Option<OriginEndpointClass>,
+    usable_completions: u64,
+    last_outcome_failed: bool,
+}
+
+impl OriginStatusState {
+    fn has_activity(&self) -> bool {
+        self.last_success_at.is_some()
+            || self.last_failure_at.is_some()
+            || self.usable_completions > 0
+    }
 }
 
 #[derive(Default)]
@@ -403,11 +463,16 @@ struct RouterState {
     sticky_until: Option<Instant>,
     preference_until_unix: Option<i64>,
     last_switch_at: Option<i64>,
+    last_failover_at: Option<i64>,
     last_switch_reason: Option<OriginFailure>,
     failover_count: u64,
+    logical_requests_attempting_fallback: u64,
+    usable_fallback_completions: u64,
+    origins: [OriginStatusState; MAX_CANDIDATE_ORIGINS],
     generation: u64,
     router_epoch: u64,
     observation_generation: u64,
+    telemetry_revision: u64,
     probe_in_flight: bool,
 }
 
@@ -453,12 +518,31 @@ pub struct AttemptPlan {
     budget: kernel::AttemptBudget,
     generation: u64,
     is_primary_probe: bool,
+    endpoint_class: OriginEndpointClass,
+    fallback_accounted: bool,
+    origin_completion_recorded: bool,
     probe_claim: Option<ProbeClaim>,
 }
 
 impl AttemptPlan {
     pub fn is_primary_probe(&self) -> bool {
         self.is_primary_probe
+    }
+
+    pub fn endpoint_class(&self) -> OriginEndpointClass {
+        self.endpoint_class
+    }
+
+    pub fn attempted_fallback(&self) -> bool {
+        self.budget.visited_origins > 1
+    }
+
+    fn take_fallback_accounting(&mut self) -> bool {
+        if self.fallback_accounted || !self.attempted_fallback() {
+            return false;
+        }
+        self.fallback_accounted = true;
+        true
     }
 
     pub(crate) fn budget(&self) -> kernel::AttemptBudget {
@@ -584,6 +668,7 @@ impl OriginRouter {
                     }
                 }
                 guard.observation_generation = guard.observation_generation.saturating_add(1);
+                guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
             }
             Self {
                 plan: new_plan,
@@ -598,6 +683,7 @@ impl OriginRouter {
                 prev.router_epoch = prev.router_epoch.saturating_add(1);
                 prev.probe_in_flight = false;
                 fresh.observation_generation = prev.observation_generation.saturating_add(1);
+                fresh.telemetry_revision = prev.telemetry_revision.saturating_add(1);
             }
             Self {
                 plan: new_plan,
@@ -613,6 +699,11 @@ impl OriginRouter {
     }
 
     pub fn begin_at(&self, now: Instant, allow_probe: bool) -> AttemptPlan {
+        let endpoint_class = if allow_probe {
+            OriginEndpointClass::Read
+        } else {
+            OriginEndpointClass::Effect
+        };
         let len = self.plan.origins.len().min(MAX_CANDIDATE_ORIGINS);
         let mut candidates = [0usize; MAX_CANDIDATE_ORIGINS];
         for (slot, index) in candidates.iter_mut().take(len).enumerate() {
@@ -632,6 +723,9 @@ impl OriginRouter {
                 budget: fresh_budget,
                 generation: 0,
                 is_primary_probe: false,
+                endpoint_class,
+                fallback_accounted: false,
+                origin_completion_recorded: false,
                 probe_claim: None,
             };
         }
@@ -698,7 +792,56 @@ impl OriginRouter {
             budget: fresh_budget,
             generation,
             is_primary_probe,
+            endpoint_class,
+            fallback_accounted: false,
+            origin_completion_recorded: false,
             probe_claim,
+        }
+    }
+
+    pub fn record_origin_failure(
+        &self,
+        origin_index: usize,
+        reason: OriginFailure,
+        endpoint_class: OriginEndpointClass,
+    ) {
+        self.record_origin_failure_at(
+            crate::fs_util::now_unix_seconds(),
+            origin_index,
+            reason,
+            endpoint_class,
+        );
+    }
+
+    pub fn record_origin_failure_at(
+        &self,
+        wall_now: i64,
+        origin_index: usize,
+        reason: OriginFailure,
+        endpoint_class: OriginEndpointClass,
+    ) {
+        if !self.plan.has_fallbacks()
+            || origin_index >= self.plan.origins.len()
+            || origin_index >= MAX_CANDIDATE_ORIGINS
+        {
+            return;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if self.router_epoch != guard.router_epoch {
+            return;
+        }
+        let entry = &mut guard.origins[origin_index];
+        let status_changed =
+            !entry.last_outcome_failed || entry.last_failure_reason != Some(reason);
+        entry.last_failure_at = Some(wall_now);
+        entry.last_failure_reason = Some(reason);
+        entry.last_endpoint_class = Some(endpoint_class);
+        entry.last_outcome_failed = true;
+        guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
+        if status_changed {
+            guard.observation_generation = guard.observation_generation.saturating_add(1);
         }
     }
 
@@ -730,7 +873,10 @@ impl OriginRouter {
     ) {
         let was_probe = plan.is_primary_probe;
         let start_gen = plan.generation;
-        if !self.plan.has_fallbacks() || origin_index >= self.plan.origins.len() {
+        if !self.plan.has_fallbacks()
+            || origin_index >= self.plan.origins.len()
+            || origin_index >= MAX_CANDIDATE_ORIGINS
+        {
             plan.release_probe();
             return;
         }
@@ -743,6 +889,32 @@ impl OriginRouter {
         if self.router_epoch != guard.router_epoch {
             return;
         }
+
+        let mut material_change = false;
+        let mut telemetry_changed = false;
+        if !plan.origin_completion_recorded {
+            plan.origin_completion_recorded = true;
+            let entry = &mut guard.origins[origin_index];
+            let recovered = entry.last_outcome_failed;
+            entry.last_success_at = Some(wall_now);
+            entry.last_endpoint_class = Some(plan.endpoint_class);
+            entry.usable_completions = entry.usable_completions.saturating_add(1);
+            entry.last_outcome_failed = false;
+            telemetry_changed = true;
+            if recovered {
+                material_change = true;
+            }
+        }
+        if plan.take_fallback_accounting() {
+            guard.logical_requests_attempting_fallback =
+                guard.logical_requests_attempting_fallback.saturating_add(1);
+            if origin_index != plan.candidates[0] {
+                guard.usable_fallback_completions =
+                    guard.usable_fallback_completions.saturating_add(1);
+            }
+            material_change = true;
+        }
+
         let origin_count = u8::try_from(self.plan.origins.len()).unwrap_or(1);
         let prev_gen = guard.generation;
         let prev_preferred = guard.preferred;
@@ -770,18 +942,25 @@ impl OriginRouter {
             if failed_over && origin_index != 0 && !sticky_enabled && start_gen == prev_gen {
                 guard.failover_count = guard.failover_count.saturating_add(1);
                 guard.last_switch_at = Some(wall_now);
+                guard.last_failover_at = Some(wall_now);
                 guard.last_switch_reason = reason;
+                material_change = true;
+            }
+            if material_change {
                 guard.observation_generation = guard.observation_generation.saturating_add(1);
+            }
+            if material_change || telemetry_changed {
+                guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
             }
             return;
         }
         guard.preferred = usize::from(next.preferred);
         guard.generation = next.generation;
-        guard.observation_generation = guard.observation_generation.saturating_add(1);
         guard.last_switch_at = Some(wall_now);
         if next.preferred != 0 {
             if usize::from(next.preferred) != prev_preferred {
                 guard.failover_count = guard.failover_count.saturating_add(1);
+                guard.last_failover_at = Some(wall_now);
             }
             if next.sticky_active {
                 guard.sticky_until = Some(now + self.plan.sticky_duration());
@@ -799,22 +978,92 @@ impl OriginRouter {
             guard.preference_until_unix = None;
             if failed_over && origin_index != 0 {
                 guard.failover_count = guard.failover_count.saturating_add(1);
+                guard.last_failover_at = Some(wall_now);
                 guard.last_switch_reason = reason;
             } else {
                 guard.last_switch_reason = None;
             }
         }
+        guard.observation_generation = guard.observation_generation.saturating_add(1);
+        guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
     }
 
-    pub fn record_probe_outage(&self, plan: &mut AttemptPlan, reason: OriginFailure) {
-        self.record_probe_outage_at(
+    pub fn record_unusable_completion(
+        &self,
+        plan: &mut AttemptPlan,
+        probe_outage_reason: Option<OriginFailure>,
+    ) {
+        self.record_unusable_completion_at(
             Instant::now(),
             crate::fs_util::now_unix_seconds(),
             plan,
-            reason,
+            probe_outage_reason,
         );
     }
 
+    pub fn record_unusable_completion_at(
+        &self,
+        now: Instant,
+        wall_now: i64,
+        plan: &mut AttemptPlan,
+        probe_outage_reason: Option<OriginFailure>,
+    ) {
+        if !self.plan.has_fallbacks() {
+            plan.release_probe();
+            return;
+        }
+        let was_probe = plan.is_primary_probe;
+        let start_gen = plan.generation;
+        let Ok(mut guard) = self.state.lock() else {
+            plan.disarm_probe();
+            return;
+        };
+        plan.disarm_probe();
+        if self.router_epoch != guard.router_epoch {
+            return;
+        }
+
+        let mut material_change = false;
+        if plan.take_fallback_accounting() {
+            guard.logical_requests_attempting_fallback =
+                guard.logical_requests_attempting_fallback.saturating_add(1);
+            material_change = true;
+        }
+
+        if was_probe {
+            match probe_outage_reason {
+                Some(reason) if start_gen >= guard.generation && guard.preferred != 0 => {
+                    if self.plan.sticky_seconds > 0 {
+                        guard.sticky_until = Some(now + self.plan.sticky_duration());
+                        guard.preference_until_unix = Some(wall_now.saturating_add(
+                            i64::try_from(self.plan.sticky_seconds).unwrap_or(i64::MAX),
+                        ));
+                    }
+                    guard.last_switch_reason = Some(reason);
+                    guard.probe_in_flight = false;
+                    guard.generation = guard.generation.saturating_add(1);
+                    if !guard.origins[0].last_outcome_failed {
+                        guard.origins[0].last_failure_at = Some(wall_now);
+                        guard.origins[0].last_failure_reason = Some(reason);
+                        guard.origins[0].last_endpoint_class = Some(plan.endpoint_class);
+                        guard.origins[0].last_outcome_failed = true;
+                    }
+                    material_change = true;
+                }
+                _ if start_gen == guard.generation => {
+                    guard.probe_in_flight = false;
+                }
+                _ => {}
+            }
+        }
+
+        if material_change {
+            guard.observation_generation = guard.observation_generation.saturating_add(1);
+            guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
     pub fn record_probe_outage_at(
         &self,
         now: Instant,
@@ -825,32 +1074,7 @@ impl OriginRouter {
         if !plan.is_primary_probe {
             return;
         }
-        let start_gen = plan.generation;
-        let Ok(mut guard) = self.state.lock() else {
-            plan.disarm_probe();
-            return;
-        };
-        plan.disarm_probe();
-        if self.router_epoch != guard.router_epoch {
-            return;
-        }
-        if start_gen < guard.generation || guard.preferred == 0 {
-            if start_gen == guard.generation {
-                guard.probe_in_flight = false;
-            }
-            return;
-        }
-        if self.plan.sticky_seconds > 0 {
-            guard.sticky_until = Some(now + self.plan.sticky_duration());
-            guard.preference_until_unix = Some(
-                wall_now
-                    .saturating_add(i64::try_from(self.plan.sticky_seconds).unwrap_or(i64::MAX)),
-            );
-        }
-        guard.last_switch_reason = Some(reason);
-        guard.probe_in_flight = false;
-        guard.generation = guard.generation.saturating_add(1);
-        guard.observation_generation = guard.observation_generation.saturating_add(1);
+        self.record_unusable_completion_at(now, wall_now, plan, Some(reason));
     }
 
     pub fn delivery_generation(&self) -> u64 {
@@ -860,21 +1084,66 @@ impl OriginRouter {
             .unwrap_or(0)
     }
 
+    pub fn telemetry_revision(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|guard| guard.telemetry_revision)
+            .unwrap_or(0)
+    }
+
     pub fn delivery_snapshot(&self) -> OriginDeliverySnapshot {
         let enabled = self.plan.has_fallbacks();
         let configured_origins = self.plan.origins.len();
         let policy_revision = self.plan.effective_revision.clone();
         match self.state.lock() {
-            Ok(guard) => OriginDeliverySnapshot {
-                enabled,
-                policy_revision,
-                configured_origins,
-                preferred_index: if enabled { guard.preferred } else { 0 },
-                last_switch_at: guard.last_switch_at,
-                preference_until: guard.preference_until_unix,
-                last_switch_reason: guard.last_switch_reason.map(|r| r.as_str().to_owned()),
-                failover_count: guard.failover_count,
-            },
+            Ok(guard) => {
+                let origins = if enabled {
+                    let active_len = configured_origins.min(MAX_CANDIDATE_ORIGINS);
+                    if guard.origins[..active_len]
+                        .iter()
+                        .any(OriginStatusState::has_activity)
+                    {
+                        guard.origins[..active_len]
+                            .iter()
+                            .enumerate()
+                            .map(|(index, entry)| OriginEndpointStatus {
+                                index,
+                                role: if index == 0 {
+                                    OriginRole::Primary
+                                } else {
+                                    OriginRole::Fallback
+                                },
+                                last_success_at: entry.last_success_at,
+                                last_failure_at: entry.last_failure_at,
+                                last_failure_reason: entry
+                                    .last_failure_reason
+                                    .map(|r| r.as_str().to_owned()),
+                                last_endpoint_class: entry.last_endpoint_class,
+                                usable_completions: entry.usable_completions,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                OriginDeliverySnapshot {
+                    enabled,
+                    policy_revision,
+                    configured_origins,
+                    preferred_index: if enabled { guard.preferred } else { 0 },
+                    last_switch_at: guard.last_switch_at,
+                    preference_until: guard.preference_until_unix,
+                    last_switch_reason: guard.last_switch_reason.map(|r| r.as_str().to_owned()),
+                    failover_count: guard.failover_count,
+                    last_failover_at: guard.last_failover_at,
+                    logical_requests_attempting_fallback: guard
+                        .logical_requests_attempting_fallback,
+                    usable_fallback_completions: guard.usable_fallback_completions,
+                    origins,
+                }
+            }
             Err(_) => OriginDeliverySnapshot {
                 enabled,
                 policy_revision,
@@ -884,6 +1153,10 @@ impl OriginRouter {
                 preference_until: None,
                 last_switch_reason: None,
                 failover_count: 0,
+                last_failover_at: None,
+                logical_requests_attempting_fallback: 0,
+                usable_fallback_completions: 0,
+                origins: Vec::new(),
             },
         }
     }

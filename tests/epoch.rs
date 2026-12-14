@@ -316,3 +316,130 @@ fn bare_epoch_view_without_local_work_returns_unobserved_not_epoch_zero() {
     assert_eq!(report["rows"].as_array().unwrap().len(), 0);
     assert_eq!(report["cache"], "not_selected");
 }
+
+#[test]
+fn epoch_view_projects_reused_answerloop_lineage_headroom_timings_and_quality_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.state_dir = dir.path().join("state");
+    config.network.chain = format!(
+        "epoch-waveb-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    config.network.address = own();
+    config.network.credential_file = dir.path().join("cred");
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+    let initialized = std::process::Command::new(env!("CARGO_BIN_EXE_agmi"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "pause"])
+        .output()
+        .unwrap();
+    assert!(initialized.status.success(), "{initialized:?}");
+    let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    let req_json = json!({
+        "solver": {
+            "kind": "answer",
+            "epoch": 210,
+            "words": ["alpha", "beta", "gamma"],
+            "history": []
+        }
+    })
+    .to_string();
+    let payload_json = json!({"answer": "Alpha. Beta. Gamma."}).to_string();
+    db.execute(
+        "INSERT INTO operations(id,kind,work_key,state,request,payload,job_id,txid,generation,revision,created_at,updated_at)
+         VALUES (100,'answer','210:fp','unknown',?1,?2,NULL,NULL,0,'rev',1000,1010),
+                (101,'answer','210:fp','confirmed',?1,?2,'job-101',?3,0,'rev',1020,1045)",
+        rusqlite::params![req_json, payload_json, "c".repeat(64)],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES (101,100,1)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO answerloop_run(
+            operation_id,database_id,work_key,epoch,producer_revision,plan_json,plan_digest,
+            rubric_digest,run_deadline_at,status,incumbent_slot_id,winner_slot_id,stop_reason,
+            created_at,updated_at
+         ) VALUES (100,'db','210:fp',210,'rev',?1,'pd','rd',1100,'completed_winner',NULL,NULL,'plan_completed',1000,1010)",
+        [json!({"max_calls_per_run": 3, "pitch_count": 1, "max_sharpen_rounds": 1}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO answerloop_slot(
+            id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,
+            launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at
+         ) VALUES
+            (1,100,0,'pitch',0,'{}','inv-1',1001,1005,'completed','captured','candidate_valid','captured',1001,1005),
+            (2,100,1,'sharpen',1,'{}','inv-2',1005,1008,'completed','invalid','candidate_invalid','answer_too_short',1005,1008),
+            (3,100,2,'select',1,'{}','inv-3',1008,1010,'completed','captured','keep_incumbent','incumbent_kept_tie',1008,1010)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE answerloop_run SET incumbent_slot_id=1, winner_slot_id=1 WHERE operation_id=100",
+        [],
+    )
+    .unwrap();
+
+    let report = epoch::view(
+        &config,
+        EpochQuery {
+            work_epoch: Some(210),
+            ..EpochQuery::default()
+        },
+    )
+    .unwrap();
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let reused = rows.iter().find(|r| r["operation_id"] == 101).unwrap();
+    assert_eq!(reused["mode"], "answerloop_reused");
+    assert_eq!(reused["payload_reused"], true);
+    assert_eq!(reused["reused_from_operation_id"], 100);
+    assert_eq!(reused["retry_of"], 100);
+    let orig = rows.iter().find(|r| r["operation_id"] == 100).unwrap();
+    assert_eq!(orig["mode"], "answerloop");
+    assert_eq!(orig["linked_retries"][0]["operation_id"], 101);
+    assert_eq!(orig["answerloop"]["loop_headroom_at_finish_seconds"], 90);
+    assert_eq!(
+        orig["answerloop"]["quality_telemetry"]["select_tie_count"],
+        1
+    );
+    assert_eq!(
+        orig["answerloop"]["quality_telemetry"]["invalid_slot_count"],
+        1
+    );
+    assert_eq!(
+        report["summary"]["quality_telemetry"]["select_tie_count"],
+        1
+    );
+    assert_eq!(
+        report["summary"]["quality_telemetry"]["invalid_slot_count"],
+        1
+    );
+
+    let human = std::process::Command::new(env!("CARGO_BIN_EXE_agmi"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["epoch", "--work-epoch", "210"])
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        text.contains("mode=answerloop (reused from #100)")
+            && text.contains("retry_of=#100")
+            && text.contains("linked retries: #101 (confirmed, reused)")
+            && text.contains("loop headroom at finish=+1m 30s")
+            && text.contains("Quality telemetry (local): ties=1, invalid_slots=1"),
+        "{text}"
+    );
+}

@@ -2580,6 +2580,7 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
                         k.as_str(),
                         "checked_at"
                             | "inspected_at"
+                            | "sampled_at"
                             | "heartbeat_age_seconds"
                             | "observation_age_seconds"
                             | "age_seconds"
@@ -2590,6 +2591,7 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
                             | "oldest_unresolved_age_seconds"
                             | "progress_age_seconds"
                             | "due_in_seconds"
+                            | "effective_due_in_seconds"
                             | "as_of"
                     ) {
                         continue;

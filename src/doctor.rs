@@ -85,7 +85,7 @@ fn compact_release_advisory_summary(advisory: &Value, minimal_only: bool) -> Opt
     (!summary.is_empty()).then_some(Value::Object(summary))
 }
 
-fn json_fits_compact_budget(value: &Value) -> bool {
+fn json_serialized_len(value: &Value) -> usize {
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -97,7 +97,15 @@ fn json_fits_compact_budget(value: &Value) -> bool {
         }
     }
     let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, value).is_ok() && count.0 <= COMPACT_DIAGNOSTIC_BUDGET
+    if serde_json::to_writer(&mut count, value).is_ok() {
+        count.0
+    } else {
+        usize::MAX
+    }
+}
+
+fn json_fits_compact_budget(value: &Value) -> bool {
+    json_serialized_len(value) <= COMPACT_DIAGNOSTIC_BUDGET
 }
 
 fn compact_origin_policy_summary(policy: &Value) -> Option<Value> {
@@ -118,7 +126,7 @@ fn compact_origin_policy_summary(policy: &Value) -> Option<Value> {
         if let Some(text) = obj
             .get(key)
             .and_then(Value::as_str)
-            .filter(|s| s.len() <= 240)
+            .filter(|s| s.len() <= 320)
         {
             summary.insert(key.to_owned(), json!(text));
         }
@@ -149,15 +157,279 @@ fn compact_origin_policy_summary(policy: &Value) -> Option<Value> {
     (!summary.is_empty()).then_some(Value::Object(summary))
 }
 
+/// Trim secondary verbose fields to reclaim compact budget while preserving
+/// minimal lane modes (`effective_capabilities.{lane}.mode`), minimal component
+/// states (`components.{controller,api,database,lane}.state` + lane `mode`),
+/// core readiness/verdict, `origin_delivery` counters, `participation`, and
+/// the `repairs` contract.
+fn trim_non_essential_for_budget(report: &mut Value, limit: usize) -> bool {
+    if json_serialized_len(report) <= limit {
+        return true;
+    }
+    let removed_policy_note = report
+        .get_mut("origin_policy")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|policy| policy.remove("note").is_some());
+    if removed_policy_note && json_serialized_len(report) <= limit {
+        return true;
+    }
+    let had_advisory = report
+        .get("release_advisory")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    if had_advisory {
+        if let Some(advisory) = report
+            .get_mut("release_advisory")
+            .and_then(Value::as_object_mut)
+        {
+            for key in [
+                "next_action",
+                "background",
+                "last_good",
+                "checked_at",
+                "latest_version",
+            ] {
+                advisory.remove(key);
+            }
+        }
+        if json_serialized_len(report) <= limit {
+            return true;
+        }
+        report["release_advisory"] = json!({});
+        if json_serialized_len(report) <= limit {
+            return true;
+        }
+    }
+    if report
+        .get("warnings")
+        .and_then(Value::as_array)
+        .is_some_and(|w| !w.is_empty())
+    {
+        report["warnings"] = json!([]);
+        if json_serialized_len(report) <= limit {
+            return true;
+        }
+    }
+    for lane in crate::capability::LaneId::NAMES {
+        for key in [
+            "findings",
+            "assessment",
+            "automatic_step",
+            "continuation",
+            "intent",
+            "retry",
+            "model",
+            "answerloop",
+            "operational",
+            "refresh",
+        ] {
+            let removed = report
+                .get_mut("work")
+                .and_then(|w| w.get_mut(lane))
+                .and_then(Value::as_object_mut)
+                .is_some_and(|wl| wl.remove(key).is_some());
+            if removed && json_serialized_len(report) <= limit {
+                return true;
+            }
+        }
+        let trimmed_bg = report
+            .get_mut("work")
+            .and_then(|w| w.get_mut(lane))
+            .and_then(|wl| wl.get_mut("background_recovery"))
+            .and_then(Value::as_object_mut)
+            .is_some_and(|bg| {
+                let mut changed = false;
+                for key in [
+                    "next_actions",
+                    "next_observation",
+                    "missing_observation",
+                    "required_missing_observation",
+                ] {
+                    changed |= bg.remove(key).is_some();
+                }
+                changed
+            });
+        if trimmed_bg && json_serialized_len(report) <= limit {
+            return true;
+        }
+    }
+    for key in ["diagnostics", "prelaunch_storms"] {
+        if report
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            report[key] = json!([]);
+            if json_serialized_len(report) <= limit {
+                return true;
+            }
+        }
+    }
+    for section in ["linger", "service_autostart"] {
+        let removed = report
+            .get_mut(section)
+            .and_then(Value::as_object_mut)
+            .is_some_and(|obj| obj.remove("note").is_some());
+        if removed && json_serialized_len(report) <= limit {
+            return true;
+        }
+    }
+    for key in [
+        "lane_controls",
+        "lane_participation",
+        "migration",
+        "legacy_observation",
+        "desired_capabilities",
+        "selected_image",
+        "last_reported_build",
+        "hosted_identity",
+        "thresholds",
+        "observations",
+        "assessment_scope",
+        "effects",
+        "process_observation",
+        "writer_authority",
+        "effective_runtime",
+        "historical_uncertainty",
+        "uncertainty_summary",
+    ] {
+        let cleared = report
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut(key))
+            .is_some_and(|val| {
+                if val.as_object().is_some_and(|m| !m.is_empty()) {
+                    *val = json!({});
+                    true
+                } else {
+                    false
+                }
+            });
+        if cleared && json_serialized_len(report) <= limit {
+            return true;
+        }
+    }
+    for lane in crate::capability::LaneId::NAMES {
+        let cleared = report
+            .get_mut("work")
+            .and_then(|w| w.get_mut(lane))
+            .and_then(|wl| wl.get_mut("next_actions"))
+            .and_then(Value::as_array_mut)
+            .is_some_and(|list| {
+                if !list.is_empty() && !list.iter().any(|a| a["authorization_required"] == true) {
+                    list.clear();
+                    true
+                } else {
+                    false
+                }
+            });
+        if cleared && json_serialized_len(report) <= limit {
+            return true;
+        }
+    }
+    let cleared_root_actions = report
+        .get_mut("next_actions")
+        .and_then(Value::as_array_mut)
+        .is_some_and(|list| {
+            if !list.is_empty() && !list.iter().any(|a| a["authorization_required"] == true) {
+                list.clear();
+                true
+            } else {
+                false
+            }
+        });
+    if cleared_root_actions && json_serialized_len(report) <= limit {
+        return true;
+    }
+    for key in [
+        "next_observation",
+        "missing_observation",
+        "required_missing_observation",
+    ] {
+        let removed = report
+            .get_mut("intervention")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|iv| iv.remove(key).is_some());
+        if removed && json_serialized_len(report) <= limit {
+            return true;
+        }
+    }
+    json_serialized_len(report) <= limit
+}
+
+fn set_presentation_truncated_within_budget(report: &mut Value, limit: usize) {
+    let prev_trunc = report
+        .get_mut("presentation")
+        .and_then(Value::as_object_mut)
+        .map(|pres| pres.insert("truncated".to_owned(), json!(true)));
+    if let Some(prev) = prev_trunc
+        && json_serialized_len(report) > limit
+        && let Some(pres) = report
+            .get_mut("presentation")
+            .and_then(Value::as_object_mut)
+    {
+        match prev {
+            Some(old) => {
+                pres.insert("truncated".to_owned(), old);
+            }
+            None => {
+                pres.remove("truncated");
+            }
+        }
+    }
+}
+
+fn push_omitted_section_within_budget(report: &mut Value, section: &str, limit: usize) -> bool {
+    let Some(pres) = report.get("presentation").and_then(Value::as_object) else {
+        return false;
+    };
+    let already_present = pres
+        .get("omitted_sections")
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|item| item == section));
+    let already_truncated = pres.get("truncated") == Some(&Value::Bool(true));
+    if already_present && already_truncated {
+        return trim_non_essential_for_budget(report, limit);
+    }
+
+    let saved_presentation = report["presentation"].clone();
+    if let Some(pres_mut) = report
+        .get_mut("presentation")
+        .and_then(Value::as_object_mut)
+    {
+        pres_mut.insert("truncated".to_owned(), json!(true));
+        let omitted = pres_mut
+            .entry("omitted_sections".to_owned())
+            .or_insert_with(|| json!([]));
+        if let Some(list) = omitted.as_array_mut()
+            && !list.iter().any(|item| item == section)
+        {
+            list.push(json!(section));
+        }
+    }
+    if json_serialized_len(report) <= limit || trim_non_essential_for_budget(report, limit) {
+        return true;
+    }
+
+    // Cannot fit the extra omission marker even after trimming non-essential fields:
+    // roll back the marker while keeping `truncated: true` within budget.
+    report["presentation"] = saved_presentation;
+    set_presentation_truncated_within_budget(report, limit);
+    false
+}
+
 /// Compact ordinary diagnostics while preserving a bounded `release_advisory`
 /// summary (including refusal `reason`, e.g. `update_signature_missing`) and
 /// bounded `origin_delivery` / `origin_policy` summaries when budget remains.
 pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
     let saved_full = compact_release_advisory_summary(&report["release_advisory"], false);
     let saved_min = compact_release_advisory_summary(&report["release_advisory"], true);
-    let saved_delivery = report
-        .get("origin_delivery")
-        .and_then(health::sanitize_origin_delivery);
+    let validated_delivery = health::extract_origin_delivery(report);
+    let saved_delivery_full = validated_delivery
+        .as_ref()
+        .and_then(|v| health::compact_origin_delivery(v, true));
+    let saved_delivery_compact = validated_delivery
+        .as_ref()
+        .and_then(|v| health::compact_origin_delivery(v, false));
     let saved_origin_policy = report
         .get("origin_policy")
         .and_then(compact_origin_policy_summary);
@@ -174,20 +446,76 @@ pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
             report["release_advisory"] = json!({});
         }
     }
-    if let Some(delivery) = saved_delivery {
-        report["origin_delivery"] = delivery;
-        if !json_fits_compact_budget(report)
-            && let Some(obj) = report.as_object_mut()
-        {
-            obj.remove("origin_delivery");
+    if saved_delivery_full.is_some() || saved_delivery_compact.is_some() {
+        let mut kept = false;
+        let mut dropped_endpoints = false;
+        if let Some(full) = saved_delivery_full {
+            let had_origins = full.get("origins").is_some();
+            report["origin_delivery"] = full;
+            if json_fits_compact_budget(report) {
+                kept = true;
+            } else {
+                dropped_endpoints = had_origins;
+                if let Some(obj) = report.as_object_mut() {
+                    obj.remove("origin_delivery");
+                }
+            }
+        }
+        if !kept && let Some(compact) = saved_delivery_compact {
+            report["origin_delivery"] = compact;
+            if json_fits_compact_budget(report) {
+                kept = true;
+                if dropped_endpoints {
+                    push_omitted_section_within_budget(
+                        report,
+                        "origin_delivery_endpoints",
+                        COMPACT_DIAGNOSTIC_BUDGET,
+                    );
+                }
+            } else if let Some(obj) = report.as_object_mut() {
+                obj.remove("origin_delivery");
+            }
+        }
+        if !kept {
+            push_omitted_section_within_budget(
+                report,
+                "origin_delivery",
+                COMPACT_DIAGNOSTIC_BUDGET,
+            );
         }
     }
     if let Some(policy) = saved_origin_policy {
         report["origin_policy"] = policy;
-        if !json_fits_compact_budget(report)
-            && let Some(obj) = report.as_object_mut()
-        {
+        if !json_fits_compact_budget(report) {
+            let trimmed_note_non_empty = report
+                .get_mut("origin_policy")
+                .and_then(Value::as_object_mut)
+                .is_some_and(|pobj| pobj.remove("note").is_some() && !pobj.is_empty());
+            if trimmed_note_non_empty && json_fits_compact_budget(report) {
+                set_presentation_truncated_within_budget(report, COMPACT_DIAGNOSTIC_BUDGET);
+            } else {
+                if let Some(obj) = report.as_object_mut() {
+                    obj.remove("origin_policy");
+                }
+                push_omitted_section_within_budget(
+                    report,
+                    "origin_policy",
+                    COMPACT_DIAGNOSTIC_BUDGET,
+                );
+            }
+        }
+    }
+    if !json_fits_compact_budget(report) {
+        let _ = trim_non_essential_for_budget(report, COMPACT_DIAGNOSTIC_BUDGET);
+    }
+    if !json_fits_compact_budget(report) {
+        if let Some(obj) = report.as_object_mut() {
             obj.remove("origin_policy");
+            obj.remove("origin_delivery");
+            obj.remove("release_advisory");
+        }
+        if !json_fits_compact_budget(report) {
+            health::compact_diagnostics(report);
         }
     }
 }
@@ -397,7 +725,7 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                 "field": field,
                 "actionable_error": true,
                 "shipped_minepoa": shipped_minepoa,
-                "note": "Companion .origins.toml is invalid or does not match config.toml; inspect `agmi config check` and repair or remove it with `agmi config apply --origins`.",
+                "note": "Companion .origins.toml is invalid or does not match config.toml; inspect with `agmi config check` and repair or remove it with `agmi config apply --origins`.",
             });
             push_unique_str(&mut report["issues"], "origin_policy_invalid");
             push_unique_str(
@@ -446,6 +774,11 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                 if report["severity"] == "clear" {
                     report["severity"] = json!("warning");
                 }
+                let drift_note = if shipped_minepoa {
+                    "config.toml trusts multiple origins while .origins.toml is missing; failover stays primary-only. Inspect with `agmi config check`; recreate with `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing` or narrow origin trust."
+                } else {
+                    "config.toml trusts multiple origins while .origins.toml is missing; failover stays primary-only. Inspect with `agmi config check`; recreate with `agmi config apply --origins --expected-revision <file_revision> --expected-origins-revision missing` or narrow origin trust."
+                };
                 report["origin_policy"] = json!({
                     "status": "warning",
                     "reason": "multi_origin_trust_without_companion",
@@ -458,7 +791,7 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                     "runtime_matches_configured": runtime_matches,
                     "multi_origin_trust_without_companion": true,
                     "shipped_minepoa": shipped_minepoa,
-                    "note": "Multiple origins are trusted in config.toml but the .origins.toml companion is missing (possible incomplete backup/restore); failover is disabled and primary-only operation is active.",
+                    "note": drift_note,
                 });
             } else if loaded.plan.has_fallbacks() {
                 if runtime_mismatch {
@@ -488,7 +821,11 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                 if runtime_mismatch {
                     obj["reason"] = json!("origin_policy_reload_pending");
                     obj["note"] = json!(
-                        "Saved .origins.toml policy revision differs from the running controller's loaded policy revision; wait for the next reload cycle or inspect controller status."
+                        "On-disk .origins.toml revision differs from the running controller's loaded revision; the prior policy stays enforced until the next reload cycle or controller restart."
+                    );
+                } else {
+                    obj["note"] = json!(
+                        "Fallback origins are active for reads and pre-dispatch failover; uncertain writes are never replayed across origins."
                     );
                 }
                 report["origin_policy"] = obj;
@@ -501,13 +838,18 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                     }
                 }
                 let note = if runtime_mismatch {
-                    "Saved primary-only origin policy differs from the running controller's loaded policy revision; wait for the next reload cycle or inspect controller status."
+                    "On-disk primary-only policy revision differs from the running controller's loaded revision; the prior policy stays enforced until the next reload cycle or controller restart.".to_owned()
                 } else if shipped_minepoa && !loaded.configured {
-                    "Only the canonical origin is authorized; enable official mirror failover with `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing`."
+                    "Primary-only trust (avoids second-origin exposure); inspect with `agmi config check` or opt in to mirror failover for read/pre-dispatch resilience (never replaying uncertain writes) via `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing`.".to_owned()
+                } else if shipped_minepoa && loaded.configured {
+                    format!(
+                        "Companion .origins.toml has zero fallbacks (primary-only); inspect with `agmi config check` or enable mirror failover via `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision {}`.",
+                        loaded.file_revision
+                    )
                 } else if loaded.configured {
-                    "Companion .origins.toml is present with zero fallback origins; primary-only operation is active."
+                    "Companion .origins.toml is present with zero fallback origins; primary-only operation is active.".to_owned()
                 } else {
-                    "Only the canonical origin is authorized; primary-only operation is active."
+                    "Only the canonical origin is authorized; primary-only operation is active (avoids multi-origin trust).".to_owned()
                 };
                 let mut obj = json!({
                     "status": "disabled",
@@ -1062,5 +1404,483 @@ mod tests {
                     .contains("unmask unit before enabling")
             );
         }
+    }
+
+    #[test]
+    fn compact_report_protects_origin_delivery_and_preserves_lane_modes_under_15kib() {
+        let pad = "p".repeat(150);
+        let pad_reasons = vec![pad.clone(); 8];
+        let mut report = json!({
+            "checked_at": 1_700_000_000,
+            "sampled_at": 1_700_000_000,
+            "healthy": true,
+            "attention_required": false,
+            "issues": [],
+            "warnings": [],
+            "repair_requested": false,
+            "repair_outcome": "not_requested",
+            "process_identity": "observed_match",
+            "controller_stopped": false,
+            "operational": {"status": "clear", "issues": []},
+            "effective_capabilities": {
+                "answer": {"mode": "active"},
+                "judge": {"mode": "read_only"},
+                "mine": {"mode": "off"}
+            },
+            "components": {
+                "controller": {"state": "ok", "reasons": ["controller_recent"]},
+                "api": {"state": "ok", "identity": {"state": "ok"}},
+                "database": {"state": "ok"},
+                "answer": {"state": "ok", "mode": "active", "reasons": pad_reasons},
+                "judge": {"state": "ok", "mode": "read_only", "reasons": pad_reasons},
+                "mine": {"state": "disabled", "mode": "off", "reasons": pad_reasons}
+            },
+            "origin_delivery": {
+                "enabled": true,
+                "policy_revision": "d".repeat(64),
+                "configured_origins": 2,
+                "preferred_index": 0,
+                "last_switch_at": 1_699_999_900,
+                "preference_until": null,
+                "last_switch_reason": "edge_unavailable",
+                "failover_count": 3,
+                "last_failover_at": 1_699_999_500,
+                "logical_requests_attempting_fallback": 14,
+                "usable_fallback_completions": 12,
+                "origins": [
+                    {"index": 0, "role": "primary", "last_success_at": 1_699_999_990, "last_failure_at": 1_699_999_500, "last_failure_reason": "edge_unavailable", "last_endpoint_class": "read", "usable_completions": 50},
+                    {"index": 1, "role": "fallback", "last_success_at": 1_699_999_600, "last_endpoint_class": "read", "usable_completions": 12}
+                ]
+            },
+            "lane_controls": {
+                "answer": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}},
+                "judge": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}},
+                "mine": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}}
+            },
+            "migration": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+            "legacy_observation": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+            "desired_capabilities": {"answer": pad, "judge": pad, "mine": pad, "reason": pad, "issues": pad_reasons},
+            "intervention": {"status": "none_required", "unattended": true, "controller": {"ready": true, "status": "none_required", "reason": "controller_recent"}},
+            "work": {
+                "answer": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}},
+                "judge": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}},
+                "mine": {"progress": "disabled", "admission": {"state": "closed"}, "intervention": {"status": "none_required"}}
+            },
+            "risk": {"unresolved_effects": 0, "unresolved_model_attempts": 0}
+        });
+
+        compact_report(&mut report);
+        assert!(
+            serde_json::to_vec(&report).unwrap().len() <= COMPACT_DIAGNOSTIC_BUDGET,
+            "compact doctor report must fit within 15 KiB budget"
+        );
+        // B2: minimal lane modes and component states MUST survive Pass-5 compaction.
+        assert_eq!(report["effective_capabilities"]["answer"]["mode"], "active");
+        assert_eq!(
+            report["effective_capabilities"]["judge"]["mode"],
+            "read_only"
+        );
+        assert_eq!(report["effective_capabilities"]["mine"]["mode"], "off");
+        assert_eq!(report["components"]["controller"]["state"], "ok");
+        assert_eq!(report["components"]["api"]["state"], "ok");
+        assert_eq!(report["components"]["database"]["state"], "ok");
+        assert_eq!(report["components"]["answer"]["state"], "ok");
+        assert_eq!(report["components"]["answer"]["mode"], "active");
+        assert_eq!(report["components"]["judge"]["state"], "ok");
+        assert_eq!(report["components"]["judge"]["mode"], "read_only");
+        assert_eq!(report["components"]["mine"]["state"], "disabled");
+        assert_eq!(report["components"]["mine"]["mode"], "off");
+        // B5: essential origin_delivery counters survive compaction.
+        assert_eq!(report["origin_delivery"]["failover_count"], 3);
+        assert_eq!(
+            report["origin_delivery"]["logical_requests_attempting_fallback"],
+            14
+        );
+        assert_eq!(report["origin_delivery"]["usable_fallback_completions"], 12);
+        assert_eq!(report["origin_delivery"]["last_failover_at"], 1_699_999_500);
+
+        // Stopped controller must never resurrect origin_delivery from raw effective_runtime.
+        let mut stopped = json!({
+            "controller_stopped": true,
+            "process_identity": "stopped",
+            "effective_runtime": {
+                "policy": {
+                    "origin_delivery": {
+                        "enabled": true,
+                        "policy_revision": "e".repeat(64),
+                        "configured_origins": 2,
+                        "preferred_index": 1,
+                        "failover_count": 2
+                    }
+                }
+            }
+        });
+        compact_report(&mut stopped);
+        assert!(stopped.get("origin_delivery").is_none());
+    }
+
+    #[test]
+    fn origin_policy_notes_clarify_opt_in_tradeoffs_and_mismatch_without_exposing_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let cfg = Config::default();
+        let mut report = unknown_report("local_evidence_unavailable");
+        attach_origin_policy(&cfg_path, &cfg, &mut report);
+        let policy_text = report["origin_policy"].to_string();
+        assert!(
+            policy_text.contains("avoids second-origin exposure")
+                && policy_text.contains("never replaying uncertain writes"),
+            "{policy_text}"
+        );
+        assert!(
+            !policy_text.contains("https://") && !policy_text.contains("minepoa.org"),
+            "origin_policy must never leak raw origin URLs: {policy_text}"
+        );
+    }
+
+    #[test]
+    fn origin_policy_guidance_distinguishes_missing_vs_existing_zero_fallback_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // (a) Missing companion on shipped MinePOA (single-origin and multi-origin drift):
+        //     must describe `agmi config check` as read-only inspection and emit
+        //     `--expected-origins-revision missing`.
+        let single_cfg = Config::default();
+        let mut single_report = unknown_report("local_evidence_unavailable");
+        attach_origin_policy(&cfg_path, &single_cfg, &mut single_report);
+        assert_eq!(single_report["origin_policy"]["configured"], false);
+        assert_eq!(single_report["origin_policy"]["file_revision"], "missing");
+        let single_note = single_report["origin_policy"]["note"].as_str().unwrap();
+        assert!(
+            single_note.contains("inspect with `agmi config check`")
+                && single_note.contains("--expected-origins-revision missing")
+                && !single_note.contains("to restore"),
+            "{single_note}"
+        );
+
+        let multi_cfg = Config::for_onboarding();
+        let mut drift_report = unknown_report("local_evidence_unavailable");
+        attach_origin_policy(&cfg_path, &multi_cfg, &mut drift_report);
+        assert_eq!(
+            drift_report["origin_policy"]["multi_origin_trust_without_companion"],
+            true
+        );
+        let drift_note = drift_report["origin_policy"]["note"].as_str().unwrap();
+        assert!(
+            drift_note.contains("Inspect with `agmi config check`")
+                && drift_note.contains(
+                    "agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing"
+                )
+                && !drift_note.contains("Run `agmi config check` to restore"),
+            "{drift_note}"
+        );
+
+        // (b) Existing valid zero-fallback companion on disk:
+        //     must emit `--expected-origins-revision <actual_revision>` (NOT `missing`)
+        //     and survive compact_report intact without leaking URLs.
+        let companion = crate::fs_util::origins_companion_path(&cfg_path);
+        let zero_fallback_toml =
+            b"base_url = \"https://minepoa.com\"\nchain = \"poa-mainnet-1\"\nfallback_origins = []\n";
+        std::fs::write(&companion, zero_fallback_toml).unwrap();
+        let expected_rev = crate::fs_util::sha256_hex(zero_fallback_toml);
+
+        let mut existing_report = unknown_report("local_evidence_unavailable");
+        attach_origin_policy(&cfg_path, &single_cfg, &mut existing_report);
+        assert_eq!(existing_report["origin_policy"]["status"], "disabled");
+        assert_eq!(existing_report["origin_policy"]["configured"], true);
+        assert_eq!(
+            existing_report["origin_policy"]["file_revision"],
+            expected_rev
+        );
+        let existing_note = existing_report["origin_policy"]["note"].as_str().unwrap();
+        assert!(
+            existing_note.contains("inspect with `agmi config check`")
+                && existing_note.contains(&format!("--expected-origins-revision {expected_rev}"))
+                && !existing_note.contains("--expected-origins-revision missing"),
+            "{existing_note}"
+        );
+        assert!(
+            !existing_note.contains("https://") && !existing_note.contains("minepoa.org"),
+            "{existing_note}"
+        );
+        compact_report(&mut existing_report);
+        assert_eq!(
+            existing_report["origin_policy"]["file_revision"],
+            expected_rev
+        );
+        assert!(
+            existing_report["origin_policy"]["note"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("--expected-origins-revision {expected_rev}")),
+            "note must stay within compact_origin_policy_summary length cap: {}",
+            existing_report["origin_policy"]
+        );
+    }
+
+    #[test]
+    fn compact_report_keeps_omission_markers_within_15kib_boundary() {
+        let mut base = json!({
+            "checked_at": 1_700_000_000,
+            "sampled_at": 1_700_000_000,
+            "healthy": true,
+            "attention_required": false,
+            "issues": [],
+            "warnings": [],
+            "repair_requested": false,
+            "repair_outcome": "not_requested",
+            "process_identity": "observed_match",
+            "controller_stopped": false,
+            "operational": {"status": "clear", "issues": []},
+            "effective_capabilities": {
+                "answer": {"mode": "active"},
+                "judge": {"mode": "read_only"},
+                "mine": {"mode": "off"}
+            },
+            "components": {
+                "controller": {"state": "ok", "reasons": ["controller_recent"]},
+                "api": {"state": "ok", "identity": {"state": "ok"}},
+                "database": {"state": "ok"},
+                "answer": {"state": "ok", "mode": "active", "reasons": []},
+                "judge": {"state": "ok", "mode": "read_only", "reasons": []},
+                "mine": {"state": "disabled", "mode": "off", "reasons": []}
+            },
+            "lane_controls": {
+                "answer": {"paused": false, "authoritative_closure": {"state": "not_closed", "reasons": []}},
+                "judge": {"paused": false, "authoritative_closure": {"state": "not_closed", "reasons": []}},
+                "mine": {"paused": false, "authoritative_closure": {"state": "not_closed", "reasons": []}}
+            },
+            "migration": {"issues": []},
+            "legacy_observation": {"issues": []},
+            "desired_capabilities": {"issues": []},
+            "intervention": {"status": "none_required", "unattended": true, "controller": {"ready": true, "status": "none_required", "reason": "controller_recent"}},
+            "work": {
+                "answer": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}, "findings": {"items": []}},
+                "judge": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}, "findings": {"items": []}},
+                "mine": {"progress": "disabled", "admission": {"state": "closed"}, "intervention": {"status": "none_required"}, "findings": {"items": []}}
+            },
+            "risk": {"unresolved_effects": 0, "unresolved_model_attempts": 0}
+        });
+
+        let measure_compact = |val: &Value| -> usize {
+            let mut probe = val.clone();
+            health::compact_diagnostics(&mut probe);
+            json_serialized_len(&probe)
+        };
+
+        // Deterministically pack allowlisted fields until `health::compact_diagnostics`
+        // lands strictly 10..=25 bytes below 15 KiB (15,360 bytes), right at the boundary
+        // where appending `"origin_policy"` / `"origin_delivery"` to `omitted_sections`
+        // would overflow 15 KiB if unguarded.
+        let target = COMPACT_DIAGNOSTIC_BUDGET - 12;
+        let pad_140 = "a".repeat(140);
+        let mut cur_len = measure_compact(&base);
+        assert!(
+            cur_len < target,
+            "initial base unexpectedly large: {cur_len}"
+        );
+
+        'pack: for lane in crate::capability::LaneId::NAMES {
+            for field in [
+                "status",
+                "reason",
+                "progress",
+                "next_action",
+                "evidence",
+                "failure_category",
+                "resolution",
+                "retry_floor",
+            ] {
+                if target.saturating_sub(cur_len) <= 175 {
+                    break 'pack;
+                }
+                base["lane_controls"][lane]["authoritative_closure"][field] = json!(pad_140);
+                cur_len = measure_compact(&base);
+            }
+            for _ in 0..8 {
+                if target.saturating_sub(cur_len) <= 175 {
+                    break 'pack;
+                }
+                base["lane_controls"][lane]["authoritative_closure"]["reasons"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(pad_140));
+                cur_len = measure_compact(&base);
+            }
+        }
+        'pack_sec: for (section, keys) in [
+            ("migration", ["status", "reason", "source", "evidence"]),
+            (
+                "legacy_observation",
+                ["status", "reason", "source", "evidence"],
+            ),
+            (
+                "desired_capabilities",
+                ["answer", "judge", "mine", "reason"],
+            ),
+        ] {
+            for field in keys {
+                if target.saturating_sub(cur_len) <= 175 {
+                    break 'pack_sec;
+                }
+                base[section][field] = json!(pad_140);
+                cur_len = measure_compact(&base);
+            }
+            for _ in 0..8 {
+                if target.saturating_sub(cur_len) <= 175 {
+                    break 'pack_sec;
+                }
+                base[section]["issues"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(pad_140));
+                cur_len = measure_compact(&base);
+            }
+        }
+        'pack_findings: for lane in crate::capability::LaneId::NAMES {
+            for _ in 0..4 {
+                if target.saturating_sub(cur_len) <= 370 {
+                    break 'pack_findings;
+                }
+                base["work"][lane]["findings"]["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "target": "reconciliation",
+                        "state": "unknown",
+                        "reason": pad_140,
+                        "dependency": pad_140
+                    }));
+                cur_len = measure_compact(&base);
+            }
+        }
+        let mut warnings: Vec<String> = Vec::new();
+        while target.saturating_sub(cur_len) > 150 && warnings.len() < 7 {
+            warnings.push("w".repeat(140));
+            base["warnings"] = json!(warnings);
+            cur_len = measure_compact(&base);
+        }
+        if target.saturating_sub(cur_len) > 120 && warnings.len() < 7 {
+            warnings.push("w".repeat(80));
+            base["warnings"] = json!(warnings);
+            cur_len = measure_compact(&base);
+        }
+        let gap = target.saturating_sub(cur_len);
+        let overhead = if warnings.is_empty() { 2 } else { 3 };
+        if gap >= overhead {
+            warnings.push("w".repeat(gap - overhead));
+            base["warnings"] = json!(warnings);
+        }
+        let boundary_len = measure_compact(&base);
+        assert!(
+            (COMPACT_DIAGNOSTIC_BUDGET - 25..=COMPACT_DIAGNOSTIC_BUDGET - 10)
+                .contains(&boundary_len),
+            "fixture must land 10..=25 bytes below 15 KiB before origin attachment, got {boundary_len}"
+        );
+
+        let check_essentials = |rep: &Value| {
+            let final_len = serde_json::to_vec(rep).unwrap().len();
+            assert!(
+                final_len <= COMPACT_DIAGNOSTIC_BUDGET,
+                "final compacted doctor report must stay <= 15 KiB, got {final_len}"
+            );
+            assert_eq!(rep["presentation"]["truncated"], true);
+            assert_eq!(rep["effective_capabilities"]["answer"]["mode"], "active");
+            assert_eq!(rep["effective_capabilities"]["judge"]["mode"], "read_only");
+            assert_eq!(rep["effective_capabilities"]["mine"]["mode"], "off");
+            assert_eq!(rep["components"]["controller"]["state"], "ok");
+            assert_eq!(rep["components"]["api"]["state"], "ok");
+            assert_eq!(rep["components"]["database"]["state"], "ok");
+            assert_eq!(rep["components"]["answer"]["state"], "ok");
+            assert_eq!(rep["components"]["answer"]["mode"], "active");
+            assert_eq!(rep["components"]["judge"]["state"], "ok");
+            assert_eq!(rep["components"]["judge"]["mode"], "read_only");
+            assert_eq!(rep["components"]["mine"]["state"], "disabled");
+            assert_eq!(rep["components"]["mine"]["mode"], "off");
+        };
+
+        // Case 1: Boundary report + oversized `origin_policy` (would overflow 15 KiB when
+        // appending `"origin_policy"` to `presentation.omitted_sections` without budget trimming).
+        let mut with_policy = base.clone();
+        with_policy["origin_policy"] = json!({
+            "status": "enabled",
+            "configured": true,
+            "enabled": true,
+            "fallback_count": 1,
+            "file_revision": "b".repeat(64),
+            "effective_revision": "c".repeat(64),
+            "shipped_minepoa": true,
+            "note": "Fallback origins are active for reads and pre-dispatch failover; uncertain writes are never replayed across origins."
+        });
+        compact_report(&mut with_policy);
+        check_essentials(&with_policy);
+        assert!(
+            with_policy.get("origin_policy").is_none(),
+            "oversized origin_policy should be omitted at tight boundary"
+        );
+        assert!(
+            with_policy["presentation"]["omitted_sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "origin_policy"),
+            "omission marker should fit after trimming non-essential verbose fields: {}",
+            with_policy["presentation"]
+        );
+
+        // Case 2: Boundary report + both `origin_policy` and `origin_delivery`.
+        let mut both_input = base;
+        both_input["origin_policy"] = json!({
+            "status": "enabled",
+            "configured": true,
+            "enabled": true,
+            "fallback_count": 1,
+            "file_revision": "b".repeat(64),
+            "effective_revision": "c".repeat(64),
+            "shipped_minepoa": true,
+            "note": "Fallback origins are active for reads and pre-dispatch failover; uncertain writes are never replayed across origins."
+        });
+        both_input["origin_delivery"] = json!({
+            "enabled": true,
+            "policy_revision": "d".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 0,
+            "last_switch_at": 1_699_999_900,
+            "preference_until": null,
+            "last_switch_reason": "edge_unavailable",
+            "failover_count": 3,
+            "last_failover_at": 1_699_999_500,
+            "logical_requests_attempting_fallback": 14,
+            "usable_fallback_completions": 12,
+            "origins": [
+                {"index": 0, "role": "primary", "last_success_at": 1_699_999_990, "usable_completions": 50},
+                {"index": 1, "role": "fallback", "last_success_at": 1_699_999_600, "usable_completions": 12}
+            ]
+        });
+        compact_report(&mut both_input);
+        check_essentials(&both_input);
+
+        // Case 3: Direct boundary guard when no trimmable fields remain — helper must
+        // refuse to push the marker over the budget ceiling while still marking truncated=true.
+        let mut no_trim = json!({
+            "healthy": true,
+            "operational": {"status": "clear", "issues": []},
+            "presentation": {
+                "truncated": false,
+                "omitted_sections": [],
+                "scope": "allowlisted_summary_not_admission_evidence",
+                "resource_details_omitted": false
+            }
+        });
+        let strict_limit = json_serialized_len(&no_trim) + 4;
+        let pushed =
+            push_omitted_section_within_budget(&mut no_trim, "origin_delivery", strict_limit);
+        assert!(
+            !pushed,
+            "must roll back omission marker when nothing trimmable can reclaim budget"
+        );
+        assert!(json_serialized_len(&no_trim) <= strict_limit);
+        assert_eq!(no_trim["presentation"]["truncated"], true);
     }
 }

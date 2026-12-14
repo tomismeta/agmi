@@ -365,12 +365,31 @@ fn render(
     let mut answer_rows = 0;
     let mut pending = 0;
     let mut jury = 0;
+    let mut al_quality_rows = 0u64;
+    let mut al_select_tie_count = 0u64;
+    let mut al_invalid_slot_count = 0u64;
+    let mut al_lint_tags = std::collections::BTreeSet::<String>::new();
     if let Some(rows) = page["rows"].as_array_mut() {
         for row in rows {
             let tx = row["_tx"].as_str().map(str::to_owned);
             let candidate = row["_candidate"].as_str().map(str::to_owned);
             if row["kind"] == "answer" {
                 answer_rows += 1;
+            }
+            if let Some(qt) = row["answerloop"]
+                .get("quality_telemetry")
+                .filter(|v| v.is_object())
+            {
+                al_quality_rows = al_quality_rows.saturating_add(1);
+                al_select_tie_count = al_select_tie_count
+                    .saturating_add(qt["select_tie_count"].as_u64().unwrap_or(0));
+                al_invalid_slot_count = al_invalid_slot_count
+                    .saturating_add(qt["invalid_slot_count"].as_u64().unwrap_or(0));
+                if let Some(tags) = qt["lint_tags"].as_array() {
+                    for tag in tags.iter().filter_map(Value::as_str) {
+                        al_lint_tags.insert(tag.to_owned());
+                    }
+                }
             }
             if let Some(evidence) = settled.and_then(|v| v["rows"].as_array()) {
                 for source in evidence {
@@ -461,6 +480,13 @@ fn render(
             "page_truncated":page["truncated"],"settlement_source_coverage":settled.map(|v|&v["coverage"]).unwrap_or(&Value::Null)},
         "sources":sources,"account_close_reward":reward,"authority":"report_evidence_only","absence_means":"unknown",
         "settlement_source":if query.close_epoch.is_some(){"selected_close"}else{"not_selected"}});
+    if al_quality_rows > 0 {
+        output["summary"]["quality_telemetry"] = json!({
+            "select_tie_count": al_select_tie_count,
+            "invalid_slot_count": al_invalid_slot_count,
+            "lint_tags": al_lint_tags.into_iter().collect::<Vec<_>>(),
+        });
+    }
     if query.private
         && let Some(cache) = cache
     {

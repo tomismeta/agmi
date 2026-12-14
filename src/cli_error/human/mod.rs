@@ -343,17 +343,22 @@ mod tests {
         });
         let mut epoch_out = String::new();
         epoch::render_epoch(&mut epoch_out, &epoch_data, &Ui::fixed(10_000));
-        assert!(epoch_out.contains("headroom_est=+45s"), "{epoch_out}");
         assert!(
-            epoch_out.contains("local_select=3/3 (not jury)"),
+            epoch_out.contains("loop headroom at finish=+45s"),
             "{epoch_out}"
         );
         assert!(
-            epoch_out.contains("pitch=req(omp:qwen/qwen3-max)/obs(winner:qwen/qwen3-max-2026)"),
+            epoch_out.contains("local Select grade=3/3 (not jury score)"),
             "{epoch_out}"
         );
         assert!(
-            epoch_out.contains("select=req(hermes:glm-5)/obs(glm-5)"),
+            epoch_out.contains(
+                "pitch: requested omp:qwen/qwen3-max -> served winner:qwen/qwen3-max-2026 (observed: unverified by openrouter)"
+            ),
+            "{epoch_out}"
+        );
+        assert!(
+            epoch_out.contains("select: requested hermes:glm-5 -> served glm-5"),
             "{epoch_out}"
         );
         assert!(
@@ -384,5 +389,801 @@ mod tests {
         let mut ops_out = String::new();
         epoch::render_operations_list(&mut ops_out, &ops_data, &Ui::fixed(10_000));
         assert!(ops_out.contains("lint=[triplet]"), "{ops_out}");
+    }
+
+    #[test]
+    fn wave_b_human_renderers_cover_triage_reads_answerloop_origin_epoch_logs_health_and_simulate()
+    {
+        let ui = Ui::fixed(1_700_000_000);
+
+        // 1. B1 + U1 + U11: recover triage retired 14d 404 vs mixed bound jobs + retry lineage + policy note.
+        let triage_all_retired = json!({
+            "total_unresolved": 2,
+            "actionable_count": 1,
+            "retained_count": 1,
+            "active_background_bound_count": 0,
+            "retired_bound_count": 2,
+            "linked_answer_retry_enabled": true,
+            "latest_observed_epoch": 210,
+            "filters": {},
+            "buckets": {
+                "current_bound": {
+                    "count": 1,
+                    "past_epoch_count": 1,
+                    "active_bound_count": 0,
+                    "missing_job_retired_count": 1,
+                    "automatic_eligible": false,
+                    "by_lane": {"answer": 1},
+                    "oldest_age_seconds": 1_300_000,
+                    "sample_operation_ids": [2607],
+                    "sample_items": [{
+                        "operation_id": 2607,
+                        "epoch": 200,
+                        "epoch_relation": "past",
+                        "last_http_status": 404,
+                        "polling_retired": true,
+                        "polling_status": "retired",
+                        "linked_retry_ids": [2622],
+                        "linked_retry_state": "confirmed"
+                    }],
+                    "recovery_path": "Bound to a remote job_id/txid; controller polls automatically."
+                },
+                "historical_bound": {
+                    "count": 1,
+                    "active_bound_count": 0,
+                    "missing_job_retired_count": 1,
+                    "automatic_eligible": false,
+                    "by_lane": {"judge": 1},
+                    "oldest_age_seconds": 1_400_000,
+                    "sample_operation_ids": [919],
+                    "sample_items": [{
+                        "operation_id": 919,
+                        "last_http_status": 404,
+                        "polling_retired": true,
+                        "polling_status": "retired",
+                        "retry_of": 910
+                    }]
+                }
+            }
+        });
+        let triage_out = render_human("recovery_triage", &triage_all_retired, &ui);
+        assert!(
+            triage_out.contains(
+                "polling retired: 14d 404; 0 automatic polls; on-demand resolve available"
+            ),
+            "{triage_out}"
+        );
+        assert!(
+            !triage_out.contains("controller polls automatically"),
+            "retired bound jobs must never claim automatic controller polling:\n{triage_out}"
+        );
+        assert!(
+            triage_out.contains("active_background=0 · retired_404=2"),
+            "{triage_out}"
+        );
+        assert!(
+            triage_out.contains("linked_retries=[#2622] (confirmed)"),
+            "{triage_out}"
+        );
+        assert!(triage_out.contains("retry_of=#910"), "{triage_out}");
+        assert!(
+            triage_out.contains("retry_uncertain_answers"),
+            "{triage_out}"
+        );
+
+        let triage_mixed = json!({
+            "total_unresolved": 3,
+            "latest_observed_epoch": 210,
+            "buckets": {
+                "historical_bound": {
+                    "count": 3,
+                    "active_bound_count": 1,
+                    "missing_job_retired_count": 2,
+                    "by_lane": {"judge": 3},
+                    "oldest_age_seconds": 86_400,
+                    "sample_operation_ids": [1, 2, 3]
+                }
+            }
+        });
+        let triage_mixed_out = render_human("recovery_triage", &triage_mixed, &ui);
+        assert!(
+            triage_mixed_out.contains("1 actively polled, 2 retired (14d 404)"),
+            "{triage_mixed_out}"
+        );
+
+        // 2. B3 + B4 + B5 + C1/C2 + U3 + U5 + U7 + U8: status, health, health_summary, doctor.
+        let status_payload = json!({
+            "initialized": true,
+            "paused": false,
+            "sampled_at": 1_700_000_000,
+            "checked_at": 1_700_000_000,
+            "healthy": true,
+            "attention_required": true,
+            "current_epoch": {"epoch": 210, "answered": true},
+            "operational": {"status": "clear", "issues": []},
+            "components": {
+                "controller": {"state": "ok", "reasons": []},
+                "answer": {"state": "ok", "mode": "active", "reasons": []},
+                "judge": {"state": "ok", "mode": "active", "reasons": []},
+                "mine": {"state": "disabled", "mode": "off", "reasons": []}
+            },
+            "origin_delivery": {
+                "enabled": true,
+                "configured_origins": 2,
+                "preferred_index": 0,
+                "last_switch_at": 1_699_999_900,
+                "last_failover_at": 1_699_999_500,
+                "last_switch_reason": "edge_unavailable",
+                "failover_count": 2,
+                "logical_requests_attempting_fallback": 14,
+                "usable_fallback_completions": 12,
+                "origins": [
+                    {"index": 0, "role": "primary", "last_success_at": 1_699_999_990, "last_failure_at": 1_699_999_500, "last_failure_reason": "edge_unavailable", "last_endpoint_class": "read", "usable_completions": 40},
+                    {"index": 1, "role": "fallback", "last_success_at": 1_699_999_600, "last_endpoint_class": "effect", "usable_completions": 12}
+                ]
+            },
+            "intervention": {
+                "status": "none_required",
+                "controller": {"ready": true, "status": "none_required", "reason": "controller_recent", "owner": "managed", "run_mode": "continuous", "state": "running"}
+            },
+            "participation": {
+                "unresolved_count": 1,
+                "risk_admissions": 2,
+                "linked_answer_retry_enabled": true,
+                "lanes": {
+                    "answer": {"retained_uncertainty_nonblocking": true, "linked_answer_retry_enabled": true}
+                }
+            },
+            "work": {
+                "answer": {
+                    "progress": "idle",
+                    "admission": {"state": "open"},
+                    "intervention": {
+                        "status": "automatic_recovery",
+                        "reason": "read_backoff",
+                        "next_observation": {
+                            "owner": "answer",
+                            "purpose": "job",
+                            "operation_id": 2607,
+                            "not_before": 1_700_000_120,
+                            "floor_kind": "local_backoff"
+                        },
+                        "local_retry_at": 1_700_000_120,
+                        "server_floor_at": 1_700_000_240
+                    },
+                    "answerloop": {
+                        "operation_id": 2607,
+                        "operation_state": "unknown",
+                        "epoch": 210,
+                        "status": "completed_winner",
+                        "stop_reason": "plan_completed",
+                        "executed_slots": 4,
+                        "planned_slots": 5,
+                        "terminal_slot_stage": "sharpen",
+                        "terminal_slot_outcome": "invalid",
+                        "winner_retained": true,
+                        "has_incumbent": true,
+                        "linked_retry_operation_id": 2622,
+                        "linked_retry_state": "confirmed",
+                        "linked_retry_payload_reused": true
+                    }
+                },
+                "judge": {
+                    "progress": "working",
+                    "admission": {"state": "open"},
+                    "queue_oldest_pending_at": 1_699_999_400,
+                    "last_progress_at": 1_699_999_940,
+                    "intervention": {"status": "none_required"}
+                },
+                "mine": {
+                    "progress": "disabled",
+                    "admission": {"state": "closed"},
+                    "intervention": {"status": "none_required"}
+                }
+            },
+            "risk": {"unresolved_effects": 1, "unresolved_model_attempts": 0, "background_remote_work": 1, "retained_uncertainty_nonblocking_lanes": ["answer"]},
+            "warnings": ["acknowledged_historical_uncertainty", "acknowledged_historical_uncertainty"]
+        });
+        let status_out = render_human("status", &status_payload, &ui);
+        assert!(
+            status_out.contains("sampled 2023-11-14 22:13:20 UTC"),
+            "{status_out}"
+        );
+        assert!(
+            status_out.contains("Network: primary (#0) preferred · edge unavailable · failovers=2 · fallback_success=12/14 (85.7%)"),
+            "{status_out}"
+        );
+        assert!(status_out.contains("last_failover"), "{status_out}");
+        assert!(status_out.contains("last_switch"), "{status_out}");
+        assert!(
+            status_out.contains("origins: #0 primary") && status_out.contains("#1 fallback"),
+            "{status_out}"
+        );
+        assert!(
+            status_out.contains("AnswerLoop: op #2607 (unknown) · epoch 210 · completed_winner · 4/5 executed; last: sharpen invalid; winner retained · stop=plan_completed · linked retry #2622 (confirmed) [payload reused]"),
+            "{status_out}"
+        );
+        assert!(
+            status_out.contains("oldest_pending=10m ago; last_progress=1m ago"),
+            "{status_out}"
+        );
+        assert!(
+            status_out.contains("same-operation replay remains fenced; configured linked Answer retries (`retry_uncertain_answers`) remain policy-authorized with accepted duplicate-submission risk."),
+            "{status_out}"
+        );
+        assert!(
+            !status_out.contains("same-work replay remains fenced"),
+            "{status_out}"
+        );
+        // U7: duplicate identical local backoff timestamp is omitted while distinct server restriction stays.
+        let answer_row = status_out
+            .lines()
+            .find(|l| l.starts_with("- answer:"))
+            .unwrap();
+        assert!(
+            answer_row.contains("server restriction=in 4m"),
+            "{answer_row}"
+        );
+        assert!(
+            !answer_row.contains("local backoff=in 2m"),
+            "identical local backoff timestamp must not duplicate next_observation: {answer_row}"
+        );
+
+        // C2 zero-attempt fallback success rate must say unavailable (0 attempts), never 0% or 100%.
+        let zero_attempt_delivery = json!({
+            "reads": [],
+            "origin_delivery": {
+                "enabled": true,
+                "configured_origins": 2,
+                "preferred_index": 1,
+                "failover_count": 1,
+                "logical_requests_attempting_fallback": 0,
+                "usable_fallback_completions": 0
+            }
+        });
+        let zero_attempt_out = render_human("reads", &zero_attempt_delivery, &ui);
+        assert!(
+            zero_attempt_out.contains("fallback_success=unavailable (0 attempts)")
+                && !zero_attempt_out.contains("0.0%")
+                && !zero_attempt_out.contains("100.0%"),
+            "{zero_attempt_out}"
+        );
+
+        // U7 health deduplication: warnings already in Retained risk notes are not repeated.
+        let health_dedup = render_human("health", &status_payload, &ui);
+        assert!(
+            !health_dedup.contains("Risk: unresolved effects=1"),
+            "health must not duplicate Retained risk counts:\n{health_dedup}"
+        );
+        assert!(
+            !health_dedup.contains("Warnings: acknowledged_historical_uncertainty"),
+            "health must not repeat risk tags already shown in Retained risk notes:\n{health_dedup}"
+        );
+
+        // U5: automatic linked Answer retry cooldown never shouts "operator action required".
+        let retry_wait_summary = json!({
+            "healthy": false,
+            "sampled_at": 1_700_000_000,
+            "checked_at": 1_700_000_000,
+            "current_epoch": {"epoch": 210, "answered": false},
+            "controller": {"state": "running", "component_state": "ok", "reload_blocked": false},
+            "participation": {
+                "status": "degraded",
+                "hosted_identity": "verified",
+                "lanes": {
+                    "answer": {
+                        "mode": "active",
+                        "state": "blocked",
+                        "progress": "waiting",
+                        "intervention": "automatic_recovery",
+                        "reason": "uncertain_answer_retry_delay",
+                        "next_at": 1_700_000_600
+                    },
+                    "judge": {"mode": "active", "state": "ok", "progress": "idle", "intervention": "none_required"},
+                    "mine": {"mode": "off", "state": "disabled", "progress": "idle", "intervention": "none_required"}
+                }
+            },
+            "historical_reconciliation": {
+                "status": "retained",
+                "unresolved_effects": 1,
+                "unresolved_model_attempts": 0,
+                "background_remote_work": 0,
+                "uncertainty_summary": {"awaiting_checkpoint_finality": 1, "total_tracked": 2}
+            },
+            "issues": ["uncertain_answer_retry_delay", "admission_blocked"],
+            "warnings": ["pending_outcome_uncertain"]
+        });
+        let retry_wait_out = render_human("health_summary", &retry_wait_summary, &ui);
+        assert!(
+            retry_wait_out.contains("Automatic policy retry wait · next in 10m")
+                && retry_wait_out.contains("no operator action")
+                && !retry_wait_out.contains("operator action required"),
+            "{retry_wait_out}"
+        );
+        assert!(
+            retry_wait_out.contains("Lifecycle:") && retry_wait_out.contains("awaiting checkpoint"),
+            "{retry_wait_out}"
+        );
+
+        let retry_wait_health = json!({
+            "healthy": false,
+            "sampled_at": 1_700_000_000,
+            "checked_at": 1_700_000_000,
+            "operational": {"status": "blocked", "issues": ["uncertain_answer_retry_delay"]},
+            "components": {"controller": {"state": "ok"}, "answer": {"state": "blocked", "mode": "active", "reasons": ["uncertain_answer_retry_delay"]}},
+            "intervention": {"status": "automatic_recovery", "reason": "uncertain_answer_retry_delay", "controller": {"ready": true, "status": "none_required"}},
+            "work": {"answer": {"progress": "waiting", "admission": {"state": "waiting"}, "intervention": {"status": "automatic_recovery", "reason": "uncertain_answer_retry_delay", "next_at": 1_700_000_600}}},
+            "risk": {"unresolved_effects": 1, "unresolved_model_attempts": 0, "background_remote_work": 0},
+            "issues": ["uncertain_answer_retry_delay"],
+            "warnings": []
+        });
+        let retry_wait_health_out = render_human("health", &retry_wait_health, &ui);
+        assert!(
+            retry_wait_health_out.contains("Health: waiting on automatic policy retry")
+                && !retry_wait_health_out.contains("attention required"),
+            "{retry_wait_health_out}"
+        );
+
+        // 3. B6 + B7 + U6 + U8: reads in_flight, floor_source, separate latest transient failure vs 14d 404 retirement.
+        let reads_payload = json!({
+            "sampled_at": 1_700_000_000,
+            "reads_truncated": false,
+            "reads": [
+                {
+                    "owner": "answer",
+                    "purpose": "discovery",
+                    "state": "in_flight",
+                    "in_flight": true,
+                    "started_at": 1_699_999_985,
+                    "next_at": 1_699_999_900
+                },
+                {
+                    "owner": "judge",
+                    "purpose": "receipt",
+                    "operation_id": 700,
+                    "state": "idle",
+                    "status": 200,
+                    "next_at": 1_699_999_900,
+                    "effective_next_at": 1_700_000_300,
+                    "effective_due_in_seconds": 300,
+                    "floor_source": "reconciliation_service"
+                },
+                {
+                    "owner": "answer",
+                    "purpose": "job",
+                    "operation_id": 919,
+                    "state": "idle",
+                    "status": 503,
+                    "failures": 42,
+                    "failure_category": "server_error",
+                    "cadence_reason": "missing_job_retired",
+                    "retirement_basis": "14d_404_streak",
+                    "consecutive_404": 2,
+                    "binding_age_seconds": 1_296_000
+                }
+            ]
+        });
+        let reads_out = render_human("reads", &reads_payload, &ui);
+        assert!(
+            reads_out.contains("Recorded reads: 3 · sampled 2023-11-14 22:13:20 UTC"),
+            "{reads_out}"
+        );
+        let inflight_line = reads_out
+            .lines()
+            .find(|l| l.contains("answer/discovery"))
+            .unwrap();
+        assert!(
+            inflight_line.contains("in flight (started 15s ago)")
+                && !inflight_line.contains("due now"),
+            "{inflight_line}"
+        );
+        let floor_line = reads_out.lines().find(|l| l.contains("op #700")).unwrap();
+        assert!(
+            floor_line.contains("next in 5m") && floor_line.contains("(reconciliation service)"),
+            "{floor_line}"
+        );
+        let retired_line = reads_out.lines().find(|l| l.contains("op #919")).unwrap();
+        assert!(
+            retired_line.contains("latest failure: HTTP 503 server_error")
+                && retired_line.contains("polling retired (14d 404)")
+                && retired_line.contains("retired: 14d 404 streak (404_streak=2, binding_age=15d)"),
+            "{retired_line}"
+        );
+
+        // 4. B9 + U1 + U4 + C3 + C5-lite + U9 on epoch & recover inspect.
+        let epoch_payload = json!({
+            "work_epoch": 210,
+            "close_epoch": null,
+            "summary": {
+                "graded": 0, "passed": 0, "failed": 0, "expired": 0,
+                "pending_as_of_close": 0, "unknown_answer_outcomes": 1,
+                "quality_telemetry": {
+                    "select_tie_count": 2,
+                    "invalid_slot_count": 1,
+                    "lint_tags": ["one_word_sentence_triplet"]
+                }
+            },
+            "account_close_reward": {"status": "unknown"},
+            "rows": [
+                {
+                    "operation_id": 2607,
+                    "kind": "answer",
+                    "work_epoch": 210,
+                    "local_effect": "unknown",
+                    "mode": "answerloop",
+                    "linked_retries": [{"operation_id": 2622, "state": "confirmed", "payload_reused": true}],
+                    "capture_to_dispatch_seconds": 3,
+                    "dispatch_to_queue_seconds": 2,
+                    "active_restriction_reason": "uncertain_answer_retry_delay",
+                    "active_restriction_not_before": 1_700_000_600,
+                    "settlement": {"status": "unknown"},
+                    "mining": {},
+                    "answerloop": {
+                        "status": "completed_winner",
+                        "stop_reason": "plan_completed",
+                        "slots_executed": 4,
+                        "max_calls_per_run": 5,
+                        "stages": {"pitch": 2, "sharpen": 1, "select": 1},
+                        "loop_headroom_at_finish_seconds": 75,
+                        "winner_local_select_grade": 3,
+                        "quality_telemetry": {
+                            "select_tie_count": 2,
+                            "invalid_slot_count": 1,
+                            "lint_tags": ["one_word_sentence_triplet"]
+                        }
+                    }
+                },
+                {
+                    "operation_id": 2622,
+                    "kind": "answer",
+                    "work_epoch": 210,
+                    "local_effect": "confirmed",
+                    "mode": "answerloop_reused",
+                    "payload_reused": true,
+                    "reused_from_operation_id": 2607,
+                    "retry_of": 2607,
+                    "capture_to_dispatch_seconds": 1,
+                    "dispatch_to_confirm_seconds": 18,
+                    "settlement": {"status": "unknown"},
+                    "mining": {}
+                }
+            ]
+        });
+        let epoch_out = render_human("epoch", &epoch_payload, &ui);
+        assert!(
+            epoch_out.contains(
+                "Quality telemetry (local): ties=2, invalid_slots=1, lint=one_word_sentence_triplet"
+            ),
+            "{epoch_out}"
+        );
+        assert!(
+            epoch_out.contains("mode=answerloop (reused from #2607) · retry_of=#2607"),
+            "{epoch_out}"
+        );
+        assert!(
+            epoch_out.contains("linked retries: #2622 (confirmed, reused)"),
+            "{epoch_out}"
+        );
+        assert!(
+            epoch_out.contains("loop headroom at finish=+1m 15s")
+                && epoch_out.contains("local Select grade=3/3 (not jury score)")
+                && epoch_out
+                    .contains("quality: ties=2, invalid_slots=1, lint=one_word_sentence_triplet")
+                && epoch_out.contains("timing: capture->dispatch 3s · dispatch->queue 2s")
+                && epoch_out.contains("wait: uncertain_answer_retry_delay (not before in 10m"),
+            "{epoch_out}"
+        );
+
+        let inspect_payload = json!({
+            "operation_id": 2607,
+            "kind": "answer",
+            "state": "unknown",
+            "linked_retries": [{"operation_id": 2622, "state": "confirmed", "payload_reused": true}],
+            "capture_to_dispatch_seconds": 4,
+            "dispatch_to_queue_seconds": 2,
+            "dispatch_to_confirm_seconds": 25,
+            "active_restriction_reason": "uncertain_answer_retry_delay",
+            "active_restriction_not_before": 1_700_000_600,
+            "risk_admissions": [{"id": 1}]
+        });
+        let inspect_out = render_human("recovery_inspect", &inspect_payload, &ui);
+        assert!(
+            inspect_out.contains("Retries:   linked_retries=[#2622 (confirmed, reused)]")
+                && inspect_out.contains(
+                    "Timings:   capture->dispatch 4s · dispatch->queue 2s · dispatch->confirm 25s"
+                )
+                && inspect_out
+                    .contains("Wait:      uncertain_answer_retry_delay (not before in 10m")
+                && inspect_out.contains("Risk admissions: 1 (retained history)"),
+            "{inspect_out}"
+        );
+
+        // 5. U2 + U1: logs human rendering with retry lineage, failure class, HTTP status, retry decision, bound_job_poll_outcome_unknown.
+        let logs_payload = json!([
+            {
+                "at": 1_700_000_000,
+                "event": "bound_job_poll_outcome_unknown",
+                "kind": "answer",
+                "operation_id": 2622,
+                "retry_of": 2607,
+                "payload_reused": true,
+                "stage": "bound_poll",
+                "failure_class": "http_5xx",
+                "http_status": 503,
+                "retry_decision": "fenced_unknown",
+                "retry_reason": "bound_job_poll_uncertain"
+            }
+        ]);
+        let logs_out = render_human("logs", &logs_payload, &ui);
+        assert!(
+            logs_out.contains("bound_job_poll_outcome_unknown (bound job poll uncertain)")
+                && logs_out.contains("retry_of=#2607 (reused)")
+                && logs_out.contains("stage=bound_poll")
+                && logs_out.contains("HTTP 503 (http_5xx)")
+                && logs_out.contains("retry=fenced_unknown (bound_job_poll_uncertain)"),
+            "{logs_out}"
+        );
+
+        // 6. C5-lite: simulate single & batch quality_telemetry rendering.
+        let sim_single = json!({
+            "confirmed": true,
+            "operation_id": 2607,
+            "start_from": "fresh",
+            "stop_reason": "plan_completed",
+            "calls_used": 4,
+            "winner_slot_id": 2,
+            "quality_telemetry": {
+                "select_tie_count": 1,
+                "invalid_slot_count": 2,
+                "lint_tags": ["high_history_overlap"]
+            }
+        });
+        let sim_single_out = render_human("simulate_answer", &sim_single, &ui);
+        assert!(
+            sim_single_out
+                .contains("Quality:    ties=1, invalid_slots=2, lint=high_history_overlap"),
+            "{sim_single_out}"
+        );
+
+        let sim_batch = json!({
+            "batch": true,
+            "confirmed": true,
+            "start_from": "fresh",
+            "epoch_range": {"start": 209, "end": 210},
+            "epochs_simulated": 1,
+            "wins": 1, "losses": 0, "ties": 0, "undecided": 0, "errors": 0,
+            "total_calls": 4,
+            "total_duration_seconds": 30,
+            "quality_telemetry": {
+                "select_tie_count": 1,
+                "invalid_slot_count": 1,
+                "lint_tags": []
+            },
+            "runs": [{
+                "epoch": 210,
+                "operation_id": 2607,
+                "verdict": "win",
+                "calls_used": 4,
+                "duration_seconds": 30,
+                "stop_reason": "plan_completed",
+                "quality_telemetry": {
+                    "select_tie_count": 1,
+                    "invalid_slot_count": 1,
+                    "lint_tags": []
+                }
+            }]
+        });
+        let sim_batch_out = render_human("simulate_answer", &sim_batch, &ui);
+        assert!(
+            sim_batch_out.contains("Quality:    ties=1, invalid_slots=1, lint=none")
+                && sim_batch_out.contains("quality(ties=1, invalid_slots=1, lint=none)"),
+            "{sim_batch_out}"
+        );
+
+        // 7. U10: doctor origin_policy guidance with revision mismatch & opt-in trade-offs (zero URLs).
+        let doctor_policy = json!({
+            "repair_requested": false,
+            "repair_outcome": "not_requested",
+            "origin_policy": {
+                "status": "enabled",
+                "enabled": true,
+                "fallback_count": 1,
+                "effective_revision": "abcdef1234567890",
+                "runtime_policy_revision": "1234567890abcdef",
+                "runtime_matches_configured": false
+            },
+            "intervention": {"unattended": true, "status": "none_required", "controller": {"ready": true}},
+            "components": {"controller": {"state": "ok"}},
+            "work": {},
+            "repairs": {"counts": {"eligible": 0, "ineligible": 0, "applied": 0, "skipped": 0}, "failure": null}
+        });
+        let doctor_out = render_human("doctor", &doctor_policy, &ui);
+        assert!(
+            doctor_out.contains("Origin fallback: enabled · 1 alternate origin (reads/pre-dispatch failover only; uncertain writes never replayed across origins)")
+                && doctor_out.contains("disk abcdef12 != running 12345678"),
+            "{doctor_out}"
+        );
+    }
+
+    #[test]
+    fn linked_answer_retry_mode_renders_automatic_manual_and_disabled_across_status_and_triage() {
+        let ui = Ui::fixed(1_700_000_000);
+        let status_for_mode = |mode: &str, enabled: bool| {
+            json!({
+                "initialized": true,
+                "paused": false,
+                "sampled_at": 1_700_000_000,
+                "checked_at": 1_700_000_000,
+                "healthy": true,
+                "attention_required": false,
+                "operational": {"status": "clear", "issues": []},
+                "components": {
+                    "controller": {"state": "ok", "reasons": []},
+                    "answer": {"state": "ok", "mode": "active", "reasons": []}
+                },
+                "intervention": {
+                    "status": "none_required",
+                    "controller": {"ready": true, "status": "none_required", "reason": "controller_recent"}
+                },
+                "participation": {
+                    "unresolved_count": 1,
+                    "risk_admissions": 0,
+                    "linked_answer_retry_enabled": enabled,
+                    "linked_answer_retry_mode": mode,
+                    "lanes": {
+                        "answer": {
+                            "retained_uncertainty_nonblocking": true,
+                            "linked_answer_retry_enabled": enabled,
+                            "linked_answer_retry_mode": mode
+                        }
+                    }
+                },
+                "work": {
+                    "answer": {"progress": "idle", "admission": {"state": "open"}, "intervention": {"status": "none_required"}}
+                },
+                "risk": {"unresolved_effects": 1, "unresolved_model_attempts": 0, "retained_uncertainty_nonblocking_lanes": ["answer"]}
+            })
+        };
+        let triage_for_mode = |mode: &str, enabled: bool| {
+            json!({
+                "total_unresolved": 1,
+                "actionable_count": 1,
+                "retained_count": 0,
+                "linked_answer_retry_enabled": enabled,
+                "linked_answer_retry_mode": mode,
+                "latest_observed_epoch": 210,
+                "filters": {},
+                "buckets": {
+                    "current_unbound": {
+                        "count": 1,
+                        "by_lane": {"answer": 1},
+                        "oldest_age_seconds": 60,
+                        "sample_operation_ids": [42]
+                    }
+                }
+            })
+        };
+
+        let auto_status = render_human("status", &status_for_mode("automatic", true), &ui);
+        let auto_triage = render_human("recovery_triage", &triage_for_mode("automatic", true), &ui);
+        for out in [&auto_status, &auto_triage] {
+            assert!(
+                out.contains(
+                    "same-operation replay remains fenced; configured linked Answer retries (`retry_uncertain_answers`) remain policy-authorized with accepted duplicate-submission risk."
+                ),
+                "{out}"
+            );
+        }
+
+        let manual_status = render_human(
+            "status",
+            &status_for_mode("manual_grant_required", true),
+            &ui,
+        );
+        let manual_triage = render_human(
+            "recovery_triage",
+            &triage_for_mode("manual_grant_required", true),
+            &ui,
+        );
+        for out in [&manual_status, &manual_triage] {
+            assert!(
+                out.contains(
+                    "same-operation replay remains fenced; configured linked Answer retries require an explicit manual authorization grant."
+                ) && !out.contains("remain policy-authorized"),
+                "{out}"
+            );
+        }
+
+        let disabled_status = render_human("status", &status_for_mode("disabled", false), &ui);
+        let disabled_triage =
+            render_human("recovery_triage", &triage_for_mode("disabled", false), &ui);
+        for out in [&disabled_status, &disabled_triage] {
+            assert!(
+                out.contains(
+                    "same-operation replay remains fenced; linked Answer retries are disabled under current Answer policy."
+                ) && !out.contains("remain policy-authorized")
+                    && !out.contains("manual authorization grant"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_origin_policy_human_guidance_uses_actual_revision_for_existing_zero_fallback_companion()
+     {
+        let ui = Ui::fixed(1_700_000_000);
+        let base_doctor = |policy: Value| {
+            json!({
+                "repair_requested": false,
+                "repair_outcome": "not_requested",
+                "origin_policy": policy,
+                "intervention": {"unattended": true, "status": "none_required", "controller": {"ready": true}},
+                "components": {"controller": {"state": "ok"}},
+                "work": {},
+                "repairs": {"counts": {"eligible": 0, "ineligible": 0, "applied": 0, "skipped": 0}, "failure": null}
+            })
+        };
+
+        // Missing companion on shipped MinePOA uses `--expected-origins-revision missing`.
+        let missing_out = render_human(
+            "doctor",
+            &base_doctor(json!({
+                "status": "disabled",
+                "configured": false,
+                "enabled": false,
+                "file_revision": "missing",
+                "shipped_minepoa": true
+            })),
+            &ui,
+        );
+        assert!(
+            missing_out.contains("inspect with `agmi config check`")
+                && missing_out.contains("--expected-origins-revision missing"),
+            "{missing_out}"
+        );
+
+        // Existing zero-fallback companion uses its actual file_revision (never `missing`).
+        let rev = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let existing_out = render_human(
+            "doctor",
+            &base_doctor(json!({
+                "status": "disabled",
+                "configured": true,
+                "enabled": false,
+                "fallback_count": 0,
+                "file_revision": rev,
+                "shipped_minepoa": true
+            })),
+            &ui,
+        );
+        assert!(
+            existing_out.contains("inspect with `agmi config check`")
+                && existing_out.contains(&format!("--expected-origins-revision {rev}"))
+                && !existing_out.contains("--expected-origins-revision missing"),
+            "{existing_out}"
+        );
+
+        // Multi-origin trust without companion describes `agmi config check` as read-only inspection
+        // and points to `agmi config apply ... --expected-origins-revision missing`.
+        let drift_out = render_human(
+            "doctor",
+            &base_doctor(json!({
+                "status": "warning",
+                "configured": false,
+                "enabled": false,
+                "file_revision": "missing",
+                "multi_origin_trust_without_companion": true,
+                "shipped_minepoa": true
+            })),
+            &ui,
+        );
+        assert!(
+            drift_out.contains("inspect with `agmi config check`")
+                && drift_out.contains(
+                    "agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision missing"
+                )
+                && !drift_out.contains("to restore"),
+            "{drift_out}"
+        );
     }
 }

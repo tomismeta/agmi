@@ -543,16 +543,51 @@ impl Store {
         } else {
             None
         };
+        let linked_retries = if self.has_table("operation_links")? {
+            inspection::linked_retries_for_operation(&self.db, id)?
+        } else {
+            Vec::new()
+        };
+        let has_timing = self.has_table("operation_timing")?;
+        let has_events = self.has_table("events")?;
+        let has_restrictions = self.has_table("request_restrictions")?;
+        let timing_diag = inspection::load_operation_timing_diagnostics(
+            &self.db, has_timing, has_events, id, &op.state, window.1,
+        )?;
+        let id_keys = inspection::diagnostic_identity_keys(self);
+        let active_restriction = inspection::load_active_operation_restriction(
+            &self.db,
+            inspection::ActiveRestrictionQuery {
+                has_timing,
+                has_restrictions,
+                identity: id_keys.as_ref(),
+                operation_id: id,
+                kind: op.kind.as_str(),
+                state: &op.state,
+                next_at: op.next_at,
+                job_id: op.job_id.as_deref(),
+                txid: op.txid.as_deref(),
+                at: now(),
+            },
+        )?;
         let mut out = json!({"private":true,"operation_id":id,"kind":op.kind,"state":op.state,
             "identity":{"chain":identity["chain"],"address":identity["address"],"origin":identity["base_url"]},
             "input_digest":digest(serde_json::to_vec(&op.request)?),
             "work_key":op.key,"request":op.request,"result":op.result,"payload":op.payload,
             "payload_digest":op.payload.as_ref().map(serde_json::to_vec).transpose()?.map(digest),
             "job_id":op.job_id,"txid":op.txid,"attempt_started_at":window.0,"last_transition_at":window.1,
+            "capture_to_dispatch_seconds":timing_diag.capture_to_dispatch_seconds,
+            "dispatch_to_queue_seconds":timing_diag.dispatch_to_queue_seconds,
+            "dispatch_to_confirm_seconds":timing_diag.dispatch_to_confirm_seconds,
             "untrusted_identifier_candidates":candidates,
             "risk_admissions":admissions,"retry_of":linkage.map(|l| l.0),
             "payload_reused":linkage.map(|l| l.1).unwrap_or(false),
+            "linked_retries":linked_retries,
             "details":policy,"binding_requirement":"persisted request identifier and authoritative terminal response; similarity is insufficient"});
+        if let Some((reason, not_before)) = active_restriction {
+            out["active_restriction_reason"] = json!(reason);
+            out["active_restriction_not_before"] = json!(not_before);
+        }
         if let Some(answerloop) = self.answerloop_inspection(id)? {
             out["answerloop"] = answerloop;
         }
@@ -2029,6 +2064,8 @@ impl Store {
             epoch: Option<u64>,
             acknowledged: bool,
             settlement_window_closed: bool,
+            polling_retired: bool,
+            polling_status: Option<&'static str>,
             evidence_observed_at: Option<i64>,
             evidence_raw: Option<String>,
             model_attempt_raw: Option<String>,
@@ -2085,6 +2122,7 @@ impl Store {
                 &self,
                 db: &Connection,
                 has_read_state: bool,
+                has_links: bool,
                 at: i64,
                 reconcilable: bool,
                 recovery_path: &'static str,
@@ -2150,6 +2188,38 @@ impl Store {
                         item["automatic_eligible"] = json!(false);
                         item["next_eligible_at"] = Value::Null;
                     }
+                    if let Some(polling_status) = seed.polling_status {
+                        item["polling_retired"] = json!(seed.polling_retired);
+                        item["polling_status"] = json!(polling_status);
+                        if seed.polling_retired {
+                            item["automatic_eligible"] = json!(false);
+                            item["next_eligible_at"] = Value::Null;
+                        }
+                    }
+                    if has_links {
+                        let retry_of: Option<i64> = db
+                            .prepare_cached(
+                                "SELECT retry_of FROM operation_links WHERE operation_id = ?1",
+                            )?
+                            .query_row([seed.id], |r| r.get(0))
+                            .optional()?;
+                        if let Some(parent_id) = retry_of {
+                            item["retry_of"] = json!(parent_id);
+                        }
+                        let linked = inspection::linked_retries_for_operation(db, seed.id)?;
+                        if !linked.is_empty() {
+                            let ids: Vec<i64> = linked
+                                .iter()
+                                .filter_map(|v| v["operation_id"].as_i64())
+                                .collect();
+                            let latest_state = linked
+                                .last()
+                                .and_then(|v| v["state"].as_str())
+                                .map(str::to_owned);
+                            item["linked_retry_ids"] = json!(ids);
+                            item["linked_retry_state"] = json!(latest_state);
+                        }
+                    }
                     sample_items.push(item);
                 }
                 Ok(json!({
@@ -2168,6 +2238,7 @@ impl Store {
         }
 
         let mut current_bound = Bucket::with_latest_epoch(latest_epoch);
+        let mut current_bound_retired_404 = 0u64;
         let mut current_unbound = Bucket::with_latest_epoch(latest_epoch);
         let mut current_model_unknown = Bucket::with_latest_epoch(latest_epoch);
         let mut superseded_model_unknown = Bucket::with_latest_epoch(latest_epoch);
@@ -2341,6 +2412,67 @@ impl Store {
                         row.epoch,
                         row.updated_at,
                     );
+                let mut polling_retired = false;
+                if bound
+                    && matches!(row.state_raw.as_str(), "queued" | "unknown")
+                    && has_job
+                    && !has_tx
+                    && let Some(kind) = lane_parsed
+                    && let (Some(eff), Some(revs)) = (effective_config.as_ref(), lane_revisions)
+                {
+                    let idx = inspection::lane_index(kind);
+                    if decay_contexts[idx].is_none() {
+                        decay_contexts[idx] = Some(self.lane_decay_context(
+                            eff,
+                            kind,
+                            at,
+                            revs[kind.as_str()].as_str(),
+                            &mut finite_totals,
+                            &mut strict_blocked,
+                        )?);
+                    }
+                    let fact = inspection::PageFact {
+                        id,
+                        kind,
+                        key: row.work_key,
+                        state: row.state_raw.clone(),
+                        job_id: row.job_id,
+                        txid: row.txid,
+                        next_at: row.next_at,
+                        binding_revision: row.binding_revision,
+                        epoch: row.decay_epoch,
+                        settlement_epoch: row.epoch,
+                        created_at: row.created_at,
+                        updated_at: row.updated_at,
+                        provenance: inspection::parse_reconciliation_provenance(
+                            row.raw_provenance.as_deref(),
+                            row.binding_revision,
+                        )?,
+                        read: row.read,
+                    };
+                    let disp = facts_snapshot.eval_polling_disposition(
+                        &fact,
+                        Some((
+                            eff,
+                            decay_contexts[idx]
+                                .as_ref()
+                                .expect("initialized decay context"),
+                        )),
+                    )?;
+                    polling_retired = disp.retired;
+                }
+                let polling_status = if row.state_raw == "confirmed" {
+                    Some(if closed { "closed" } else { "active" })
+                } else if bound
+                    && matches!(
+                        row.state_raw.as_str(),
+                        "queued" | "unknown" | "included_pending" | "dispatching"
+                    )
+                {
+                    Some(if polling_retired { "retired" } else { "active" })
+                } else {
+                    None
+                };
                 let seed = SampleSeed {
                     id,
                     kind: safe_kind,
@@ -2348,6 +2480,8 @@ impl Store {
                     epoch: row.epoch,
                     acknowledged: false,
                     settlement_window_closed: closed,
+                    polling_retired,
+                    polling_status,
                     evidence_observed_at: row.evidence_observed_at,
                     evidence_raw: row.evidence_raw,
                     model_attempt_raw: row.model_attempt_raw,
@@ -2370,62 +2504,18 @@ impl Store {
                     };
                     target.push(seed, row.created_at, false);
                 } else if !is_historical {
-                    let target = if bound {
-                        &mut current_bound
+                    if bound {
+                        if polling_retired {
+                            current_bound_retired_404 = current_bound_retired_404.saturating_add(1);
+                        }
+                        current_bound.push(seed, row.created_at, acknowledged);
                     } else {
-                        &mut current_unbound
-                    };
-                    target.push(seed, row.created_at, acknowledged);
+                        current_unbound.push(seed, row.created_at, acknowledged);
+                    }
                 } else if bound {
-                    if matches!(row.state_raw.as_str(), "queued" | "unknown")
-                        && has_job
-                        && !has_tx
-                        && let Some(kind) = lane_parsed
-                        && let (Some(eff), Some(revs)) = (effective_config.as_ref(), lane_revisions)
-                    {
-                        let idx = inspection::lane_index(kind);
-                        if decay_contexts[idx].is_none() {
-                            decay_contexts[idx] = Some(self.lane_decay_context(
-                                eff,
-                                kind,
-                                at,
-                                revs[kind.as_str()].as_str(),
-                                &mut finite_totals,
-                                &mut strict_blocked,
-                            )?);
-                        }
-                        let fact = inspection::PageFact {
-                            id,
-                            kind,
-                            key: row.work_key,
-                            state: row.state_raw,
-                            job_id: row.job_id,
-                            txid: row.txid,
-                            next_at: row.next_at,
-                            binding_revision: row.binding_revision,
-                            epoch: row.decay_epoch,
-                            settlement_epoch: row.epoch,
-                            created_at: row.created_at,
-                            updated_at: row.updated_at,
-                            provenance: inspection::parse_reconciliation_provenance(
-                                row.raw_provenance.as_deref(),
-                                row.binding_revision,
-                            )?,
-                            read: row.read,
-                        };
-                        if facts_snapshot.eval_decay(
-                            &fact,
-                            Some((
-                                eff,
-                                decay_contexts[idx]
-                                    .as_ref()
-                                    .expect("initialized decay context"),
-                            )),
-                        )? == crate::decision::reconciliation::Decay::Retired
-                        {
-                            historical_bound_retired_404 =
-                                historical_bound_retired_404.saturating_add(1);
-                        }
+                    if polling_retired {
+                        historical_bound_retired_404 =
+                            historical_bound_retired_404.saturating_add(1);
                     }
                     historical_bound.push(seed, row.created_at, acknowledged);
                 } else if row.state_raw != "unknown" {
@@ -2440,21 +2530,71 @@ impl Store {
                 break;
             }
         }
+        let linked_answer_retry_enabled = effective_config
+            .as_ref()
+            .is_some_and(inspection::linked_answer_retry_enabled);
+        let linked_answer_retry_mode = effective_config
+            .as_ref()
+            .map_or("disabled", inspection::linked_answer_retry_policy_mode);
+        let current_bound_active = current_bound
+            .count
+            .saturating_sub(current_bound_retired_404);
+        let historical_bound_active = historical_bound
+            .count
+            .saturating_sub(historical_bound_retired_404);
+        let mut current_bound_json = current_bound.to_json(
+            &self.db,
+            has_read_state,
+            has_links,
+            at,
+            true,
+            if current_bound_retired_404 > 0 && current_bound_active == 0 {
+                "Bound job(s) retired after 14d+ HTTP 404; automatic background polling has stopped (0 automatic polls; ledger state remains immutable and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
+            } else if current_bound_retired_404 > 0 {
+                "Active bound operations remain eligible for background polling, while retired 14d+ HTTP 404 bound jobs have stopped automatic background polling (0 automatic polls; ledger state remains immutable and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
+            } else {
+                "Bound to a remote job_id/txid; controller polls automatically or inspect with `agmi recover resolve --operation <id>`."
+            },
+        )?;
+        current_bound_json["missing_job_retired_count"] = json!(current_bound_retired_404);
+        current_bound_json["active_bound_count"] = json!(current_bound_active);
+        if current_bound.count > 0 && current_bound_active == 0 {
+            current_bound_json["automatic_eligible"] = json!(false);
+            current_bound_json["next_eligible_at"] = Value::Null;
+        }
         let mut historical_bound_json = historical_bound.to_json(
             &self.db,
             has_read_state,
+            has_links,
             at,
             true,
-            if historical_bound_retired_404 > 0 {
-                "Older epoch bound operation; 14d+ HTTP 404 jobs have stopped automatic background polling while ledger state remains immutable 'unknown'/'queued'. Explicit `agmi recover resolve --operation <id>` can still inspect on demand (never replays)."
+            if historical_bound_retired_404 > 0 && historical_bound_active == 0 {
+                "Older epoch bound operations retired after 14d+ HTTP 404; automatic background polling has stopped (0 automatic polls; ledger state remains immutable 'unknown'/'queued' and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
+            } else if historical_bound_retired_404 > 0 {
+                "Older epoch bound operations: active bound jobs remain eligible for background polling, while retired 14d+ HTTP 404 bound jobs have stopped automatic background polling (0 automatic polls; ledger state remains immutable 'unknown'/'queued' and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
             } else {
                 "Older epoch bound operation; background polling or `agmi recover resolve --operation <id>` can reconcile if upstream retains it."
             },
         )?;
         historical_bound_json["missing_job_retired_count"] = json!(historical_bound_retired_404);
+        historical_bound_json["active_bound_count"] = json!(historical_bound_active);
+        if historical_bound.count > 0 && historical_bound_active == 0 {
+            historical_bound_json["automatic_eligible"] = json!(false);
+            historical_bound_json["next_eligible_at"] = Value::Null;
+        }
+        let mut awaiting_checkpoint_json = awaiting_checkpoint.to_json(
+            &self.db,
+            has_read_state,
+            has_links,
+            at,
+            true,
+            "Confirmed on-chain transaction awaiting checkpoint finality; controller polls receipts automatically.",
+        )?;
+        awaiting_checkpoint_json["active_bound_count"] = json!(awaiting_checkpoint.count);
         let mut settlement_window_closed_json = settlement_window_closed.to_json(
             &self.db,
             has_read_state,
+            has_links,
             at,
             true,
             "Historical confirmed transaction past the checkpoint settlement window; automatic receipt polling stopped while ledger state stays immutable 'confirmed'. Use `agmi recover resolve --operation <id>` for an explicit same-route receipt check (never replays).",
@@ -2462,24 +2602,32 @@ impl Store {
         settlement_window_closed_json["settlement_window_closed"] = json!(true);
         settlement_window_closed_json["automatic_eligible"] = json!(false);
         settlement_window_closed_json["next_eligible_at"] = Value::Null;
+        settlement_window_closed_json["active_bound_count"] = json!(0u64);
+        let current_unbound_path = match linked_answer_retry_mode {
+            "automatic" => {
+                "No remote job_id/txid captured; no safe automatic reconciliation exists. Same-operation replay remains fenced; configured linked Answer retries (`retry_uncertain_answers`) remain policy-authorized with accepted duplicate-submission risk. Inspect with `agmi recover inspect --operation <id>` and never manually replay."
+            }
+            "manual_grant_required" => {
+                "No remote job_id/txid captured; no safe automatic reconciliation exists. Same-operation replay remains fenced; linked Answer retries are configured but require an explicit manual authorization grant. Inspect with `agmi recover inspect --operation <id>` and never manually replay."
+            }
+            _ => {
+                "No remote job_id/txid captured; no safe automatic reconciliation exists. Same-operation replay remains fenced; linked Answer retries are disabled under the current Answer policy. Inspect with `agmi recover inspect --operation <id>` and never manually replay."
+            }
+        };
         let buckets = json!({
-            "current_bound": current_bound.to_json(
-                &self.db,
-                has_read_state,
-                at,
-                true,
-                "Bound to a remote job_id/txid; controller polls automatically or inspect with `agmi recover resolve --operation <id>`."
-            )?,
+            "current_bound": current_bound_json,
             "current_unbound": current_unbound.to_json(
                 &self.db,
                 has_read_state,
+                has_links,
                 at,
                 false,
-                "No remote job_id/txid captured; no safe automatic reconciliation exists. Inspect with `agmi recover inspect --operation <id>` and never replay."
+                current_unbound_path,
             )?,
             "current_model_unknown": current_model_unknown.to_json(
                 &self.db,
                 has_read_state,
+                has_links,
                 at,
                 false,
                 "Local model execution outcome uncertain; inspect before considering stopped-writer `agmi recover-model`."
@@ -2487,22 +2635,18 @@ impl Store {
             "superseded_model_unknown": superseded_model_unknown.to_json(
                 &self.db,
                 has_read_state,
+                has_links,
                 at,
                 false,
                 "Superseded uncertain local model execution retained for accounting; inspect with `agmi recover inspect --operation <id>`."
             )?,
-            "awaiting_checkpoint": awaiting_checkpoint.to_json(
-                &self.db,
-                has_read_state,
-                at,
-                true,
-                "Confirmed on-chain transaction awaiting checkpoint finality; controller polls receipts automatically."
-            )?,
+            "awaiting_checkpoint": awaiting_checkpoint_json,
             "settlement_window_closed": settlement_window_closed_json,
             "historical_bound": historical_bound_json,
             "historical_unbound_unacknowledged": historical_unbound_unack.to_json(
                 &self.db,
                 has_read_state,
+                has_links,
                 at,
                 false,
                 "Older epoch without job_id/txid; no safe automatic reconciliation exists. Review with `agmi recover inspect --operation <id>`, or preview bulk acknowledgement with `agmi recover ack --bucket historical_unbound_unacknowledged --dry-run` (never replays or mutates ledger state)."
@@ -2510,6 +2654,7 @@ impl Store {
             "historical_unbound_acknowledged": historical_unbound_ack.to_json(
                 &self.db,
                 has_read_state,
+                has_links,
                 at,
                 false,
                 "Already operator-acknowledged; remains immutable 'unknown' in the ledger and fenced from replay."
@@ -2517,6 +2662,7 @@ impl Store {
             "historical_model_unknown": historical_model_unknown.to_json(
                 &self.db,
                 has_read_state,
+                has_links,
                 at,
                 false,
                 "Older epoch uncertain model attempt retained as accounting history; does not block fresh epochs."
@@ -2544,6 +2690,22 @@ impl Store {
             .saturating_add(current_model_unknown.count)
             .saturating_add(historical_unbound_unack.count);
         let retained_count = total.saturating_sub(actionable_count);
+        let active_background_bound_count = current_bound_active
+            .saturating_add(historical_bound_active)
+            .saturating_add(awaiting_checkpoint.count);
+        let retired_bound_count =
+            current_bound_retired_404.saturating_add(historical_bound_retired_404);
+        let note = match linked_answer_retry_mode {
+            "automatic" => {
+                "Read-only local triage. Unknown outcomes stay immutable in the ledger and same-operation replay remains fenced; triage never authorizes replay. Configured linked Answer retries (`retry_uncertain_answers`) remain policy-authorized with accepted duplicate-submission risk."
+            }
+            "manual_grant_required" => {
+                "Read-only local triage. Unknown outcomes stay immutable in the ledger and same-operation replay remains fenced; triage never authorizes replay. Linked Answer retries are configured but require an explicit manual authorization grant."
+            }
+            _ => {
+                "Read-only local triage. Unknown outcomes stay immutable in the ledger and same-operation replay remains fenced; triage never authorizes replay. Linked Answer retries are disabled under the current Answer policy."
+            }
+        };
         snapshot.commit()?;
         Ok(json!({
             "checked_at": at,
@@ -2551,6 +2713,10 @@ impl Store {
             "total_unresolved": total,
             "actionable_count": actionable_count,
             "retained_count": retained_count,
+            "active_background_bound_count": active_background_bound_count,
+            "retired_bound_count": retired_bound_count,
+            "linked_answer_retry_enabled": linked_answer_retry_enabled,
+            "linked_answer_retry_mode": linked_answer_retry_mode,
             "uncertainty_summary": uncertainty_summary,
             "replay_authorized": false,
             "filters": {
@@ -2559,7 +2725,7 @@ impl Store {
                 "unacknowledged": filter.unacknowledged,
             },
             "buckets": buckets,
-            "note": "Read-only local triage. Unknown outcomes stay immutable in the ledger; triage never authorizes replay."
+            "note": note,
         }))
     }
 }

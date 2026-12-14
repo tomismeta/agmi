@@ -730,6 +730,67 @@ pub(super) struct PublishedSingleReport {
     pub(super) published_file: crate::fs_util::PublishedFile,
 }
 
+pub(super) fn aggregate_batch_quality_telemetry(runs: &[Value]) -> Value {
+    let mut batch_select_tie_count = 0u64;
+    let mut batch_invalid_slot_count = 0u64;
+    let mut batch_lint_tags = std::collections::BTreeSet::<String>::new();
+    for run in runs {
+        if let Some(qt) = run.get("quality_telemetry").filter(|v| v.is_object()) {
+            batch_select_tie_count =
+                batch_select_tie_count.saturating_add(qt["select_tie_count"].as_u64().unwrap_or(0));
+            batch_invalid_slot_count = batch_invalid_slot_count
+                .saturating_add(qt["invalid_slot_count"].as_u64().unwrap_or(0));
+            if let Some(tags) = qt["lint_tags"].as_array() {
+                for tag in tags.iter().filter_map(Value::as_str) {
+                    batch_lint_tags.insert(tag.to_owned());
+                }
+            }
+        }
+    }
+    json!({
+        "select_tie_count": batch_select_tie_count,
+        "invalid_slot_count": batch_invalid_slot_count,
+        "lint_tags": batch_lint_tags.into_iter().collect::<Vec<_>>(),
+    })
+}
+
+fn compute_quality_telemetry(
+    slot_reports: &[Value],
+    winner_naturalness: Option<&crate::answerloop::AnswerNaturalnessReport>,
+) -> Value {
+    let mut select_tie_count = 0u64;
+    let mut invalid_slot_count = 0u64;
+    for slot in slot_reports {
+        let stage = slot.get("stage").and_then(Value::as_str);
+        let outcome = slot.get("outcome").and_then(Value::as_str);
+        let decision = slot.get("decision").and_then(Value::as_str);
+        let reason_code = slot.get("reason_code").and_then(Value::as_str);
+        if stage == Some("select") && reason_code == Some("incumbent_kept_tie") {
+            select_tie_count = select_tie_count.saturating_add(1);
+        }
+        if outcome == Some("invalid") || decision == Some("candidate_invalid") {
+            invalid_slot_count = invalid_slot_count.saturating_add(1);
+        }
+    }
+    let mut lint_tags: Vec<&'static str> = Vec::new();
+    if let Some(n) = winner_naturalness {
+        if n.one_word_sentence_triplet {
+            lint_tags.push("one_word_sentence_triplet");
+        }
+        if n.crammed_all_words_single_sentence {
+            lint_tags.push("crammed_all_words_single_sentence");
+        }
+        if n.high_history_overlap {
+            lint_tags.push("high_history_overlap");
+        }
+    }
+    json!({
+        "select_tie_count": select_tie_count,
+        "invalid_slot_count": invalid_slot_count,
+        "lint_tags": lint_tags,
+    })
+}
+
 pub(super) fn publish_single_report(
     params: SingleReportParams<'_>,
 ) -> Result<PublishedSingleReport> {
@@ -764,6 +825,8 @@ pub(super) fn publish_single_report(
             &params.inputs.history,
         )
     });
+    let quality_telemetry =
+        compute_quality_telemetry(&params.slot_reports, winner_naturalness.as_ref());
     let cmp = classify_comparison(&params.simulated_local_comparison);
     let identical_unassessed = cmp.identical_unassessed;
     let assessed_tie = cmp.assessed_tie;
@@ -794,6 +857,7 @@ pub(super) fn publish_single_report(
         "winner_digest": params.winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
         "winner_answer": params.winner_answer,
         "winner_naturalness": winner_naturalness,
+        "quality_telemetry": &quality_telemetry,
         "historical_submitted_digest": params.inputs.submitted_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
         "simulated_local_comparison": params.simulated_local_comparison,
         "slots": params.slot_reports,
@@ -928,6 +992,7 @@ pub(super) fn publish_single_report(
         "winner_slot_id": params.winner_slot_id,
         "winner_digest": params.winner_answer.as_deref().map(|s| sha256_hex(s.as_bytes())),
         "winner_naturalness": winner_naturalness,
+        "quality_telemetry": quality_telemetry,
         "stage_routes": {
             "pitch": if params.run_cfg.start_from == StartFrom::Submitted { Value::Null } else { route_summary(&params.inputs.pitch_model) },
             "sharpen": route_summary(&params.inputs.sharpen_model),
@@ -1080,6 +1145,7 @@ pub(super) fn publish_batch_summary(mut params: BatchSummaryParams<'_>) -> Resul
         }
     }
     let unmatched_skipped_epochs = params.skipped_epochs.len();
+    let batch_quality_telemetry = aggregate_batch_quality_telemetry(&params.runs);
     // Persist relative `published_filename` on disk without pre-claiming an unverified
     // absolute self-locator; qualify `report_path` / `report_path_verified` /
     // `aggregate_report_published` / `aggregate_durability_confirmed` on the returned
@@ -1115,6 +1181,7 @@ pub(super) fn publish_batch_summary(mut params: BatchSummaryParams<'_>) -> Resul
         "undecided": params.undecided,
         "errors": params.errors,
         "naturalness_flags": params.naturalness.to_json(),
+        "quality_telemetry": batch_quality_telemetry,
         "planned_total_calls": if params.opts.max_total_calls.is_some() { json!(params.batch_planned_total) } else { Value::Null },
         "approved_max_total_calls": params.opts.max_total_calls,
         "total_calls": total_calls,

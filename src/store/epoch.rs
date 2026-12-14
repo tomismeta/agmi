@@ -157,13 +157,31 @@ fn sanitize_public_observed_route(raw_json: Option<&str>) -> Option<Value> {
     }))
 }
 
-fn sanitize_public_stage(raw: &str) -> &'static str {
+pub(super) fn sanitize_public_stage(raw: &str) -> &'static str {
     match raw {
         "pitch" => "pitch",
         "sharpen" => "sharpen",
         "select" => "select",
         _ => "unknown",
     }
+}
+
+fn naturalness_lint_tags(
+    report: Option<&crate::answerloop::AnswerNaturalnessReport>,
+) -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    if let Some(r) = report {
+        if r.one_word_sentence_triplet {
+            tags.push("one_word_sentence_triplet");
+        }
+        if r.crammed_all_words_single_sentence {
+            tags.push("crammed_all_words_single_sentence");
+        }
+        if r.high_history_overlap {
+            tags.push("high_history_overlap");
+        }
+    }
+    tags
 }
 
 fn sanitize_public_slot_outcome(raw: &str) -> &'static str {
@@ -254,6 +272,12 @@ impl Store {
     ) -> Result<Value> {
         let matches = serde_json::to_string(matches)?;
         let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        let has_links = self.has_table("operation_links")?;
+        let has_timing = self.has_table("operation_timing")?;
+        let has_events = self.has_table("events")?;
+        let has_restrictions = self.has_table("request_restrictions")?;
+        let id_keys = inspection::diagnostic_identity_keys(self);
+        let snapshot_at = now();
         let mut statement = self.db.prepare(&format!(
             "SELECT o.id,o.kind,o.state,o.txid,o.job_id,
             {strict_epoch},json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind'),
@@ -267,7 +291,7 @@ impl Store {
                 'words',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.words'),
                 'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history')
             ) ELSE NULL END,
-            e.model_attempt
+            e.model_attempt,o.updated_at,o.next_at
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             WHERE (?1 IS NULL OR o.id<?1) AND (({strict_epoch}=?2 AND json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind')=o.kind)
               OR (?3=0 AND (lower(o.txid) IN (SELECT value FROM json_each(?4))
@@ -301,6 +325,8 @@ impl Store {
             let captured_kind: Option<String> = row.get(6)?;
             let candidate: Option<String> = row.get(7)?;
             let evidence: Option<String> = row.get(8)?;
+            let updated_at: i64 = row.get(12)?;
+            let next_at: i64 = row.get(13)?;
             let mining = evidence
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(|e| {
@@ -319,25 +345,99 @@ impl Store {
                 "settlement":{"status":"unknown"},"jury":null,
                 "_tx":tx.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok()),
                 "_candidate":candidate.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok())});
+            let naturalness_report = if kind == "answer" {
+                analyze_answer_row_naturalness(row.get::<_, Option<String>>(10)?.as_deref())
+            } else {
+                None
+            };
             let has_al = if kind == "answer"
-                && let Some(summary) = self.answerloop_epoch_summary(id)?
+                && let Some(summary) =
+                    self.answerloop_epoch_summary(id, naturalness_report.as_ref())?
             {
                 value["answerloop"] = summary;
                 true
             } else {
                 false
             };
+            let link: Option<(i64, bool)> = if has_links {
+                self.db
+                    .prepare_cached(
+                        "SELECT retry_of, payload_reused FROM operation_links WHERE operation_id=?1",
+                    )?
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+            } else {
+                None
+            };
+            let linked_retries = if has_links {
+                inspection::linked_retries_for_operation(&self.db, id)?
+            } else {
+                Vec::new()
+            };
+            if kind == "answer" {
+                if has_al {
+                    value["mode"] = json!("answerloop");
+                } else if let Some((retry_of, true)) = link {
+                    let al_origin = Self::answerloop_origin_root_in(&self.db, id)
+                        .ok()
+                        .flatten()
+                        .filter(|&root| root != id);
+                    value["payload_reused"] = json!(true);
+                    if let Some(origin_id) = al_origin {
+                        value["mode"] = json!("answerloop_reused");
+                        value["reused_from_operation_id"] = json!(origin_id);
+                    } else {
+                        value["mode"] = json!("single-shot");
+                        value["reused_from_operation_id"] = json!(retry_of);
+                    }
+                } else {
+                    value["mode"] = json!("single-shot");
+                }
+            }
+            if let Some((retry_of, _)) = link {
+                value["retry_of"] = json!(retry_of);
+            }
+            if !linked_retries.is_empty() {
+                value["linked_retries"] = json!(linked_retries);
+            }
             if !has_al
                 && let Some(usage) =
                     sanitize_model_attempt_usage(row.get::<_, Option<String>>(11)?.as_deref())
             {
                 value["usage"] = usage;
             }
-            if kind == "answer"
-                && let Some(report) =
-                    analyze_answer_row_naturalness(row.get::<_, Option<String>>(10)?.as_deref())
-            {
+            if let Some(report) = naturalness_report {
                 value["naturalness"] = serde_json::to_value(&report)?;
+            }
+            let timing_diag = inspection::load_operation_timing_diagnostics(
+                &self.db, has_timing, has_events, id, &state, updated_at,
+            )?;
+            if let Some(secs) = timing_diag.capture_to_dispatch_seconds {
+                value["capture_to_dispatch_seconds"] = json!(secs);
+            }
+            if let Some(secs) = timing_diag.dispatch_to_queue_seconds {
+                value["dispatch_to_queue_seconds"] = json!(secs);
+            }
+            if let Some(secs) = timing_diag.dispatch_to_confirm_seconds {
+                value["dispatch_to_confirm_seconds"] = json!(secs);
+            }
+            if let Some((reason, not_before)) = inspection::load_active_operation_restriction(
+                &self.db,
+                inspection::ActiveRestrictionQuery {
+                    has_timing,
+                    has_restrictions,
+                    identity: id_keys.as_ref(),
+                    operation_id: id,
+                    kind: &kind,
+                    state: &state,
+                    next_at,
+                    job_id: job.as_deref(),
+                    txid: tx.as_deref(),
+                    at: snapshot_at,
+                },
+            )? {
+                value["active_restriction_reason"] = json!(reason);
+                value["active_restriction_not_before"] = json!(not_before);
             }
             if private {
                 let material: Option<String> = row.get(9)?;
@@ -380,7 +480,11 @@ impl Store {
     /// by stage, stop reason, duration, and bounded validation rejection counts.
     /// Allowlists public stop/rejection codes so damaged or imported journals can never
     /// leak arbitrary persisted text into non-`--private` output.
-    fn answerloop_epoch_summary(&self, operation_id: i64) -> Result<Option<Value>> {
+    fn answerloop_epoch_summary(
+        &self,
+        operation_id: i64,
+        naturalness: Option<&crate::answerloop::AnswerNaturalnessReport>,
+    ) -> Result<Option<Value>> {
         fn sanitize_public_rejection_code(raw: &str) -> &'static str {
             match raw {
                 "answer_too_short" => "answer_too_short",
@@ -455,6 +559,8 @@ impl Store {
         let mut pitch_slots = 0u64;
         let mut sharpen_slots = 0u64;
         let mut select_slots = 0u64;
+        let mut select_tie_count = 0u64;
+        let mut invalid_slot_count = 0u64;
         let mut first_launch: Option<i64> = None;
         let mut last_finish: Option<i64> = None;
         let mut rejections = std::collections::BTreeMap::<&'static str, u64>::new();
@@ -519,12 +625,16 @@ impl Store {
                 "outcome": sanitize_public_slot_outcome(&outcome),
                 "duration_seconds": slot_duration,
             }));
-            if (outcome == "invalid" || decision.as_deref() == Some("candidate_invalid"))
-                && let Some(rc) = reason_code.as_deref().filter(|s| !s.is_empty())
-            {
-                *rejections
-                    .entry(sanitize_public_rejection_code(rc))
-                    .or_insert(0) += 1;
+            if stage_key == "select" && reason_code.as_deref() == Some("incumbent_kept_tie") {
+                select_tie_count = select_tie_count.saturating_add(1);
+            }
+            if outcome == "invalid" || decision.as_deref() == Some("candidate_invalid") {
+                invalid_slot_count = invalid_slot_count.saturating_add(1);
+                if let Some(rc) = reason_code.as_deref().filter(|s| !s.is_empty()) {
+                    *rejections
+                        .entry(sanitize_public_rejection_code(rc))
+                        .or_insert(0) += 1;
+                }
             }
         }
         let duration_seconds = match (first_launch, last_finish) {
@@ -564,8 +674,14 @@ impl Store {
             "slots": slots,
             "duration_seconds": duration_seconds,
             "deadline_headroom_seconds": deadline_headroom_seconds,
+            "loop_headroom_at_finish_seconds": deadline_headroom_seconds,
             "winner_local_select_grade": winner_local_select_grade,
             "validation_rejections": rejections,
+            "quality_telemetry": {
+                "select_tie_count": select_tie_count,
+                "invalid_slot_count": invalid_slot_count,
+                "lint_tags": naturalness_lint_tags(naturalness),
+            },
         });
         if let Some(usage_json) = usage_acc.to_json(executed_slots) {
             summary["usage"] = usage_json;

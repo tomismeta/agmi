@@ -1443,3 +1443,565 @@ fn once_model_admission_intersects_entry_counts_uncertainty_and_retry_deadlines(
         Some("model_budget_exhausted")
     );
 }
+
+fn offer_ready_answer(runtime: &mut HostAccess, op: &Operation) {
+    let observed = observation(runtime, LaneId::Answer);
+    let binding = runtime.ctx.store.operation_binding(op).unwrap();
+    let intent = crate::protocol::AnswerIntent::new(op.payload.as_ref().unwrap()).unwrap();
+    let ready = AnswerServices::new(runtime)
+        .emit_ready(intent, binding, observed)
+        .unwrap();
+    runtime.lanes.answer.ready = Some(ready);
+}
+
+#[tokio::test]
+async fn ambiguous_503_answer_dispatch_fences_unknown_without_same_operation_replay() {
+    let invalid_json_body = "<html>503 bad!</html>";
+    let invalid_json_response = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{invalid_json_body}",
+        invalid_json_body.len()
+    );
+    let truncated_response = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"error\":\"truncated";
+
+    for (raw_response, expected_class) in [
+        (invalid_json_response.as_bytes(), "invalid_json"),
+        (truncated_response.as_bytes(), "transport_interrupted"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.judge.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Off;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        no_discovery(&runtime);
+        identity(&mut runtime, &listener).await;
+
+        let op = prepared_answer(&mut runtime, 0);
+        offer_ready_answer(&mut runtime, &op);
+        runtime.arbitrate().unwrap();
+        assert!(runtime.effect.is_some());
+
+        let (mut stream, sent) = accept_json(&listener).await;
+        assert_eq!(sent["answer"], "canonical burning");
+        stream.write_all(raw_response).await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+
+        collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
+
+        let stored = runtime.ctx.store.operation(op.id).unwrap().unwrap();
+        assert_eq!(stored.state, "unknown");
+        assert!(stored.job_id.is_none() && stored.txid.is_none());
+        assert_eq!(runtime.ctx.store.database_identity().unwrap().1, 1);
+
+        let events = runtime.ctx.store.events(30).unwrap();
+        let encoded = events.to_string();
+        assert!(!encoded.contains("<html>") && !encoded.contains("truncated"));
+        let rows = events.as_array().unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["event"] == "bound_job_poll_outcome_unknown")
+        );
+        let unknown = rows
+            .iter()
+            .find(|row| row["event"] == "dispatch_outcome_unknown" && row["operation_id"] == op.id)
+            .expect("dispatch_outcome_unknown event");
+        assert_eq!(unknown["stage"], "dispatch");
+        assert_eq!(unknown["failure_class"], expected_class);
+        assert_eq!(unknown["http_status"], 503);
+        assert_eq!(unknown["retry_decision"], "fenced_unknown");
+        assert_eq!(unknown["retry_reason"], "duplicate_risk_fenced");
+
+        // Strict policy with an uncertain answer must never automatically replay the operation.
+        identity(&mut runtime, &listener).await;
+        assert!(runtime.lanes.answer.ready.is_none());
+        runtime.plan().unwrap();
+        runtime.arbitrate().unwrap();
+        assert!(runtime.effect.is_none());
+        assert_eq!(runtime.ctx.store.database_identity().unwrap().1, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "ambiguous initial dispatch must not auto-replay"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bound_job_poll_ambiguity_emits_bound_poll_unknown_and_preserves_job_binding() {
+    for (body_timeout, expected_class, expected_status) in [
+        (false, "invalid_json", 503u16),
+        (true, "transport_timeout", 200u16),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.answer.timeouts.read_http_seconds = 1;
+        config.capabilities.answer.schedule.retry_seconds = 1;
+        config.capabilities.judge.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Off;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        no_discovery(&runtime);
+        identity(&mut runtime, &listener).await;
+
+        let op = prepared_answer(&mut runtime, 0);
+        offer_ready_answer(&mut runtime, &op);
+        runtime.arbitrate().unwrap();
+        let (stream, _) = accept_json(&listener).await;
+        reply(stream, 202, None, json!({"job_id":"bound-answer-job"})).await;
+        collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
+
+        let queued = runtime.ctx.store.operation(op.id).unwrap().unwrap();
+        assert_eq!(queued.state, "queued");
+        assert_eq!(queued.job_id.as_deref(), Some("bound-answer-job"));
+
+        {
+            let db = rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3"))
+                .unwrap();
+            db.execute("UPDATE operations SET next_at=0 WHERE id=?1", [op.id])
+                .unwrap();
+        }
+
+        runtime.plan().unwrap();
+        let (mut poll_stream, path) =
+            tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+                .await
+                .unwrap();
+        assert!(path.contains("/api/job/bound-answer-job"), "{path}");
+        let _held_socket = if body_timeout {
+            poll_stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            Some(poll_stream)
+        } else {
+            let body = "upstream-bad-gateway-body";
+            poll_stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            poll_stream.shutdown().await.unwrap();
+            None
+        };
+
+        collect_until(&mut runtime, |runtime| {
+            runtime.ctx.store.operation(op.id).unwrap().unwrap().state == "unknown"
+        })
+        .await;
+
+        let after = runtime.ctx.store.operation(op.id).unwrap().unwrap();
+        assert_eq!(after.state, "unknown");
+        assert_eq!(
+            after.job_id.as_deref(),
+            Some("bound-answer-job"),
+            "bound-job poll ambiguity must preserve the existing job_id binding"
+        );
+
+        let events = runtime.ctx.store.events(30).unwrap();
+        let encoded = events.to_string();
+        assert!(!encoded.contains("bound-answer-job"));
+        assert!(!encoded.contains("upstream-bad-gateway-body"));
+        let rows = events.as_array().unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["event"] == "dispatch_outcome_unknown"),
+            "bound-job poll ambiguity must not emit dispatch_outcome_unknown: {events}"
+        );
+        let bound_unknown = rows
+            .iter()
+            .find(|row| {
+                row["event"] == "bound_job_poll_outcome_unknown" && row["operation_id"] == op.id
+            })
+            .expect("bound_job_poll_outcome_unknown event");
+        assert_eq!(bound_unknown["stage"], "bound_poll");
+        assert_eq!(bound_unknown["failure_class"], expected_class);
+        assert_eq!(bound_unknown["http_status"], expected_status);
+        assert_eq!(bound_unknown["retry_decision"], "fenced_unknown");
+        assert_eq!(bound_unknown["retry_reason"], "bound_job_poll_uncertain");
+
+        let queued_ev = rows
+            .iter()
+            .find(|row| row["event"] == "submission_queued" && row["operation_id"] == op.id)
+            .expect("submission_queued event");
+        assert_eq!(queued_ev["stage"], "dispatch");
+        assert!(queued_ev.get("failure_class").is_none());
+    }
+}
+
+#[tokio::test]
+async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_unknown() {
+    let body = "<html>503</html>";
+    let bad_503 = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    for (retry_succeeds, max_attempts) in [(true, 3u32), (false, 2u32)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.judge.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Off;
+        config.capabilities.answer.participation.mode =
+            crate::config::ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .answer
+            .participation
+            .retry_uncertain_answers = true;
+        config
+            .capabilities
+            .answer
+            .participation
+            .uncertainty_grace_seconds = 0;
+        config
+            .capabilities
+            .answer
+            .participation
+            .uncertain_answer_retry_seconds = 0;
+        config
+            .capabilities
+            .answer
+            .participation
+            .max_answer_attempts_per_epoch = max_attempts;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        no_discovery(&runtime);
+        identity(&mut runtime, &listener).await;
+
+        // 1. Initial Answer dispatch suffers ambiguous 503 invalid JSON -> unknown.
+        let original = prepared_answer(&mut runtime, 0);
+        offer_ready_answer(&mut runtime, &original);
+        runtime.arbitrate().unwrap();
+        let (mut first_stream, _) = accept_json(&listener).await;
+        first_stream.write_all(bad_503.as_bytes()).await.unwrap();
+        first_stream.shutdown().await.unwrap();
+        drop(first_stream);
+        collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
+        assert_eq!(
+            runtime
+                .ctx
+                .store
+                .operation(original.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "unknown"
+        );
+
+        // 2. Policy-authorized linked retry reuses the captured payload and dispatches.
+        identity(&mut runtime, &listener).await;
+        let observed = observation(&runtime, LaneId::Answer);
+        let retry = {
+            let mut services = AnswerServices::new(&mut runtime);
+            let uncertain = services.uncertain_answer(8).unwrap().unwrap();
+            assert_eq!(uncertain.id, original.id);
+            assert!(services.answer_retry_allowed(&uncertain).unwrap());
+            let binding = services.binding(&uncertain).unwrap();
+            assert!(
+                services
+                    .begin_retry(&binding, &uncertain.key, &observed)
+                    .unwrap()
+            );
+            services.preparation().unwrap().unwrap()
+        };
+        assert_ne!(retry.id, original.id);
+        offer_ready_answer(&mut runtime, &retry);
+        runtime.arbitrate().unwrap();
+        assert!(runtime.effect.is_some());
+        let (mut retry_stream, sent) = accept_json(&listener).await;
+        assert_eq!(sent["answer"], "canonical burning");
+
+        if retry_succeeds {
+            // Late job binding followed by bound-job inclusion settles the linked retry.
+            reply(retry_stream, 202, None, json!({"job_id":"late-retry-job"})).await;
+            collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
+            {
+                let db =
+                    rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3"))
+                        .unwrap();
+                db.execute("UPDATE operations SET next_at=0 WHERE id=?1", [retry.id])
+                    .unwrap();
+            }
+            runtime.plan().unwrap();
+            let (poll_stream, path) =
+                tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+                    .await
+                    .unwrap();
+            assert!(path.contains("/api/job/late-retry-job"), "{path}");
+            let txid = "b".repeat(64);
+            reply(
+                poll_stream,
+                200,
+                None,
+                json!({"state":"done","ok":true,"challenge_txid":txid}),
+            )
+            .await;
+            collect_until(&mut runtime, |runtime| {
+                runtime
+                    .ctx
+                    .store
+                    .operation(retry.id)
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    == "included_pending"
+            })
+            .await;
+
+            // Original stays honestly unknown; accepted retry blocks any further retry despite max_attempts=3.
+            let original_after = runtime.ctx.store.operation(original.id).unwrap().unwrap();
+            assert_eq!(original_after.state, "unknown");
+            assert!(original_after.job_id.is_none() && original_after.txid.is_none());
+            let retry_after = runtime.ctx.store.operation(retry.id).unwrap().unwrap();
+            assert_eq!(retry_after.state, "included_pending");
+            assert_eq!(retry_after.txid.as_deref(), Some(txid.as_str()));
+            assert_eq!(
+                runtime
+                    .ctx
+                    .store
+                    .answer_retry_blocker(&runtime.ctx.config, &original_after)
+                    .unwrap()
+                    .map(|(code, _)| code),
+                Some("answer_already_accepted")
+            );
+
+            identity(&mut runtime, &listener).await;
+            let observed = observation(&runtime, LaneId::Answer);
+            let mut services = AnswerServices::new(&mut runtime);
+            assert!(!services.answer_retry_allowed(&original_after).unwrap());
+            let orig_binding = services.binding(&original_after).unwrap();
+            assert!(
+                !services
+                    .begin_retry(&orig_binding, &original_after.key, &observed)
+                    .unwrap()
+            );
+            assert!(services.preparation().unwrap().is_none());
+        } else {
+            // Second ambiguous 503 exhausts max_answer_attempts_per_epoch=2; no 3rd attempt admitted.
+            retry_stream.write_all(bad_503.as_bytes()).await.unwrap();
+            retry_stream.shutdown().await.unwrap();
+            drop(retry_stream);
+            collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
+
+            let original_after = runtime.ctx.store.operation(original.id).unwrap().unwrap();
+            let retry_after = runtime.ctx.store.operation(retry.id).unwrap().unwrap();
+            assert_eq!(original_after.state, "unknown");
+            assert_eq!(retry_after.state, "unknown");
+            assert_eq!(
+                runtime
+                    .ctx
+                    .store
+                    .answer_retry_blocker(&runtime.ctx.config, &retry_after)
+                    .unwrap()
+                    .map(|(code, _)| code),
+                Some("answer_attempt_budget_exhausted")
+            );
+
+            identity(&mut runtime, &listener).await;
+            let observed = observation(&runtime, LaneId::Answer);
+            let mut services = AnswerServices::new(&mut runtime);
+            assert!(!services.answer_retry_allowed(&retry_after).unwrap());
+            let retry_binding = services.binding(&retry_after).unwrap();
+            assert!(
+                !services
+                    .begin_retry(&retry_binding, &retry_after.key, &observed)
+                    .unwrap()
+            );
+            assert!(services.preparation().unwrap().is_none());
+        }
+
+        // Verify lineage and sanitized diagnostics in projected logs for both original and retry.
+        assert_eq!(runtime.ctx.store.database_identity().unwrap().1, 2);
+        let events = runtime.ctx.store.events(50).unwrap();
+        let rows = events.as_array().unwrap();
+        let risk = rows
+            .iter()
+            .find(|row| {
+                row["event"] == "participation_risk_admitted" && row["operation_id"] == retry.id
+            })
+            .expect("linked retry risk admission event");
+        assert_eq!(risk["retry_of"], original.id);
+        assert_eq!(risk["payload_reused"], true);
+        assert_eq!(risk["stage"], "retry_policy");
+        assert_eq!(risk["retry_decision"], "eligible_linked_retry");
+        assert_eq!(risk["retry_reason"], "uncertain_answer_retry_policy");
+
+        let orig_unknown = rows
+            .iter()
+            .find(|row| {
+                row["event"] == "dispatch_outcome_unknown" && row["operation_id"] == original.id
+            })
+            .expect("original dispatch_outcome_unknown event");
+        assert!(orig_unknown.get("retry_of").is_none());
+        assert_eq!(orig_unknown["stage"], "dispatch");
+        assert_eq!(orig_unknown["failure_class"], "invalid_json");
+        assert_eq!(orig_unknown["http_status"], 503);
+    }
+}
+
+#[test]
+fn healthy_and_sticky_mirror_origin_delivery_refreshes_on_heartbeat_without_per_request_writes() {
+    use crate::net::origins::{OriginEndpointClass, OriginFailure, OriginPlan};
+    use reqwest::Url;
+
+    let mut config = Config::default();
+    config.network.base_url = "http://127.0.0.1:18080".into();
+    config.capabilities.answer.timeouts.read_http_seconds = 1;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+
+    let plan = OriginPlan::validated(
+        Url::parse("http://127.0.0.1:18080").unwrap(),
+        vec![Url::parse("http://127.0.0.1:18081").unwrap()],
+        None,
+        5,
+        15,
+        60,
+        true,
+    )
+    .unwrap();
+    let protocol =
+        Protocol::reload_with_plan(&runtime.ctx.config, &runtime.ctx.protocol, plan, false)
+            .unwrap();
+    runtime.ctx.origin_policy_revision = protocol.origin_plan().effective_revision().to_owned();
+    runtime.ctx.protocol = Arc::new(protocol);
+
+    // Initial refresh persists empty origins list before any traffic.
+    runtime.refresh_runtime_state(false).unwrap();
+    let initial = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert_eq!(initial["origin_delivery"]["enabled"], true);
+    assert!(
+        initial["origin_delivery"]["origins"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "initial origin_delivery should have no endpoint activity yet: {}",
+        initial["origin_delivery"]
+    );
+
+    // Repeated healthy primary-only traffic advances in-memory counters without bumping
+    // delivery_generation, so immediate refresh_runtime_state must NOT perform per-request writes.
+    let t0 = Instant::now();
+    for (offset, wall) in [(0u64, 1000i64), (5, 1005)] {
+        let mut attempt = runtime
+            .ctx
+            .protocol
+            .origin_router()
+            .begin_at(t0 + Duration::from_secs(offset), true);
+        assert_eq!(attempt.take_next_origin(), Some(0));
+        runtime.ctx.protocol.origin_router().record_success_at(
+            t0 + Duration::from_secs(offset),
+            wall,
+            &mut attempt,
+            0,
+            false,
+            None,
+        );
+    }
+    runtime.refresh_runtime_state(false).unwrap();
+    let before_heartbeat = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert!(
+        before_heartbeat["origin_delivery"]["origins"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "healthy primary traffic must not rewrite runtime_policy before heartbeat is due"
+    );
+
+    // Once the bounded heartbeat interval elapses, heartbeat refreshes persisted origin_delivery.
+    if let Some((_, last_written)) = &mut runtime.ctx.last_runtime_state {
+        *last_written = last_written
+            .checked_sub(Duration::from_secs(5))
+            .expect("backdate heartbeat");
+    }
+    runtime.refresh_runtime_state(false).unwrap();
+    let after_primary_hb = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert_eq!(
+        after_primary_hb["origin_delivery"]["origins"][0]["usable_completions"],
+        2
+    );
+    assert_eq!(
+        after_primary_hb["origin_delivery"]["origins"][0]["last_success_at"],
+        1005
+    );
+
+    // Failover to mirror bumps delivery_generation -> immediate persist on next refresh.
+    let mut failover = runtime
+        .ctx
+        .protocol
+        .origin_router()
+        .begin_at(t0 + Duration::from_secs(10), true);
+    assert_eq!(failover.take_next_origin(), Some(0));
+    runtime
+        .ctx
+        .protocol
+        .origin_router()
+        .record_origin_failure_at(
+            1010,
+            0,
+            OriginFailure::EdgeUnavailable,
+            OriginEndpointClass::Read,
+        );
+    assert_eq!(failover.take_next_origin(), Some(1));
+    runtime.ctx.protocol.origin_router().record_success_at(
+        t0 + Duration::from_secs(10),
+        1010,
+        &mut failover,
+        1,
+        true,
+        Some(OriginFailure::EdgeUnavailable),
+    );
+    runtime.refresh_runtime_state(false).unwrap();
+    let after_failover = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert_eq!(after_failover["origin_delivery"]["preferred_index"], 1);
+    assert_eq!(
+        after_failover["origin_delivery"]["origins"][1]["usable_completions"],
+        1
+    );
+
+    // Subsequent sticky-mirror traffic waits for heartbeat (no per-request churn) and then refreshes.
+    let mut sticky = runtime
+        .ctx
+        .protocol
+        .origin_router()
+        .begin_at(t0 + Duration::from_secs(20), true);
+    assert_eq!(sticky.take_next_origin(), Some(1));
+    runtime.ctx.protocol.origin_router().record_success_at(
+        t0 + Duration::from_secs(20),
+        1020,
+        &mut sticky,
+        1,
+        false,
+        None,
+    );
+    runtime.refresh_runtime_state(false).unwrap();
+    let before_sticky_hb = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert_eq!(
+        before_sticky_hb["origin_delivery"]["origins"][1]["usable_completions"], 1,
+        "sticky-mirror traffic must not trigger immediate per-request SQLite rewrites"
+    );
+
+    if let Some((_, last_written)) = &mut runtime.ctx.last_runtime_state {
+        *last_written = last_written
+            .checked_sub(Duration::from_secs(5))
+            .expect("backdate heartbeat");
+    }
+    runtime.refresh_runtime_state(false).unwrap();
+    let after_sticky_hb = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert_eq!(
+        after_sticky_hb["origin_delivery"]["origins"][1]["usable_completions"],
+        2
+    );
+    assert_eq!(
+        after_sticky_hb["origin_delivery"]["origins"][1]["last_success_at"],
+        1020
+    );
+}

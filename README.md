@@ -6,7 +6,9 @@
 [![crates.io](https://img.shields.io/crates/v/agmi?label=crates.io&color=d97706)](https://crates.io/crates/agmi)
 [![Release](https://img.shields.io/github/v/release/tomismeta/agmi?label=release&color=07808e)](https://github.com/tomismeta/agmi/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6f42c1)](./LICENSE)
-[![Decision kernels: Lean 4 + Kani](https://img.shields.io/badge/decision%20kernels-Lean%204%20%2B%20Kani-2e8555)](SECURITY.md#formal-verification-tcb-boundaries)
+[![Rust: 1.96+](https://img.shields.io/badge/rust-1.96%2B-b7410e)](./rust-toolchain.toml)
+[![Lean 4: decision kernels](https://img.shields.io/badge/Lean%204-decision%20kernels-2e8555)](SECURITY.md#formal-verification-tcb-boundaries)
+[![Kani: decision kernels](https://img.shields.io/badge/Kani-decision%20kernels-0f766e)](SECURITY.md#formal-verification-tcb-boundaries)
 
 Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.com)
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
@@ -308,18 +310,22 @@ agmi update --migrate            # optional: when a format migration runs, stay 
 
 - **Transport:** One `rustls`-only HTTP/1.1 client (TLS 1.2+, embedded WebPKI
   roots, disabled proxies, disabled auto-redirects, disabled transport retries;
-  explicit 3-hop GitHub asset CDN allowlist for release downloads).
+  explicit 3-hop GitHub asset CDN allowlist for release downloads), with
+  optional authorized mirror fallback (`<config>.origins.toml`, pre-send-only
+  for mutations, canonical `base_url` pinned;
+  [network & outcomes](SECURITY.md#network-and-outcomes)).
 - **Signed updates vs. HTTPS bootstrap:** `v0.5.0+` `agmi update` authenticates
   detached Ed25519 `SHA256SUMS.sig` signatures against compiled keys before
   parsing manifests; `install.sh` and `<= v0.4.4` network updates verify
   `SHA256SUMS` over HTTPS only
   ([key custody & rotation](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
-- **Formal decision kernels:** Six `#![forbid(unsafe_code)]`, dependency-free
+- **Formal decision kernels:** Seven `#![forbid(unsafe_code)]`, dependency-free
   policy kernels (`outcome`, `lifecycle`, `answer_loop`, `reconciliation`,
-  `fairness`, `update_policy`) are verified with pinned Lean 4 (`v4.36.0`), a
-  differential Rust/Lean lockstep oracle, and Kani (`0.68.0`) bounded harnesses
+  `fairness`, `update_policy`, `origin_routing`) are verified with pinned
+  Lean 4 (`v4.36.0`), a differential Rust/Lean lockstep oracle, and Kani
+  (`0.68.0`) bounded harnesses
   ([`tools/verify-formal.py`](tools/verify-formal.py)).
-- **Runtime TCB:** Proofs cover only the six pure kernels under stated bounds;
+- **Runtime TCB:** Proofs cover only the seven pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
   external harnesses, and operational key custody remain outside the proofs
   ([TCB & trust boundaries](SECURITY.md#formal-verification-tcb-boundaries)).

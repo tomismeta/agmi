@@ -776,16 +776,29 @@ impl HostContext {
                 receipt_facts(op.kind, response, txid, &self.config.network.address, true);
             self.evaluate_read(key, result_facts.usable)?;
             op.next_at = not_before(self.retry_delay(op.kind, None));
-            self.store.record_evidence(
-                op.id,
-                &json!({"stage":"receipt","route":op.kind,
-                "status":response.status,"reason":match evidence {
+            let mut receipt_evidence = json!({
+                "stage": "receipt",
+                "route": op.kind,
+                "status": response.status,
+                "reason": match evidence {
                     Receipt::Final => "checkpoint_reported",
                     Receipt::Included => "included",
                     Receipt::Rejected => "rejected",
                     Receipt::Unresolved => "unresolved",
-                }}),
-            )?;
+                },
+                "shape": if response.body.is_object() {
+                    "object"
+                } else {
+                    "unavailable"
+                },
+            });
+            if let Some(retry_after) = response.retry_after_seconds {
+                receipt_evidence["retry_after_seconds"] = json!(retry_after);
+            }
+            if let Some(category) = crate::protocol::failure_category(response) {
+                receipt_evidence["error_category"] = json!(category);
+            }
+            self.store.record_evidence(op.id, &receipt_evidence)?;
             if result_facts.usable {
                 self.store.safety_observed(op.id)?;
             }
@@ -840,6 +853,9 @@ impl HostContext {
                     response_evidence(op.kind, ResponseSource::BoundJob, Some(response));
                 if let Outcome::Unknown { reason } = &outcome {
                     evidence.reason = reason.clone();
+                    if expiry_conflict {
+                        evidence.error_category = Some(BOUND_JOB_EXPIRY_CONFLICT.to_owned());
+                    }
                 }
                 self.store
                     .record_evidence(op.id, &serde_json::to_value(evidence)?)?;

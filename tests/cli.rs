@@ -2513,3 +2513,184 @@ fn update_production_binary_ignores_all_test_trust_environment_variables() {
         assert_eq!(error["error"]["code"], "update_trust_unavailable");
     }
 }
+
+#[test]
+fn cli_human_and_json_verify_reads_in_flight_logs_diagnostics_and_triage_retirement() {
+    use agmi::config::{Config, CountLimit, ParticipationMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let mut config = Config::default();
+    config.state_dir = dir.path().join("state");
+    config.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    config.network.chain = format!(
+        "test-waveb-cli-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    config.network.address = format!("poa1{}", "1".repeat(32));
+    config.network.credential_file = dir.path().join("cred");
+    fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+
+    let paused = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "pause"])
+        .output()
+        .unwrap();
+    assert!(paused.status.success(), "{paused:?}");
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    let mut policy = serde_json::to_value(&config).unwrap();
+    policy["capabilities"]["answer"]["mode"] = serde_json::json!("active");
+    policy["lane_revisions"] = serde_json::json!({"answer":"rev","judge":"rev","mine":"rev"});
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute("INSERT OR REPLACE INTO runtime_authority VALUES(1,1)", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_policy VALUES(1,?1)",
+        [policy.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_state(singleton,effective_revision,reload_blocked,capabilities,observed_at)
+         VALUES(1,'rev',0,?1,?2)",
+        rusqlite::params![
+            serde_json::json!({"answer":"active","judge":"off","mine":"off"}).to_string(),
+            at - 5
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO hosted_identity_evidence(singleton,status,observed_at,last_verified_at,rejection,legacy_failure)
+         VALUES(1,'verified',?1,?1,NULL,0)",
+        [at - 5],
+    )
+    .unwrap();
+    // 1. An in_flight read with stale past local_next_at must NEVER print `due now`.
+    db.execute(
+        "INSERT OR REPLACE INTO read_state(owner,purpose,resource,in_flight,started_at,last_success_at,status,local_next_at)
+         VALUES('answer','discovery','challenge',1,?1,?2,200,?3)",
+        rusqlite::params![at - 12, at - 60, at - 30],
+    )
+    .unwrap();
+    // 2. Linked operations + sanitized event diagnostic including bound_job_poll_outcome_unknown.
+    let req = serde_json::json!({"solver":{"kind":"answer","epoch":210}}).to_string();
+    db.execute(
+        "INSERT INTO operations(id,kind,work_key,state,request,job_id,txid,generation,revision,created_at,updated_at)
+         VALUES (1,'answer','210:fp','unknown',?1,NULL,NULL,0,'rev',?2,?2),
+                (2,'answer','210:fp','confirmed',?1,'job-2',?3,0,'rev',?4,?5)",
+        rusqlite::params![req, at - 100, "d".repeat(64), at - 50, at - 10],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES (2,1,1)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operation_evidence(operation_id,evidence,observed_at) VALUES (1,?1,?2)",
+        rusqlite::params![
+            serde_json::json!({
+                "stage": "submit",
+                "route": "answer",
+                "status": 503,
+                "reason": "response_shape_unknown",
+                "error_category": "invalid_json"
+            })
+            .to_string(),
+            at - 100
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(at,code,kind,operation_id)
+         VALUES (?1,'dispatch_outcome_unknown','answer',1),
+                (?2,'bound_job_poll_outcome_unknown','answer',2)",
+        rusqlite::params![at - 100, at - 40],
+    )
+    .unwrap();
+
+    // Verify `reads` human output: in_flight never says `due now`, includes sampled timestamp.
+    let reads_human = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["reads"])
+        .output()
+        .unwrap();
+    assert!(reads_human.status.success(), "{reads_human:?}");
+    let reads_text = String::from_utf8_lossy(&reads_human.stdout);
+    assert!(
+        reads_text.contains("sampled")
+            && reads_text.contains("in flight")
+            && !reads_text.contains("due now"),
+        "{reads_text}"
+    );
+
+    // Verify `logs` human output renders retry_of, reused, stage, HTTP status, failure_class, retry_decision.
+    let logs_human = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["logs"])
+        .output()
+        .unwrap();
+    assert!(logs_human.status.success(), "{logs_human:?}");
+    let logs_text = String::from_utf8_lossy(&logs_human.stdout);
+    assert!(
+        logs_text.contains("bound_job_poll_outcome_unknown (bound job poll uncertain)")
+            && logs_text.contains("retry_of=#1 (reused)")
+            && logs_text.contains("stage=bound_poll")
+            && logs_text.contains("HTTP 503 (invalid_json)")
+            && logs_text.contains("retry=fenced_unknown (duplicate_risk_fenced)"),
+        "{logs_text}"
+    );
+
+    // Verify `recover triage` human output reflects linked_answer_retry_enabled policy note (B3/U1).
+    let triage_human = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["recover", "triage"])
+        .output()
+        .unwrap();
+    assert!(triage_human.status.success(), "{triage_human:?}");
+    let triage_text = String::from_utf8_lossy(&triage_human.stdout);
+    assert!(
+        triage_text.contains("retry_uncertain_answers")
+            && triage_text.contains("linked_retries=[#2] (confirmed)"),
+        "{triage_text}"
+    );
+
+    // Verify `doctor` human output explains opt-in origin fallback trade-offs without leaking raw URLs (U10)
+    // and preserves policy-aware linked Answer retry wording even after 15 KiB compaction (B3).
+    let doctor_human = binary()
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    let doctor_text = String::from_utf8_lossy(&doctor_human.stdout);
+    assert!(
+        doctor_text.contains("Origin fallback: disabled")
+            && doctor_text.contains("avoids multi-origin trust")
+            && doctor_text.contains("retry_uncertain_answers")
+            && !doctor_text.contains("same-work replay remains fenced")
+            && !doctor_text.contains("https://"),
+        "{doctor_text}"
+    );
+}

@@ -295,4 +295,59 @@ mod summary_tests {
         );
         assert_eq!(value["rows"][1]["local_effect"], "final");
     }
+
+    #[test]
+    fn epoch_summary_aggregates_answerloop_quality_telemetry() {
+        let (_dir, config) = super::fixture();
+        let store = Store::open(&config).unwrap();
+        drop(store);
+        let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        let req = json!({
+            "solver": {
+                "epoch": 4,
+                "kind": "answer",
+                "words": ["amber", "harbor", "compass"],
+                "history": []
+            }
+        });
+        let ans = "The amber harbor compass guides every crossing. Safe passage follows.";
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,payload,generation,revision,created_at,updated_at)
+             VALUES (10,'answer','4:fp','confirmed',?1,?2,0,'test',1000,1100)",
+            rusqlite::params![req.to_string(), json!({"answer": ans}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES (10,'db1','4:fp',4,'rev','pdig','rdig','{\"max_calls_per_run\":5}',2000,'completed_winner','plan_completed',1000,1100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (1,10,0,'pitch',0,'{}','inv-et-0',1000,1020,'completed','captured','candidate_valid','captured',1000,1020),
+                    (2,10,1,'sharpen',1,'{}','inv-et-1',1025,1050,'completed','invalid','candidate_invalid','answer_too_long',1025,1050),
+                    (3,10,2,'select',1,'{}','inv-et-2',1055,1090,'completed','captured','keep_incumbent','incumbent_kept_tie',1055,1090)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let query = EpochQuery {
+            work_epoch: Some(4),
+            ..EpochQuery::default()
+        };
+        let value = render(&config, query, None, "not_selected").unwrap();
+        assert_eq!(value["summary"]["quality_telemetry"]["select_tie_count"], 1);
+        assert_eq!(
+            value["summary"]["quality_telemetry"]["invalid_slot_count"],
+            1
+        );
+        assert!(
+            value["summary"]["quality_telemetry"]["lint_tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "crammed_all_words_single_sentence")
+        );
+    }
 }

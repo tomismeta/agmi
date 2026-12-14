@@ -548,6 +548,7 @@ pub(super) struct HostContext {
     answerloop_prune_needed: bool,
     last_table_prune_at: Option<Instant>,
     last_runtime_state: Option<(RuntimeStateKey, Instant)>,
+    last_delivery_telemetry_revision: Option<u64>,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
     fresh_pace: [Option<(i64, FreshTarget, Instant)>; LaneId::COUNT],
 }

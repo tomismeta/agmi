@@ -630,3 +630,578 @@ fn epoch_page_aggregates_answerloop_and_judge_usage_without_fabricating_missing_
     assert_eq!(jdg["usage"]["input_tokens"], 800);
     assert_eq!(jdg["usage"]["output_tokens"], 120);
 }
+
+#[test]
+fn b9_u1_u4_c3_c5_epoch_page_projects_reused_answerloop_lineage_timings_restrictions_and_quality() {
+    let (_dir, store) = fixture();
+    let ts_now = now();
+    let restriction_at = ts_now + 600;
+    let identity = json!({
+        "chain": "poa-mainnet-1",
+        "address": format!("poa1{}", "1".repeat(32)),
+        "base_url": "https://api.example.invalid",
+    });
+    store
+        .db
+        .execute(
+            "UPDATE control SET identity=?1, paused=0 WHERE singleton=1",
+            [identity.to_string()],
+        )
+        .unwrap();
+    let req = json!({
+        "solver": {
+            "epoch": 199,
+            "kind": "answer",
+            "words": ["amber", "harbor", "compass"],
+            "history": []
+        }
+    });
+    // Crammed answer triggers `crammed_all_words_single_sentence` lint tag.
+    let crammed_answer =
+        "The amber harbor compass guides every night crossing. Safe passage follows.";
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,payload,generation,revision,created_at,updated_at)
+             VALUES (2607,'answer','199:fp','unknown',?1,?2,0,'rev',1000,1900)",
+            params![req.to_string(), json!({"answer": crammed_answer}).to_string()],
+        )
+        .unwrap();
+    let plan_json = json!({
+        "database_id": "db1",
+        "operation_id": 2607,
+        "work_key": "199:fp",
+        "pitch_count": 2,
+        "max_sharpen_rounds": 1,
+        "max_calls_per_run": 5,
+        "slot_timeout_seconds": 120,
+        "run_deadline_at": 2000
+    })
+    .to_string();
+    let plan_digest = crate::fs_util::sha256_hex(plan_json.as_bytes());
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,incumbent_slot_id,winner_slot_id,created_at,updated_at)
+             VALUES (2607,'db1','199:fp',199,'rev',?1,'rdig',?2,2000,'completed_winner','plan_completed',NULL,NULL,1000,1100)",
+            params![plan_digest, plan_json],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (1,2607,0,'pitch',0,'{}','inv-2607-0',1005,1050,'completed','captured','candidate_valid','captured',1005,1050),
+                    (2,2607,1,'sharpen',1,'{}','inv-2607-1',1055,1080,'completed','invalid','candidate_invalid','answer_too_long',1055,1080),
+                    (3,2607,2,'select',1,'{}','inv-2607-2',1085,1100,'completed','captured','keep_incumbent','incumbent_kept_tie',1085,1100)",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE answerloop_run SET incumbent_slot_id=1, winner_slot_id=1 WHERE operation_id=2607",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_timing(operation_id,retry_not_before,model_captured_at,dispatch_started_at,queued_since)
+             VALUES (2607,0,1100,1812,NULL)",
+            [],
+        )
+        .unwrap();
+    // Linked retry #2622 reuses #2607's AnswerLoop payload and confirms via receipt_included event.
+    let txid = "a".repeat(64);
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,payload,txid,generation,revision,created_at,updated_at)
+             VALUES (2622,'answer','199:fp','confirmed',?1,?2,?3,0,'rev',2400,2500)",
+            params![
+                req.to_string(),
+                json!({"answer": crammed_answer}).to_string(),
+                txid
+            ],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES (2622,2607,1)",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_timing(operation_id,retry_not_before,model_captured_at,dispatch_started_at,queued_since)
+             VALUES (2622,0,1100,2415,2418)",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO events(at,code,kind,operation_id) VALUES (2447,'receipt_included','answer',2622)",
+            [],
+        )
+        .unwrap();
+    let authority = format!(
+        "{}\n{}",
+        identity["chain"].as_str().unwrap(),
+        identity["address"].as_str().unwrap()
+    );
+    store
+        .db
+        .execute(
+            "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+             VALUES (?1,'https://api.example.invalid','account_authenticated','','server_retry_after',?2,?3,'req-1','test',1,1)",
+            params![authority, restriction_at, ts_now],
+        )
+        .unwrap();
+
+    let page = store.epoch_page(199, true, &[], None, 50, false).unwrap();
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let retry_row = rows.iter().find(|r| r["operation_id"] == 2622).unwrap();
+    assert_eq!(retry_row["mode"], "answerloop_reused");
+    assert_eq!(retry_row["payload_reused"], true);
+    assert_eq!(retry_row["reused_from_operation_id"], 2607);
+    assert_eq!(retry_row["retry_of"], 2607);
+    assert_eq!(retry_row["capture_to_dispatch_seconds"], 1315);
+    assert_eq!(retry_row["dispatch_to_queue_seconds"], 3);
+    assert_eq!(retry_row["dispatch_to_confirm_seconds"], 32);
+
+    let orig_row = rows.iter().find(|r| r["operation_id"] == 2607).unwrap();
+    assert_eq!(
+        orig_row["local_effect"], "unknown",
+        "original unknown state must remain immutable"
+    );
+    assert_eq!(orig_row["mode"], "answerloop");
+    assert_eq!(orig_row["linked_retries"][0]["operation_id"], 2622);
+    assert_eq!(orig_row["linked_retries"][0]["state"], "confirmed");
+    assert_eq!(orig_row["linked_retries"][0]["payload_reused"], true);
+    assert_eq!(orig_row["answerloop"]["deadline_headroom_seconds"], 900);
+    assert_eq!(
+        orig_row["answerloop"]["loop_headroom_at_finish_seconds"],
+        900
+    );
+    assert_eq!(
+        orig_row["answerloop"]["quality_telemetry"]["select_tie_count"],
+        1
+    );
+    assert_eq!(
+        orig_row["answerloop"]["quality_telemetry"]["invalid_slot_count"],
+        1
+    );
+    assert!(
+        orig_row["answerloop"]["quality_telemetry"]["lint_tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "crammed_all_words_single_sentence")
+    );
+    assert_eq!(orig_row["capture_to_dispatch_seconds"], 712);
+    assert!(orig_row["dispatch_to_confirm_seconds"].is_null());
+    // Unbound `unknown` has no next request scheduled on itself, while bound `confirmed` #2622
+    // awaits checkpoint receipt polling and carries the active read restriction.
+    assert!(orig_row.get("active_restriction_reason").is_none());
+    assert_eq!(retry_row["active_restriction_reason"], "server_restriction");
+    assert_eq!(retry_row["active_restriction_not_before"], restriction_at);
+
+    let insp_orig = store.inspect(2607).unwrap();
+    assert_eq!(insp_orig["state"], "unknown");
+    assert_eq!(insp_orig["linked_retries"][0]["operation_id"], 2622);
+    assert_eq!(insp_orig["capture_to_dispatch_seconds"], 712);
+    assert!(insp_orig.get("active_restriction_reason").is_none());
+
+    let insp_retry = store.inspect(2622).unwrap();
+    assert_eq!(insp_retry["retry_of"], 2607);
+    assert_eq!(insp_retry["payload_reused"], true);
+    assert_eq!(insp_retry["dispatch_to_confirm_seconds"], 32);
+    assert_eq!(
+        insp_retry["active_restriction_reason"],
+        "server_restriction"
+    );
+    assert_eq!(insp_retry["active_restriction_not_before"], restriction_at);
+}
+
+#[test]
+fn b1_b3_u1_u11_triage_separates_retired_past_epoch_bound_jobs_and_surfaces_retry_policy_and_lineage()
+ {
+    let (_dir, store) = fixture();
+    let at = now();
+    let mut cfg = Config::default();
+    cfg.network.chain = "poa-mainnet-1".to_owned();
+    cfg.network.address = format!("poa1{}", "1".repeat(32));
+    cfg.network.base_url = "https://api.example.invalid".to_owned();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .answer
+        .participation
+        .uncertainty_grace_seconds = 0;
+    cfg.capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.judge.participation.mode = ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .judge
+        .participation
+        .uncertainty_grace_seconds = 0;
+    cfg.capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities.mine.mode = Mode::Off;
+
+    let identity = json!({
+        "chain": cfg.network.chain,
+        "address": cfg.network.address,
+        "base_url": cfg.network.base_url,
+    });
+    store
+        .db
+        .execute(
+            "UPDATE control SET identity=?1, paused=0, generation=1 WHERE singleton=1",
+            [identity.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,1,1,?1,?1,199,?1,0,'fp','{}')",
+            [at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 30],
+        )
+        .unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+
+    // Past-epoch bound Judge job without inventory absence proof -> enters `current_bound`,
+    // yet 14d+ 404 decay has retired its automatic background polling.
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,binding_revision,created_at,updated_at,generation,revision)
+             VALUES (266,'judge','asgn-266','queued','job-266','{\"solver\":{\"kind\":\"judge\",\"epoch\":150}}',1,?1,?1,1,'r')",
+            [at - 15 * 86_400],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,remote_resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('judge','job','266:1',266,1,'job-266',0,50,0,?1,?1,NULL,404,?2,0,0)",
+            params![at - 10 * 86_400, at - 100],
+        )
+        .unwrap();
+    let mut p = store.binding_provenance_at(266, 1, at).unwrap();
+    p.bound_since = Some(at - 15 * 86_400);
+    p.first_observed_at = at - 15 * 86_400;
+    p.consecutive_404 = 2;
+    p.observer_authority_epoch = Some(1);
+    p.last_status = Some(404);
+    p.last_result_at = Some(at - 60);
+    store.save_reconciliation_provenance(266, &p).unwrap();
+
+    // Current unbound Answer unknown (#2607) with linked confirmed retry (#2622).
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
+             VALUES (2607,'answer','199:fp','unknown','{\"solver\":{\"kind\":\"answer\",\"epoch\":199}}',?1,?1,1,'r')",
+            [at - 600],
+        )
+        .unwrap();
+    let tx = "b".repeat(64);
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,txid,request,created_at,updated_at,generation,revision)
+             VALUES (2622,'answer','199:fp','confirmed',?1,'{\"solver\":{\"kind\":\"answer\",\"epoch\":199}}',?2,?2,1,'r')",
+            params![tx, at - 120],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES (2622,2607,1)",
+            [],
+        )
+        .unwrap();
+
+    let triage = store.uncertainty_triage(&cfg).unwrap();
+    let cur_bound = &triage["buckets"]["current_bound"];
+    assert_eq!(cur_bound["count"], 1);
+    assert_eq!(cur_bound["missing_job_retired_count"], 1);
+    assert_eq!(cur_bound["active_bound_count"], 0);
+    assert_eq!(cur_bound["automatic_eligible"], false);
+    assert!(
+        !cur_bound["recovery_path"]
+            .as_str()
+            .unwrap()
+            .contains("controller polls automatically"),
+        "retired bound bucket must never claim automatic polling: {}",
+        cur_bound["recovery_path"]
+    );
+    assert_eq!(cur_bound["sample_items"][0]["polling_retired"], true);
+    assert_eq!(cur_bound["sample_items"][0]["polling_status"], "retired");
+    assert_eq!(cur_bound["sample_items"][0]["automatic_eligible"], false);
+
+    assert_eq!(triage["active_background_bound_count"], 1);
+    assert_eq!(triage["retired_bound_count"], 1);
+    assert_eq!(triage["linked_answer_retry_enabled"], true);
+    assert_eq!(triage["linked_answer_retry_mode"], "automatic");
+
+    let unbound_path = triage["buckets"]["current_unbound"]["recovery_path"]
+        .as_str()
+        .unwrap();
+    assert!(unbound_path.contains("policy-authorized"));
+    assert!(unbound_path.contains("duplicate-submission"));
+    assert_eq!(
+        triage["buckets"]["current_unbound"]["sample_items"][0]["linked_retry_ids"],
+        json!([2622])
+    );
+    assert_eq!(
+        triage["buckets"]["current_unbound"]["sample_items"][0]["linked_retry_state"],
+        "confirmed"
+    );
+    assert_eq!(
+        triage["buckets"]["awaiting_checkpoint"]["sample_items"][0]["retry_of"],
+        2607
+    );
+}
+
+#[test]
+fn r1_6_final_op_without_confirmation_evidence_omits_dispatch_to_confirm_seconds() {
+    let (_dir, store) = fixture();
+    let req = json!({
+        "solver": {
+            "epoch": 205,
+            "kind": "answer",
+            "words": ["amber", "harbor", "compass"],
+            "history": []
+        }
+    })
+    .to_string();
+    let tx1 = "a".repeat(64);
+    let tx2 = "b".repeat(64);
+    let tx3 = "c".repeat(64);
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,payload,txid,generation,revision,created_at,updated_at)
+             VALUES (3001,'answer','205:fp1','final',?1,'{\"answer\":\"ok\"}',?2,0,'rev',900,5000),
+                    (3002,'answer','205:fp2','final',?1,'{\"answer\":\"ok\"}',?3,0,'rev',900,5000),
+                    (3003,'answer','205:fp3','confirmed',?1,'{\"answer\":\"ok\"}',?4,0,'rev',900,1030)",
+            params![req, tx1, tx2, tx3],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_timing(operation_id,retry_not_before,model_captured_at,dispatch_started_at,queued_since)
+             VALUES (3001,0,950,1000,1005),
+                    (3002,0,950,1000,1005),
+                    (3003,0,950,1000,1005)",
+            [],
+        )
+        .unwrap();
+    // Only finality event remains for #3001 and #3002 (receipt_included aged out).
+    store
+        .db
+        .execute(
+            "INSERT INTO events(at,code,kind,operation_id)
+             VALUES (5000,'checkpoint_coverage_reported','answer',3001),
+                    (5000,'checkpoint_coverage_reported','answer',3002)",
+            [],
+        )
+        .unwrap();
+    // #3002 preserves a confirmed resolution timestamp; #3001 only recorded final state.
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id,resolution)
+             VALUES (3001,?1),(3002,?2)",
+            params![
+                json!({"source":"bound_protocol_result","state":"final","at":5000}).to_string(),
+                json!({"source":"bound_protocol_result","state":"confirmed","at":1045}).to_string(),
+            ],
+        )
+        .unwrap();
+
+    let page = store.epoch_page(205, true, &[], None, 50, false).unwrap();
+    let rows = page["rows"].as_array().unwrap();
+
+    // #3001 (`final`, no receipt_included, no confirmed resolution) must return None rather than
+    // fabricating confirmation latency (4000s) from finality time.
+    let row_3001 = rows.iter().find(|r| r["operation_id"] == 3001).unwrap();
+    assert!(row_3001.get("dispatch_to_confirm_seconds").is_none());
+    let insp_3001 = store.inspect(3001).unwrap();
+    assert!(insp_3001["dispatch_to_confirm_seconds"].is_null());
+
+    // #3002 (`final`, aged-out event, preserved confirmed resolution timestamp) uses 1045 - 1000 = 45.
+    let row_3002 = rows.iter().find(|r| r["operation_id"] == 3002).unwrap();
+    assert_eq!(row_3002["dispatch_to_confirm_seconds"], 45);
+    let insp_3002 = store.inspect(3002).unwrap();
+    assert_eq!(insp_3002["dispatch_to_confirm_seconds"], 45);
+
+    // #3003 (`confirmed`, no events or resolution) still uses confirmed updated_at (1030 - 1000 = 30).
+    let row_3003 = rows.iter().find(|r| r["operation_id"] == 3003).unwrap();
+    assert_eq!(row_3003["dispatch_to_confirm_seconds"], 30);
+    let insp_3003 = store.inspect(3003).unwrap();
+    assert_eq!(insp_3003["dispatch_to_confirm_seconds"], 30);
+}
+
+#[test]
+fn r1_8_linked_answer_retry_mode_distinguishes_disabled_budget_and_manual_grant() {
+    let (_dir, store) = fixture();
+    let at = now();
+    let mut cfg = Config::default();
+    cfg.network.chain = "poa-mainnet-1".to_owned();
+    cfg.network.address = format!("poa1{}", "1".repeat(32));
+    cfg.network.base_url = "https://api.example.invalid".to_owned();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities
+        .answer
+        .participation
+        .retry_uncertain_answers = true;
+    cfg.capabilities
+        .answer
+        .participation
+        .uncertainty_grace_seconds = 0;
+    cfg.capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+
+    let identity = json!({
+        "chain": cfg.network.chain,
+        "address": cfg.network.address,
+        "base_url": cfg.network.base_url,
+    });
+    store
+        .db
+        .execute(
+            "UPDATE control SET identity=?1, paused=0, generation=1 WHERE singleton=1",
+            [identity.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 30],
+        )
+        .unwrap();
+
+    // Case 1: max_answer_attempts_per_epoch = 1 makes linked retries impossible -> "disabled".
+    cfg.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .answer
+        .participation
+        .max_answer_attempts_per_epoch = 1;
+    store.runtime_state(&cfg, false).unwrap();
+
+    let status_cap1 = store.status(&cfg).unwrap();
+    assert_eq!(
+        status_cap1["participation"]["linked_answer_retry_enabled"],
+        false
+    );
+    assert_eq!(
+        status_cap1["participation"]["linked_answer_retry_mode"],
+        "disabled"
+    );
+    assert_eq!(
+        status_cap1["participation"]["lanes"]["answer"]["linked_answer_retry_enabled"],
+        false
+    );
+    assert_eq!(
+        status_cap1["participation"]["lanes"]["answer"]["linked_answer_retry_mode"],
+        "disabled"
+    );
+
+    let triage_cap1 = store.uncertainty_triage(&cfg).unwrap();
+    assert_eq!(triage_cap1["linked_answer_retry_enabled"], false);
+    assert_eq!(triage_cap1["linked_answer_retry_mode"], "disabled");
+    let path_cap1 = triage_cap1["buckets"]["current_unbound"]["recovery_path"]
+        .as_str()
+        .unwrap();
+    assert!(path_cap1.contains("disabled under the current Answer policy"));
+    assert!(!path_cap1.contains("policy-authorized"));
+
+    // Case 2: ParticipationMode::Manual with budget >= 2 -> "manual_grant_required".
+    cfg.capabilities.answer.participation.mode = ParticipationMode::Manual;
+    cfg.capabilities
+        .answer
+        .participation
+        .max_answer_attempts_per_epoch = 2;
+    store.runtime_state(&cfg, false).unwrap();
+
+    let status_manual = store.status(&cfg).unwrap();
+    assert_eq!(
+        status_manual["participation"]["linked_answer_retry_enabled"],
+        true
+    );
+    assert_eq!(
+        status_manual["participation"]["linked_answer_retry_mode"],
+        "manual_grant_required"
+    );
+    assert_eq!(
+        status_manual["participation"]["lanes"]["answer"]["linked_answer_retry_enabled"],
+        true
+    );
+    assert_eq!(
+        status_manual["participation"]["lanes"]["answer"]["linked_answer_retry_mode"],
+        "manual_grant_required"
+    );
+
+    let triage_manual = store.uncertainty_triage(&cfg).unwrap();
+    assert_eq!(triage_manual["linked_answer_retry_enabled"], true);
+    assert_eq!(
+        triage_manual["linked_answer_retry_mode"],
+        "manual_grant_required"
+    );
+    let path_manual = triage_manual["buckets"]["current_unbound"]["recovery_path"]
+        .as_str()
+        .unwrap();
+    assert!(path_manual.contains("explicit manual authorization grant"));
+    assert!(!path_manual.contains("policy-authorized"));
+    let note_manual = triage_manual["note"].as_str().unwrap();
+    assert!(note_manual.contains("explicit manual authorization grant"));
+    assert!(!note_manual.contains("policy-authorized"));
+}

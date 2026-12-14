@@ -1,5 +1,6 @@
 use super::common::{
-    fmt_opt_bool, fmt_opt_u64, format_naturalness_flags, op_hash, opt_u64, short_chars,
+    fmt_opt_bool, fmt_opt_u64, format_linked_retries, format_naturalness_flags,
+    format_quality_telemetry, format_timing_diagnostics, op_hash, opt_u64, short_chars,
 };
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
@@ -45,7 +46,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         ui.bold("Epoch evidence:"),
         fmt_opt_u64(view.work_epoch),
         fmt_opt_u64(view.close_epoch),
-        ui.dim("(selected local page)")
+        ui.dim("(local journal page for selected epoch)")
     );
     let s = &view.summary;
     let _ = writeln!(
@@ -58,6 +59,13 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         fmt_opt_u64(s.pending_as_of_close),
         fmt_opt_u64(s.unknown_answer_outcomes)
     );
+    if let Some(qt) = s
+        .quality_telemetry
+        .as_ref()
+        .and_then(format_quality_telemetry)
+    {
+        let _ = writeln!(out, "Quality telemetry (local): {qt}");
+    }
     let reward = &view.account_close_reward;
     let _ = write!(
         out,
@@ -141,15 +149,37 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                 ui.status_badge(settlement)
             );
             if kind == "answer" {
-                let _ = write!(
-                    out,
-                    " · mode={}",
-                    if row.answerloop.is_some() {
-                        "answerloop"
-                    } else {
-                        "single-shot"
+                let mode_label = match row.mode.as_deref() {
+                    Some("answerloop_reused") => match row.reused_from_operation_id {
+                        Some(origin) => format!("answerloop (reused from #{origin})"),
+                        None => "answerloop (reused)".to_owned(),
+                    },
+                    Some("answerloop") => "answerloop".to_owned(),
+                    Some("single-shot") => {
+                        if row.payload_reused == Some(true)
+                            && let Some(origin) = row.reused_from_operation_id
+                        {
+                            format!("single-shot (reused from #{origin})")
+                        } else {
+                            "single-shot".to_owned()
+                        }
                     }
-                );
+                    Some(other) => other.to_owned(),
+                    None => {
+                        if row.answerloop.is_some() {
+                            "answerloop".to_owned()
+                        } else {
+                            "single-shot".to_owned()
+                        }
+                    }
+                };
+                let _ = write!(out, " · mode={mode_label}");
+            }
+            if let Some(retry_of) = row.retry_of {
+                let _ = write!(out, " · retry_of=#{retry_of}");
+            }
+            if let Some(linked) = format_linked_retries(&row.linked_retries) {
+                let _ = write!(out, " · linked retries: {linked}");
             }
             if let Some(attested) = row.mining.attested {
                 let _ = write!(out, " · attested={attested}");
@@ -161,6 +191,21 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                 let _ = write!(out, " · {}", ui.warn(&format!("lint=[{flags}]")));
             }
             let _ = writeln!(out);
+            if let Some(timings) = format_timing_diagnostics(
+                row.capture_to_dispatch_seconds,
+                row.dispatch_to_queue_seconds,
+                row.dispatch_to_confirm_seconds,
+            ) {
+                let _ = writeln!(out, "    timing: {timings}");
+            }
+            if let Some(reason) = row.active_restriction_reason.as_deref() {
+                let until = row
+                    .active_restriction_not_before
+                    .map_or_else(String::new, |ts| {
+                        format!(" (not before {})", ui.format_ts(ts))
+                    });
+                let _ = writeln!(out, "    wait: {reason}{until}");
+            }
             if let Some(al) = &row.answerloop {
                 let stage_count = |k: &str| al.stages.get(k).copied().unwrap_or(0);
                 let stop = al
@@ -171,16 +216,19 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                 let dur = al
                     .duration_seconds
                     .map_or_else(String::new, |s| format!(" · {}", Ui::format_duration(s)));
-                let headroom = al.deadline_headroom_seconds.map_or_else(String::new, |h| {
-                    let sign = if h >= 0 { '+' } else { '-' };
-                    format!(
-                        " · headroom_est={sign}{}",
-                        Ui::format_duration(h.unsigned_abs())
-                    )
+                let headroom = al
+                    .loop_headroom_at_finish_seconds
+                    .or(al.deadline_headroom_seconds)
+                    .map_or_else(String::new, |h| {
+                        let sign = if h >= 0 { '+' } else { '-' };
+                        format!(
+                            " · loop headroom at finish={sign}{}",
+                            Ui::format_duration(h.unsigned_abs())
+                        )
+                    });
+                let grade = al.winner_local_select_grade.map_or_else(String::new, |g| {
+                    format!(" · local Select grade={g}/3 (not jury score)")
                 });
-                let grade = al
-                    .winner_local_select_grade
-                    .map_or_else(String::new, |g| format!(" · local_select={g}/3 (not jury)"));
                 let rej: Vec<String> = al
                     .validation_rejections
                     .iter()
@@ -200,6 +248,13 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     stage_count("sharpen"),
                     stage_count("select"),
                 );
+                if let Some(qt) = al
+                    .quality_telemetry
+                    .as_ref()
+                    .and_then(format_quality_telemetry)
+                {
+                    let _ = writeln!(out, "    quality: {qt}");
+                }
                 if !al.stage_routes.is_empty() {
                     let route_parts: Vec<String> = ["pitch", "sharpen", "select"]
                         .into_iter()
@@ -215,19 +270,33 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                             });
                             let obs = entry.observed.as_ref().map(|o| {
                                 if let Some(m) = o.model.as_deref() {
-                                    m.to_owned()
+                                    (true, m.to_owned())
                                 } else if let Some(w) = o.winner_model.as_deref() {
-                                    format!("winner:{w}")
+                                    let suffix =
+                                        o.provider.as_deref().map_or_else(String::new, |p| {
+                                            format!(" (observed: unverified by {p})")
+                                        });
+                                    (true, format!("winner:{w}{suffix}"))
                                 } else if let Some(p) = o.provider.as_deref() {
-                                    format!("{p}(model=unreported)")
+                                    (false, format!("observed: unverified by {p}"))
                                 } else {
-                                    "unreported".to_owned()
+                                    (false, "observed: unverified".to_owned())
                                 }
                             });
                             match (req, obs) {
-                                (Some(r), Some(o)) => Some(format!("{stage}=req({r})/obs({o})")),
-                                (Some(r), None) => Some(format!("{stage}=req({r})")),
-                                (None, Some(o)) => Some(format!("{stage}=obs({o})")),
+                                (Some(r), Some((true, served))) => {
+                                    Some(format!("{stage}: requested {r} -> served {served}"))
+                                }
+                                (Some(r), Some((false, unverified))) => {
+                                    Some(format!("{stage}: requested {r} ({unverified})"))
+                                }
+                                (Some(r), None) => Some(format!("{stage}: requested {r}")),
+                                (None, Some((true, served))) => {
+                                    Some(format!("{stage}: served {served}"))
+                                }
+                                (None, Some((false, unverified))) => {
+                                    Some(format!("{stage}: {unverified}"))
+                                }
                                 (None, None) => None,
                             }
                         })
@@ -344,12 +413,49 @@ pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
         let ts = row
             .at
             .map_or_else(|| "unknown".to_owned(), |t| ui.format_datetime(t));
-        let event = row.event.as_deref().unwrap_or("unknown");
-        let kind = row.kind.as_deref().unwrap_or("-");
-        if let Some(op_id) = row.operation_id {
-            let _ = writeln!(out, "{}  {kind:<6}  #{op_id:<6}  {event}", ui.dim(&ts));
+        let raw_event = row.event.as_deref().unwrap_or("unknown");
+        let event = if raw_event == "bound_job_poll_outcome_unknown" {
+            "bound_job_poll_outcome_unknown (bound job poll uncertain)"
         } else {
-            let _ = writeln!(out, "{}  {kind:<6}  {event}", ui.dim(&ts));
+            raw_event
+        };
+        let kind = row.kind.as_deref().unwrap_or("-");
+        let mut details = Vec::new();
+        if let Some(parent) = row.retry_of {
+            if row.payload_reused == Some(true) {
+                details.push(format!("retry_of=#{parent} (reused)"));
+            } else {
+                details.push(format!("retry_of=#{parent}"));
+            }
+        }
+        if let Some(stage) = row.stage.as_deref() {
+            details.push(format!("stage={stage}"));
+        }
+        match (row.http_status, row.failure_class.as_deref()) {
+            (Some(status), Some(class)) => details.push(format!("HTTP {status} ({class})")),
+            (Some(status), None) => details.push(format!("HTTP {status}")),
+            (None, Some(class)) => details.push(format!("failure={class}")),
+            (None, None) => {}
+        }
+        match (row.retry_decision.as_deref(), row.retry_reason.as_deref()) {
+            (Some(dec), Some(reason)) => details.push(format!("retry={dec} ({reason})")),
+            (Some(dec), None) => details.push(format!("retry={dec}")),
+            (None, Some(reason)) => details.push(format!("reason={reason}")),
+            (None, None) => {}
+        }
+        let suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", details.join(" · "))
+        };
+        if let Some(op_id) = row.operation_id {
+            let _ = writeln!(
+                out,
+                "{}  {kind:<6}  #{op_id:<6}  {event}{suffix}",
+                ui.dim(&ts)
+            );
+        } else {
+            let _ = writeln!(out, "{}  {kind:<6}  {event}{suffix}", ui.dim(&ts));
         }
     }
 }

@@ -107,6 +107,7 @@ pub(super) struct ComponentView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ApiComponentView {
+    pub(super) state: Option<String>,
     pub(super) resources_truncated: Option<bool>,
     #[serde(deserialize_with = "de_default")]
     pub(super) identity: ComponentView,
@@ -125,6 +126,8 @@ pub(super) struct ComponentsView {
     pub(super) judge: ComponentView,
     #[serde(deserialize_with = "de_default")]
     pub(super) mine: ComponentView,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) database: ComponentView,
     #[serde(deserialize_with = "de_default")]
     pub(super) api: ApiComponentView,
 }
@@ -209,15 +212,31 @@ pub(super) struct InterventionView {
 #[serde(default)]
 pub(super) struct AnswerLoopStripView {
     pub(super) operation_id: Option<i64>,
+    pub(super) operation_state: Option<String>,
     pub(super) epoch: Option<u64>,
     pub(super) status: Option<String>,
     pub(super) slots_executed: Option<u64>,
+    pub(super) executed_slots: Option<u64>,
+    pub(super) planned_slots: Option<u64>,
     pub(super) max_calls_per_run: Option<u64>,
     pub(super) current_stage: Option<String>,
+    pub(super) terminal_slot_stage: Option<String>,
+    pub(super) terminal_slot_outcome: Option<String>,
+    pub(super) winner_retained: Option<bool>,
     pub(super) has_incumbent: Option<bool>,
     pub(super) run_deadline_at: Option<i64>,
     pub(super) stop_reason: Option<String>,
     pub(super) last_prelaunch_fault: Option<String>,
+    pub(super) linked_retry_operation_id: Option<i64>,
+    pub(super) linked_retry_state: Option<String>,
+    pub(super) linked_retry_txid_present: Option<bool>,
+    pub(super) linked_retry_payload_reused: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct LaneIntentView {
+    pub(super) effective_mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -271,6 +290,10 @@ pub(super) struct ModelStateView {
 #[serde(default)]
 pub(super) struct LaneWorkView {
     pub(super) progress: Option<String>,
+    pub(super) queue_oldest_pending_at: Option<i64>,
+    pub(super) last_progress_at: Option<i64>,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) intent: LaneIntentView,
     #[serde(deserialize_with = "de_default")]
     pub(super) intervention: InterventionView,
     #[serde(deserialize_with = "de_default")]
@@ -347,6 +370,9 @@ pub(super) struct RiskView {
 #[serde(default)]
 pub(super) struct ParticipationLaneRiskView {
     pub(super) retained_uncertainty_nonblocking: Option<bool>,
+    pub(super) linked_answer_retry_enabled: Option<bool>,
+    #[serde(default)]
+    pub(super) linked_answer_retry_mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -354,6 +380,9 @@ pub(super) struct ParticipationLaneRiskView {
 pub(super) struct ParticipationView {
     pub(super) unresolved_count: Option<u64>,
     pub(super) risk_admissions: Option<u64>,
+    pub(super) linked_answer_retry_enabled: Option<bool>,
+    #[serde(default)]
+    pub(super) linked_answer_retry_mode: Option<String>,
     #[serde(deserialize_with = "de_map")]
     pub(super) lanes: BTreeMap<String, ParticipationLaneRiskView>,
 }
@@ -403,25 +432,55 @@ pub(super) struct ReleaseAdvisoryView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct OriginEndpointStatusView {
+    pub(super) index: Option<u64>,
+    pub(super) role: Option<String>,
+    pub(super) last_success_at: Option<i64>,
+    pub(super) last_failure_at: Option<i64>,
+    pub(super) last_failure_reason: Option<String>,
+    pub(super) last_endpoint_class: Option<String>,
+    pub(super) usable_completions: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct OriginDeliveryView {
     pub(super) enabled: Option<bool>,
     pub(super) configured_origins: Option<u64>,
     pub(super) preferred_index: Option<u64>,
+    pub(super) last_switch_at: Option<i64>,
     pub(super) preference_until: Option<i64>,
     pub(super) last_switch_reason: Option<String>,
     pub(super) failover_count: Option<u64>,
+    pub(super) last_failover_at: Option<i64>,
+    pub(super) logical_requests_attempting_fallback: Option<u64>,
+    pub(super) usable_fallback_completions: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) origins: Vec<OriginEndpointStatusView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct OriginPolicyView {
     pub(super) status: Option<String>,
+    pub(super) configured: Option<bool>,
     pub(super) enabled: Option<bool>,
     pub(super) fallback_count: Option<u64>,
     pub(super) reason: Option<String>,
+    pub(super) file_revision: Option<String>,
+    pub(super) effective_revision: Option<String>,
+    pub(super) runtime_policy_revision: Option<String>,
     pub(super) runtime_matches_configured: Option<bool>,
     pub(super) multi_origin_trust_without_companion: Option<bool>,
     pub(super) shipped_minepoa: Option<bool>,
+    pub(super) note: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct PresentationView {
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) omitted_sections: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -434,9 +493,12 @@ pub(super) struct EpochDeliveryView {
 #[serde(default)]
 pub(super) struct DiagnosticView {
     pub(super) checked_at: Option<i64>,
+    pub(super) sampled_at: Option<i64>,
     pub(super) healthy: Option<bool>,
     pub(super) attention_required: Option<bool>,
     pub(super) reads_truncated: Option<bool>,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) presentation: PresentationView,
     #[serde(deserialize_with = "de_default")]
     pub(super) operational: StatusFieldView,
     #[serde(deserialize_with = "de_default")]
@@ -555,9 +617,11 @@ pub(super) struct SummaryControllerView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct SummaryLaneView {
+    pub(super) mode: Option<String>,
     pub(super) state: Option<String>,
     pub(super) progress: Option<String>,
     pub(super) intervention: Option<String>,
+    pub(super) reason: Option<String>,
     pub(super) next_at: Option<i64>,
 }
 
@@ -575,6 +639,7 @@ pub(super) struct SummaryParticipationView {
 #[serde(default)]
 pub(super) struct HealthSummaryView {
     pub(super) checked_at: Option<i64>,
+    pub(super) sampled_at: Option<i64>,
     pub(super) healthy: Option<bool>,
     pub(super) attention_required: Option<bool>,
     #[serde(deserialize_with = "de_default")]
@@ -719,6 +784,24 @@ pub(super) struct EpochUsageView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct QualityTelemetryView {
+    pub(super) select_tie_count: Option<u64>,
+    pub(super) invalid_slot_count: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) lint_tags: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct LinkedRetryView {
+    pub(super) operation_id: Option<i64>,
+    pub(super) state: Option<String>,
+    pub(super) payload_reused: Option<bool>,
+    pub(super) created_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct EpochSummaryView {
     pub(super) graded: Option<u64>,
     pub(super) passed: Option<u64>,
@@ -726,6 +809,8 @@ pub(super) struct EpochSummaryView {
     pub(super) expired: Option<u64>,
     pub(super) pending_as_of_close: Option<u64>,
     pub(super) unknown_answer_outcomes: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) quality_telemetry: Option<QualityTelemetryView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -784,9 +869,12 @@ pub(super) struct EpochAnswerLoopView {
     pub(super) stages: BTreeMap<String, u64>,
     pub(super) duration_seconds: Option<u64>,
     pub(super) deadline_headroom_seconds: Option<i64>,
+    pub(super) loop_headroom_at_finish_seconds: Option<i64>,
     pub(super) winner_local_select_grade: Option<u64>,
     #[serde(deserialize_with = "de_u64_map")]
     pub(super) validation_rejections: BTreeMap<String, u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) quality_telemetry: Option<QualityTelemetryView>,
     #[serde(deserialize_with = "de_map")]
     pub(super) stage_routes: BTreeMap<String, EpochStageRouteEntryView>,
     #[serde(deserialize_with = "de_vec")]
@@ -802,6 +890,17 @@ pub(super) struct EpochRowView {
     pub(super) kind: Option<String>,
     pub(super) work_epoch: Option<u64>,
     pub(super) local_effect: Option<String>,
+    pub(super) mode: Option<String>,
+    pub(super) payload_reused: Option<bool>,
+    pub(super) reused_from_operation_id: Option<i64>,
+    pub(super) retry_of: Option<i64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) linked_retries: Vec<LinkedRetryView>,
+    pub(super) capture_to_dispatch_seconds: Option<i64>,
+    pub(super) dispatch_to_queue_seconds: Option<i64>,
+    pub(super) dispatch_to_confirm_seconds: Option<i64>,
+    pub(super) active_restriction_reason: Option<String>,
+    pub(super) active_restriction_not_before: Option<i64>,
     #[serde(deserialize_with = "de_default")]
     pub(super) settlement: StatusFieldView,
     #[serde(deserialize_with = "de_default")]
@@ -874,6 +973,13 @@ pub(super) struct LogRowView {
     pub(super) event: Option<String>,
     pub(super) kind: Option<String>,
     pub(super) operation_id: Option<i64>,
+    pub(super) retry_of: Option<i64>,
+    pub(super) payload_reused: Option<bool>,
+    pub(super) stage: Option<String>,
+    pub(super) failure_class: Option<String>,
+    pub(super) http_status: Option<u16>,
+    pub(super) retry_decision: Option<String>,
+    pub(super) retry_reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -913,15 +1019,25 @@ pub(super) struct ReadRowView {
     pub(super) confirmed_finality: Option<bool>,
     pub(super) nonblocking_for_fresh_work: Option<bool>,
     pub(super) state: Option<String>,
+    pub(super) in_flight: Option<bool>,
+    pub(super) started_at: Option<i64>,
     pub(super) status: Option<u64>,
     pub(super) failures: Option<u64>,
     pub(super) failure_category: Option<String>,
+    pub(super) last_failure_at: Option<i64>,
     pub(super) cadence_reason: Option<String>,
     pub(super) decay_cadence_seconds: Option<u64>,
     pub(super) retired: Option<bool>,
+    pub(super) retirement_basis: Option<String>,
+    pub(super) consecutive_404: Option<u8>,
+    pub(super) binding_age_seconds: Option<i64>,
     pub(super) settlement_window_closed: Option<bool>,
     pub(super) automatic_eligible: Option<bool>,
     pub(super) effective_next_at: Option<i64>,
+    pub(super) effective_due_in_seconds: Option<i64>,
+    pub(super) floor_source: Option<String>,
+    pub(super) operation_next_at: Option<i64>,
+    pub(super) reconciliation_service_not_before: Option<i64>,
     pub(super) next_at: Option<i64>,
     pub(super) last_success_at: Option<i64>,
     pub(super) reconfirming_404_streak: Option<u8>,
@@ -929,8 +1045,13 @@ pub(super) struct ReadRowView {
 }
 
 impl ReadRowView {
+    pub(super) fn is_in_flight(&self) -> bool {
+        self.in_flight == Some(true) || self.state.as_deref() == Some("in_flight")
+    }
+
     pub(super) fn is_retired(&self) -> bool {
         self.cadence_reason.as_deref() == Some("missing_job_retired")
+            || self.retirement_basis.as_deref() == Some("14d_404_streak")
             || self.retired == Some(true)
             || self.decay_cadence_seconds == Some(0)
     }
@@ -941,7 +1062,7 @@ impl ReadRowView {
     }
 
     pub(super) fn reconfirming_404(&self) -> Option<(u8, u8)> {
-        if self.is_retired() || self.is_settlement_closed() {
+        if self.is_in_flight() || self.is_retired() || self.is_settlement_closed() {
             return None;
         }
         Some((
@@ -951,7 +1072,7 @@ impl ReadRowView {
     }
 
     pub(super) fn polling_next_at(&self) -> Option<i64> {
-        if self.is_retired() || self.is_settlement_closed() {
+        if self.is_in_flight() || self.is_retired() || self.is_settlement_closed() {
             return None;
         }
         if let Some(ts) = self.effective_next_at {
@@ -967,6 +1088,7 @@ impl ReadRowView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ReadsView {
+    pub(super) sampled_at: Option<i64>,
     pub(super) reads_truncated: Option<bool>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery: Option<OriginDeliveryView>,
@@ -994,6 +1116,12 @@ pub(super) struct TriageSampleItemView {
     pub(super) last_error_category: Option<String>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) category_history: Vec<String>,
+    pub(super) polling_retired: Option<bool>,
+    pub(super) polling_status: Option<String>,
+    pub(super) retry_of: Option<i64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) linked_retry_ids: Vec<i64>,
+    pub(super) linked_retry_state: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1007,7 +1135,9 @@ pub(super) struct TriageBucketView {
     #[serde(deserialize_with = "de_vec")]
     pub(super) sample_operation_ids: Vec<i64>,
     pub(super) sample_truncated: Option<bool>,
+    pub(super) active_bound_count: Option<u64>,
     pub(super) missing_job_retired_count: Option<u64>,
+    pub(super) automatic_eligible: Option<bool>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) sample_items: Vec<TriageSampleItemView>,
     pub(super) recovery_path: Option<String>,
@@ -1019,6 +1149,11 @@ pub(super) struct RecoveryTriageView {
     pub(super) total_unresolved: Option<u64>,
     pub(super) actionable_count: Option<u64>,
     pub(super) retained_count: Option<u64>,
+    pub(super) active_background_bound_count: Option<u64>,
+    pub(super) retired_bound_count: Option<u64>,
+    pub(super) linked_answer_retry_enabled: Option<bool>,
+    #[serde(default)]
+    pub(super) linked_answer_retry_mode: Option<String>,
     pub(super) latest_observed_epoch: Option<u64>,
     #[serde(deserialize_with = "de_default")]
     pub(super) filters: TriageFiltersView,
@@ -1105,6 +1240,13 @@ pub(super) struct RecoveryInspectView {
     pub(super) txid: Option<String>,
     pub(super) retry_of: Option<i64>,
     pub(super) payload_reused: Option<bool>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) linked_retries: Vec<LinkedRetryView>,
+    pub(super) capture_to_dispatch_seconds: Option<i64>,
+    pub(super) dispatch_to_queue_seconds: Option<i64>,
+    pub(super) dispatch_to_confirm_seconds: Option<i64>,
+    pub(super) active_restriction_reason: Option<String>,
+    pub(super) active_restriction_not_before: Option<i64>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) risk_admissions: Vec<Value>,
     #[serde(deserialize_with = "de_obj")]
@@ -1203,6 +1345,8 @@ pub(super) struct SimulateAnswerView {
     #[serde(deserialize_with = "de_obj")]
     pub(super) winner_naturalness: Option<NaturalnessView>,
     #[serde(deserialize_with = "de_obj")]
+    pub(super) quality_telemetry: Option<QualityTelemetryView>,
+    #[serde(deserialize_with = "de_obj")]
     pub(super) simulated_local_comparison: Option<SimulateComparisonView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) failed_slot: Option<SimulateFailedSlotView>,
@@ -1249,6 +1393,8 @@ pub(super) struct SimulateRunRowView {
     pub(super) identical_unassessed: Option<bool>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) failed_slot: Option<SimulateFailedSlotView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) quality_telemetry: Option<QualityTelemetryView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1278,6 +1424,8 @@ pub(super) struct SimulateBatchView {
     pub(super) assessed_comparisons: Option<u64>,
     pub(super) undecided: Option<u64>,
     pub(super) errors: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) quality_telemetry: Option<QualityTelemetryView>,
     pub(super) total_calls: Option<u64>,
     pub(super) total_calls_used_known: Option<u64>,
     pub(super) epochs_with_unknown_calls_used: Option<u64>,

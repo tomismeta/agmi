@@ -2927,7 +2927,7 @@ fn omp_model_unreported_replaces_model_null_in_human_output_while_json_stays_nul
     );
     let epoch_out = render_human("epoch", &epoch_data, &ui);
     assert!(
-        epoch_out.contains("pitch=req(omp:openai-codex/gpt-5)/obs(omp(model=unreported))"),
+        epoch_out.contains("pitch: requested omp:openai-codex/gpt-5 (observed: unverified by omp)"),
         "{epoch_out}"
     );
     assert!(!epoch_out.contains("model=null"), "{epoch_out}");
@@ -2981,12 +2981,12 @@ fn omp_model_unreported_replaces_model_null_in_human_output_while_json_stays_nul
     });
     let inspect_out = render_human("recovery_inspect", &inspect_data, &ui);
     assert!(
-        inspect_out.contains("route=omp:gpt-5 -> omp(model=unreported)"),
+        inspect_out.contains("route=omp:gpt-5 (observed: unverified by omp)"),
         "{inspect_out}"
     );
     assert!(
         inspect_out.contains(
-            "route=omp:alias -> openrouter(model=unreported, winner=anthropic:claude-sonnet)"
+            "route=omp:alias -> winner:anthropic:claude-sonnet (observed: unverified by openrouter)"
         ),
         "{inspect_out}"
     );
@@ -3283,9 +3283,14 @@ fn doctor_compact_surfaces_release_refusal_reason_clear_repairs_core_ok_and_verb
         "fixture must exercise Pass-5 extended_details compaction: {}",
         report["presentation"]
     );
+    assert_eq!(
+        report["components"]["controller"]["state"], "ok",
+        "B2 Pass-5 compaction preserves minimal components.controller.state: {}",
+        report["components"]
+    );
     assert!(
-        report["components"].get("controller").is_none(),
-        "Pass-5 compaction omits components.controller: {}",
+        report["components"]["controller"].get("reasons").is_none(),
+        "Pass-5 compaction still trims verbose controller details: {}",
         report["components"]
     );
     assert!(
@@ -3326,6 +3331,10 @@ fn doctor_compact_surfaces_release_refusal_reason_clear_repairs_core_ok_and_verb
 
     // When a core issue is present and components.controller was omitted, do NOT claim Core: ok.
     let mut degraded_core = report.clone();
+    degraded_core["components"]
+        .as_object_mut()
+        .unwrap()
+        .remove("controller");
     degraded_core["issues"] = json!(["controller_stale"]);
     let degraded_rendered = render_human("doctor", &degraded_core, &ui);
     assert!(

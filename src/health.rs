@@ -115,6 +115,24 @@ impl Default for Options {
     }
 }
 
+fn sanitize_origin_failure_reason(code: &str) -> Option<&'static str> {
+    match code {
+        "connect" => Some("connect"),
+        "header_timeout" => Some("header_timeout"),
+        "stale_connection" => Some("stale_connection"),
+        "edge_unavailable" => Some("edge_unavailable"),
+        _ => None,
+    }
+}
+
+fn sanitize_origin_endpoint_class(code: &str) -> Option<&'static str> {
+    match code {
+        "read" => Some("read"),
+        "effect" => Some("effect"),
+        _ => None,
+    }
+}
+
 /// Strictly allowlist sanitized origin-delivery fields (bounded indices, counts,
 /// timestamps, and static failure codes — never raw URLs, credentials, or HTTP text).
 pub(crate) fn sanitize_origin_delivery(value: &Value) -> Option<Value> {
@@ -145,27 +163,133 @@ pub(crate) fn sanitize_origin_delivery(value: &Value) -> Option<Value> {
     let last_switch_reason = obj
         .get("last_switch_reason")
         .and_then(Value::as_str)
-        .and_then(|code| match code {
-            "connect" => Some("connect"),
-            "header_timeout" => Some("header_timeout"),
-            "stale_connection" => Some("stale_connection"),
-            "edge_unavailable" => Some("edge_unavailable"),
-            _ => None,
-        });
+        .and_then(sanitize_origin_failure_reason);
     let failover_count = obj
         .get("failover_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    Some(json!({
-        "enabled": enabled,
-        "policy_revision": policy_revision,
-        "configured_origins": configured_origins,
-        "preferred_index": if enabled { preferred_index } else { 0 },
-        "last_switch_at": last_switch_at,
-        "preference_until": preference_until,
-        "last_switch_reason": last_switch_reason,
-        "failover_count": failover_count,
-    }))
+    let last_failover_at = obj
+        .get("last_failover_at")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts >= 0);
+    let logical_requests_attempting_fallback = obj
+        .get("logical_requests_attempting_fallback")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let usable_fallback_completions = obj
+        .get("usable_fallback_completions")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(logical_requests_attempting_fallback);
+
+    let mut sanitized = serde_json::Map::new();
+    sanitized.insert("enabled".to_owned(), json!(enabled));
+    sanitized.insert("policy_revision".to_owned(), json!(policy_revision));
+    sanitized.insert("configured_origins".to_owned(), json!(configured_origins));
+    sanitized.insert(
+        "preferred_index".to_owned(),
+        json!(if enabled { preferred_index } else { 0 }),
+    );
+    sanitized.insert("last_switch_at".to_owned(), json!(last_switch_at));
+    sanitized.insert("preference_until".to_owned(), json!(preference_until));
+    sanitized.insert("last_switch_reason".to_owned(), json!(last_switch_reason));
+    sanitized.insert("failover_count".to_owned(), json!(failover_count));
+    if let Some(ts) = last_failover_at {
+        sanitized.insert("last_failover_at".to_owned(), json!(ts));
+    }
+    if logical_requests_attempting_fallback > 0 {
+        sanitized.insert(
+            "logical_requests_attempting_fallback".to_owned(),
+            json!(logical_requests_attempting_fallback),
+        );
+    }
+    if usable_fallback_completions > 0 {
+        sanitized.insert(
+            "usable_fallback_completions".to_owned(),
+            json!(usable_fallback_completions),
+        );
+    }
+    if enabled && let Some(raw_origins) = obj.get("origins").and_then(Value::as_array) {
+        let mut seen = [false; crate::net::origins::MAX_CANDIDATE_ORIGINS];
+        let mut origins = Vec::new();
+        for entry in raw_origins
+            .iter()
+            .take(crate::net::origins::MAX_CANDIDATE_ORIGINS)
+        {
+            let Some(ep) = entry.as_object() else {
+                continue;
+            };
+            let Some(index) = ep
+                .get("index")
+                .and_then(Value::as_u64)
+                .filter(|&idx| idx < configured_origins)
+            else {
+                continue;
+            };
+            let idx_slot = index as usize;
+            if idx_slot >= seen.len() || seen[idx_slot] {
+                continue;
+            }
+            let expected_role = if index == 0 { "primary" } else { "fallback" };
+            if ep.get("role").and_then(Value::as_str) != Some(expected_role) {
+                continue;
+            }
+            seen[idx_slot] = true;
+            let mut ep_out = serde_json::Map::new();
+            ep_out.insert("index".to_owned(), json!(index));
+            ep_out.insert("role".to_owned(), json!(expected_role));
+            if let Some(ts) = ep
+                .get("last_success_at")
+                .and_then(Value::as_i64)
+                .filter(|&ts| ts >= 0)
+            {
+                ep_out.insert("last_success_at".to_owned(), json!(ts));
+            }
+            if let Some(ts) = ep
+                .get("last_failure_at")
+                .and_then(Value::as_i64)
+                .filter(|&ts| ts >= 0)
+            {
+                ep_out.insert("last_failure_at".to_owned(), json!(ts));
+            }
+            if let Some(reason) = ep
+                .get("last_failure_reason")
+                .and_then(Value::as_str)
+                .and_then(sanitize_origin_failure_reason)
+            {
+                ep_out.insert("last_failure_reason".to_owned(), json!(reason));
+            }
+            if let Some(class) = ep
+                .get("last_endpoint_class")
+                .and_then(Value::as_str)
+                .and_then(sanitize_origin_endpoint_class)
+            {
+                ep_out.insert("last_endpoint_class".to_owned(), json!(class));
+            }
+            if let Some(count) = ep
+                .get("usable_completions")
+                .and_then(Value::as_u64)
+                .filter(|&c| c > 0)
+            {
+                ep_out.insert("usable_completions".to_owned(), json!(count));
+            }
+            origins.push(Value::Object(ep_out));
+        }
+        if !origins.is_empty() {
+            sanitized.insert("origins".to_owned(), Value::Array(origins));
+        }
+    }
+    Some(Value::Object(sanitized))
+}
+
+/// Sanitize `origin_delivery`, optionally omitting the per-origin array when
+/// compacting under tight diagnostic byte budgets.
+pub(crate) fn compact_origin_delivery(value: &Value, include_origins: bool) -> Option<Value> {
+    let mut delivery = sanitize_origin_delivery(value)?;
+    if !include_origins && let Some(obj) = delivery.as_object_mut() {
+        obj.remove("origins");
+    }
+    Some(delivery)
 }
 
 /// Extract the store-validated top-level `origin_delivery` snapshot.
@@ -484,6 +608,9 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
                 "reads": reads,
                 "reads_truncated": status["reads_truncated"] == true
             });
+            if let Some(sampled_at) = status["sampled_at"].as_i64().filter(|&ts| ts >= 0) {
+                out["sampled_at"] = json!(sampled_at);
+            }
             if let Some(delivery) = extract_origin_delivery(&status) {
                 out["origin_delivery"] = delivery;
             }
@@ -987,6 +1114,9 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "pending_age_seconds":age(&status["pending"]["created_at"],at),"admission_blocked":admission,
     });
     result["oldest_unresolved_operation"] = status["oldest_unresolved_operation"].clone();
+    if let Some(sampled_at) = status["sampled_at"].as_i64().filter(|&ts| ts >= 0) {
+        result["sampled_at"] = json!(sampled_at);
+    }
     result["oldest_unresolved_since"] = status["oldest_unresolved_since"].clone();
     result["oldest_unresolved_age_seconds"] = json!(age(&status["oldest_unresolved_since"], at));
     result["affected_capabilities"] = status["affected_capabilities"].clone();
@@ -1554,9 +1684,17 @@ pub fn summary_report(report: &Value) -> Value {
         "next_actions": report["next_actions"],
         "evidence": "local_only",
     });
+    if let Some(sampled_at) = report["sampled_at"].as_i64().filter(|&ts| ts >= 0) {
+        summary["sampled_at"] = json!(sampled_at);
+    }
     if let Some(delivery) = extract_origin_delivery(report)
         && delivery["enabled"] == true
-        && delivery["preferred_index"].as_u64().unwrap_or(0) > 0
+        && (delivery["preferred_index"].as_u64().unwrap_or(0) > 0
+            || delivery["failover_count"].as_u64().unwrap_or(0) > 0
+            || delivery["logical_requests_attempting_fallback"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0)
     {
         summary["origin_delivery"] = delivery;
     }
@@ -2634,5 +2772,162 @@ mod origin_delivery_tests {
             enrich_status(&mut observed, options, 10000);
             assert!(observed.get("origin_delivery").is_none());
         }
+    }
+
+    #[test]
+    fn sanitize_origin_delivery_clamps_additive_fields_bounds_origins_and_strips_raw_urls() {
+        let raw = json!({
+            "enabled": true,
+            "policy_revision": "b".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 0,
+            "last_switch_at": 9995,
+            "preference_until": null,
+            "last_switch_reason": "edge_unavailable",
+            "failover_count": 3,
+            "last_failover_at": 9950,
+            "logical_requests_attempting_fallback": 10,
+            "usable_fallback_completions": 99,
+            "raw_url": "https://secret-origin.invalid/api",
+            "origins": [
+                {
+                    "index": 0,
+                    "role": "primary",
+                    "last_success_at": 9995,
+                    "last_failure_at": 9940,
+                    "last_failure_reason": "edge_unavailable",
+                    "last_endpoint_class": "read",
+                    "usable_completions": 12,
+                    "url": "https://primary.secret.invalid"
+                },
+                {
+                    "index": 1,
+                    "role": "fallback",
+                    "last_success_at": 9960,
+                    "last_endpoint_class": "effect",
+                    "usable_completions": 8,
+                    "host": "mirror.secret.invalid"
+                },
+                {
+                    "index": 1,
+                    "role": "fallback",
+                    "usable_completions": 999
+                },
+                {
+                    "index": 0,
+                    "role": "fallback",
+                    "usable_completions": 1
+                },
+                {
+                    "index": 2,
+                    "role": "fallback",
+                    "usable_completions": 1
+                }
+            ]
+        });
+        let sanitized = sanitize_origin_delivery(&raw).expect("valid origin_delivery");
+        let serialized = sanitized.to_string();
+        assert!(!serialized.contains("secret"));
+        assert!(!serialized.contains("https://"));
+        assert_eq!(sanitized["last_failover_at"], 9950);
+        assert_eq!(sanitized["logical_requests_attempting_fallback"], 10);
+        // Usable fallback completions MUST be clamped to <= logical_requests_attempting_fallback.
+        assert_eq!(sanitized["usable_fallback_completions"], 10);
+        let origins = sanitized["origins"].as_array().unwrap();
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0]["index"], 0);
+        assert_eq!(origins[0]["role"], "primary");
+        assert_eq!(origins[0]["last_failure_reason"], "edge_unavailable");
+        assert_eq!(origins[0]["last_endpoint_class"], "read");
+        assert_eq!(origins[0]["usable_completions"], 12);
+        assert!(origins[0].get("url").is_none());
+        assert_eq!(origins[1]["index"], 1);
+        assert_eq!(origins[1]["role"], "fallback");
+        assert_eq!(origins[1]["last_endpoint_class"], "effect");
+        assert!(origins[1].get("host").is_none());
+
+        let compact = compact_origin_delivery(&raw, false).unwrap();
+        assert!(compact.get("origins").is_none());
+        assert_eq!(compact["failover_count"], 3);
+        assert_eq!(compact["usable_fallback_completions"], 10);
+    }
+
+    #[test]
+    fn summary_report_retains_origin_delivery_on_primary_after_failover_without_resurrecting_raw_policy()
+     {
+        let (_, options, mut status) = tests::fixture();
+        status["process_identity"] = json!("observed_match");
+        // Clean primary with zero failovers and zero fallback attempts stays omitted in summary.
+        status["origin_delivery"] = json!({
+            "enabled": true,
+            "policy_revision": "c".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 0,
+            "last_switch_at": null,
+            "preference_until": null,
+            "last_switch_reason": null,
+            "failover_count": 0
+        });
+        let quiet_report = evaluate_evidence(options, &status, 10000);
+        assert!(
+            summary_report(&quiet_report)
+                .get("origin_delivery")
+                .is_none()
+        );
+
+        // Returning to primary (`preferred_index == 0`) with nonzero failover_count retains summary.
+        status["origin_delivery"] = json!({
+            "enabled": true,
+            "policy_revision": "c".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 0,
+            "last_switch_at": 9990,
+            "preference_until": null,
+            "last_switch_reason": null,
+            "failover_count": 2,
+            "last_failover_at": 9900,
+            "logical_requests_attempting_fallback": 5,
+            "usable_fallback_completions": 4
+        });
+        let recovered_report = evaluate_evidence(options, &status, 10000);
+        let summary = summary_report(&recovered_report);
+        assert_eq!(summary["origin_delivery"]["preferred_index"], 0);
+        assert_eq!(summary["origin_delivery"]["failover_count"], 2);
+        assert_eq!(summary["origin_delivery"]["last_failover_at"], 9900);
+        assert_eq!(
+            summary["origin_delivery"]["logical_requests_attempting_fallback"],
+            5
+        );
+        assert_eq!(summary["origin_delivery"]["usable_fallback_completions"], 4);
+
+        // Even with nonzero fallback attempts and failover_count == 0, retain in summary.
+        status["origin_delivery"]["failover_count"] = json!(0);
+        let attempt_report = evaluate_evidence(options, &status, 10000);
+        assert_eq!(
+            summary_report(&attempt_report)["origin_delivery"]["logical_requests_attempting_fallback"],
+            5
+        );
+
+        // Rejected nested raw policy is still never resurrected.
+        status.as_object_mut().unwrap().remove("origin_delivery");
+        status["effective_runtime"]["policy"]["origin_delivery"] = json!({
+            "enabled": true,
+            "policy_revision": "c".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 0,
+            "last_switch_at": 9990,
+            "preference_until": null,
+            "last_switch_reason": null,
+            "failover_count": 4,
+            "logical_requests_attempting_fallback": 6,
+            "usable_fallback_completions": 6
+        });
+        let rejected_report = evaluate_evidence(options, &status, 10000);
+        assert!(rejected_report.get("origin_delivery").is_none());
+        assert!(
+            summary_report(&rejected_report)
+                .get("origin_delivery")
+                .is_none()
+        );
     }
 }

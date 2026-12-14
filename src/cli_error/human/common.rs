@@ -3,7 +3,8 @@ use crate::cli_error::render_argv;
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
     AnswerLoopStripView, ComponentView, CurrentEpochView, DiagnosticView, InterventionView,
-    NaturalnessView, OriginDeliveryView, ReadinessView, ReleaseAdvisoryView, RouteView,
+    LinkedRetryView, NaturalnessView, OriginDeliveryView, QualityTelemetryView, ReadinessView,
+    ReleaseAdvisoryView, RouteView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
@@ -162,24 +163,113 @@ pub(super) fn format_route_short(route: Option<&RouteView>) -> String {
     }
 }
 
+pub(super) fn format_quality_telemetry(qt: &QualityTelemetryView) -> Option<String> {
+    if qt.select_tie_count.is_none() && qt.invalid_slot_count.is_none() && qt.lint_tags.is_empty() {
+        return None;
+    }
+    let ties = qt.select_tie_count.unwrap_or(0);
+    let invalid = qt.invalid_slot_count.unwrap_or(0);
+    let lint = if qt.lint_tags.is_empty() {
+        "none".to_owned()
+    } else {
+        qt.lint_tags.join(",")
+    };
+    Some(format!("ties={ties}, invalid_slots={invalid}, lint={lint}"))
+}
+
+pub(super) fn format_timing_diagnostics(
+    capture_to_dispatch: Option<i64>,
+    dispatch_to_queue: Option<i64>,
+    dispatch_to_confirm: Option<i64>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    for (val, label) in [
+        (capture_to_dispatch, "capture->dispatch"),
+        (dispatch_to_queue, "dispatch->queue"),
+        (dispatch_to_confirm, "dispatch->confirm"),
+    ] {
+        if let Some(secs) = val.filter(|&s| s >= 0) {
+            parts.push(format!("{label} {}", Ui::format_duration(secs as u64)));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub(super) fn format_linked_retries(retries: &[LinkedRetryView]) -> Option<String> {
+    let items: Vec<String> = retries
+        .iter()
+        .filter_map(|r| {
+            let id = r.operation_id?;
+            let mut tags = Vec::new();
+            if let Some(state) = r.state.as_deref() {
+                tags.push(state);
+            }
+            if r.payload_reused == Some(true) {
+                tags.push("reused");
+            }
+            if tags.is_empty() {
+                Some(format!("#{id}"))
+            } else {
+                Some(format!("#{id} ({})", tags.join(", ")))
+            }
+        })
+        .collect();
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
+fn terminal_slot_outcome_label(outcome: &str) -> &str {
+    match outcome {
+        "identical_to_incumbent" => "identical to incumbent",
+        "not_started" => "not started",
+        other => other,
+    }
+}
+
 pub(super) fn render_answerloop_strip(out: &mut String, al: &AnswerLoopStripView, ui: &Ui) {
     let status = al.status.as_deref().unwrap_or("unknown");
+    let op_part = match al.operation_state.as_deref() {
+        Some(op_state) => format!(
+            "{} ({})",
+            op_hash(al.operation_id),
+            ui.status_badge(op_state)
+        ),
+        None => op_hash(al.operation_id),
+    };
+    let executed = al.executed_slots.or(al.slots_executed).unwrap_or(0);
+    let planned = opt_u64(al.planned_slots.or(al.max_calls_per_run), "?");
     let _ = write!(
         out,
-        "{} op {} · epoch {} · {} · slot {}/{} ({}) · incumbent={}",
+        "{} op {op_part} · epoch {} · {}",
         ui.bold("AnswerLoop:"),
-        op_hash(al.operation_id),
         opt_u64(al.epoch, "?"),
         ui.status_badge(status),
-        al.slots_executed.unwrap_or(0),
-        opt_u64(al.max_calls_per_run, "?"),
-        al.current_stage.as_deref().unwrap_or("pending"),
-        if al.has_incumbent == Some(true) {
-            "yes"
-        } else {
-            "no"
-        }
     );
+    if al.stop_reason.is_some()
+        && let (Some(term_stage), Some(term_outcome)) = (
+            al.terminal_slot_stage.as_deref(),
+            al.terminal_slot_outcome.as_deref(),
+        )
+    {
+        let _ = write!(
+            out,
+            " · {executed}/{planned} executed; last: {term_stage} {}",
+            terminal_slot_outcome_label(term_outcome)
+        );
+        if al.winner_retained == Some(true) {
+            out.push_str("; winner retained");
+        }
+    } else {
+        let _ = write!(
+            out,
+            " · slot {executed}/{planned} ({}) · incumbent={}",
+            al.current_stage.as_deref().unwrap_or("pending"),
+            if al.has_incumbent == Some(true) {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+    }
     if al.stop_reason.is_none()
         && matches!(status, "active" | "running" | "pending")
         && let Some(deadline) = al.run_deadline_at
@@ -188,6 +278,15 @@ pub(super) fn render_answerloop_strip(out: &mut String, al: &AnswerLoopStripView
     }
     if let Some(stop) = al.stop_reason.as_deref() {
         let _ = write!(out, " · stop={stop}");
+    }
+    if let Some(retry_id) = al.linked_retry_operation_id {
+        let _ = write!(out, " · linked retry #{retry_id}");
+        if let Some(retry_state) = al.linked_retry_state.as_deref() {
+            let _ = write!(out, " ({})", ui.status_badge(retry_state));
+        }
+        if al.linked_retry_payload_reused == Some(true) {
+            out.push_str(" [payload reused]");
+        }
     }
     if let Some(fault) = al.last_prelaunch_fault.as_deref() {
         let _ = write!(out, " · prelaunch_fault={}", ui.err(fault));
@@ -205,23 +304,55 @@ fn origin_switch_reason_label(reason: &str) -> Option<&'static str> {
     })
 }
 
+fn origin_role_label(role: Option<&str>, index: u64) -> &'static str {
+    match role {
+        Some("primary") => "primary",
+        Some("fallback") => "fallback",
+        _ if index == 0 => "primary",
+        _ => "fallback",
+    }
+}
+
+fn origin_endpoint_class_label(class: Option<&str>) -> Option<&'static str> {
+    match class {
+        Some("read") => Some("read"),
+        Some("effect") => Some("effect"),
+        _ => None,
+    }
+}
+
 pub(super) fn render_origin_delivery(out: &mut String, delivery: &OriginDeliveryView, ui: &Ui) {
     if delivery.enabled != Some(true) {
         return;
     }
-    let Some(preferred) = delivery.preferred_index.filter(|&idx| idx > 0) else {
+    let preferred = delivery.preferred_index.unwrap_or(0);
+    let failovers = delivery.failover_count.unwrap_or(0);
+    let attempting = delivery.logical_requests_attempting_fallback.unwrap_or(0);
+    let usable = delivery
+        .usable_fallback_completions
+        .unwrap_or(0)
+        .min(attempting);
+    let any_origin_failure = delivery
+        .origins
+        .iter()
+        .any(|ep| ep.last_failure_at.is_some());
+    if preferred == 0 && failovers == 0 && attempting == 0 && !any_origin_failure {
         return;
-    };
-    let fallback_count = delivery
-        .configured_origins
-        .unwrap_or(preferred.saturating_add(1))
-        .saturating_sub(1)
-        .max(preferred);
-    let _ = write!(
-        out,
-        "{} alternate {preferred}/{fallback_count} preferred",
-        ui.bold("Network:")
-    );
+    }
+    if preferred > 0 {
+        let fallback_count = delivery
+            .configured_origins
+            .unwrap_or(preferred.saturating_add(1))
+            .saturating_sub(1)
+            .max(preferred);
+        let _ = write!(
+            out,
+            "{} fallback #{preferred} ({preferred}/{fallback_count}) preferred",
+            ui.bold("Network:")
+        );
+    } else {
+        let _ = write!(out, "{} primary (#0) preferred", ui.bold("Network:"));
+    }
     if let Some(label) = delivery
         .last_switch_reason
         .as_deref()
@@ -229,17 +360,70 @@ pub(super) fn render_origin_delivery(out: &mut String, delivery: &OriginDelivery
     {
         let _ = write!(out, " · {label}");
     }
-    if let Some(count) = delivery.failover_count.filter(|&n| n > 1) {
-        let _ = write!(out, " · failovers={count}");
+    if failovers > 0 {
+        let _ = write!(out, " · failovers={failovers}");
+    }
+    if attempting > 0 {
+        let pct = (usable as f64 / attempting as f64) * 100.0;
+        let _ = write!(out, " · fallback_success={usable}/{attempting} ({pct:.1}%)");
+    } else {
+        out.push_str(" · fallback_success=unavailable (0 attempts)");
+    }
+    if let Some(ts) = delivery.last_failover_at {
+        let _ = write!(out, " · last_failover {}", ui.format_ts(ts));
+    }
+    if let Some(sw) = delivery.last_switch_at
+        && Some(sw) != delivery.last_failover_at
+    {
+        let _ = write!(out, " · last_switch {}", ui.format_ts(sw));
     }
     let _ = writeln!(out);
-    if let Some(until) = delivery.preference_until.filter(|&ts| ts > ui.now_unix) {
+    if preferred > 0
+        && let Some(until) = delivery.preference_until.filter(|&ts| ts > ui.now_unix)
+    {
         let remaining = until.saturating_sub(ui.now_unix) as u64;
         let _ = writeln!(
             out,
             "         automatic primary check on eligible read in {}",
             Ui::format_duration(remaining)
         );
+    }
+    if !delivery.origins.is_empty() {
+        let parts: Vec<String> = delivery
+            .origins
+            .iter()
+            .take(4)
+            .filter_map(|ep| {
+                let idx = ep.index?;
+                let role = origin_role_label(ep.role.as_deref(), idx);
+                let mut details = Vec::new();
+                if let Some(ok_at) = ep.last_success_at {
+                    details.push(format!("ok {}", ui.format_relative(ok_at)));
+                }
+                if let Some(fail_at) = ep.last_failure_at {
+                    let reason = ep
+                        .last_failure_reason
+                        .as_deref()
+                        .and_then(origin_switch_reason_label)
+                        .map_or_else(String::new, |r| format!(" {r}"));
+                    details.push(format!("fail {}{reason}", ui.format_relative(fail_at)));
+                }
+                if let Some(cls) = origin_endpoint_class_label(ep.last_endpoint_class.as_deref()) {
+                    details.push(cls.to_owned());
+                }
+                if let Some(count) = ep.usable_completions.filter(|&c| c > 0) {
+                    details.push(format!("usable={count}"));
+                }
+                if details.is_empty() {
+                    Some(format!("#{idx} {role}"))
+                } else {
+                    Some(format!("#{idx} {role} ({})", details.join(", ")))
+                }
+            })
+            .collect();
+        if !parts.is_empty() {
+            let _ = writeln!(out, "         origins: {}", parts.join(" · "));
+        }
     }
 }
 
@@ -300,6 +484,7 @@ fn lane_mode_human<'a>(diag: &'a DiagnosticView, lane: &str) -> &'a str {
                 .and_then(|c| c.mode.as_deref())
         })
         .or_else(|| diag.components.component(lane).mode.as_deref())
+        .or_else(|| diag.work.lane(lane).intent.effective_mode.as_deref())
         .unwrap_or("unknown")
 }
 
@@ -458,6 +643,12 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
             let _ = write!(out, ", {caps} attempt caps");
         }
     }
+    if let Some(oldest) = work.queue_oldest_pending_at {
+        let _ = write!(out, "; oldest_pending={}", ui.format_relative(oldest));
+    }
+    if let Some(prog) = work.last_progress_at {
+        let _ = write!(out, "; last_progress={}", ui.format_relative(prog));
+    }
     let primary = iv.next_observation.as_ref();
     let hist_missing = work
         .background_recovery
@@ -551,20 +742,29 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
         );
     }
     if iv.reason.as_deref() != Some("shared_server_restriction")
+        && iv.reason.as_deref() != Some("uncertain_answer_retry_delay")
         && let Some(lbl) = retry_floor_label(iv)
     {
         let _ = write!(out, "; {lbl}");
     }
-    for (at, lbl) in [
-        (iv.server_floor_at, "server floor"),
-        (iv.local_retry_at, "local retry"),
-        (iv.retained_floor_at, "retained floor"),
+    let obs_floor = obs.and_then(|o| o.not_before.zip(o.floor_kind.as_deref()));
+    for (at, lbl, kind_key) in [
+        (
+            iv.server_floor_at,
+            "server restriction",
+            "server_restriction",
+        ),
+        (iv.local_retry_at, "local backoff", "local_backoff"),
+        (iv.retained_floor_at, "retained floor", "retained_floor"),
         (
             iv.unattributed_shared_floor_at,
-            "shared floor (source unknown)",
+            "shared restriction (source unknown)",
+            "shared_restriction",
         ),
     ] {
-        if let Some(at) = at {
+        if let Some(at) = at
+            && obs_floor != Some((at, kind_key))
+        {
             let _ = write!(out, "; {lbl}={}", ui.format_ts(at));
         }
     }
@@ -646,7 +846,12 @@ pub(super) fn render_unrepresented_issues(out: &mut String, diag: &DiagnosticVie
     }
 }
 
-pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &Ui) {
+pub(super) fn render_risk_caveat(
+    out: &mut String,
+    diag: &DiagnosticView,
+    ui: &Ui,
+    compact_risk_shown: bool,
+) {
     let effects = diag
         .risk
         .unresolved_effects
@@ -663,29 +868,34 @@ pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &U
             }
         })
     });
-    for (label, count) in [
-        ("unresolved effects", effects),
-        ("unresolved model attempts", models),
-    ] {
-        match count {
-            Some(0) => {}
-            Some(n) => {
-                let _ = writeln!(out, "Risk: {label}={n} (retained uncertainty).");
-            }
-            None => {
-                let _ = writeln!(out, "Risk: {label}=unknown.");
+    if !compact_risk_shown {
+        for (label, count) in [
+            ("unresolved effects", effects),
+            ("unresolved model attempts", models),
+        ] {
+            match count {
+                Some(0) => {}
+                Some(n) => {
+                    let _ = writeln!(out, "Risk: {label}={n} (retained uncertainty).");
+                }
+                None => {
+                    let _ = writeln!(out, "Risk: {label}=unknown.");
+                }
             }
         }
     }
     if let Some(n) = diag.participation.risk_admissions.filter(|n| *n > 0) {
-        let _ = writeln!(out, "Risk admissions: {n} (retained history).");
+        let _ = writeln!(
+            out,
+            "Risk admissions: {n} (retained history; not active blockers)."
+        );
     }
     let bg = diag.risk.background_remote_work.or_else(|| {
         diag.pending_work_totals
             .as_ref()
             .and_then(|p| p.nonblocking_background)
     });
-    if let Some(n) = bg.filter(|n| *n > 0) {
+    if !compact_risk_shown && let Some(n) = bg.filter(|n| *n > 0) {
         let retired_note = diag
             .pending_work_totals
             .as_ref()
@@ -701,9 +911,13 @@ pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &U
         && let Some(total) = pt.total.filter(|&t| t > 0)
         && (pt.blocker.is_some_and(|b| b > 0) || pt.current.is_some_and(|c| c > 0))
     {
+        let retired_suffix = pt
+            .historical_retired_404
+            .filter(|&r| r > 0)
+            .map_or_else(String::new, |r| format!(" ({r} retired 14d 404)"));
         let _ = writeln!(
             out,
-            "Pending work: total={total} · current={} · blocking={} · retained_background={}",
+            "Pending work: total={total} · current={} · blocking={} · retained_background={}{retired_suffix}",
             opt_u64(pt.current, "unknown"),
             opt_u64(pt.blocker, "unknown"),
             opt_u64(pt.nonblocking_background, "unknown")
@@ -730,18 +944,62 @@ pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &U
         })
         .collect();
     if !nonblocking.is_empty() {
+        let retry_mode = diag
+            .participation
+            .linked_answer_retry_mode
+            .as_deref()
+            .or_else(|| {
+                diag.participation
+                    .lanes
+                    .get("answer")
+                    .and_then(|l| l.linked_answer_retry_mode.as_deref())
+            });
+        let linked_retry_enabled = diag.participation.linked_answer_retry_enabled.or_else(|| {
+            diag.participation
+                .lanes
+                .get("answer")
+                .and_then(|l| l.linked_answer_retry_enabled)
+        });
+        let clause = linked_answer_retry_clause(retry_mode, linked_retry_enabled).unwrap_or(
+            "same-operation replay remains fenced; linked Answer retries are disabled under current Answer policy.",
+        );
         let _ = writeln!(
             out,
-            "Risk policy: retained uncertainty does not block distinct fresh work in {}; same-work replay remains fenced.",
+            "Risk policy: retained uncertainty does not block distinct fresh work in {}; {clause}",
             nonblocking.join(" ")
         );
     }
-    if !diag.warnings.is_empty() {
+    let mut visible_warnings = Vec::new();
+    for w in &diag.warnings {
+        let already_in_health_notes = compact_risk_shown
+            && matches!(
+                w.as_str(),
+                "historical_outcome_uncertain"
+                    | "acknowledged_historical_uncertainty"
+                    | "settlement_window_closed"
+            );
+        if !already_in_health_notes && !visible_warnings.contains(&w.as_str()) {
+            visible_warnings.push(w.as_str());
+        }
+    }
+    if !visible_warnings.is_empty() {
         out.push_str("Warnings:");
-        for w in &diag.warnings {
+        for w in visible_warnings {
             let _ = write!(out, " {}", ui.warn(w));
         }
         let _ = writeln!(out);
+    }
+    if diag.origin_delivery.is_none()
+        && diag
+            .presentation
+            .omitted_sections
+            .iter()
+            .any(|s| s == "origin_delivery")
+    {
+        let _ = writeln!(
+            out,
+            "Network: origin delivery summary omitted due to compact budget (use --verbose or --json)."
+        );
     }
     if diag.components.api.resources_truncated == Some(true) || diag.reads_truncated == Some(true) {
         let _ = writeln!(
@@ -754,6 +1012,35 @@ pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &U
         "{}",
         ui.dim("Local evidence and recorded reads are not live probes, permits or settlement.")
     );
+}
+
+pub(super) fn linked_answer_retry_clause(
+    mode: Option<&str>,
+    enabled: Option<bool>,
+) -> Option<&'static str> {
+    match mode {
+        Some("manual_grant_required") => Some(
+            "same-operation replay remains fenced; configured linked Answer retries require an explicit manual authorization grant.",
+        ),
+        Some("automatic") => Some(
+            "same-operation replay remains fenced; configured linked Answer retries (`retry_uncertain_answers`) remain policy-authorized with accepted duplicate-submission risk.",
+        ),
+        Some("disabled") => Some(
+            "same-operation replay remains fenced; linked Answer retries are disabled under current Answer policy.",
+        ),
+        None => match enabled {
+            Some(true) => Some(
+                "same-operation replay remains fenced; configured linked Answer retries (`retry_uncertain_answers`) remain policy-authorized with accepted duplicate-submission risk.",
+            ),
+            Some(false) => Some(
+                "same-operation replay remains fenced; linked Answer retries are disabled under current Answer policy.",
+            ),
+            None => None,
+        },
+        Some(_) => Some(
+            "same-operation replay remains fenced; linked Answer retries are disabled under current Answer policy.",
+        ),
+    }
 }
 
 pub(super) fn render_next(out: &mut String, diag: &DiagnosticView, ui: &Ui) {

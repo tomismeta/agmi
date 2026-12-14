@@ -486,7 +486,11 @@ impl HostContext {
             Outcome::Unknown { .. } => {
                 op.state = "unknown".into();
                 op.next_at = not_before(self.retry_delay(op.kind, None));
-                "dispatch_outcome_unknown"
+                if submitted {
+                    "dispatch_outcome_unknown"
+                } else {
+                    "bound_job_poll_outcome_unknown"
+                }
             }
             Outcome::Completed => {
                 op.state = "completed".into();

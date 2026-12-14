@@ -133,7 +133,7 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.UpdatePolicy.comparison_finishes_in_two_steps",
     "Agmi.UpdatePolicy.eligible_successor_reachable",
     "Agmi.UpdatePolicy.fresh_good_visible_until_due",
-    # OriginRouting (14)
+    # OriginRouting (16)
     "Agmi.OriginRouting.effect_never_advances_on_http_or_post_send",
     "Agmi.OriginRouting.effect_never_stale_retries",
     "Agmi.OriginRouting.effect_advance_requires_preconnect_and_all_guards",

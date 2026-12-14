@@ -3168,3 +3168,400 @@ fn compact_health_status_and_reads_match_full_without_materializing_full_pending
     );
     assert_eq!(cli_compact["data"]["risk"]["background_remote_work"], 80);
 }
+
+#[test]
+fn deep_15kib_compaction_preserves_lane_modes_component_states_answerloop_and_origin_delivery() {
+    use serde_json::json;
+
+    let pad = "q".repeat(155);
+    let pad_reasons = vec![pad.clone(); 8];
+    let mut report = json!({
+        "healthy": true,
+        "checked_at": 1_700_000_000,
+        "sampled_at": 1_700_000_000,
+        "controller_stopped": false,
+        "process_identity": "observed_match",
+        "operational": {"status": "clear", "issues": []},
+        "effective_capabilities": {
+            "answer": {"mode": "active"},
+            "judge": {"mode": "read_only"},
+            "mine": {"mode": "off"}
+        },
+        "components": {
+            "controller": {"state": "ok", "reasons": ["controller_recent"]},
+            "api": {"state": "ok", "identity": {"state": "ok"}},
+            "database": {"state": "ok"},
+            "answer": {"state": "ok", "mode": "active", "reasons": pad_reasons},
+            "judge": {"state": "ok", "mode": "read_only", "reasons": pad_reasons},
+            "mine": {"state": "disabled", "mode": "off", "reasons": pad_reasons}
+        },
+        "origin_delivery": {
+            "enabled": true,
+            "policy_revision": "a".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 0,
+            "last_switch_at": 1_699_999_900,
+            "preference_until": null,
+            "last_switch_reason": "edge_unavailable",
+            "failover_count": 2,
+            "last_failover_at": 1_699_999_500,
+            "logical_requests_attempting_fallback": 10,
+            "usable_fallback_completions": 8,
+            "origins": [
+                {"index": 0, "role": "primary", "last_success_at": 1_699_999_990, "last_endpoint_class": "read", "usable_completions": 30},
+                {"index": 1, "role": "fallback", "last_success_at": 1_699_999_600, "last_endpoint_class": "read", "usable_completions": 8}
+            ]
+        },
+        "participation": {
+            "unresolved_count": 1,
+            "risk_admissions": 1,
+            "linked_answer_retry_enabled": true,
+            "lanes": {
+                "answer": {"retained_uncertainty_nonblocking": true, "linked_answer_retry_enabled": true}
+            }
+        },
+        "lane_controls": {
+            "answer": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}},
+            "judge": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}},
+            "mine": {"paused": false, "authoritative_closure": {"state": "not_closed", "status": pad, "reason": pad, "progress": pad, "next_action": pad, "evidence": pad, "failure_category": pad, "resolution": pad, "retry_floor": pad, "reasons": pad_reasons}}
+        },
+        "migration": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+        "legacy_observation": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+        "desired_capabilities": {"answer": pad, "judge": pad, "mine": pad, "reason": pad, "issues": pad_reasons},
+        "intervention": {"status": "none_required", "unattended": true, "controller": {"ready": true, "status": "none_required"}},
+        "work": {
+            "answer": {
+                "progress": "idle",
+                "admission": {"state": "open"},
+                "intervention": {"status": "none_required"},
+                "answerloop": {
+                    "operation_id": 2607,
+                    "operation_state": "unknown",
+                    "epoch": 210,
+                    "status": "completed_winner",
+                    "stop_reason": "plan_completed",
+                    "executed_slots": 4,
+                    "planned_slots": 5,
+                    "terminal_slot_stage": "sharpen",
+                    "terminal_slot_outcome": "invalid",
+                    "winner_retained": true,
+                    "linked_retry_operation_id": 2622,
+                    "linked_retry_state": "confirmed",
+                    "linked_retry_payload_reused": true
+                }
+            },
+            "judge": {
+                "progress": "working",
+                "queue_oldest_pending_at": 1_699_999_500,
+                "last_progress_at": 1_699_999_950,
+                "admission": {"state": "open"},
+                "intervention": {"status": "none_required"}
+            },
+            "mine": {
+                "progress": "disabled",
+                "admission": {"state": "closed"},
+                "intervention": {"status": "none_required"}
+            }
+        },
+        "risk": {"unresolved_effects": 1, "unresolved_model_attempts": 0}
+    });
+
+    // Verify normal compaction preserves new answerloop/judge/participation fields before Pass-5.
+    let mut light = report.clone();
+    light["lane_controls"] = json!({});
+    light["migration"] = json!({});
+    light["legacy_observation"] = json!({});
+    light["desired_capabilities"] = json!({});
+    light["components"]["answer"]["reasons"] = json!([]);
+    light["components"]["judge"]["reasons"] = json!([]);
+    light["components"]["mine"]["reasons"] = json!([]);
+    agmi::health::compact_diagnostics(&mut light);
+    assert_eq!(light["sampled_at"], 1_700_000_000);
+    assert_eq!(light["participation"]["linked_answer_retry_enabled"], true);
+    assert_eq!(
+        light["work"]["judge"]["queue_oldest_pending_at"],
+        1_699_999_500
+    );
+    assert_eq!(light["work"]["judge"]["last_progress_at"], 1_699_999_950);
+    assert_eq!(
+        light["work"]["answer"]["answerloop"]["operation_state"],
+        "unknown"
+    );
+    assert_eq!(
+        light["work"]["answer"]["answerloop"]["terminal_slot_stage"],
+        "sharpen"
+    );
+    assert_eq!(
+        light["work"]["answer"]["answerloop"]["terminal_slot_outcome"],
+        "invalid"
+    );
+    assert_eq!(
+        light["work"]["answer"]["answerloop"]["winner_retained"],
+        true
+    );
+    assert_eq!(
+        light["work"]["answer"]["answerloop"]["linked_retry_operation_id"],
+        2622
+    );
+    assert_eq!(
+        light["work"]["answer"]["answerloop"]["linked_retry_state"],
+        "confirmed"
+    );
+
+    // Verify Pass-5 deep compaction stays <= 15 KiB and NEVER strips minimal lane modes / states.
+    agmi::health::compact_diagnostics(&mut report);
+    assert!(
+        serde_json::to_vec(&report).unwrap().len() <= 15 * 1024,
+        "deeply compacted report must fit within 15 KiB"
+    );
+    assert!(
+        report["presentation"]["omitted_sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "extended_details"),
+        "fixture must hit Pass-5 extended_details: {}",
+        report["presentation"]
+    );
+    assert_eq!(report["effective_capabilities"]["answer"]["mode"], "active");
+    assert_eq!(
+        report["effective_capabilities"]["judge"]["mode"],
+        "read_only"
+    );
+    assert_eq!(report["effective_capabilities"]["mine"]["mode"], "off");
+    assert_eq!(report["components"]["controller"]["state"], "ok");
+    assert_eq!(report["components"]["api"]["state"], "ok");
+    assert_eq!(report["components"]["database"]["state"], "ok");
+    assert_eq!(report["components"]["answer"]["state"], "ok");
+    assert_eq!(report["components"]["answer"]["mode"], "active");
+    assert_eq!(report["components"]["judge"]["state"], "ok");
+    assert_eq!(report["components"]["judge"]["mode"], "read_only");
+    assert_eq!(report["components"]["mine"]["state"], "disabled");
+    assert_eq!(report["components"]["mine"]["mode"], "off");
+    assert_eq!(report["origin_delivery"]["failover_count"], 2);
+    assert_eq!(report["origin_delivery"]["usable_fallback_completions"], 8);
+}
+
+#[test]
+fn compact_diagnostics_hard_floor_guarantees_15kib_fit_and_preserves_minimal_modes_and_retry_mode()
+{
+    use serde_json::json;
+
+    let pad = "x".repeat(160);
+    let pad_list = vec![pad.clone(); 8];
+    let finding = json!({
+        "target": "reconciliation",
+        "state": "unknown",
+        "reason": pad,
+        "dependency": pad,
+        "binding_revision": 42,
+        "http_status": 503,
+        "observed_at": 1_700_000_000,
+        "not_before": 1_700_000_300,
+        "valid_until": 1_700_000_600,
+        "operation_id": 999,
+        "count": 7
+    });
+    let obs = json!({
+        "status": "scheduled",
+        "owner": "answer",
+        "purpose": "job",
+        "operation_id": 999,
+        "binding_revision": 3,
+        "not_before": 1_700_000_300,
+        "floor_kind": "reconciliation_service",
+        "http_status": 503,
+        "scope": "background",
+        "historical_cadence_qualified": false,
+        "cadence_seconds": 300,
+        "binding_age_seconds": 7200,
+        "consecutive_404": 1
+    });
+    let diag_action = json!({
+        "kind": "instruction",
+        "disposition": "inspect",
+        "authorization_required": false,
+        "message": pad
+    });
+    let lane_work = |progress: &str| {
+        json!({
+            "phase": progress,
+            "progress": progress,
+            "reason": pad,
+            "next_action": pad,
+            "intervention": {
+                "status": "operator_required",
+                "reason": pad,
+                "next_action": pad,
+                "next_at": 1_700_000_300,
+                "release_scope": "lane",
+                "required_release": "operator",
+                "blocker_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+                "next_observation": obs,
+                "missing_observation": obs,
+                "required_missing_observation": obs
+            },
+            "background_recovery": {
+                "count": 4,
+                "bound_count": 3,
+                "unbound_count": 1,
+                "required_for_participation": true,
+                "next_observation": obs,
+                "missing_observation": obs,
+                "next_actions": [diag_action, diag_action]
+            },
+            "intent": {
+                "configuration": pad,
+                "requested_mode": "active",
+                "effective_mode": "active",
+                "paused": false,
+                "reason": pad
+            },
+            "continuation": {
+                "state": "waiting",
+                "condition": pad,
+                "reason": pad,
+                "target": pad,
+                "not_before": 1_700_000_300,
+                "operation_id": 999
+            },
+            "automatic_step": {
+                "action": pad,
+                "state": "waiting",
+                "condition": pad,
+                "reason": pad,
+                "target": pad,
+                "evidence": pad,
+                "not_before": 1_700_000_300,
+                "operation_id": 999
+            },
+            "findings": {"items": [finding, finding, finding, finding]},
+            "assessment": {
+                "observed_at": 1_700_000_000,
+                "valid_until": 1_700_000_600,
+                "completeness": pad,
+                "exclusion_reason": pad,
+                "assessment_reason": pad
+            },
+            "admission": {
+                "state": "blocked",
+                "allowed": false,
+                "reason": pad,
+                "scope": pad,
+                "not_before": 1_700_000_300
+            },
+            "next_actions": [diag_action, diag_action, diag_action, diag_action]
+        })
+    };
+
+    let mut dense = json!({
+        "checked_at": 1_700_000_000,
+        "sampled_at": 1_700_000_000,
+        "healthy": false,
+        "attention_required": true,
+        "issues": pad_list,
+        "warnings": pad_list,
+        "affected_capabilities": pad_list,
+        "repair_requested": false,
+        "repair_outcome": "not_requested",
+        "process_identity": "observed_match",
+        "controller_stopped": false,
+        "operational": {"status": "degraded", "issues": pad_list},
+        "effective_capabilities": {
+            "answer": {"mode": "active"},
+            "judge": {"mode": "read_only"},
+            "mine": {"mode": "off"}
+        },
+        "components": {
+            "controller": {"state": "degraded", "reasons": pad_list},
+            "api": {"state": "ok", "identity": {"state": "ok"}},
+            "database": {"state": "ok"},
+            "answer": {"state": "blocked", "mode": "active", "reasons": pad_list},
+            "judge": {"state": "ok", "mode": "read_only", "reasons": pad_list},
+            "mine": {"state": "disabled", "mode": "off", "reasons": pad_list}
+        },
+        "participation": {
+            "unresolved_count": 3,
+            "risk_admissions": 2,
+            "linked_answer_retry_enabled": false,
+            "linked_answer_retry_mode": "manual_grant_required",
+            "lanes": {
+                "answer": {
+                    "retained_uncertainty_nonblocking": true,
+                    "linked_answer_retry_enabled": false,
+                    "linked_answer_retry_mode": "manual_grant_required"
+                }
+            }
+        },
+        "linger": {"checked": true, "enabled": false, "note": pad},
+        "service_autostart": {"checked": true, "enabled": false, "unit_file_state": "linked", "note": pad},
+        "release_advisory": {"availability": "available", "freshness": "fresh", "reason": pad, "latest_version": "0.5.0"},
+        "diagnostics": [
+            {"code": pad, "severity": "degraded", "message": pad, "scope": pad, "next_actions": [diag_action, diag_action]},
+            {"code": pad, "severity": "degraded", "message": pad, "scope": pad, "next_actions": [diag_action, diag_action]},
+            {"code": pad, "severity": "degraded", "message": pad, "scope": pad, "next_actions": [diag_action, diag_action]},
+            {"code": pad, "severity": "degraded", "message": pad, "scope": pad, "next_actions": [diag_action, diag_action]}
+        ],
+        "origin_delivery": {
+            "enabled": true,
+            "policy_revision": "f".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 1,
+            "last_switch_at": 1_699_999_900,
+            "last_switch_reason": "edge_unavailable",
+            "failover_count": 4,
+            "last_failover_at": 1_699_999_800,
+            "logical_requests_attempting_fallback": 12,
+            "usable_fallback_completions": 10,
+            "origins": [
+                {"index": 0, "role": "primary", "last_failure_reason": "edge_unavailable", "usable_completions": 10},
+                {"index": 1, "role": "fallback", "last_success_at": 1_699_999_900, "usable_completions": 10}
+            ]
+        },
+        "intervention": {
+            "status": "operator_required",
+            "reason": pad,
+            "unattended": false,
+            "next_action": "inspect_local_evidence",
+            "next_observation": obs,
+            "missing_observation": obs,
+            "required_missing_observation": obs,
+            "controller": {"ready": true, "status": "none_required", "reason": "controller_recent"}
+        },
+        "work": {
+            "answer": lane_work("blocked"),
+            "judge": lane_work("working"),
+            "mine": lane_work("disabled")
+        },
+        "risk": {"unresolved_effects": 3, "unresolved_model_attempts": 1, "background_remote_work": 2},
+        "next_actions": [diag_action, diag_action, diag_action, diag_action]
+    });
+
+    agmi::health::compact_diagnostics(&mut dense);
+    let len = serde_json::to_vec(&dense).unwrap().len();
+    assert!(
+        len <= 15 * 1024,
+        "hard-floor compacted diagnostics must fit strictly <= 15 KiB, got {len}"
+    );
+    assert_eq!(dense["healthy"], false);
+    assert_eq!(dense["operational"]["status"], "degraded");
+    assert_eq!(dense["effective_capabilities"]["answer"]["mode"], "active");
+    assert_eq!(
+        dense["effective_capabilities"]["judge"]["mode"],
+        "read_only"
+    );
+    assert_eq!(dense["effective_capabilities"]["mine"]["mode"], "off");
+    assert_eq!(dense["components"]["controller"]["state"], "degraded");
+    assert_eq!(dense["components"]["api"]["state"], "ok");
+    assert_eq!(dense["components"]["database"]["state"], "ok");
+    assert_eq!(dense["components"]["answer"]["state"], "blocked");
+    assert_eq!(dense["components"]["answer"]["mode"], "active");
+    assert_eq!(dense["components"]["judge"]["state"], "ok");
+    assert_eq!(dense["components"]["judge"]["mode"], "read_only");
+    assert_eq!(dense["components"]["mine"]["state"], "disabled");
+    assert_eq!(dense["components"]["mine"]["mode"], "off");
+    assert_eq!(
+        dense["participation"]["linked_answer_retry_mode"],
+        "manual_grant_required"
+    );
+}

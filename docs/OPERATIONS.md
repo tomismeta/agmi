@@ -1350,4 +1350,27 @@ OIDC publication. Keep the exact-commit and archive gates, exchange for a
 short-lived token in the publish job only, and check its provenance afterward.
 Do not add a permanent token to CI.
 
+## Operator glossary
+
+Key terms used across `status`, `health`, `doctor`, `reads`, `epoch`, and `recover`:
+
+- **Operational health (`clear` / `degraded` / `blocked` / `unknown`) vs. participation states:** Operational health (`operational.status`) reports whether the controller, identity, and active lane dependencies are healthy right now (`clear` when no active operational issues exist, including normal operation or legitimate idle/read-only state; `degraded` for attention-worthy operational issues, overdue work, or local faults; `blocked` for admission or policy fences blocking active participation; and `unknown` when local evidence is missing or unreadable; individual component rows separately report `ok` / `degraded` / `blocked` / `disabled` / `unknown`). Participation states separately track what an individual operation or epoch reached on MinePOA:
+  - `answered`: submitted and accepted locally by the node (before later receipt or settlement confirmation).
+  - `included` (`included_pending`): transaction inclusion (`txid`) observed before receipt confirmation (no on-chain receipt observed yet).
+  - `confirmed`: on-chain receipt observed by the node (`receipt_included`), establishing receipt confirmation while remaining distinct from checkpoint finality and published epoch settlement.
+  - `checkpoint-final` (`final`): receipt observed across a checkpoint (node-reported local finality evidence, not independent payment proof).
+  - `settled`: corroborated by published epoch settlement reports (`agmi epoch --close-epoch <N> --refresh`), never inferred from receipt polling alone.
+  - `settlement_window_closed`: a closed-epoch `confirmed` transaction past the checkpoint settlement polling window (`>= 4` epochs and `>= 6h` grace); automatic receipt polling stops while the journal keeps `confirmed` honestly without fabricating `final`.
+- **Uncertainty & retry lineage:**
+  - `unknown`: an ambiguous dispatch or poll (such as a timeout, interrupted body, or missing binding/receipt) where remote execution cannot be proven or ruled out; automatic same-operation replay remains fenced.
+  - **Linked Answer retry (`retry_uncertain_answers`):** a policy-authorized follow-up Answer operation in the same epoch (subject to retry delay and `max_answer_attempts_per_epoch`) carrying explicit accepted duplicate-submission risk while preserving the original `unknown` record intact.
+  - **Retained risk history:** durable historical accounting rows (such as past-epoch `unknown`s, superseded `model_unknown` attempts, acknowledged historical items, or `settlement_window_closed` entries) surfaced for audit visibility rather than active incidents or current new-work blockers.
+- **Reconciliation & retirement:**
+  - `active` background polling: scheduled job or receipt reconciliation governed by per-binding backoff, server retry floors, and lane read slots.
+  - **`14d 404` polling retired (`missing_job_retired`):** once a nonblocking historical bound job satisfies the `14d+` HTTP `404` criteria with proven recent same-origin `2xx` reachability, automatic background polling drops to `0` polls (`cadence_seconds = 0`) while keeping `operations.state` immutable (`unknown`/`queued`, `replay_authorized = false`) and keeping the API routing fence active; on-demand `agmi recover resolve --operation ID` still works with the writer stopped.
+  - **Latest failure vs. retirement basis:** the most recent probe error (for example, a transient `5xx` or timeout) is reported separately from the durable retirement basis (the proven consecutive `404` streak plus age/reachability qualification); neither erases the other or proves remote nonexecution.
+- **Origin fallback delivery:**
+  - `failover_count`: count of failover switches onto an authorized fallback mirror (from primary or from another fallback mirror, excluding ordinary failback to primary, and still incrementing on fallback failover even when `sticky_seconds = 0` / stickiness is disabled), not a total request count or success percentage.
+  - **Logical fallback success rate:** `usable_fallback_completions / logical_requests_attempting_fallback`, measuring how often logical requests that attempted a fallback origin returned a usable response; reported as unavailable when `0` logical requests attempted fallback, and excluding single-attempt sticky-mirror hits where no fallback occurred on that request.
+
 See [architecture](../ARCHITECTURE.md) and [security boundaries](../SECURITY.md). Protocol reference: [MinePOA agent instructions](https://minepoa.com/go.md). Experimental network; no earnings or monetary-value guarantees.

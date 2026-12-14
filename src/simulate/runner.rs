@@ -1968,6 +1968,9 @@ impl BatchAccumulator {
                     "calls_attempted": observed_attempts,
                     "duration_seconds": res["duration_seconds"],
                 });
+                if let Some(qt) = res.get("quality_telemetry").filter(|v| v.is_object()) {
+                    run_entry["quality_telemetry"] = qt.clone();
+                }
                 if let Some(pub_err) = res.get("publication_error")
                     && pub_err.is_string()
                 {
@@ -2012,7 +2015,7 @@ impl BatchAccumulator {
                     .unwrap_or(Value::Null);
                 let wn = &res["winner_naturalness"];
                 self.naturalness.record(wn);
-                self.runs.push(json!({
+                let mut run_entry = json!({
                     "epoch": epoch,
                     "operation_id": op_id,
                     "run_id": res["run_id"],
@@ -2036,7 +2039,11 @@ impl BatchAccumulator {
                     "generation_requested_route": generation_requested_route,
                     "comparison_requested_route": comparison_requested_route,
                     "comparison_observed_route": comparison_observed_route,
-                }));
+                });
+                if let Some(qt) = res.get("quality_telemetry").filter(|v| v.is_object()) {
+                    run_entry["quality_telemetry"] = qt.clone();
+                }
+                self.runs.push(run_entry);
             }
         }
     }
@@ -2262,4 +2269,99 @@ where
         runs: acc.runs,
         child_refs: &acc.child_refs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_accumulator_carries_and_aggregates_quality_telemetry_across_completed_and_refused_children()
+     {
+        let mut acc = BatchAccumulator::with_capacity(2);
+        acc.record_child_outcome(
+            100,
+            1001,
+            SimulateSingleOutcome {
+                data: json!({
+                    "run_id": "run-100",
+                    "report_path": Value::Null,
+                    "report_path_verified": false,
+                    "report_locator_status": "verified",
+                    "published_filename": "run-100.json",
+                    "failed_slot": Value::Null,
+                    "stop_reason": "plan_completed",
+                    "calls_used": 3,
+                    "duration_seconds": 12,
+                    "winner_slot_id": 1,
+                    "winner_naturalness": Value::Null,
+                    "stage_routes": { "pitch": {}, "sharpen": {} },
+                    "simulated_local_comparison": { "preferred": "simulated", "eligibility_assessed": true },
+                    "quality_telemetry": {
+                        "select_tie_count": 2,
+                        "invalid_slot_count": 1,
+                        "lint_tags": ["crammed_all_words_single_sentence", "high_history_overlap"],
+                    }
+                }),
+                disposition: SimulateRunDisposition::Completed,
+                calls_used: 3,
+                saw_unknown: false,
+                published_report_path: None,
+                #[cfg(unix)]
+                published_file: None,
+            },
+            3,
+        );
+        acc.record_child_outcome(
+            101,
+            1002,
+            SimulateSingleOutcome {
+                data: json!({
+                    "run_id": "run-101",
+                    "report_path": Value::Null,
+                    "report_path_verified": false,
+                    "report_locator_status": "verified",
+                    "report_published": true,
+                    "report_durability_confirmed": true,
+                    "published_filename": "run-101.json",
+                    "failed_slot": { "stage": "sharpen", "slot_index": 2 },
+                    "stop_reason": "no_valid_candidate",
+                    "calls_used": 2,
+                    "duration_seconds": 9,
+                    "quality_telemetry": {
+                        "select_tie_count": 1,
+                        "invalid_slot_count": 2,
+                        "lint_tags": ["high_history_overlap", "one_word_sentence_triplet"],
+                    }
+                }),
+                disposition: SimulateRunDisposition::ExecutionRefused {
+                    failure_stage: SimulateFailureStage::NoValidCandidate,
+                },
+                calls_used: 2,
+                saw_unknown: false,
+                published_report_path: None,
+                #[cfg(unix)]
+                published_file: None,
+            },
+            2,
+        );
+
+        assert_eq!(acc.runs.len(), 2);
+        assert_eq!(acc.runs[0]["quality_telemetry"]["select_tie_count"], 2);
+        assert_eq!(acc.runs[0]["quality_telemetry"]["invalid_slot_count"], 1);
+        assert_eq!(acc.runs[1]["quality_telemetry"]["select_tie_count"], 1);
+        assert_eq!(acc.runs[1]["quality_telemetry"]["invalid_slot_count"], 2);
+
+        let agg = super::super::report::aggregate_batch_quality_telemetry(&acc.runs);
+        assert_eq!(agg["select_tie_count"], 3);
+        assert_eq!(agg["invalid_slot_count"], 3);
+        assert_eq!(
+            agg["lint_tags"],
+            json!([
+                "crammed_all_words_single_sentence",
+                "high_history_overlap",
+                "one_word_sentence_triplet"
+            ])
+        );
+    }
 }

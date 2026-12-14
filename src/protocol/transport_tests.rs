@@ -1724,4 +1724,438 @@ mod authority_tests {
             "F1: revoked sticky mirror must never receive an initial credential-bearing dispatch"
         );
     }
+
+    #[tokio::test]
+    async fn c4_ambiguous_5xx_on_effect_post_never_advances_and_preserves_unknown_classification() {
+        use crate::net::origins::{OriginEndpointClass, OriginPlan};
+        use crate::protocol::ReadFailure;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_url = format!("http://{}", primary.local_addr().unwrap());
+        let m_url = format!("http://{}", mirror.local_addr().unwrap());
+        let addr = format!("poa1{}", "1".repeat(32));
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let cases: [(LaneId, u16, &'static str, &'static str, &'static str); 6] = [
+            (
+                LaneId::Answer,
+                502,
+                "502 Bad Gateway",
+                "text/html",
+                "<html>502 Bad Gateway</html>",
+            ),
+            (
+                LaneId::Answer,
+                503,
+                "503 Service Unavailable",
+                "text/plain",
+                "503 Service Unavailable",
+            ),
+            (LaneId::Answer, 504, "504 Gateway Timeout", "text/plain", ""),
+            (LaneId::Judge, 502, "502 Bad Gateway", "text/plain", ""),
+            (
+                LaneId::Judge,
+                503,
+                "503 Service Unavailable",
+                "text/html",
+                "<html>503 Service Unavailable</html>",
+            ),
+            (
+                LaneId::Judge,
+                504,
+                "504 Gateway Timeout",
+                "text/plain",
+                "504 Gateway Timeout",
+            ),
+        ];
+
+        let server_cases = cases;
+        let p_task = tokio::spawn(async move {
+            for (_, _, status_line, content_type, body) in server_cases {
+                let (mut s, _) = primary.accept().await.unwrap();
+                receive_headers(&mut s).await;
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let m_task = tokio::spawn(async move {
+            tokio::select! {
+                accepted = mirror.accept() => {
+                    if let Ok((mut s, _)) = accepted {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        receive_headers(&mut s).await;
+                        let body = r#"{"ok":true,"job_id":"mirror_should_never_run"}"#;
+                        let _ = s.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    }
+                }
+                _ = done_rx => {}
+            }
+        });
+
+        let mut config = Config::default();
+        config.network.base_url = p_url.clone();
+        config.network.address = addr;
+        config.network.trusted_origins = vec![p_url.clone(), m_url.clone()];
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(&p_url).unwrap(),
+            vec![reqwest::Url::parse(&m_url).unwrap()],
+            None,
+            5,
+            15,
+            60,
+            true,
+        )
+        .unwrap();
+        let proto =
+            Protocol::with_credential_and_plan(&config, b"pk_c4_effect_5xx_secret", plan).unwrap();
+
+        let answer_payload = serde_json::json!({
+            "answer": "A sufficiently long valid test answer for ambiguous 5xx conservation."
+        });
+        let grade_payload = serde_json::json!({
+            "assignment": "a".repeat(64),
+            "score": 2,
+            "reasoning": "Clear and accurate reasoning for ambiguous 5xx conservation."
+        });
+
+        for (idx, (kind, expected_status, _, _, _)) in cases.into_iter().enumerate() {
+            let payload = if kind == LaneId::Answer {
+                &answer_payload
+            } else {
+                &grade_payload
+            };
+            let resp = proto
+                .prepare_submission(
+                    kind,
+                    payload,
+                    EffectDeadline::seconds(3).unwrap(),
+                    RequestMeta {
+                        request_id: format!("c4-eff-{idx}"),
+                        database_id: "journal".into(),
+                        authority_epoch: 1,
+                        owner: Some(kind),
+                        operation_id: Some(format!("op-c4-{idx}")),
+                        read_key: None,
+                        binding_revision: Some(1),
+                        dispatch_sequence: Some(u64::try_from(idx + 1).unwrap()),
+                    },
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(resp.response.status, expected_status);
+            assert_eq!(resp.response.read_failure, Some(ReadFailure::InvalidJson));
+            assert!(
+                matches!(
+                    classify_source(kind, &resp.response, ResponseSource::Submit),
+                    Outcome::Unknown { .. }
+                ),
+                "ambiguous {expected_status} on {kind:?} must classify as Unknown"
+            );
+        }
+
+        let _ = done_tx.send(());
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+        assert_eq!(
+            mirror_hits.load(Ordering::SeqCst),
+            0,
+            "ambiguous 502/503/504 on Answer/Grade POST must NEVER advance to fallback origin"
+        );
+        let snap = proto.delivery_snapshot();
+        assert_eq!(snap.preferred_index, 0);
+        assert_eq!(snap.failover_count, 0);
+        assert_eq!(snap.logical_requests_attempting_fallback, 0);
+        assert_eq!(snap.usable_fallback_completions, 0);
+        assert_eq!(snap.origins.len(), 2);
+        assert_eq!(
+            snap.origins[0].last_failure_reason.as_deref(),
+            Some("edge_unavailable")
+        );
+        assert_eq!(
+            snap.origins[0].last_endpoint_class,
+            Some(OriginEndpointClass::Effect)
+        );
+        assert_eq!(snap.origins[0].usable_completions, 0);
+        assert_eq!(snap.origins[1].usable_completions, 0);
+    }
+
+    #[tokio::test]
+    async fn c4_origin_disagreement_503_advances_read_and_429_retry_after_vetoes_sibling_secondary()
+    {
+        use crate::net::origins::OriginPlan;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_url = format!("http://{}", primary.local_addr().unwrap());
+        let m_url = format!("http://{}", mirror.local_addr().unwrap());
+        let addr = format!("poa1{}", "1".repeat(32));
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mirror_hits);
+
+        let (y_arrived_tx, y_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (y_release_tx, y_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let p_task = tokio::spawn(async move {
+            // Part A: Primary edge 503 without Retry-After -> advances GET read to fallback 200.
+            let (mut s_edge, _) = primary.accept().await.unwrap();
+            receive_headers(&mut s_edge).await;
+            let edge_body = "503 Service Unavailable";
+            s_edge
+                .write_all(
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{edge_body}",
+                        edge_body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // Part B Conn 1 (sibling Judge lane read Y): hold open until Answer lane X gets 429.
+            let (mut sy, _) = primary.accept().await.unwrap();
+            receive_headers(&mut sy).await;
+            let _ = y_arrived_tx.send(());
+
+            // Part B Conn 2 (Answer lane read X): return 429 with Retry-After: 45.
+            let (mut sx, _) = primary.accept().await.unwrap();
+            receive_headers(&mut sx).await;
+            let body_429 = r#"{"error":"rate_limited"}"#;
+            sx.write_all(
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_429}",
+                    body_429.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // After X has recorded the 429 restriction on the shared fence, reply 503 edge outage
+            // to sibling Y; the cross-lane fence MUST veto Y's secondary origin attempt immediately.
+            let _ = y_release_rx.await;
+            sy.write_all(
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{edge_body}",
+                    edge_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let m_task = tokio::spawn(async move {
+            // Serve Part A fallback 200 OK.
+            let (mut s1, _) = mirror.accept().await.unwrap();
+            mh.fetch_add(1, Ordering::SeqCst);
+            receive_headers(&mut s1).await;
+            let ok_body = r#"{"epoch":42,"words":["amber"],"answered":false}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                    ok_body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // Must receive ZERO connections during Part B.
+            tokio::select! {
+                accepted = mirror.accept() => {
+                    if let Ok((mut s2, _)) = accepted {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        receive_headers(&mut s2).await;
+                        let _ = s2.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                    }
+                }
+                _ = done_rx => {}
+            }
+        });
+
+        let mut config = Config::default();
+        config.network.base_url = p_url.clone();
+        config.network.address = addr;
+        config.network.trusted_origins = vec![p_url.clone(), m_url.clone()];
+        let plan = OriginPlan::validated(
+            reqwest::Url::parse(&p_url).unwrap(),
+            vec![reqwest::Url::parse(&m_url).unwrap()],
+            None,
+            5,
+            15,
+            0, // keep primary first for Part B
+            true,
+        )
+        .unwrap();
+        let proto = Arc::new(
+            Protocol::with_credential_and_plan(&config, b"pk_c4_disagreement_secret", plan)
+                .unwrap(),
+        );
+
+        let mk_meta = |id: &str, owner: LaneId| RequestMeta {
+            request_id: id.into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: Some(owner),
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+
+        // Part A: Primary edge 503 without Retry-After advances GET read to fallback 200.
+        let r_edge = proto
+            .get(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                mk_meta("c4-edge-503", LaneId::Answer),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_edge.response.status, 200);
+        assert_eq!(r_edge.context.origin, p_url);
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+        let snap_a = proto.delivery_snapshot();
+        assert_eq!(snap_a.logical_requests_attempting_fallback, 1);
+        assert_eq!(snap_a.usable_fallback_completions, 1);
+        assert_eq!(snap_a.failover_count, 1);
+        assert!(snap_a.last_failover_at.is_some());
+        assert_eq!(
+            snap_a.origins[0].last_failure_reason.as_deref(),
+            Some("edge_unavailable")
+        );
+        assert_eq!(snap_a.origins[1].usable_completions, 1);
+
+        // Part B: Sibling Judge lane read Y starts on primary; Answer lane read X receives
+        // primary 429 with Retry-After -> trips cross-lane RetryAdmissionFence immediately.
+        let tok_y = proto.capture_fence_token();
+        let slot_y = HeaderRestrictionsSlot::new();
+        let meta_y = mk_meta("c4-sibling-y", LaneId::Judge);
+        let py = Arc::clone(&proto);
+        let task_y = tokio::spawn(async move {
+            py.assignment_page_with_header_slot_and_token(
+                0,
+                10,
+                ReadDeadline::seconds(5).unwrap(),
+                meta_y,
+                slot_y,
+                tok_y,
+            )
+            .await
+        });
+        y_arrived_rx.await.unwrap();
+
+        let tok_x = proto.capture_fence_token();
+        let slot_x = HeaderRestrictionsSlot::new();
+        let resp_x = proto
+            .get_with_header_slot_and_token(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                mk_meta("c4-429-x", LaneId::Answer),
+                slot_x.clone(),
+                tok_x,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_x.response.status, 429);
+        assert_eq!(resp_x.header_retry_after_seconds, Some(45));
+        assert!(
+            !proto
+                .origin_router()
+                .fence()
+                .secondary_attempt_allowed(tok_y),
+            "429 Retry-After on Answer lane must veto sibling Judge lane fence token immediately"
+        );
+
+        let _ = y_release_tx.send(());
+        let resp_y = task_y.await.unwrap().unwrap();
+        assert_eq!(resp_y.response.status, 503);
+
+        let drained = slot_x.take_evidence();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].server_minimum_seconds, Some(45));
+        slot_x.acknowledge_fence();
+
+        let _ = done_tx.send(());
+        p_task.await.unwrap();
+        m_task.await.unwrap();
+        assert_eq!(
+            mirror_hits.load(Ordering::SeqCst),
+            1,
+            "cross-lane RetryAdmissionFence must block secondary origin attempts after 429 Retry-After"
+        );
+        let snap_b = proto.delivery_snapshot();
+        assert_eq!(snap_b.logical_requests_attempting_fallback, 1);
+        assert_eq!(snap_b.usable_fallback_completions, 1);
+    }
+
+    #[test]
+    fn c4_legacy_eight_field_origin_delivery_snapshot_round_trips_identically() {
+        use crate::net::origins::OriginDeliverySnapshot;
+
+        let revision = "a".repeat(64);
+        for legacy in [
+            serde_json::json!({
+                "enabled": true,
+                "policy_revision": revision,
+                "configured_origins": 2,
+                "preferred_index": 0,
+                "last_switch_at": null,
+                "preference_until": null,
+                "last_switch_reason": null,
+                "failover_count": 0
+            }),
+            serde_json::json!({
+                "enabled": true,
+                "policy_revision": revision,
+                "configured_origins": 2,
+                "preferred_index": 1,
+                "last_switch_at": 1_700_000_100i64,
+                "preference_until": 1_700_000_400i64,
+                "last_switch_reason": "connect",
+                "failover_count": 2
+            }),
+        ] {
+            let snapshot: OriginDeliverySnapshot =
+                serde_json::from_value(legacy.clone()).expect("legacy 8-field JSON must parse");
+            assert_eq!(snapshot.last_failover_at, None);
+            assert_eq!(snapshot.logical_requests_attempting_fallback, 0);
+            assert_eq!(snapshot.usable_fallback_completions, 0);
+            assert!(snapshot.origins.is_empty());
+
+            let reserialized = serde_json::to_value(&snapshot).unwrap();
+            assert_eq!(reserialized.as_object().unwrap().len(), 8);
+            assert_eq!(reserialized, legacy);
+        }
+    }
 }

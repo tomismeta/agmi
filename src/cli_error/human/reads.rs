@@ -1,4 +1,4 @@
-use super::common::{render_origin_delivery, short_chars};
+use super::common::{anchor_ui, render_origin_delivery, short_chars};
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{self, ReadRowView, ReadsView};
 use serde_json::Value;
@@ -10,6 +10,18 @@ fn format_confirming_404_label(streak: u8, required: u8) -> String {
     } else {
         format!("confirming 404 {streak}/{required}")
     }
+}
+
+fn read_floor_source_label(source: &str) -> Option<&'static str> {
+    Some(match source {
+        "operation_cadence" => "operation cadence",
+        "reconciliation_service" => "reconciliation service",
+        "server_restriction" => "server restriction",
+        "read_backoff" => "local backoff",
+        "retained_floor" => "retained floor",
+        "shared_restriction" => "shared restriction",
+        _ => return None,
+    })
 }
 
 pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
@@ -31,33 +43,100 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
         row.owner.as_deref().unwrap_or("unknown"),
         ui.status_badge(row.state.as_deref().unwrap_or("unknown"))
     );
-    if let Some(status) = row.status {
-        let _ = write!(out, " · HTTP {status}");
-    }
     let failures = row.failures.unwrap_or(0);
-    if failures > 0 {
-        let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
-    }
-    if let Some(cat) = row.failure_category.as_deref() {
-        let _ = write!(out, " ({})", ui.err(cat));
+    let retired_with_separate_transient = row.is_retired()
+        && (row.status.is_some_and(|s| s != 404)
+            || row
+                .failure_category
+                .as_deref()
+                .is_some_and(|c| c != "not_found"));
+    if retired_with_separate_transient {
+        let mut latest = Vec::new();
+        if let Some(status) = row.status {
+            latest.push(format!("HTTP {status}"));
+        }
+        if let Some(cat) = row.failure_category.as_deref() {
+            latest.push(ui.err(cat));
+        }
+        if !latest.is_empty() {
+            let _ = write!(out, " · latest failure: {}", latest.join(" "));
+        }
+        if failures > 0 {
+            let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
+        }
+    } else {
+        if let Some(status) = row.status {
+            let _ = write!(out, " · HTTP {status}");
+        }
+        if failures > 0 {
+            let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
+        }
+        if let Some(cat) = row.failure_category.as_deref() {
+            let _ = write!(out, " ({})", ui.err(cat));
+        }
     }
     let cadence = row.cadence_reason.as_deref();
-    if row.is_retired() {
+    if row.is_in_flight() {
+        let started_note = row
+            .started_at
+            .filter(|&ts| ts > 0)
+            .map_or_else(String::new, |ts| {
+                format!(" (started {})", ui.format_relative(ts))
+            });
+        let _ = write!(out, " · {}{started_note}", ui.accent("in flight"));
+    } else if row.is_retired() {
         let _ = write!(out, " · {}", ui.dim("polling retired (14d 404)"));
+        if row.retirement_basis.as_deref() == Some("14d_404_streak")
+            || retired_with_separate_transient
+        {
+            let mut basis_meta = Vec::new();
+            if let Some(c) = row.consecutive_404 {
+                basis_meta.push(format!("404_streak={c}"));
+            }
+            if let Some(age) = row.binding_age_seconds.filter(|&s| s >= 0) {
+                basis_meta.push(format!("binding_age={}", Ui::format_duration(age as u64)));
+            }
+            if basis_meta.is_empty() {
+                let _ = write!(out, " · {}", ui.dim("retired: 14d 404 streak"));
+            } else {
+                let _ = write!(
+                    out,
+                    " · {}",
+                    ui.dim(&format!(
+                        "retired: 14d 404 streak ({})",
+                        basis_meta.join(", ")
+                    ))
+                );
+            }
+        }
     } else if row.is_settlement_closed() {
         let _ = write!(out, " · {}", ui.dim("settlement window closed"));
     } else if let Some(next_at) = row.polling_next_at() {
-        let note = if cadence == Some("historical_missing_binding") {
-            row.decay_cadence_seconds.filter(|&c| c > 0).map_or_else(
-                || " (decay-eligible)".to_owned(),
-                |c| format!(" (decay-eligible {})", Ui::format_duration(c)),
-            )
-        } else if let Some((streak, required)) = row.reconfirming_404() {
-            format!(" ({})", format_confirming_404_label(streak, required))
+        let base_note = if cadence == Some("historical_missing_binding") {
+            Some(row.decay_cadence_seconds.filter(|&c| c > 0).map_or_else(
+                || "decay-eligible".to_owned(),
+                |c| format!("decay-eligible {}", Ui::format_duration(c)),
+            ))
         } else {
-            String::new()
+            row.reconfirming_404()
+                .map(|(streak, required)| format_confirming_404_label(streak, required))
         };
-        if next_at > ui.now_unix {
+        let is_future =
+            next_at > ui.now_unix || row.effective_due_in_seconds.is_some_and(|secs| secs > 0);
+        let floor_note = is_future
+            .then(|| {
+                row.floor_source
+                    .as_deref()
+                    .and_then(read_floor_source_label)
+            })
+            .flatten();
+        let note = match (base_note, floor_note) {
+            (Some(b), Some(f)) => format!(" ({b}) [{f}]"),
+            (Some(b), None) => format!(" ({b})"),
+            (None, Some(f)) => format!(" ({f})"),
+            (None, None) => String::new(),
+        };
+        if is_future {
             let _ = write!(out, " · next {}{note}", ui.format_ts(next_at));
         } else if next_at > 0 {
             let _ = write!(out, " · due now{note}");
@@ -75,14 +154,18 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
 
 pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bool) {
     let view: ReadsView = views::from_value(data);
+    let ui = &anchor_ui(view.sampled_at, ui);
     let truncated = if view.reads_truncated == Some(true) {
         " (truncated)"
     } else {
         ""
     };
+    let sampled = view.sampled_at.map_or_else(String::new, |ts| {
+        format!(" · sampled {}", ui.format_datetime(ts))
+    });
     let _ = writeln!(
         out,
-        "{} {}{truncated}",
+        "{} {}{truncated}{sampled}",
         ui.bold("Recorded reads:"),
         view.reads.len()
     );
@@ -100,7 +183,7 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
             && row.nonblocking_for_fresh_work == Some(true)
             && row.operation_id.is_some()
             && row.binding_revision.is_some()
-            && row.state.as_deref() != Some("in_flight")
+            && !row.is_in_flight()
             && matches!(row.purpose.as_deref(), Some("job" | "receipt"));
         if proven_bg {
             bg.push(row);

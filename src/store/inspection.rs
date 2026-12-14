@@ -204,6 +204,325 @@ pub(super) const fn status_preserves_missing_decay(status: Option<u16>) -> bool 
     matches!(status, Some(404) | None | Some(500..))
 }
 
+/// Compute the canonical reconciliation service floor for a bound operation read,
+/// matching `Store::reconciliation_claim` (`src/store/reads.rs`) and `poll_floors_with_schedule`.
+pub(super) fn reconciliation_service_floor(
+    has_tx: bool,
+    read_status: Option<u16>,
+    read_failures: u32,
+    (recent, fair, missing_schedule): (i64, i64, i64),
+) -> i64 {
+    if !has_tx && read_status == Some(404) && read_failures >= 2 {
+        fair.max(missing_schedule)
+    } else {
+        recent.min(fair)
+    }
+}
+
+/// True iff the effective Answer policy permits bounded linked follow-up retries
+/// after an uncertain Answer submission (automatically under `participation_first`
+/// or with an explicit manual authorization grant under `manual`).
+pub(super) fn linked_answer_retry_enabled(config: &Config) -> bool {
+    config.mode(LaneId::Answer) == Mode::Active
+        && config.participation(LaneId::Answer).mode != ParticipationMode::Strict
+        && config
+            .capabilities
+            .answer
+            .participation
+            .retry_uncertain_answers
+        && config
+            .capabilities
+            .answer
+            .participation
+            .max_answer_attempts_per_epoch
+            >= 2
+}
+
+/// Exact linked Answer retry policy mode under the effective Answer configuration:
+/// `"automatic"` (`participation_first`), `"manual_grant_required"` (`manual`),
+/// or `"disabled"`.
+pub(super) fn linked_answer_retry_policy_mode(config: &Config) -> &'static str {
+    if !linked_answer_retry_enabled(config) {
+        return "disabled";
+    }
+    match config.participation(LaneId::Answer).mode {
+        ParticipationMode::ParticipationFirst => "automatic",
+        ParticipationMode::Manual => "manual_grant_required",
+        ParticipationMode::Strict => "disabled",
+    }
+}
+
+/// Sanitized linked-retry children (`operation_links.retry_of = operation_id`),
+/// bounded and ordered deterministically by child `operation_id ASC`.
+pub(super) fn linked_retries_for_operation(
+    db: &Connection,
+    operation_id: i64,
+) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT l.operation_id, o.state, l.payload_reused, o.created_at
+         FROM operation_links l
+         JOIN operations o ON o.id = l.operation_id
+         WHERE l.retry_of = ?1
+         ORDER BY l.operation_id ASC
+         LIMIT 32",
+    )?;
+    let rows = stmt
+        .query_map([operation_id], |r| {
+            let child_id: i64 = r.get(0)?;
+            let raw_state: String = r.get(1)?;
+            let payload_reused: bool = r.get(2)?;
+            let created_at: i64 = r.get(3)?;
+            let safe_state =
+                OperationState::parse(&raw_state).map_or("unknown", OperationState::as_str);
+            Ok(json!({
+                "operation_id": child_id,
+                "state": safe_state,
+                "payload_reused": payload_reused,
+                "created_at": created_at,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OperationTimingDiagnostics {
+    pub(super) capture_to_dispatch_seconds: Option<i64>,
+    pub(super) dispatch_to_queue_seconds: Option<i64>,
+    pub(super) dispatch_to_confirm_seconds: Option<i64>,
+}
+
+/// Derive bounded elapsed-stage timings strictly from persisted `operation_timing`,
+/// `events`, and `operations` timestamps with zero schema changes.
+pub(super) fn load_operation_timing_diagnostics(
+    db: &Connection,
+    has_timing: bool,
+    has_events: bool,
+    operation_id: i64,
+    state: &str,
+    updated_at: i64,
+) -> Result<OperationTimingDiagnostics> {
+    if !has_timing {
+        return Ok(OperationTimingDiagnostics::default());
+    }
+    let timing: Option<(Option<i64>, Option<i64>, Option<i64>)> = db
+        .prepare_cached(
+            "SELECT model_captured_at, dispatch_started_at, queued_since
+             FROM operation_timing WHERE operation_id=?1",
+        )?
+        .query_row([operation_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((model_captured_at, dispatch_started_at, queued_since)) = timing else {
+        return Ok(OperationTimingDiagnostics::default());
+    };
+    let capture_to_dispatch_seconds = match (model_captured_at, dispatch_started_at) {
+        (Some(captured), Some(dispatched)) => Some(dispatched.saturating_sub(captured).max(0)),
+        _ => None,
+    };
+    let dispatch_to_queue_seconds = match (dispatch_started_at, queued_since) {
+        (Some(dispatched), Some(queued)) => Some(queued.saturating_sub(dispatched).max(0)),
+        _ => None,
+    };
+    let dispatch_to_confirm_seconds = if matches!(state, "confirmed" | "final")
+        && let Some(dispatched) = dispatch_started_at
+    {
+        let confirmed_event_at: Option<i64> = if has_events {
+            db.prepare_cached(
+                "SELECT MIN(at) FROM events
+                 WHERE operation_id=?1
+                   AND code IN ('receipt_included', 'transaction_included', 'submission_included')",
+            )?
+            .query_row([operation_id], |r| r.get(0))
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+        let confirmed_resolution_at: Option<i64> = if confirmed_event_at.is_some() {
+            None
+        } else {
+            let has_evidence: bool = db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='operation_evidence')",
+                )?
+                .query_row([], |r| r.get(0))?;
+            if has_evidence {
+                db.prepare_cached(
+                    "SELECT resolution FROM operation_evidence WHERE operation_id=?1",
+                )?
+                .query_row([operation_id], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|val| {
+                    let obj = val.as_object()?;
+                    (obj.get("state").and_then(Value::as_str) == Some("confirmed"))
+                        .then(|| obj.get("at").and_then(Value::as_i64).filter(|&at| at >= 0))
+                        .flatten()
+                })
+            } else {
+                None
+            }
+        };
+        let confirmed_at = confirmed_event_at
+            .or(confirmed_resolution_at)
+            .or_else(|| (state == "confirmed").then_some(updated_at));
+        confirmed_at.map(|at| at.saturating_sub(dispatched).max(0))
+    } else {
+        None
+    };
+    Ok(OperationTimingDiagnostics {
+        capture_to_dispatch_seconds,
+        dispatch_to_queue_seconds,
+        dispatch_to_confirm_seconds,
+    })
+}
+
+pub(super) fn diagnostic_identity_keys(store: &Store) -> Option<(String, String, String)> {
+    let (_, identity) = store.diagnostic_journal_identity().ok()?;
+    let chain = identity["chain"].as_str()?;
+    let address = identity["address"].as_str()?;
+    let base_url = identity["base_url"].as_str()?;
+    let origin = canonical_origin(base_url).ok()?;
+    let (origin_bare, origin_slash) = origin_lookup_keys(&origin);
+    Some((format!("{chain}\n{address}"), origin_bare, origin_slash))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ActiveRestrictionQuery<'a> {
+    pub(super) has_timing: bool,
+    pub(super) has_restrictions: bool,
+    pub(super) identity: Option<&'a (String, String, String)>,
+    pub(super) operation_id: i64,
+    pub(super) kind: &'a str,
+    pub(super) state: &'a str,
+    pub(super) next_at: i64,
+    pub(super) job_id: Option<&'a str>,
+    pub(super) txid: Option<&'a str>,
+    pub(super) at: i64,
+}
+
+/// Surface the highest active wait/restriction floor holding a pending operation at
+/// snapshot time `at`, using strictly closed static reason codes.
+pub(super) fn load_active_operation_restriction(
+    db: &Connection,
+    q: ActiveRestrictionQuery<'_>,
+) -> Result<Option<(&'static str, i64)>> {
+    if !matches!(
+        q.state,
+        "loop_active"
+            | "generating"
+            | "generated"
+            | "prepared"
+            | "retry"
+            | "dispatching"
+            | "queued"
+            | "unknown"
+            | "included_pending"
+            | "confirmed"
+    ) {
+        return Ok(None);
+    }
+    // Unbound `unknown` operations are fenced from replay and have no remote binding
+    // to poll; no next request is scheduled on the operation itself.
+    if q.state == "unknown" && q.job_id.is_none() && q.txid.is_none() {
+        return Ok(None);
+    }
+    let mut best: Option<(&'static str, i64)> = None;
+    let mut consider = |reason: &'static str, not_before: i64| {
+        if not_before > q.at && best.is_none_or(|(_, cur)| not_before > cur) {
+            best = Some((reason, not_before));
+        }
+    };
+    consider("operation_backoff", q.next_at);
+    if q.has_timing {
+        let retry_not_before: i64 = db
+            .prepare_cached(
+                "SELECT COALESCE((SELECT retry_not_before FROM operation_timing WHERE operation_id=?1),0)",
+            )?
+            .query_row([q.operation_id], |r| r.get(0))?;
+        consider("operation_retry_minimum", retry_not_before);
+    }
+    let next_endpoint: Option<(Endpoint, Option<&str>)> = if let Some(tx) = q.txid {
+        Some((Endpoint::Receipt, Some(tx)))
+    } else if let Some(job) = q.job_id {
+        Some((Endpoint::Job, Some(job)))
+    } else if matches!(q.state, "prepared" | "generated" | "retry") {
+        let lane = match q.kind {
+            "answer" => Some(LaneId::Answer),
+            "judge" => Some(LaneId::Judge),
+            "mine" => Some(LaneId::Mine),
+            _ => None,
+        };
+        lane.map(|lane| (reads::effect_endpoint(lane), None))
+    } else {
+        None
+    };
+    if q.has_restrictions
+        && let Some((authority, origin_bare, origin_slash)) = q.identity
+        && let Some((endpoint, resource)) = next_endpoint
+    {
+        let is_effect = endpoint.is_effect();
+        let authenticated =
+            endpoint.authenticated() || matches!(endpoint, Endpoint::Job | Endpoint::Receipt);
+        let answer_or_judge_effect = matches!(endpoint, Endpoint::Answer | Endpoint::Grade);
+        let resource_target = resource.and_then(|res| {
+            serde_json::to_value(endpoint)
+                .ok()
+                .and_then(|v| v.as_str().map(|prefix| format!("{prefix}:{res}")))
+        });
+        let row: Option<(i64, String)> = db
+            .prepare_cached(
+                "SELECT not_before, basis FROM (
+                    SELECT not_before, basis FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                      AND scope='account_authenticated' AND ?5
+                      AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
+                    UNION ALL
+                    SELECT not_before, basis FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                      AND scope='answer_judge_effects' AND ?7
+                      AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
+                    UNION ALL
+                    SELECT not_before, basis FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                      AND scope='legacy_account_effect' AND ?6 AND effect_class!=0
+                    UNION ALL
+                    SELECT not_before, basis FROM request_restrictions
+                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                      AND scope='resource' AND ?8 IS NOT NULL AND target=?8
+                      AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
+                )
+                ORDER BY not_before DESC
+                LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    authority,
+                    origin_bare,
+                    origin_slash,
+                    q.at,
+                    authenticated,
+                    is_effect,
+                    answer_or_judge_effect,
+                    resource_target,
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((not_before, basis)) = row {
+            let reason = match basis.as_str() {
+                "server_retry_after" => "server_restriction",
+                "local_unscoped_429_cooldown" => "local_unscoped_429_cooldown",
+                "retained_legacy_floor" => "retained_legacy_floor",
+                _ => "shared_restriction",
+            };
+            consider(reason, not_before);
+        }
+    }
+    Ok(best)
+}
+
 pub(super) fn parse_reconciliation_provenance(
     raw: Option<&str>,
     revision: i64,
@@ -541,30 +860,30 @@ impl Store {
             fact.read.map_or((0, 0, 0, None, 0), |r| {
                 (r.local, r.server, r.retained, r.status, r.failures)
             });
-        let (source, service, basis) = if let Some(remote) =
-            fact.txid.as_deref().or(fact.job_id.as_deref())
-        {
-            let endpoint = if fact.txid.is_some() {
-                Endpoint::Receipt
+        let (source, service, basis) =
+            if let Some(remote) = fact.txid.as_deref().or(fact.job_id.as_deref()) {
+                let endpoint = if fact.txid.is_some() {
+                    Endpoint::Receipt
+                } else {
+                    Endpoint::Job
+                };
+                let (source, basis) = if let Some(cache) = cached_restrictions {
+                    cache.floor(endpoint, Some(remote))?
+                } else {
+                    let (source, basis, _) =
+                        Self::request_floor_in(&self.db, config, endpoint, Some(remote))?;
+                    (source, basis)
+                };
+                let service = reconciliation_service_floor(
+                    fact.txid.is_some(),
+                    read_status,
+                    read_failures,
+                    (recent, fair, missing_schedule),
+                );
+                (Some(source), Some(service), basis)
             } else {
-                Endpoint::Job
+                (None, None, None)
             };
-            let (source, basis) = if let Some(cache) = cached_restrictions {
-                cache.floor(endpoint, Some(remote))?
-            } else {
-                let (source, basis, _) =
-                    Self::request_floor_in(&self.db, config, endpoint, Some(remote))?;
-                (source, basis)
-            };
-            let service = if fact.txid.is_none() && read_status == Some(404) && read_failures >= 2 {
-                fair.max(missing_schedule)
-            } else {
-                recent.min(fair)
-            };
-            (Some(source), Some(service), basis)
-        } else {
-            (None, None, None)
-        };
         let source_kind = match basis {
             Some("server_retry_after") => "server_restriction",
             Some("local_unscoped_429_cooldown") => "local_backoff",

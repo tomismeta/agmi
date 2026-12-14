@@ -1,9 +1,9 @@
 use super::{LANES, operational_summary};
 use serde_json::{Value, json};
 
-const TOP_FIELDS: &str = "healthy,checked_at,issues,warnings,attention_required,initialized,paused,reload_blocked,controller_stopped,hosted_identity_verified,heartbeat_age_seconds,observation_age_seconds,heartbeat_recent,observing,preparing,pending_age_seconds,epoch_observed_age_seconds,admission_blocked,unresolved_model_attempts,oldest_unresolved_operation,oldest_unresolved_since,oldest_unresolved_age_seconds,affected_capabilities,progress_age_seconds,last_safety_observation_at,process_identity,evidence,notifications,mutations,expect_participation,state_free_mib,operational_now,operator_action_required,severity,repair_requested,repair_outcome,next_before,reads_truncated";
+const TOP_FIELDS: &str = "healthy,checked_at,sampled_at,issues,warnings,attention_required,initialized,paused,reload_blocked,controller_stopped,hosted_identity_verified,heartbeat_age_seconds,observation_age_seconds,heartbeat_recent,observing,preparing,pending_age_seconds,epoch_observed_age_seconds,admission_blocked,unresolved_model_attempts,oldest_unresolved_operation,oldest_unresolved_since,oldest_unresolved_age_seconds,affected_capabilities,progress_age_seconds,last_safety_observation_at,process_identity,evidence,notifications,mutations,expect_participation,state_free_mib,operational_now,operator_action_required,severity,repair_requested,repair_outcome,next_before,reads_truncated";
 const FINDING: &str = "status,state,reason,reasons,observed_at,age_seconds,progress,next_action,next_at,unattended,evidence_fresh,observation_fresh,requires_fresh_eligibility,ready,owner,run_mode,mode,process_identity,last_http_status,last_http_status_observed_at,last_success_at,last_failure_at,failure_category,retry_at,server_floor_at,local_retry_at,retained_floor_at,unattributed_shared_floor_at,blocker_ids,required_release,release_scope,release_truncated,bound_missing,bound_read_status,bound_read_category,resolution,retry_floor,evidence,valid_until,count,bound_count,unbound_count,required_for_participation,completeness,locally_judgeable,observed_opportunities,eligible_candidates,assessment_reason";
-const ADMISSION: &str = "state,allowed,reason,scope,own_count,own_limit,own_remaining,account_unresolved,required_release,blocker_ids,blocker_ids_truncated,not_before,restriction_basis,request_restriction_at,retained_uncertainty_nonblocking,historical_eligible_count,capacity_exempt_count,unresolved_count";
+const ADMISSION: &str = "state,allowed,reason,scope,own_count,own_limit,own_remaining,account_unresolved,required_release,blocker_ids,blocker_ids_truncated,not_before,restriction_basis,request_restriction_at,retained_uncertainty_nonblocking,linked_answer_retry_enabled,linked_answer_retry_mode,historical_eligible_count,capacity_exempt_count,unresolved_count";
 const OBSERVATION_FIELDS: &str = "status,owner,purpose,operation_id,binding_revision,not_before,floor_kind,http_status,scope,historical_cadence_qualified,cadence_seconds,binding_age_seconds,consecutive_404";
 const UNCERTAINTY_SUMMARY_FIELDS: &str =
     "unresolved_effects,unresolved_model_attempts,awaiting_checkpoint_finality,total_tracked";
@@ -16,7 +16,9 @@ const OBS_KEYS: [&str; 3] = [
 ];
 const REPAIR_BUCKETS: [&str; 4] = ["eligible", "ineligible", "applied", "skipped"];
 
-fn within_budget(value: &Value) -> bool {
+const COMPACT_LIMIT: usize = 15 * 1024;
+
+fn json_byte_len(value: &Value) -> usize {
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -28,7 +30,95 @@ fn within_budget(value: &Value) -> bool {
         }
     }
     let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, value).is_ok() && count.0 <= 15 * 1024
+    if serde_json::to_writer(&mut count, value).is_ok() {
+        count.0
+    } else {
+        usize::MAX
+    }
+}
+
+fn within_budget(value: &Value) -> bool {
+    json_byte_len(value) <= COMPACT_LIMIT
+}
+
+fn push_omitted_unique(omitted: &mut Vec<&'static str>, section: &'static str) {
+    if !omitted.contains(&section) {
+        omitted.push(section);
+    }
+}
+
+fn presentation_value(truncated: bool, omitted: &[&str], resource_details_omitted: bool) -> Value {
+    json!({
+        "truncated": truncated,
+        "omitted_sections": omitted,
+        "scope": "allowlisted_summary_not_admission_evidence",
+        "resource_details_omitted": resource_details_omitted
+    })
+}
+
+fn fits_with_presentation(
+    value: &Value,
+    truncated: bool,
+    omitted: &[&str],
+    resource_details_omitted: bool,
+) -> bool {
+    let base = json_byte_len(value);
+    if base > COMPACT_LIMIT {
+        return false;
+    }
+    let pres = presentation_value(truncated, omitted, resource_details_omitted);
+    // Inserting `"presentation":<pres>` into a non-empty JSON object adds `,"presentation":` (16 bytes).
+    base.saturating_add(16).saturating_add(json_byte_len(&pres)) <= COMPACT_LIMIT
+}
+
+fn minimal_participation(source: &Value, current: &Value) -> Option<Value> {
+    let enabled = current["participation"]["linked_answer_retry_enabled"]
+        .as_bool()
+        .or_else(|| source["participation"]["linked_answer_retry_enabled"].as_bool())
+        .or_else(|| {
+            current["participation"]["lanes"]["answer"]["linked_answer_retry_enabled"].as_bool()
+        })
+        .or_else(|| {
+            source["participation"]["lanes"]["answer"]["linked_answer_retry_enabled"].as_bool()
+        });
+    let mode = current["participation"]["linked_answer_retry_mode"]
+        .as_str()
+        .or_else(|| source["participation"]["linked_answer_retry_mode"].as_str())
+        .or_else(|| {
+            current["participation"]["lanes"]["answer"]["linked_answer_retry_mode"].as_str()
+        })
+        .or_else(|| source["participation"]["lanes"]["answer"]["linked_answer_retry_mode"].as_str())
+        .filter(|m| matches!(*m, "automatic" | "manual_grant_required" | "disabled"));
+    let mut part = serde_json::Map::new();
+    if let Some(enabled) = enabled {
+        part.insert("linked_answer_retry_enabled".to_owned(), json!(enabled));
+    }
+    if let Some(mode) = mode {
+        part.insert("linked_answer_retry_mode".to_owned(), json!(mode));
+    }
+    let mut lanes = serde_json::Map::new();
+    for lane in LANES {
+        let src_lane = current["participation"]["lanes"]
+            .get(lane)
+            .or_else(|| source["participation"]["lanes"].get(lane));
+        if let Some(blocker) = src_lane.and_then(|v| v.get("pre_intent_blocker")) {
+            let mut lane_obj = serde_json::Map::new();
+            lane_obj.insert(
+                "pre_intent_blocker".to_owned(),
+                if blocker.is_null() {
+                    Value::Null
+                } else {
+                    let mut dummy = false;
+                    fields(blocker, "reason,not_before", &mut dummy)
+                },
+            );
+            lanes.insert(lane.to_owned(), Value::Object(lane_obj));
+        }
+    }
+    if !lanes.is_empty() {
+        part.insert("lanes".to_owned(), Value::Object(lanes));
+    }
+    (!part.is_empty()).then_some(Value::Object(part))
 }
 
 fn truncate_str(text: &str, max: usize) -> &str {
@@ -277,6 +367,91 @@ fn bound_value(value: &mut Value) -> bool {
     }
 }
 
+fn minimal_effective_capabilities(source: &Value, current: &Value) -> Option<Value> {
+    let policy = source
+        .get("effective_capabilities")
+        .unwrap_or(&source["effective_runtime"]["policy"]["capabilities"]);
+    let mut caps = serde_json::Map::new();
+    for lane in LANES {
+        let mode = current["effective_capabilities"][lane]["mode"]
+            .as_str()
+            .or_else(|| policy[lane]["mode"].as_str())
+            .or_else(|| source["components"][lane]["mode"].as_str())
+            .filter(|m| !m.is_empty() && m.len() <= 32);
+        if let Some(mode) = mode {
+            caps.insert(lane.to_owned(), json!({"mode": mode}));
+        }
+    }
+    (!caps.is_empty()).then_some(Value::Object(caps))
+}
+
+fn minimal_component_entry(source_entry: &Value, include_mode: bool) -> Option<Value> {
+    let obj = source_entry.as_object()?;
+    let mut out = serde_json::Map::new();
+    let state = obj
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 32);
+    if let Some(state) = state {
+        out.insert("state".to_owned(), json!(state));
+    }
+    if include_mode
+        && let Some(mode) = obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty() && m.len() <= 32)
+    {
+        out.insert("mode".to_owned(), json!(mode));
+    }
+    if state.is_some_and(|s| !matches!(s, "ok" | "disabled"))
+        && let Some(reasons) = obj.get("reasons").and_then(Value::as_array)
+    {
+        let short_reasons: Vec<Value> = reasons
+            .iter()
+            .filter_map(Value::as_str)
+            .take(2)
+            .map(|r| json!(truncate_str(r, 64)))
+            .collect();
+        if !short_reasons.is_empty() {
+            out.insert("reasons".to_owned(), Value::Array(short_reasons));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn minimal_components(source: &Value, current: &Value, background: Value) -> Value {
+    let mut comps = serde_json::Map::new();
+    if let Some(ctrl) = minimal_component_entry(&source["components"]["controller"], false)
+        .or_else(|| minimal_component_entry(&current["components"]["controller"], false))
+    {
+        comps.insert("controller".to_owned(), ctrl);
+    }
+    for lane in LANES {
+        if let Some(entry) = minimal_component_entry(&source["components"][lane], true)
+            .or_else(|| minimal_component_entry(&current["components"][lane], true))
+        {
+            comps.insert(lane.to_owned(), entry);
+        }
+    }
+    if let Some(db) = minimal_component_entry(&source["components"]["database"], false)
+        .or_else(|| minimal_component_entry(&current["components"]["database"], false))
+    {
+        comps.insert("database".to_owned(), db);
+    }
+    let mut api = serde_json::Map::new();
+    if let Some(state) = source["components"]["api"]["state"]
+        .as_str()
+        .or_else(|| current["components"]["api"]["state"].as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 32)
+    {
+        api.insert("state".to_owned(), json!(state));
+    }
+    api.insert("background_resources".to_owned(), background);
+    api.insert("details_omitted".to_owned(), json!(true));
+    comps.insert("api".to_owned(), Value::Object(api));
+    Value::Object(comps)
+}
+
 pub fn compact_diagnostics(data: &mut Value) {
     operational_summary(data);
     let source = &*data;
@@ -372,7 +547,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         ),
         (
             "participation",
-            "unresolved_count,risk_admissions,allowed,reason,scope",
+            "unresolved_count,risk_admissions,allowed,reason,scope,linked_answer_retry_enabled,linked_answer_retry_mode",
         ),
     ] {
         out[name] = fields(&source[name], cols, &mut truncated);
@@ -421,7 +596,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         }
         out["work"][lane] = fields(
             &source["work"][lane],
-            "phase,reason,next_action,next_at,progress,operation_epoch,completion_valid_until,binding_revision",
+            "phase,reason,next_action,next_at,progress,operation_epoch,completion_valid_until,binding_revision,queue_oldest_pending_at,last_progress_at",
             &mut truncated,
         );
         for name in [
@@ -445,7 +620,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         if source["work"][lane]["answerloop"].is_object() {
             out["work"][lane]["answerloop"] = fields(
                 &source["work"][lane]["answerloop"],
-                "operation_id,epoch,status,stop_reason,slots_executed,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,has_incumbent,run_deadline_at,last_prelaunch_fault",
+                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused",
                 &mut truncated,
             );
         }
@@ -514,11 +689,27 @@ pub fn compact_diagnostics(data: &mut Value) {
     }
     out["components"]["controller"] =
         fields(&source["components"]["controller"], FINDING, &mut truncated);
+    if source["components"]["database"].is_object() {
+        out["components"]["database"] = fields(
+            &source["components"]["database"],
+            "state,reasons",
+            &mut truncated,
+        );
+    }
+    if let Some(api_state) = source["components"]["api"]["state"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 32)
+    {
+        out["components"]["api"]["state"] = json!(api_state);
+    }
     out["components"]["api"]["identity"] = fields(
         &source["components"]["api"]["identity"],
         FINDING,
         &mut truncated,
     );
+    if let Some(delivery) = super::extract_origin_delivery(source) {
+        out["origin_delivery"] = delivery;
+    }
     let resources = source["components"]["api"]["resources"]
         .as_array()
         .filter(|rows| {
@@ -598,8 +789,9 @@ pub fn compact_diagnostics(data: &mut Value) {
         );
     }
 
+    let resource_details_omitted = resources.is_some_and(|rows| !rows.is_empty());
     let mut omitted = Vec::new();
-    let mut fits = within_budget(&out);
+    let mut fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     if !fits {
         let trim_list = |list: &mut Vec<Value>| -> bool {
             let has_auth = list.iter().any(|i| i["authorization_required"] == true);
@@ -634,8 +826,8 @@ pub fn compact_diagnostics(data: &mut Value) {
         }
         if trimmed {
             truncated = true;
-            omitted.push("verbose_actions");
-            fits = within_budget(&out);
+            push_omitted_unique(&mut omitted, "verbose_actions");
+            fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
         }
     }
     for name in [
@@ -655,9 +847,9 @@ pub fn compact_diagnostics(data: &mut Value) {
             } else {
                 out[name] = json!({});
             }
-            omitted.push(name);
+            push_omitted_unique(&mut omitted, name);
             truncated = true;
-            fits = within_budget(&out);
+            fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
         }
     }
     if !fits {
@@ -681,22 +873,45 @@ pub fn compact_diagnostics(data: &mut Value) {
                 &mut truncated,
             );
         }
-        let background = out["components"]["api"]["background_resources"].take();
-        out["components"]["api"] = json!({
+        let background = out
+            .get_mut("components")
+            .and_then(|c| c.get_mut("api"))
+            .and_then(|a| a.get_mut("background_resources"))
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let api_state = source["components"]["api"]["state"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 32);
+        let mut api_compact = json!({
             "resources": [],
             "resources_count": resources.map(Vec::len),
             "resources_truncated": source["components"]["api"]["resources_truncated"],
             "background_resources": background,
             "details_omitted": true,
         });
-        omitted.push("work_detail_and_api");
+        if let Some(state) = api_state {
+            api_compact["state"] = json!(state);
+        }
+        out["components"]["api"] = api_compact;
+        push_omitted_unique(&mut omitted, "work_detail_and_api");
         truncated = true;
-        fits = within_budget(&out);
+        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
+    }
+    if !fits
+        && let Some(delivery) = out
+            .get_mut("origin_delivery")
+            .and_then(Value::as_object_mut)
+        && delivery.remove("origins").is_some()
+    {
+        push_omitted_unique(&mut omitted, "origin_delivery_endpoints");
+        truncated = true;
+        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }
     for name in [
         "selected_image",
         "last_reported_build",
         "hosted_identity",
+        "thresholds",
         "prelaunch_storms",
     ] {
         if fits {
@@ -704,18 +919,26 @@ pub fn compact_diagnostics(data: &mut Value) {
         }
         if out[name].is_object() {
             out[name] = json!({});
-            omitted.push(name);
+            push_omitted_unique(&mut omitted, name);
             truncated = true;
-            fits = within_budget(&out);
+            fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
         } else if name == "prelaunch_storms" && out[name].is_array() {
             out[name] = json!([]);
-            omitted.push(name);
+            push_omitted_unique(&mut omitted, name);
             truncated = true;
-            fits = within_budget(&out);
+            fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
         }
     }
     if !fits {
-        let background = out["components"]["api"]["background_resources"].take();
+        let background = out
+            .get_mut("components")
+            .and_then(|c| c.get_mut("api"))
+            .and_then(|a| a.get_mut("background_resources"))
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let preserved_caps = minimal_effective_capabilities(source, &out);
+        let preserved_comps = minimal_components(source, &out, background);
+        let preserved_participation = minimal_participation(source, &out);
         for (name, value) in out.as_object_mut().expect("compact object") {
             if value.is_object()
                 && !matches!(
@@ -729,12 +952,19 @@ pub fn compact_diagnostics(data: &mut Value) {
                         | "repairs"
                         | "linger"
                         | "service_autostart"
+                        | "origin_delivery"
                 )
             {
                 *value = json!({});
             }
         }
-        out["components"]["api"]["background_resources"] = background;
+        if let Some(caps) = preserved_caps {
+            out["effective_capabilities"] = caps;
+        }
+        if let Some(part) = preserved_participation {
+            out["participation"] = part;
+        }
+        out["components"] = preserved_comps;
         for lane in LANES {
             let work = &source["work"][lane];
             let mut iv = fields(
@@ -757,33 +987,40 @@ pub fn compact_diagnostics(data: &mut Value) {
             );
             observation(&mut bg, &work["background_recovery"], &mut truncated);
             bg["next_actions"] = json!([]);
+            let lane_phase = out["work"][lane]
+                .get("phase")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let lane_progress = out["work"][lane]
+                .get("progress")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let lane_reason = out["work"][lane]
+                .get("reason")
+                .cloned()
+                .unwrap_or(Value::Null);
             let lane_actions = out["work"][lane]["next_actions"].take();
             out["work"][lane] = json!({
                 "intervention": iv,
                 "background_recovery": bg,
-                "phase": work["phase"],
-                "progress": work["progress"],
-                "reason": work["reason"],
+                "phase": lane_phase,
+                "progress": lane_progress,
+                "reason": lane_reason,
                 "next_actions": lane_actions
             });
             scoped_work(&mut out["work"][lane], work, &mut truncated);
         }
-        omitted.push("extended_details");
+        push_omitted_unique(&mut omitted, "extended_details");
         truncated = true;
-        fits = within_budget(&out);
+        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }
     if !fits {
         bound_value(&mut out);
-        omitted.push("long_strings_and_lists");
+        push_omitted_unique(&mut omitted, "long_strings_and_lists");
         truncated = true;
     }
     let attach_presentation = |target: &mut Value, trunc: bool, omit: &[&str]| {
-        target["presentation"] = json!({
-            "truncated": trunc,
-            "omitted_sections": omit,
-            "scope": "allowlisted_summary_not_admission_evidence",
-            "resource_details_omitted": resources.is_some_and(|rows| !rows.is_empty())
-        });
+        target["presentation"] = presentation_value(trunc, omit, resource_details_omitted);
     };
     attach_presentation(&mut out, truncated, &omitted);
     if !within_budget(&out) {
@@ -816,9 +1053,221 @@ pub fn compact_diagnostics(data: &mut Value) {
                 }
             }
         }
-        omitted.push("hard_budget_floor");
+        push_omitted_unique(&mut omitted, "hard_budget_floor");
         truncated = true;
         attach_presentation(&mut out, truncated, &omitted);
+        if !within_budget(&out)
+            && let Some(delivery) = out
+                .get_mut("origin_delivery")
+                .and_then(Value::as_object_mut)
+            && delivery.remove("origins").is_some()
+        {
+            push_omitted_unique(&mut omitted, "origin_delivery_endpoints");
+            attach_presentation(&mut out, truncated, &omitted);
+        }
+        if !within_budget(&out)
+            && let Some(obj) = out.as_object_mut()
+            && obj.remove("origin_delivery").is_some()
+        {
+            push_omitted_unique(&mut omitted, "origin_delivery");
+            attach_presentation(&mut out, truncated, &omitted);
+        }
+        trim_hard_floor_to_budget(&mut out, source, &mut omitted, resource_details_omitted);
     }
     *data = out;
+}
+
+fn trim_hard_floor_to_budget(
+    out: &mut Value,
+    source: &Value,
+    omitted: &mut Vec<&'static str>,
+    resource_details_omitted: bool,
+) {
+    if within_budget(out) {
+        return;
+    }
+    if let Some(caps) = minimal_effective_capabilities(source, out) {
+        out["effective_capabilities"] = caps;
+    }
+    let background = out
+        .get_mut("components")
+        .and_then(|c| c.get_mut("api"))
+        .and_then(|a| a.get_mut("background_resources"))
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    out["components"] = minimal_components(source, out, background);
+    if within_budget(out) {
+        return;
+    }
+    let preserved_participation = minimal_participation(source, out);
+    if let Some(obj) = out.as_object_mut() {
+        for name in [
+            "release_advisory",
+            "prelaunch_storms",
+            "lane_controls",
+            "lane_participation",
+            "thresholds",
+            "observations",
+            "migration",
+            "legacy_observation",
+            "desired_capabilities",
+            "assessment_scope",
+            "current_epoch",
+            "last_reported_build",
+            "hosted_identity",
+            "writer_authority",
+            "effective_runtime",
+            "process_observation",
+            "selected_image",
+            "effects",
+            "participation",
+        ] {
+            if let Some(val) = obj.get_mut(name) {
+                if val.is_array() {
+                    *val = json!([]);
+                } else if val.is_object() {
+                    *val = json!({});
+                }
+            }
+        }
+    }
+    if let Some(part) = preserved_participation {
+        out["participation"] = part;
+    }
+    if within_budget(out) {
+        return;
+    }
+    if out.get("warnings").is_some_and(Value::is_array) {
+        out["warnings"] = json!([]);
+        if within_budget(out) {
+            return;
+        }
+    }
+    for section in ["linger", "service_autostart"] {
+        let removed = out
+            .get_mut(section)
+            .and_then(Value::as_object_mut)
+            .is_some_and(|obj| obj.remove("note").is_some());
+        if removed && within_budget(out) {
+            return;
+        }
+    }
+    for lane in LANES {
+        if let Some(wl) = out
+            .get_mut("work")
+            .and_then(|w| w.get_mut(lane))
+            .and_then(Value::as_object_mut)
+        {
+            for key in [
+                "automatic_step",
+                "continuation",
+                "intent",
+                "admission",
+                "background_recovery",
+                "model",
+                "answerloop",
+                "operational",
+                "refresh",
+                "retry",
+                "next_actions",
+            ] {
+                wl.remove(key);
+            }
+            if let Some(iv) = wl.get("intervention") {
+                let mut min_iv = serde_json::Map::new();
+                for k in ["status", "reason", "next_action"] {
+                    if let Some(v) = iv.get(k) {
+                        min_iv.insert(k.to_owned(), v.clone());
+                    }
+                }
+                wl.insert("intervention".to_owned(), Value::Object(min_iv));
+            }
+        }
+        if within_budget(out) {
+            return;
+        }
+    }
+    if let Some(iv) = out.get_mut("intervention").and_then(Value::as_object_mut) {
+        for key in OBS_KEYS {
+            iv.remove(key);
+        }
+    }
+    for key in ["historical_uncertainty", "uncertainty_summary"] {
+        if out.get(key).is_some_and(Value::is_object) {
+            out[key] = json!({});
+        }
+    }
+    if out.get("next_actions").is_some_and(Value::is_array) {
+        out["next_actions"] = json!([]);
+    }
+    if within_budget(out) {
+        return;
+    }
+    let saved_pres = out.as_object_mut().and_then(|o| o.remove("presentation"));
+    bound_value(out);
+    if let Some(pres) = saved_pres {
+        out["presentation"] = pres;
+    }
+    if within_budget(out) {
+        return;
+    }
+    if let Some(comps) = out.get_mut("components").and_then(Value::as_object_mut) {
+        for (name, comp) in comps.iter_mut() {
+            if let Some(cobj) = comp.as_object_mut() {
+                cobj.remove("reasons");
+                if name == "api" {
+                    cobj.remove("background_resources");
+                }
+            }
+        }
+    }
+    if within_budget(out) {
+        return;
+    }
+    omitted.clear();
+    omitted.push("hard_budget_floor");
+    out["presentation"] = presentation_value(true, omitted, resource_details_omitted);
+    if within_budget(out) {
+        return;
+    }
+    for lane in LANES {
+        let phase = out["work"][lane]["phase"].clone();
+        let progress = out["work"][lane]["progress"].clone();
+        let reason = out["work"][lane]["reason"].clone();
+        out["work"][lane] = json!({
+            "phase": phase,
+            "progress": progress,
+            "reason": reason,
+        });
+    }
+    if let Some(risk) = out.get("risk") {
+        let attention = risk["attention_required"].clone();
+        let unresolved = risk["unresolved_effects"].clone();
+        out["risk"] = json!({
+            "attention_required": attention,
+            "unresolved_effects": unresolved,
+        });
+    }
+    if within_budget(out) {
+        return;
+    }
+    let minimal_caps = minimal_effective_capabilities(source, out);
+    let minimal_comps = minimal_components(source, out, Value::Null);
+    let minimal_part = minimal_participation(source, out);
+    let mut shell = json!({
+        "healthy": out["healthy"].clone(),
+        "ready": out["ready"].clone(),
+        "operational": {
+            "status": out["operational"]["status"].clone(),
+        },
+        "components": minimal_comps,
+        "presentation": presentation_value(true, &["hard_budget_floor"], resource_details_omitted),
+    });
+    if let Some(caps) = minimal_caps {
+        shell["effective_capabilities"] = caps;
+    }
+    if let Some(part) = minimal_part {
+        shell["participation"] = part;
+    }
+    *out = shell;
 }

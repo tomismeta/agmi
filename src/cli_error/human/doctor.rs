@@ -1,7 +1,7 @@
 use super::common::{
     anchor_ui, fmt_json, fmt_opt_bool, opt_u64, render_answerloop_strip, render_core_row,
     render_lane_row, render_next, render_origin_delivery, render_release_notice,
-    render_risk_caveat, render_unrepresented_issues, unattended_label,
+    render_risk_caveat, render_unrepresented_issues, short_chars, unattended_label,
 };
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{self, DiagnosticView, DoctorView, OriginPolicyView, RepairRowView};
@@ -12,7 +12,18 @@ use std::fmt::Write as _;
 
 fn render_origin_policy(out: &mut String, policy: &OriginPolicyView, ui: &Ui) {
     let reload_suffix = if policy.runtime_matches_configured == Some(false) {
-        format!(" · {}", ui.warn("runtime reload pending"))
+        let rev_diff = match (
+            policy.effective_revision.as_deref(),
+            policy.runtime_policy_revision.as_deref(),
+        ) {
+            (Some(eff), Some(rt)) => format!(
+                " (disk {} != running {}; prior policy stays enforced until reload)",
+                short_chars(eff, 8, false),
+                short_chars(rt, 8, false)
+            ),
+            _ => " (prior policy stays enforced until reload)".to_owned(),
+        };
+        format!(" · {}{rev_diff}", ui.warn("runtime reload pending"))
     } else {
         String::new()
     };
@@ -27,9 +38,14 @@ fn render_origin_policy(out: &mut String, policy: &OriginPolicyView, ui: &Ui) {
             );
         }
         Some("warning") if policy.multi_origin_trust_without_companion == Some(true) => {
+            let apply_hint = if policy.shipped_minepoa == Some(true) {
+                "agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision missing"
+            } else {
+                "agmi config apply --origins --expected-revision <rev> --expected-origins-revision missing"
+            };
             let _ = writeln!(
                 out,
-                "{} {} · multi-origin trust without .origins.toml companion (failover disabled; check backup/restore){reload_suffix}",
+                "{} {} · config.toml trusts multiple origins without .origins.toml companion (failover disabled; primary-only active — inspect with `agmi config check`, then recreate with `{apply_hint}` or narrow origin trust){reload_suffix}",
                 ui.bold("Origin fallback:"),
                 ui.warn("warning")
             );
@@ -39,23 +55,49 @@ fn render_origin_policy(out: &mut String, policy: &OriginPolicyView, ui: &Ui) {
             let suffix = if count == 1 { "" } else { "s" };
             let _ = writeln!(
                 out,
-                "{} {} · {count} alternate origin{suffix}{reload_suffix}",
+                "{} {} · {count} alternate origin{suffix} (reads/pre-dispatch failover only; uncertain writes never replayed across origins){reload_suffix}",
                 ui.bold("Origin fallback:"),
                 ui.ok("enabled")
             );
         }
         Some("disabled") => {
             if policy.shipped_minepoa == Some(true) {
+                let companion_present = policy.configured == Some(true)
+                    || policy
+                        .file_revision
+                        .as_deref()
+                        .is_some_and(|r| !r.is_empty() && r != "missing");
+                if companion_present {
+                    let expected_origins_rev = policy
+                        .file_revision
+                        .as_deref()
+                        .filter(|r| !r.is_empty() && *r != "missing")
+                        .unwrap_or("<origins_file_revision>");
+                    let _ = writeln!(
+                        out,
+                        "{} {} · companion .origins.toml present with zero fallbacks (primary-only; inspect with `agmi config check` or opt in for read/pre-dispatch failover with `agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision {expected_origins_rev}`){reload_suffix}",
+                        ui.bold("Origin fallback:"),
+                        ui.dim("disabled")
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{} {} · single trusted origin (avoids second-origin trust; inspect with `agmi config check` or opt in for read/pre-dispatch failover with `agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision missing`){reload_suffix}",
+                        ui.bold("Origin fallback:"),
+                        ui.dim("disabled")
+                    );
+                }
+            } else if policy.configured == Some(true) {
                 let _ = writeln!(
                     out,
-                    "{} {} · single trusted origin · enable with `agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision missing`{reload_suffix}",
+                    "{} {} · companion .origins.toml present with zero fallbacks (primary-only; inspect with `agmi config check`){reload_suffix}",
                     ui.bold("Origin fallback:"),
                     ui.dim("disabled")
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{} {} · single trusted origin{reload_suffix}",
+                    "{} {} · single trusted origin (avoids multi-origin trust){reload_suffix}",
                     ui.bold("Origin fallback:"),
                     ui.dim("disabled")
                 );
@@ -76,7 +118,7 @@ fn render_origin_policy(out: &mut String, policy: &OriginPolicyView, ui: &Ui) {
 
 pub(super) fn render_doctor(out: &mut String, data: &Value, ui: &Ui, verbose: bool) {
     let view: DoctorView = views::from_value(data);
-    let ui = &anchor_ui(view.diag.checked_at, ui);
+    let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
     let outcome =
         view.repair_outcome
             .as_deref()
@@ -152,7 +194,7 @@ pub(super) fn render_doctor(out: &mut String, data: &Value, ui: &Ui, verbose: bo
             );
         }
     }
-    render_diagnostic_tail(out, &view.diag, ui, Some((&view, verbose)));
+    render_diagnostic_tail(out, &view.diag, ui, Some((&view, verbose)), false);
 }
 
 pub(super) fn render_diagnostic_tail(
@@ -160,6 +202,7 @@ pub(super) fn render_diagnostic_tail(
     diag: &DiagnosticView,
     ui: &Ui,
     repairs: Option<(&DoctorView, bool)>,
+    compact_risk_shown: bool,
 ) {
     render_core_row(out, diag, ui);
     if let Some(delivery) = &diag.origin_delivery {
@@ -172,7 +215,7 @@ pub(super) fn render_diagnostic_tail(
         render_lane_row(out, diag, lane, ui);
     }
     render_unrepresented_issues(out, diag);
-    render_risk_caveat(out, diag, ui);
+    render_risk_caveat(out, diag, ui, compact_risk_shown);
     if let Some(notice) = &diag.release_advisory {
         render_release_notice(out, notice, ui);
     }

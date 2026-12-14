@@ -915,6 +915,7 @@ impl Protocol {
             .transpose()
             .map_err(|_| anyhow::anyhow!("invalid internal credential encoding"))?;
         let mut attempt_plan = router.begin(!plan.is_effect);
+        let endpoint_class = attempt_plan.endpoint_class();
         let Some(mut current_origin) = attempt_plan.take_next_origin() else {
             return Err(anyhow::anyhow!(ReadFailure::Request));
         };
@@ -946,18 +947,22 @@ impl Protocol {
         loop {
             let remaining = deadline_at.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                if let Some(reason) = probe_primary_failure {
-                    router.record_probe_outage(&mut attempt_plan, reason);
-                }
+                router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                 return Err(anyhow::Error::new(ReadFailure::Timeout));
             }
-            let request = Self::build_attempt_request(
+            let request = match Self::build_attempt_request(
                 &client,
                 &plan,
                 key.as_ref(),
                 current_origin,
                 remaining,
-            )?;
+            ) {
+                Ok(request) => request,
+                Err(error) => {
+                    router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
+                    return Err(error);
+                }
+            };
             let use_header_budget = !plan.is_effect && attempt_plan.unvisited_distinct() > 0;
             let execute_result = if use_header_budget {
                 let header_budget = attempt_plan
@@ -972,6 +977,11 @@ impl Protocol {
 
             let mut response = match execute_result {
                 Err(()) => {
+                    router.record_origin_failure(
+                        current_origin,
+                        OriginFailure::HeaderTimeout,
+                        endpoint_class,
+                    );
                     if attempt_plan.is_primary_probe() && current_origin == 0 {
                         probe_primary_failure.get_or_insert(OriginFailure::HeaderTimeout);
                     }
@@ -989,9 +999,7 @@ impl Protocol {
                         current_origin = next;
                         continue;
                     }
-                    if let Some(reason) = probe_primary_failure {
-                        router.record_probe_outage(&mut attempt_plan, reason);
-                    }
+                    router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     return Err(anyhow::Error::new(ReadFailure::Timeout));
                 }
                 Ok(Err(error)) => {
@@ -1013,13 +1021,15 @@ impl Protocol {
                     } else {
                         (routing_kernel::AttemptOutcome::PostSendOrBodyFailure, None)
                     };
-                    if let Some(failure) = outage_reason
-                        && !plan.is_effect
-                        && failure != OriginFailure::StaleConnection
-                        && attempt_plan.is_primary_probe()
-                        && current_origin == 0
-                    {
-                        probe_primary_failure.get_or_insert(failure);
+                    if let Some(failure) = outage_reason {
+                        router.record_origin_failure(current_origin, failure, endpoint_class);
+                        if !plan.is_effect
+                            && failure != OriginFailure::StaleConnection
+                            && attempt_plan.is_primary_probe()
+                            && current_origin == 0
+                        {
+                            probe_primary_failure.get_or_insert(failure);
+                        }
                     }
                     match routing_kernel::decide_step(
                         request_kind,
@@ -1039,15 +1049,17 @@ impl Protocol {
                                 current_origin = next;
                                 continue;
                             }
-                            if let Some(reason) = probe_primary_failure {
-                                router.record_probe_outage(&mut attempt_plan, reason);
-                            }
+                            router.record_unusable_completion(
+                                &mut attempt_plan,
+                                probe_primary_failure,
+                            );
                             return Err(anyhow::Error::new(request_failure(&error)));
                         }
                         _ => {
-                            if let Some(reason) = probe_primary_failure {
-                                router.record_probe_outage(&mut attempt_plan, reason);
-                            }
+                            router.record_unusable_completion(
+                                &mut attempt_plan,
+                                probe_primary_failure,
+                            );
                             return Err(anyhow::Error::new(request_failure(&error)));
                         }
                     }
@@ -1102,9 +1114,7 @@ impl Protocol {
             let bytes = match Self::read_bounded_body(&mut response, deadline_at).await {
                 Ok(bytes) => bytes,
                 Err(failure) => {
-                    if let Some(reason) = probe_primary_failure {
-                        router.record_probe_outage(&mut attempt_plan, reason);
-                    }
+                    router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     return Ok(unavailable(failure));
                 }
             };
@@ -1127,12 +1137,15 @@ impl Protocol {
                 step_guard(Instant::now()),
                 attempt_plan.budget(),
             );
-            if http_outcome == routing_kernel::AttemptOutcome::EdgeOutageHttp
-                && !plan.is_effect
-                && attempt_plan.is_primary_probe()
-                && current_origin == 0
-            {
-                probe_primary_failure.get_or_insert(OriginFailure::EdgeUnavailable);
+            if http_outcome == routing_kernel::AttemptOutcome::EdgeOutageHttp {
+                router.record_origin_failure(
+                    current_origin,
+                    OriginFailure::EdgeUnavailable,
+                    endpoint_class,
+                );
+                if !plan.is_effect && attempt_plan.is_primary_probe() && current_origin == 0 {
+                    probe_primary_failure.get_or_insert(OriginFailure::EdgeUnavailable);
+                }
             }
             if http_disp == routing_kernel::Disposition::AdvanceOrigin
                 && let Some(next) = attempt_plan.take_next_origin()
@@ -1152,9 +1165,7 @@ impl Protocol {
             ) {
                 Ok(decoded) => decoded,
                 Err(failure) => {
-                    if let Some(reason) = probe_primary_failure {
-                        router.record_probe_outage(&mut attempt_plan, reason);
-                    }
+                    router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     if body_contains_secret(&bytes, credential) {
                         return Ok(unavailable(ReadFailure::CredentialEchoRedacted));
                     }
@@ -1188,8 +1199,8 @@ impl Protocol {
                     visited_alternate,
                     last_outage_reason,
                 );
-            } else if let Some(reason) = probe_primary_failure {
-                router.record_probe_outage(&mut attempt_plan, reason);
+            } else {
+                router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
             }
             return Ok(hosted);
         }
