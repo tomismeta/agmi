@@ -1737,6 +1737,10 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
     .unwrap();
     let al61 = &ep61["rows"][0]["answerloop"];
     assert!(al61["slots"][0]["duration_seconds"].is_null(), "{al61}");
+    assert!(
+        al61["duration_seconds"].is_null(),
+        "interrupted-only run must not report crash downtime as run duration_seconds: {al61}"
+    );
     let hl61: Vec<&str> = al61["observability"]["highlights"]
         .as_array()
         .unwrap()

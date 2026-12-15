@@ -760,6 +760,7 @@ impl Store {
         let mut first_launch: Option<i64> = None;
         let mut last_finish: Option<i64> = None;
         let mut max_slot_duration: Option<u64> = None;
+        let mut has_interrupted_slot = false;
         let mut rejections = std::collections::BTreeMap::<&'static str, u64>::new();
         let mut stage_routes =
             std::collections::BTreeMap::<&'static str, (Option<Value>, Option<Value>)>::new();
@@ -788,6 +789,9 @@ impl Store {
                 || (!active_run && execution == "reserved" && launch_at.is_some());
             let recovery_interrupted =
                 execution == "unknown" && reason_code.as_deref() == Some("interrupted");
+            if recovery_interrupted {
+                has_interrupted_slot = true;
+            }
             if was_executed {
                 executed_slots = executed_slots.saturating_add(1);
                 match stage_key {
@@ -871,8 +875,12 @@ impl Store {
             (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
             _ => None,
         };
-        let duration_seconds = measured_duration
-            .or_else(|| (updated_at >= created_at).then_some((updated_at - created_at) as u64));
+        let duration_seconds = if has_interrupted_slot {
+            measured_duration
+        } else {
+            measured_duration
+                .or_else(|| (updated_at >= created_at).then_some((updated_at - created_at) as u64))
+        };
         let deadline_headroom_seconds = last_finish.map(|end| run_deadline_at.saturating_sub(end));
         let winner_local_select_grade = if let Some(wid) = winner_slot_id {
             self.answerloop_latest_select_critique(operation_id, wid)?

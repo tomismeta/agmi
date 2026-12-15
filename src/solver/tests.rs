@@ -2529,10 +2529,11 @@ fn wave3_execution_deadline_reports_exact_controlling_timeout_limit() {
         ControllingTimeoutLimit::WallHeadroom
     );
 
-    // 5. W3-01: start_preflight_with_deadline preserves controlling_limit on synchronous setup deadline expiry.
+    // 5. W3-01: start_preflight_with_deadline preserves controlling_limit on synchronous setup deadline expiry
+    //    without requiring a real omp binary on PATH (hermetic on CI runners).
     let model_cfg = ModelConfig {
         harness: Harness::Omp,
-        executable: "omp".into(),
+        executable: "nonexistent-omp-hermetic-test".into(),
         model: "openai/gpt-5.4".into(),
         ..ModelConfig::default()
     };

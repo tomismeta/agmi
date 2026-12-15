@@ -570,11 +570,15 @@ pub(crate) fn start_preflight_with_deadline(
                 request.prompt_envelope_for(needs_recency)?
             }
         };
+        ensure!(
+            execution_deadline.remaining_before_spawn().is_some(),
+            SolverNotStarted("model_deadline_exceeded")
+        );
         let scratch = Scratch::new()?;
         let executable = resolve_executable(&model.executable)
             .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
         ensure!(
-            tokio::time::Instant::now() < deadline,
+            execution_deadline.remaining_before_spawn().is_some(),
             SolverNotStarted("model_deadline_exceeded")
         );
         let process = match model.harness {
