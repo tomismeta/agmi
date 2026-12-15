@@ -306,9 +306,9 @@ impl Store {
             _ => None,
         };
         let dispatched_expr = if has_events {
-            "(o.job_id IS NOT NULL OR o.txid IS NOT NULL OR EXISTS(SELECT 1 FROM events de WHERE de.operation_id=o.id AND de.code='dispatch_intent'))"
+            "(o.job_id IS NOT NULL OR o.txid IS NOT NULL OR e.dispatch_sequence IS NOT NULL OR EXISTS(SELECT 1 FROM events de WHERE de.operation_id=o.id AND de.code='dispatch_intent'))"
         } else {
-            "(o.job_id IS NOT NULL OR o.txid IS NOT NULL)"
+            "(o.job_id IS NOT NULL OR o.txid IS NOT NULL OR e.dispatch_sequence IS NOT NULL)"
         };
         let mut statement = self.db.prepare(&format!(
             "SELECT o.id,o.kind,o.state,o.txid,o.job_id,
@@ -371,14 +371,13 @@ impl Store {
                 Some("unknown") => Some("unknown"),
                 _ => None,
             };
-            let supersession_reason = (!was_dispatched
-                && matches!(state.as_str(), "discarded" | "stale"))
-            .then(|| {
-                raw_supersession_reason
-                    .as_deref()
-                    .and_then(safe_supersession_reason)
-            })
-            .flatten();
+            let supersession_reason = matches!(state.as_str(), "discarded" | "stale")
+                .then(|| {
+                    raw_supersession_reason
+                        .as_deref()
+                        .and_then(safe_supersession_reason)
+                })
+                .flatten();
             let mining = evidence
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(|e| {

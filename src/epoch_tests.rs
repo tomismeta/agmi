@@ -485,22 +485,28 @@ mod summary_tests {
         // Op 203: unsent retry_model AnswerLoop with 2 executed slots and NO usage -> MUST count (0/2 -> total 1/3, partial).
         // Op 204: pending retired answer with execution='not_started' & supersession='epoch_changed' -> excluded from discarded_usage, keeps row reason.
         // Op 205: zero-slot discarded AnswerLoop (slots_executed=0) -> excluded from discarded_usage.
+        // Op 206: directly rejected submission with NO job_id/txid and trimmed events, durable dispatch_sequence=42 -> MUST NOT count as unsent waste.
+        // Op 207: retry-returned op with durable dispatch_sequence=43 retired as discarded (epoch_changed) -> MUST retain row supersession_reason.
         db.execute(
             "INSERT INTO operations(id,kind,work_key,state,request,job_id,generation,revision,next_at,created_at,updated_at)
              VALUES (201,'answer','8:fp1','stale',?1,'job-stale-seed',0,'test',0,?2,?2),
                     (202,'answer','8:fp2','rejected',?1,NULL,0,'test',0,?2,?2),
                     (203,'answer','8:fp3','retry_model',?1,NULL,0,'test',0,?2,?2),
                     (204,'answer','8:fp4','discarded',?1,NULL,0,'test',0,?2,?2),
-                    (205,'answer','8:fp5','discarded',?1,NULL,0,'test',0,?2,?2)",
+                    (205,'answer','8:fp5','discarded',?1,NULL,0,'test',0,?2,?2),
+                    (206,'answer','8:fp6','rejected',?1,NULL,0,'test',0,?2,?2),
+                    (207,'answer','8:fp7','discarded',?1,NULL,0,'test',0,?2,?2)",
             rusqlite::params![ans_req, at - 60],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO operation_evidence(operation_id,policy,model_attempt)
-             VALUES (201,'{}',?1),
-                    (202,'{}',?1),
-                    (204,?2,?3),
-                    (205,?2,NULL)",
+            "INSERT INTO operation_evidence(operation_id,policy,model_attempt,dispatch_sequence)
+             VALUES (201,'{}',?1,40),
+                    (202,'{}',?1,NULL),
+                    (204,?2,?3,NULL),
+                    (205,?2,NULL,NULL),
+                    (206,'{}',?1,42),
+                    (207,?2,?1,43)",
             rusqlite::params![
                 completed_usage_attempt,
                 json!({"supersession_reason": "epoch_changed"}).to_string(),
@@ -539,6 +545,11 @@ mod summary_tests {
         assert_eq!(op204["supersession_reason"], "epoch_changed");
         assert!(op204.get("_dispatched").is_none());
         assert!(op204.get("_model_execution").is_none());
+        let op207 = rows.iter().find(|r| r["operation_id"] == 207).unwrap();
+        assert_eq!(
+            op207["supersession_reason"], "epoch_changed",
+            "prior dispatch_sequence on retry->discarded op must preserve row supersession_reason: {op207}"
+        );
 
         let du = &value["summary"]["discarded_usage"];
         assert_eq!(
