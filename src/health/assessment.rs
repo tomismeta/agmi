@@ -531,6 +531,9 @@ pub(super) fn unattended_unknown_reason(report: &Value) -> Option<&'static str> 
     if process["state"] != "observed_match" {
         return Some("process_identity_unverified");
     }
+    if controller["state"] == "stale" || controller["evidence_fresh"] != true {
+        return Some("controller_evidence_stale");
+    }
     if controller["state"] != "running" {
         return Some("controller_not_running");
     }
@@ -538,9 +541,6 @@ pub(super) fn unattended_unknown_reason(report: &Value) -> Option<&'static str> 
         || !matches!(controller["owner"].as_str(), Some("managed" | "foreground"))
     {
         return Some("controller_not_continuous");
-    }
-    if controller["evidence_fresh"] != true {
-        return Some("controller_evidence_stale");
     }
     if controller["ready"] != true {
         return Some("controller_not_ready");
@@ -640,5 +640,40 @@ mod tests {
             "unknown"
         );
         assert_ne!(stopped_snapshot["intervention"]["unattended"], true);
+
+        // W1-04: Verified live process with stale heartbeat reports `controller_evidence_stale` (not `controller_not_running`).
+        let mut stale_live = super::super::tests::fixture().2;
+        stale_live["process_observation"] =
+            json!({"state":"observed_match","owner":"managed","run_mode":"continuous"});
+        stale_live["effective_runtime"]["observed_at"] = json!(1);
+        super::super::enrich_status(&mut stale_live, options, 10000);
+        assert!(stale_live["intervention"]["unattended"].is_null());
+        assert_eq!(
+            stale_live["intervention"]["unattended_reason"],
+            "controller_evidence_stale"
+        );
+
+        // W1-05: Repair failure forcing unattended=false clears any stale null-unattended reason.
+        let mut repair_failed = super::super::tests::fixture().2;
+        repair_failed["process_observation"] =
+            json!({"state":"unavailable","reason":"snapshot_rollover"});
+        super::super::enrich_status(&mut repair_failed, options, 10000);
+        assert!(repair_failed["intervention"]["unattended"].is_null());
+        assert_eq!(
+            repair_failed["intervention"]["unattended_reason"],
+            "process_identity_unverified"
+        );
+        super::super::qualify_doctor(
+            &mut repair_failed,
+            &json!({"failure":"repair_runtime_unavailable"}),
+        );
+        assert_eq!(repair_failed["intervention"]["unattended"], false);
+        assert!(
+            repair_failed["intervention"]
+                .get("unattended_reason")
+                .is_none(),
+            "repair failure must clear stale unattended_reason: {}",
+            repair_failed["intervention"]
+        );
     }
 }

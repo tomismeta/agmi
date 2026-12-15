@@ -572,16 +572,19 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                     .unwrap_or_default();
                     let mut parts = Vec::new();
                     let base = if item.category_history.len() > 1 {
-                        Some(format!("{ep}{}", item.category_history.join(" -> ")))
+                        let formatted: Vec<String> = item
+                            .category_history
+                            .iter()
+                            .map(|entry| format_history_entry(entry))
+                            .collect();
+                        Some(format!("{ep}{}", formatted.join(" -> ")))
                     } else {
                         match (item.last_http_status, item.last_error_category.as_deref()) {
-                            (Some(s), Some("invalid_json")) if s >= 300 => {
-                                let status_cls = match s {
-                                    429 => "http_429",
-                                    500..=599 => "http_5xx",
-                                    400..=499 => "http_4xx",
-                                    _ => "redirect_refused",
-                                };
+                            (Some(s), Some("invalid_json"))
+                                if super::reads::http_status_error_class(s).is_some() =>
+                            {
+                                let status_cls =
+                                    super::reads::http_status_error_class(s).expect("checked");
                                 Some(format!("{ep}HTTP {s} · {status_cls} (body: invalid_json)"))
                             }
                             (Some(s), Some(c)) => Some(format!("{ep}HTTP {s} · {c}")),
@@ -637,4 +640,15 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     if let Some(note) = view.note.as_deref() {
         let _ = writeln!(out, "{}", ui.dim(note));
     }
+}
+
+fn format_history_entry(entry: &str) -> String {
+    if let Some((status_str, cat)) = entry.split_once(':')
+        && cat == "invalid_json"
+        && let Ok(code) = status_str.parse::<u64>()
+        && let Some(status_cls) = super::reads::http_status_error_class(code)
+    {
+        return format!("{code}:{status_cls}(body:invalid_json)");
+    }
+    entry.to_owned()
 }

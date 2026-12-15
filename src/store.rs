@@ -435,6 +435,7 @@ struct UncertaintyAccounting {
     historical: Vec<HistoricalAnswer>,
     blockers: Vec<i64>,
     writing: bool,
+    own_writing: bool,
     retry_not_before: i64,
     grace_until: i64,
     retry_grace_until: i64,

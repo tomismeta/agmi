@@ -79,6 +79,7 @@ fn accumulate(
         }
     }
     result.writing |= row.dispatching;
+    result.own_writing |= own && row.dispatching;
     result.grace_until = result.grace_until.max(
         row.since
             .saturating_add(i64::try_from(policy.uncertainty_grace_seconds).unwrap_or(i64::MAX)),

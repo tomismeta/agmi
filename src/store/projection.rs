@@ -1405,7 +1405,33 @@ impl Store {
         } else {
             &accounting.blockers
         };
+        let structural_blocker = if reason == Some("effect_in_flight") {
+            let mut independent = accounting.clone();
+            // Exclude the single live dispatching op itself so `structural_blocker`
+            // flags only independent blockers that completing the current write
+            // cannot release (e.g. another unresolved op under Strict/Manual,
+            // exhausted independent finite lane capacity, server floors, pauses).
+            if independent.writing {
+                independent.total = independent.total.saturating_sub(1);
+                if independent.own_writing {
+                    independent.own_total = independent.own_total.saturating_sub(1);
+                }
+            }
+            let structural = self.uncertainty_blocker_ignoring_occupancy_with_at(
+                config,
+                kind,
+                epoch,
+                &independent,
+                cutoff,
+            )?;
+            self.admission_intent(config, kind, structural)?
+                .blocker
+                .map(|(code, _)| code)
+        } else {
+            None
+        };
         let value = json!({"allowed":blocker.is_none(),"reason":reason,
+            "structural_blocker":structural_blocker,
             "scope":match reason {
                 Some("lane_unresolved_capacity"|"capability_not_active"|"lane_paused")=>"lane",
                 Some("operation_retry_minimum"|"operation_backoff"|"generation_changed"|"request_eligibility")=>"operation",

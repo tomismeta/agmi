@@ -12,16 +12,20 @@ fn format_confirming_404_label(streak: u8, required: u8) -> String {
     }
 }
 
+pub(super) fn http_status_error_class(code: u64) -> Option<&'static str> {
+    match code {
+        300..=399 => Some("redirect_refused"),
+        429 => Some("http_429"),
+        400..=499 => Some("http_4xx"),
+        500..=599 => Some("http_5xx"),
+        _ => None,
+    }
+}
+
 fn format_http_category(status: Option<u64>, category: &str) -> String {
     if category == "invalid_json"
-        && let Some(code) = status.filter(|&c| c >= 300)
+        && let Some(status_cls) = status.and_then(http_status_error_class)
     {
-        let status_cls = match code {
-            429 => "http_429",
-            500..=599 => "http_5xx",
-            400..=499 => "http_4xx",
-            _ => "redirect_refused",
-        };
         return format!("{status_cls}; body: invalid_json");
     }
     category.to_owned()

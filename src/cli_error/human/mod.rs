@@ -1211,7 +1211,11 @@ mod tests {
                     "by_lane": {"answer": 1},
                     "oldest_age_seconds": 60,
                     "sample_operation_ids": [2083],
-                    "sample_items": [{"operation_id": 2083, "epoch": 202, "epoch_relation": "past", "last_http_status": 503, "last_error_category": "invalid_json"}]
+                    "sample_items": [
+                        {"operation_id": 2083, "epoch": 202, "epoch_relation": "past", "last_http_status": 503, "last_error_category": "invalid_json"},
+                        {"operation_id": 2084, "epoch": 202, "epoch_relation": "past", "category_history": ["timeout", "503:invalid_json"]},
+                        {"operation_id": 2085, "epoch": 202, "epoch_relation": "past", "last_http_status": 600, "last_error_category": "invalid_json"}
+                    ]
                 }
             }
         });
@@ -1219,19 +1223,27 @@ mod tests {
         assert!(
             triage_out.contains("in_flight=1")
                 && triage_out.contains("In-flight · dispatching (active write)")
-                && triage_out.contains("HTTP 503 · http_5xx (body: invalid_json)"),
+                && triage_out.contains("HTTP 503 · http_5xx (body: invalid_json)")
+                && triage_out.contains("timeout -> 503:http_5xx(body:invalid_json)")
+                && triage_out.contains("HTTP 600 · invalid_json")
+                && !triage_out.contains("600 · redirect_refused"),
             "{triage_out}"
         );
 
         let reads = json!({
             "sampled_at": 1_700_000_000,
             "reads": [
-                {"owner": "answer", "purpose": "discovery", "resource": "challenge", "state": "idle", "status": 503, "failures": 2, "failure_category": "invalid_json"}
+                {"owner": "answer", "purpose": "discovery", "resource": "challenge", "state": "idle", "status": 503, "failures": 2, "failure_category": "invalid_json"},
+                {"owner": "mine", "purpose": "discovery", "resource": "challenge", "state": "idle", "status": 600, "failures": 1, "failure_category": "invalid_json"}
             ]
         });
         let reads_out = render_human("reads", &reads, &ui);
         assert!(
-            reads_out.contains("HTTP 503") && reads_out.contains("(http_5xx; body: invalid_json)"),
+            reads_out.contains("HTTP 503")
+                && reads_out.contains("(http_5xx; body: invalid_json)")
+                && reads_out.contains("HTTP 600")
+                && reads_out.contains("failures=1 (invalid_json)")
+                && !reads_out.contains("redirect_refused"),
             "{reads_out}"
         );
 

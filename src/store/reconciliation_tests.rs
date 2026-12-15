@@ -4475,32 +4475,116 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         triage["total_unresolved"].as_u64().unwrap()
     );
 
-    // 2. Negative control: simultaneous real structural blocker (Strict mode) MUST still close capacity.
+    // 2. Negative control (W1-03): overdue dispatching row OR stopped controller MUST NOT be reported
+    //    as live_dispatching (stays actionable in current_unbound).
+    store
+        .db
+        .execute(
+            "UPDATE operations SET updated_at=?1 WHERE id=2098",
+            [at - 600],
+        )
+        .unwrap();
+    let overdue_triage = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(overdue_triage["in_flight_count"], 0);
+    assert_eq!(overdue_triage["buckets"]["live_dispatching"]["count"], 0);
+    assert_eq!(overdue_triage["buckets"]["current_unbound"]["count"], 1);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET updated_at=?1 WHERE id=2098",
+            [at - 2],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE runtime_state SET controller_stopped=1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    let stopped_triage = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(stopped_triage["in_flight_count"], 0);
+    assert_eq!(stopped_triage["buckets"]["live_dispatching"]["count"], 0);
+    assert_eq!(stopped_triage["buckets"]["current_unbound"]["count"], 1);
+    store
+        .db
+        .execute(
+            "UPDATE runtime_state SET controller_stopped=0 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+
+    // Helper (W1-10): refresh Mine's runtime_policy lane_revision AND stamped observation provenance
+    // so every negative control isolates the tested structural policy rather than missing provenance.
+    let mut obs_seq = 2_u64;
+    let mut refresh_mine_provenance = |cfg: &Config| {
+        store.runtime_state(cfg, false).unwrap();
+        refresh_mine_observation(&store, cfg, 10, obs_seq, at);
+        obs_seq += 1;
+        let acc = accounting::AccountingReadSnapshot::load(&store.db, cfg).unwrap();
+        let ctx = store
+            .remote_work_context(cfg, LaneId::Mine, at, &acc)
+            .unwrap();
+        assert!(
+            ctx.has_decay_provenance(),
+            "test fixture must retain valid decay_provenance after policy update"
+        );
+    };
+
+    // 3. Negative control: simultaneous real structural blocker (Strict mode) MUST still close capacity.
     let mut strict_cfg = config.clone();
     strict_cfg.capabilities.mine.participation.mode = ParticipationMode::Strict;
-    store.runtime_state(&strict_cfg, false).unwrap();
+    refresh_mine_provenance(&strict_cfg);
     let strict_status = store.status_compact(&strict_cfg).unwrap();
+    assert_eq!(
+        strict_status["participation"]["lanes"]["mine"]["structural_blocker"],
+        "account_uncertainty"
+    );
     assert_eq!(
         strict_status["pending_work_totals"]["historical_retired_404"], 0,
         "Strict blocker must not be hidden by transient effect_in_flight"
     );
 
-    // 3. Negative control: simultaneous finite capacity limit (1) filled by active op MUST still close capacity.
+    // 4. Negative control: Mine finite capacity 2 with 1 existing Mine obligation is OPEN (retired=1),
+    //    then introducing a 2nd same-lane Mine dispatching op exhausts finite capacity (retired=0).
     let mut finite_cfg = config.clone();
     finite_cfg
         .capabilities
         .mine
         .participation
-        .max_unresolved_operations = CountLimit::Bounded(1);
-    store.runtime_state(&finite_cfg, false).unwrap();
-    let finite_status = store.status_compact(&finite_cfg).unwrap();
+        .max_unresolved_operations = CountLimit::Bounded(2);
+    refresh_mine_provenance(&finite_cfg);
+    // Delete judge dispatch briefly so baseline has 1 Mine obligation < capacity 2 -> retired=1.
+    store
+        .db
+        .execute("DELETE FROM operations WHERE id=2098", [])
+        .unwrap();
+    let finite_open = store.status_compact(&finite_cfg).unwrap();
     assert_eq!(
-        finite_status["pending_work_totals"]["historical_retired_404"], 0,
+        finite_open["pending_work_totals"]["historical_retired_404"], 1,
+        "positive baseline with 1 obligation < capacity 2 must keep 404 job retired"
+    );
+    // Now add same-lane Mine dispatching op -> active=2 == capacity 2 -> closes capacity!
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES (2099,'mine','205:m-disp','dispatching','{\"solver\":{\"kind\":\"mine\",\"epoch\":205}}',?1,1,1,0,?2,?2)",
+            params![finite_cfg.lane_revision(LaneId::Mine).unwrap(), at - 2],
+        )
+        .unwrap();
+    let finite_full = store.status_compact(&finite_cfg).unwrap();
+    assert_eq!(
+        finite_full["pending_work_totals"]["historical_retired_404"], 0,
         "Finite capacity blocker must not be hidden by transient effect_in_flight"
     );
+    store
+        .db
+        .execute("DELETE FROM operations WHERE id=2099", [])
+        .unwrap();
 
-    // 4. Negative control: simultaneous lane pause MUST still close capacity.
-    store.runtime_state(&config, false).unwrap();
+    // 5. Negative control: simultaneous lane pause MUST still close capacity (with fresh provenance).
+    refresh_mine_provenance(&config);
     store
         .db
         .execute("UPDATE lane_control SET paused=1 WHERE lane='mine'", [])

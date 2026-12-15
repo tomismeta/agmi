@@ -6165,8 +6165,8 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
             .unwrap();
     }
 
-    // Unbound `dispatching` (in-flight active state) MUST land in `live_dispatching` and NEVER
-    // appear in `current_unbound` or `historical_unbound_unacknowledged` (which recommends bulk ack)!
+    // Overdue unbound `dispatching` (updated days ago) MUST stay actionable in `current_unbound`
+    // (NOT falsely marked live_dispatching or historical_unbound_unacknowledged)!
     store
         .db
         .execute(
@@ -6186,9 +6186,9 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
             },
         )
         .unwrap();
-    assert_eq!(triage_disp["buckets"]["live_dispatching"]["count"], 1);
-    assert_eq!(triage_disp["in_flight_count"], 1);
-    assert_eq!(triage_disp["buckets"]["current_unbound"]["count"], 0);
+    assert_eq!(triage_disp["buckets"]["live_dispatching"]["count"], 0);
+    assert_eq!(triage_disp["in_flight_count"], 0);
+    assert_eq!(triage_disp["buckets"]["current_unbound"]["count"], 1);
     assert_eq!(
         triage_disp["buckets"]["historical_unbound_unacknowledged"]["count"], 0,
         "unbound dispatching must never enter historical_unbound_unacknowledged"

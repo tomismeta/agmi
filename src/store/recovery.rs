@@ -2026,14 +2026,28 @@ impl Store {
         let has_read_state = self.has_table("read_state")?;
         let has_ev = self.has_table("operation_evidence")?;
         let has_links = self.has_table("operation_links")?;
+        let controller_live_for_dispatch = if self.has_table("runtime_state")? {
+            self.db
+                .query_row(
+                    "SELECT observed_at, controller_stopped FROM runtime_state WHERE singleton=1",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?
+                .is_some_and(|(obs, stopped)| {
+                    stopped == 0 && obs <= at && at.saturating_sub(obs) <= 180
+                })
+        } else {
+            false
+        };
         let (ev_cols, ev_join, prov_col) = if has_ev {
             (
-                "e.policy, e.evidence, e.model_attempt, e.observed_at",
+                "e.policy, e.evidence, e.model_attempt, e.observed_at, e.http_deadline",
                 "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
                 inspection::SQL_RECONCILIATION_PROVENANCE_EXPR,
             )
         } else {
-            ("NULL, NULL, NULL, NULL", "", "NULL")
+            ("NULL, NULL, NULL, NULL, NULL", "", "NULL")
         };
         let (read_cols, read_join) = if has_read_state {
             (
@@ -2268,6 +2282,7 @@ impl Store {
             evidence_raw: Option<String>,
             model_attempt_raw: Option<String>,
             evidence_observed_at: Option<i64>,
+            http_deadline: Option<i64>,
             raw_provenance: Option<String>,
             read: Option<inspection::PageReadState>,
         }
@@ -2300,8 +2315,9 @@ impl Store {
                         evidence_raw: r.get(13)?,
                         model_attempt_raw: r.get(14)?,
                         evidence_observed_at: r.get(15)?,
-                        raw_provenance: r.get(16)?,
-                        read: inspection::PageReadState::from_row(r, 17)?,
+                        http_deadline: r.get(16)?,
+                        raw_provenance: r.get(17)?,
+                        read: inspection::PageReadState::from_row(r, 18)?,
                     });
                 }
             }
@@ -2496,7 +2512,30 @@ impl Store {
                     };
                     target.push(seed, row.created_at, false);
                 } else if row.state_raw == "dispatching" {
-                    live_dispatching.push(seed, row.created_at, false);
+                    let write_timeout = lane_parsed
+                        .map(|k| {
+                            effective_config
+                                .as_ref()
+                                .unwrap_or(config)
+                                .timeouts(k)
+                                .http_seconds as i64
+                        })
+                        .unwrap_or(90)
+                        .max(1);
+                    let timing_bounded = row.http_deadline.map_or_else(
+                        || {
+                            row.updated_at <= at
+                                && at.saturating_sub(row.updated_at) <= write_timeout
+                        },
+                        |deadline| at <= deadline,
+                    );
+                    if controller_live_for_dispatch && timing_bounded {
+                        live_dispatching.push(seed, row.created_at, false);
+                    } else if bound {
+                        current_bound.push(seed, row.created_at, acknowledged);
+                    } else {
+                        current_unbound.push(seed, row.created_at, acknowledged);
+                    }
                 } else if row.state_raw == "superseded_model_unknown" {
                     superseded_model_unknown.push(seed, row.created_at, false);
                 } else if row.state_raw == "model_unknown" {

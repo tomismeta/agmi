@@ -1423,6 +1423,9 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
         let is_active_effect_wait = component["mode"] == "active"
             && lane_blocked
             && admission["reason"] == "effect_in_flight"
+            && admission["structural_blocker"].is_null()
+            && (report["work"][lane]["state"].as_str() == Some("dispatching")
+                || admission["own_remaining"].as_u64() != Some(0))
             && matches!(
                 intervention["status"].as_str(),
                 Some("none_required" | "automatic_recovery")
@@ -2390,9 +2393,10 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                         .unwrap_or("admission_blocked"),
                     evidence_at,
                 );
-                // An admission timer does not explain a separate failed discovery.
-                if intervention::floor_kind(finding.1, &work["admission"]["restriction_basis"])
-                    .is_some()
+                // An admission timer or cross-lane write does not explain a separate failed discovery.
+                if (finding.1 == "effect_in_flight"
+                    || intervention::floor_kind(finding.1, &work["admission"]["restriction_basis"])
+                        .is_some())
                     && let Some(dependency) = api::discovery(status, name)
                 {
                     concurrent_read_issue = if api::has_future_observation(dependency, at) {

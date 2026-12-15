@@ -1728,6 +1728,9 @@ pub(super) fn qualify_repair_failure(report: &mut Value) {
     );
     report["intervention"]["owner"] = json!("controller");
     report["intervention"]["unattended"] = json!(false);
+    if let Some(obj) = report["intervention"].as_object_mut() {
+        obj.remove("unattended_reason");
+    }
     report["attention_required"] = json!(true);
 }
 

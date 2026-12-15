@@ -611,6 +611,27 @@ fn finish_repairs(
         "not_started"
     });
     preview["details_truncated"] = json!(oversized);
+    // Aggregate sanitized ineligible reasons across the full preview BEFORE
+    // oversized receipt clearing or compact projection truncates `repairs.ineligible`.
+    let mut by_reason: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for row in rows(&preview, "ineligible") {
+        let reason = row["reason"]
+            .as_str()
+            .and_then(known_repair_reason)
+            .unwrap_or("unavailable");
+        *by_reason.entry(reason.to_owned()).or_insert(0) += 1;
+    }
+    if !by_reason.is_empty() {
+        let mut grouped: Vec<(String, u64)> = by_reason.into_iter().collect();
+        grouped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        preview["ineligible_summary"] = Value::Array(
+            grouped
+                .into_iter()
+                .take(8)
+                .map(|(reason, count)| json!({"reason": reason, "count": count}))
+                .collect(),
+        );
+    }
     if oversized {
         preview["failure"] = json!("repair_receipt_too_large");
         for key in REPAIR_ARRAYS {
@@ -668,27 +689,6 @@ fn finish_repairs(
         for row in preview[key].as_array_mut().into_iter().flatten() {
             *row = repair_row(row);
         }
-    }
-    // Aggregate sanitized ineligible reasons across the full preview BEFORE
-    // compact projection truncates `repairs.ineligible` to 4 rows.
-    let mut by_reason: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    for row in rows(&preview, "ineligible") {
-        let reason = row["reason"]
-            .as_str()
-            .and_then(known_repair_reason)
-            .unwrap_or("unavailable");
-        *by_reason.entry(reason.to_owned()).or_insert(0) += 1;
-    }
-    if !by_reason.is_empty() {
-        let mut grouped: Vec<(String, u64)> = by_reason.into_iter().collect();
-        grouped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        preview["ineligible_summary"] = Value::Array(
-            grouped
-                .into_iter()
-                .take(8)
-                .map(|(reason, count)| json!({"reason": reason, "count": count}))
-                .collect(),
-        );
     }
     preview
 }
@@ -1960,6 +1960,35 @@ mod tests {
         assert_eq!(
             report["intervention"]["unattended_reason"],
             "process_identity_unverified"
+        );
+
+        // W1-06: Oversized repair previews still retain bounded `ineligible_summary` before clearing detail arrays.
+        let oversized_rows: Vec<Value> = (0..=REPAIR_ROW_BUDGET)
+            .map(|i| {
+                json!({
+                    "operation_id": i as i64 + 1,
+                    "kind": "judge",
+                    "classification": "submit_429_pre_enqueue",
+                    "eligible": false,
+                    "applied": false,
+                    "reason": "retained_refusal_not_proven"
+                })
+            })
+            .collect();
+        let oversized_preview = json!({
+            "eligible": [],
+            "ineligible": oversized_rows,
+            "applied": [],
+            "skipped": [],
+            "failure": null,
+            "restoration": {"manager_action": "none", "runtime": "unchanged", "verified": null}
+        });
+        let oversized_done = finish_repairs(oversized_preview, true, |_| unreachable!());
+        assert_eq!(oversized_done["failure"], "repair_receipt_too_large");
+        assert!(oversized_done["ineligible"].is_null());
+        assert_eq!(
+            oversized_done["ineligible_summary"],
+            json!([{"reason": "retained_refusal_not_proven", "count": REPAIR_ROW_BUDGET as u64 + 1}])
         );
     }
 }

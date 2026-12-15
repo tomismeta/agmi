@@ -1190,10 +1190,14 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         WaitClass::ActiveInFlight,
         "cross-lane account-wide judge dispatch within deadline must classify ActiveInFlight: {health_ok}"
     );
-    // Negative control 1: overdue judge dispatch must fail closed for all lanes.
+    // Negative control 1 (W1-09): overdue judge dispatch under managed controller must fail closed.
     let mut overdue = status.clone();
     overdue["pending_work"][0]["http_deadline"] = json!(eval_at - 1);
-    let health_overdue = evaluate(&cfg, Options::default(), &overdue, eval_at);
+    let health_overdue = evaluate_managed(&cfg, Options::default(), &overdue, eval_at);
+    assert!(
+        assessment::managed_controller_ready(&health_overdue),
+        "managed controller must stay ready so WaitClass::None is due to overdue deadline"
+    );
     assert_eq!(
         classify_managed_wait(&health_overdue),
         WaitClass::None,
@@ -1203,9 +1207,81 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
     let mut truncated = status.clone();
     truncated["pending_work_totals"]["by_status"]["dispatching"] = json!(2);
     let health_trunc = evaluate_managed(&cfg, Options::default(), &truncated, eval_at);
+    assert!(assessment::managed_controller_ready(&health_trunc));
     assert_eq!(
         classify_managed_wait(&health_trunc),
         WaitClass::None,
         "unobserved truncated dispatching row must fail closed: {health_trunc}"
+    );
+    // Negative control 3 (W1-01): cross-lane judge dispatch must NEVER mask independent Mine discovery 503 outage.
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("DELETE FROM lane_observations WHERE lane='mine'", [])
+            .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,last_failure_at,status,failure_category)
+             VALUES ('mine','discovery','challenge',3,0,?1,?1,NULL,NULL,?1,503,'service_unavailable')",
+            [eval_at - 5],
+        )
+        .unwrap();
+    }
+    let outage_status = store.status(&cfg).unwrap();
+    let health_outage = evaluate_managed(&cfg, Options::default(), &outage_status, eval_at);
+    assert!(assessment::managed_controller_ready(&health_outage));
+    assert_eq!(
+        health_outage["components"]["api"]["lanes"]["mine"]["state"],
+        "degraded"
+    );
+    assert_eq!(
+        classify_managed_wait(&health_outage),
+        WaitClass::None,
+        "cross-lane judge dispatch must never mask independent Mine discovery 503 outage: {health_outage}"
+    );
+    // Negative control 4 (W1-02): cross-lane judge dispatch must NEVER conceal exhausted finite Mine capacity.
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status)
+             VALUES ('mine','discovery','challenge',0,0,?1,?1,?1,?1,200)",
+            [eval_at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('mine',1,0,1,?1,?1,205,?1,1,'fp205','{}')",
+            [eval_at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,created_at,updated_at)
+             VALUES (2099,'mine','205:m-unk','unknown','{\"solver\":{\"kind\":\"mine\",\"epoch\":205}}',0,'rev',?1,?1)",
+            [eval_at - 30],
+        )
+        .unwrap();
+    }
+    let mut finite_cfg = cfg.clone();
+    finite_cfg.capabilities.mine.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
+    finite_cfg
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Bounded(1);
+    store.runtime_state(&finite_cfg, false).unwrap();
+    let cap_status = store.status(&finite_cfg).unwrap();
+    assert_eq!(
+        cap_status["participation"]["lanes"]["mine"]["own_remaining"],
+        0
+    );
+    assert_eq!(
+        cap_status["participation"]["lanes"]["mine"]["structural_blocker"],
+        "lane_unresolved_capacity"
+    );
+    let health_cap = evaluate_managed(&finite_cfg, Options::default(), &cap_status, eval_at);
+    assert!(assessment::managed_controller_ready(&health_cap));
+    assert_eq!(
+        classify_managed_wait(&health_cap),
+        WaitClass::None,
+        "cross-lane judge dispatch must never conceal exhausted independent Mine capacity: {health_cap}"
     );
 }
