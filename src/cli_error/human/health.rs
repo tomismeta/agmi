@@ -50,6 +50,14 @@ pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
         "Operational: {} ({detail}).",
         ui.status_badge(op_status)
     );
+    if let Some(disp) = view
+        .diag
+        .operational_disposition
+        .as_ref()
+        .and_then(format_operational_disposition)
+    {
+        let _ = writeln!(out, "Disposition: {disp}");
+    }
     render_diagnostic_tail(out, &view.diag, ui, None, false);
 }
 

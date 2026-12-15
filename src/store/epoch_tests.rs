@@ -2358,3 +2358,271 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
         "clearing retirement must resurface Op 801 even under --hide-retired"
     );
 }
+
+#[test]
+fn wave4_r1_w4_06_07_retired_ack_o1_writer_lock_and_unacknowledged_filters() {
+    use crate::config::{CountLimit, Mode, ParticipationMode};
+    use crate::store::{BulkAckBucket, OperationsFilter, TriageFilter};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn run_apply_with_backlog(unrelated_answers: i64) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        cfg.capabilities.answer.mode = Mode::Active;
+        cfg.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+        cfg.capabilities
+            .answer
+            .participation
+            .max_unresolved_operations = CountLimit::Unbounded;
+        cfg.capabilities.mine.mode = Mode::Active;
+        cfg.capabilities.mine.participation.mode = ParticipationMode::ParticipationFirst;
+        cfg.capabilities
+            .mine
+            .participation
+            .max_unresolved_operations = CountLimit::Bounded(4);
+        let mut store = Store::open(&cfg).unwrap();
+        store.set_authority_epoch(1).unwrap();
+        store.runtime_state(&cfg, false).unwrap();
+        let mine_rev = cfg.lane_revision(crate::capability::LaneId::Mine).unwrap();
+        let ans_rev = cfg
+            .lane_revision(crate::capability::LaneId::Answer)
+            .unwrap();
+        let at = crate::store::now();
+        store
+            .db
+            .execute(
+                "UPDATE control SET paused=0, generation=1 WHERE singleton=1",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE lane_control SET paused=0, control_revision=1 WHERE lane IN ('answer','mine')",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE runtime_state SET lane_participation=?1 WHERE singleton=1",
+                [json!({
+                    "challenge_provenance": {
+                        "answer": {
+                            "stamp": {"account_generation": 1, "lane_control_revision": 1, "authority_epoch": 1, "lane_config_revision": ans_rev},
+                            "request_sequence": 1
+                        },
+                        "mine": {
+                            "stamp": {"account_generation": 1, "lane_control_revision": 1, "authority_epoch": 1, "lane_config_revision": mine_rev},
+                            "request_sequence": 1
+                        }
+                    }
+                })
+                .to_string()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+                 VALUES ('answer',1,1,1,?1,?1,200,?1,0,'fp200','{}'),
+                        ('mine',1,1,1,?1,?1,200,?1,0,'fp200','{}')",
+                [at - 5],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+                 VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+                [at - 10],
+            )
+            .unwrap();
+        let retired_pol = json!({
+            "reconciliation": {
+                "binding_revision": 1,
+                "bound_since": at - 15 * 86_400,
+                "first_observed_at": at - 15 * 86_400,
+                "consecutive_404": 2,
+                "last_result_at": at - 60,
+                "last_status": 404,
+                "observer_authority_epoch": 1,
+                "active_request_sequence": null
+            }
+        })
+        .to_string();
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,kind,work_key,state,job_id,request,generation,revision,binding_revision,created_at,updated_at)
+                 VALUES (801,'mine','150:ret','unknown','job-ret-801','{\"solver\":{\"kind\":\"mine\",\"epoch\":150}}',1,?2,1,?1,?1)",
+                params![at - 15 * 86_400, &mine_rev],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id,policy,observed_at) VALUES (801,?1,?2)",
+                params![retired_pol, at - 60],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+                 VALUES ('mine','job','801:1',801,1,0,4,0,?1,?1,404,?2,0,0)",
+                params![at - 60, at + 60],
+            )
+            .unwrap();
+        // Seed unrelated Answer backlog (not Mine!).
+        store.db.execute_batch("BEGIN").unwrap();
+        for i in 1..=unrelated_answers {
+            let id = 10_000 + i;
+            store
+                .db
+                .execute(
+                    "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,binding_revision,created_at,updated_at)
+                     VALUES (?1,'answer',?2,'unknown','{\"solver\":{\"kind\":\"answer\",\"epoch\":120}}',1,'rev',1,?3,?3)",
+                    params![id, format!("120:ans-{id}"), at - 3600],
+                )
+                .unwrap();
+        }
+        store.db.execute_batch("COMMIT").unwrap();
+
+        let plan = Store::preselect_ack_plan_for_config(
+            &cfg,
+            BulkAckBucket::Retired404,
+            Some(crate::capability::LaneId::Mine),
+            None,
+        )
+        .unwrap();
+
+        let steps = Arc::new(AtomicU64::new(0));
+        let hook_steps = Arc::clone(&steps);
+        crate::os::sqlite::install_progress_handler(
+            &store.db,
+            10,
+            Box::new(move || {
+                hook_steps.fetch_add(10, Ordering::Relaxed);
+                false
+            }),
+        );
+        let applied = store
+            .acknowledge_historical_batch_with_plan(
+                &cfg,
+                Some(crate::capability::LaneId::Mine),
+                None,
+                plan,
+            )
+            .unwrap();
+        crate::os::sqlite::clear_progress_handler(&store.db);
+        assert_eq!(applied["applied"], 1);
+        assert_eq!(applied["operation_ids"], json!([801]));
+
+        // W4-07: while Op 801 stays dynamically retired & revision-matched, BOTH
+        // `recover triage --unacknowledged` and `operations list --outstanding --unacknowledged`
+        // must exclude Op 801; once retirement clears, Op 801 must resurface in BOTH!
+        if unrelated_answers == 20 {
+            let tr_unack = store
+                .uncertainty_triage_filtered(
+                    &cfg,
+                    TriageFilter {
+                        lane: Some(crate::capability::LaneId::Mine),
+                        unacknowledged: true,
+                        ..TriageFilter::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                tr_unack["total_unresolved"], 0,
+                "triage --unacknowledged must exclude acked retired op: {tr_unack}"
+            );
+            let ops_unack = store
+                .operations_list_query(
+                    &cfg,
+                    OperationsFilter {
+                        kind: Some(crate::capability::LaneId::Mine),
+                        outstanding: true,
+                        unacknowledged: true,
+                        limit: 50,
+                        ..OperationsFilter::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                ops_unack["operations"].as_array().unwrap().is_empty(),
+                "operations list --outstanding --unacknowledged must exclude acked retired op: {ops_unack}"
+            );
+
+            // Clear retirement (consecutive_404 = 0) -> Op 801 MUST resurface in BOTH!
+            let pol_raw: String = store
+                .db
+                .query_row(
+                    "SELECT policy FROM operation_evidence WHERE operation_id=801",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut pol: Value = serde_json::from_str(&pol_raw).unwrap();
+            pol["reconciliation"]["consecutive_404"] = json!(0);
+            store
+                .db
+                .execute(
+                    "UPDATE operation_evidence SET policy=?1 WHERE operation_id=801",
+                    [pol.to_string()],
+                )
+                .unwrap();
+            let tr_resurf = store
+                .uncertainty_triage_filtered(
+                    &cfg,
+                    TriageFilter {
+                        lane: Some(crate::capability::LaneId::Mine),
+                        unacknowledged: true,
+                        ..TriageFilter::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                tr_resurf["total_unresolved"], 1,
+                "clearing retirement must resurface Op 801 in triage --unacknowledged"
+            );
+            let ops_resurf = store
+                .operations_list_query(
+                    &cfg,
+                    OperationsFilter {
+                        kind: Some(crate::capability::LaneId::Mine),
+                        outstanding: true,
+                        unacknowledged: true,
+                        limit: 50,
+                        ..OperationsFilter::default()
+                    },
+                )
+                .unwrap();
+            let resurf_ids: Vec<i64> = ops_resurf["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["operation_id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                resurf_ids,
+                vec![801],
+                "clearing retirement must resurface Op 801 in operations list --outstanding --unacknowledged"
+            );
+        }
+
+        steps.load(Ordering::Relaxed)
+    }
+
+    // W4-06: Writer-locked SQLite VM steps must remain O(1) across 20 vs 500 unrelated Answer rows!
+    let steps_small = run_apply_with_backlog(20);
+    let steps_large = run_apply_with_backlog(500);
+    assert!(
+        steps_large <= steps_small.saturating_add(200),
+        "writer-locked retired_404 apply scaled with unrelated Answer backlog: small={steps_small}, large={steps_large}"
+    );
+}

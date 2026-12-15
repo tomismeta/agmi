@@ -259,9 +259,29 @@ pub struct BulkAckPlan {
     candidates: Vec<PlannedAckCandidate>,
     truncated: bool,
     has_judge_candidates: bool,
+    precomputed_lane_totals: [Option<UncertaintyAccounting>; LaneId::COUNT],
+    precomputed_strict_blocked: Option<bool>,
     witness: BulkAckChangeWitness,
     observer: Store,
     observer_data_version: i64,
+}
+
+struct RetiredAckCheckContext {
+    facts_snapshot: Option<inspection::SnapshotFacts>,
+    policy: Option<Value>,
+    effective_config: Option<Config>,
+    decay_contexts: [Option<projection::RemoteWorkContext>; LaneId::COUNT],
+    per_lane_totals: [Option<UncertaintyAccounting>; LaneId::COUNT],
+    finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]>,
+    strict_blocked: Option<bool>,
+}
+
+struct Retired404Collection {
+    selected: Vec<AckCandidate>,
+    total_matching: Option<usize>,
+    truncated: bool,
+    per_lane_totals: [Option<UncertaintyAccounting>; LaneId::COUNT],
+    strict_blocked: Option<bool>,
 }
 
 struct AckCandidate {
@@ -969,7 +989,7 @@ impl Store {
         } else {
             ("NULL,0", "")
         };
-        let (evidence_columns, evidence_join, model_column, ack_expr) = if self
+        let (evidence_columns, evidence_join, model_column, ack_expr, policy_col) = if self
             .has_table("operation_evidence")?
         {
             (
@@ -977,9 +997,10 @@ impl Store {
                 "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
                 "e.model_attempt",
                 "CASE WHEN e.policy IS NOT NULL AND json_valid(e.policy) AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END)='object' AND json_type(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at')='integer' AND typeof(json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at'))='integer' THEN json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.operator_acknowledged_at') ELSE NULL END",
+                "e.policy",
             )
         } else {
-            ("NULL,NULL,NULL", "", "NULL", "NULL")
+            ("NULL,NULL,NULL", "", "NULL", "NULL", "NULL")
         };
         let (timing_column, timing_join) = if self.has_table("operation_timing")? {
             (
@@ -1009,7 +1030,8 @@ impl Store {
                     'answer',json_extract(CASE WHEN json_valid(o.payload) THEN o.payload ELSE '{{}}' END,'$.answer'),
                     'words',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.words'),
                     'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history')
-                ) ELSE NULL END
+                ) ELSE NULL END,
+                {policy_col},o.binding_revision
             FROM operations o {link_join} {evidence_join} {timing_join}
             WHERE (?1 IS NULL OR o.kind=?1) AND (?2 IS NULL OR o.state=?2)
                 AND (?3 IS NULL OR o.id<?3)
@@ -1019,65 +1041,104 @@ impl Store {
                 AND (?8 = 0 OR o.state IN ({non_terminal_sql}))
             ORDER BY o.id DESC LIMIT ?4",
         ))?;
-        let rows = statement.query_map(
-            params![
-                kind.map(|k| k.as_str()),
-                state,
-                before,
-                (limit + 1) as i64,
-                epoch_i64,
-                since,
-                i64::from(unacknowledged),
-                i64::from(outstanding),
-            ],
-            |r| {
-                let ack_at: Option<i64> = r.get(17)?;
-                Ok((
-                    json!({
-                        "operation_id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,
-                        "state":r.get::<_,String>(2)?,"epoch":r.get::<_,Option<u64>>(3)?,
-                        "created_at":r.get::<_,i64>(4)?,
-                        "updated_at":r.get::<_,i64>(5)?,"next_at":r.get::<_,i64>(6)?,
-                        "generation":r.get::<_,i64>(7)?,"has_job_id":r.get::<_,bool>(8)?,
-                        "has_txid":r.get::<_,bool>(9)?,"retry_of":r.get::<_,Option<i64>>(10)?,
-                        "payload_reused":r.get::<_,bool>(11)?,"blocked_since":r.get::<_,Option<i64>>(12)?,
-                        "model_deadline":r.get::<_,Option<i64>>(13)?,"http_deadline":r.get::<_,Option<i64>>(14)?,
-                        "retry_not_before":r.get::<_,Option<i64>>(15)?,
-                        "acknowledged": ack_at.is_some(),
-                        "operator_acknowledged_at": ack_at,
-                    }),
-                    r.get::<_, Option<String>>(16)?,
-                    r.get::<_, Option<String>>(18)?,
-                ))
-            },
-        )?;
+        let mut retired_check: Option<RetiredAckCheckContext> = None;
         let mut operations = Vec::with_capacity(limit);
         let mut more = false;
-        for row in rows {
-            let (mut operation, model_attempt, raw_naturalness_ctx) = row?;
-            if operations.len() == limit {
-                more = true;
+        let mut cursor_before = before;
+        let batch_limit = if unacknowledged {
+            (limit + 1).max(32) as i64
+        } else {
+            (limit + 1) as i64
+        };
+        loop {
+            let mut batch_rows = Vec::new();
+            {
+                let mut rows = statement.query(params![
+                    kind.map(|k| k.as_str()),
+                    state,
+                    cursor_before,
+                    batch_limit,
+                    epoch_i64,
+                    since,
+                    i64::from(unacknowledged),
+                    i64::from(outstanding),
+                ])?;
+                while let Some(r) = rows.next()? {
+                    let ack_at: Option<i64> = r.get(17)?;
+                    batch_rows.push((
+                        json!({
+                            "operation_id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,
+                            "state":r.get::<_,String>(2)?,"epoch":r.get::<_,Option<u64>>(3)?,
+                            "created_at":r.get::<_,i64>(4)?,
+                            "updated_at":r.get::<_,i64>(5)?,"next_at":r.get::<_,i64>(6)?,
+                            "generation":r.get::<_,i64>(7)?,"has_job_id":r.get::<_,bool>(8)?,
+                            "has_txid":r.get::<_,bool>(9)?,"retry_of":r.get::<_,Option<i64>>(10)?,
+                            "payload_reused":r.get::<_,bool>(11)?,"blocked_since":r.get::<_,Option<i64>>(12)?,
+                            "model_deadline":r.get::<_,Option<i64>>(13)?,"http_deadline":r.get::<_,Option<i64>>(14)?,
+                            "retry_not_before":r.get::<_,Option<i64>>(15)?,
+                            "acknowledged": ack_at.is_some(),
+                            "operator_acknowledged_at": ack_at,
+                        }),
+                        r.get::<_, Option<String>>(16)?,
+                        r.get::<_, Option<String>>(18)?,
+                        r.get::<_, Option<String>>(19)?,
+                        r.get::<_, i64>(20)?,
+                    ));
+                }
+            }
+            let raw_count = batch_rows.len();
+            if raw_count == 0 {
                 break;
             }
-            operation["model_attempt"] = model_attempt
-                .map(|value| serde_json::from_str::<Value>(&value))
-                .transpose()?
-                .unwrap_or(Value::Null);
-            if let Some(report) =
-                super::epoch::analyze_answer_row_naturalness(raw_naturalness_ctx.as_deref())
+            let mut last_seen_id = None;
+            for (mut operation, model_attempt, raw_naturalness_ctx, policy_raw, binding_revision) in
+                batch_rows
             {
-                operation["naturalness"] = serde_json::to_value(&report)?;
-            }
-            let empty = WaitEvidence::default();
-            operation["wait"] = waits
-                .get(&operation["operation_id"].as_i64().unwrap_or(-1))
-                .unwrap_or(&empty)
-                .projection(
+                let op_id = operation["operation_id"].as_i64().unwrap_or(-1);
+                last_seen_id = Some(op_id);
+                if unacknowledged
+                    && operation["has_job_id"] == true
+                    && operation["has_txid"] == false
+                    && matches!(operation["state"].as_str(), Some("queued" | "unknown"))
+                    && policy_raw.is_some()
+                    && matches!(
+                        parse_policy_retired_binding_ack(policy_raw.as_deref(), op_id),
+                        Ok((_, Some((ack_rev, _)))) if ack_rev == binding_revision
+                    )
+                    && self.is_op_currently_retired_404(
+                        config,
+                        op_id,
+                        current,
+                        &mut retired_check,
+                    )?
+                {
+                    continue;
+                }
+                if operations.len() == limit {
+                    more = true;
+                    break;
+                }
+                operation["model_attempt"] = model_attempt
+                    .map(|value| serde_json::from_str::<Value>(&value))
+                    .transpose()?
+                    .unwrap_or(Value::Null);
+                if let Some(report) =
+                    super::epoch::analyze_answer_row_naturalness(raw_naturalness_ctx.as_deref())
+                {
+                    operation["naturalness"] = serde_json::to_value(&report)?;
+                }
+                let empty = WaitEvidence::default();
+                operation["wait"] = waits.get(&op_id).unwrap_or(&empty).projection(
                     operation["state"].as_str().unwrap_or_default(),
                     operation["blocked_since"].as_i64(),
                     current,
                 );
-            operations.push(operation);
+                operations.push(operation);
+            }
+            if more || !unacknowledged || raw_count < batch_limit as usize {
+                break;
+            }
+            cursor_before = last_seen_id;
         }
         let ids: Vec<_> = operations
             .iter()
@@ -1099,6 +1160,156 @@ impl Store {
             .flatten();
         snapshot.commit()?;
         Ok(json!({"operations":operations,"next_before":next_before}))
+    }
+
+    /// Lazily evaluate whether a single bound `queued`/`unknown` operation is currently
+    /// dynamically retired after 14d+ 404 streak inside an already-open read snapshot.
+    fn is_op_currently_retired_404(
+        &self,
+        config: &Config,
+        op_id: i64,
+        at: i64,
+        ctx_slot: &mut Option<RetiredAckCheckContext>,
+    ) -> Result<bool> {
+        if ctx_slot.is_none() {
+            let has_ev = self.has_table("operation_evidence")?;
+            let has_read_state = self.has_table("read_state")?;
+            let policy = if has_ev
+                && has_read_state
+                && self.has_table("runtime_policy")?
+                && self.has_table("runtime_state")?
+            {
+                self.diagnostic_runtime_policy()?
+            } else {
+                None
+            };
+            let effective_config = if let Some(ref p) = policy {
+                let (_, stored) = self.diagnostic_journal_identity()?;
+                Self::diagnostic_applied_config(config, &stored, Some(p))?
+            } else {
+                None
+            };
+            let facts_snapshot = if effective_config.is_some() {
+                Some(inspection::SnapshotFacts::load(&self.db, at)?)
+            } else {
+                None
+            };
+            *ctx_slot = Some(RetiredAckCheckContext {
+                facts_snapshot,
+                policy,
+                effective_config,
+                decay_contexts: std::array::from_fn(|_| None),
+                per_lane_totals: std::array::from_fn(|_| None),
+                finite_totals: None,
+                strict_blocked: None,
+            });
+        }
+        let ctx = ctx_slot
+            .as_mut()
+            .expect("initialized retired check context");
+        let (Some(facts), Some(eff), Some(revs)) = (
+            ctx.facts_snapshot.as_ref(),
+            ctx.effective_config.as_ref(),
+            ctx.policy.as_ref().map(|p| &p["lane_revisions"]),
+        ) else {
+            return Ok(false);
+        };
+        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let prov_col = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
+        let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
+        let read_join = inspection::SQL_READ_STATE_JOIN;
+        let sql = format!(
+            "SELECT o.kind, o.work_key, o.state, {strict_epoch}, {decay_epoch},
+                    o.created_at, o.updated_at, o.job_id, o.txid, o.next_at, o.binding_revision,
+                    {prov_col}, {read_cols}
+             FROM operations o
+             LEFT JOIN operation_evidence e ON e.operation_id=o.id
+             {read_join}
+             WHERE o.id=?1"
+        );
+        let row = self
+            .db
+            .query_row(&sql, [op_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<u64>>(3)?,
+                    r.get::<_, Option<u64>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    inspection::PageReadState::from_row(r, 12)?,
+                ))
+            })
+            .optional()?;
+        let Some((
+            kind_raw,
+            work_key,
+            state_raw,
+            epoch,
+            decay_ep,
+            created_at,
+            updated_at,
+            job_id,
+            txid,
+            next_at,
+            binding_revision,
+            raw_provenance,
+            read,
+        )) = row
+        else {
+            return Ok(false);
+        };
+        let Some(kind) = parse_lane_id(&kind_raw) else {
+            return Ok(false);
+        };
+        let idx = inspection::lane_index(kind);
+        if ctx.decay_contexts[idx].is_none() {
+            ctx.decay_contexts[idx] = Some(self.lane_decay_context_cached(
+                eff,
+                kind,
+                at,
+                revs[kind.as_str()].as_str(),
+                &mut ctx.per_lane_totals,
+                &mut ctx.finite_totals,
+                &mut ctx.strict_blocked,
+            )?);
+        }
+        let fact = inspection::PageFact {
+            id: op_id,
+            kind,
+            key: work_key,
+            state: state_raw,
+            job_id,
+            txid,
+            next_at,
+            binding_revision,
+            epoch: decay_ep,
+            settlement_epoch: epoch,
+            created_at,
+            updated_at,
+            provenance: inspection::parse_reconciliation_provenance(
+                raw_provenance.as_deref(),
+                binding_revision,
+            )?,
+            read,
+        };
+        let disp = facts.eval_polling_disposition(
+            &fact,
+            Some((
+                eff,
+                ctx.decay_contexts[idx]
+                    .as_ref()
+                    .expect("initialized decay context"),
+            )),
+        )?;
+        Ok(disp.retired)
     }
 
     pub(crate) fn grants(&self, before: Option<i64>, limit: usize) -> Result<Value> {
@@ -1427,7 +1638,14 @@ impl Store {
         older_than_seconds: Option<u64>,
         at: i64,
         count_all: bool,
-    ) -> Result<(Vec<AckCandidate>, Option<usize>, bool)> {
+    ) -> Result<Retired404Collection> {
+        let empty = |count_all: bool| Retired404Collection {
+            selected: Vec::new(),
+            total_matching: count_all.then_some(0),
+            truncated: false,
+            per_lane_totals: std::array::from_fn(|_| None),
+            strict_blocked: None,
+        };
         let facts_snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
         let policy = if self.has_table("runtime_policy")? && self.has_table("runtime_state")? {
             self.diagnostic_runtime_policy()?
@@ -1441,15 +1659,15 @@ impl Store {
             None
         };
         let Some(eff) = effective_config.as_ref() else {
-            return Ok((Vec::new(), count_all.then_some(0), false));
+            return Ok(empty(count_all));
         };
         let Some(revs) = policy.as_ref().map(|p| &p["lane_revisions"]) else {
-            return Ok((Vec::new(), count_all.then_some(0), false));
+            return Ok(empty(count_all));
         };
         let has_ev = self.has_table("operation_evidence")?;
         let has_read_state = self.has_table("read_state")?;
         if !has_ev || !has_read_state {
-            return Ok((Vec::new(), count_all.then_some(0), false));
+            return Ok(empty(count_all));
         }
         let min_age_i64 = older_than_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
         let strict_epoch = sql_strict_solver_epoch_expr("o.request");
@@ -1470,6 +1688,8 @@ impl Store {
         );
         let mut stmt = self.db.prepare(&sql)?;
         let mut decay_contexts: [Option<projection::RemoteWorkContext>; LaneId::COUNT] =
+            std::array::from_fn(|_| None);
+        let mut per_lane_totals: [Option<UncertaintyAccounting>; LaneId::COUNT] =
             std::array::from_fn(|_| None);
         let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
         let mut strict_blocked: Option<bool> = None;
@@ -1512,11 +1732,12 @@ impl Store {
             }
             let idx = inspection::lane_index(kind);
             if decay_contexts[idx].is_none() {
-                decay_contexts[idx] = Some(self.lane_decay_context(
+                decay_contexts[idx] = Some(self.lane_decay_context_cached(
                     eff,
                     kind,
                     at,
                     revs[kind.as_str()].as_str(),
+                    &mut per_lane_totals,
                     &mut finite_totals,
                     &mut strict_blocked,
                 )?);
@@ -1574,7 +1795,13 @@ impl Store {
                 }
             }
         }
-        Ok((selected, count_all.then_some(total_matching), truncated))
+        Ok(Retired404Collection {
+            selected,
+            total_matching: count_all.then_some(total_matching),
+            truncated,
+            per_lane_totals,
+            strict_blocked,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1677,7 +1904,15 @@ impl Store {
         older_than_seconds: Option<u64>,
     ) -> Result<BulkAckPlan> {
         let observer = Self::read_only(config)?.context("journal not initialized")?;
-        let (candidates, truncated, has_judge_candidates, witness, observer_data_version) = {
+        let (
+            candidates,
+            truncated,
+            has_judge_candidates,
+            precomputed_lane_totals,
+            precomputed_strict_blocked,
+            witness,
+            observer_data_version,
+        ) = {
             let snapshot = observer.db.unchecked_transaction()?;
             // Run read queries first to pin the exact WAL read snapshot before reading
             // `PRAGMA data_version`, journal file identity, witness, and candidates.
@@ -1693,23 +1928,34 @@ impl Store {
                     .query_row("PRAGMA data_version", [], |r| r.get(0))?;
             let witness = observer.capture_bulk_ack_witness()?;
             let at = now();
-            let (selected, _, truncated) = match bucket {
-                BulkAckBucket::HistoricalUnboundUnacknowledged => observer
-                    .collect_historical_ack_candidates(
-                        config,
-                        lane,
-                        older_than_seconds,
-                        at,
-                        false,
-                    )?,
-                BulkAckBucket::Retired404 => observer.collect_retired_404_ack_candidates(
-                    config,
-                    lane,
-                    older_than_seconds,
-                    at,
-                    false,
-                )?,
-            };
+            let (selected, truncated, precomputed_lane_totals, precomputed_strict_blocked) =
+                match bucket {
+                    BulkAckBucket::HistoricalUnboundUnacknowledged => {
+                        let (sel, _, trunc) = observer.collect_historical_ack_candidates(
+                            config,
+                            lane,
+                            older_than_seconds,
+                            at,
+                            false,
+                        )?;
+                        (sel, trunc, std::array::from_fn(|_| None), None)
+                    }
+                    BulkAckBucket::Retired404 => {
+                        let col = observer.collect_retired_404_ack_candidates(
+                            config,
+                            lane,
+                            older_than_seconds,
+                            at,
+                            false,
+                        )?;
+                        (
+                            col.selected,
+                            col.truncated,
+                            col.per_lane_totals,
+                            col.strict_blocked,
+                        )
+                    }
+                };
             snapshot.commit()?;
             let has_judge_candidates = selected.iter().any(|c| c.kind == LaneId::Judge);
             let candidates = selected
@@ -1728,6 +1974,8 @@ impl Store {
                 candidates,
                 truncated,
                 has_judge_candidates,
+                precomputed_lane_totals,
+                precomputed_strict_blocked,
                 witness,
                 observer_data_version,
             )
@@ -1737,6 +1985,8 @@ impl Store {
             candidates,
             truncated,
             has_judge_candidates,
+            precomputed_lane_totals,
+            precomputed_strict_blocked,
             witness,
             observer,
             observer_data_version,
@@ -1791,7 +2041,14 @@ impl Store {
                 self.collect_historical_ack_candidates(config, lane, older_than_seconds, at, true)?
             }
             BulkAckBucket::Retired404 => {
-                self.collect_retired_404_ack_candidates(config, lane, older_than_seconds, at, true)?
+                let col = self.collect_retired_404_ack_candidates(
+                    config,
+                    lane,
+                    older_than_seconds,
+                    at,
+                    true,
+                )?;
+                (col.selected, col.total_matching, col.truncated)
             }
         };
         snapshot.commit()?;
@@ -1844,6 +2101,8 @@ impl Store {
             candidates: planned_candidates,
             truncated,
             has_judge_candidates,
+            mut precomputed_lane_totals,
+            mut precomputed_strict_blocked,
             witness: plan_witness,
             observer,
             observer_data_version,
@@ -2003,7 +2262,6 @@ impl Store {
             let mut decay_contexts: [Option<projection::RemoteWorkContext>; LaneId::COUNT] =
                 std::array::from_fn(|_| None);
             let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
-            let mut strict_blocked: Option<bool> = None;
 
             for planned in &planned_candidates {
                 let Some(row) = by_id.get(&planned.id) else {
@@ -2077,13 +2335,20 @@ impl Store {
                         };
                         let idx = inspection::lane_index(planned.kind);
                         if decay_contexts[idx].is_none() {
-                            decay_contexts[idx] = Some(self.lane_decay_context(
+                            anyhow::ensure!(
+                                precomputed_lane_totals[idx].is_some()
+                                    && precomputed_strict_blocked.is_some(),
+                                "missing preselected accounting inputs for retired operation #{}; rerun to reselect",
+                                planned.id
+                            );
+                            decay_contexts[idx] = Some(self.lane_decay_context_cached(
                                 eff,
                                 planned.kind,
                                 at,
                                 revs[planned.kind.as_str()].as_str(),
+                                &mut precomputed_lane_totals,
                                 &mut finite_totals,
-                                &mut strict_blocked,
+                                &mut precomputed_strict_blocked,
                             )?);
                         }
                         let fact = inspection::PageFact {
@@ -2494,11 +2759,31 @@ impl Store {
         };
         let strict_epoch = sql_strict_solver_epoch_expr("o.request");
         let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let accepted_strict_epoch = sql_strict_solver_epoch_expr("accepted.request");
+        let direct_witness_expr = if has_links && has_ev {
+            format!(
+                "CASE WHEN o.kind='answer' AND o.state='unknown' AND o.job_id IS NULL AND o.txid IS NULL AND e.dispatch_sequence IS NOT NULL
+                 THEN EXISTS(
+                     SELECT 1 FROM operation_links link
+                     JOIN operations accepted ON accepted.id=link.operation_id
+                     WHERE link.retry_of=o.id
+                       AND accepted.id>o.id AND accepted.kind='answer' AND accepted.txid IS NOT NULL
+                       AND accepted.state IN ('included_pending','confirmed','final')
+                       AND {strict_epoch}={accepted_strict_epoch}
+                 ) ELSE 0 END"
+            )
+        } else {
+            "0".to_owned()
+        };
+        let structural_blockers = effective_config
+            .as_ref()
+            .map(|eff| self.structural_admission_blockers(eff))
+            .transpose()?;
         let mut stmt = self.db.prepare(&format!(
             "SELECT o.id, o.kind, o.work_key, o.state,
                 {strict_epoch}, {decay_epoch},
                 o.created_at, o.updated_at, o.job_id, o.txid, o.next_at, o.binding_revision,
-                {ev_cols}, {prov_col}, {read_cols}
+                {ev_cols}, {prov_col}, {read_cols}, {direct_witness_expr}
              FROM operations o {ev_join} {read_join}
              WHERE o.id < ?1
                AND o.state IN ('unknown','model_unknown','superseded_model_unknown','queued','included_pending','dispatching','confirmed')
@@ -2703,6 +2988,7 @@ impl Store {
         let mut current_bound_retired_404 = 0u64;
         let mut current_bound_retired_ack = 0u64;
         let mut overdue_bound_dispatching = 0u64;
+        let mut operational_disposition = crate::store::state::OperationalDisposition::default();
         let mut current_unbound = Bucket::with_latest_epoch(latest_epoch);
         let mut current_model_unknown = Bucket::with_latest_epoch(latest_epoch);
         let mut superseded_model_unknown = Bucket::with_latest_epoch(latest_epoch);
@@ -2735,6 +3021,7 @@ impl Store {
             http_deadline: Option<i64>,
             raw_provenance: Option<String>,
             read: Option<inspection::PageReadState>,
+            has_direct_witness: bool,
         }
         let mut decay_contexts: [Option<projection::RemoteWorkContext>; LaneId::COUNT] =
             std::array::from_fn(|_| None);
@@ -2768,6 +3055,7 @@ impl Store {
                         http_deadline: r.get(16)?,
                         raw_provenance: r.get(17)?,
                         read: inspection::PageReadState::from_row(r, 18)?,
+                        has_direct_witness: r.get(29)?,
                     });
                 }
             }
@@ -2847,6 +3135,65 @@ impl Store {
                 if filter.unacknowledged && acknowledged {
                     continue;
                 }
+                let mut polling_retired = false;
+                if bound
+                    && matches!(row.state_raw.as_str(), "queued" | "unknown")
+                    && has_job
+                    && !has_tx
+                    && let Some(kind) = lane_parsed
+                    && let (Some(eff), Some(revs)) = (effective_config.as_ref(), lane_revisions)
+                {
+                    let idx = inspection::lane_index(kind);
+                    if decay_contexts[idx].is_none() {
+                        decay_contexts[idx] = Some(self.lane_decay_context(
+                            eff,
+                            kind,
+                            at,
+                            revs[kind.as_str()].as_str(),
+                            &mut finite_totals,
+                            &mut strict_blocked,
+                        )?);
+                    }
+                    let fact = inspection::PageFact {
+                        id,
+                        kind,
+                        key: row.work_key.clone(),
+                        state: row.state_raw.clone(),
+                        job_id: row.job_id.clone(),
+                        txid: row.txid.clone(),
+                        next_at: row.next_at,
+                        binding_revision: row.binding_revision,
+                        epoch: row.decay_epoch,
+                        settlement_epoch: row.epoch,
+                        created_at: row.created_at,
+                        updated_at: row.updated_at,
+                        provenance: inspection::parse_reconciliation_provenance(
+                            row.raw_provenance.as_deref(),
+                            row.binding_revision,
+                        )?,
+                        read: row.read,
+                    };
+                    let disp = facts_snapshot.eval_polling_disposition(
+                        &fact,
+                        Some((
+                            eff,
+                            decay_contexts[idx]
+                                .as_ref()
+                                .expect("initialized decay context"),
+                        )),
+                    )?;
+                    polling_retired = disp.retired;
+                }
+                // Dynamically revalidate binding-scoped retired_404 acknowledgement:
+                // honored ONLY while the exact same binding_revision stays dynamically retired.
+                let retired_acknowledged = polling_retired
+                    && parse_policy_retired_binding_ack(row.policy_raw.as_deref(), id)
+                        .ok()
+                        .and_then(|(_, ack)| ack)
+                        .is_some_and(|(ack_rev, _)| ack_rev == row.binding_revision);
+                if filter.unacknowledged && retired_acknowledged {
+                    continue;
+                }
                 let is_historical = if row.state_raw == "unknown" && !bound {
                     self.is_historical_unbound_unknown_with_batch(
                         HistoricalUnboundCheck {
@@ -2879,55 +3226,6 @@ impl Store {
                         row.epoch,
                         row.updated_at,
                     );
-                let mut polling_retired = false;
-                if bound
-                    && matches!(row.state_raw.as_str(), "queued" | "unknown")
-                    && has_job
-                    && !has_tx
-                    && let Some(kind) = lane_parsed
-                    && let (Some(eff), Some(revs)) = (effective_config.as_ref(), lane_revisions)
-                {
-                    let idx = inspection::lane_index(kind);
-                    if decay_contexts[idx].is_none() {
-                        decay_contexts[idx] = Some(self.lane_decay_context(
-                            eff,
-                            kind,
-                            at,
-                            revs[kind.as_str()].as_str(),
-                            &mut finite_totals,
-                            &mut strict_blocked,
-                        )?);
-                    }
-                    let fact = inspection::PageFact {
-                        id,
-                        kind,
-                        key: row.work_key,
-                        state: row.state_raw.clone(),
-                        job_id: row.job_id,
-                        txid: row.txid,
-                        next_at: row.next_at,
-                        binding_revision: row.binding_revision,
-                        epoch: row.decay_epoch,
-                        settlement_epoch: row.epoch,
-                        created_at: row.created_at,
-                        updated_at: row.updated_at,
-                        provenance: inspection::parse_reconciliation_provenance(
-                            row.raw_provenance.as_deref(),
-                            row.binding_revision,
-                        )?,
-                        read: row.read,
-                    };
-                    let disp = facts_snapshot.eval_polling_disposition(
-                        &fact,
-                        Some((
-                            eff,
-                            decay_contexts[idx]
-                                .as_ref()
-                                .expect("initialized decay context"),
-                        )),
-                    )?;
-                    polling_retired = disp.retired;
-                }
                 let polling_status = if row.state_raw == "confirmed" {
                     Some(if closed { "closed" } else { "active" })
                 } else if bound
@@ -2940,13 +3238,58 @@ impl Store {
                 } else {
                     None
                 };
-                // Dynamically revalidate binding-scoped retired_404 acknowledgement:
-                // honored ONLY while the exact same binding_revision stays dynamically retired.
-                let retired_acknowledged = polling_retired
-                    && parse_policy_retired_binding_ack(row.policy_raw.as_deref(), id)
-                        .ok()
-                        .and_then(|(_, ack)| ack)
-                        .is_some_and(|(ack_rev, _)| ack_rev == row.binding_revision);
+                let write_timeout = lane_parsed
+                    .map(|k| {
+                        effective_config
+                            .as_ref()
+                            .unwrap_or(config)
+                            .timeouts(k)
+                            .http_seconds as i64
+                    })
+                    .unwrap_or(90)
+                    .max(1);
+                let live_dispatching_row = row.state_raw == "dispatching"
+                    && crate::store::state::is_live_dispatching_row(
+                        controller_live_for_dispatch,
+                        row.http_deadline,
+                        row.updated_at,
+                        write_timeout,
+                        at,
+                    );
+                let admission_blocker = matches!(
+                    row.state_raw.as_str(),
+                    "dispatching" | "queued" | "unknown" | "included_pending"
+                ) && lane_parsed.is_some_and(|kind| {
+                    effective_config
+                        .as_ref()
+                        .zip(structural_blockers.as_ref())
+                        .is_some_and(|(eff, (acct_wide, lane_cap, acc))| {
+                            *acct_wide
+                                || (lane_cap[inspection::lane_index(kind)]
+                                    && acc.capacity_counted_row(
+                                        eff,
+                                        kind,
+                                        id,
+                                        &row.state_raw,
+                                        row.has_direct_witness,
+                                    ))
+                        })
+                });
+                operational_disposition.record_tracked(
+                    crate::store::state::TrackedRowDispositionInput {
+                        state: &row.state_raw,
+                        bound,
+                        live_dispatching: live_dispatching_row,
+                        admission_blocker,
+                        polling_retired,
+                        settlement_closed: closed,
+                        historical_unbound_unknown: row.state_raw == "unknown"
+                            && !bound
+                            && is_historical,
+                        acknowledged,
+                        historical_model_unknown: row.state_raw == "model_unknown" && is_historical,
+                    },
+                );
                 let sample_visible = include_samples && !(filter.hide_retired && polling_retired);
                 let seed = SampleSeed {
                     id,
@@ -2971,24 +3314,7 @@ impl Store {
                     };
                     target.push(seed, row.created_at, false, include_samples);
                 } else if row.state_raw == "dispatching" {
-                    let write_timeout = lane_parsed
-                        .map(|k| {
-                            effective_config
-                                .as_ref()
-                                .unwrap_or(config)
-                                .timeouts(k)
-                                .http_seconds as i64
-                        })
-                        .unwrap_or(90)
-                        .max(1);
-                    let timing_bounded = row.http_deadline.map_or_else(
-                        || {
-                            row.updated_at <= at
-                                && at.saturating_sub(row.updated_at) <= write_timeout
-                        },
-                        |deadline| at <= deadline,
-                    );
-                    if controller_live_for_dispatch && timing_bounded {
+                    if live_dispatching_row {
                         live_dispatching.push(seed, row.created_at, false, include_samples);
                     } else if bound {
                         overdue_bound_dispatching = overdue_bound_dispatching.saturating_add(1);
@@ -3058,23 +3384,6 @@ impl Store {
             current_bound_retired_404.saturating_add(historical_bound_retired_404);
         let retired_acknowledged_count =
             current_bound_retired_ack.saturating_add(historical_bound_retired_ack);
-        let mut operational_disposition = crate::store::state::OperationalDisposition {
-            in_flight: live_dispatching.count,
-            blocker: overdue_bound_dispatching
-                .saturating_add(current_unbound.count)
-                .saturating_add(current_model_unknown.count)
-                .saturating_add(historical_unbound_unack.count),
-            auto_wait: current_bound_active_pollable
-                .saturating_add(historical_bound_active)
-                .saturating_add(awaiting_checkpoint.count),
-            retained_risk: retired_bound_count
-                .saturating_add(settlement_window_closed.count)
-                .saturating_add(historical_unbound_ack.count)
-                .saturating_add(superseded_model_unknown.count)
-                .saturating_add(historical_model_unknown.count),
-            unassessed: 0,
-            total: 0,
-        };
         operational_disposition.recompute_total();
         if !include_samples {
             return Ok((Value::Null, operational_disposition));

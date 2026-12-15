@@ -49,7 +49,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
             ui.bold("Recent local epochs:"),
             fmt_opt_u64(recent.returned_epochs),
             fmt_opt_u64(recent.requested_epochs),
-            ui.dim("(local journal only; no close-epoch guessing)")
+            ui.dim("(local journal page per epoch; no close-epoch guessing)")
         );
         if recent.epochs.is_empty() {
             let _ = writeln!(out, "  no local work epochs recorded yet.");
@@ -66,9 +66,16 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     .and_then(|u| u.coverage.as_deref())
                     .unwrap_or("none");
                 let mut line = format!(
-                    "  work={:<6} rows={rows:<3} answers={answers} (dispatched={dispatched}, unsent={unsent}) · usage_coverage={cov}",
+                    "  work={:<6} page_rows={rows:<3} answers={answers} (dispatched={dispatched}, unsent={unsent}) · usage_coverage={cov}",
                     fmt_opt_u64(ep.work_epoch)
                 );
+                if ep.truncated == Some(true) || ep.next_before.is_some() {
+                    if let Some(nb) = ep.next_before {
+                        let _ = write!(line, " · truncated (more: --before {nb})");
+                    } else {
+                        let _ = write!(line, " · truncated");
+                    }
+                }
                 if !s.observability_highlights.is_empty() {
                     let _ = write!(
                         line,

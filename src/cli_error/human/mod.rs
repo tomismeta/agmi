@@ -1612,6 +1612,8 @@ mod tests {
                 {
                     "work_epoch": 42,
                     "rows": [{"operation_id": 1}],
+                    "truncated": true,
+                    "next_before": 99,
                     "summary": {
                         "answer_rows": 1,
                         "dispatched_answer_rows": 1,
@@ -1626,9 +1628,19 @@ mod tests {
         assert!(
             recent_out.contains("Recent local epochs: 1 of 2 requested local work epoch(s)")
                 && recent_out.contains("work=42")
+                && recent_out.contains("page_rows=1")
+                && recent_out.contains("truncated (more: --before 99)")
                 && recent_out.contains("answers=1 (dispatched=1, unsent=0)")
                 && recent_out.contains("highlights=[slow_slot]"),
             "{recent_out}"
+        );
+
+        let st_out = render_human("status", &json!({"operational_disposition": disp}), &ui);
+        assert!(
+            st_out.contains(
+                "Disposition: in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
+            ),
+            "{st_out}"
         );
 
         let ep_disc = json!({

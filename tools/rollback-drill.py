@@ -3395,9 +3395,22 @@ mode = "manual"
                 ["--config", str(pos_cfg), "logs"],
             ):
                 run_json(prior, p_cmd, expect_ok=True)
-            run_json(prior, ["--config", str(pos_cfg), "health", "--min-free-mib", "0"], expect_ok=None)
+            h15_p = run_json(prior, ["--config", str(pos_cfg), "health", "--min-free-mib", "0"], expect_ok=None)
+            check(
+                h15_p.get("type") == "health"
+                and isinstance(h15_p.get("data"), dict)
+                and "healthy" in h15_p["data"]
+                and h15_p["data"].get("local_evidence") != "unavailable"
+                and "local_evidence_unavailable" not in json.dumps(h15_p),
+                f"prior health failed local evidence evaluation on case 15: {h15_p}",
+            )
             doc15_p = run_json(prior, ["--config", str(pos_cfg), "doctor"], expect_ok=None)
-            check(doc15_p.get("type") == "doctor", f"prior doctor failed on case 15: {doc15_p}")
+            check(
+                doc15_p.get("type") == "doctor"
+                and isinstance(doc15_p.get("data"), dict)
+                and "local_evidence_unavailable" not in json.dumps(doc15_p),
+                f"prior doctor failed on case 15: {doc15_p}",
+            )
 
             # Roll forward to Candidate: verify retired_acknowledged, --hide-retired, --outstanding,
             # operational_disposition parity, and epoch --recent 3!

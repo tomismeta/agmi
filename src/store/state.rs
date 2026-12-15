@@ -436,6 +436,38 @@ impl UncertaintySummary {
     }
 }
 
+/// Inputs needed to classify one tracked uncertainty row into the canonical disjoint
+/// `OperationalDisposition` buckets identically across `status`, `reads`, and `recover triage`.
+pub(crate) struct TrackedRowDispositionInput<'a> {
+    pub(crate) state: &'a str,
+    pub(crate) bound: bool,
+    pub(crate) live_dispatching: bool,
+    pub(crate) admission_blocker: bool,
+    pub(crate) polling_retired: bool,
+    pub(crate) settlement_closed: bool,
+    pub(crate) historical_unbound_unknown: bool,
+    pub(crate) acknowledged: bool,
+    pub(crate) historical_model_unknown: bool,
+}
+
+/// Shared timing check determining whether a `dispatching` row is an active live in-flight
+/// submission rather than an overdue/abandoned dispatch.
+pub(crate) fn is_live_dispatching_row(
+    controller_live: bool,
+    http_deadline: Option<i64>,
+    updated_at: i64,
+    write_timeout: i64,
+    at: i64,
+) -> bool {
+    if !controller_live {
+        return false;
+    }
+    http_deadline.map_or_else(
+        || updated_at <= at && at.saturating_sub(updated_at) <= write_timeout.max(1),
+        |deadline| at <= deadline,
+    )
+}
+
 /// Mutually exclusive operational disposition across the canonical tracked uncertainty
 /// population (`UncertaintySummary::total_tracked`), shared identically across `status`,
 /// `health`, `health --summary`, `doctor`, `reads`, and `recover triage`.
@@ -445,10 +477,10 @@ impl UncertaintySummary {
 pub struct OperationalDisposition {
     /// Active live submissions currently in flight (`live_dispatching`).
     pub in_flight: u64,
-    /// Actionable items requiring operator review or currently blocking
-    /// (overdue dispatching, current/historical unacknowledged unbound, current model_unknown).
+    /// Actionable items requiring operator review or currently blocking admission
+    /// (overdue dispatching, admission-blocking unresolved work, current/unacknowledged unbound, current model_unknown).
     pub blocker: u64,
-    /// Bound operations actively eligible for automatic background or checkpoint polling.
+    /// Non-blocking bound operations actively eligible for automatic background or checkpoint polling.
     pub auto_wait: u64,
     /// Non-blocking retained historical uncertainty (retired 14d-404 bindings,
     /// settlement-closed confirmations, acknowledged historical unknowns, superseded/historical model_unknown).
@@ -460,6 +492,54 @@ pub struct OperationalDisposition {
 }
 
 impl OperationalDisposition {
+    pub(crate) fn record_tracked(&mut self, row: TrackedRowDispositionInput<'_>) {
+        match row.state {
+            "confirmed" => {
+                if row.settlement_closed {
+                    self.retained_risk = self.retained_risk.saturating_add(1);
+                } else {
+                    self.auto_wait = self.auto_wait.saturating_add(1);
+                }
+            }
+            "dispatching" => {
+                if row.live_dispatching {
+                    self.in_flight = self.in_flight.saturating_add(1);
+                } else {
+                    self.blocker = self.blocker.saturating_add(1);
+                }
+            }
+            "superseded_model_unknown" => {
+                self.retained_risk = self.retained_risk.saturating_add(1);
+            }
+            "model_unknown" => {
+                if row.historical_model_unknown {
+                    self.retained_risk = self.retained_risk.saturating_add(1);
+                } else {
+                    self.blocker = self.blocker.saturating_add(1);
+                }
+            }
+            "queued" | "included_pending" | "unknown" => {
+                if row.admission_blocker {
+                    self.blocker = self.blocker.saturating_add(1);
+                } else if row.bound {
+                    if row.polling_retired {
+                        self.retained_risk = self.retained_risk.saturating_add(1);
+                    } else {
+                        self.auto_wait = self.auto_wait.saturating_add(1);
+                    }
+                } else if row.state == "unknown"
+                    && row.historical_unbound_unknown
+                    && row.acknowledged
+                {
+                    self.retained_risk = self.retained_risk.saturating_add(1);
+                } else {
+                    self.blocker = self.blocker.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn recompute_total(&mut self) {
         self.total = self
             .in_flight

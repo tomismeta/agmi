@@ -1549,3 +1549,114 @@ fn wave4_operational_disposition_reconciles_across_status_health_summary_reads_t
     assert_eq!(compact_health["operational_disposition"], expected);
     assert_eq!(compact_health["risk"]["operational_disposition"], expected);
 }
+
+#[test]
+fn wave4_r1_w4_04_disposition_classifies_capacity_and_strict_admission_blockers() {
+    use crate::config::{Config, CountLimit, Mode, ParticipationMode};
+    use crate::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.network.chain = format!(
+        "test-w404-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    cfg.network.address = format!("poa1{}", "7".repeat(32));
+    cfg.network.base_url = "https://api.example.invalid".to_owned();
+    cfg.capabilities.answer.mode = Mode::Off;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Active;
+    cfg.capabilities.mine.participation.mode = ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = CountLimit::Bounded(1);
+    let store = Store::open(&cfg).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+    let at = crate::store::now();
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE control SET paused=0, generation=1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (5101,'mine','190:cap','unknown','job-cap-5101','{\"solver\":{\"kind\":\"mine\",\"epoch\":190}}',1,'rev',1,?1,?1)",
+            [at - 120],
+        )
+        .unwrap();
+    }
+
+    // Case A: Bounded(1) Mine lane at capacity with 1 pollable bound job -> blocker=1, auto_wait=0 across ALL surfaces!
+    let expected = json!({
+        "in_flight": 0,
+        "blocker": 1,
+        "auto_wait": 0,
+        "retained_risk": 0,
+        "unassessed": 0,
+        "total": 1,
+    });
+    let st_a = store.status(&cfg).unwrap();
+    let h_a = evaluate(&cfg, Options::default(), &st_a, at);
+    let hs_a = summary_report(&h_a);
+    let tr_a = store.uncertainty_triage(&cfg).unwrap();
+    let rd_a = reads_projection(&cfg).unwrap();
+    assert_eq!(
+        st_a["operational_disposition"], expected,
+        "cap status: {st_a}"
+    );
+    assert_eq!(h_a["operational_disposition"], expected);
+    assert_eq!(
+        hs_a["historical_reconciliation"]["operational_disposition"],
+        expected
+    );
+    assert_eq!(
+        tr_a["operational_disposition"], expected,
+        "cap triage: {tr_a}"
+    );
+    assert_eq!(
+        rd_a["operational_disposition"], expected,
+        "cap reads: {rd_a}"
+    );
+
+    // Case B: Unbounded Mine + Strict active Answer lane blocked by foreign Mine bound job -> blocker=1, auto_wait=0 across ALL surfaces!
+    cfg.capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.answer.participation.mode = ParticipationMode::Strict;
+    store.runtime_state(&cfg, false).unwrap();
+    let st_b = store.status(&cfg).unwrap();
+    let h_b = evaluate(&cfg, Options::default(), &st_b, at);
+    let hs_b = summary_report(&h_b);
+    let tr_b = store.uncertainty_triage(&cfg).unwrap();
+    let rd_b = reads_projection(&cfg).unwrap();
+    assert_eq!(
+        st_b["operational_disposition"], expected,
+        "strict status: {st_b}"
+    );
+    assert_eq!(h_b["operational_disposition"], expected);
+    assert_eq!(
+        hs_b["historical_reconciliation"]["operational_disposition"],
+        expected
+    );
+    assert_eq!(
+        tr_b["operational_disposition"], expected,
+        "strict triage: {tr_b}"
+    );
+    assert_eq!(
+        rd_b["operational_disposition"], expected,
+        "strict reads: {rd_b}"
+    );
+}

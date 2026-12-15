@@ -289,11 +289,56 @@ fn read_cache(config: &Config, epoch: u64) -> Result<Option<Cache>> {
     );
     Ok(Some(cache))
 }
-fn interest(config: &Config) -> Result<ReportInterest> {
-    match Store::read_only(config)? {
-        Some(store) => store.epoch_interest(&config.network.address),
-        None => Ok(ReportInterest::new(config.network.address.clone())),
-    }
+async fn persist_cache_bytes(
+    config: &Config,
+    directory: &std::path::Path,
+    initial_directory: &fs::Metadata,
+    close_epoch: u64,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    let state_dir = config.state_dir.clone();
+    let dir_clone = directory.to_path_buf();
+    let cache_path = path(config, close_epoch);
+    #[cfg(unix)]
+    let (init_dev, init_ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (initial_directory.dev(), initial_directory.ino())
+    };
+    #[cfg(not(unix))]
+    let _ = initial_directory;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        private_metadata(&state_dir, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let dir_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&dir_clone)?;
+            let current = dir_file.metadata()?;
+            ensure!(
+                current.is_dir()
+                    && current.uid() == crate::os::account::euid()
+                    && current.mode() & 0o077 == 0
+                    && init_dev == current.dev()
+                    && init_ino == current.ino(),
+                "report_directory_changed"
+            );
+            let cache_name = cache_path
+                .file_name()
+                .context("report cache path missing filename")?;
+            crate::fs_util::atomic_write_in_dir(&dir_file, cache_name, &bytes, "agmi-epoch")
+                .map_err(anyhow::Error::from)
+        }
+        #[cfg(not(unix))]
+        {
+            private_metadata(&dir_clone, true)?;
+            crate::admin::persist(&cache_path, &bytes)
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("cache persist task panicked"))
+    .and_then(|res| res)
 }
 pub const MAX_RECENT_EPOCHS: usize = 20;
 pub const MAX_AUTO_CLOSE_PROBES: usize = 4;
@@ -826,48 +871,48 @@ async fn refresh_with_source(
     let need_discovery = query.close_epoch.is_none();
     let (interest, resolved_work, local_answer_txs, local_candidate_txs) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let int = interest(&config_for_interest)?;
-            if !need_discovery {
-                return Ok((int, query_work, Vec::new(), Vec::new()));
-            }
+            let mut int = ReportInterest::new(config_for_interest.network.address.clone());
             let Some(store) = Store::read_only(&config_for_interest)? else {
                 return Ok((int, query_work, Vec::new(), Vec::new()));
             };
             let work = match query_work {
                 Some(ep) => Some(ep),
-                None => store.latest_work_epoch()?,
+                None if need_discovery => store.latest_work_epoch()?,
+                None => None,
             };
-            let Some(work_ep) = work else {
-                return Ok((int, None, Vec::new(), Vec::new()));
-            };
-            let page = store.epoch_page_with_config(
-                Some(&config_for_interest),
-                work_ep,
-                true,
-                &[],
-                query_before,
-                query_limit,
-                false,
-            )?;
             let mut ans_txs = std::collections::BTreeSet::<String>::new();
             let mut cand_txs = std::collections::BTreeSet::<String>::new();
-            if let Some(rows) = page["rows"].as_array() {
-                for row in rows {
-                    if row["kind"] == "answer"
-                        && let Some(tx) = row["_tx"].as_str()
-                    {
-                        ans_txs.insert(tx.to_owned());
-                    }
-                    if row["kind"] == "judge"
-                        && let Some(cand) = row["_candidate"].as_str()
-                    {
-                        cand_txs.insert(cand.to_owned());
+            if let Some(work_ep) = work {
+                let page = store.epoch_page_with_config(
+                    Some(&config_for_interest),
+                    work_ep,
+                    true,
+                    &[],
+                    query_before,
+                    query_limit,
+                    false,
+                )?;
+                if let Some(rows) = page["rows"].as_array() {
+                    for row in rows {
+                        if row["kind"] == "answer"
+                            && let Some(tx) = row["_tx"].as_str()
+                        {
+                            int.add_answer(tx);
+                            ans_txs.insert(tx.to_owned());
+                        }
+                        if row["kind"] == "judge"
+                            && let Some(cand) = row["_candidate"].as_str()
+                        {
+                            int.add_candidate(cand);
+                            cand_txs.insert(cand.to_owned());
+                        }
                     }
                 }
             }
+            store.epoch_interest_into(&mut int)?;
             Ok((
                 int,
-                Some(work_ep),
+                work,
                 ans_txs.into_iter().collect(),
                 cand_txs.into_iter().collect(),
             ))
@@ -960,9 +1005,11 @@ async fn refresh_with_source(
                 break;
             }
             probed.push(cand_close);
-            let existing_floor = read_cache(config, cand_close)
+            let existing_cache = read_cache(config, cand_close);
+            let existing_floor = existing_cache
+                .as_ref()
                 .ok()
-                .flatten()
+                .and_then(Option::as_ref)
                 .and_then(|c| {
                     c.components
                         .get("settled")
@@ -970,16 +1017,25 @@ async fn refresh_with_source(
                         .and_then(|a| a.retry_not_before)
                 })
                 .filter(|&at| at > reports::now());
-            let attempt = if let Some(floor) = existing_floor {
-                Err(reports::Failure {
-                    reason: "retry_after".into(),
-                    retry_not_before: Some(floor),
-                })
+            let (used_existing_floor, attempt) = if let Some(floor) = existing_floor {
+                (
+                    true,
+                    Err(reports::Failure {
+                        reason: "retry_after".into(),
+                        retry_not_before: Some(floor),
+                    }),
+                )
             } else {
-                reports::fetch_compact(&source, "settled", cand_close, &interest, deadline).await
+                (
+                    false,
+                    reports::fetch_compact(&source, "settled", cand_close, &interest, deadline)
+                        .await,
+                )
             };
             match attempt {
                 Ok(good) => {
+                    let incomplete =
+                        good["validation_complete"] == false || good["truncated"] == true;
                     let has_match = good["rows"].as_array().is_some_and(|rows| {
                         rows.iter().any(|r| {
                             let Some(tx) = r["tx"].as_str() else {
@@ -994,22 +1050,78 @@ async fn refresh_with_source(
                     });
                     if has_match {
                         matched.push(cand_close);
-                        if matched.len() == 1 {
-                            matched_payload = Some((cand_close, good));
+                        if matched.len() == 1 && !incomplete {
+                            matched_payload = Some((cand_close, good.clone()));
+                        }
+                    }
+                    if incomplete {
+                        probe_errors.push(json!({
+                            "component": "settled",
+                            "close_epoch": cand_close,
+                            "reason": "incomplete_validation",
+                        }));
+                        if let Ok(existing_opt) = existing_cache {
+                            let mut probe_cache =
+                                existing_opt.unwrap_or_else(|| Cache::new(config, cand_close));
+                            let comp = probe_cache.components.entry("settled".into()).or_default();
+                            let mut ignored = Vec::new();
+                            let probe_res = if good["validation_complete"] == false {
+                                Ok(good)
+                            } else {
+                                Err(reports::Failure {
+                                    reason: "incomplete_validation".into(),
+                                    retry_not_before: None,
+                                })
+                            };
+                            apply(comp, "settled", probe_res, &mut ignored);
+                            if let Ok(bytes) = serde_json::to_vec(&probe_cache)
+                                && bytes.len() <= CACHE_BYTES
+                            {
+                                let _ = persist_cache_bytes(
+                                    config,
+                                    &directory,
+                                    &initial_directory,
+                                    cand_close,
+                                    bytes,
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
                 Err(failure) => {
+                    let mut effective_floor = failure.retry_not_before;
+                    if !used_existing_floor && let Ok(existing_opt) = existing_cache {
+                        let mut probe_cache =
+                            existing_opt.unwrap_or_else(|| Cache::new(config, cand_close));
+                        let comp = probe_cache.components.entry("settled".into()).or_default();
+                        let mut ignored = Vec::new();
+                        apply(comp, "settled", Err(failure.clone()), &mut ignored);
+                        effective_floor =
+                            comp.last_attempt.as_ref().and_then(|a| a.retry_not_before);
+                        if let Ok(bytes) = serde_json::to_vec(&probe_cache)
+                            && bytes.len() <= CACHE_BYTES
+                        {
+                            let _ = persist_cache_bytes(
+                                config,
+                                &directory,
+                                &initial_directory,
+                                cand_close,
+                                bytes,
+                            )
+                            .await;
+                        }
+                    }
                     probe_errors.push(json!({
                         "component": "settled",
                         "close_epoch": cand_close,
                         "reason": failure.reason,
-                        "retry_not_before": failure.retry_not_before,
+                        "retry_not_before": effective_floor,
                     }));
                 }
             }
         }
-        if matched.len() == 1 {
+        if matched.len() == 1 && probe_errors.is_empty() {
             let (found_close, good_settled) = matched_payload.expect("single match payload");
             query.close_epoch = Some(found_close);
             prefetched_settled = Some((found_close, Ok(good_settled)));
@@ -1140,42 +1252,8 @@ async fn refresh_with_source(
         break;
     }
     if bytes.len() <= CACHE_BYTES {
-        let state_dir = config.state_dir.clone();
-        let dir_clone = directory.clone();
-        let cache_path = path(config, close_epoch);
-        let persisted = tokio::task::spawn_blocking(move || -> Result<()> {
-            private_metadata(&state_dir, true)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-                let dir_file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&dir_clone)?;
-                let current = dir_file.metadata()?;
-                ensure!(
-                    current.is_dir()
-                        && current.uid() == crate::os::account::euid()
-                        && current.mode() & 0o077 == 0
-                        && initial_directory.dev() == current.dev()
-                        && initial_directory.ino() == current.ino(),
-                    "report_directory_changed"
-                );
-                let cache_name = cache_path
-                    .file_name()
-                    .context("report cache path missing filename")?;
-                crate::fs_util::atomic_write_in_dir(&dir_file, cache_name, &bytes, "agmi-epoch")
-                    .map_err(anyhow::Error::from)
-            }
-            #[cfg(not(unix))]
-            {
-                private_metadata(&dir_clone, true)?;
-                crate::admin::persist(&cache_path, &bytes)
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("cache persist task panicked"))
-        .and_then(|res| res);
+        let persisted =
+            persist_cache_bytes(config, &directory, &initial_directory, close_epoch, bytes).await;
         if persisted.is_err() {
             errors.push(json!({"component":"cache","reason":"cache_write_failed"}));
         }

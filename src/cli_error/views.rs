@@ -1106,6 +1106,7 @@ pub(super) struct EpochView {
     pub(super) delivery: Option<EpochDeliveryView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) rows: Vec<EpochRowView>,
+    pub(super) truncated: Option<bool>,
     pub(super) next_before: Option<i64>,
 }
 

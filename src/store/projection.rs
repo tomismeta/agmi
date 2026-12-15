@@ -897,19 +897,55 @@ impl Store {
         finite_totals: &mut Option<[UncertaintyAccounting; LaneId::COUNT]>,
         strict_blocked: &mut Option<bool>,
     ) -> Result<RemoteWorkContext> {
+        let mut per_lane: [Option<UncertaintyAccounting>; LaneId::COUNT] =
+            std::array::from_fn(|_| None);
+        if let Some(arr) = finite_totals.as_ref() {
+            for (slot, val) in per_lane.iter_mut().zip(arr.iter()) {
+                *slot = Some(val.clone());
+            }
+        }
+        let ctx = self.lane_decay_context_cached(
+            config,
+            lane,
+            at,
+            lane_revision,
+            &mut per_lane,
+            finite_totals,
+            strict_blocked,
+        )?;
+        Ok(ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lane_decay_context_cached(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        at: i64,
+        lane_revision: Option<&str>,
+        per_lane_totals: &mut [Option<UncertaintyAccounting>; LaneId::COUNT],
+        finite_totals: &mut Option<[UncertaintyAccounting; LaneId::COUNT]>,
+        strict_blocked: &mut Option<bool>,
+    ) -> Result<RemoteWorkContext> {
         let mut context =
             self.remote_observation_context_with_revision(config, lane, at, true, lane_revision)?;
         let policy = config.participation(lane);
         let index = inspection::lane_index(lane);
-        let mut totals = if policy.mode == ParticipationMode::ParticipationFirst
-            && policy.max_unresolved_operations == CountLimit::Unbounded
-        {
-            Self::uncertainty_accounting(&self.db, config, lane, None, None, false)?
+        let mut totals = if let Some(cached) = per_lane_totals[index].as_ref() {
+            cached.clone()
         } else {
-            if finite_totals.is_none() {
-                *finite_totals = Some(accounting::reconciliation_totals(&self.db, config)?);
-            }
-            finite_totals.as_ref().expect("initialized totals")[index].clone()
+            let computed = if policy.mode == ParticipationMode::ParticipationFirst
+                && policy.max_unresolved_operations == CountLimit::Unbounded
+            {
+                Self::uncertainty_accounting(&self.db, config, lane, None, None, false)?
+            } else {
+                if finite_totals.is_none() {
+                    *finite_totals = Some(accounting::reconciliation_totals(&self.db, config)?);
+                }
+                finite_totals.as_ref().expect("initialized totals")[index].clone()
+            };
+            per_lane_totals[index] = Some(computed.clone());
+            computed
         };
         let open =
             self.fresh_lane_admission_open(config, lane, context.epoch(), at, &mut totals)?;
@@ -924,6 +960,48 @@ impl Store {
         };
         context.set_strict_release_blocked(strict);
         Ok(context)
+    }
+
+    pub(super) fn structural_admission_blockers(
+        &self,
+        policy: &Config,
+    ) -> Result<(
+        bool,
+        [bool; LaneId::COUNT],
+        accounting::AccountingReadSnapshot,
+    )> {
+        let accounting = accounting::AccountingReadSnapshot::load(&self.db, policy)?;
+        let mut account_wide = false;
+        let mut lane_capacity = [false; LaneId::COUNT];
+        for lane_id in LaneId::ALL {
+            let lane_idx = inspection::lane_index(lane_id);
+            let epoch = match lane_id {
+                LaneId::Answer | LaneId::Mine => self
+                    .lane_observation(lane_id)?
+                    .and_then(|o| o["epoch"].as_u64()),
+                LaneId::Judge => None,
+            };
+            let projection =
+                self.admission_projection_with(policy, lane_id, epoch, None, &accounting)?;
+            let detail = &projection.value;
+            if detail["required_release"].as_u64().is_some_and(|n| n > 0) {
+                for reason_str in [
+                    detail["reason"].as_str(),
+                    detail["structural_blocker"].as_str(),
+                ] {
+                    match reason_str {
+                        Some("account_uncertainty" | "manual_authorization_required") => {
+                            account_wide = true;
+                        }
+                        Some("lane_unresolved_capacity") => {
+                            lane_capacity[lane_idx] = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok((account_wide, lane_capacity, accounting))
     }
 
     pub(super) fn remote_observation_context(
@@ -2813,17 +2891,22 @@ impl Store {
             }
             for detail in [&work[lane]["admission"], &lanes[lane]] {
                 if detail["required_release"].as_u64().is_some_and(|n| n > 0) {
-                    match detail["reason"].as_str() {
-                        Some("account_uncertainty" | "manual_authorization_required") => {
-                            account_wide_blocker = true;
+                    for reason_str in [
+                        detail["reason"].as_str(),
+                        detail["structural_blocker"].as_str(),
+                    ] {
+                        match reason_str {
+                            Some("account_uncertainty" | "manual_authorization_required") => {
+                                account_wide_blocker = true;
+                            }
+                            Some("effect_in_flight") => {
+                                effect_in_flight_blocker = true;
+                            }
+                            Some("lane_unresolved_capacity") => {
+                                lane_capacity_blocker[lane_idx] = true;
+                            }
+                            _ => {}
                         }
-                        Some("effect_in_flight") => {
-                            effect_in_flight_blocker = true;
-                        }
-                        Some("lane_unresolved_capacity") => {
-                            lane_capacity_blocker[lane_idx] = true;
-                        }
-                        _ => {}
                     }
                     for id in detail["blocker_ids"]
                         .as_array()
@@ -2852,6 +2935,11 @@ impl Store {
         let mut best_bg_missing: [Option<(i64, i64)>; LaneId::COUNT] = [None; LaneId::COUNT];
         let mut captured_work = Vec::new();
         let mut totals = PendingWorkTotals::default();
+        let mut operational_disposition = crate::store::state::OperationalDisposition::default();
+        let controller_live_for_dispatch = !stopped
+            && runtime.as_ref().is_some_and(|(_, _, _, obs)| {
+                *obs <= status_at && status_at.saturating_sub(*obs) <= 180
+            });
         let mut omitted_count = 0_u64;
         let mut required_read_keys: Vec<Value> = Vec::new();
         let mut extra_missing = [false; LaneId::COUNT];
@@ -3093,9 +3181,8 @@ impl Store {
                     state,
                     "dispatching" | "queued" | "unknown" | "included_pending"
                 );
-                let is_blocker = is_uncertain
+                let is_structural_admission_blocker = is_uncertain
                     && (account_wide_blocker
-                        || (effect_in_flight_blocker && state == "dispatching")
                         || (lane_capacity_blocker[lane_index]
                             && effective_config
                                 .as_ref()
@@ -3109,6 +3196,34 @@ impl Store {
                                         item.has_direct_witness,
                                     )
                                 })));
+                let is_blocker = is_structural_admission_blocker
+                    || (is_uncertain && effect_in_flight_blocker && state == "dispatching");
+                let write_timeout = effective_config
+                    .as_ref()
+                    .unwrap_or(config)
+                    .timeouts(kind)
+                    .http_seconds as i64;
+                let live_dispatching = state == "dispatching"
+                    && crate::store::state::is_live_dispatching_row(
+                        controller_live_for_dispatch,
+                        item.http_deadline,
+                        fact.updated_at,
+                        write_timeout,
+                        status_at,
+                    );
+                operational_disposition.record_tracked(
+                    crate::store::state::TrackedRowDispositionInput {
+                        state,
+                        bound: has_job || has_tx,
+                        live_dispatching,
+                        admission_blocker: is_structural_admission_blocker,
+                        polling_retired: retired_404,
+                        settlement_closed,
+                        historical_unbound_unknown,
+                        acknowledged: operator_acknowledged_at.is_some(),
+                        historical_model_unknown: false,
+                    },
+                );
                 let is_blocker_sample = blocker_sample_ids.contains(&id);
                 let is_selected_lane = selected_lane_ids.contains(&id);
                 let is_active_local = matches!(
@@ -3456,7 +3571,45 @@ impl Store {
         status["last_event"] = json!(last_event);
         status["migration"] = json!(migration);
         status["participation"] = participation;
-        let operational_disposition = self.operational_disposition_in_tx(config, status_at)?;
+        if uncertainty_summary.unresolved_model_attempts > 0 {
+            let mut model_stmt = self.db.prepare(&format!(
+                "SELECT o.kind,o.work_key,o.state,{strict_o_epoch},o.updated_at
+                 FROM operations o
+                 WHERE o.state IN ('model_unknown','superseded_model_unknown')"
+            ))?;
+            let mut model_rows = model_stmt.query([])?;
+            while let Some(r) = model_rows.next()? {
+                let kind_raw: String = r.get(0)?;
+                let work_key: String = r.get(1)?;
+                let state_raw: String = r.get(2)?;
+                let ep: Option<u64> = r.get(3)?;
+                let updated_at: i64 = r.get(4)?;
+                let historical_model_unknown = state_raw == "model_unknown"
+                    && crate::store::is_strictly_historical_unbound_unknown(
+                        &kind_raw,
+                        &work_key,
+                        ep,
+                        updated_at,
+                        latest_observed_epoch,
+                        judge_assessment,
+                        status_at,
+                    );
+                operational_disposition.record_tracked(
+                    crate::store::state::TrackedRowDispositionInput {
+                        state: &state_raw,
+                        bound: false,
+                        live_dispatching: false,
+                        admission_blocker: false,
+                        polling_retired: false,
+                        settlement_closed: false,
+                        historical_unbound_unknown: false,
+                        acknowledged: false,
+                        historical_model_unknown,
+                    },
+                );
+            }
+        }
+        operational_disposition.recompute_total();
         status["uncertainty_summary"] = json!(uncertainty_summary);
         status["operational_disposition"] = json!(operational_disposition);
         status["admission_blocked"] =

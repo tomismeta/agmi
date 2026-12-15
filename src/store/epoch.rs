@@ -333,10 +333,10 @@ pub(super) fn sanitize_public_stop_reason(raw: Option<&str>) -> Option<&'static 
 }
 
 impl Store {
-    /// Bounded transaction interest; no account lock or transaction survives this call.
-    pub(crate) fn epoch_interest(&self, account: &str) -> Result<ReportInterest> {
+    /// Fill remaining bounded transaction interest from global history, preserving any
+    /// selected-page bindings already prioritized by the caller.
+    pub(crate) fn epoch_interest_into(&self, interest: &mut ReportInterest) -> Result<()> {
         let mut query = self.db.prepare("SELECT kind,txid,json_extract(request,'$.solver.assignment') FROM operations WHERE txid IS NOT NULL OR kind='judge' ORDER BY id DESC LIMIT 4097")?;
-        let mut interest = ReportInterest::new(account.to_owned());
         let mut rows = query.query([])?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
@@ -354,12 +354,12 @@ impl Store {
                 interest.add_answer(&tx);
             }
             if kind == "judge"
-                && let Some(tx) = candidate
+                && let Some(cand) = candidate
             {
-                interest.add_candidate(&tx);
+                interest.add_candidate(&cand);
             }
         }
-        Ok(interest)
+        Ok(())
     }
 
     /// Highest locally recorded work epoch in `operations` (strictly by numeric

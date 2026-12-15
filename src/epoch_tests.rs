@@ -960,4 +960,212 @@ mod summary_tests {
             json!([41, 42])
         );
     }
+
+    #[tokio::test]
+    async fn wave4_r1_w4_01_02_03_discovery_retry_floor_incomplete_and_interest_priority() {
+        let (_dir, config) = super::fixture();
+        let store = Store::open(&config).unwrap();
+        let at = reports::now();
+        let tx42 = "c".repeat(64);
+        {
+            let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+            db.execute(
+                "INSERT INTO operations(id,kind,work_key,state,txid,request,payload,generation,revision,created_at,updated_at)
+                 VALUES (1,'answer','42:wk','confirmed',?1,'{\"solver\":{\"kind\":\"answer\",\"epoch\":42}}','{\"answer\":\"Target.\"}',0,'rev',?2,?2)",
+                rusqlite::params![&tx42, at - 5000],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let empty =
+            |ep: u64| serde_json::to_vec(&json!({"epoch": ep, "count": 0, "rows": []})).unwrap();
+
+        // W4-01: 429 Retry-After on cand 43 persists settled retry floor in cache(43),
+        // and an immediate explicit refresh of 43 does NOT request settled(43) again!
+        let (src1, task1) = reports::fixture_server(vec![
+            (429, "Retry-After: 120\r\n".into(), Vec::new()),
+            (200, String::new(), empty(44)),
+            (200, String::new(), empty(45)),
+            (200, String::new(), empty(46)),
+        ])
+        .await;
+        let out1 = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(42),
+                close_epoch: None,
+                ..EpochQuery::default()
+            },
+            false,
+            src1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(task1.await.unwrap().len(), 4);
+        assert_eq!(out1["refresh_ok"], false);
+        assert_eq!(out1["close_discovery"]["status"], "unavailable");
+        let cache43 = read_cache(&config, 43)
+            .unwrap()
+            .expect("cache(43) must persist retry floor from discovery probe");
+        let floor43 = cache43.components["settled"]
+            .last_attempt
+            .as_ref()
+            .and_then(|a| a.retry_not_before)
+            .expect("settled retry floor persisted");
+        assert!(floor43 >= reports::now() + 100);
+
+        // Immediate explicit refresh for close_epoch=43 must skip settled (only 2 HTTP calls: close-report + expiry-schedule).
+        let close43 =
+            serde_json::to_vec(&json!({"close_epoch": 43, "close_ts": at, "settled_count": 0}))
+                .unwrap();
+        let exp43 = serde_json::to_vec(&json!({"as_of_close": 43, "pending_ttl_epochs": 16, "total_pending": 0, "schedule": []})).unwrap();
+        let (src1b, task1b) = reports::fixture_server(vec![
+            (200, String::new(), close43),
+            (200, String::new(), exp43),
+        ])
+        .await;
+        let out1b = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(42),
+                close_epoch: Some(43),
+                ..EpochQuery::default()
+            },
+            false,
+            src1b,
+        )
+        .await
+        .unwrap();
+        let seen1b = task1b.await.unwrap();
+        assert_eq!(
+            seen1b.len(),
+            2,
+            "must honor persisted settled retry floor: {seen1b:?}"
+        );
+        assert_eq!(out1b["refresh_ok"], false);
+        assert_eq!(out1b["errors"][0]["reason"], "retry_after");
+
+        // Clear cache(43) for W4-02 checks.
+        let _ = fs::remove_file(path(&config, 43));
+
+        // W4-02a: HTTP 500 on cand 43 alongside positive match at 44 must NOT claim unambiguous match!
+        let settled_44 = serde_json::to_vec(&json!({
+            "epoch": 44,
+            "count": 1,
+            "rows": [{"answer": tx42, "from": config.network.address, "outcome": "passed", "jury": []}]
+        }))
+        .unwrap();
+        let (src2a, task2a) = reports::fixture_server(vec![
+            (500, String::new(), Vec::new()),
+            (200, String::new(), settled_44.clone()),
+            (200, String::new(), empty(45)),
+            (200, String::new(), empty(46)),
+        ])
+        .await;
+        let out2a = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(42),
+                close_epoch: None,
+                ..EpochQuery::default()
+            },
+            false,
+            src2a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(task2a.await.unwrap().len(), 4);
+        assert_eq!(out2a["refresh_ok"], false);
+        assert!(out2a["close_epoch"].is_null());
+        assert_eq!(out2a["close_discovery"]["status"], "unavailable");
+        assert_eq!(
+            out2a["close_discovery"]["matched_close_epochs"],
+            json!([44])
+        );
+
+        // W4-02b: Duplicate canonical tx rows at 43 (validation_complete=false) + empty 44..=46
+        // must NOT produce a successful unmatched result!
+        let dup_tx = "e".repeat(64);
+        let dup_43 = serde_json::to_vec(&json!({
+            "epoch": 43,
+            "count": 2,
+            "rows": [
+                {"answer": dup_tx, "from": config.network.address, "outcome": "passed", "jury": []},
+                {"answer": dup_tx, "from": config.network.address, "outcome": "passed", "jury": []}
+            ]
+        }))
+        .unwrap();
+        let (src2b, task2b) = reports::fixture_server(vec![
+            (200, String::new(), dup_43),
+            (200, String::new(), empty(44)),
+            (200, String::new(), empty(45)),
+            (200, String::new(), empty(46)),
+        ])
+        .await;
+        let out2b = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(42),
+                close_epoch: None,
+                ..EpochQuery::default()
+            },
+            false,
+            src2b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(task2b.await.unwrap().len(), 4);
+        assert_eq!(out2b["refresh_ok"], false);
+        assert_eq!(out2b["close_discovery"]["status"], "unavailable");
+
+        // W4-03: 4,096 newer transaction-bearing operations MUST NOT evict selected work_epoch=42's tx42!
+        {
+            let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+            db.execute_batch("BEGIN").unwrap();
+            let mut ins = db
+                .prepare(
+                    "INSERT INTO operations(id,kind,work_key,state,txid,request,payload,generation,revision,created_at,updated_at)
+                     VALUES (?1,'answer',?2,'confirmed',?3,'{\"solver\":{\"kind\":\"answer\",\"epoch\":900}}','{\"answer\":\"Newer.\"}',0,'rev',?4,?4)",
+                )
+                .unwrap();
+            for idx in 2_i64..=4098_i64 {
+                let tx = format!("{idx:064x}");
+                ins.execute(rusqlite::params![idx, format!("900:k{idx}"), tx, at - 10])
+                    .unwrap();
+            }
+            drop(ins);
+            db.execute_batch("COMMIT").unwrap();
+        }
+        let close44 =
+            serde_json::to_vec(&json!({"close_epoch": 44, "close_ts": at, "settled_count": 1}))
+                .unwrap();
+        let exp44 = serde_json::to_vec(&json!({"as_of_close": 44, "pending_ttl_epochs": 16, "total_pending": 0, "schedule": []})).unwrap();
+        let (src3, task3) = reports::fixture_server(vec![
+            (200, String::new(), empty(43)),
+            (200, String::new(), settled_44),
+            (200, String::new(), empty(45)),
+            (200, String::new(), empty(46)),
+            (200, String::new(), close44),
+            (200, String::new(), exp44),
+        ])
+        .await;
+        let out3 = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(42),
+                close_epoch: None,
+                ..EpochQuery::default()
+            },
+            false,
+            src3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(task3.await.unwrap().len(), 6);
+        assert_eq!(out3["refresh_ok"], true);
+        assert_eq!(out3["close_epoch"], 44);
+        assert_eq!(out3["close_discovery"]["status"], "matched");
+        assert_eq!(out3["summary"]["passed"], 1);
+    }
 }
