@@ -795,7 +795,7 @@ fn scoped_services_reject_persisted_lane_database_and_revision_mismatches() {
         let mut services = AnswerServices::new(&mut runtime);
         assert!(
             services
-                .retire_unsent(&binding, "fixture_mismatch")
+                .retire_unsent_with_detail(&binding, "fixture_mismatch", None)
                 .is_err()
         );
         assert!(
@@ -2013,4 +2013,168 @@ fn healthy_and_sticky_mirror_origin_delivery_refreshes_on_heartbeat_without_per_
         after_sticky_hb["origin_delivery"]["origins"][1]["last_success_at"],
         1020
     );
+}
+
+#[tokio::test]
+async fn wave2_foreground_first_wait_transitions_and_typed_supersession_end_to_end() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.answer.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    identity(&mut runtime, &listener).await;
+
+    // Seed a due historical bound job AND a prepared answer in the same Answer lane.
+    let _hist = seed_bound(&mut runtime, LaneId::Answer, "7:old-fp", "hist-job-wave2");
+    let control = runtime.ctx.store.control().unwrap();
+    let input = Input {
+        solver: request(LaneId::Answer),
+        challenge_fingerprint: Some("fixture".into()),
+    };
+    let prepared = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Answer,
+            "8:fixture",
+            "prepared",
+            &serde_json::to_value(&input).unwrap(),
+            control,
+            &runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
+        )
+        .unwrap();
+    {
+        let db =
+            rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE operations SET payload=?1 WHERE id=?2",
+            rusqlite::params![
+                json!({"answer": "amber harbor compass guides"}).to_string(),
+                prepared.id
+            ],
+        )
+        .unwrap();
+    }
+
+    // 1. Foreground-first planning: preflight discovery (/api/challenge) must be assigned a
+    //    strictly lower request sequence than background reconciliation (/api/jobs/hist-job-wave2).
+    runtime.plan().unwrap();
+    let disc_seq = runtime
+        .lanes
+        .answer
+        .read_sequence()
+        .expect("foreground preflight discovery read");
+    let job_seq = runtime.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
+        .first_sequence()
+        .expect("background reconciliation read");
+    assert!(
+        disc_seq < job_seq,
+        "foreground preflight discovery (seq={disc_seq}) must launch ahead of historical reconciliation (seq={job_seq})"
+    );
+    let mut seen_paths = Vec::new();
+    for _ in 0..2 {
+        let (stream, path) = accept(&listener).await;
+        seen_paths.push(path);
+        reply(stream, 503, None, json!({"error": "service_unavailable"})).await;
+    }
+    assert!(
+        seen_paths.iter().any(|p| p.contains("challenge"))
+            && seen_paths.iter().any(|p| p.contains("hist-job-wave2")),
+        "expected both foreground discovery and background reconciliation reads: {seen_paths:?}"
+    );
+    collect_until(&mut runtime, |rt| {
+        rt.ctx
+            .store
+            .read_backoff(&ReadKey::Discovery {
+                lane: LaneId::Answer,
+                source: crate::store::DiscoverySource::Challenge,
+            })
+            .unwrap()
+            .failures
+            >= 1
+            && rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
+                .reads
+                .is_empty()
+    })
+    .await;
+
+    // 2. While discovery is backed off after 503, repeated plan() calls record a SINGLE
+    //    deduplicated prepared_awaiting_preflight_backoff event without bumping work_revision.
+    let work_rev_before = runtime.ctx.store.work_revision().unwrap();
+    runtime.plan().unwrap();
+    runtime.plan().unwrap();
+    let backoff_event_count: i64 = {
+        let db =
+            rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.query_row(
+            "SELECT COUNT(*) FROM events WHERE operation_id=?1 AND code='prepared_awaiting_preflight_backoff'",
+            [prepared.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let work_rev_after = runtime.ctx.store.work_revision().unwrap();
+    assert_eq!(
+        backoff_event_count, 1,
+        "wait transition must deduplicate across ticks"
+    );
+    assert_eq!(
+        work_rev_before, work_rev_after,
+        "wait transition must never bump work_revision"
+    );
+
+    // 3. Clear discovery backoff & deliver an epoch-9 challenge -> prepared epoch-8 answer
+    //    retires with typed supersession_reason="epoch_changed".
+    {
+        let db =
+            rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE read_state SET local_next_at=0, server_not_before=0, retained_conservative_floor=0 WHERE owner='answer' AND purpose='discovery'",
+            [],
+        )
+        .unwrap();
+    }
+    runtime.ctx.fresh_pace = [None; crate::capability::LaneId::COUNT];
+    runtime.plan().unwrap();
+    let (stream, path) = accept(&listener).await;
+    assert!(
+        path.contains("challenge"),
+        "expected challenge preflight: {path}"
+    );
+    reply(
+        stream,
+        200,
+        None,
+        json!({
+            "epoch": 9,
+            "words": ["amber", "harbor", "compass"],
+            "min_chars": 10,
+            "max_chars": 200,
+            "answered": false,
+            "history": [],
+            "author_history": []
+        }),
+    )
+    .await;
+    collect_until(&mut runtime, |rt| {
+        rt.ctx.store.operation(prepared.id).unwrap().unwrap().state == "discarded"
+    })
+    .await;
+    let events = runtime.ctx.store.events(50).unwrap();
+    let retired = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["operation_id"] == prepared.id && e["event"] == "request_no_longer_current")
+        .expect("retired event for prepared answer");
+    assert_eq!(retired["supersession_reason"], "epoch_changed");
 }

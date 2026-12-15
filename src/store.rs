@@ -284,6 +284,19 @@ fn read_delay(failures: u32, base: u64, cap: u64, jitter: u64) -> u64 {
     .saturating_add(jitter)
 }
 
+pub(crate) fn safe_supersession_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        "epoch_changed" => Some("epoch_changed"),
+        "already_answered" => Some("already_answered"),
+        "challenge_changed" => Some("challenge_changed"),
+        "payload_invalid" => Some("payload_invalid"),
+        "request_invalid" => Some("request_invalid"),
+        "assignment_absent" => Some("assignment_absent"),
+        "assignment_changed" => Some("assignment_changed"),
+        _ => None,
+    }
+}
+
 pub(crate) fn safe_read_category(category: &str) -> &'static str {
     match category {
         "timeout" => "timeout",
@@ -2388,6 +2401,54 @@ impl Store {
         Ok(binding_revision)
     }
 
+    pub(crate) fn record_operation_wait_transition(
+        &self,
+        op_id: i64,
+        kind: LaneId,
+        code: &'static str,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            matches!(
+                code,
+                "prepared_awaiting_preflight_read"
+                    | "prepared_awaiting_preflight_backoff"
+                    | "prepared_awaiting_operation_backoff"
+                    | "prepared_awaiting_dispatch_slot"
+                    | "prepared_awaiting_identity_permit"
+                    | "prepared_awaiting_admission"
+                    | "prepared_awaiting_effect_restriction"
+            ),
+            "invalid operation wait transition code"
+        );
+        self.continuity()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let last_code: Option<String> = tx
+            .query_row(
+                "SELECT code FROM events WHERE operation_id=?1 ORDER BY id DESC LIMIT 1",
+                [op_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if last_code.as_deref() == Some(code) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        // Pure diagnostic wait transition: preserve prior real-transition high-water
+        // before ring-buffer trim, while `capture_work_revision`/`work_revision`
+        // ignore `prepared_awaiting_%` so wait explanations never bump `work_revision`.
+        tx.execute(
+            "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,?2,?3,?4)",
+            params![now(), code, kind.as_str(), op_id],
+        )?;
+        Self::capture_work_revision(&tx)?;
+        tx.execute(
+            "DELETE FROM events WHERE id <= (SELECT COALESCE(MAX(id),0)-2000 FROM events)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn event(&mut self, code: &str, kind: Option<LaneId>) -> Result<()> {
         self.continuity()?;
         if !code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
@@ -3456,15 +3517,18 @@ impl Store {
     }
 
     fn capture_work_revision(db: &Connection) -> Result<()> {
-        db.execute("UPDATE control SET work_revision=MAX(work_revision,
-            COALESCE((SELECT MAX(id) FROM events WHERE operation_id IS NOT NULL),0)) WHERE singleton=1", [])?;
+        db.execute(
+            "UPDATE control SET work_revision=MAX(work_revision,
+            COALESCE((SELECT MAX(id) FROM events WHERE operation_id IS NOT NULL AND code NOT LIKE 'prepared_awaiting_%'),0)) WHERE singleton=1",
+            [],
+        )?;
         Ok(())
     }
 
     pub(crate) fn work_revision(&self) -> Result<i64> {
         Ok(self.db.query_row(
             "SELECT MAX(work_revision,
-            COALESCE((SELECT MAX(id) FROM events WHERE operation_id IS NOT NULL),0))
+            COALESCE((SELECT MAX(id) FROM events WHERE operation_id IS NOT NULL AND code NOT LIKE 'prepared_awaiting_%'),0))
             FROM control WHERE singleton=1",
             [],
             |r| r.get(0),

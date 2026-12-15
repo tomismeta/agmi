@@ -81,12 +81,20 @@ macro_rules! common_services {
             pub(super) fn draft_current(&self, binding: &OperationBinding) -> Result<bool> {
                 self.host.scoped_draft_current(LaneId::$lane, binding)
             }
-            pub(super) fn retire_unsent(
+            pub(super) fn retire_unsent_with_detail(
                 &mut self,
                 binding: &OperationBinding,
                 reason: &'static str,
+                detail: Option<&'static str>,
             ) -> Result<()> {
-                self.host.retire_unsent(LaneId::$lane, binding, reason)
+                self.host
+                    .retire_unsent_with_detail(LaneId::$lane, binding, reason, detail)
+            }
+            pub(super) fn record_wait_transition(&mut self, op_id: i64, code: &'static str) {
+                self.host.record_wait_transition(LaneId::$lane, op_id, code);
+            }
+            pub(super) fn discovery_backed_off(&self) -> Result<bool> {
+                self.host.discovery_backed_off(LaneId::$lane)
             }
             pub(super) fn ready_current(&self, ready: &ReadyEffect) -> Result<bool> {
                 self.host.scoped_ready_current(LaneId::$lane, ready)

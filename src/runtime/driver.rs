@@ -73,6 +73,7 @@ impl HostAccess {
                 last_delivery_telemetry_revision: None,
                 last_admission_observations: std::array::from_fn(|_| None),
                 fresh_pace: std::array::from_fn(|_| None),
+                last_wait: std::array::from_fn(|_| None),
             },
             lanes: NativeLanes::default(),
         })
@@ -455,6 +456,30 @@ impl HostContext {
         {
             *slot = None;
         }
+    }
+
+    pub(in crate::runtime) fn record_wait_transition(
+        &mut self,
+        kind: LaneId,
+        op_id: i64,
+        code: &'static str,
+    ) {
+        let idx = crate::runtime::registry::lane_index(kind);
+        if self.last_wait[idx] == Some((op_id, code)) {
+            return;
+        }
+        // Best-effort diagnostic transition: never fail scheduling or bump work_revision.
+        if self
+            .store
+            .record_operation_wait_transition(op_id, kind, code)
+            .is_ok()
+        {
+            self.last_wait[idx] = Some((op_id, code));
+        }
+    }
+
+    pub(in crate::runtime) fn clear_wait_transition(&mut self, kind: LaneId) {
+        self.last_wait[crate::runtime::registry::lane_index(kind)] = None;
     }
 
     pub(in crate::runtime) fn draft_current(&self, op: &Operation) -> Result<bool> {

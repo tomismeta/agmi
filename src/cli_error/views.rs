@@ -812,6 +812,24 @@ pub(super) struct LinkedRetryView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct DiscardedUsageView {
+    pub(super) discarded_attempts: Option<u64>,
+    pub(super) attempts_with_usage: Option<u64>,
+    pub(super) attempts_without_usage: Option<u64>,
+    pub(super) reported_calls: Option<u64>,
+    pub(super) executed_calls: Option<u64>,
+    pub(super) coverage: Option<String>,
+    pub(super) input_tokens: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
+    pub(super) cache_read_tokens: Option<u64>,
+    pub(super) cache_write_tokens: Option<u64>,
+    pub(super) reasoning_tokens: Option<u64>,
+    #[serde(deserialize_with = "de_u64_map")]
+    pub(super) by_supersession_reason: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct EpochSummaryView {
     pub(super) graded: Option<u64>,
     pub(super) passed: Option<u64>,
@@ -821,6 +839,8 @@ pub(super) struct EpochSummaryView {
     pub(super) unknown_answer_outcomes: Option<u64>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) quality_telemetry: Option<QualityTelemetryView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) discarded_usage: Option<DiscardedUsageView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -900,6 +920,7 @@ pub(super) struct EpochRowView {
     pub(super) kind: Option<String>,
     pub(super) work_epoch: Option<u64>,
     pub(super) local_effect: Option<String>,
+    pub(super) supersession_reason: Option<String>,
     pub(super) mode: Option<String>,
     pub(super) payload_reused: Option<bool>,
     pub(super) reused_from_operation_id: Option<i64>,
@@ -991,6 +1012,7 @@ pub(super) struct LogRowView {
     pub(super) http_status: Option<u16>,
     pub(super) retry_decision: Option<String>,
     pub(super) retry_reason: Option<String>,
+    pub(super) supersession_reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -798,6 +798,15 @@ impl Store {
     }
 
     pub(crate) fn retire_unsent(&mut self, binding: &OperationBinding, reason: &str) -> Result<()> {
+        self.retire_unsent_with_detail(binding, reason, None)
+    }
+
+    pub(crate) fn retire_unsent_with_detail(
+        &mut self,
+        binding: &OperationBinding,
+        reason: &str,
+        detail: Option<&str>,
+    ) -> Result<()> {
         ensure!(
             Self::validate_operation_binding_in(&self.db, binding)?,
             "operation binding changed"
@@ -818,8 +827,19 @@ impl Store {
                 "finalize model execution evidence before retirement"
             );
         }
+        let safe_detail = detail.and_then(safe_supersession_reason);
         op.state = "discarded".into();
-        self.complete_preparation(binding, &op, reason)
+        self.complete_preparation(binding, &op, reason)?;
+        if let Some(sub_reason) = safe_detail {
+            self.db.execute(
+                "INSERT INTO operation_evidence(operation_id,policy) VALUES (?1,json_object('supersession_reason',?2))
+                 ON CONFLICT(operation_id) DO UPDATE SET policy=json_set(
+                    CASE WHEN json_valid(operation_evidence.policy) THEN operation_evidence.policy ELSE '{}' END,
+                    '$.supersession_reason',?2)",
+                params![op.id, sub_reason],
+            )?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]

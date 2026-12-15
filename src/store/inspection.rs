@@ -443,10 +443,56 @@ pub(super) fn load_active_operation_restriction(
             .query_row([q.operation_id], |r| r.get(0))?;
         consider("operation_retry_minimum", retry_not_before);
     }
-    let next_endpoint: Option<(Endpoint, Option<&str>)> = if let Some(tx) = q.txid {
-        Some((Endpoint::Receipt, Some(tx)))
+    let mut restriction_endpoints: Vec<(Endpoint, Option<&str>, bool)> = Vec::new();
+    let has_read_state: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_state')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if let Some(tx) = q.txid {
+        restriction_endpoints.push((Endpoint::Receipt, Some(tx), false));
+        if has_read_state
+            && let Some((local, server, retained)) = db
+                .prepare_cached(
+                    "SELECT local_next_at,server_not_before,retained_conservative_floor
+                     FROM read_state WHERE operation_id=?1 AND purpose='receipt' AND retired=0
+                     ORDER BY binding_revision DESC LIMIT 1",
+                )?
+                .query_row([q.operation_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()?
+        {
+            consider("read_local_backoff", local);
+            consider("read_server_restriction", server);
+            consider("retained_legacy_floor", retained);
+        }
     } else if let Some(job) = q.job_id {
-        Some((Endpoint::Job, Some(job)))
+        restriction_endpoints.push((Endpoint::Job, Some(job), false));
+        if has_read_state
+            && let Some((local, server, retained)) = db
+                .prepare_cached(
+                    "SELECT local_next_at,server_not_before,retained_conservative_floor
+                     FROM read_state WHERE operation_id=?1 AND purpose='job' AND retired=0
+                     ORDER BY binding_revision DESC LIMIT 1",
+                )?
+                .query_row([q.operation_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()?
+        {
+            consider("read_local_backoff", local);
+            consider("read_server_restriction", server);
+            consider("retained_legacy_floor", retained);
+        }
     } else if matches!(q.state, "prepared" | "generated" | "retry") {
         let lane = match q.kind {
             "answer" => Some(LaneId::Answer),
@@ -454,70 +500,103 @@ pub(super) fn load_active_operation_restriction(
             "mine" => Some(LaneId::Mine),
             _ => None,
         };
-        lane.map(|lane| (reads::effect_endpoint(lane), None))
-    } else {
-        None
-    };
+        if let Some(lane) = lane {
+            let discovery_endpoint = match lane {
+                LaneId::Answer | LaneId::Mine => Endpoint::Challenge,
+                LaneId::Judge => Endpoint::Assignments,
+            };
+            restriction_endpoints.push((discovery_endpoint, None, true));
+            restriction_endpoints.push((reads::effect_endpoint(lane), None, false));
+            if has_read_state
+                && let Some((local, server, retained)) = db
+                    .prepare_cached(
+                        "SELECT local_next_at,server_not_before,retained_conservative_floor
+                         FROM read_state WHERE owner=?1 AND purpose='discovery' AND retired=0
+                         LIMIT 1",
+                    )?
+                    .query_row([lane.as_str()], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()?
+            {
+                consider("preflight_discovery_backoff", local);
+                consider("preflight_discovery_restriction", server);
+                consider("retained_legacy_floor", retained);
+            }
+        }
+    }
     if q.has_restrictions
         && let Some((authority, origin_bare, origin_slash)) = q.identity
-        && let Some((endpoint, resource)) = next_endpoint
     {
-        let is_effect = endpoint.is_effect();
-        let authenticated =
-            endpoint.authenticated() || matches!(endpoint, Endpoint::Job | Endpoint::Receipt);
-        let answer_or_judge_effect = matches!(endpoint, Endpoint::Answer | Endpoint::Grade);
-        let resource_target = resource.and_then(|res| {
-            serde_json::to_value(endpoint)
-                .ok()
-                .and_then(|v| v.as_str().map(|prefix| format!("{prefix}:{res}")))
-        });
-        let row: Option<(i64, String)> = db
-            .prepare_cached(
-                "SELECT not_before, basis FROM (
-                    SELECT not_before, basis FROM request_restrictions
-                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
-                      AND scope='account_authenticated' AND ?5
-                      AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
-                    UNION ALL
-                    SELECT not_before, basis FROM request_restrictions
-                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
-                      AND scope='answer_judge_effects' AND ?7
-                      AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
-                    UNION ALL
-                    SELECT not_before, basis FROM request_restrictions
-                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
-                      AND scope='legacy_account_effect' AND ?6 AND effect_class!=0
-                    UNION ALL
-                    SELECT not_before, basis FROM request_restrictions
-                    WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
-                      AND scope='resource' AND ?8 IS NOT NULL AND target=?8
-                      AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
+        for (endpoint, resource, is_preflight) in restriction_endpoints {
+            let is_effect = endpoint.is_effect();
+            let authenticated =
+                endpoint.authenticated() || matches!(endpoint, Endpoint::Job | Endpoint::Receipt);
+            let answer_or_judge_effect = matches!(endpoint, Endpoint::Answer | Endpoint::Grade);
+            let resource_target = resource.and_then(|res| {
+                serde_json::to_value(endpoint)
+                    .ok()
+                    .and_then(|v| v.as_str().map(|prefix| format!("{prefix}:{res}")))
+            });
+            let row: Option<(i64, String)> = db
+                .prepare_cached(
+                    "SELECT not_before, basis FROM (
+                        SELECT not_before, basis FROM request_restrictions
+                        WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                          AND scope='account_authenticated' AND ?5
+                          AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
+                        UNION ALL
+                        SELECT not_before, basis FROM request_restrictions
+                        WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                          AND scope='answer_judge_effects' AND ?7
+                          AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
+                        UNION ALL
+                        SELECT not_before, basis FROM request_restrictions
+                        WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                          AND scope='legacy_account_effect' AND ?6 AND effect_class!=0
+                        UNION ALL
+                        SELECT not_before, basis FROM request_restrictions
+                        WHERE authority=?1 AND origin IN (?2,?3) AND not_before>?4
+                          AND scope='resource' AND ?8 IS NOT NULL AND target=?8
+                          AND ((?6 AND effect_class!=0) OR (NOT ?6 AND read_class!=0))
+                    )
+                    ORDER BY not_before DESC
+                    LIMIT 1",
+                )?
+                .query_row(
+                    params![
+                        authority,
+                        origin_bare,
+                        origin_slash,
+                        q.at,
+                        authenticated,
+                        is_effect,
+                        answer_or_judge_effect,
+                        resource_target,
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                ORDER BY not_before DESC
-                LIMIT 1",
-            )?
-            .query_row(
-                params![
-                    authority,
-                    origin_bare,
-                    origin_slash,
-                    q.at,
-                    authenticated,
-                    is_effect,
-                    answer_or_judge_effect,
-                    resource_target,
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((not_before, basis)) = row {
-            let reason = match basis.as_str() {
-                "server_retry_after" => "server_restriction",
-                "local_unscoped_429_cooldown" => "local_unscoped_429_cooldown",
-                "retained_legacy_floor" => "retained_legacy_floor",
-                _ => "shared_restriction",
-            };
-            consider(reason, not_before);
+                .optional()?;
+            if let Some((not_before, basis)) = row {
+                let reason = if is_preflight {
+                    match basis.as_str() {
+                        "retained_legacy_floor" => "retained_legacy_floor",
+                        _ => "preflight_discovery_restriction",
+                    }
+                } else {
+                    match basis.as_str() {
+                        "server_retry_after" => "server_restriction",
+                        "local_unscoped_429_cooldown" => "local_unscoped_429_cooldown",
+                        "retained_legacy_floor" => "retained_legacy_floor",
+                        _ => "shared_restriction",
+                    }
+                };
+                consider(reason, not_before);
+            }
         }
     }
     Ok(best)

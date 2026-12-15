@@ -61,6 +61,11 @@ impl AnswerLane {
         self.answerloop.occupied()
     }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn read_sequence(&self) -> Option<u64> {
+        self.read.as_ref().map(|r| r.flight.sequence)
+    }
+
     pub(super) fn finalize_stalled_once(
         &mut self,
         services: &mut AnswerServices<'_>,
@@ -148,23 +153,32 @@ impl AnswerLane {
             return Ok(());
         }
         let expected_prefix = format!("{}:", proof.challenge.epoch);
-        let current = if op.strict_epoch == Some(proof.challenge.epoch)
-            && op.key.starts_with(&expected_prefix)
+        let supersession_detail: Option<&'static str> = if op.strict_epoch
+            != Some(proof.challenge.epoch)
+            || !op.key.starts_with(&expected_prefix)
         {
-            serde::Deserialize::deserialize(&op.request)
-                .ok()
-                .is_some_and(|input: Input| {
-                    challenge_matches(
+            Some("epoch_changed")
+        } else if proof.challenge.answered {
+            Some("already_answered")
+        } else {
+            match serde::Deserialize::deserialize(&op.request) {
+                Ok(input) => {
+                    let input: Input = input;
+                    if challenge_matches(
                         &proof.challenge,
                         &input.solver,
                         input.challenge_fingerprint.as_deref(),
                         true,
-                    )
-                })
-        } else {
-            false
+                    ) {
+                        None
+                    } else {
+                        Some("challenge_changed")
+                    }
+                }
+                Err(_) => Some("request_invalid"),
+            }
         };
-        let matching_intent = if current {
+        let matching_intent = if supersession_detail.is_none() {
             op.payload.as_ref().and_then(|payload| {
                 crate::protocol::AnswerIntent::new_for_challenge(payload, &proof.challenge)
                     .ok()
@@ -176,7 +190,12 @@ impl AnswerLane {
         if let Some(intent) = matching_intent {
             self.ready = Some(services.emit_ready(intent, binding, proof.observation)?);
         } else {
-            services.retire_unsent(&binding, "request_no_longer_current")?;
+            let detail = supersession_detail.unwrap_or("payload_invalid");
+            services.retire_unsent_with_detail(
+                &binding,
+                "request_no_longer_current",
+                Some(detail),
+            )?;
         }
         Ok(())
     }
@@ -216,7 +235,6 @@ impl AnswerLane {
     }
 
     pub(super) fn plan(&mut self, services: &mut AnswerServices<'_>) -> Result<()> {
-        services.poll_reconciliation()?;
         if let Some(ready) = self.ready.as_ref()
             && !services.ready_current(ready)?
         {
@@ -283,19 +301,29 @@ impl AnswerLane {
         // is closed. Capacity and dispatch floors do not invalidate reusable work.
         let preparation = services.preparation()?;
         if let Some(op) = preparation
-            && self.read.is_none()
             && self.ready.is_none()
             && services.active()?
-            && op.next_at <= services.deadline_now()
-            && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
-            && let Some(flight) = services.begin_discovery()?
         {
-            services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
-            self.read = Some(ChallengeRead {
-                flight,
-                target: Some(Target::Prepared(Box::new(op))),
-            });
-            services.start_identity()?;
+            if op.next_at > services.deadline_now() {
+                services.record_wait_transition(op.id, "prepared_awaiting_operation_backoff");
+            } else if self.read.is_none()
+                && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
+            {
+                if let Some(flight) = services.begin_discovery()? {
+                    services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
+                    self.read = Some(ChallengeRead {
+                        flight,
+                        target: Some(Target::Prepared(Box::new(op))),
+                    });
+                    services.start_identity()?;
+                } else if services.discovery_backed_off()? {
+                    services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
+                } else {
+                    services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
+                }
+            } else {
+                services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
+            }
         }
         if self.read.is_none()
             && services.discovery_allowed()?
@@ -307,6 +335,9 @@ impl AnswerLane {
                 target: None,
             });
         }
+        // Plan foreground discovery & prepared preflight BEFORE background
+        // reconciliation so live work launches ahead of historical polling.
+        services.poll_reconciliation()?;
         if self.model.occupied()
             || self.answerloop.occupied()
             || services.effect_busy()

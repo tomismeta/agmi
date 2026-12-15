@@ -72,14 +72,30 @@ impl HostContext {
             "generating" | "generated" | "prepared" | "retry"
         ) && op.generation == self.store.control()?.generation)
     }
-    pub(in crate::runtime) fn retire_unsent(
+    pub(in crate::runtime) fn retire_unsent_with_detail(
         &mut self,
         lane: LaneId,
         binding: &OperationBinding,
         reason: &'static str,
+        detail: Option<&'static str>,
     ) -> Result<()> {
         self.validate_binding(lane, binding)?;
-        self.store.retire_unsent(binding, reason)
+        self.clear_wait_transition(lane);
+        self.store
+            .retire_unsent_with_detail(binding, reason, detail)
+    }
+    pub(in crate::runtime) fn discovery_backed_off(&self, lane: LaneId) -> Result<bool> {
+        let key = Self::discovery_key(lane);
+        let endpoint = match lane {
+            LaneId::Answer | LaneId::Mine => Endpoint::Challenge,
+            LaneId::Judge => Endpoint::Assignments,
+        };
+        let cutoff = self.deadline_now();
+        Ok(self.store.read_backoff(&key)?.next_at > cutoff
+            || self
+                .store
+                .request_not_before(&self.config, endpoint, None)?
+                > cutoff)
     }
     pub(in crate::runtime) fn has_preparation(&self, lane: LaneId) -> Result<bool> {
         Ok(self.store.preparation(lane)?.is_some())

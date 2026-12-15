@@ -130,9 +130,23 @@ impl HostContext {
 impl HostAccess {
     pub(in crate::runtime) fn arbitrate(&mut self) -> Result<()> {
         if self.ctx.effect.is_some() {
+            for id in LaneId::ALL {
+                if let Some(ready) = self.lanes.ready(id) {
+                    let op_id = ready.op.id;
+                    self.ctx
+                        .record_wait_transition(id, op_id, "prepared_awaiting_dispatch_slot");
+                }
+            }
             return Ok(());
         }
         if !self.ctx.permit_current()? {
+            for id in LaneId::ALL {
+                if let Some(ready) = self.lanes.ready(id) {
+                    let op_id = ready.op.id;
+                    self.ctx
+                        .record_wait_transition(id, op_id, "prepared_awaiting_identity_permit");
+                }
+            }
             if let Some(kind) = LaneId::ALL
                 .into_iter()
                 .find(|id| self.lanes.ready(*id).is_some())
@@ -187,6 +201,19 @@ impl HostContext {
                     Err(error) => return Err(error),
                 }
             }
+            match coordinator_exclusion {
+                Some("coordinator_admission_closed" | "lane_gate_busy") => {
+                    self.record_wait_transition(id, ready.op.id, "prepared_awaiting_admission");
+                }
+                Some("request_restricted") => {
+                    self.record_wait_transition(
+                        id,
+                        ready.op.id,
+                        "prepared_awaiting_effect_restriction",
+                    );
+                }
+                _ => {}
+            }
             candidates.push(crate::store::EffectCandidate {
                 coordinator_exclusion,
                 operation: &ready.op,
@@ -205,6 +232,7 @@ impl HostContext {
             return Ok(());
         };
         let selected_lane = candidates[selected].operation.kind;
+        self.clear_wait_transition(selected_lane);
         let ready = lanes
             .ready(selected_lane)
             .context("selected ready operation missing")?;

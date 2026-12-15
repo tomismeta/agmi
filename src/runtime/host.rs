@@ -551,6 +551,7 @@ pub(super) struct HostContext {
     last_delivery_telemetry_revision: Option<u64>,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
     fresh_pace: [Option<(i64, FreshTarget, Instant)>; LaneId::COUNT],
+    last_wait: [Option<(i64, &'static str)>; LaneId::COUNT],
 }
 
 /// Top-level runtime owner separating shared host context from per-lane actors

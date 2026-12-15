@@ -590,7 +590,6 @@ impl JudgeLane {
 
     pub(super) fn plan(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
         use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget, judge};
-        services.poll_reconciliation()?;
         if let Some(ready) = self.ready.as_ref()
             && !services.ready_current(ready)?
         {
@@ -750,8 +749,8 @@ impl JudgeLane {
             if matched && matches!(page, Page::Partial | Page::Invalid) && !more {
                 services.pace_fresh(op_id, fresh_kind);
             }
-            let due =
-                op.next_at <= services.deadline_now() && services.can_fresh(op_id, fresh_kind);
+            let op_backoff = op.next_at > services.deadline_now();
+            let due = !op_backoff && services.can_fresh(op_id, fresh_kind);
             match judge(KTarget::Prepared, page, current, due) {
                 JudgeAction::Consume => {
                     targeted_handled = true;
@@ -761,7 +760,11 @@ impl JudgeLane {
                 JudgeAction::ConfirmAbsent => {
                     targeted_handled = true;
                     services.clear_fresh_pace(op_id, fresh_kind);
-                    services.retire_unsent(&services.binding(&op)?, "request_no_longer_current")?;
+                    services.retire_unsent_with_detail(
+                        &services.binding(&op)?,
+                        "request_no_longer_current",
+                        Some("assignment_absent"),
+                    )?;
                     self.inventory = None;
                     self.clear_target_cursor();
                 }
@@ -773,6 +776,7 @@ impl JudgeLane {
                         services.pace_fresh(op_id, fresh_kind);
                         self.inventory = None;
                     }
+                    services.record_wait_transition(op_id, "prepared_awaiting_preflight_read");
                 }
                 JudgeAction::Refresh => {
                     if matched && more && current && page == Page::Partial {
@@ -784,12 +788,23 @@ impl JudgeLane {
                         targeted_handled = true;
                         services.consume_fresh(op_id, fresh_kind);
                         services.start_identity()?;
+                    } else if services.discovery_backed_off()? {
+                        services
+                            .record_wait_transition(op_id, "prepared_awaiting_preflight_backoff");
+                    } else {
+                        services.record_wait_transition(op_id, "prepared_awaiting_preflight_read");
                     }
                 }
                 JudgeAction::Idle => {
                     if matched && !current {
                         services.pace_fresh(op_id, fresh_kind);
                         self.inventory = None;
+                    }
+                    if op_backoff {
+                        services
+                            .record_wait_transition(op_id, "prepared_awaiting_operation_backoff");
+                    } else {
+                        services.record_wait_transition(op_id, "prepared_awaiting_preflight_read");
                     }
                 }
             }
@@ -863,6 +878,9 @@ impl JudgeLane {
         {
             self.start_inventory(services, None)?;
         }
+        // Plan foreground discovery & prepared preflight BEFORE background
+        // reconciliation so live work launches ahead of historical polling.
+        services.poll_reconciliation()?;
         Ok(())
     }
     fn candidates(&self, services: &GradeServices<'_>) -> Result<CandidateSelection> {
@@ -993,8 +1011,11 @@ impl JudgeLane {
                 ) == crate::decision::reconciliation::JudgeAction::ConfirmAbsent
                 {
                     match target {
-                        Target::Prepared(op) => services
-                            .retire_unsent(&services.binding(&op)?, "request_no_longer_current")?,
+                        Target::Prepared(op) => services.retire_unsent_with_detail(
+                            &services.binding(&op)?,
+                            "request_no_longer_current",
+                            Some("assignment_absent"),
+                        )?,
                         Target::Pending(key, _) => services.retire_pending(
                             &mut self.model,
                             &key,
@@ -1105,18 +1126,18 @@ impl JudgeLane {
                         self.inventory = None;
                         return Ok(());
                     }
-                    let current = if op.strict_epoch == Some(assignment.epoch)
-                        && op.key.eq_ignore_ascii_case(&assignment.id)
-                    {
-                        serde::Deserialize::deserialize(&op.request)
-                            .ok()
-                            .is_some_and(|input: Input| {
-                                assignment_matches(&assignment, &input.solver)
-                            })
+                    let supersession_detail = if op.strict_epoch != Some(assignment.epoch) {
+                        Some("epoch_changed")
+                    } else if !op.key.eq_ignore_ascii_case(&assignment.id) {
+                        Some("assignment_changed")
                     } else {
-                        false
+                        match <Input as serde::Deserialize>::deserialize(&op.request) {
+                            Ok(input) if assignment_matches(&assignment, &input.solver) => None,
+                            Ok(_) => Some("assignment_changed"),
+                            Err(_) => Some("request_invalid"),
+                        }
                     };
-                    let matching_intent = if current {
+                    let matching_intent = if supersession_detail.is_none() {
                         op.payload.as_ref().and_then(|payload| {
                             crate::protocol::GradeIntent::new_for_assignment(
                                 payload,
@@ -1135,7 +1156,12 @@ impl JudgeLane {
                             source.observation.clone(),
                         )?);
                     } else {
-                        services.retire_unsent(&binding, "request_no_longer_current")?;
+                        let detail = supersession_detail.unwrap_or("payload_invalid");
+                        services.retire_unsent_with_detail(
+                            &binding,
+                            "request_no_longer_current",
+                            Some(detail),
+                        )?;
                     }
                 }
                 Target::Pending(key, _) => {

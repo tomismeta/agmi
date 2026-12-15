@@ -350,4 +350,107 @@ mod summary_tests {
                 .any(|t| t == "crammed_all_words_single_sentence")
         );
     }
+
+    #[test]
+    fn wave2_epoch_supersession_discarded_usage_and_unified_controlling_deadline() {
+        let (_dir, config) = super::fixture();
+        let store = Store::open(&config).unwrap();
+        drop(store);
+        let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        let at = crate::store::now();
+        let ans_req = json!({"solver":{"epoch":7,"kind":"answer","words":["amber","harbor","compass"],"history":[]}}).to_string();
+        let mine_req = json!({"solver":{"epoch":7,"kind":"mine"}}).to_string();
+        let usage_attempt = json!({
+            "completion": {
+                "reported": {
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 120,
+                        "reasoning_tokens": 30
+                    }
+                }
+            }
+        })
+        .to_string();
+        // Op 101: discarded answer (epoch_changed) WITH reported usage.
+        // Op 102: discarded answer (already_answered) WITHOUT usage (proves missing != 0 -> partial coverage).
+        // Op 103: discarded reused retry of Op 101 (must NOT double-count discarded attempts or usage).
+        // Op 104: discarded model-free mine op (must NOT count in model discarded_usage).
+        // Op 105: prepared answer blocked by preflight discovery backoff (larger than op.next_at).
+        // Op 106: queued answer blocked by bound job read_state backoff (larger than op.next_at).
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,generation,revision,next_at,created_at,updated_at)
+             VALUES (101,'answer','7:fp1','discarded',?1,NULL,0,'test',0,?3,?3),
+                    (102,'answer','7:fp2','discarded',?1,NULL,0,'test',0,?3,?3),
+                    (103,'answer','7:fp1','discarded',?1,NULL,0,'test',0,?3,?3),
+                    (104,'mine','7:m1','discarded',?2,NULL,0,'test',0,?3,?3),
+                    (105,'answer','7:fp5','prepared',?1,NULL,0,'test',?4,?3,?3),
+                    (106,'answer','7:fp6','queued',?1,'job-106',0,'test',?4,?3,?3)",
+            rusqlite::params![ans_req, mine_req, at - 60, at + 20],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,policy,model_attempt)
+             VALUES (101,?1,?2),(102,?3,NULL),(103,?1,?2),(104,?1,NULL)",
+            rusqlite::params![
+                json!({"supersession_reason": "epoch_changed"}).to_string(),
+                usage_attempt,
+                json!({"supersession_reason": "already_answered"}).to_string(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_links(operation_id,retry_of,payload_reused) VALUES (103,101,1)",
+            [],
+        )
+        .unwrap();
+        // Preflight discovery read_state backoff at at + 90 (controls Op 105 over op.next_at = at + 20).
+        // Bound job read_state backoff at at + 180 (controls Op 106 over op.next_at = at + 20).
+        db.execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('answer','discovery','challenge',NULL,0,0,2,0,?1,0,0),
+                    ('answer','job','job-106',106,0,0,3,0,?2,0,0)",
+            rusqlite::params![at + 90, at + 180],
+        )
+        .unwrap();
+        drop(db);
+
+        let value = render(
+            &config,
+            EpochQuery {
+                work_epoch: Some(7),
+                ..EpochQuery::default()
+            },
+            None,
+            "not_selected",
+        )
+        .unwrap();
+        let rows = value["rows"].as_array().unwrap();
+        let find = |id: i64| rows.iter().find(|r| r["operation_id"] == id).unwrap();
+
+        assert_eq!(find(101)["supersession_reason"], "epoch_changed");
+        assert_eq!(find(102)["supersession_reason"], "already_answered");
+        assert_eq!(
+            find(105)["active_restriction_reason"],
+            "preflight_discovery_backoff"
+        );
+        assert_eq!(find(105)["active_restriction_not_before"], at + 90);
+        assert_eq!(find(106)["active_restriction_reason"], "read_local_backoff");
+        assert_eq!(find(106)["active_restriction_not_before"], at + 180);
+
+        let du = &value["summary"]["discarded_usage"];
+        assert_eq!(
+            du["discarded_attempts"], 2,
+            "must exclude payload_reused and mine: {du}"
+        );
+        assert_eq!(du["attempts_with_usage"], 1);
+        assert_eq!(du["attempts_without_usage"], 1);
+        assert_eq!(du["reported_calls"], 1);
+        assert_eq!(du["input_tokens"], 500);
+        assert_eq!(du["output_tokens"], 120);
+        assert_eq!(du["reasoning_tokens"], 30);
+        assert_eq!(du["coverage"], "partial");
+        assert_eq!(du["by_supersession_reason"]["epoch_changed"], 1);
+        assert_eq!(du["by_supersession_reason"]["already_answered"], 1);
+    }
 }

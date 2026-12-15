@@ -1279,4 +1279,60 @@ mod tests {
             "{doc_out}"
         );
     }
+
+    #[test]
+    fn wave2_human_epoch_and_logs_render_supersession_discarded_usage_and_wait_transitions() {
+        let ui = Ui::fixed(1_700_000_000);
+        let epoch = json!({
+            "work_epoch": 12,
+            "close_epoch": null,
+            "summary": {
+                "graded": 0, "passed": 0, "failed": 0, "expired": 0,
+                "pending_as_of_close": 0, "unknown_answer_outcomes": 1,
+                "discarded_usage": {
+                    "discarded_attempts": 2,
+                    "attempts_with_usage": 1,
+                    "attempts_without_usage": 1,
+                    "reported_calls": 1,
+                    "executed_calls": 1,
+                    "input_tokens": 500,
+                    "output_tokens": 120,
+                    "coverage": "partial",
+                    "by_supersession_reason": {"epoch_changed": 1, "already_answered": 1}
+                }
+            },
+            "account_close_reward": {"status": "not_verified", "amount": null},
+            "rows": [
+                {
+                    "operation_id": 101,
+                    "kind": "answer",
+                    "work_epoch": 12,
+                    "local_effect": "discarded",
+                    "supersession_reason": "epoch_changed",
+                    "mode": "single-shot",
+                    "settlement": {"status": "unknown"},
+                    "mining": {"attested": null}
+                }
+            ]
+        });
+        let epoch_out = render_human("epoch", &epoch, &ui);
+        assert!(
+            epoch_out.contains("reason=epoch_changed")
+                && epoch_out.contains("Discarded unsent work (page): 2 attempt(s)")
+                && epoch_out.contains("already_answered=1, epoch_changed=1")
+                && epoch_out.contains("(coverage=partial)"),
+            "{epoch_out}"
+        );
+
+        let logs = json!([
+            {"at": 1_700_000_000, "event": "prepared_awaiting_preflight_backoff", "kind": "answer", "operation_id": 101, "stage": "preparation", "retry_decision": "waiting", "retry_reason": "preflight_discovery_backoff"},
+            {"at": 1_700_000_010, "event": "request_no_longer_current", "kind": "answer", "operation_id": 101, "stage": "preparation", "failure_class": "cancelled", "retry_decision": "policy_blocked", "retry_reason": "request_superseded", "supersession_reason": "epoch_changed"}
+        ]);
+        let logs_out = render_human("logs", &logs, &ui);
+        assert!(
+            logs_out.contains("retry=waiting (preflight_discovery_backoff)")
+                && logs_out.contains("retry=policy_blocked (request_superseded: epoch_changed)"),
+            "{logs_out}"
+        );
+    }
 }

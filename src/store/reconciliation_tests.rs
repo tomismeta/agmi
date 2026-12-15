@@ -4595,3 +4595,110 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         "Lane pause blocker must not be hidden by transient effect_in_flight"
     );
 }
+
+#[test]
+fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() {
+    let (_dir, config, store, key, _at) = mine_relevance_fixture();
+    let cfg_cap = config.schedule(LaneId::Mine).backoff_max_seconds;
+    assert!(cfg_cap < 3600, "test expects configured cap < 1h");
+
+    // 1. Direct helper checks across bound vs non-bound purposes.
+    assert_eq!(effective_read_backoff_cap("job", 15, cfg_cap), cfg_cap);
+    assert_eq!(effective_read_backoff_cap("job", 16, cfg_cap), 3600);
+    assert_eq!(effective_read_backoff_cap("job", 63, cfg_cap), 3600);
+    assert_eq!(effective_read_backoff_cap("receipt", 64, cfg_cap), 14_400);
+    assert_eq!(
+        effective_read_backoff_cap("discovery", 64, cfg_cap),
+        cfg_cap
+    );
+    assert_eq!(effective_read_backoff_cap("identity", 64, cfg_cap), cfg_cap);
+    assert_eq!(
+        effective_read_backoff_cap("assignment", 64, cfg_cap),
+        cfg_cap
+    );
+
+    // 2. Live fail_read at failures=15->16 and 63->64 matches reschedule_all_reads identically.
+    let base = config.schedule(LaneId::Mine).retry_seconds;
+    let jitter = config.schedule(LaneId::Mine).jitter_seconds;
+    for (pre_failures, expected_cap) in [(15u32, 3600u64), (63u32, 14_400u64)] {
+        store
+            .db
+            .execute(
+                "UPDATE read_state SET failures=?1, in_flight=1, retired=0, local_next_at=0, server_not_before=0, retained_conservative_floor=0
+                 WHERE operation_id=1",
+                [pre_failures],
+            )
+            .unwrap();
+        let before_fail = now();
+        store.fail_read(&key, base, cfg_cap, jitter, None).unwrap();
+        let (live_next_at, last_failure_at, recorded_failures): (i64, i64, u32) = store
+            .db
+            .query_row(
+                "SELECT local_next_at, last_failure_at, failures FROM read_state WHERE operation_id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(recorded_failures, pre_failures + 1);
+        assert!(last_failure_at >= before_fail);
+        let expected_min = last_failure_at + expected_cap as i64;
+        let expected_max = last_failure_at + (expected_cap + jitter + 1) as i64;
+        assert!(
+            live_next_at >= expected_min && live_next_at <= expected_max,
+            "live fail_read at failures={recorded_failures} produced {live_next_at}, expected [{expected_min}, {expected_max}]"
+        );
+
+        // Reschedule must apply the same extended cap (max jitter + 1 conservative floor).
+        store.reschedule_all_reads(&config).unwrap();
+        let rescheduled_next_at: i64 = store
+            .db
+            .query_row(
+                "SELECT local_next_at FROM read_state WHERE operation_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let exact_rescheduled =
+            last_failure_at + read_delay(recorded_failures, base, expected_cap, jitter) as i64 + 1;
+        assert_eq!(rescheduled_next_at, exact_rescheduled);
+    }
+
+    // 3. Discovery read with 64 failures stays bounded by configured discovery cap on reschedule.
+    let disc_key = ReadKey::Discovery {
+        lane: LaneId::Mine,
+        source: DiscoverySource::Challenge,
+    };
+    store.read_started(&disc_key).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET failures=63, in_flight=1 WHERE owner='mine' AND purpose='discovery'",
+            [],
+        )
+        .unwrap();
+    let disc_base = config
+        .schedule(LaneId::Mine)
+        .discovery_retry_seconds
+        .unwrap_or(base);
+    let disc_cap = config
+        .schedule(LaneId::Mine)
+        .discovery_backoff_max_seconds
+        .unwrap_or(cfg_cap);
+    store
+        .fail_read(&disc_key, disc_base, disc_cap, jitter, None)
+        .unwrap();
+    store.reschedule_all_reads(&config).unwrap();
+    let (disc_next, disc_failed_at): (i64, i64) = store
+        .db
+        .query_row(
+            "SELECT local_next_at, last_failure_at FROM read_state WHERE owner='mine' AND purpose='discovery'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        disc_next <= disc_failed_at + (disc_cap + jitter + 1) as i64,
+        "discovery read must never inherit extended bound-read cap: delta={}",
+        disc_next - disc_failed_at
+    );
+}

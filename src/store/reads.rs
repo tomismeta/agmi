@@ -196,6 +196,22 @@ pub(super) fn next_consecutive_404(
     )
 }
 
+/// Escalate backoff cap for persistently failing bound job/receipt polls
+/// (non-discovery) identically on both live failures and startup rescheduling.
+/// Never lowers configured caps and never alters `consecutive_404` / retirement.
+pub(super) fn effective_read_backoff_cap(purpose: &str, failures: u32, configured_cap: u64) -> u64 {
+    if !matches!(purpose, "job" | "receipt") {
+        return configured_cap;
+    }
+    if failures >= 64 {
+        configured_cap.max(14_400)
+    } else if failures >= 16 {
+        configured_cap.max(3_600)
+    } else {
+        configured_cap
+    }
+}
+
 impl Store {
     pub(crate) fn operation_read_key(op: &Operation) -> Option<ReadKey> {
         let phase = if op.txid.is_some() {
@@ -691,8 +707,9 @@ impl Store {
             return self.read_backoff(key);
         }
         let failures = self.read_backoff(key)?.failures.saturating_add(1);
-        let local = not_before(read_delay(failures, base, cap, jitter));
         let (owner, purpose, resource, _) = self.read_parts(key)?;
+        let effective_cap = effective_read_backoff_cap(purpose, failures, cap);
+        let local = not_before(read_delay(failures, base, effective_cap, jitter));
         if minimum.is_some() {
             bail!(
                 "ingest request-bound restriction evidence before recording a local read failure"
@@ -783,8 +800,11 @@ impl Store {
                     schedule.jitter_seconds,
                 )
             };
+            let effective_cap = effective_read_backoff_cap(&purpose, failures, cap);
             let deadline = failed_at
-                .saturating_add(read_delay(failures, base, cap, jitter).min(i64::MAX as u64) as i64)
+                .saturating_add(
+                    read_delay(failures, base, effective_cap, jitter).min(i64::MAX as u64) as i64,
+                )
                 .saturating_add(1);
             tx.execute(
                 "UPDATE read_state SET local_next_at=?4

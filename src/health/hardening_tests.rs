@@ -1226,7 +1226,8 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         .unwrap();
     }
     let outage_status = store.status(&cfg).unwrap();
-    let health_outage = evaluate_managed(&cfg, Options::default(), &outage_status, eval_at);
+    let outage_eval_at = crate::store::now().max(eval_at);
+    let health_outage = evaluate_managed(&cfg, Options::default(), &outage_status, outage_eval_at);
     assert!(assessment::managed_controller_ready(&health_outage));
     assert_eq!(
         health_outage["components"]["api"]["lanes"]["mine"]["state"],
@@ -1277,7 +1278,8 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         cap_status["participation"]["lanes"]["mine"]["structural_blocker"],
         "lane_unresolved_capacity"
     );
-    let health_cap = evaluate_managed(&finite_cfg, Options::default(), &cap_status, eval_at);
+    let cap_eval_at = crate::store::now().max(eval_at);
+    let health_cap = evaluate_managed(&finite_cfg, Options::default(), &cap_status, cap_eval_at);
     assert!(assessment::managed_controller_ready(&health_cap));
     assert_eq!(
         classify_managed_wait(&health_cap),

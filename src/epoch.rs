@@ -369,6 +369,18 @@ fn render(
     let mut al_select_tie_count = 0u64;
     let mut al_invalid_slot_count = 0u64;
     let mut al_lint_tags = std::collections::BTreeSet::<String>::new();
+    let mut discarded_attempts = 0u64;
+    let mut discarded_with_usage = 0u64;
+    let mut discarded_without_usage = 0u64;
+    let mut discarded_reported_calls = 0u64;
+    let mut discarded_executed_calls = 0u64;
+    let mut discarded_all_reported_complete = true;
+    let mut discarded_input_tokens: Option<u64> = None;
+    let mut discarded_output_tokens: Option<u64> = None;
+    let mut discarded_cache_read_tokens: Option<u64> = None;
+    let mut discarded_cache_write_tokens: Option<u64> = None;
+    let mut discarded_reasoning_tokens: Option<u64> = None;
+    let mut discarded_by_supersession = BTreeMap::<String, u64>::new();
     if let Some(rows) = page["rows"].as_array_mut() {
         for row in rows {
             let tx = row["_tx"].as_str().map(str::to_owned);
@@ -388,6 +400,66 @@ fn render(
                 if let Some(tags) = qt["lint_tags"].as_array() {
                     for tag in tags.iter().filter_map(Value::as_str) {
                         al_lint_tags.insert(tag.to_owned());
+                    }
+                }
+            }
+            let is_discarded_model_work = matches!(row["kind"].as_str(), Some("answer" | "judge"))
+                && matches!(
+                    row["local_effect"].as_str(),
+                    Some(
+                        "discarded"
+                            | "stale"
+                            | "abandoned_model"
+                            | "superseded_model_unknown"
+                            | "locally_rejected"
+                            | "abstained"
+                    )
+                )
+                && row["payload_reused"].as_bool() != Some(true);
+            if is_discarded_model_work {
+                discarded_attempts = discarded_attempts.saturating_add(1);
+                if let Some(sub) = row["supersession_reason"].as_str() {
+                    *discarded_by_supersession.entry(sub.to_owned()).or_insert(0) += 1;
+                }
+                let usage = row["answerloop"]
+                    .get("usage")
+                    .filter(|v| v.is_object())
+                    .or_else(|| row.get("usage").filter(|v| v.is_object()));
+                if let Some(u) = usage {
+                    discarded_with_usage = discarded_with_usage.saturating_add(1);
+                    let rep = u["reported_calls"].as_u64().unwrap_or(1);
+                    let exec = u["executed_calls"].as_u64().unwrap_or(rep);
+                    discarded_reported_calls = discarded_reported_calls.saturating_add(rep);
+                    discarded_executed_calls = discarded_executed_calls.saturating_add(exec);
+                    if rep < exec {
+                        discarded_all_reported_complete = false;
+                    }
+                    let acc = |dst: &mut Option<u64>, val: Option<u64>| {
+                        if let Some(v) = val {
+                            *dst = Some(dst.unwrap_or(0).saturating_add(v));
+                        }
+                    };
+                    acc(&mut discarded_input_tokens, u["input_tokens"].as_u64());
+                    acc(&mut discarded_output_tokens, u["output_tokens"].as_u64());
+                    acc(
+                        &mut discarded_cache_read_tokens,
+                        u["cache_read_tokens"].as_u64(),
+                    );
+                    acc(
+                        &mut discarded_cache_write_tokens,
+                        u["cache_write_tokens"].as_u64(),
+                    );
+                    acc(
+                        &mut discarded_reasoning_tokens,
+                        u["reasoning_tokens"].as_u64(),
+                    );
+                } else {
+                    let zero_al_slots = row["answerloop"]
+                        .get("slots_executed")
+                        .and_then(Value::as_u64)
+                        == Some(0);
+                    if !zero_al_slots {
+                        discarded_without_usage = discarded_without_usage.saturating_add(1);
                     }
                 }
             }
@@ -486,6 +558,44 @@ fn render(
             "invalid_slot_count": al_invalid_slot_count,
             "lint_tags": al_lint_tags.into_iter().collect::<Vec<_>>(),
         });
+    }
+    if discarded_attempts > 0 {
+        let coverage = if discarded_with_usage == 0 {
+            "unavailable"
+        } else if discarded_without_usage == 0 && discarded_all_reported_complete {
+            "complete"
+        } else {
+            "partial"
+        };
+        let mut du = serde_json::Map::new();
+        du.insert("scope".into(), json!("selected_local_operation_page"));
+        du.insert("discarded_attempts".into(), json!(discarded_attempts));
+        du.insert("attempts_with_usage".into(), json!(discarded_with_usage));
+        du.insert(
+            "attempts_without_usage".into(),
+            json!(discarded_without_usage),
+        );
+        du.insert("reported_calls".into(), json!(discarded_reported_calls));
+        du.insert("executed_calls".into(), json!(discarded_executed_calls));
+        du.insert("coverage".into(), json!(coverage));
+        for (key, val) in [
+            ("input_tokens", discarded_input_tokens),
+            ("output_tokens", discarded_output_tokens),
+            ("cache_read_tokens", discarded_cache_read_tokens),
+            ("cache_write_tokens", discarded_cache_write_tokens),
+            ("reasoning_tokens", discarded_reasoning_tokens),
+        ] {
+            if let Some(n) = val {
+                du.insert(key.into(), json!(n));
+            }
+        }
+        if !discarded_by_supersession.is_empty() {
+            du.insert(
+                "by_supersession_reason".into(),
+                json!(discarded_by_supersession),
+            );
+        }
+        output["summary"]["discarded_usage"] = Value::Object(du);
     }
     if query.private
         && let Some(cache) = cache

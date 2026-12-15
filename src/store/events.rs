@@ -195,11 +195,11 @@ impl Store {
         };
         let (ev_cols, ev_join) = if has_evidence {
             (
-                "oe.evidence,oe.observed_at",
+                "oe.evidence,oe.observed_at,json_extract(CASE WHEN json_valid(oe.policy) THEN oe.policy ELSE '{}' END,'$.supersession_reason')",
                 "LEFT JOIN operation_evidence oe ON oe.operation_id=e.operation_id",
             )
         } else {
-            ("NULL,NULL", "")
+            ("NULL,NULL,NULL", "")
         };
         let (op_cols, op_join) = if has_operations {
             (
@@ -239,10 +239,18 @@ impl Store {
                 let payload_reused: Option<bool> = r.get(5)?;
                 let evidence_raw: Option<String> = r.get(6)?;
                 let evidence_observed_at: Option<i64> = r.get(7)?;
-                let op_state: Option<String> = r.get(8)?;
-                let has_job_id = r.get::<_, Option<bool>>(9)?.unwrap_or(false);
-                let manual_grant = r.get::<_, Option<bool>>(10)?.unwrap_or(false);
-                let is_latest_evidence_event = r.get::<_, Option<bool>>(11)?.unwrap_or(false);
+                let raw_supersession_reason: Option<String> = r.get(8)?;
+                let op_state: Option<String> = r.get(9)?;
+                let has_job_id = r.get::<_, Option<bool>>(10)?.unwrap_or(false);
+                let manual_grant = r.get::<_, Option<bool>>(11)?.unwrap_or(false);
+                let is_latest_evidence_event = r.get::<_, Option<bool>>(12)?.unwrap_or(false);
+                let supersession_reason = (code == "request_no_longer_current")
+                    .then(|| {
+                        raw_supersession_reason
+                            .as_deref()
+                            .and_then(safe_supersession_reason)
+                    })
+                    .flatten();
                 let evidence_attributable = is_latest_evidence_event
                     && evidence_observed_at.is_some_and(|obs| {
                         obs <= at && at.saturating_sub(obs) <= EVIDENCE_ATTRIBUTION_LAG_SECONDS
@@ -289,6 +297,9 @@ impl Store {
                 }
                 if let Some(retry_reason) = diag.retry_reason {
                     obj["retry_reason"] = json!(retry_reason);
+                }
+                if let Some(sub_reason) = supersession_reason {
+                    obj["supersession_reason"] = json!(sub_reason);
                 }
                 Ok(obj)
             })?
@@ -362,7 +373,11 @@ fn event_stage(code: &str, has_job_id: bool) -> Option<&'static str> {
         | "submission_queued"
         | "submission_preflight_rejected"
         | "unbound_job_expiry"
-        | "unknown" => Some("dispatch"),
+        | "unknown"
+        | "prepared_awaiting_dispatch_slot"
+        | "prepared_awaiting_identity_permit"
+        | "prepared_awaiting_admission"
+        | "prepared_awaiting_effect_restriction" => Some("dispatch"),
         "bound_job_poll_outcome_unknown"
         | "job_pending"
         | "job_binding_mismatch"
@@ -380,6 +395,9 @@ fn event_stage(code: &str, has_job_id: bool) -> Option<&'static str> {
         | "generating"
         | "generated"
         | "loop_active"
+        | "prepared_awaiting_preflight_read"
+        | "prepared_awaiting_preflight_backoff"
+        | "prepared_awaiting_operation_backoff"
         | "model_result_captured"
         | "model_launch_unknown"
         | "model_unknown"
@@ -666,6 +684,21 @@ fn project_event_diagnostic(ctx: &EventContext<'_>) -> EventDiagnostic {
                 Some("eligible_linked_retry"),
                 Some("uncertain_answer_retry_policy"),
             )
+        }
+        "prepared_awaiting_preflight_read" => {
+            (None, Some("waiting"), Some("preflight_read_pending"))
+        }
+        "prepared_awaiting_preflight_backoff" => {
+            (None, Some("waiting"), Some("preflight_discovery_backoff"))
+        }
+        "prepared_awaiting_operation_backoff" => (None, Some("waiting"), Some("operation_backoff")),
+        "prepared_awaiting_dispatch_slot" => (None, Some("waiting"), Some("dispatch_slot_busy")),
+        "prepared_awaiting_identity_permit" => {
+            (None, Some("waiting"), Some("identity_permit_pending"))
+        }
+        "prepared_awaiting_admission" => (None, Some("waiting"), Some("admission_closed")),
+        "prepared_awaiting_effect_restriction" => {
+            (None, Some("waiting"), Some("effect_restriction_active"))
         }
         "unsent_admission_closed" => (
             Some("cancelled"),
@@ -1017,5 +1050,138 @@ mod tests {
             .expect("op 10 row");
         assert!(op10_future.get("http_status").is_none());
         assert!(op10_future.get("failure_class").is_none());
+    }
+
+    #[test]
+    fn wave2_wait_transitions_dedup_no_work_revision_bump_and_supersession_allowlist() {
+        let (_temp, mut store) = event_fixture();
+        store
+            .db
+            .execute("UPDATE control SET paused=0 WHERE singleton=1", [])
+            .unwrap();
+        let control = store.control().unwrap();
+        let op = store
+            .seed_operation_for_test(
+                LaneId::Answer,
+                "9:fp-wait",
+                "prepared",
+                &json!({"solver":{"kind":"answer","epoch":9}}),
+                control,
+                "rev",
+            )
+            .unwrap();
+        let rev_before = store.work_revision().unwrap();
+        let wait_codes = [
+            (
+                "prepared_awaiting_preflight_read",
+                "preparation",
+                "preflight_read_pending",
+            ),
+            (
+                "prepared_awaiting_preflight_backoff",
+                "preparation",
+                "preflight_discovery_backoff",
+            ),
+            (
+                "prepared_awaiting_operation_backoff",
+                "preparation",
+                "operation_backoff",
+            ),
+            (
+                "prepared_awaiting_dispatch_slot",
+                "dispatch",
+                "dispatch_slot_busy",
+            ),
+            (
+                "prepared_awaiting_identity_permit",
+                "dispatch",
+                "identity_permit_pending",
+            ),
+            (
+                "prepared_awaiting_admission",
+                "dispatch",
+                "admission_closed",
+            ),
+            (
+                "prepared_awaiting_effect_restriction",
+                "dispatch",
+                "effect_restriction_active",
+            ),
+        ];
+        for (code, _, _) in wait_codes {
+            assert!(
+                store
+                    .record_operation_wait_transition(op.id, LaneId::Answer, code)
+                    .unwrap(),
+                "first transition to {code} must record"
+            );
+            assert!(
+                !store
+                    .record_operation_wait_transition(op.id, LaneId::Answer, code)
+                    .unwrap(),
+                "duplicate transition to {code} must deduplicate"
+            );
+        }
+        assert!(
+            store
+                .record_operation_wait_transition(op.id, LaneId::Answer, "bogus_code")
+                .is_err()
+        );
+        let rev_after = store.work_revision().unwrap();
+        assert_eq!(
+            rev_before, rev_after,
+            "prepared wait transitions must never bump work_revision"
+        );
+
+        // Retire with typed supersession reason and verify non-allowlisted raw policy strings never leak.
+        let binding = store.operation_binding(&op).unwrap();
+        store
+            .retire_unsent_with_detail(&binding, "request_no_longer_current", Some("epoch_changed"))
+            .unwrap();
+        let events = store.events(50).unwrap();
+        let list = events.as_array().unwrap();
+        for (code, expected_stage, expected_reason) in wait_codes {
+            let matches: Vec<&Value> = list
+                .iter()
+                .filter(|r| r["event"] == code && r["operation_id"] == op.id)
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected exactly 1 deduplicated row for {code}"
+            );
+            assert_eq!(matches[0]["stage"], expected_stage);
+            assert_eq!(matches[0]["retry_decision"], "waiting");
+            assert_eq!(matches[0]["retry_reason"], expected_reason);
+            assert!(matches[0].get("supersession_reason").is_none());
+        }
+        let retired = list
+            .iter()
+            .find(|r| r["event"] == "request_no_longer_current" && r["operation_id"] == op.id)
+            .expect("retired event");
+        assert_eq!(retired["retry_decision"], "policy_blocked");
+        assert_eq!(retired["retry_reason"], "request_superseded");
+        assert_eq!(retired["supersession_reason"], "epoch_changed");
+
+        // Injected non-allowlisted supersession_reason in damaged DB must be dropped cleanly.
+        store
+            .db
+            .execute(
+                "UPDATE operation_evidence SET policy=?1 WHERE operation_id=?2",
+                params![
+                    json!({"supersession_reason": "https://secret.invalid/?tok=leak"}).to_string(),
+                    op.id
+                ],
+            )
+            .unwrap();
+        let sanitized = store.events(50).unwrap();
+        assert!(!sanitized.to_string().contains("secret.invalid"));
+        let sanitized_retired = sanitized
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["event"] == "request_no_longer_current" && r["operation_id"] == op.id)
+            .unwrap();
+        assert!(sanitized_retired.get("supersession_reason").is_none());
     }
 }

@@ -104,6 +104,46 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
             let _ = writeln!(out, "Tokens (reported): {line}");
         }
     }
+    if let Some(du) = s
+        .discarded_usage
+        .as_ref()
+        .filter(|d| d.discarded_attempts.unwrap_or(0) > 0)
+    {
+        let attempts = du.discarded_attempts.unwrap_or(0);
+        let reasons: Vec<String> = du
+            .by_supersession_reason
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let reason_str = if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", reasons.join(", "))
+        };
+        let du_usage = EpochUsageView {
+            input_tokens: du.input_tokens,
+            output_tokens: du.output_tokens,
+            cache_read_tokens: du.cache_read_tokens,
+            cache_write_tokens: du.cache_write_tokens,
+            reasoning_tokens: du.reasoning_tokens,
+            reported_calls: du.reported_calls,
+            executed_calls: du.executed_calls,
+        };
+        let cov = du.coverage.as_deref().unwrap_or("unavailable");
+        if du.attempts_with_usage.unwrap_or(0) > 0
+            && let Some(line) = format_usage_fields(&du_usage)
+        {
+            let _ = writeln!(
+                out,
+                "Discarded unsent work (page): {attempts} attempt(s){reason_str} · reported usage: {line} (coverage={cov})"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Discarded unsent work (page): {attempts} attempt(s){reason_str} · reported usage unavailable"
+            );
+        }
+    }
     if let Some(complete) = view.refresh_ok {
         let _ = writeln!(
             out,
@@ -174,6 +214,9 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     }
                 };
                 let _ = write!(out, " · mode={mode_label}");
+            }
+            if let Some(sub_reason) = row.supersession_reason.as_deref() {
+                let _ = write!(out, " · reason={sub_reason}");
             }
             if let Some(retry_of) = row.retry_of {
                 let _ = write!(out, " · retry_of=#{retry_of}");
@@ -451,11 +494,21 @@ pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
             (None, None, Some(body)) => details.push(format!("body_failure={body}")),
             (None, None, None) => {}
         }
-        match (row.retry_decision.as_deref(), row.retry_reason.as_deref()) {
-            (Some(dec), Some(reason)) => details.push(format!("retry={dec} ({reason})")),
-            (Some(dec), None) => details.push(format!("retry={dec}")),
-            (None, Some(reason)) => details.push(format!("reason={reason}")),
-            (None, None) => {}
+        match (
+            row.retry_decision.as_deref(),
+            row.retry_reason.as_deref(),
+            row.supersession_reason.as_deref(),
+        ) {
+            (Some(dec), Some(reason), Some(sub)) => {
+                details.push(format!("retry={dec} ({reason}: {sub})"))
+            }
+            (Some(dec), Some(reason), None) => details.push(format!("retry={dec} ({reason})")),
+            (Some(dec), None, Some(sub)) => details.push(format!("retry={dec} ({sub})")),
+            (Some(dec), None, None) => details.push(format!("retry={dec}")),
+            (None, Some(reason), Some(sub)) => details.push(format!("reason={reason} ({sub})")),
+            (None, Some(reason), None) => details.push(format!("reason={reason}")),
+            (None, None, Some(sub)) => details.push(format!("supersession={sub}")),
+            (None, None, None) => {}
         }
         let suffix = if details.is_empty() {
             String::new()

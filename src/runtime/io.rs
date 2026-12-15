@@ -70,6 +70,10 @@ pub(in crate::runtime) struct Recovery {
     pub(in crate::runtime) reads: Vec<RecoveryRead>,
 }
 impl Recovery {
+    #[cfg(test)]
+    pub(in crate::runtime) fn first_sequence(&self) -> Option<u64> {
+        self.reads.first().map(|r| r.flight.sequence)
+    }
     pub(in crate::runtime) fn collect(&mut self, runtime: &mut HostContext) -> Result<()> {
         let mut index = 0;
         while index < self.reads.len() {

@@ -291,7 +291,8 @@ impl Store {
                 'words',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.words'),
                 'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history')
             ) ELSE NULL END,
-            e.model_attempt,o.updated_at,o.next_at
+            e.model_attempt,o.updated_at,o.next_at,
+            json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.supersession_reason')
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             WHERE (?1 IS NULL OR o.id<?1) AND (({strict_epoch}=?2 AND json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind')=o.kind)
               OR (?3=0 AND (lower(o.txid) IN (SELECT value FROM json_each(?4))
@@ -327,6 +328,14 @@ impl Store {
             let evidence: Option<String> = row.get(8)?;
             let updated_at: i64 = row.get(12)?;
             let next_at: i64 = row.get(13)?;
+            let raw_supersession_reason: Option<String> = row.get(14)?;
+            let supersession_reason = matches!(state.as_str(), "discarded" | "stale")
+                .then(|| {
+                    raw_supersession_reason
+                        .as_deref()
+                        .and_then(safe_supersession_reason)
+                })
+                .flatten();
             let mining = evidence
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(|e| {
@@ -345,6 +354,9 @@ impl Store {
                 "settlement":{"status":"unknown"},"jury":null,
                 "_tx":tx.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok()),
                 "_candidate":candidate.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok())});
+            if let Some(sub_reason) = supersession_reason {
+                value["supersession_reason"] = json!(sub_reason);
+            }
             let naturalness_report = if kind == "answer" {
                 analyze_answer_row_naturalness(row.get::<_, Option<String>>(10)?.as_deref())
             } else {

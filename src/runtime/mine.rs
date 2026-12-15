@@ -49,27 +49,35 @@ impl MineLane {
                 return Ok(());
             }
             let expected_prefix = format!("{}:", challenge.epoch);
-            let current = if op.strict_epoch == Some(challenge.epoch)
-                && op.key.starts_with(&expected_prefix)
+            let supersession_detail = if op.strict_epoch != Some(challenge.epoch)
+                || !op.key.starts_with(&expected_prefix)
             {
-                serde::Deserialize::deserialize(&op.request)
-                    .ok()
-                    .is_some_and(|input: Input| {
-                        challenge_matches(
+                Some("epoch_changed")
+            } else {
+                match <Input as serde::Deserialize>::deserialize(&op.request) {
+                    Ok(input)
+                        if challenge_matches(
                             &challenge,
                             &input.solver,
                             input.challenge_fingerprint.as_deref(),
                             false,
-                        )
-                    })
-            } else {
-                false
+                        ) =>
+                    {
+                        None
+                    }
+                    Ok(_) => Some("challenge_changed"),
+                    Err(_) => Some("request_invalid"),
+                }
             };
-            if current {
+            if supersession_detail.is_none() {
                 self.ready =
                     Some(services.emit_ready(crate::protocol::MineIntent, binding, observation)?);
             } else {
-                services.retire_unsent(&binding, "request_no_longer_current")?;
+                services.retire_unsent_with_detail(
+                    &binding,
+                    "request_no_longer_current",
+                    supersession_detail,
+                )?;
             }
         } else {
             self.observed = Some(ObservedChallenge {
@@ -80,26 +88,35 @@ impl MineLane {
         Ok(())
     }
     pub(super) fn plan(&mut self, services: &mut MineServices<'_>) -> Result<()> {
-        services.poll_reconciliation()?;
         if let Some(ready) = self.ready.as_ref()
             && !services.ready_current(ready)?
         {
             self.ready = None;
         }
         if let Some(op) = services.preparation()?
-            && self.read.is_none()
             && self.ready.is_none()
             && services.active()?
-            && op.next_at <= services.deadline_now()
-            && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
-            && let Some(flight) = services.begin_discovery()?
         {
-            services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
-            self.read = Some(ChallengeRead {
-                flight,
-                target: Some(op),
-            });
-            services.start_identity()?;
+            if op.next_at > services.deadline_now() {
+                services.record_wait_transition(op.id, "prepared_awaiting_operation_backoff");
+            } else if self.read.is_none()
+                && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
+            {
+                if let Some(flight) = services.begin_discovery()? {
+                    services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
+                    self.read = Some(ChallengeRead {
+                        flight,
+                        target: Some(op),
+                    });
+                    services.start_identity()?;
+                } else if services.discovery_backed_off()? {
+                    services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
+                } else {
+                    services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
+                }
+            } else {
+                services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
+            }
         }
         if self.read.is_none()
             && services.discovery_allowed()?
@@ -111,6 +128,9 @@ impl MineLane {
                 target: None,
             });
         }
+        // Plan foreground discovery & prepared preflight BEFORE background
+        // reconciliation so live work launches ahead of historical polling.
+        services.poll_reconciliation()?;
         if !services.active()? || !services.effect_allowed() || services.has_preparation()? {
             return Ok(());
         }
