@@ -970,12 +970,12 @@ print(json.dumps({'provider': 'openai-codex', 'model': payload['model'],
     assert len(f.writes) == 1
     assert len(f.rows(f'SELECT id FROM answerloop_slot WHERE operation_id={op_id}')) == 7
 
-    # Bare `agmi epoch` defaults to latest local work epoch (10); invalid `epoch --refresh` points to `epoch --help`.
+    # Bare `agmi epoch` defaults to latest local work epoch (10); invalid `epoch --recent 0` points to `epoch --help`.
     bare_epoch = f.invoke('epoch')
     assert bare_epoch['work_epoch'] == 10 and len(bare_epoch['rows']) == 1, bare_epoch
-    bad_refresh = f.invoke('epoch', '--refresh', succeeds=False)
-    assert bad_refresh.returncode == 2
-    bad_err = json.loads(bad_refresh.stderr)['error']
+    bad_recent = f.invoke('epoch', '--recent', '0', succeeds=False)
+    assert bad_recent.returncode == 2
+    bad_err = json.loads(bad_recent.stderr)['error']
     assert bad_err['next_actions'][0]['argv'][-2:] == ['epoch', '--help'], bad_err
 
     # Fresh simulation: slot 1 select returns retired `challenger_regression` -> role_relative_reason,

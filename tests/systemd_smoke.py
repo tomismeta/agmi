@@ -1486,7 +1486,8 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert authority() == initial_authority and control() == before_control
 
         legacy_cfg = releases / '.stage.42.1'
-        run([str(prior), '--config', str(legacy_cfg), 'config', 'init'])
+        legacy_cfg.write_bytes(b'# legacy regular file\n')
+        os.chmod(legacy_cfg, 0o600)
         legacy_bytes = legacy_cfg.read_bytes()
         refused = run([str(binary), '--json', 'update', '--release', prior_id], success=False)
         assert refused.returncode != 0

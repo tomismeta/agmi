@@ -2656,7 +2656,7 @@ fn cli_human_and_json_verify_reads_in_flight_logs_diagnostics_and_triage_retirem
         logs_text.contains("bound_job_poll_outcome_unknown (bound job poll uncertain)")
             && logs_text.contains("retry_of=#1 (reused)")
             && logs_text.contains("stage=bound_poll")
-            && logs_text.contains("HTTP 503 (invalid_json)")
+            && logs_text.contains("HTTP 503 (http_5xx; body: invalid_json)")
             && logs_text.contains("retry=fenced_unknown (duplicate_risk_fenced)"),
         "{logs_text}"
     );
