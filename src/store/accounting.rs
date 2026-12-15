@@ -80,10 +80,13 @@ fn accumulate(
     }
     result.writing |= row.dispatching;
     result.own_writing |= own && row.dispatching;
-    result.grace_until = result.grace_until.max(
-        row.since
-            .saturating_add(i64::try_from(policy.uncertainty_grace_seconds).unwrap_or(i64::MAX)),
-    );
+    let row_grace = row
+        .since
+        .saturating_add(i64::try_from(policy.uncertainty_grace_seconds).unwrap_or(i64::MAX));
+    result.grace_until = result.grace_until.max(row_grace);
+    if !row.dispatching {
+        result.non_writing_grace_until = result.non_writing_grace_until.max(row_grace);
+    }
 }
 
 pub(super) fn apply_floor(

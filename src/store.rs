@@ -438,6 +438,7 @@ struct UncertaintyAccounting {
     own_writing: bool,
     retry_not_before: i64,
     grace_until: i64,
+    non_writing_grace_until: i64,
     retry_grace_until: i64,
     restriction_scope: Option<String>,
     retry_origin_floor: i64,

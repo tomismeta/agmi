@@ -1416,6 +1416,7 @@ impl Store {
                 if independent.own_writing {
                     independent.own_total = independent.own_total.saturating_sub(1);
                 }
+                independent.grace_until = independent.non_writing_grace_until;
             }
             let structural = self.uncertainty_blocker_ignoring_occupancy_with_at(
                 config,

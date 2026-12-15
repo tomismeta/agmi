@@ -1284,4 +1284,32 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         WaitClass::None,
         "cross-lane judge dispatch must never conceal exhausted independent Mine capacity: {health_cap}"
     );
+    // W1-02 R2 check: under finite capacity with spare slot + an OLD expired-grace op, the live
+    // judge dispatch's own fresh grace_until must NOT fabricate a false independent grace blocker.
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE operations SET created_at=?1, updated_at=?1 WHERE id=2099",
+            [eval_at - 3600],
+        )
+        .unwrap();
+    }
+    let mut spare_cap_cfg = finite_cfg.clone();
+    spare_cap_cfg
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Bounded(4);
+    spare_cap_cfg
+        .capabilities
+        .mine
+        .participation
+        .uncertainty_grace_seconds = 60;
+    store.runtime_state(&spare_cap_cfg, false).unwrap();
+    let spare_status = store.status(&spare_cap_cfg).unwrap();
+    assert!(
+        spare_status["participation"]["lanes"]["mine"]["structural_blocker"].is_null(),
+        "live write's own fresh grace must not produce a false independent grace blocker: {}",
+        spare_status["participation"]["lanes"]["mine"]
+    );
 }
