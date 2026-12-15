@@ -1,6 +1,7 @@
 use super::common::{
-    fmt_opt_bool, fmt_opt_u64, format_linked_retries, format_naturalness_flags,
-    format_quality_telemetry, format_timing_diagnostics, op_hash, opt_u64, short_chars,
+    fmt_opt_bool, fmt_opt_u64, format_answerloop_observability, format_linked_retries,
+    format_naturalness_flags, format_quality_telemetry, format_timeout_attribution,
+    format_timing_diagnostics, op_hash, opt_u64, short_chars,
 };
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
@@ -49,7 +50,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         ui.dim("(local journal page for selected epoch)")
     );
     let s = &view.summary;
-    let _ = writeln!(
+    let _ = write!(
         out,
         "Answers: graded={} passed={} failed={} expired={} pending_as_of_close={} unknown={}",
         fmt_opt_u64(s.graded),
@@ -59,12 +60,29 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         fmt_opt_u64(s.pending_as_of_close),
         fmt_opt_u64(s.unknown_answer_outcomes)
     );
+    if s.unsent_answer_rows.is_some_and(|n| n > 0) {
+        let _ = write!(
+            out,
+            " (submitted={}, unsent={}, submitted_unknown={})",
+            fmt_opt_u64(s.submitted_answer_rows),
+            fmt_opt_u64(s.unsent_answer_rows),
+            fmt_opt_u64(s.submitted_unknown_answer_outcomes),
+        );
+    }
+    let _ = writeln!(out);
     if let Some(qt) = s
         .quality_telemetry
         .as_ref()
         .and_then(format_quality_telemetry)
     {
         let _ = writeln!(out, "Quality telemetry (local): {qt}");
+    }
+    if !s.observability_highlights.is_empty() {
+        let _ = writeln!(
+            out,
+            "Observability (local, non-gating): {}",
+            s.observability_highlights.join(", ")
+        );
     }
     let reward = &view.account_close_reward;
     let _ = write!(
@@ -80,28 +98,63 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     }
     let _ = writeln!(out);
 
-    let mut page_rep = 0u64;
-    let mut totals = EpochUsageView::default();
-    for row in &view.rows {
-        let Some(u) = row
-            .answerloop
-            .as_ref()
-            .and_then(|al| al.usage.as_ref())
-            .or(row.usage.as_ref())
-        else {
-            continue;
-        };
-        page_rep = page_rep.saturating_add(u.reported_calls.unwrap_or(1));
-        accumulate_opt(&mut totals.input_tokens, u.input_tokens);
-        accumulate_opt(&mut totals.output_tokens, u.output_tokens);
-        accumulate_opt(&mut totals.cache_read_tokens, u.cache_read_tokens);
-        accumulate_opt(&mut totals.cache_write_tokens, u.cache_write_tokens);
-        accumulate_opt(&mut totals.reasoning_tokens, u.reasoning_tokens);
-    }
-    if page_rep > 0 {
-        totals.reported_calls = Some(page_rep);
-        if let Some(line) = format_usage_fields(&totals) {
-            let _ = writeln!(out, "Tokens (reported): {line}");
+    if let Some(us) = &s.usage_summary {
+        let exec = us.executed_calls.unwrap_or(0);
+        let rep = us.reported_calls.unwrap_or(0);
+        let cov = us.coverage.as_deref().unwrap_or("unavailable");
+        if rep > 0 {
+            let totals = EpochUsageView {
+                input_tokens: us.input_tokens,
+                output_tokens: us.output_tokens,
+                cache_read_tokens: us.cache_read_tokens,
+                cache_write_tokens: us.cache_write_tokens,
+                reasoning_tokens: us.reasoning_tokens,
+                reported_calls: us.reported_calls,
+                executed_calls: us.executed_calls,
+            };
+            if let Some(line) = format_usage_fields(&totals) {
+                if cov == "complete" {
+                    let _ = writeln!(out, "Tokens (reported): {line}");
+                } else {
+                    let missing = us
+                        .missing_usage_calls
+                        .unwrap_or_else(|| exec.saturating_sub(rep));
+                    let _ = writeln!(
+                        out,
+                        "Tokens (reported): {line} (coverage={cov}; missing_usage_calls={missing})"
+                    );
+                }
+            }
+        } else if exec > 0 {
+            let _ = writeln!(
+                out,
+                "Tokens (reported): unavailable (0/{exec} executed calls reported)"
+            );
+        }
+    } else {
+        let mut page_rep = 0u64;
+        let mut totals = EpochUsageView::default();
+        for row in &view.rows {
+            let Some(u) = row
+                .answerloop
+                .as_ref()
+                .and_then(|al| al.usage.as_ref())
+                .or(row.usage.as_ref())
+            else {
+                continue;
+            };
+            page_rep = page_rep.saturating_add(u.reported_calls.unwrap_or(1));
+            accumulate_opt(&mut totals.input_tokens, u.input_tokens);
+            accumulate_opt(&mut totals.output_tokens, u.output_tokens);
+            accumulate_opt(&mut totals.cache_read_tokens, u.cache_read_tokens);
+            accumulate_opt(&mut totals.cache_write_tokens, u.cache_write_tokens);
+            accumulate_opt(&mut totals.reasoning_tokens, u.reasoning_tokens);
+        }
+        if page_rep > 0 {
+            totals.reported_calls = Some(page_rep);
+            if let Some(line) = format_usage_fields(&totals) {
+                let _ = writeln!(out, "Tokens (reported): {line}");
+            }
         }
     }
     if let Some(du) = s
@@ -249,6 +302,13 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     });
                 let _ = writeln!(out, "    wait: {reason}{until}");
             }
+            if let Some(timeout_line) = row
+                .timeout_attribution
+                .as_ref()
+                .and_then(format_timeout_attribution)
+            {
+                let _ = writeln!(out, "    timeout: {timeout_line}");
+            }
             if let Some(al) = &row.answerloop {
                 let stage_count = |k: &str| al.stages.get(k).copied().unwrap_or(0);
                 let stop = al
@@ -356,8 +416,28 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                             let d = sl.duration_seconds.map_or_else(String::new, |s| {
                                 format!(" {}", Ui::format_duration(s))
                             });
+                            let mut meta = Vec::new();
+                            if let Some(ta) = sl
+                                .timeout_attribution
+                                .as_ref()
+                                .and_then(format_timeout_attribution)
+                            {
+                                meta.push(format!("timeout={ta}"));
+                            }
+                            if let Some(chars) = sl.rationale_chars {
+                                if let Some(limit) = sl.rationale_limit {
+                                    meta.push(format!("rationale={chars}/{limit} chars"));
+                                } else {
+                                    meta.push(format!("rationale={chars} chars"));
+                                }
+                            }
+                            let meta_str = if meta.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", meta.join("; "))
+                            };
                             format!(
-                                "#{} {} {}{d}",
+                                "#{} {} {}{d}{meta_str}",
                                 sl.slot_index.unwrap_or(-1),
                                 sl.stage.as_deref().unwrap_or("?"),
                                 sl.outcome.as_deref().unwrap_or("?")
@@ -366,11 +446,30 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                         .collect();
                     let _ = writeln!(out, "    slots: {}", parts.join(" · "));
                 }
+                if let Some(obs_line) = al
+                    .observability
+                    .as_ref()
+                    .and_then(format_answerloop_observability)
+                {
+                    let _ = writeln!(out, "    observability: {obs_line}");
+                }
                 if let Some(u) = al.usage.as_ref().and_then(format_usage_fields) {
-                    let _ = writeln!(out, "    usage: {u}");
+                    if let Some(cov) = al.usage_coverage.as_deref().filter(|c| *c != "complete") {
+                        let _ = writeln!(out, "    usage: {u} (coverage={cov})");
+                    } else {
+                        let _ = writeln!(out, "    usage: {u}");
+                    }
+                } else if al.usage_coverage.as_deref() == Some("unavailable") {
+                    let _ = writeln!(
+                        out,
+                        "    usage: unavailable (0/{} executed calls reported)",
+                        al.slots_executed.unwrap_or(0)
+                    );
                 }
             } else if let Some(u) = row.usage.as_ref().and_then(format_usage_fields) {
                 let _ = writeln!(out, "    usage: {u}");
+            } else if row.usage_coverage.as_deref() == Some("unavailable") {
+                let _ = writeln!(out, "    usage: unavailable (0/1 executed calls reported)");
             }
         }
     }

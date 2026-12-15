@@ -114,6 +114,7 @@ fn not_started_deadline_completion(preflight_started_at: Option<i64>) -> NativeC
             reported: Default::default(),
             cancellation: Default::default(),
         },
+        diagnostics: Default::default(),
     }
 }
 

@@ -1205,3 +1205,392 @@ fn r1_8_linked_answer_retry_mode_distinguishes_disabled_budget_and_manual_grant(
     assert!(note_manual.contains("explicit manual authorization grant"));
     assert!(!note_manual.contains("policy-authorized"));
 }
+
+#[test]
+fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.capabilities.answer.mode = crate::config::Mode::Active;
+    let store = Store::open(&cfg).unwrap();
+    let identity = json!({
+        "chain": cfg.network.chain,
+        "address": cfg.network.address,
+        "base_url": cfg.network.base_url,
+    });
+    store
+        .db
+        .execute(
+            "UPDATE control SET identity=?1, paused=0, generation=1 WHERE singleton=1",
+            [identity.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+    let at = crate::store::now();
+
+    // 1. Dispatched AnswerLoop run (op 501) with partial usage, slow pitch slot (95s),
+    //    Select rationale_too_long (2501/2500), and Sharpen wall_headroom timeout.
+    let tx1 = "1".repeat(64);
+    seed(
+        &store,
+        501,
+        "answer:50:1",
+        json!(50),
+        "answer",
+        Some(&tx1),
+        Some("Answer text for epoch 50."),
+    );
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='confirmed', updated_at=?1 WHERE id=501",
+            [at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES(501,'db1','answer:50:1',50,'rev','pdig','rdig','{\"max_calls_per_run\":3}',?1,'completed_winner','plan_completed',?2,?3)",
+            params![at + 60, at - 120, at - 5],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES
+             (5011,501,0,'pitch',0,'{\"harness\":\"omp\",\"model\":\"deepseek\"}',
+              '{\"provider\":\"opencode\",\"model\":\"deepseek\",\"usage\":{\"input_tokens\":500,\"output_tokens\":7200}}',
+              'inv-0',?1,?2,'completed','captured','candidate_valid','captured',?1,?2),
+             (5012,501,1,'select',1,'{\"harness\":\"omp\",\"model\":\"deepseek\"}',
+              '{\"select_rationale_chars\":2501,\"select_rationale_limit\":2500}',
+              'inv-1',?2,?3,'completed','invalid','candidate_invalid','rationale_too_long',?2,?3),
+             (5013,501,2,'sharpen',1,'{\"harness\":\"omp\",\"model\":\"deepseek\"}',
+              '{\"timeout_attribution\":{\"controlling_limit\":\"wall_headroom\",\"adapter\":\"omp\",\"stage\":\"sharpen\"}}',
+              'inv-2',?3,?4,'unknown','unknown',NULL,'timeout',?3,?4)",
+            params![at - 120, at - 25, at - 15, at - 5],
+        )
+        .unwrap();
+
+    // 2. Unsent single-shot Answer op (502) timed out via slot_timeout on hermes/answer with no usage.
+    seed(&store, 502, "answer:50:2", json!(50), "answer", None, None);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='discarded', updated_at=?1 WHERE id=502",
+            [at - 1],
+        )
+        .unwrap();
+    let ma_json = json!({
+        "completion": {"execution": "completed", "outcome": "invalid", "reported": {}}
+    })
+    .to_string();
+    let pol_json = json!({
+        "supersession_reason": "epoch_changed",
+        "timeout_attribution": {
+            "controlling_limit": "slot_timeout",
+            "adapter": "hermes",
+            "stage": "answer"
+        }
+    })
+    .to_string();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id,model_attempt,policy) VALUES(502,?1,?2)",
+            params![ma_json, pol_json],
+        )
+        .unwrap();
+
+    // 3. Complete-coverage AnswerLoop op (503) in epoch 51 with output_tokens >= 6000 -> high_output_tokens fires!
+    let tx3 = "3".repeat(64);
+    seed(
+        &store,
+        503,
+        "answer:51:1",
+        json!(51),
+        "answer",
+        Some(&tx3),
+        Some("Answer text for epoch 51."),
+    );
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='confirmed', updated_at=?1 WHERE id=503",
+            [at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES(503,'db1','answer:51:1',51,'rev','pdig','rdig','{\"max_calls_per_run\":2}',?1,'completed_winner','plan_completed',?2,?3)",
+            params![at + 60, at - 30, at - 5],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES
+             (5031,503,0,'pitch',0,'{\"harness\":\"omp\",\"model\":\"deepseek\"}',
+              '{\"usage\":{\"input_tokens\":400,\"output_tokens\":3500}}',
+              'inv-a',?1,?2,'completed','captured','candidate_valid','captured',?1,?2),
+             (5032,503,1,'sharpen',1,'{\"harness\":\"omp\",\"model\":\"deepseek\"}',
+              '{\"usage\":{\"input_tokens\":400,\"output_tokens\":3500}}',
+              'inv-b',?2,?3,'completed','captured','candidate_valid','captured',?2,?3)",
+            params![at - 30, at - 15, at - 5],
+        )
+        .unwrap();
+
+    // Inspect epoch 50 through full epoch::view pipeline.
+    let ep50 = crate::epoch::view(
+        &cfg,
+        crate::epoch::EpochQuery {
+            work_epoch: Some(50),
+            ..crate::epoch::EpochQuery::default()
+        },
+    )
+    .unwrap();
+    let s50 = &ep50["summary"];
+    assert_eq!(s50["answer_rows"], 2);
+    assert_eq!(s50["submitted_answer_rows"], 1);
+    assert_eq!(s50["unsent_answer_rows"], 1);
+    assert_eq!(s50["unknown_answer_outcomes"], 2);
+    assert_eq!(s50["submitted_unknown_answer_outcomes"], 1);
+    let us50 = &s50["usage_summary"];
+    assert_eq!(us50["executed_calls"], 4); // 3 slots on 501 + 1 completed call on 502
+    assert_eq!(us50["reported_calls"], 1);
+    assert_eq!(us50["missing_usage_calls"], 3);
+    assert_eq!(us50["coverage"], "partial");
+    assert_eq!(us50["output_tokens"], 7200);
+
+    let rows50 = ep50["rows"].as_array().unwrap();
+    let row501 = rows50.iter().find(|r| r["operation_id"] == 501).unwrap();
+    let row502 = rows50.iter().find(|r| r["operation_id"] == 502).unwrap();
+
+    // Row 501 (AnswerLoop): rationale length on slot 1, timeout attribution on slot 2,
+    // partial usage coverage -> missing_usage_telemetry + slow_slot, high_output_tokens SUPPRESSED!
+    let al501 = &row501["answerloop"];
+    assert_eq!(al501["usage_coverage"], "partial");
+    assert_eq!(al501["slots"][1]["rationale_chars"], 2501);
+    assert_eq!(al501["slots"][1]["rationale_limit"], 2500);
+    assert_eq!(
+        al501["slots"][2]["timeout_attribution"],
+        json!({"controlling_limit": "wall_headroom", "adapter": "omp", "stage": "sharpen"})
+    );
+    let hl501: Vec<&str> = al501["observability"]["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(hl501.contains(&"missing_usage_telemetry"), "{hl501:?}");
+    assert!(hl501.contains(&"slow_slot"), "{hl501:?}");
+    assert!(
+        !hl501.contains(&"high_output_tokens"),
+        "high_output_tokens must be suppressed under partial usage coverage: {hl501:?}"
+    );
+
+    // Row 502 (single-shot): timeout attribution + usage_coverage=unavailable.
+    assert_eq!(
+        row502["timeout_attribution"],
+        json!({"controlling_limit": "slot_timeout", "adapter": "hermes", "stage": "answer"})
+    );
+    assert_eq!(row502["usage_coverage"], "unavailable");
+
+    // Epoch 51 (complete coverage): high_output_tokens DOES fire!
+    let ep51 = crate::epoch::view(
+        &cfg,
+        crate::epoch::EpochQuery {
+            work_epoch: Some(51),
+            ..crate::epoch::EpochQuery::default()
+        },
+    )
+    .unwrap();
+    let row503 = &ep51["rows"][0];
+    let hl503: Vec<&str> = row503["answerloop"]["observability"]["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(row503["answerloop"]["usage_coverage"], "complete");
+    assert!(hl503.contains(&"high_output_tokens"), "{hl503:?}");
+    assert!(!hl503.contains(&"missing_usage_telemetry"), "{hl503:?}");
+
+    // Health summary projects answerloop.observability read-only (never degrades health).
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES('answer',1,1,1,?1,?1,51,?1,1,'fp51','{}')",
+            [at],
+        )
+        .unwrap();
+    let status = store.status(&cfg).unwrap();
+    let al_strip = &status["work"]["answer"]["answerloop"];
+    assert_eq!(al_strip["operation_id"], 503);
+    assert_eq!(al_strip["observability"]["usage_coverage"], "complete");
+    assert!(
+        al_strip["observability"]["highlights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "high_output_tokens"),
+        "{al_strip}"
+    );
+    let summary = crate::health::summary_report(&status);
+    assert!(
+        summary["answerloop"]["observability"]["highlights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "high_output_tokens"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_intact() {
+    use crate::net::origins::{
+        OriginDeliverySnapshot, OriginEndpointClass, OriginFailure, OriginPlan, OriginRouter,
+        RetryAdmissionFence, WindowFailureReason, WindowOutcome,
+    };
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    let store = Store::open(&cfg).unwrap();
+    let identity = json!({
+        "chain": cfg.network.chain,
+        "address": cfg.network.address,
+        "base_url": cfg.network.base_url,
+    });
+    store
+        .db
+        .execute(
+            "UPDATE control SET identity=?1, paused=0, generation=1 WHERE singleton=1",
+            [identity.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+    store
+        .runtime_state_for_instance(&cfg, false, false, Some("inst-wave3"), None)
+        .unwrap();
+
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::validated(
+        reqwest::Url::parse("https://primary.example").unwrap(),
+        vec![reqwest::Url::parse("https://mirror-one.example").unwrap()],
+        None,
+        5,
+        15,
+        60,
+        true,
+    )
+    .unwrap();
+    let router = OriginRouter::new(plan, fence);
+    let at = crate::store::now();
+    let t0 = std::time::Instant::now();
+    let mut attempt = router.begin_at(t0, true);
+    assert_eq!(attempt.take_next_origin(), Some(0));
+    router.record_origin_failure_at(
+        at,
+        0,
+        OriginFailure::EdgeUnavailable,
+        OriginEndpointClass::Read,
+    );
+    router.record_window_outcome_at(
+        at,
+        0,
+        WindowOutcome::Failure(WindowFailureReason::EdgeUnavailable),
+        Some(500),
+    );
+    assert_eq!(attempt.take_next_origin(), Some(1));
+    router.record_window_outcome_at(at, 1, WindowOutcome::Success, Some(180));
+    router.record_success_at(
+        t0,
+        at,
+        &mut attempt,
+        1,
+        true,
+        Some(OriginFailure::EdgeUnavailable),
+    );
+
+    let delivery = router.delivery_snapshot();
+    let windows = router.delivery_windows_snapshot_at(t0, at);
+    store
+        .heartbeat_with_origin_delivery(Some(&delivery), Some(&windows))
+        .unwrap();
+
+    // Verify policy["origin_delivery"] remains 100% v0.5.0 round-trip clean (zero extra keys!).
+    let raw_policy: String = store
+        .db
+        .query_row(
+            "SELECT policy FROM runtime_policy WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let policy_val: Value = serde_json::from_str(&raw_policy).unwrap();
+    let legacy_delivery = &policy_val["origin_delivery"];
+    let parsed_legacy: OriginDeliverySnapshot =
+        serde_json::from_value(legacy_delivery.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&parsed_legacy).unwrap(),
+        *legacy_delivery,
+        "legacy origin_delivery must stay byte-for-byte v0.5.0 compatible"
+    );
+
+    // Verify status, reads, and health --summary project sibling origin_delivery_windows.
+    let status = store.status(&cfg).unwrap();
+    assert_eq!(
+        status["origin_delivery_windows"]["preference_explanation"],
+        "sticky_fallback_active"
+    );
+    assert_eq!(
+        status["origin_delivery_windows"]["window_15m"]["origins"][1]["successes"],
+        1
+    );
+    let reads = crate::health::reads_projection(&cfg).unwrap();
+    assert_eq!(
+        reads["origin_delivery_windows"]["preference_explanation"],
+        "sticky_fallback_active"
+    );
+    let summary = crate::health::summary_report(&status);
+    assert_eq!(
+        summary["origin_delivery_windows"]["preference_explanation"],
+        "sticky_fallback_active"
+    );
+
+    // Stopped controller drops origin_delivery_windows (same live-instance gate as origin_delivery).
+    store
+        .db
+        .execute(
+            "UPDATE runtime_state SET controller_stopped=1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    let stopped_status = store.status(&cfg).unwrap();
+    assert!(stopped_status.get("origin_delivery_windows").is_none());
+}

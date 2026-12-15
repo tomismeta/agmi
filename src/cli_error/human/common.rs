@@ -2,9 +2,10 @@ use super::{render_actions, render_wait, sanitized_step};
 use crate::cli_error::render_argv;
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
-    AnswerLoopStripView, ComponentView, CurrentEpochView, DiagnosticView, InterventionView,
-    LinkedRetryView, NaturalnessView, OriginDeliveryView, QualityTelemetryView, ReadinessView,
-    ReleaseAdvisoryView, RouteView,
+    AnswerLoopObservabilityView, AnswerLoopStripView, ComponentView, CurrentEpochView,
+    DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView, OriginDeliveryView,
+    OriginDeliveryWindowsView, OriginLatencyHistogramView, OriginWindowSummaryView,
+    QualityTelemetryView, ReadinessView, ReleaseAdvisoryView, RouteView, TimeoutAttributionView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
@@ -195,6 +196,59 @@ pub(super) fn format_timing_diagnostics(
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+pub(super) fn format_timeout_attribution(attr: &TimeoutAttributionView) -> Option<String> {
+    let limit = attr.controlling_limit.as_deref()?;
+    let via = match (attr.adapter.as_deref(), attr.stage.as_deref()) {
+        (Some(a), Some(s)) => format!(" via {a}/{s}"),
+        (Some(a), None) => format!(" via {a}"),
+        (None, Some(s)) => format!(" ({s})"),
+        (None, None) => String::new(),
+    };
+    Some(format!("{limit}{via}"))
+}
+
+pub(super) fn format_answerloop_observability(obs: &AnswerLoopObservabilityView) -> Option<String> {
+    if obs.highlights.is_empty() {
+        return None;
+    }
+    let mut details = Vec::new();
+    if obs.highlights.iter().any(|h| h == "slow_slot")
+        && let Some(ms) = obs.max_slot_duration_seconds
+    {
+        details.push(format!("max_slot={}", Ui::format_duration(ms)));
+    }
+    if obs.highlights.iter().any(|h| h == "high_output_tokens")
+        && let Some(out) = obs.output_tokens
+    {
+        details.push(format!("output_tokens={out}"));
+    }
+    if obs
+        .highlights
+        .iter()
+        .any(|h| h == "missing_usage_telemetry")
+        && let Some(cov) = obs.usage_coverage.as_deref()
+    {
+        match (obs.reported_calls, obs.executed_calls) {
+            (Some(rep), Some(exec)) => details.push(format!("usage_coverage={cov} ({rep}/{exec})")),
+            _ => details.push(format!("usage_coverage={cov}")),
+        }
+    }
+    if let Some(dur) = obs.duration_seconds
+        && details.is_empty()
+    {
+        details.push(format!("duration={}", Ui::format_duration(dur)));
+    }
+    if details.is_empty() {
+        Some(obs.highlights.join(", "))
+    } else {
+        Some(format!(
+            "{} ({})",
+            obs.highlights.join(", "),
+            details.join(", ")
+        ))
+    }
+}
+
 pub(super) fn format_linked_retries(retries: &[LinkedRetryView]) -> Option<String> {
     let items: Vec<String> = retries
         .iter()
@@ -292,6 +346,18 @@ pub(super) fn render_answerloop_strip(out: &mut String, al: &AnswerLoopStripView
         let _ = write!(out, " · prelaunch_fault={}", ui.err(fault));
     }
     let _ = writeln!(out);
+    if let Some(obs_line) = al
+        .observability
+        .as_ref()
+        .and_then(format_answerloop_observability)
+    {
+        let _ = writeln!(
+            out,
+            "  {} {obs_line} {}",
+            ui.bold("Observability:"),
+            ui.dim("(read-only; non-gating)")
+        );
+    }
 }
 
 fn origin_switch_reason_label(reason: &str) -> Option<&'static str> {
@@ -425,6 +491,94 @@ pub(super) fn render_origin_delivery(out: &mut String, delivery: &OriginDelivery
             let _ = writeln!(out, "         origins: {}", parts.join(" · "));
         }
     }
+}
+
+fn preference_explanation_label(explanation: Option<&str>) -> &'static str {
+    match explanation {
+        Some("primary_only_configured") => "primary only",
+        Some("primary_healthy") => "primary healthy",
+        Some("sticky_fallback_active") => "sticky fallback active",
+        Some("primary_reprobe_due") => "primary reprobe due",
+        Some("primary_probe_in_flight") => "primary probe in flight",
+        _ => "unknown",
+    }
+}
+
+fn format_latency_histogram(hist: &OriginLatencyHistogramView) -> Option<String> {
+    let buckets: Vec<String> = [
+        (hist.le_250, "<=250ms"),
+        (hist.le_1000, "<=1s"),
+        (hist.le_3000, "<=3s"),
+        (hist.le_10000, "<=10s"),
+        (hist.gt_10000, ">10s"),
+    ]
+    .into_iter()
+    .filter_map(|(count, label)| count.filter(|&c| c > 0).map(|c| format!("{label}:{c}")))
+    .collect();
+    (!buckets.is_empty()).then(|| buckets.join(" "))
+}
+
+fn format_origin_window_summary(window: &OriginWindowSummaryView) -> Option<String> {
+    let parts: Vec<String> = window
+        .origins
+        .iter()
+        .filter(|ep| ep.requests.unwrap_or(0) > 0)
+        .take(4)
+        .map(|ep| {
+            let idx = ep.index.unwrap_or(0);
+            let role = origin_role_label(ep.role.as_deref(), idx);
+            let req = ep.requests.unwrap_or(0);
+            let ok = ep.successes.unwrap_or(0);
+            let fail = ep.failures.unwrap_or(0);
+            let mut s = format!("#{idx} {role} {ok}/{req} ok");
+            if fail > 0 && !ep.failures_by_reason.is_empty() {
+                let reasons: Vec<String> = ep
+                    .failures_by_reason
+                    .iter()
+                    .filter(|(_, c)| **c > 0)
+                    .map(|(k, c)| format!("{k}={c}"))
+                    .collect();
+                if !reasons.is_empty() {
+                    let _ = write!(s, " [{}]", reasons.join(", "));
+                }
+            }
+            if let Some(lat) = ep
+                .latency_ms_histogram
+                .as_ref()
+                .and_then(format_latency_histogram)
+            {
+                let _ = write!(s, " ({lat})");
+            }
+            s
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+pub(super) fn render_origin_delivery_windows(
+    out: &mut String,
+    windows: &OriginDeliveryWindowsView,
+    ui: &Ui,
+) {
+    if !windows.has_activity() {
+        return;
+    }
+    let pref = preference_explanation_label(windows.preference_explanation.as_deref());
+    let mut segments = vec![pref.to_owned()];
+    if let Some(w15) = format_origin_window_summary(&windows.window_15m) {
+        segments.push(format!("15m: {w15}"));
+    } else {
+        segments.push("15m: idle".to_owned());
+    }
+    if let Some(w1h) = format_origin_window_summary(&windows.window_1h) {
+        segments.push(format!("1h: {w1h}"));
+    }
+    let _ = writeln!(
+        out,
+        "{} {}",
+        ui.bold("Network windows:"),
+        segments.join(" · ")
+    );
 }
 
 pub(super) fn render_release_notice(out: &mut String, notice: &ReleaseAdvisoryView, ui: &Ui) {

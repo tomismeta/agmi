@@ -801,7 +801,7 @@ fn markdown_json_fences_unwrap_strictly_and_prose_classifies_as_completed_invali
         validate_select_artifact(fenced_select).unwrap().choice,
         SelectChoice::A
     );
-    // Trimmed rationale boundaries (local Select allows 10..=1500 chars; 9 and 1501 fail).
+    // Trimmed rationale boundaries (local Select allows 10..=2500 chars; 9 and 2501 fail).
     let exact_10 = format!(
         "{{\"choice\":\"A\",\"reason_code\":\"stronger_mechanism\",\"grade_a\":3,\"grade_b\":2,\"preserves_rules_a\":true,\"preserves_rules_b\":true,\"rationale\":\"  {}  \"}}",
         "x".repeat(10)
@@ -810,8 +810,18 @@ fn markdown_json_fences_unwrap_strictly_and_prose_classifies_as_completed_invali
         "{{\"choice\":\"A\",\"reason_code\":\"stronger_mechanism\",\"grade_a\":3,\"grade_b\":2,\"preserves_rules_a\":true,\"preserves_rules_b\":true,\"rationale\":\"{}\"}}",
         "x".repeat(1500)
     );
+    let exact_1501 = format!(
+        "{{\"choice\":\"A\",\"reason_code\":\"stronger_mechanism\",\"grade_a\":3,\"grade_b\":2,\"preserves_rules_a\":true,\"preserves_rules_b\":true,\"rationale\":\"{}\"}}",
+        "x".repeat(1501)
+    );
+    let exact_2500 = format!(
+        "{{\"choice\":\"A\",\"reason_code\":\"stronger_mechanism\",\"grade_a\":3,\"grade_b\":2,\"preserves_rules_a\":true,\"preserves_rules_b\":true,\"rationale\":\"{}\"}}",
+        "x".repeat(2500)
+    );
     assert!(validate_select_artifact(&exact_10).is_ok());
     assert!(validate_select_artifact(&exact_1500).is_ok());
+    assert!(validate_select_artifact(&exact_1501).is_ok());
+    assert!(validate_select_artifact(&exact_2500).is_ok());
 
     for (raw, expected_detail) in [
         ("Candidate A is better.", SelectFailure::NonJsonProse),
@@ -844,7 +854,7 @@ fn markdown_json_fences_unwrap_strictly_and_prose_classifies_as_completed_invali
         (
             &format!(
                 "{{\"choice\":\"A\",\"reason_code\":\"stronger_mechanism\",\"grade_a\":3,\"grade_b\":2,\"preserves_rules_a\":true,\"preserves_rules_b\":true,\"rationale\":\"{}\"}}",
-                "x".repeat(1501)
+                "x".repeat(2501)
             ),
             SelectFailure::RationaleTooLong,
         ),
@@ -2388,4 +2398,134 @@ fn empty_history_exceeding_cap_fails_cleanly_as_not_started() {
     let huge_empty =
         select_history_start(&[], MAX_TASK_INPUT + 1, MAX_TASK_INPUT + 1, 1024).unwrap_err();
     assert_not_started_setup(huge_empty);
+}
+
+#[test]
+fn wave3_select_rationale_ceiling_unicode_exact_length_and_prompt_unchanged() {
+    let make_select = |rationale_json_inner: &str| {
+        format!(
+            "{{\"choice\":\"A\",\"reason_code\":\"stronger_mechanism\",\"grade_a\":3,\"grade_b\":2,\"preserves_rules_a\":true,\"preserves_rules_b\":true,\"rationale\":\"{rationale_json_inner}\"}}"
+        )
+    };
+    // Multi-byte Unicode boundary: 2500 chars accepted, 2501 rejected with exact char count.
+    assert!(validate_select_artifact(&make_select(&"é".repeat(2500))).is_ok());
+    let err_unicode = validate_select_artifact(&make_select(&"é".repeat(2501)))
+        .err()
+        .unwrap();
+    assert_eq!(
+        err_unicode.downcast_ref::<SelectFailure>().copied(),
+        Some(SelectFailure::RationaleTooLong)
+    );
+    assert_eq!(
+        err_unicode
+            .downcast_ref::<SelectRationaleLengthDetail>()
+            .copied(),
+        Some(SelectRationaleLengthDetail {
+            chars: 2501,
+            limit: 2500,
+        })
+    );
+
+    // Leading/trailing whitespace is trimmed before counting.
+    let padded_ok = format!("   {}   ", "x".repeat(2500));
+    assert!(validate_select_artifact(&make_select(&padded_ok)).is_ok());
+    let padded_over = format!("   {}   ", "x".repeat(2507));
+    let err_padded = validate_select_artifact(&make_select(&padded_over))
+        .err()
+        .unwrap();
+    assert_eq!(
+        err_padded
+            .downcast_ref::<SelectRationaleLengthDetail>()
+            .copied(),
+        Some(SelectRationaleLengthDetail {
+            chars: 2507,
+            limit: 2500,
+        })
+    );
+
+    // Escaped JSON newlines count as decoded scalar chars (1 char per \n).
+    let escaped_ok = format!("a{}a", "\\n".repeat(2498));
+    assert!(validate_select_artifact(&make_select(&escaped_ok)).is_ok());
+    let escaped_over = format!("a{}a", "\\n".repeat(2499));
+    let err_escaped = validate_select_artifact(&make_select(&escaped_over))
+        .err()
+        .unwrap();
+    assert_eq!(
+        err_escaped
+            .downcast_ref::<SelectRationaleLengthDetail>()
+            .copied(),
+        Some(SelectRationaleLengthDetail {
+            chars: 2501,
+            limit: 2500,
+        })
+    );
+
+    // Bundled Select prompt template remains untouched at 1500 target (preserving N-1 producer hash).
+    let bundled_select = include_str!("../../defaults/answerloop_select.md");
+    assert!(bundled_select.contains("1500") || !bundled_select.contains("2500"));
+}
+
+#[test]
+fn wave3_execution_deadline_reports_exact_controlling_timeout_limit() {
+    use contract::ControllingTimeoutLimit;
+    use launch::ExecutionDeadline;
+
+    let now_mono = tokio::time::Instant::now();
+    let now_unix = crate::store::now();
+
+    // 1. Slot timeout is tightest -> SlotTimeout.
+    let d_slot = ExecutionDeadline::from_run_deadlines(
+        Duration::from_secs(30),
+        now_unix + 300,
+        now_mono + Duration::from_secs(300),
+    )
+    .unwrap();
+    assert_eq!(
+        d_slot.controlling_limit,
+        ControllingTimeoutLimit::SlotTimeout
+    );
+
+    // 2. Wall headroom is tightest -> WallHeadroom.
+    let d_wall = ExecutionDeadline::from_run_deadlines(
+        Duration::from_secs(300),
+        now_unix + 20,
+        now_mono + Duration::from_secs(300),
+    )
+    .unwrap();
+    assert_eq!(
+        d_wall.controlling_limit,
+        ControllingTimeoutLimit::WallHeadroom
+    );
+
+    // 3. Monotonic headroom is tightest -> MonotonicHeadroom.
+    let d_mono = ExecutionDeadline::from_run_deadlines(
+        Duration::from_secs(300),
+        now_unix + 300,
+        now_mono + Duration::from_secs(15),
+    )
+    .unwrap();
+    assert_eq!(
+        d_mono.controlling_limit,
+        ControllingTimeoutLimit::MonotonicHeadroom
+    );
+
+    // 4. Already-expired wall deadline returns None from from_run_deadlines, and an explicit
+    //    ExecutionDeadline whose wall unix_seconds has passed reports WallHeadroom via expired_limit().
+    assert!(
+        ExecutionDeadline::from_run_deadlines(
+            Duration::from_secs(300),
+            now_unix - 5,
+            now_mono + Duration::from_secs(300),
+        )
+        .is_none()
+    );
+    let d_wall_expired = ExecutionDeadline {
+        at: now_mono + Duration::from_secs(300),
+        unix_seconds: now_unix - 5,
+        controlling_limit: ControllingTimeoutLimit::SlotTimeout,
+    };
+    assert_eq!(
+        d_wall_expired.expired_limit(),
+        ControllingTimeoutLimit::WallHeadroom
+    );
 }

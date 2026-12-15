@@ -511,6 +511,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_model_attempt(
         &mut self,
         binding: &OperationBinding,
@@ -518,7 +519,7 @@ impl Store {
         completion: &NativeAttemptCompletion,
         event: &str,
     ) -> Result<()> {
-        self.finish_model_attempt_with_detail(binding, op, completion, event, None)
+        self.finish_model_attempt_with_diagnostics(binding, op, completion, event, None, None)
     }
 
     pub(crate) fn finish_model_attempt_with_detail(
@@ -528,6 +529,25 @@ impl Store {
         completion: &NativeAttemptCompletion,
         event: &str,
         supersession_reason: Option<&str>,
+    ) -> Result<()> {
+        self.finish_model_attempt_with_diagnostics(
+            binding,
+            op,
+            completion,
+            event,
+            supersession_reason,
+            None,
+        )
+    }
+
+    pub(crate) fn finish_model_attempt_with_diagnostics(
+        &mut self,
+        binding: &OperationBinding,
+        op: &Operation,
+        completion: &NativeAttemptCompletion,
+        event: &str,
+        supersession_reason: Option<&str>,
+        timeout_attribution: Option<crate::solver::contract::TimeoutAttribution>,
     ) -> Result<()> {
         self.continuity()?;
         validate_completion(completion)?;
@@ -639,6 +659,7 @@ impl Store {
         // No current-control admission check: safely sourced results survive fences.
         let revision = Self::save_transition_in(&tx, op, event, &op.state, None)?;
         persist_supersession_reason_in(&tx, op.id, supersession_reason)?;
+        persist_timeout_attribution_in(&tx, op.id, timeout_attribution)?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
         Self::transition_committed(op, &op.state, revision);

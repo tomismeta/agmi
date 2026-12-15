@@ -359,17 +359,26 @@ fn render(
         },
         None => json!({"rows":[],"truncated":false,"next_before":null}),
     };
-    let mut sourced = 0;
-    let mut passed = 0;
-    let mut failed = 0;
-    let mut expired = 0;
-    let mut answer_rows = 0;
-    let mut pending = 0;
-    let mut jury = 0;
+    let mut sourced = 0u64;
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    let mut expired = 0u64;
+    let mut answer_rows = 0u64;
+    let mut submitted_answer_rows = 0u64;
+    let mut pending = 0u64;
+    let mut jury = 0u64;
     let mut al_quality_rows = 0u64;
     let mut al_select_tie_count = 0u64;
     let mut al_invalid_slot_count = 0u64;
     let mut al_lint_tags = std::collections::BTreeSet::<String>::new();
+    let mut page_observability_highlights = std::collections::BTreeSet::<String>::new();
+    let mut page_executed_calls = 0u64;
+    let mut page_reported_calls = 0u64;
+    let mut page_input_tokens: Option<u64> = None;
+    let mut page_output_tokens: Option<u64> = None;
+    let mut page_cache_read_tokens: Option<u64> = None;
+    let mut page_cache_write_tokens: Option<u64> = None;
+    let mut page_reasoning_tokens: Option<u64> = None;
     let mut discarded_attempts = 0u64;
     let mut discarded_with_usage = 0u64;
     let mut discarded_without_usage = 0u64;
@@ -386,8 +395,63 @@ fn render(
         for row in rows {
             let tx = row["_tx"].as_str().map(str::to_owned);
             let candidate = row["_candidate"].as_str().map(str::to_owned);
+            let was_dispatched = row["_dispatched"].as_bool().unwrap_or(false);
+            let model_execution = row["_model_execution"].as_str().map(str::to_owned);
             if row["kind"] == "answer" {
                 answer_rows += 1;
+                if was_dispatched {
+                    submitted_answer_rows += 1;
+                }
+            }
+            if matches!(row["kind"].as_str(), Some("answer" | "judge"))
+                && row["payload_reused"].as_bool() != Some(true)
+            {
+                let row_usage = row["answerloop"]
+                    .get("usage")
+                    .filter(|v| v.is_object())
+                    .or_else(|| row.get("usage").filter(|v| v.is_object()));
+                let row_exec = if row.get("answerloop").is_some_and(Value::is_object) {
+                    row["answerloop"]
+                        .get("slots_executed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                } else if let Some(u) = row_usage {
+                    u["executed_calls"]
+                        .as_u64()
+                        .or_else(|| u["reported_calls"].as_u64())
+                        .unwrap_or(1)
+                } else if model_execution.as_deref() == Some("completed") {
+                    1
+                } else {
+                    0
+                };
+                page_executed_calls = page_executed_calls.saturating_add(row_exec);
+                if let Some(u) = row_usage {
+                    page_reported_calls = page_reported_calls
+                        .saturating_add(u["reported_calls"].as_u64().unwrap_or(1));
+                    let acc = |dst: &mut Option<u64>, val: Option<u64>| {
+                        if let Some(v) = val {
+                            *dst = Some(dst.unwrap_or(0).saturating_add(v));
+                        }
+                    };
+                    acc(&mut page_input_tokens, u["input_tokens"].as_u64());
+                    acc(&mut page_output_tokens, u["output_tokens"].as_u64());
+                    acc(&mut page_cache_read_tokens, u["cache_read_tokens"].as_u64());
+                    acc(
+                        &mut page_cache_write_tokens,
+                        u["cache_write_tokens"].as_u64(),
+                    );
+                    acc(&mut page_reasoning_tokens, u["reasoning_tokens"].as_u64());
+                }
+            }
+            if let Some(obs_highlights) = row["answerloop"]
+                .get("observability")
+                .and_then(|o| o.get("highlights"))
+                .and_then(Value::as_array)
+            {
+                for h in obs_highlights.iter().filter_map(Value::as_str) {
+                    page_observability_highlights.insert(h.to_owned());
+                }
             }
             if let Some(qt) = row["answerloop"]
                 .get("quality_telemetry")
@@ -404,8 +468,6 @@ fn render(
                     }
                 }
             }
-            let was_dispatched = row["_dispatched"].as_bool().unwrap_or(false);
-            let model_execution = row["_model_execution"].as_str().map(str::to_owned);
             let is_discarded_model_work = matches!(row["kind"].as_str(), Some("answer" | "judge"))
                 && !was_dispatched
                 && matches!(
@@ -572,11 +634,52 @@ fn render(
     let mut output = json!({"work_epoch":query.work_epoch,"close_epoch":query.close_epoch,"private":query.private,
         "cache":cache_status,"rows":page["rows"],"next_before":page["next_before"],"truncated":page["truncated"],
         "summary":{"scope":"selected_local_operation_page","local_rows":page["rows"].as_array().map_or(0,Vec::len),
-            "answer_rows":answer_rows,"sourced_outcomes":sourced,"graded":passed+failed,"passed":passed,"failed":failed,"expired":expired,
-            "pending_as_of_close":pending,"unknown_answer_outcomes":answer_rows-sourced-pending,"jury_facts":jury,
+            "answer_rows":answer_rows,"submitted_answer_rows":submitted_answer_rows,
+            "unsent_answer_rows":answer_rows.saturating_sub(submitted_answer_rows),
+            "sourced_outcomes":sourced,"graded":passed+failed,"passed":passed,"failed":failed,"expired":expired,
+            "pending_as_of_close":pending,"unknown_answer_outcomes":answer_rows-sourced-pending,
+            "submitted_unknown_answer_outcomes":submitted_answer_rows.saturating_sub(sourced+pending),
+            "jury_facts":jury,
             "page_truncated":page["truncated"],"settlement_source_coverage":settled.map(|v|&v["coverage"]).unwrap_or(&Value::Null)},
         "sources":sources,"account_close_reward":reward,"authority":"report_evidence_only","absence_means":"unknown",
         "settlement_source":if query.close_epoch.is_some(){"selected_close"}else{"not_selected"}});
+    if page_executed_calls > 0 {
+        let coverage = if page_reported_calls == 0 {
+            "unavailable"
+        } else if page_reported_calls >= page_executed_calls {
+            "complete"
+        } else {
+            "partial"
+        };
+        let mut us = serde_json::Map::new();
+        us.insert("scope".into(), json!("selected_local_operation_page"));
+        us.insert("executed_calls".into(), json!(page_executed_calls));
+        us.insert("reported_calls".into(), json!(page_reported_calls));
+        us.insert(
+            "missing_usage_calls".into(),
+            json!(page_executed_calls.saturating_sub(page_reported_calls)),
+        );
+        us.insert("coverage".into(), json!(coverage));
+        for (key, val) in [
+            ("input_tokens", page_input_tokens),
+            ("output_tokens", page_output_tokens),
+            ("cache_read_tokens", page_cache_read_tokens),
+            ("cache_write_tokens", page_cache_write_tokens),
+            ("reasoning_tokens", page_reasoning_tokens),
+        ] {
+            if let Some(n) = val {
+                us.insert(key.into(), json!(n));
+            }
+        }
+        output["summary"]["usage_summary"] = Value::Object(us);
+    }
+    if !page_observability_highlights.is_empty() {
+        output["summary"]["observability_highlights"] = json!(
+            page_observability_highlights
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
     if al_quality_rows > 0 {
         output["summary"]["quality_telemetry"] = json!({
             "select_tie_count": al_select_tie_count,

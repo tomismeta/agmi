@@ -1335,4 +1335,159 @@ mod tests {
             "{logs_out}"
         );
     }
+
+    #[test]
+    fn wave3_human_renderers_cover_timeout_rationale_coverage_observability_and_origin_windows() {
+        let ui = Ui::fixed(1_700_000_000);
+        let epoch = json!({
+            "work_epoch": 50,
+            "close_epoch": null,
+            "summary": {
+                "answer_rows": 2,
+                "submitted_answer_rows": 1,
+                "unsent_answer_rows": 1,
+                "graded": 0, "passed": 0, "failed": 0, "expired": 0,
+                "pending_as_of_close": 0,
+                "unknown_answer_outcomes": 2,
+                "submitted_unknown_answer_outcomes": 1,
+                "usage_summary": {
+                    "executed_calls": 3,
+                    "reported_calls": 1,
+                    "missing_usage_calls": 2,
+                    "coverage": "partial",
+                    "input_tokens": 500,
+                    "output_tokens": 1200
+                },
+                "observability_highlights": ["missing_usage_telemetry", "slow_slot"]
+            },
+            "account_close_reward": {"status": "not_verified", "amount": null},
+            "rows": [
+                {
+                    "operation_id": 501,
+                    "kind": "answer",
+                    "work_epoch": 50,
+                    "local_effect": "confirmed",
+                    "mode": "answerloop",
+                    "settlement": {"status": "unknown"},
+                    "mining": {"attested": null},
+                    "answerloop": {
+                        "status": "completed_winner",
+                        "stop_reason": "plan_completed",
+                        "slots_executed": 3,
+                        "max_calls_per_run": 3,
+                        "stages": {"pitch": 1, "sharpen": 1, "select": 1},
+                        "slots": [
+                            {"slot_index": 0, "stage": "pitch", "outcome": "captured", "duration_seconds": 95},
+                            {"slot_index": 1, "stage": "select", "outcome": "invalid", "duration_seconds": 8, "rationale_chars": 2501, "rationale_limit": 2500},
+                            {"slot_index": 2, "stage": "sharpen", "outcome": "unknown", "duration_seconds": 12, "timeout_attribution": {"controlling_limit": "wall_headroom", "adapter": "omp", "stage": "sharpen"}}
+                        ],
+                        "usage": {"input_tokens": 500, "output_tokens": 1200, "reported_calls": 1, "executed_calls": 3},
+                        "usage_coverage": "partial",
+                        "observability": {
+                            "usage_coverage": "partial",
+                            "reported_calls": 1,
+                            "executed_calls": 3,
+                            "max_slot_duration_seconds": 95,
+                            "highlights": ["missing_usage_telemetry", "slow_slot"]
+                        }
+                    }
+                },
+                {
+                    "operation_id": 502,
+                    "kind": "answer",
+                    "work_epoch": 50,
+                    "local_effect": "discarded",
+                    "mode": "single-shot",
+                    "timeout_attribution": {"controlling_limit": "slot_timeout", "adapter": "hermes", "stage": "answer"},
+                    "usage_coverage": "unavailable",
+                    "settlement": {"status": "unknown"},
+                    "mining": {"attested": null}
+                }
+            ]
+        });
+        let epoch_out = render_human("epoch", &epoch, &ui);
+        assert!(
+            epoch_out.contains("(submitted=1, unsent=1, submitted_unknown=1)")
+                && epoch_out.contains("Observability (local, non-gating): missing_usage_telemetry, slow_slot")
+                && epoch_out.contains("Tokens (reported): in=500 · out=1200 · reported_calls=1/3 (coverage=partial; missing_usage_calls=2)")
+                && epoch_out.contains("[rationale=2501/2500 chars]")
+                && epoch_out.contains("[timeout=wall_headroom via omp/sharpen]")
+                && epoch_out.contains("timeout: slot_timeout via hermes/answer")
+                && epoch_out.contains("usage: unavailable (0/1 executed calls reported)"),
+            "{epoch_out}"
+        );
+
+        let health_summary = json!({
+            "checked_at": 1_700_000_000,
+            "sampled_at": 1_700_000_000,
+            "healthy": true,
+            "attention_required": false,
+            "current_epoch": {"epoch": 50, "answered": true},
+            "controller": {"state": "running", "component_state": "ok", "heartbeat_age_seconds": 2, "state_free_mib": 1024},
+            "participation": {"status": "active", "hosted_identity": "verified", "lanes": {"answer": {"state": "ok", "progress": "idle"}}},
+            "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+            "answerloop": {
+                "operation_id": 501,
+                "operation_state": "confirmed",
+                "epoch": 50,
+                "status": "completed_winner",
+                "slots_executed": 3,
+                "planned_slots": 3,
+                "stop_reason": "plan_completed",
+                "observability": {
+                    "usage_coverage": "partial",
+                    "reported_calls": 1,
+                    "executed_calls": 3,
+                    "max_slot_duration_seconds": 95,
+                    "highlights": ["missing_usage_telemetry", "slow_slot"]
+                }
+            },
+            "origin_delivery_windows": {
+                "configured_origins": 1,
+                "sampled_at": 1_700_000_000,
+                "preference_explanation": "primary_only_configured",
+                "window_15m": {
+                    "window_seconds": 900,
+                    "origins": [{
+                        "index": 0,
+                        "role": "primary",
+                        "requests": 10,
+                        "successes": 9,
+                        "failures": 1,
+                        "failures_by_reason": {"edge_unavailable": 1},
+                        "latency_ms_histogram": {"le_250": 8, "le_1000": 2}
+                    }]
+                },
+                "window_1h": {
+                    "window_seconds": 3600,
+                    "origins": [{
+                        "index": 0,
+                        "role": "primary",
+                        "requests": 40,
+                        "successes": 39,
+                        "failures": 1,
+                        "failures_by_reason": {"edge_unavailable": 1},
+                        "latency_ms_histogram": {"le_250": 35, "le_1000": 5}
+                    }]
+                }
+            }
+        });
+        let hs_out = render_human("health_summary", &health_summary, &ui);
+        assert!(
+            hs_out.contains("Observability: missing_usage_telemetry, slow_slot (max_slot=1m 35s, usage_coverage=partial (1/3)) (read-only; non-gating)")
+                && hs_out.contains("Network windows: primary only · 15m: #0 primary 9/10 ok [edge_unavailable=1] (<=250ms:8 <=1s:2) · 1h: #0 primary 39/40 ok [edge_unavailable=1] (<=250ms:35 <=1s:5)"),
+            "{hs_out}"
+        );
+
+        let reads = json!({
+            "sampled_at": 1_700_000_000,
+            "origin_delivery_windows": health_summary["origin_delivery_windows"],
+            "reads": []
+        });
+        let reads_out = render_human("reads", &reads, &ui);
+        assert!(
+            reads_out.contains("Network windows: primary only · 15m: #0 primary 9/10 ok"),
+            "{reads_out}"
+        );
+    }
 }

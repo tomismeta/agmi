@@ -314,6 +314,28 @@ pub(super) fn persist_supersession_reason_in(
     Ok(())
 }
 
+pub(super) fn persist_timeout_attribution_in(
+    tx: &rusqlite::Transaction<'_>,
+    op_id: i64,
+    attribution: Option<crate::solver::contract::TimeoutAttribution>,
+) -> Result<()> {
+    if let Some(attr) = attribution {
+        let payload = json!({
+            "controlling_limit": attr.controlling_limit.as_str(),
+            "adapter": attr.adapter,
+            "stage": attr.stage,
+        });
+        tx.execute(
+            "INSERT INTO operation_evidence(operation_id,policy) VALUES (?1,json_object('timeout_attribution',json(?2)))
+             ON CONFLICT(operation_id) DO UPDATE SET policy=json_set(
+                CASE WHEN json_valid(operation_evidence.policy) THEN operation_evidence.policy ELSE '{}' END,
+                '$.timeout_attribution',json(?2))",
+            params![op_id, payload.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn safe_read_category(category: &str) -> &'static str {
     match category {
         "timeout" => "timeout",
@@ -3636,6 +3658,25 @@ impl Store {
         instance: Option<&str>,
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
     ) -> Result<()> {
+        self.runtime_state_for_instance_with_windows(
+            config,
+            reload_blocked,
+            once,
+            instance,
+            origin_delivery,
+            None,
+        )
+    }
+
+    pub(crate) fn runtime_state_for_instance_with_windows(
+        &self,
+        config: &Config,
+        reload_blocked: bool,
+        once: bool,
+        instance: Option<&str>,
+        origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
+        origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
+    ) -> Result<()> {
         self.continuity()?;
         // Reserve the writer before reading metadata that concurrent lane controls can change.
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -3666,6 +3707,9 @@ impl Store {
         policy["update_background"] = crate::update::advisory::background_policy();
         if let Some(delivery) = origin_delivery {
             policy["origin_delivery"] = serde_json::to_value(delivery)?;
+        }
+        if let Some(windows) = origin_delivery_windows {
+            policy["origin_delivery_windows"] = serde_json::to_value(windows)?;
         }
         let mut revisions = serde_json::Map::new();
         for lane in LaneId::ALL {
@@ -3703,21 +3747,22 @@ impl Store {
     }
 
     pub(crate) fn heartbeat(&self) -> Result<()> {
-        self.heartbeat_with_origin_delivery(None)
+        self.heartbeat_with_origin_delivery(None, None)
     }
 
     pub(crate) fn heartbeat_with_origin_delivery(
         &self,
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
+        origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
     ) -> Result<()> {
         self.continuity()?;
-        let Some(delivery) = origin_delivery else {
+        if origin_delivery.is_none() && origin_delivery_windows.is_none() {
             self.db.execute(
                 "UPDATE runtime_state SET observed_at=?1 WHERE singleton=1 AND observed_at<?1",
                 [now()],
             )?;
             return Ok(());
-        };
+        }
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE runtime_state SET observed_at=?1 WHERE singleton=1 AND observed_at<?1",
@@ -3733,7 +3778,15 @@ impl Store {
             && let Ok(mut policy) = serde_json::from_str::<Value>(&raw_policy)
             && let Some(obj) = policy.as_object_mut()
         {
-            obj.insert("origin_delivery".into(), serde_json::to_value(delivery)?);
+            if let Some(delivery) = origin_delivery {
+                obj.insert("origin_delivery".into(), serde_json::to_value(delivery)?);
+            }
+            if let Some(windows) = origin_delivery_windows {
+                obj.insert(
+                    "origin_delivery_windows".into(),
+                    serde_json::to_value(windows)?,
+                );
+            }
             tx.execute(
                 "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
                 [serde_json::to_string(&policy)?],

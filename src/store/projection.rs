@@ -1802,6 +1802,8 @@ impl Store {
         )?;
         let origin_delivery =
             self.diagnostic_origin_delivery(policy.as_ref(), facts_snapshot.authority_epoch)?;
+        let origin_delivery_windows = self
+            .diagnostic_origin_delivery_windows(policy.as_ref(), facts_snapshot.authority_epoch)?;
         snapshot.commit()?;
         let mut out = json!({
             "sampled_at": facts_snapshot.at,
@@ -1810,6 +1812,9 @@ impl Store {
         });
         if let Some(delivery) = origin_delivery {
             out["origin_delivery"] = delivery;
+        }
+        if let Some(windows) = origin_delivery_windows {
+            out["origin_delivery_windows"] = windows;
         }
         Ok(out)
     }
@@ -2472,6 +2477,117 @@ impl Store {
         }
         let validated = serde_json::to_value(&snapshot)?;
         if &validated != raw_delivery {
+            return Ok(None);
+        }
+        Ok(Some(validated))
+    }
+
+    /// Extract and validate sibling `origin_delivery_windows` from `runtime_policy` JSON
+    /// under the exact same live-instance/authority/generation gate as `origin_delivery`.
+    pub(super) fn diagnostic_origin_delivery_windows(
+        &self,
+        policy: Option<&Value>,
+        authority_epoch: Option<u64>,
+    ) -> Result<Option<Value>> {
+        let Some(policy) = policy else {
+            return Ok(None);
+        };
+        let Some(raw_windows) = policy
+            .get("origin_delivery_windows")
+            .filter(|v| v.is_object())
+        else {
+            return Ok(None);
+        };
+        if !self.has_table("runtime_state")? {
+            return Ok(None);
+        }
+        let Some((stopped, runtime_instance)): Option<(bool, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT COALESCE(controller_stopped,0), runtime_instance FROM runtime_state WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if stopped {
+            return Ok(None);
+        }
+        let Some(instance) = runtime_instance.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(epoch) = authority_epoch else {
+            return Ok(None);
+        };
+        let generation = self.control()?.generation;
+        let recorded = &policy["process"];
+        if recorded["runtime_instance"].as_str() != Some(instance.as_str())
+            || recorded["authority_epoch"].as_u64() != Some(epoch)
+            || recorded["account_generation"].as_i64() != Some(generation)
+        {
+            return Ok(None);
+        }
+        let Ok(snapshot) = serde_json::from_value::<
+            crate::net::origins::OriginDeliveryWindowsSnapshot,
+        >(raw_windows.clone()) else {
+            return Ok(None);
+        };
+        let valid_explanation = matches!(
+            snapshot.preference_explanation.as_str(),
+            "primary_only_configured"
+                | "primary_healthy"
+                | "sticky_fallback_active"
+                | "primary_reprobe_due"
+                | "primary_probe_in_flight"
+        );
+        if !valid_explanation
+            || snapshot.configured_origins == 0
+            || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
+            || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
+            || snapshot.sampled_at < 0
+            || snapshot.window_15m.window_seconds != crate::net::origins::SHORT_WINDOW_SECONDS
+            || snapshot.window_1h.window_seconds != crate::net::origins::LONG_WINDOW_SECONDS
+        {
+            return Ok(None);
+        }
+        let valid_window = |w: &crate::net::origins::OriginWindowSummary| -> bool {
+            if w.origins.len() > snapshot.configured_origins {
+                return false;
+            }
+            let mut seen = std::collections::HashSet::with_capacity(w.origins.len());
+            for ep in &w.origins {
+                let expected_role = if ep.index == 0 {
+                    crate::net::origins::OriginRole::Primary
+                } else {
+                    crate::net::origins::OriginRole::Fallback
+                };
+                if ep.index >= snapshot.configured_origins
+                    || !seen.insert(ep.index)
+                    || ep.role != expected_role
+                    || ep.requests != ep.successes.saturating_add(ep.failures)
+                    || ep.failures_by_reason.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "connect"
+                                | "header_timeout"
+                                | "stale_connection"
+                                | "edge_unavailable"
+                                | "unusable_http"
+                        )
+                    })
+                {
+                    return false;
+                }
+            }
+            true
+        };
+        if !valid_window(&snapshot.window_15m) || !valid_window(&snapshot.window_1h) {
+            return Ok(None);
+        }
+        let validated = serde_json::to_value(&snapshot)?;
+        if &validated != raw_windows {
             return Ok(None);
         }
         Ok(Some(validated))
@@ -3335,6 +3451,11 @@ impl Store {
         if let Some(delivery) = self.diagnostic_origin_delivery(policy.as_ref(), authority_epoch)? {
             status["origin_delivery"] = delivery;
         }
+        if let Some(windows) =
+            self.diagnostic_origin_delivery_windows(policy.as_ref(), authority_epoch)?
+        {
+            status["origin_delivery_windows"] = windows;
+        }
         status["process_identity"] = json!("not_assessed");
         status["evidence"] = json!("authenticated_hosted_response");
         status["finality"] = json!("node_reported_only");
@@ -3592,6 +3713,82 @@ impl Store {
             None
         };
         let safe_stop_reason = super::epoch::sanitize_public_stop_reason(stop_reason.as_deref());
+        let observability = if slots_executed > 0 {
+            let active_run = matches!(status.as_str(), "active" | "running" | "pending");
+            let mut stmt = self.db.prepare(
+                "SELECT stage, execution, outcome, decision, reason_code, launch_at, completed_at, observed_route_json
+                 FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
+            )?;
+            let mut first_launch: Option<i64> = None;
+            let mut last_finish: Option<i64> = None;
+            let mut max_slot_dur: Option<u64> = None;
+            let mut invalid_slots = 0u64;
+            let mut tie_slots = 0u64;
+            let mut finished_slots = 0u64;
+            let mut rep_calls = 0u64;
+            let mut out_tokens: Option<u64> = None;
+            let mut slot_rows = stmt.query([op_id])?;
+            while let Some(r) = slot_rows.next()? {
+                let st: String = r.get(0)?;
+                let ex: String = r.get(1)?;
+                let oc: String = r.get(2)?;
+                let dec: Option<String> = r.get(3)?;
+                let rc: Option<String> = r.get(4)?;
+                let la: Option<i64> = r.get(5)?;
+                let ca: Option<i64> = r.get(6)?;
+                let obs: Option<String> = r.get(7)?;
+                if let Some(t) = la {
+                    first_launch = Some(first_launch.map_or(t, |p| p.min(t)));
+                }
+                if let Some(t) = ca {
+                    last_finish = Some(last_finish.map_or(t, |p| p.max(t)));
+                }
+                if let (Some(s), Some(e)) = (la, ca)
+                    && e >= s
+                {
+                    let d = (e - s) as u64;
+                    max_slot_dur = Some(max_slot_dur.map_or(d, |p| p.max(d)));
+                }
+                if super::epoch::sanitize_public_stage(&st) == "select"
+                    && rc.as_deref() == Some("incumbent_kept_tie")
+                {
+                    tie_slots = tie_slots.saturating_add(1);
+                }
+                if oc == "invalid" || dec.as_deref() == Some("candidate_invalid") {
+                    invalid_slots = invalid_slots.saturating_add(1);
+                }
+                let counted = matches!(ex.as_str(), "completed" | "unknown")
+                    || (!active_run && ex == "reserved" && la.is_some());
+                if counted {
+                    finished_slots = finished_slots.saturating_add(1);
+                    if let Some(u) = super::epoch::sanitize_observed_usage(obs.as_deref()) {
+                        rep_calls = rep_calls.saturating_add(1);
+                        if let Some(ot) = u.output_tokens {
+                            out_tokens = Some(out_tokens.unwrap_or(0).saturating_add(ot));
+                        }
+                    }
+                }
+            }
+            let total_dur = match (first_launch, last_finish) {
+                (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                _ => None,
+            };
+            (finished_slots > 0).then(|| {
+                super::epoch::build_answerloop_observability(
+                    &super::epoch::AnswerLoopObservabilityInput {
+                        executed_calls: finished_slots,
+                        reported_calls: rep_calls,
+                        output_tokens: out_tokens,
+                        duration_seconds: total_dur,
+                        max_slot_duration_seconds: max_slot_dur,
+                        invalid_slot_count: invalid_slots,
+                        select_tie_count: tie_slots,
+                    },
+                )
+            })
+        } else {
+            None
+        };
         let mut summary = json!({
             "operation_id": op_id,
             "operation_state": op_state,
@@ -3614,6 +3811,9 @@ impl Store {
             "run_deadline_at": run_deadline_at,
             "last_prelaunch_fault": last_prelaunch_fault,
         });
+        if let Some(obs) = observability {
+            summary["observability"] = obs;
+        }
         if let Some((retry_id, retry_state_raw, txid_present, payload_reused)) = linked_retry {
             let safe_retry_state =
                 OperationState::parse(&retry_state_raw).map_or("unknown", OperationState::as_str);

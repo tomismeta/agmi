@@ -884,3 +884,187 @@ fn healthy_primary_and_sticky_mirror_traffic_advance_telemetry_revision_without_
     assert_eq!(snap2.origins[1].usable_completions, 2);
     assert_eq!(snap2.origins[1].last_success_at, Some(1020));
 }
+
+#[test]
+fn wave3_rolling_15m_1h_windows_primary_only_aging_latency_and_preference_explanations() {
+    // 1. Primary-only plan records rolling 15m/1h success/failure/latency buckets and explains preference.
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let primary_only_plan = OriginPlan::validated(
+        url("https://primary.example"),
+        vec![],
+        None,
+        5,
+        15,
+        60,
+        false,
+    )
+    .unwrap();
+    let po_router = OriginRouter::new(primary_only_plan, fence);
+    let t0 = Instant::now();
+    let base_unix = 1_700_000_000i64;
+    assert_eq!(po_router.window_telemetry_revision(), 0);
+    assert!(
+        !po_router
+            .delivery_windows_snapshot_at(t0, base_unix)
+            .has_activity()
+    );
+
+    po_router.record_window_outcome_at(base_unix, 0, WindowOutcome::Success, Some(120));
+    po_router.record_window_outcome_at(base_unix + 10, 0, WindowOutcome::Success, Some(800));
+    po_router.record_window_outcome_at(
+        base_unix + 20,
+        0,
+        WindowOutcome::Failure(WindowFailureReason::EdgeUnavailable),
+        Some(2500),
+    );
+    po_router.record_window_outcome_at(
+        base_unix + 30,
+        0,
+        WindowOutcome::Failure(WindowFailureReason::UnusableHttp),
+        Some(9000),
+    );
+    po_router.record_window_outcome_at(
+        base_unix + 40,
+        0,
+        WindowOutcome::Failure(WindowFailureReason::Connect),
+        Some(15_000),
+    );
+    assert_eq!(po_router.delivery_generation(), 0);
+    assert_eq!(po_router.window_telemetry_revision(), 5);
+
+    let snap_now = po_router.delivery_windows_snapshot_at(t0, base_unix + 40);
+    assert!(snap_now.has_activity());
+    assert_eq!(snap_now.configured_origins, 1);
+    assert_eq!(snap_now.preference_explanation, "primary_only_configured");
+    assert_eq!(snap_now.window_15m.window_seconds, SHORT_WINDOW_SECONDS);
+    assert_eq!(snap_now.window_1h.window_seconds, LONG_WINDOW_SECONDS);
+    let ep15 = &snap_now.window_15m.origins[0];
+    assert_eq!(ep15.index, 0);
+    assert_eq!(ep15.role, OriginRole::Primary);
+    assert_eq!(ep15.requests, 5);
+    assert_eq!(ep15.successes, 2);
+    assert_eq!(ep15.failures, 3);
+    assert_eq!(ep15.failures_by_reason.get("edge_unavailable"), Some(&1));
+    assert_eq!(ep15.failures_by_reason.get("unusable_http"), Some(&1));
+    assert_eq!(ep15.failures_by_reason.get("connect"), Some(&1));
+    let hist = ep15.latency_ms_histogram.as_ref().unwrap();
+    assert_eq!(
+        *hist,
+        OriginLatencyHistogram {
+            le_250: 1,
+            le_1000: 1,
+            le_3000: 1,
+            le_10000: 1,
+            gt_10000: 1,
+        }
+    );
+
+    // Advance +16 minutes: old requests age out of 15m window, remain in 1h window.
+    let snap_16m = po_router.delivery_windows_snapshot_at(t0, base_unix + 16 * 60);
+    assert_eq!(snap_16m.window_15m.origins[0].requests, 0);
+    assert_eq!(snap_16m.window_1h.origins[0].requests, 5);
+
+    // Advance +61 minutes: aged out of both 15m and 1h windows.
+    let snap_61m = po_router.delivery_windows_snapshot_at(t0, base_unix + 61 * 60);
+    assert!(!snap_61m.has_activity());
+    assert_eq!(snap_61m.window_1h.origins[0].requests, 0);
+
+    // Ring buffer wrap-around (+125 minutes): recording into a reused bucket resets old counters.
+    po_router.record_window_outcome_at(base_unix + 125 * 60, 0, WindowOutcome::Success, Some(50));
+    let snap_wrap = po_router.delivery_windows_snapshot_at(t0, base_unix + 125 * 60);
+    assert_eq!(snap_wrap.window_15m.origins[0].requests, 1);
+    assert_eq!(snap_wrap.window_15m.origins[0].successes, 1);
+    assert_eq!(snap_wrap.window_1h.origins[0].requests, 1);
+
+    // 2. Multi-origin plan exercises all 4 preference_explanation states & zero URL leaks.
+    let fence2 = Arc::new(RetryAdmissionFence::new());
+    let multi_plan = OriginPlan::validated(
+        url("https://primary.example"),
+        vec![url("https://mirror-one.example")],
+        None,
+        5,
+        15,
+        60,
+        true,
+    )
+    .unwrap();
+    let multi = OriginRouter::new(multi_plan, fence2);
+    assert_eq!(
+        multi
+            .delivery_windows_snapshot_at(t0, base_unix)
+            .preference_explanation,
+        "primary_healthy"
+    );
+
+    // Failover -> sticky_fallback_active.
+    let mut a1 = multi.begin_at(t0, true);
+    assert_eq!(a1.take_next_origin(), Some(0));
+    multi.record_origin_failure_at(
+        base_unix,
+        0,
+        OriginFailure::EdgeUnavailable,
+        OriginEndpointClass::Read,
+    );
+    multi.record_window_outcome_at(
+        base_unix,
+        0,
+        WindowOutcome::Failure(WindowFailureReason::EdgeUnavailable),
+        Some(400),
+    );
+    assert_eq!(a1.take_next_origin(), Some(1));
+    multi.record_window_outcome_at(base_unix, 1, WindowOutcome::Success, Some(150));
+    multi.record_success_at(
+        t0,
+        base_unix,
+        &mut a1,
+        1,
+        true,
+        Some(OriginFailure::EdgeUnavailable),
+    );
+    let sticky_snap =
+        multi.delivery_windows_snapshot_at(t0 + Duration::from_secs(10), base_unix + 10);
+    assert_eq!(sticky_snap.preference_explanation, "sticky_fallback_active");
+    assert_eq!(sticky_snap.window_15m.origins[0].failures, 1);
+    assert_eq!(sticky_snap.window_15m.origins[1].successes, 1);
+
+    // After sticky expiry -> primary_reprobe_due.
+    let t_due = t0 + Duration::from_secs(61);
+    assert_eq!(
+        multi
+            .delivery_windows_snapshot_at(t_due, base_unix + 61)
+            .preference_explanation,
+        "primary_reprobe_due"
+    );
+
+    // While primary probe is claimed -> primary_probe_in_flight.
+    let mut probe = multi.begin_at(t_due, true);
+    assert!(probe.is_primary_probe());
+    assert_eq!(
+        multi
+            .delivery_windows_snapshot_at(t_due, base_unix + 61)
+            .preference_explanation,
+        "primary_probe_in_flight"
+    );
+    assert_eq!(probe.take_next_origin(), Some(0));
+    multi.record_success_at(t_due, base_unix + 61, &mut probe, 0, false, None);
+    assert_eq!(
+        multi
+            .delivery_windows_snapshot_at(t_due, base_unix + 61)
+            .preference_explanation,
+        "primary_healthy"
+    );
+
+    // Zero URLs and lossless JSON round-trip.
+    let json_text = serde_json::to_string(&sticky_snap).unwrap();
+    for forbidden in [
+        "primary.example",
+        "mirror-one.example",
+        "https://",
+        "http://",
+    ] {
+        assert!(!json_text.contains(forbidden), "leaked {forbidden}");
+    }
+    let val = serde_json::to_value(&sticky_snap).unwrap();
+    let rt: OriginDeliveryWindowsSnapshot = serde_json::from_value(val.clone()).unwrap();
+    assert_eq!(rt, sticky_snap);
+}

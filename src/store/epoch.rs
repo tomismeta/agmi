@@ -112,7 +112,114 @@ impl UsageAccumulator {
     }
 }
 
-fn sanitize_observed_usage(
+pub(super) fn sanitize_timeout_attribution(raw: Option<&Value>) -> Option<Value> {
+    let obj = raw?.as_object()?;
+    let limit = match obj.get("controlling_limit").and_then(Value::as_str)? {
+        "slot_timeout" => "slot_timeout",
+        "wall_headroom" => "wall_headroom",
+        "monotonic_headroom" => "monotonic_headroom",
+        _ => return None,
+    };
+    let adapter = match obj.get("adapter").and_then(Value::as_str)? {
+        "omp" => "omp",
+        "hermes" => "hermes",
+        "openclaw" => "openclaw",
+        _ => return None,
+    };
+    let stage = match obj.get("stage").and_then(Value::as_str)? {
+        "pitch" => "pitch",
+        "sharpen" => "sharpen",
+        "select" => "select",
+        "answer" => "answer",
+        "judge" => "judge",
+        _ => return None,
+    };
+    Some(json!({
+        "controlling_limit": limit,
+        "adapter": adapter,
+        "stage": stage,
+    }))
+}
+
+fn sanitize_select_rationale_length(raw: Option<&Value>) -> Option<(u64, Option<u64>)> {
+    let obj = raw?.as_object()?;
+    let chars = obj
+        .get("select_rationale_chars")
+        .and_then(Value::as_u64)
+        .filter(|&n| (1..=1_000_000).contains(&n))?;
+    let limit = obj
+        .get("select_rationale_limit")
+        .and_then(Value::as_u64)
+        .filter(|&n| (1..=100_000).contains(&n));
+    Some((chars, limit))
+}
+
+pub(super) fn usage_coverage_label(
+    reported_calls: u64,
+    executed_calls: u64,
+) -> Option<&'static str> {
+    if executed_calls == 0 {
+        None
+    } else if reported_calls == 0 {
+        Some("unavailable")
+    } else if reported_calls >= executed_calls {
+        Some("complete")
+    } else {
+        Some("partial")
+    }
+}
+
+pub(super) struct AnswerLoopObservabilityInput {
+    pub(super) executed_calls: u64,
+    pub(super) reported_calls: u64,
+    pub(super) output_tokens: Option<u64>,
+    pub(super) duration_seconds: Option<u64>,
+    pub(super) max_slot_duration_seconds: Option<u64>,
+    pub(super) invalid_slot_count: u64,
+    pub(super) select_tie_count: u64,
+}
+
+/// Read-only, coverage-aware soft cost/latency highlights shared by `epoch` and `health --summary`.
+/// Never fabricates zero usage when telemetry is missing and never gates admission or health.
+pub(super) fn build_answerloop_observability(input: &AnswerLoopObservabilityInput) -> Value {
+    let coverage = usage_coverage_label(input.reported_calls, input.executed_calls);
+    let mut highlights: Vec<&'static str> = Vec::new();
+    if matches!(coverage, Some("partial" | "unavailable")) {
+        highlights.push("missing_usage_telemetry");
+    }
+    if input.max_slot_duration_seconds.is_some_and(|s| s >= 90) {
+        highlights.push("slow_slot");
+    }
+    if input.invalid_slot_count >= 2 {
+        highlights.push("high_invalid_slots");
+    }
+    if coverage == Some("complete") && input.output_tokens.is_some_and(|t| t >= 6_000) {
+        highlights.push("high_output_tokens");
+    }
+    if input.select_tie_count >= 2 {
+        highlights.push("high_select_ties");
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "usage_coverage".into(),
+        json!(coverage.unwrap_or("not_applicable")),
+    );
+    obj.insert("reported_calls".into(), json!(input.reported_calls));
+    obj.insert("executed_calls".into(), json!(input.executed_calls));
+    if let Some(d) = input.duration_seconds {
+        obj.insert("duration_seconds".into(), json!(d));
+    }
+    if let Some(m) = input.max_slot_duration_seconds {
+        obj.insert("max_slot_duration_seconds".into(), json!(m));
+    }
+    if let Some(out) = input.output_tokens {
+        obj.insert("output_tokens".into(), json!(out));
+    }
+    obj.insert("highlights".into(), json!(highlights));
+    Value::Object(obj)
+}
+
+pub(super) fn sanitize_observed_usage(
     raw_json: Option<&str>,
 ) -> Option<crate::solver::contract::NativeUsageEvidence> {
     let parsed: Value = serde_json::from_str(raw_json?).ok()?;
@@ -326,7 +433,8 @@ impl Store {
             e.model_attempt,o.updated_at,o.next_at,
             json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.supersession_reason'),
             {dispatched_expr},
-            json_extract(CASE WHEN json_valid(e.model_attempt) THEN e.model_attempt ELSE '{{}}' END,'$.completion.execution')
+            json_extract(CASE WHEN json_valid(e.model_attempt) THEN e.model_attempt ELSE '{{}}' END,'$.completion.execution'),
+            json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.timeout_attribution')
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             WHERE (?1 IS NULL OR o.id<?1) AND (({strict_epoch}=?2 AND json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind')=o.kind)
               OR (?3=0 AND (lower(o.txid) IN (SELECT value FROM json_each(?4))
@@ -365,6 +473,11 @@ impl Store {
             let raw_supersession_reason: Option<String> = row.get(14)?;
             let was_dispatched: bool = row.get::<_, Option<bool>>(15)?.unwrap_or(false);
             let raw_model_execution: Option<String> = row.get(16)?;
+            let raw_timeout_attr: Option<String> = row.get(17)?;
+            let timeout_attribution = raw_timeout_attr
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| sanitize_timeout_attribution(Some(&v)));
             let model_execution = match raw_model_execution.as_deref() {
                 Some("completed") => Some("completed"),
                 Some("not_started") => Some("not_started"),
@@ -400,6 +513,9 @@ impl Store {
                 "_model_execution":model_execution});
             if let Some(sub_reason) = supersession_reason {
                 value["supersession_reason"] = json!(sub_reason);
+            }
+            if let Some(attr) = timeout_attribution {
+                value["timeout_attribution"] = attr;
             }
             let naturalness_report = if kind == "answer" {
                 analyze_answer_row_naturalness(row.get::<_, Option<String>>(10)?.as_deref())
@@ -456,11 +572,18 @@ impl Store {
             if !linked_retries.is_empty() {
                 value["linked_retries"] = json!(linked_retries);
             }
-            if !has_al
-                && let Some(usage) =
+            if !has_al {
+                if let Some(usage) =
                     sanitize_model_attempt_usage(row.get::<_, Option<String>>(11)?.as_deref())
-            {
-                value["usage"] = usage;
+                {
+                    value["usage"] = usage;
+                    value["usage_coverage"] = json!("complete");
+                } else if matches!(kind.as_str(), "answer" | "judge")
+                    && !matches!(link, Some((_, true)))
+                    && model_execution == Some("completed")
+                {
+                    value["usage_coverage"] = json!("unavailable");
+                }
             }
             if let Some(report) = naturalness_report {
                 value["naturalness"] = serde_json::to_value(&report)?;
@@ -627,6 +750,7 @@ impl Store {
         let mut invalid_slot_count = 0u64;
         let mut first_launch: Option<i64> = None;
         let mut last_finish: Option<i64> = None;
+        let mut max_slot_duration: Option<u64> = None;
         let mut rejections = std::collections::BTreeMap::<&'static str, u64>::new();
         let mut stage_routes =
             std::collections::BTreeMap::<&'static str, (Option<Value>, Option<Value>)>::new();
@@ -645,6 +769,9 @@ impl Store {
             let completed_at: Option<i64> = r.get(7)?;
             let requested_route_raw: String = r.get(8)?;
             let observed_route_raw: Option<String> = r.get(9)?;
+            let observed_parsed = observed_route_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
             let stage_key = sanitize_public_stage(&stage);
             let was_executed = matches!(execution.as_str(), "completed" | "unknown")
                 || (execution == "reserved" && launch_at.is_some());
@@ -683,12 +810,29 @@ impl Store {
                 (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
                 _ => None,
             };
-            slots.push(json!({
+            if let Some(d) = slot_duration {
+                max_slot_duration = Some(max_slot_duration.map_or(d, |prev| prev.max(d)));
+            }
+            let mut slot_obj = json!({
                 "slot_index": slot_index,
                 "stage": stage_key,
                 "outcome": sanitize_public_slot_outcome(&outcome),
                 "duration_seconds": slot_duration,
-            }));
+            });
+            if let Some(attr) = observed_parsed
+                .as_ref()
+                .and_then(|v| sanitize_timeout_attribution(v.get("timeout_attribution")))
+            {
+                slot_obj["timeout_attribution"] = attr;
+            }
+            if let Some((chars, limit)) = sanitize_select_rationale_length(observed_parsed.as_ref())
+            {
+                slot_obj["rationale_chars"] = json!(chars);
+                if let Some(lim) = limit {
+                    slot_obj["rationale_limit"] = json!(lim);
+                }
+            }
+            slots.push(slot_obj);
             if stage_key == "select" && reason_code.as_deref() == Some("incumbent_kept_tie") {
                 select_tie_count = select_tie_count.saturating_add(1);
             }
@@ -749,6 +893,21 @@ impl Store {
         });
         if let Some(usage_json) = usage_acc.to_json(executed_slots) {
             summary["usage"] = usage_json;
+        }
+        if let Some(cov) = usage_coverage_label(usage_acc.reported_calls, executed_slots) {
+            summary["usage_coverage"] = json!(cov);
+        }
+        if executed_slots > 0 {
+            summary["observability"] =
+                build_answerloop_observability(&AnswerLoopObservabilityInput {
+                    executed_calls: executed_slots,
+                    reported_calls: usage_acc.reported_calls,
+                    output_tokens: usage_acc.output_tokens,
+                    duration_seconds,
+                    max_slot_duration_seconds: max_slot_duration,
+                    invalid_slot_count,
+                    select_tie_count,
+                });
         }
         Ok(Some(summary))
     }

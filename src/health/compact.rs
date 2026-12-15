@@ -620,7 +620,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         if source["work"][lane]["answerloop"].is_object() {
             out["work"][lane]["answerloop"] = fields(
                 &source["work"][lane]["answerloop"],
-                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused",
+                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused,observability",
                 &mut truncated,
             );
         }
@@ -709,6 +709,9 @@ pub fn compact_diagnostics(data: &mut Value) {
     );
     if let Some(delivery) = super::extract_origin_delivery(source) {
         out["origin_delivery"] = delivery;
+    }
+    if let Some(windows) = super::extract_origin_delivery_windows(source) {
+        out["origin_delivery_windows"] = windows;
     }
     let resources = source["components"]["api"]["resources"]
         .as_array()
@@ -962,6 +965,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                         | "linger"
                         | "service_autostart"
                         | "origin_delivery"
+                        | "origin_delivery_windows"
                 )
             {
                 *value = json!({});
@@ -1068,6 +1072,13 @@ pub fn compact_diagnostics(data: &mut Value) {
         push_omitted_unique(&mut omitted, "hard_budget_floor");
         truncated = true;
         attach_presentation(&mut out, truncated, &omitted);
+        if !within_budget(&out)
+            && let Some(obj) = out.as_object_mut()
+            && obj.remove("origin_delivery_windows").is_some()
+        {
+            push_omitted_unique(&mut omitted, "origin_delivery_windows");
+            attach_presentation(&mut out, truncated, &omitted);
+        }
         if !within_budget(&out)
             && let Some(delivery) = out
                 .get_mut("origin_delivery")

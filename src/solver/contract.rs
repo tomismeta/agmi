@@ -877,10 +877,42 @@ pub struct NativeAttemptCompletion {
     pub reported: NativeReportedEvidence,
     pub cancellation: CancellationEvidence,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllingTimeoutLimit {
+    SlotTimeout,
+    WallHeadroom,
+    MonotonicHeadroom,
+}
+
+impl ControllingTimeoutLimit {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SlotTimeout => "slot_timeout",
+            Self::WallHeadroom => "wall_headroom",
+            Self::MonotonicHeadroom => "monotonic_headroom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeoutAttribution {
+    pub controlling_limit: ControllingTimeoutLimit,
+    pub adapter: &'static str,
+    pub stage: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeCompletionDiagnostics {
+    pub timeout_attribution: Option<TimeoutAttribution>,
+    pub select_rationale_chars: Option<usize>,
+    pub select_rationale_limit: Option<usize>,
+}
+
 #[derive(Debug)]
 pub struct NativeCompletion {
     pub result: std::result::Result<NativeArtifact, NativeReasonCode>,
     pub evidence: NativeAttemptCompletion,
+    pub diagnostics: NativeCompletionDiagnostics,
 }
 
 pub(crate) fn not_started_completion_from_error(error: &anyhow::Error) -> Option<NativeCompletion> {
@@ -904,6 +936,7 @@ pub(crate) fn not_started_completion_from_error(error: &anyhow::Error) -> Option
             reported: Default::default(),
             cancellation: Default::default(),
         },
+        diagnostics: Default::default(),
     })
 }
 pub(super) fn safe_identifier(value: &str) -> bool {

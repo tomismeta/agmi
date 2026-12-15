@@ -561,6 +561,7 @@ impl ModelSlot {
                     },
                 },
             },
+            diagnostics: Default::default(),
         }
     }
     fn capture(
@@ -622,8 +623,14 @@ impl ModelSlot {
                 code.as_str()
             }
         };
-        host.store
-            .finish_model_attempt(&work.producer.operation, &op, &completion.evidence, event)
+        host.store.finish_model_attempt_with_diagnostics(
+            &work.producer.operation,
+            &op,
+            &completion.evidence,
+            event,
+            None,
+            completion.diagnostics.timeout_attribution,
+        )
     }
     async fn cancel(
         &mut self,

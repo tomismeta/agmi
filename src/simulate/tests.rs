@@ -237,6 +237,7 @@ fn fake_ok_answer(text: &str) -> NativeCompletion {
             reported: Default::default(),
             cancellation: Default::default(),
         },
+        diagnostics: Default::default(),
     }
 }
 
@@ -273,6 +274,7 @@ fn fake_ok_select(choice: SelectChoice) -> NativeCompletion {
             reported: Default::default(),
             cancellation: Default::default(),
         },
+        diagnostics: Default::default(),
     }
 }
 
@@ -1241,6 +1243,7 @@ async fn simulate_comparison_emits_neither_eligible_when_both_violate_rules() {
                         reported: Default::default(),
                         cancellation: Default::default(),
                     },
+                    diagnostics: Default::default(),
                 }),
                 _ => unreachable!("unexpected stage"),
             }
@@ -1380,6 +1383,7 @@ async fn simulate_comparison_emits_neither_eligible_when_both_violate_rules() {
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     }),
                     _ => unreachable!("unexpected stage"),
                 }
@@ -1459,6 +1463,7 @@ async fn simulate_comparison_emits_neither_eligible_when_both_violate_rules() {
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     }),
                     _ => unreachable!("unexpected stage"),
                 }
@@ -1717,6 +1722,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     })
                 }
                 _ => unreachable!("unexpected stage in 1-pitch 0-sharpen batch"),
@@ -1798,6 +1804,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                         reported: Default::default(),
                         cancellation: Default::default(),
                     },
+                    diagnostics: Default::default(),
                 }),
                 _ => unreachable!(),
             }
@@ -1883,6 +1890,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                     reported: Default::default(),
                     cancellation: Default::default(),
                 },
+                diagnostics: Default::default(),
             })
         },
     )
@@ -1988,6 +1996,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                                 reported: Default::default(),
                                 cancellation: Default::default(),
                             },
+                            diagnostics: Default::default(),
                         }),
                         _ => unreachable!(),
                     }
@@ -2214,6 +2223,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                     reported: Default::default(),
                     cancellation: Default::default(),
                 },
+                diagnostics: Default::default(),
             })
         },
     )
@@ -2267,6 +2277,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                         reported: Default::default(),
                         cancellation: Default::default(),
                     },
+                    diagnostics: Default::default(),
                 }),
                 _ => unreachable!(),
             }
@@ -2361,6 +2372,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                         reported: Default::default(),
                         cancellation: Default::default(),
                     },
+                    diagnostics: Default::default(),
                 })
             },
         )
@@ -2448,6 +2460,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     }),
                     _ => unreachable!(),
                 }
@@ -2514,6 +2527,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                                         reported: Default::default(),
                                         cancellation: Default::default(),
                                     },
+                                    diagnostics: Default::default(),
                                 })
                             }
                         }
@@ -2578,6 +2592,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
                                 reported: Default::default(),
                                 cancellation: Default::default(),
                             },
+                            diagnostics: Default::default(),
                         }),
                         _ => unreachable!(),
                     }
@@ -3060,6 +3075,7 @@ async fn simulate_max_total_calls_batch_halts_second_epoch_after_unknown() {
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     })
                 }
             }
@@ -3128,6 +3144,7 @@ async fn simulate_max_total_calls_not_started_not_charged_and_unknown_stops_spen
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     })
                 }
             }
@@ -3315,6 +3332,7 @@ async fn qualification_delay_exhausting_run_deadline_returns_not_started_without
     let wall_expired = ExecutionDeadline {
         at: tokio::time::Instant::now() + Duration::from_secs(30),
         unix_seconds: now() - 1,
+        controlling_limit: crate::solver::contract::ControllingTimeoutLimit::WallHeadroom,
     };
     match wall_pending.start_with_launch_deadline(wall_expired) {
         InferenceStart::Finished(done) => {
@@ -3796,6 +3814,7 @@ async fn simulate_failed_slot_reports_exact_timeout_prelaunch_and_comparison_tel
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     })
                 }
             }
@@ -3859,6 +3878,7 @@ async fn simulate_failed_slot_reports_exact_timeout_prelaunch_and_comparison_tel
                     reported: Default::default(),
                     cancellation: Default::default(),
                 },
+                diagnostics: Default::default(),
             })
         },
     )
@@ -3920,6 +3940,7 @@ async fn simulate_failed_slot_reports_exact_timeout_prelaunch_and_comparison_tel
                         reported: Default::default(),
                         cancellation: Default::default(),
                     },
+                    diagnostics: Default::default(),
                 }),
                 _ => unreachable!("unexpected stage"),
             }
@@ -4143,6 +4164,7 @@ async fn simulate_batch_halted_after_unknown_marks_partial_and_distinguishes_tie
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     })
                 }
             }
@@ -4247,6 +4269,7 @@ async fn simulate_failed_slot_reports_clamped_effective_deadline_and_elapsed_sec
                             reported: Default::default(),
                             cancellation: Default::default(),
                         },
+                        diagnostics: Default::default(),
                     })
                 }
             }
@@ -4406,6 +4429,7 @@ async fn simulate_failed_slot_uses_launch_budget_after_preflight_delay() {
                 reported: Default::default(),
                 cancellation: Default::default(),
             },
+            diagnostics: Default::default(),
         })
     };
     let task = crate::solver::contract::AnswerTask::new(crate::solver::SolverRequest {

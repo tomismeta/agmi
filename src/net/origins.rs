@@ -22,6 +22,35 @@ pub const MIN_READ_ATTEMPT_SECONDS: u64 = 1;
 pub const MAX_READ_ATTEMPT_SECONDS: u64 = 60;
 pub const DEFAULT_STICKY_SECONDS: u64 = 300;
 pub const MAX_STICKY_SECONDS: u64 = 3600;
+pub const WINDOW_BUCKET_COUNT: usize = 60;
+pub const SHORT_WINDOW_SECONDS: u64 = 15 * 60;
+pub const LONG_WINDOW_SECONDS: u64 = 60 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFailureReason {
+    Connect,
+    HeaderTimeout,
+    StaleConnection,
+    EdgeUnavailable,
+    UnusableHttp,
+}
+
+impl WindowFailureReason {
+    pub fn from_origin(failure: OriginFailure) -> Self {
+        match failure {
+            OriginFailure::Connect => Self::Connect,
+            OriginFailure::HeaderTimeout => Self::HeaderTimeout,
+            OriginFailure::StaleConnection => Self::StaleConnection,
+            OriginFailure::EdgeUnavailable => Self::EdgeUnavailable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowOutcome {
+    Success,
+    Failure(WindowFailureReason),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OriginFailure {
@@ -457,7 +486,134 @@ impl OriginStatusState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginLatencyHistogram {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub le_250: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub le_1000: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub le_3000: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub le_10000: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub gt_10000: u64,
+}
+
+impl OriginLatencyHistogram {
+    pub fn is_empty(&self) -> bool {
+        self.le_250 == 0
+            && self.le_1000 == 0
+            && self.le_3000 == 0
+            && self.le_10000 == 0
+            && self.gt_10000 == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginWindowEndpoint {
+    pub index: usize,
+    pub role: OriginRole,
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub failures_by_reason: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms_histogram: Option<OriginLatencyHistogram>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginWindowSummary {
+    pub window_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<OriginWindowEndpoint>,
+}
+
+/// Separate sibling snapshot for rolling 15m/1h origin telemetry stored OUTSIDE
+/// `origin_delivery` so `v0.5.0`'s strict `OriginDeliverySnapshot` round-trip validation
+/// remains 100% intact across bidirectional N-1 rollback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginDeliveryWindowsSnapshot {
+    pub policy_revision: String,
+    pub configured_origins: usize,
+    pub sampled_at: i64,
+    pub preference_explanation: String,
+    pub window_15m: OriginWindowSummary,
+    pub window_1h: OriginWindowSummary,
+}
+
+impl OriginDeliveryWindowsSnapshot {
+    pub fn has_activity(&self) -> bool {
+        self.window_15m.origins.iter().any(|o| o.requests > 0)
+            || self.window_1h.origins.iter().any(|o| o.requests > 0)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MinuteBucket {
+    minute: i64,
+    successes: u32,
+    failures: u32,
+    failure_connect: u32,
+    failure_header_timeout: u32,
+    failure_stale_connection: u32,
+    failure_edge_unavailable: u32,
+    failure_unusable_http: u32,
+    latency: [u32; 5],
+}
+
+impl MinuteBucket {
+    fn reset(&mut self, minute: i64) {
+        *self = Self {
+            minute,
+            ..Self::default()
+        };
+    }
+
+    fn record(&mut self, outcome: WindowOutcome, elapsed_ms: Option<u64>) {
+        match outcome {
+            WindowOutcome::Success => self.successes = self.successes.saturating_add(1),
+            WindowOutcome::Failure(reason) => {
+                self.failures = self.failures.saturating_add(1);
+                match reason {
+                    WindowFailureReason::Connect => {
+                        self.failure_connect = self.failure_connect.saturating_add(1);
+                    }
+                    WindowFailureReason::HeaderTimeout => {
+                        self.failure_header_timeout = self.failure_header_timeout.saturating_add(1);
+                    }
+                    WindowFailureReason::StaleConnection => {
+                        self.failure_stale_connection =
+                            self.failure_stale_connection.saturating_add(1);
+                    }
+                    WindowFailureReason::EdgeUnavailable => {
+                        self.failure_edge_unavailable =
+                            self.failure_edge_unavailable.saturating_add(1);
+                    }
+                    WindowFailureReason::UnusableHttp => {
+                        self.failure_unusable_http = self.failure_unusable_http.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if let Some(ms) = elapsed_ms {
+            let slot = if ms <= 250 {
+                0
+            } else if ms <= 1000 {
+                1
+            } else if ms <= 3000 {
+                2
+            } else if ms <= 10_000 {
+                3
+            } else {
+                4
+            };
+            self.latency[slot] = self.latency[slot].saturating_add(1);
+        }
+    }
+}
+
 struct RouterState {
     preferred: usize,
     sticky_until: Option<Instant>,
@@ -469,11 +625,37 @@ struct RouterState {
     logical_requests_attempting_fallback: u64,
     usable_fallback_completions: u64,
     origins: [OriginStatusState; MAX_CANDIDATE_ORIGINS],
+    window_buckets: [[MinuteBucket; WINDOW_BUCKET_COUNT]; MAX_CANDIDATE_ORIGINS],
     generation: u64,
     router_epoch: u64,
     observation_generation: u64,
     telemetry_revision: u64,
+    window_telemetry_revision: u64,
     probe_in_flight: bool,
+}
+
+impl Default for RouterState {
+    fn default() -> Self {
+        Self {
+            preferred: 0,
+            sticky_until: None,
+            preference_until_unix: None,
+            last_switch_at: None,
+            last_failover_at: None,
+            last_switch_reason: None,
+            failover_count: 0,
+            logical_requests_attempting_fallback: 0,
+            usable_fallback_completions: 0,
+            origins: [OriginStatusState::default(); MAX_CANDIDATE_ORIGINS],
+            window_buckets: [[MinuteBucket::default(); WINDOW_BUCKET_COUNT]; MAX_CANDIDATE_ORIGINS],
+            generation: 0,
+            router_epoch: 0,
+            observation_generation: 0,
+            telemetry_revision: 0,
+            window_telemetry_revision: 0,
+            probe_in_flight: false,
+        }
+    }
 }
 
 pub struct ProbeClaim {
@@ -669,6 +851,7 @@ impl OriginRouter {
                 }
                 guard.observation_generation = guard.observation_generation.saturating_add(1);
                 guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
+                guard.window_telemetry_revision = guard.window_telemetry_revision.saturating_add(1);
             }
             Self {
                 plan: new_plan,
@@ -684,6 +867,7 @@ impl OriginRouter {
                 prev.probe_in_flight = false;
                 fresh.observation_generation = prev.observation_generation.saturating_add(1);
                 fresh.telemetry_revision = prev.telemetry_revision.saturating_add(1);
+                fresh.window_telemetry_revision = prev.window_telemetry_revision.saturating_add(1);
             }
             Self {
                 plan: new_plan,
@@ -1089,6 +1273,182 @@ impl OriginRouter {
             .lock()
             .map(|guard| guard.telemetry_revision)
             .unwrap_or(0)
+    }
+
+    pub fn window_telemetry_revision(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|guard| guard.window_telemetry_revision)
+            .unwrap_or(0)
+    }
+
+    pub fn record_window_outcome(
+        &self,
+        origin_index: usize,
+        outcome: WindowOutcome,
+        elapsed_ms: Option<u64>,
+    ) {
+        self.record_window_outcome_at(
+            crate::fs_util::now_unix_seconds(),
+            origin_index,
+            outcome,
+            elapsed_ms,
+        );
+    }
+
+    pub fn record_window_outcome_at(
+        &self,
+        wall_now: i64,
+        origin_index: usize,
+        outcome: WindowOutcome,
+        elapsed_ms: Option<u64>,
+    ) {
+        if wall_now < 0
+            || origin_index >= self.plan.origins.len()
+            || origin_index >= MAX_CANDIDATE_ORIGINS
+        {
+            return;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if self.router_epoch != guard.router_epoch {
+            return;
+        }
+        let minute = wall_now / 60;
+        let slot = (minute.rem_euclid(WINDOW_BUCKET_COUNT as i64)) as usize;
+        let bucket = &mut guard.window_buckets[origin_index][slot];
+        if bucket.minute != minute {
+            bucket.reset(minute);
+        }
+        bucket.record(outcome, elapsed_ms);
+        guard.window_telemetry_revision = guard.window_telemetry_revision.saturating_add(1);
+    }
+
+    pub fn delivery_windows_snapshot(&self) -> OriginDeliveryWindowsSnapshot {
+        self.delivery_windows_snapshot_at(Instant::now(), crate::fs_util::now_unix_seconds())
+    }
+
+    pub fn delivery_windows_snapshot_at(
+        &self,
+        now_instant: Instant,
+        wall_now: i64,
+    ) -> OriginDeliveryWindowsSnapshot {
+        let configured_origins = self.plan.origins.len().min(MAX_CANDIDATE_ORIGINS);
+        let policy_revision = self.plan.effective_revision.clone();
+        let current_minute = wall_now.max(0) / 60;
+        let summarize = |buckets: &[[MinuteBucket; WINDOW_BUCKET_COUNT]; MAX_CANDIDATE_ORIGINS],
+                         window_minutes: i64,
+                         window_seconds: u64| {
+            let min_minute = current_minute.saturating_sub(window_minutes.saturating_sub(1));
+            let mut origins = Vec::with_capacity(configured_origins);
+            for (index, origin_buckets) in buckets.iter().enumerate().take(configured_origins) {
+                let mut successes = 0u64;
+                let mut failures = 0u64;
+                let mut connect = 0u64;
+                let mut header_timeout = 0u64;
+                let mut stale_connection = 0u64;
+                let mut edge_unavailable = 0u64;
+                let mut unusable_http = 0u64;
+                let mut hist = OriginLatencyHistogram::default();
+                for b in origin_buckets {
+                    if b.minute < min_minute || b.minute > current_minute {
+                        continue;
+                    }
+                    if b.successes == 0 && b.failures == 0 {
+                        continue;
+                    }
+                    successes = successes.saturating_add(u64::from(b.successes));
+                    failures = failures.saturating_add(u64::from(b.failures));
+                    connect = connect.saturating_add(u64::from(b.failure_connect));
+                    header_timeout =
+                        header_timeout.saturating_add(u64::from(b.failure_header_timeout));
+                    stale_connection =
+                        stale_connection.saturating_add(u64::from(b.failure_stale_connection));
+                    edge_unavailable =
+                        edge_unavailable.saturating_add(u64::from(b.failure_edge_unavailable));
+                    unusable_http =
+                        unusable_http.saturating_add(u64::from(b.failure_unusable_http));
+                    hist.le_250 = hist.le_250.saturating_add(u64::from(b.latency[0]));
+                    hist.le_1000 = hist.le_1000.saturating_add(u64::from(b.latency[1]));
+                    hist.le_3000 = hist.le_3000.saturating_add(u64::from(b.latency[2]));
+                    hist.le_10000 = hist.le_10000.saturating_add(u64::from(b.latency[3]));
+                    hist.gt_10000 = hist.gt_10000.saturating_add(u64::from(b.latency[4]));
+                }
+                let requests = successes.saturating_add(failures);
+                let mut failures_by_reason = std::collections::BTreeMap::new();
+                for (k, v) in [
+                    ("connect", connect),
+                    ("header_timeout", header_timeout),
+                    ("stale_connection", stale_connection),
+                    ("edge_unavailable", edge_unavailable),
+                    ("unusable_http", unusable_http),
+                ] {
+                    if v > 0 {
+                        failures_by_reason.insert(k.to_owned(), v);
+                    }
+                }
+                origins.push(OriginWindowEndpoint {
+                    index,
+                    role: if index == 0 {
+                        OriginRole::Primary
+                    } else {
+                        OriginRole::Fallback
+                    },
+                    requests,
+                    successes,
+                    failures,
+                    failures_by_reason,
+                    latency_ms_histogram: (!hist.is_empty()).then_some(hist),
+                });
+            }
+            OriginWindowSummary {
+                window_seconds,
+                origins,
+            }
+        };
+        match self.state.lock() {
+            Ok(guard) => {
+                let explanation = if !self.plan.has_fallbacks() {
+                    "primary_only_configured"
+                } else if guard.probe_in_flight {
+                    "primary_probe_in_flight"
+                } else if guard.preferred == 0 {
+                    "primary_healthy"
+                } else if self.plan.sticky_seconds > 0
+                    && guard.sticky_until.is_some_and(|u| now_instant < u)
+                {
+                    "sticky_fallback_active"
+                } else {
+                    "primary_reprobe_due"
+                };
+                OriginDeliveryWindowsSnapshot {
+                    policy_revision,
+                    configured_origins,
+                    sampled_at: wall_now.max(0),
+                    preference_explanation: explanation.to_owned(),
+                    window_15m: summarize(&guard.window_buckets, 15, SHORT_WINDOW_SECONDS),
+                    window_1h: summarize(&guard.window_buckets, 60, LONG_WINDOW_SECONDS),
+                }
+            }
+            Err(_) => {
+                let empty_buckets =
+                    [[MinuteBucket::default(); WINDOW_BUCKET_COUNT]; MAX_CANDIDATE_ORIGINS];
+                OriginDeliveryWindowsSnapshot {
+                    policy_revision,
+                    configured_origins,
+                    sampled_at: wall_now.max(0),
+                    preference_explanation: if self.plan.has_fallbacks() {
+                        "primary_healthy"
+                    } else {
+                        "primary_only_configured"
+                    }
+                    .to_owned(),
+                    window_15m: summarize(&empty_buckets, 15, SHORT_WINDOW_SECONDS),
+                    window_1h: summarize(&empty_buckets, 60, LONG_WINDOW_SECONDS),
+                }
+            }
+        }
     }
 
     pub fn delivery_snapshot(&self) -> OriginDeliverySnapshot {

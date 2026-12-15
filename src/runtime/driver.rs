@@ -71,6 +71,7 @@ impl HostAccess {
                 last_table_prune_at: None,
                 last_runtime_state: None,
                 last_delivery_telemetry_revision: None,
+                last_window_telemetry_revision: None,
                 last_admission_observations: std::array::from_fn(|_| None),
                 fresh_pace: std::array::from_fn(|_| None),
                 last_wait: std::array::from_fn(|_| None),
@@ -667,11 +668,30 @@ impl HostAccess {
                     } else {
                         None
                     };
-                    self.ctx
-                        .store
-                        .heartbeat_with_origin_delivery(updated_delivery.as_ref())?;
+                    let win_rev = self
+                        .ctx
+                        .protocol
+                        .origin_router()
+                        .window_telemetry_revision();
+                    let now_minute = now().max(0) / 60;
+                    let windows_need_refresh = match self.ctx.last_window_telemetry_revision {
+                        None => true,
+                        Some((prev_rev, prev_min, prev_active)) => {
+                            prev_rev != win_rev || (prev_active && prev_min != now_minute)
+                        }
+                    };
+                    let updated_windows =
+                        windows_need_refresh.then(|| self.ctx.protocol.delivery_windows_snapshot());
+                    self.ctx.store.heartbeat_with_origin_delivery(
+                        updated_delivery.as_ref(),
+                        updated_windows.as_ref(),
+                    )?;
                     if updated_delivery.is_some() {
                         self.ctx.last_delivery_telemetry_revision = Some(current_rev);
+                    }
+                    if let Some(ref win) = updated_windows {
+                        self.ctx.last_window_telemetry_revision =
+                            Some((win_rev, win.sampled_at / 60, win.has_activity()));
                     }
                     *last_written = now_instant;
                 }
@@ -679,15 +699,24 @@ impl HostAccess {
             _ => {
                 let delivery_rev = self.ctx.protocol.origin_router().telemetry_revision();
                 let delivery = self.ctx.protocol.delivery_snapshot();
-                self.ctx.store.runtime_state_for_instance(
+                let win_rev = self
+                    .ctx
+                    .protocol
+                    .origin_router()
+                    .window_telemetry_revision();
+                let windows = self.ctx.protocol.delivery_windows_snapshot();
+                self.ctx.store.runtime_state_for_instance_with_windows(
                     &self.ctx.config,
                     self.ctx.reload_blocked,
                     once,
                     Some(&self.ctx.authority_instance),
                     Some(&delivery),
+                    Some(&windows),
                 )?;
                 self.ctx.last_runtime_state = Some((key, now_instant));
                 self.ctx.last_delivery_telemetry_revision = Some(delivery_rev);
+                self.ctx.last_window_telemetry_revision =
+                    Some((win_rev, windows.sampled_at / 60, windows.has_activity()));
                 self.ctx.last_admission_observations = std::array::from_fn(|_| None);
             }
         }
@@ -697,6 +726,7 @@ impl HostAccess {
     pub(in crate::runtime) async fn run_loop(&mut self, once: bool) -> Result<()> {
         self.last_runtime_state = None;
         self.last_delivery_telemetry_revision = None;
+        self.last_window_telemetry_revision = None;
         self.identity_nonblocking = self.controller && !once;
         if self.ctx.controller && self.ctx.config.effective_answer_loop().is_none() {
             self.ctx
@@ -768,6 +798,7 @@ impl HostAccess {
         let stopped_result = self.store.event("runtime_stopped", None);
         self.last_runtime_state = None;
         self.last_delivery_telemetry_revision = None;
+        self.last_window_telemetry_revision = None;
         loop_result?;
         shutdown_result?;
         stopped_result?;

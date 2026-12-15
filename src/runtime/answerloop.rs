@@ -1562,12 +1562,21 @@ impl AnswerLoopSlot {
                         ),
                     },
                 };
-                let observed_route_json = crate::solver::contract::observed_route_value(
+                let mut observed_route_val = crate::solver::contract::observed_route_value(
                     &comp.evidence.reported,
                     fallback_run_id.as_deref(),
-                )
-                .map(|v| serde_json::to_string(&v))
-                .transpose()?;
+                );
+                if let Some(attr) = comp.diagnostics.timeout_attribution {
+                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
+                    obj["timeout_attribution"] = json!({
+                        "controlling_limit": attr.controlling_limit.as_str(),
+                        "adapter": attr.adapter,
+                        "stage": slot.stage.as_str(),
+                    });
+                }
+                let observed_route_json = observed_route_val
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()?;
                 let final_exec = if draft_answer.is_some() {
                     SlotExecution::Completed
                 } else {
@@ -1648,12 +1657,28 @@ impl AnswerLoopSlot {
                     }
                 };
                 let select_failure = comp.evidence.select_failure;
-                let observed_route_json = crate::solver::contract::observed_route_value(
+                let mut observed_route_val = crate::solver::contract::observed_route_value(
                     &comp.evidence.reported,
                     fallback_run_id.as_deref(),
-                )
-                .map(|v| serde_json::to_string(&v))
-                .transpose()?;
+                );
+                if let Some(attr) = comp.diagnostics.timeout_attribution {
+                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
+                    obj["timeout_attribution"] = json!({
+                        "controlling_limit": attr.controlling_limit.as_str(),
+                        "adapter": attr.adapter,
+                        "stage": slot.stage.as_str(),
+                    });
+                }
+                if let Some(chars) = comp.diagnostics.select_rationale_chars {
+                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
+                    obj["select_rationale_chars"] = json!(chars);
+                    if let Some(limit) = comp.diagnostics.select_rationale_limit {
+                        obj["select_rationale_limit"] = json!(limit);
+                    }
+                }
+                let observed_route_json = observed_route_val
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()?;
                 host.store.finish_answerloop_slot(
                     &host.config,
                     &run.binding,
@@ -1724,6 +1749,7 @@ impl AnswerLoopSlot {
                     },
                 },
             },
+            diagnostics: Default::default(),
         }
     }
 }

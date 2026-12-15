@@ -37,6 +37,7 @@ pub(crate) struct PendingLaunch {
 pub(crate) struct ExecutionDeadline {
     pub at: tokio::time::Instant,
     pub unix_seconds: i64,
+    pub controlling_limit: ControllingTimeoutLimit,
 }
 
 impl ExecutionDeadline {
@@ -54,6 +55,11 @@ impl ExecutionDeadline {
         let slot_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
         let wall_ns = u64::try_from(remaining_cap.as_nanos()).unwrap_or(u64::MAX);
         let effective_ns = crate::decision::answer_loop::clamp(slot_ns, wall_ns, u64::MAX)?;
+        let controlling_limit = if slot_ns <= wall_ns {
+            ControllingTimeoutLimit::SlotTimeout
+        } else {
+            ControllingTimeoutLimit::WallHeadroom
+        };
         let effective = Duration::from_nanos(effective_ns);
         let at = now_instant.checked_add(effective)?;
         let target_wall = wall_now.saturating_add(effective);
@@ -61,7 +67,11 @@ impl ExecutionDeadline {
             .unwrap_or(i64::MAX)
             .saturating_add(i64::from(target_wall.subsec_nanos() != 0))
             .min(max_unix_seconds);
-        Some(Self { at, unix_seconds })
+        Some(Self {
+            at,
+            unix_seconds,
+            controlling_limit,
+        })
     }
 
     pub(crate) fn from_run_deadlines(
@@ -83,6 +93,13 @@ impl ExecutionDeadline {
         let wall_ns = u64::try_from(remaining_wall.as_nanos()).unwrap_or(u64::MAX);
         let mono_ns = u64::try_from(remaining_mono.as_nanos()).unwrap_or(u64::MAX);
         let effective_ns = crate::decision::answer_loop::clamp(slot_ns, wall_ns, mono_ns)?;
+        let controlling_limit = if slot_ns <= wall_ns && slot_ns <= mono_ns {
+            ControllingTimeoutLimit::SlotTimeout
+        } else if wall_ns <= mono_ns {
+            ControllingTimeoutLimit::WallHeadroom
+        } else {
+            ControllingTimeoutLimit::MonotonicHeadroom
+        };
         let effective = Duration::from_nanos(effective_ns);
         let at = now_instant.checked_add(effective)?;
         let target_wall = wall_now.saturating_add(effective);
@@ -90,7 +107,36 @@ impl ExecutionDeadline {
             .unwrap_or(i64::MAX)
             .saturating_add(i64::from(target_wall.subsec_nanos() != 0))
             .min(run_deadline_at);
-        Some(Self { at, unix_seconds })
+        Some(Self {
+            at,
+            unix_seconds,
+            controlling_limit,
+        })
+    }
+
+    pub(super) fn expired_limit(self) -> ControllingTimeoutLimit {
+        let instant = tokio::time::Instant::now();
+        let mono_expired = self
+            .at
+            .checked_duration_since(instant)
+            .filter(|d| !d.is_zero())
+            .is_none();
+        if mono_expired {
+            return self.controlling_limit;
+        }
+        let wall_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let wall_expired = u64::try_from(self.unix_seconds)
+            .ok()
+            .and_then(|s| Duration::from_secs(s).checked_sub(wall_now))
+            .filter(|d| !d.is_zero())
+            .is_none();
+        if wall_expired {
+            ControllingTimeoutLimit::WallHeadroom
+        } else {
+            self.controlling_limit
+        }
     }
 
     pub(super) fn remaining_before_spawn(self) -> Option<(Duration, u64)> {
@@ -193,7 +239,50 @@ enum Received {
         model: String,
         request: NativeRequest,
         evidence: NativeAttemptCompletion,
+        deadline: ExecutionDeadline,
     },
+}
+
+fn adapter_name(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Hermes => "hermes",
+        Harness::Omp => "omp",
+        Harness::Openclaw => "openclaw",
+    }
+}
+
+fn request_stage_name(request: &NativeRequest) -> &'static str {
+    match request {
+        NativeRequest::Answer(_) => "answer",
+        NativeRequest::Grade(_) => "judge",
+        NativeRequest::Sharpen(_) => "sharpen",
+        NativeRequest::Select(_) => "select",
+    }
+}
+
+fn is_timeout_reason(code: NativeReasonCode) -> bool {
+    matches!(
+        code,
+        NativeReasonCode::ModelDeadlineExceeded
+            | NativeReasonCode::HermesTimeout
+            | NativeReasonCode::OpenclawTimeout
+    )
+}
+
+fn attach_timeout_attribution(
+    mut comp: NativeCompletion,
+    deadline: ExecutionDeadline,
+    harness: Harness,
+    request: &NativeRequest,
+) -> NativeCompletion {
+    if is_timeout_reason(comp.evidence.reason_code) {
+        comp.diagnostics.timeout_attribution = Some(TimeoutAttribution {
+            controlling_limit: deadline.expired_limit(),
+            adapter: adapter_name(harness),
+            stage: request_stage_name(request),
+        });
+    }
+    comp
 }
 
 impl ReceivedInference {
@@ -205,6 +294,7 @@ impl ReceivedInference {
                 model,
                 request,
                 mut evidence,
+                deadline,
             } => {
                 // The receiving controller is the sole owner that can validate
                 // a delivered omp terminal or classify its absence on shutdown.
@@ -213,7 +303,8 @@ impl ReceivedInference {
                     evidence.cancellation.remote_run_stop = RemoteRunStop::NotRequested;
                 }
                 let result = envelope.and_then(|output| validated_result(&request, output));
-                inference_completion(result, evidence)
+                let comp = inference_completion(result, evidence);
+                attach_timeout_attribution(comp, deadline, Harness::Omp, &request)
             }
         }
     }
@@ -303,6 +394,7 @@ fn inference_completion(
             NativeCompletion {
                 result: Ok(artifact),
                 evidence: facts,
+                diagnostics: Default::default(),
             }
         }
         Err(error) => failed(error, facts),
@@ -384,9 +476,15 @@ fn failed(error: anyhow::Error, mut facts: NativeAttemptCompletion) -> NativeCom
             },
         };
     }
+    let rationale_detail = error.downcast_ref::<SelectRationaleLengthDetail>().copied();
     NativeCompletion {
         result: Err(code),
         evidence: facts,
+        diagnostics: NativeCompletionDiagnostics {
+            timeout_attribution: None,
+            select_rationale_chars: rationale_detail.map(|d| d.chars),
+            select_rationale_limit: rationale_detail.map(|d| d.limit),
+        },
     }
 }
 /// Allocate private preflight state and start any immediate native discovery.
@@ -419,6 +517,7 @@ pub(crate) fn start_preflight_with_invocation(
             unix_seconds: i64::try_from(wall.as_secs())
                 .unwrap_or(i64::MAX)
                 .saturating_add(i64::from(wall.subsec_nanos() != 0)),
+            controlling_limit: ControllingTimeoutLimit::SlotTimeout,
         };
         let model = selection.config();
         ensure!(
@@ -625,10 +724,17 @@ impl PreflightFlight {
                 }
                 drop(self.scratch);
                 match outcome {
-                    Ok(Err(error)) => PreflightCompletion::Finished(failed(error, facts)),
-                    Err(_) => PreflightCompletion::Finished(failed(
-                        SolverNotStarted("model_deadline_exceeded").into(),
-                        facts,
+                    Ok(Err(error)) => PreflightCompletion::Finished(attach_timeout_attribution(
+                        failed(error, facts),
+                        self.execution_deadline,
+                        self.model.harness,
+                        &self.request,
+                    )),
+                    Err(_) => PreflightCompletion::Finished(attach_timeout_attribution(
+                        failed(SolverNotStarted("model_deadline_exceeded").into(), facts),
+                        self.execution_deadline,
+                        self.model.harness,
+                        &self.request,
                     )),
                     Ok(Ok(_)) => unreachable!(),
                 }
@@ -726,9 +832,11 @@ impl PendingLaunch {
                 if deadline.remaining_before_spawn().is_none() || deadline_mismatch {
                     drop(session);
                     drop(scratch);
-                    return InferenceStart::Finished(Box::new(failed(
-                        NativeFailure("model_deadline_exceeded").into(),
-                        post_admit,
+                    return InferenceStart::Finished(Box::new(attach_timeout_attribution(
+                        failed(NativeFailure("model_deadline_exceeded").into(), post_admit),
+                        deadline,
+                        model.harness,
+                        &request,
                     )));
                 }
                 if !session.is_healthy() {
@@ -759,9 +867,11 @@ impl PendingLaunch {
             } => {
                 let facts = evidence(NativePhase::Inference, Some(preflight_started_at), None);
                 if deadline_mismatch || deadline.remaining_before_spawn().is_none() {
-                    return InferenceStart::Finished(Box::new(failed(
-                        SolverNotStarted("model_deadline_exceeded").into(),
-                        facts,
+                    return InferenceStart::Finished(Box::new(attach_timeout_attribution(
+                        failed(SolverNotStarted("model_deadline_exceeded").into(), facts),
+                        deadline,
+                        model.harness,
+                        &request,
                     )));
                 }
                 if !is_executable_file(&executable) {
@@ -779,9 +889,11 @@ impl PendingLaunch {
                     )));
                 }
                 let Some((remaining, deadline_unix_ms)) = deadline.remaining_before_spawn() else {
-                    return InferenceStart::Finished(Box::new(failed(
-                        SolverNotStarted("model_deadline_exceeded").into(),
-                        facts,
+                    return InferenceStart::Finished(Box::new(attach_timeout_attribution(
+                        failed(SolverNotStarted("model_deadline_exceeded").into(), facts),
+                        deadline,
+                        model.harness,
+                        &request,
                     )));
                 };
                 let encoded = match payload {
@@ -813,9 +925,11 @@ impl PendingLaunch {
                     std::thread::sleep(delay);
                 }
                 if deadline.remaining_before_spawn().is_none() {
-                    return InferenceStart::Finished(Box::new(failed(
-                        SolverNotStarted("model_deadline_exceeded").into(),
-                        facts,
+                    return InferenceStart::Finished(Box::new(attach_timeout_attribution(
+                        failed(SolverNotStarted("model_deadline_exceeded").into(), facts),
+                        deadline,
+                        model.harness,
+                        &request,
                     )));
                 }
                 match spawn_native(&executable, arg0.as_deref(), &args, &scratch.0) {
@@ -898,10 +1012,14 @@ impl InferenceFlight {
                     };
                     // Publish BEFORE awaiting process reap so shutdown cannot replace
                     // `model_deadline_exceeded` with `interrupted`.
-                    let _ = sender.send(ReceivedInference(Received::Finished(failed(
-                        NativeFailure("model_deadline_exceeded").into(),
-                        facts,
-                    ))));
+                    let _ = sender.send(ReceivedInference(Received::Finished(
+                        attach_timeout_attribution(
+                            failed(NativeFailure("model_deadline_exceeded").into(), facts),
+                            deadline,
+                            model.harness,
+                            &request,
+                        ),
+                    )));
                     wake.notify_one();
                     let _ = session.stop_and_observe().await;
                     drop(session);
@@ -917,6 +1035,7 @@ impl InferenceFlight {
                             model: model.model,
                             request,
                             evidence: facts,
+                            deadline,
                         }));
                         wake.notify_one();
                         omp::cleanup(*session, deadline).await;
@@ -930,6 +1049,7 @@ impl InferenceFlight {
                             model: model.model,
                             request,
                             evidence: facts,
+                            deadline,
                         }));
                         wake.notify_one();
                         omp::cleanup(*session, deadline).await;
@@ -950,6 +1070,7 @@ impl InferenceFlight {
                             model: model.model,
                             request,
                             evidence: facts,
+                            deadline,
                         }));
                         wake.notify_one();
                         let _ = session.stop_and_observe().await;
@@ -966,10 +1087,14 @@ impl InferenceFlight {
                 if deadline.remaining_before_spawn().is_none() {
                     drop(child);
                     drop(scratch);
-                    let _ = sender.send(ReceivedInference(Received::Finished(failed(
-                        NativeFailure("model_deadline_exceeded").into(),
-                        facts,
-                    ))));
+                    let _ = sender.send(ReceivedInference(Received::Finished(
+                        attach_timeout_attribution(
+                            failed(NativeFailure("model_deadline_exceeded").into(), facts),
+                            deadline,
+                            model.harness,
+                            &request,
+                        ),
+                    )));
                     wake.notify_one();
                     return;
                 }
@@ -1051,9 +1176,14 @@ impl InferenceFlight {
                     .unwrap_or_else(|_| Err(NativeFailure("model_deadline_exceeded").into()));
                 drop(child);
                 drop(scratch);
-                let _ = sender.send(ReceivedInference(Received::Finished(inference_completion(
-                    result, facts,
-                ))));
+                let _ = sender.send(ReceivedInference(Received::Finished(
+                    attach_timeout_attribution(
+                        inference_completion(result, facts),
+                        deadline,
+                        model.harness,
+                        &request,
+                    ),
+                )));
                 wake.notify_one();
             }
         }

@@ -211,6 +211,27 @@ pub(super) struct InterventionView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct TimeoutAttributionView {
+    pub(super) controlling_limit: Option<String>,
+    pub(super) adapter: Option<String>,
+    pub(super) stage: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct AnswerLoopObservabilityView {
+    pub(super) usage_coverage: Option<String>,
+    pub(super) reported_calls: Option<u64>,
+    pub(super) executed_calls: Option<u64>,
+    pub(super) duration_seconds: Option<u64>,
+    pub(super) max_slot_duration_seconds: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) highlights: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct AnswerLoopStripView {
     pub(super) operation_id: Option<i64>,
     pub(super) operation_state: Option<String>,
@@ -232,6 +253,8 @@ pub(super) struct AnswerLoopStripView {
     pub(super) linked_retry_state: Option<String>,
     pub(super) linked_retry_txid_present: Option<bool>,
     pub(super) linked_retry_payload_reused: Option<bool>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) observability: Option<AnswerLoopObservabilityView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -462,6 +485,64 @@ pub(super) struct OriginDeliveryView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct OriginLatencyHistogramView {
+    pub(super) le_250: Option<u64>,
+    pub(super) le_1000: Option<u64>,
+    pub(super) le_3000: Option<u64>,
+    pub(super) le_10000: Option<u64>,
+    pub(super) gt_10000: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct OriginWindowEndpointView {
+    pub(super) index: Option<u64>,
+    pub(super) role: Option<String>,
+    pub(super) requests: Option<u64>,
+    pub(super) successes: Option<u64>,
+    pub(super) failures: Option<u64>,
+    #[serde(deserialize_with = "de_u64_map")]
+    pub(super) failures_by_reason: BTreeMap<String, u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) latency_ms_histogram: Option<OriginLatencyHistogramView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct OriginWindowSummaryView {
+    pub(super) window_seconds: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) origins: Vec<OriginWindowEndpointView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct OriginDeliveryWindowsView {
+    pub(super) configured_origins: Option<u64>,
+    pub(super) sampled_at: Option<i64>,
+    pub(super) preference_explanation: Option<String>,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) window_15m: OriginWindowSummaryView,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) window_1h: OriginWindowSummaryView,
+}
+
+impl OriginDeliveryWindowsView {
+    pub(super) fn has_activity(&self) -> bool {
+        self.window_15m
+            .origins
+            .iter()
+            .any(|o| o.requests.unwrap_or(0) > 0)
+            || self
+                .window_1h
+                .origins
+                .iter()
+                .any(|o| o.requests.unwrap_or(0) > 0)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct OriginPolicyView {
     pub(super) status: Option<String>,
     pub(super) configured: Option<bool>,
@@ -530,6 +611,8 @@ pub(super) struct DiagnosticView {
     pub(super) release_advisory: Option<ReleaseAdvisoryView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery: Option<OriginDeliveryView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) next_actions: Vec<Value>,
 }
@@ -657,6 +740,8 @@ pub(super) struct HealthSummaryView {
     pub(super) answerloop: Option<AnswerLoopStripView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery: Option<OriginDeliveryView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) issues: Vec<String>,
     #[serde(deserialize_with = "de_vec")]
@@ -830,13 +915,35 @@ pub(super) struct DiscardedUsageView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct EpochUsageSummaryView {
+    pub(super) executed_calls: Option<u64>,
+    pub(super) reported_calls: Option<u64>,
+    pub(super) missing_usage_calls: Option<u64>,
+    pub(super) coverage: Option<String>,
+    pub(super) input_tokens: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
+    pub(super) cache_read_tokens: Option<u64>,
+    pub(super) cache_write_tokens: Option<u64>,
+    pub(super) reasoning_tokens: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct EpochSummaryView {
+    pub(super) answer_rows: Option<u64>,
+    pub(super) submitted_answer_rows: Option<u64>,
+    pub(super) unsent_answer_rows: Option<u64>,
     pub(super) graded: Option<u64>,
     pub(super) passed: Option<u64>,
     pub(super) failed: Option<u64>,
     pub(super) expired: Option<u64>,
     pub(super) pending_as_of_close: Option<u64>,
     pub(super) unknown_answer_outcomes: Option<u64>,
+    pub(super) submitted_unknown_answer_outcomes: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) usage_summary: Option<EpochUsageSummaryView>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) observability_highlights: Vec<String>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) quality_telemetry: Option<QualityTelemetryView>,
     #[serde(deserialize_with = "de_obj")]
@@ -886,6 +993,10 @@ pub(super) struct EpochSlotSummaryView {
     pub(super) stage: Option<String>,
     pub(super) outcome: Option<String>,
     pub(super) duration_seconds: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) timeout_attribution: Option<TimeoutAttributionView>,
+    pub(super) rationale_chars: Option<u64>,
+    pub(super) rationale_limit: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -911,6 +1022,9 @@ pub(super) struct EpochAnswerLoopView {
     pub(super) slots: Vec<EpochSlotSummaryView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) usage: Option<EpochUsageView>,
+    pub(super) usage_coverage: Option<String>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) observability: Option<AnswerLoopObservabilityView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -921,6 +1035,8 @@ pub(super) struct EpochRowView {
     pub(super) work_epoch: Option<u64>,
     pub(super) local_effect: Option<String>,
     pub(super) supersession_reason: Option<String>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) timeout_attribution: Option<TimeoutAttributionView>,
     pub(super) mode: Option<String>,
     pub(super) payload_reused: Option<bool>,
     pub(super) reused_from_operation_id: Option<i64>,
@@ -944,6 +1060,7 @@ pub(super) struct EpochRowView {
     pub(super) answerloop: Option<EpochAnswerLoopView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) usage: Option<EpochUsageView>,
+    pub(super) usage_coverage: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1125,6 +1242,8 @@ pub(super) struct ReadsView {
     pub(super) reads_truncated: Option<bool>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery: Option<OriginDeliveryView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) reads: Vec<ReadRowView>,
 }

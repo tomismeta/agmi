@@ -499,6 +499,12 @@ impl Protocol {
         self.router.delivery_snapshot()
     }
 
+    pub(crate) fn delivery_windows_snapshot(
+        &self,
+    ) -> crate::net::origins::OriginDeliveryWindowsSnapshot {
+        self.router.delivery_windows_snapshot()
+    }
+
     pub(crate) fn delivery_generation(&self) -> u64 {
         self.router.delivery_generation()
     }
@@ -963,6 +969,8 @@ impl Protocol {
                     return Err(error);
                 }
             };
+            let attempt_started = Instant::now();
+            let mut attempt_window_recorded = false;
             let use_header_budget = !plan.is_effect && attempt_plan.unvisited_distinct() > 0;
             let execute_result = if use_header_budget {
                 let header_budget = attempt_plan
@@ -977,6 +985,15 @@ impl Protocol {
 
             let mut response = match execute_result {
                 Err(()) => {
+                    let elapsed_ms =
+                        attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    router.record_window_outcome(
+                        current_origin,
+                        crate::net::origins::WindowOutcome::Failure(
+                            crate::net::origins::WindowFailureReason::HeaderTimeout,
+                        ),
+                        Some(elapsed_ms),
+                    );
                     router.record_origin_failure(
                         current_origin,
                         OriginFailure::HeaderTimeout,
@@ -1021,6 +1038,17 @@ impl Protocol {
                     } else {
                         (routing_kernel::AttemptOutcome::PostSendOrBodyFailure, None)
                     };
+                    let elapsed_ms =
+                        attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    let win_reason = outage_reason.map_or(
+                        crate::net::origins::WindowFailureReason::UnusableHttp,
+                        crate::net::origins::WindowFailureReason::from_origin,
+                    );
+                    router.record_window_outcome(
+                        current_origin,
+                        crate::net::origins::WindowOutcome::Failure(win_reason),
+                        Some(elapsed_ms),
+                    );
                     if let Some(failure) = outage_reason {
                         router.record_origin_failure(current_origin, failure, endpoint_class);
                         if !plan.is_effect
@@ -1114,6 +1142,15 @@ impl Protocol {
             let bytes = match Self::read_bounded_body(&mut response, deadline_at).await {
                 Ok(bytes) => bytes,
                 Err(failure) => {
+                    let elapsed_ms =
+                        attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    router.record_window_outcome(
+                        current_origin,
+                        crate::net::origins::WindowOutcome::Failure(
+                            crate::net::origins::WindowFailureReason::UnusableHttp,
+                        ),
+                        Some(elapsed_ms),
+                    );
                     router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     return Ok(unavailable(failure));
                 }
@@ -1138,6 +1175,15 @@ impl Protocol {
                 attempt_plan.budget(),
             );
             if http_outcome == routing_kernel::AttemptOutcome::EdgeOutageHttp {
+                let elapsed_ms = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                router.record_window_outcome(
+                    current_origin,
+                    crate::net::origins::WindowOutcome::Failure(
+                        crate::net::origins::WindowFailureReason::EdgeUnavailable,
+                    ),
+                    Some(elapsed_ms),
+                );
+                attempt_window_recorded = true;
                 router.record_origin_failure(
                     current_origin,
                     OriginFailure::EdgeUnavailable,
@@ -1165,6 +1211,17 @@ impl Protocol {
             ) {
                 Ok(decoded) => decoded,
                 Err(failure) => {
+                    if !attempt_window_recorded {
+                        let elapsed_ms =
+                            attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        router.record_window_outcome(
+                            current_origin,
+                            crate::net::origins::WindowOutcome::Failure(
+                                crate::net::origins::WindowFailureReason::UnusableHttp,
+                            ),
+                            Some(elapsed_ms),
+                        );
+                    }
                     router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     if body_contains_secret(&bytes, credential) {
                         return Ok(unavailable(ReadFailure::CredentialEchoRedacted));
@@ -1192,6 +1249,17 @@ impl Protocol {
             // commit any failed-probe outcome once at exit rather than mid-loop.
             let usable_origin_response =
                 (200..=299).contains(&status) && hosted.response.read_failure.is_none();
+            if !attempt_window_recorded {
+                let elapsed_ms = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let win_outcome = if usable_origin_response {
+                    crate::net::origins::WindowOutcome::Success
+                } else {
+                    crate::net::origins::WindowOutcome::Failure(
+                        crate::net::origins::WindowFailureReason::UnusableHttp,
+                    )
+                };
+                router.record_window_outcome(current_origin, win_outcome, Some(elapsed_ms));
+            }
             if usable_origin_response {
                 router.record_success(
                     &mut attempt_plan,
