@@ -1145,7 +1145,7 @@ jobs:
               --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
 
   acceptance-systemd-managed-n-minus-one:
-    name: Acceptance — systemd managed N-1 (v0.4.4)
+    name: Acceptance — systemd managed N-1 (v0.5.0)
     needs:
       - plan
       - release-musl
@@ -1169,8 +1169,8 @@ jobs:
           fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
           fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
           fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
-      - name: Fetch verified published v0.4.4 fixture
-        run: tools/fetch-release-fixture.sh v0.4.4
+      - name: Fetch verified published v0.5.0 fixture
+        run: tools/fetch-release-fixture.sh v0.5.0
       - name: Isolated systemd managed N-1 suite
         timeout-minutes: 10
         env:
@@ -1180,12 +1180,12 @@ jobs:
             --name "agmi-managed-n1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --image "$FIXTURE_IMAGE_ID" \
             --binary "$RUNNER_TEMP/musl-bin/agmi" \
-            --mount "$AGMI_V044_BINARY:/input/agmi-v044:ro" \
+            --mount "$AGMI_V050_BINARY:/input/agmi-v050:ro" \
             --wait-user-systemd \
             --as-fixture-user \
             --timeout 240 \
             -- python3 -B -u /src/tests/systemd_smoke.py /input/agmi --suite managed-n-minus-one \
-              --old-binary /input/agmi-v044 --old-sha256 "$AGMI_V044_SHA256"
+              --old-binary /input/agmi-v050 --old-sha256 "$AGMI_V050_SHA256"
 
   acceptance-storage-runtime:
     name: Acceptance — storage runtime
@@ -1478,7 +1478,7 @@ jobs:
           python3 -B tests/transport_fixture.py --binary "$bin"
 
   acceptance-n-minus-one:
-    name: Acceptance — bidirectional N-1 rollback drill (v0.4.4)
+    name: Acceptance — bidirectional N-1 rollback drill (v0.5.0)
     needs:
       - plan
       - release-musl
@@ -1499,9 +1499,9 @@ jobs:
           artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/cand-bin
-      - name: Fetch verified published v0.4.4 fixture
-        run: tools/fetch-release-fixture.sh v0.4.4
-      - name: Verify candidate and published v0.4.4 prior binary and run drill
+      - name: Fetch verified published v0.5.0 fixture
+        run: tools/fetch-release-fixture.sh v0.5.0
+      - name: Verify candidate and published v0.5.0 prior binary and run drill
         env:
           CAND_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
         run: |
@@ -1513,7 +1513,7 @@ jobs:
           sudo rm -rf "$stage"
           sudo install -d -m 0755 "$stage"
           sudo install -m 0755 "$cand" "$stage/cand-agmi"
-          sudo install -m 0755 "$AGMI_V044_BINARY" "$stage/prior-agmi"
+          sudo install -m 0755 "$AGMI_V050_BINARY" "$stage/prior-agmi"
           sudo install -m 0644 "$PWD/tools/rollback-drill.py" "$stage/rollback-drill.py"
           n1_user="agmi-n1-${GITHUB_RUN_ID}"
           sudo useradd -m -s /bin/bash "$n1_user"
@@ -1523,7 +1523,7 @@ jobs:
             AGMI_ROLLBACK_ISOLATED_UID=1 \
             AGMI_PRIOR_BIN="$stage/prior-agmi" \
             python3 -B "$stage/rollback-drill.py" \
-              --prior v0.4.4 \
+              --prior v0.5.0 \
               --candidate "$stage/cand-agmi" \
               --candidate-sha256 "$CAND_SHA256" \
               --expected-candidate-commit "$GITHUB_SHA"

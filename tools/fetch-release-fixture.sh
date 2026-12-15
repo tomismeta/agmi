@@ -7,6 +7,7 @@ usage() {
 Usage:
   tools/fetch-release-fixture.sh v0.3.2
   tools/fetch-release-fixture.sh v0.4.4
+  tools/fetch-release-fixture.sh v0.5.0
   tools/fetch-release-fixture.sh omp <version> <sha256>
 EOF
 }
@@ -77,6 +78,35 @@ case "$1" in
     chmod 0755 "$v044_bin"
     if [[ -n "${GITHUB_ENV:-}" ]]; then
       printf 'AGMI_V044_BINARY=%s\nAGMI_V044_SHA256=%s\n' "$v044_bin" "$binary_sha" >> "$GITHUB_ENV"
+    fi
+    ;;
+  v0.5.0)
+    (( $# == 1 )) || { usage; exit 2; }
+    : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
+    v050_dir="$RUNNER_TEMP/agmi-v050"
+    rm -rf "$v050_dir"
+    mkdir -p "$v050_dir"
+    build_info="$v050_dir/BUILD-INFO.txt"
+    tarball="$v050_dir/agmi-v0.5.0.tar.gz"
+    binary_sha="6877f5bdf88658d739dc149ea509ed91e759497e51cd2c34d3e72abf7da79e94"
+    fetch_https \
+      "https://github.com/tomismeta/agmi/releases/download/v0.5.0/BUILD-INFO.txt" \
+      "$build_info"
+    verify_sha256 "ea174a55fd1c8450cd4233265ec8686fbd676663b1750cf05f213b9c148b747a" "$build_info"
+    grep -Fx "package_version=0.5.0" "$build_info"
+    grep -Fx "commit=4b6cd729bfbae1df44370c85afd42c1899e21263" "$build_info"
+    grep -Fx "binary_sha256=$binary_sha" "$build_info"
+    fetch_https \
+      "https://github.com/tomismeta/agmi/releases/download/v0.5.0/agmi-v0.5.0-x86_64-unknown-linux-musl.tar.gz" \
+      "$tarball"
+    verify_sha256 "d918d362f17f311d301b6ca4d0c577c65c63dfa3aa1eb81af21de8a319d53e64" "$tarball"
+    tar -xzf "$tarball" -C "$v050_dir"
+    v050_bin="$(find "$v050_dir" -type f -name agmi | head -n 1)"
+    test -n "$v050_bin" && test -f "$v050_bin" && test ! -L "$v050_bin"
+    verify_sha256 "$binary_sha" "$v050_bin"
+    chmod 0755 "$v050_bin"
+    if [[ -n "${GITHUB_ENV:-}" ]]; then
+      printf 'AGMI_V050_BINARY=%s\nAGMI_V050_SHA256=%s\n' "$v050_bin" "$binary_sha" >> "$GITHUB_ENV"
     fi
     ;;
   omp)

@@ -62,24 +62,24 @@ class TestRollbackDrillAdmission(unittest.TestCase):
     def test_rejects_reversed_roles_in_explicit_mode(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            cand = self.make_fake_agmi(root, "cand", "0.5.0", "b" * 40)
+            cand = self.make_fake_agmi(root, "cand", "0.5.1", "b" * 40)
             prior = self.make_fake_agmi(
                 root,
                 "prior",
-                "0.4.4",
-                self.mod.PRIOR_V044["commit"],
+                "0.5.0",
+                self.mod.PRIOR_V050["commit"],
             )
             csha = self.mod.sha256_file(str(cand))
             psha = self.mod.sha256_file(str(prior))
             with self.assertRaises(SystemExit) as ctx:
                 self.mod.validate_binaries(str(cand), csha, str(prior), psha, False)
-            self.assertIn("pinned prior v0.4.4", str(ctx.exception))
+            self.assertIn("pinned prior v0.5.0", str(ctx.exception))
 
     def test_rejects_missing_prior_sha256(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            p = self.make_fake_agmi(root, "prior", "0.4.4", self.mod.PRIOR_V044["commit"])
-            c = self.make_fake_agmi(root, "cand", "0.5.0", "b" * 40)
+            p = self.make_fake_agmi(root, "prior", "0.5.0", self.mod.PRIOR_V050["commit"])
+            c = self.make_fake_agmi(root, "cand", "0.5.1", "b" * 40)
             old_env = os.environ.pop("AGMI_PRIOR_SHA256", None)
             try:
                 with self.assertRaises(SystemExit) as ctx:
@@ -92,8 +92,8 @@ class TestRollbackDrillAdmission(unittest.TestCase):
     def test_rejects_same_version_and_commit_different_bytes(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            p = self.make_fake_agmi(root, "prior", "0.4.4", self.mod.PRIOR_V044["commit"])
-            c = self.make_fake_agmi(root, "cand", "0.4.4", self.mod.PRIOR_V044["commit"])
+            p = self.make_fake_agmi(root, "prior", "0.5.0", self.mod.PRIOR_V050["commit"])
+            c = self.make_fake_agmi(root, "cand", "0.5.0", self.mod.PRIOR_V050["commit"])
             c.write_text(c.read_text() + "\n")
             os.chmod(c, 0o700)
             psha = self.mod.sha256_file(str(p))
@@ -105,8 +105,8 @@ class TestRollbackDrillAdmission(unittest.TestCase):
     def test_rejects_digest_mismatch(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            p = self.make_fake_agmi(root, "prior", "0.4.4", self.mod.PRIOR_V044["commit"])
-            c = self.make_fake_agmi(root, "cand", "0.5.0", "b" * 40)
+            p = self.make_fake_agmi(root, "prior", "0.5.0", self.mod.PRIOR_V050["commit"])
+            c = self.make_fake_agmi(root, "cand", "0.5.1", "b" * 40)
             with self.assertRaises(SystemExit) as ctx:
                 self.mod.validate_binaries(str(p), "0" * 64, str(c), None, True)
             self.assertIn("SHA-256 mismatch", str(ctx.exception))
@@ -118,8 +118,8 @@ class TestRollbackDrillAdmission(unittest.TestCase):
             decoy_dir = root / "decoy"
             stage.mkdir()
             decoy_dir.mkdir()
-            prior = self.make_fake_agmi(stage, "prior", "0.4.4", self.mod.PRIOR_V044["commit"])
-            staged = self.make_fake_agmi(stage, "agmi", "0.5.0", "c" * 40)
+            prior = self.make_fake_agmi(stage, "prior", "0.5.0", self.mod.PRIOR_V050["commit"])
+            staged = self.make_fake_agmi(stage, "agmi", "0.5.1", "c" * 40)
             self.make_fake_agmi(decoy_dir, "agmi", "9.9.9", "d" * 40)
             psha = self.mod.sha256_file(str(prior))
             csha = self.mod.sha256_file(str(staged))
@@ -148,7 +148,7 @@ class TestRollbackDrillAdmission(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             info = json.loads(proc.stdout)
-            self.assertEqual(info["cand_manifest"]["package_version"], "0.5.0")
+            self.assertEqual(info["cand_manifest"]["package_version"], "0.5.1")
             self.assertEqual(info["cand_manifest"]["commit"], "c" * 40)
             self.assertEqual(os.path.realpath(info["cand_path"]), os.path.realpath(str(staged)))
 
@@ -170,15 +170,15 @@ class TestRollbackDrillAdmission(unittest.TestCase):
             p = self.make_fake_agmi(
                 root,
                 "prior",
-                "0.4.4",
-                self.mod.PRIOR_V044["commit"],
+                "0.5.0",
+                self.mod.PRIOR_V050["commit"],
                 target="aarch64-apple-darwin",
                 profile="debug",
             )
             c = self.make_fake_agmi(
                 root,
                 "cand",
-                "0.5.0",
+                "0.5.1",
                 "b" * 40,
                 target="aarch64-apple-darwin",
                 profile="debug",

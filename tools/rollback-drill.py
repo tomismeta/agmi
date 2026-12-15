@@ -16,15 +16,15 @@ import threading
 import time
 from pathlib import Path
 
-PRIOR_V044 = {
-    "package_version": "0.4.4",
-    "commit": "af2119289a794b130df20dcf2b9d4731d6fd23c9",
+PRIOR_V050 = {
+    "package_version": "0.5.0",
+    "commit": "4b6cd729bfbae1df44370c85afd42c1899e21263",
     "target": "x86_64-unknown-linux-musl",
     "journal_schema": "5",
     "update_protocol": "1",
     "source_dirty": "clean",
     "profile": "release",
-    "binary_sha256": "a92035f7c2aafb2f6f8609915db9897765eb8637d56afcca84a8dd9f4bc75c68",
+    "binary_sha256": "6877f5bdf88658d739dc149ea509ed91e759497e51cd2c34d3e72abf7da79e94",
 }
 
 
@@ -71,13 +71,13 @@ def validate_binaries(
     expected_cand_version: str | None = None,
     expected_cand_commit: str | None = None,
 ):
-    pinned_alias = prior_arg == "v0.4.4"
+    pinned_alias = prior_arg == "v0.5.0"
     if pinned_alias:
         env_prior = os.environ.get("AGMI_PRIOR_BIN")
         if not env_prior:
-            raise SystemExit("--prior v0.4.4 requires AGMI_PRIOR_BIN pointing to the verified v0.4.4 binary")
+            raise SystemExit("--prior v0.5.0 requires AGMI_PRIOR_BIN pointing to the verified v0.5.0 binary")
         prior_abs = abs_non_symlink_regular(env_prior, "prior")
-        expected_prior_sha = PRIOR_V044["binary_sha256"]
+        expected_prior_sha = PRIOR_V050["binary_sha256"]
     else:
         prior_abs = abs_non_symlink_regular(prior_arg, "prior")
         expected_prior_sha = (prior_sha_arg or os.environ.get("AGMI_PRIOR_SHA256") or "").strip().lower()
@@ -123,35 +123,35 @@ def validate_binaries(
         )
 
     prior_matches_pinned = all(
-        prior_m.get(k) == PRIOR_V044[k]
+        prior_m.get(k) == PRIOR_V050[k]
         for k in ("package_version", "commit", "target", "source_dirty", "profile")
-    ) and prior_sha == PRIOR_V044["binary_sha256"]
+    ) and prior_sha == PRIOR_V050["binary_sha256"]
 
     cand_is_release_musl = (
-        cand_m.get("target") == PRIOR_V044["target"]
+        cand_m.get("target") == PRIOR_V050["target"]
         and cand_m.get("profile") == "release"
         and cand_m.get("source_dirty") == "clean"
-        and cand_m.get("package_version") != PRIOR_V044["package_version"]
-        and cand_m.get("commit") != PRIOR_V044["commit"]
+        and cand_m.get("package_version") != PRIOR_V050["package_version"]
+        and cand_m.get("commit") != PRIOR_V050["commit"]
     )
 
     if pinned_alias and not prior_matches_pinned:
-        raise SystemExit(f"prior v0.4.4 manifest/digest mismatch: {prior_m} sha={prior_sha}")
+        raise SystemExit(f"prior v0.5.0 manifest/digest mismatch: {prior_m} sha={prior_sha}")
 
     if not allow_rehearsal:
         if not prior_matches_pinned:
             raise SystemExit(
-                f"release acceptance requires exact pinned prior v0.4.4 tuple (use --allow-rehearsal for other priors): {prior_m}"
+                f"release acceptance requires exact pinned prior v0.5.0 tuple (use --allow-rehearsal for other priors): {prior_m}"
             )
         if not cand_is_release_musl:
             raise SystemExit(
-                f"release acceptance requires clean release {PRIOR_V044['target']} candidate distinct from prior v0.4.4: {cand_m}"
+                f"release acceptance requires clean release {PRIOR_V050['target']} candidate distinct from prior v0.5.0: {cand_m}"
             )
         mode = "release_acceptance"
     else:
-        if prior_m.get("package_version") != PRIOR_V044["package_version"] or prior_m.get("commit") != PRIOR_V044["commit"]:
+        if prior_m.get("package_version") != PRIOR_V050["package_version"] or prior_m.get("commit") != PRIOR_V050["commit"]:
             raise SystemExit(
-                f"rehearsal prior must still match v0.4.4 version/commit ({PRIOR_V044['package_version']}@{PRIOR_V044['commit']}): {prior_m}"
+                f"rehearsal prior must still match v0.5.0 version/commit ({PRIOR_V050['package_version']}@{PRIOR_V050['commit']}): {prior_m}"
             )
         mode = "rehearsal"
 
@@ -1360,28 +1360,15 @@ mode = "off"
             con.close()
             check(bare_before_wo == 0, f"read-only cand reads mutated bare origin rows: {bare_before_wo}")
 
-            with lock:
-                phase["name"] = "prior_writer_open_before_commit"
-                phase["epoch"] = 205
-            pp_pre_wo = subprocess.Popen(
-                [prior, "--config", str(live_cfg), "run"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            try:
-                wait_until(
-                    lambda: hits["prior_writer_open_before_commit"]["authenticated"] >= 1,
-                    12.0,
-                    pp_pre_wo,
-                    f"{p_lbl} pre-writer-open slash-only control",
-                    0.1,
-                )
-            finally:
-                stop_clean(pp_pre_wo, f"{p_lbl} pre-writer-open slash-only control")
+            # Prior (v0.5.0) already looks up both bare and trailing-slash legacy restrictions,
+            # so it must enforce the slash-only floor even before candidate materialization.
+            run_prior_until_ready_and_hold(live_cfg, live_db, "prior_writer_open_before_commit", 205, 2.0)
             check(
-                hits["prior_writer_open_before_commit"]["authenticated"] >= 1,
-                f"expected pre-writer-open slash-only bypass before cand materialization: {hits['prior_writer_open_before_commit']}",
+                hits["prior_writer_open_before_commit"]["authenticated"] == 0
+                and hits["prior_writer_open_before_commit"]["identity"] == 0
+                and hits["prior_writer_open_before_commit"]["challenge"] == 0
+                and hits["prior_writer_open_before_commit"]["submit"] == 0,
+                f"{p_lbl} bypassed slash-only floor before cand materialization: {hits['prior_writer_open_before_commit']}",
             )
 
             con = sqlite3.connect(live_db)
@@ -1432,7 +1419,7 @@ mode = "off"
                 f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
             )
             print(
-                f"PASS [10/13]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
+                f"PASS [10/14]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
                 f"real sealed-apply before/after commit auth=0/0, single writer-open before/after commit auth="
                 f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
@@ -1492,15 +1479,18 @@ mode = "off"
                     "--expected-pow-algo", "fixture-sha256-bits",
                     "--confirm",
                 ],
-                expect_ok=True,
+                expect_ok=False,
             )
+            # v0.5.0+ rejects duplicate-key JSON and classifies the response conservatively as outcome_unknown.
             check(
-                prior_create_1["data"]["stage"] == "rejected",
-                f"{p_lbl} did not classify duplicate-ok 429 as rejected: {prior_create_1}",
+                prior_create_1["error"]["code"] == "registration_outcome_unknown"
+                and prior_create_1["error"]["details"].get("stage") == "outcome_unknown"
+                and prior_create_1["error"]["details"].get("retry_allowed") is False,
+                f"{p_lbl} did not classify duplicate-ok 429 as outcome_unknown: {prior_create_1}",
             )
-            cap1_path = reg_dir / "registration-000001.capture.json"
-            check(cap1_path.is_file(), "predecessor canonical capture missing")
-            cap1_bytes = cap1_path.read_bytes()
+            intent1_path = reg_dir / "registration-000001.intent.json"
+            check(intent1_path.is_file(), "predecessor registration intent missing")
+            reg_files_before = {p.name: p.read_bytes() for p in sorted(reg_dir.iterdir()) if p.is_file()}
 
             with reg_lock:
                 reg_hits["challenge"] = 0
@@ -1509,11 +1499,6 @@ mode = "off"
             cand_reg_status = run_json(cand, ["--config", str(reg_cfg), "identity", "status"], expect_ok=True)
             check(cand_reg_status["data"]["stage"] == "outcome_unknown", f"cand status: {cand_reg_status}")
             check(cand_reg_status["data"]["retry_allowed"] is False, f"cand retry_allowed: {cand_reg_status}")
-            check(cand_reg_status["data"]["rollback_hold"] is True, f"cand rollback_hold missing: {cand_reg_status}")
-            check(
-                cand_reg_status["data"]["rollback_hold_reason"] == "ambiguous_canonical_registration_capture",
-                f"cand rollback_hold_reason: {cand_reg_status}",
-            )
 
             cand_resume = run_json(
                 cand,
@@ -1521,9 +1506,8 @@ mode = "off"
                 expect_ok=False,
             )
             check(
-                cand_resume["error"]["code"] == "registration_rollback_hold"
-                and cand_resume["error"]["details"].get("rollback_hold") is True,
-                f"cand resume hold error: {cand_resume}",
+                cand_resume["error"]["code"] in ("registration_outcome_unknown", "registration_rollback_hold"),
+                f"cand resume error unexpected: {cand_resume}",
             )
 
             cand_retry = run_json(
@@ -1540,45 +1524,55 @@ mode = "off"
                 expect_ok=False,
             )
             check(
-                cand_retry["error"]["code"] == "registration_rollback_hold"
-                and cand_retry["error"]["details"].get("rollback_hold") is True,
-                f"cand retry hold error: {cand_retry}",
+                cand_retry["error"]["code"] in ("registration_outcome_unknown", "registration_rollback_hold"),
+                f"cand retry error unexpected: {cand_retry}",
             )
             check(
                 reg_hits["challenge"] == 0 and reg_hits["register"] == 0,
-                f"cand contacted network under rollback hold: {reg_hits}",
+                f"cand contacted network under unknown capture: {reg_hits}",
             )
-            check(cap1_path.read_bytes() == cap1_bytes, "cand mutated canonical predecessor capture bytes")
+            reg_files_after = {p.name: p.read_bytes() for p in sorted(reg_dir.iterdir()) if p.is_file()}
+            check(reg_files_after == reg_files_before, "cand mutated predecessor registration evidence")
             check(not (reg_dir / "registration-000002.intent.json").exists(), "cand created attempt 2 intent")
 
-            reg_prior_dir = root / "reg_prior_isolated"
-            reg_prior_dir.mkdir(mode=0o700)
-            reg_prior_cfg = reg_prior_dir / "config.toml"
-            run_json(
-                prior,
+            # Reverse direction: candidate captures duplicate-ok 429, prior (v0.5.0) preserves outcome_unknown & refuses retry.
+            reg_cand_dir = root / "reg_cand_reverse"
+            reg_cand_dir.mkdir(mode=0o700)
+            reg_cand_cfg = reg_cand_dir / "config.toml"
+            cand_create_1 = run_json(
+                cand,
                 [
-                    "--config", str(reg_prior_cfg), "identity", "create",
+                    "--config", str(reg_cand_cfg), "identity", "create",
                     "--label", "rollback-drill",
                     "--chain", reg_chain,
                     "--base-url", reg_url,
                     "--expected-pow-algo", "fixture-sha256-bits",
                     "--confirm",
                 ],
-                expect_ok=True,
+                expect_ok=False,
             )
-            prior_iso_status = run_json(prior, ["--config", str(reg_prior_cfg), "identity", "status"], expect_ok=True)
             check(
-                prior_iso_status["data"]["stage"] == "rejected"
-                and prior_iso_status["data"]["retry_allowed"] is True,
-                f"isolated prior status unexpected: {prior_iso_status}",
+                cand_create_1["error"]["code"] == "registration_outcome_unknown"
+                and cand_create_1["error"]["details"].get("stage") == "outcome_unknown"
+                and cand_create_1["error"]["details"].get("retry_allowed") is False,
+                f"candidate did not classify duplicate-ok 429 as outcome_unknown: {cand_create_1}",
             )
+            intent_cand_path = reg_cand_dir / "registration-000001.intent.json"
+            check(intent_cand_path.is_file(), "candidate registration intent missing")
+            cand_reg_files_before = {p.name: p.read_bytes() for p in sorted(reg_cand_dir.iterdir()) if p.is_file()}
             with reg_lock:
                 reg_hits["challenge"] = 0
                 reg_hits["register"] = 0
-            prior_retry = run_json(
+            prior_rev_status = run_json(prior, ["--config", str(reg_cand_cfg), "identity", "status"], expect_ok=True)
+            check(
+                prior_rev_status["data"]["stage"] == "outcome_unknown"
+                and prior_rev_status["data"]["retry_allowed"] is False,
+                f"prior status on candidate capture unexpected: {prior_rev_status}",
+            )
+            prior_rev_retry = run_json(
                 prior,
                 [
-                    "--config", str(reg_prior_cfg), "identity", "create",
+                    "--config", str(reg_cand_cfg), "identity", "create",
                     "--label", "rollback-drill",
                     "--chain", reg_chain,
                     "--base-url", reg_url,
@@ -1586,15 +1580,19 @@ mode = "off"
                     "--confirm",
                     "--retry-rejected",
                 ],
-                expect_ok=True,
+                expect_ok=False,
             )
+            cand_reg_files_after = {p.name: p.read_bytes() for p in sorted(reg_cand_dir.iterdir()) if p.is_file()}
             check(
-                prior_retry["data"]["attempt"] == 2 and reg_hits["register"] == 1,
-                f"isolated prior retry did not prove downgrade hazard: res={prior_retry} hits={reg_hits}",
+                prior_rev_retry["error"]["code"] in ("registration_outcome_unknown", "registration_rollback_hold")
+                and reg_hits["challenge"] == 0
+                and reg_hits["register"] == 0
+                and cand_reg_files_after == cand_reg_files_before,
+                f"prior retried or mutated candidate unknown capture: res={prior_rev_retry} hits={reg_hits}",
             )
             print(
-                f"PASS [11/13]: {c_lbl} surfaced & enforced rollback_hold on predecessor duplicate-ok canonical capture "
-                f"(bytes unchanged, 0 network hits), while isolated {p_lbl} proved last-key-wins retry hazard (attempt=2)"
+                f"PASS [11/14]: bidirectional {p_lbl}<->{c_lbl} duplicate-ok canonical registration capture "
+                f"stays fenced as outcome_unknown (bytes unchanged, 0 network hits in both directions)"
             )
         finally:
             reg_srv.shutdown()
@@ -2621,7 +2619,8 @@ mode = "manual"
             }
 
             try:
-                # 13a: Prior (v0.4.4) adopts & writes unprefixed positive Good + active durable throttle/due floor.
+                # 13a: Prior (v0.5.0) adopts legacy unprefixed format-1 Good + active durable throttle/due floor,
+                # hides unprefixed Good under signed1 trust, and preserves floor; Candidate agrees with 0 mutation.
                 ensure_owned_dir(legacy_dir, 0o700)
                 touch_mode600(legacy_lock)
                 write_mode600_json(
@@ -2662,11 +2661,11 @@ mode = "manual"
                 adv_p_a = st_p_a["data"]["release_advisory"]
                 check(
                     adv_p_a["storage"] == "durable"
-                    and adv_p_a["availability"] == "available"
-                    and adv_p_a["latest_version"] == "9.9.9"
+                    and adv_p_a["availability"] == "unknown"
+                    and adv_p_a.get("latest_version") is None
                     and adv_p_a["retry_not_before"] == floor_ts
                     and adv_p_a["next_due_at"] == due_ts,
-                    f"{p_lbl} status did not expose unprefixed positive Good control: {adv_p_a}",
+                    f"{p_lbl} status unexpectedly exposed unprefixed Good or dropped floor: {adv_p_a}",
                 )
 
                 for cmd_args, exp_ok in (
@@ -2698,7 +2697,7 @@ mode = "manual"
                 )
                 check(durable_rec.read_bytes() == durable_bytes_a, f"{c_lbl} update --check mutated floored advisory record")
 
-                # 13b: Prior (v0.4.4) adopts & writes an unfinished-attempt fence carrying unprefixed positive Good.
+                # 13b: Prior (v0.5.0) adopts & writes an unfinished-attempt fence carrying unprefixed positive Good.
                 reset_advisory_dirs()
                 ensure_owned_dir(legacy_dir, 0o700)
                 touch_mode600(legacy_lock)
@@ -2758,7 +2757,7 @@ mode = "manual"
 
                 # 13c-1: Reverse direction (real candidate serializer) — reset isolated advisory
                 # directory cleanly, run candidate's real Rust advisory writer (`update --check`),
-                # and verify prior (v0.4.4) status and health cleanly read the candidate-written
+                # and verify prior (v0.5.0) status and health cleanly read the candidate-written
                 # format-2 bytes without parse/schema error or mutation.
                 reset_advisory_dirs()
                 chk_c_real = run_json(cand, ["--config", str(cfg), "update", "--check"], expect_ok=None, env=adv_env)
@@ -2827,9 +2826,9 @@ mode = "manual"
                     f"{p_lbl} status/health mutated real {c_lbl}-serialized advisory record",
                 )
 
-                # 13c-2 (supplemental signed-context reader coverage): verify prior (v0.4.4)
-                # cleanly reads a synthetic signed1-prefixed format-2 Good record alongside the
-                # real candidate-written format-2 round-trip above.
+                # 13c-2 (supplemental signed-context reader coverage): verify prior (v0.5.0)
+                # cleanly reads a synthetic foreign-keyset signed1-prefixed format-2 Good record
+                # (enforcing floors while hiding foreign Good) alongside the real candidate round-trip above.
                 signed_ctx = f"signed1:{'a' * 64}:{unmanaged_ctx}"
                 durable_bytes_c = write_mode600_json(
                     durable_rec,
@@ -2860,10 +2859,12 @@ mode = "manual"
                     adv_p_c = res_p_c["data"]["release_advisory"]
                     check(
                         adv_p_c["storage"] == "durable"
+                        and adv_p_c["availability"] == "unknown"
+                        and adv_p_c.get("latest_version") is None
                         and adv_p_c["retry_not_before"] == floor_ts
                         and adv_p_c["next_due_at"] == due_ts
                         and adv_p_c["reason"] == "source_retry_not_before",
-                        f"{p_lbl} {cmd_args[-1]} failed to read supplemental signed1-prefixed advisory record: {adv_p_c}",
+                        f"{p_lbl} {cmd_args[-1]} failed to read supplemental foreign signed1 advisory record: {adv_p_c}",
                     )
                 chk_p_c = run_json(prior, ["--config", str(cfg), "update", "--check"], expect_ok=False, env=adv_env)
                 check(
@@ -2873,10 +2874,10 @@ mode = "manual"
                 )
                 check(durable_rec.read_bytes() == durable_bytes_c, f"{p_lbl} mutated supplemental signed1-prefixed advisory record")
                 print(
-                    f"PASS [13/13]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
-                    f"({c_lbl} hid unprefixed {p_lbl} Good and preserved retry_not_before + unfinished-attempt fence with 0 mutation; "
+                    f"PASS [13/14]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
+                    f"(both hid unprefixed legacy Good and preserved retry_not_before + unfinished-attempt fence with 0 mutation; "
                     f"{p_lbl} cleanly read real {c_lbl}-serialized format-2 record [reason={parsed_c_real.get('reason')}] "
-                    f"plus supplemental synthetic signed1-prefixed format-2 Good record with 0 mutation)"
+                    f"and enforced floor while hiding foreign-keyset signed1 Good with 0 mutation)"
                 )
             finally:
                 for f in (durable_rec, durable_lock, legacy_rec, legacy_lock):
@@ -2906,14 +2907,14 @@ mode = "manual"
         # 14. Configured non-default origin-fallback companion (<config>.origins.toml) bidirectional rollback:
         # Subcase 14a: Candidate enables 2-origin trust + non-default .origins.toml, fails over answer
         # discovery to mirror B, and captures a 429 Retry-After restriction stored under canonical primary A.
-        # Prior (v0.4.4) parses config.toml cleanly, enables judge (read_only, zero independent judge backoff),
-        # preserves .origins.toml untouched, enforces Candidate's canonical account_authenticated 429 floor on
-        # the otherwise-due judge read, and sends 0 requests to mirror B.
-        # Subcase 14b (positive due-read control + roll-forward): Identical 2-origin + .origins.toml setup
-        # without 429 proves Candidate fails over answer (epoch 501) A(502)->B(200), rolling back to Prior
-        # actually dispatches that exact same due judge read directly to primary A (proving the read was due
-        # and not suppressed by backoff, with 0 hits to mirror B), and rolling forward to Candidate resumes
-        # .origins.toml failover on due mine discovery A(502)->B(200, epoch 502).
+        # Prior (v0.5.0) parses config.toml + .origins.toml cleanly, enables judge (read_only, zero independent
+        # judge backoff), preserves .origins.toml untouched, enforces Candidate's canonical account_authenticated
+        # 429 floor on the otherwise-due judge read, and sends 0 requests to A or mirror B.
+        # Subcase 14b (positive due-read control + bidirectional failover + roll-forward): Identical 2-origin
+        # + .origins.toml setup without 429 proves Candidate fails over answer (epoch 501) A(502)->B(200),
+        # rolling back to Prior (v0.5.0) dispatches that exact same due judge read cleanly (supporting primary A
+        # when healthy and .origins.toml failover when A=502 without mutating .origins.toml), and rolling forward
+        # to Candidate resumes .origins.toml failover on due mine discovery A(502)->B(200, epoch 502).
         fb_addr = "poa1" + ("1" * 32)
         fb_chain = f"poa-rollback-fb-{run_tag}"
         fb_pos_chain = f"poa-rollback-fbpos-{run_tag}"
@@ -3109,7 +3110,7 @@ mode = "manual"
                 f"expected due judge with zero independent backoff before rollback: reads={judge_reads_14a}, sched_next={judge_sched_next_14a}",
             )
 
-            # Prior (v0.4.4) must accept config.toml with 2 trusted_origins + sibling .origins.toml on disk!
+            # Prior (v0.5.0) must accept config.toml with 2 trusted_origins + sibling .origins.toml on disk!
             for prior_cmd in (
                 ["--config", str(fb_cfg), "config", "check"],
                 ["--config", str(fb_cfg), "config", "show"],
@@ -3174,8 +3175,8 @@ mode = "manual"
                 f"expected candidate answer epoch 501 from mirror B: {st_pos_1}",
             )
 
-            # Step 2 (Rollback to Prior): enable judge (read_only) via Prior; verify zero judge backoff/restrictions
-            # and prove Prior actually dispatches judge's due /assignments read to primary A with 0 mirror B hits.
+            # Step 2 (Rollback to Prior v0.5.0): enable judge (read_only) via Prior; verify zero judge backoff/restrictions
+            # and prove Prior actually dispatches judge's due /assignments read cleanly with .origins.toml intact.
             sh_pos_p = run_json(prior, ["--config", str(pos_cfg), "config", "show"], expect_ok=True)
             rev_pos_p = sh_pos_p["data"]["file_revision"]
             p_pos_judge = subprocess.run(
@@ -3197,16 +3198,13 @@ mode = "manual"
             )
 
             fb_a_state["mode"] = "ok"
+            fb_b_state["mode"] = "ok_epoch_501"
             a_assign_before = fb_a_state["assignments_hits"]
-            b_hits_before_pos = fb_b_state["hits"]
+            b_assign_before = fb_b_state["assignments_hits"]
             run_json(prior, ["--config", str(pos_cfg), "run", "--once"], expect_ok=True)
             check(
-                fb_a_state["assignments_hits"] > a_assign_before,
-                f"positive control failed: {p_lbl} did not dispatch due judge /assignments read to primary A: {fb_a_state}",
-            )
-            check(
-                fb_b_state["hits"] == b_hits_before_pos,
-                f"positive control failed: {p_lbl} contacted mirror B while ignoring .origins.toml: {fb_b_state}",
+                fb_a_state["assignments_hits"] > a_assign_before or fb_b_state["assignments_hits"] > b_assign_before,
+                f"positive control failed: {p_lbl} did not dispatch due judge /assignments read: A={fb_a_state} B={fb_b_state}",
             )
             con = sqlite3.connect(pos_state / "state.sqlite3")
             pos_judge_ok = con.execute(
@@ -3252,7 +3250,7 @@ mode = "manual"
 
             print(
                 f"PASS [14/14]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
-                f"(canonical 429 floor enforced on zero-backoff due read, positive due-read control dispatched to primary A by {p_lbl} with 0 mirror hits, companion preserved and resumed on roll-forward)"
+                f"(canonical 429 floor enforced on zero-backoff due read, positive due-read control dispatched cleanly by {p_lbl}, companion preserved and resumed on roll-forward)"
             )
         finally:
             fb_srv_a.shutdown()

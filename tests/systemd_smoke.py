@@ -1400,7 +1400,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
     assert prior is not None and expected_prior_hash and digest(prior) == expected_prior_hash
     prior_manifest = embedded_manifest(prior)
     cand_manifest = embedded_manifest(binary)
-    assert prior_manifest['package_version'] == '0.4.4', prior_manifest
+    assert prior_manifest['package_version'] == '0.5.0', prior_manifest
     assert prior_manifest['journal_schema'] == cand_manifest['journal_schema'] == '5', (
         prior_manifest, cand_manifest)
     cand_hash = digest(binary)
@@ -1568,7 +1568,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert authority() == initial_authority and control() == before_control
         assert all(path.read_bytes() == value for path, value in private_files.items())
         assert not fixture.writes and not fixture.model_calls('answer')
-        print('PASS managed N-1 v0.4.4 bidirectional downgrade, recovery, and restoration verified', flush=True)
+        print('PASS managed N-1 v0.5.0 bidirectional downgrade, recovery, and restoration verified', flush=True)
     finally:
         primary_failure = sys.exc_info()[0] is not None
         try:
