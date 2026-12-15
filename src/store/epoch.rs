@@ -65,6 +65,7 @@ fn sanitize_public_requested_route(raw_json: &str) -> Option<Value> {
 #[derive(Default)]
 struct UsageAccumulator {
     reported_calls: u64,
+    output_reported_calls: u64,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
@@ -78,6 +79,9 @@ impl UsageAccumulator {
             return;
         }
         self.reported_calls = self.reported_calls.saturating_add(1);
+        if usage.output_tokens.is_some() {
+            self.output_reported_calls = self.output_reported_calls.saturating_add(1);
+        }
         let acc = |dst: &mut Option<u64>, src: Option<u64>| {
             if let Some(v) = src {
                 *dst = Some(dst.unwrap_or(0).saturating_add(v));
@@ -172,6 +176,7 @@ pub(super) fn usage_coverage_label(
 pub(super) struct AnswerLoopObservabilityInput {
     pub(super) executed_calls: u64,
     pub(super) reported_calls: u64,
+    pub(super) output_reported_calls: u64,
     pub(super) output_tokens: Option<u64>,
     pub(super) duration_seconds: Option<u64>,
     pub(super) max_slot_duration_seconds: Option<u64>,
@@ -183,6 +188,8 @@ pub(super) struct AnswerLoopObservabilityInput {
 /// Never fabricates zero usage when telemetry is missing and never gates admission or health.
 pub(super) fn build_answerloop_observability(input: &AnswerLoopObservabilityInput) -> Value {
     let coverage = usage_coverage_label(input.reported_calls, input.executed_calls);
+    let output_complete =
+        input.executed_calls > 0 && input.output_reported_calls >= input.executed_calls;
     let mut highlights: Vec<&'static str> = Vec::new();
     if matches!(coverage, Some("partial" | "unavailable")) {
         highlights.push("missing_usage_telemetry");
@@ -193,7 +200,7 @@ pub(super) fn build_answerloop_observability(input: &AnswerLoopObservabilityInpu
     if input.invalid_slot_count >= 2 {
         highlights.push("high_invalid_slots");
     }
-    if coverage == Some("complete") && input.output_tokens.is_some_and(|t| t >= 6_000) {
+    if output_complete && input.output_tokens.is_some_and(|t| t >= 6_000) {
         highlights.push("high_output_tokens");
     }
     if input.select_tie_count >= 2 {
@@ -580,7 +587,7 @@ impl Store {
                     value["usage_coverage"] = json!("complete");
                 } else if matches!(kind.as_str(), "answer" | "judge")
                     && !matches!(link, Some((_, true)))
-                    && model_execution == Some("completed")
+                    && matches!(model_execution, Some("completed" | "unknown"))
                 {
                     value["usage_coverage"] = json!("unavailable");
                 }
@@ -741,8 +748,10 @@ impl Store {
                     requested_route_json, observed_route_json
              FROM answerloop_slot WHERE operation_id=?1 ORDER BY slot_index ASC",
         )?;
+        let active_run = matches!(status.as_str(), "active" | "running" | "pending");
         let mut recorded_slots = 0u64;
         let mut executed_slots = 0u64;
+        let mut finished_slots = 0u64;
         let mut pitch_slots = 0u64;
         let mut sharpen_slots = 0u64;
         let mut select_slots = 0u64;
@@ -775,6 +784,10 @@ impl Store {
             let stage_key = sanitize_public_stage(&stage);
             let was_executed = matches!(execution.as_str(), "completed" | "unknown")
                 || (execution == "reserved" && launch_at.is_some());
+            let is_finished = matches!(execution.as_str(), "completed" | "unknown")
+                || (!active_run && execution == "reserved" && launch_at.is_some());
+            let recovery_interrupted =
+                execution == "unknown" && reason_code.as_deref() == Some("interrupted");
             if was_executed {
                 executed_slots = executed_slots.saturating_add(1);
                 match stage_key {
@@ -796,19 +809,28 @@ impl Store {
                         }
                     }
                 }
+            }
+            if is_finished {
+                finished_slots = finished_slots.saturating_add(1);
                 if let Some(slot_usage) = sanitize_observed_usage(observed_route_raw.as_deref()) {
                     usage_acc.add(&slot_usage);
                 }
             }
-            if let Some(ts) = launch_at {
-                first_launch = Some(first_launch.map_or(ts, |prev| prev.min(ts)));
+            if !recovery_interrupted {
+                if let Some(ts) = launch_at {
+                    first_launch = Some(first_launch.map_or(ts, |prev| prev.min(ts)));
+                }
+                if let Some(ts) = completed_at {
+                    last_finish = Some(last_finish.map_or(ts, |prev| prev.max(ts)));
+                }
             }
-            if let Some(ts) = completed_at {
-                last_finish = Some(last_finish.map_or(ts, |prev| prev.max(ts)));
-            }
-            let slot_duration = match (launch_at, completed_at) {
-                (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
-                _ => None,
+            let slot_duration = if recovery_interrupted {
+                None
+            } else {
+                match (launch_at, completed_at) {
+                    (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                    _ => None,
+                }
             };
             if let Some(d) = slot_duration {
                 max_slot_duration = Some(max_slot_duration.map_or(d, |prev| prev.max(d)));
@@ -845,11 +867,12 @@ impl Store {
                 }
             }
         }
-        let duration_seconds = match (first_launch, last_finish) {
+        let measured_duration = match (first_launch, last_finish) {
             (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
-            _ if updated_at >= created_at => Some((updated_at - created_at) as u64),
             _ => None,
         };
+        let duration_seconds = measured_duration
+            .or_else(|| (updated_at >= created_at).then_some((updated_at - created_at) as u64));
         let deadline_headroom_seconds = last_finish.map(|end| run_deadline_at.saturating_sub(end));
         let winner_local_select_grade = if let Some(wid) = winner_slot_id {
             self.answerloop_latest_select_critique(operation_id, wid)?
@@ -891,19 +914,20 @@ impl Store {
                 "lint_tags": naturalness_lint_tags(naturalness),
             },
         });
-        if let Some(usage_json) = usage_acc.to_json(executed_slots) {
+        if let Some(usage_json) = usage_acc.to_json(finished_slots) {
             summary["usage"] = usage_json;
         }
-        if let Some(cov) = usage_coverage_label(usage_acc.reported_calls, executed_slots) {
+        if let Some(cov) = usage_coverage_label(usage_acc.reported_calls, finished_slots) {
             summary["usage_coverage"] = json!(cov);
         }
-        if executed_slots > 0 {
+        if finished_slots > 0 {
             summary["observability"] =
                 build_answerloop_observability(&AnswerLoopObservabilityInput {
-                    executed_calls: executed_slots,
+                    executed_calls: finished_slots,
                     reported_calls: usage_acc.reported_calls,
+                    output_reported_calls: usage_acc.output_reported_calls,
                     output_tokens: usage_acc.output_tokens,
-                    duration_seconds,
+                    duration_seconds: measured_duration,
                     max_slot_duration_seconds: max_slot_duration,
                     invalid_slot_count,
                     select_tie_count,

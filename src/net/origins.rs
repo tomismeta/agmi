@@ -531,7 +531,7 @@ pub struct OriginWindowSummary {
 }
 
 /// Separate sibling snapshot for rolling 15m/1h origin telemetry stored OUTSIDE
-/// `origin_delivery` so `v0.5.0`'s strict `OriginDeliverySnapshot` round-trip validation
+/// `origin_delivery` so prior-release strict `OriginDeliverySnapshot` round-trip validation
 /// remains 100% intact across bidirectional N-1 rollback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginDeliveryWindowsSnapshot {
@@ -683,8 +683,12 @@ impl ProbeClaim {
                 probe_in_flight: guard.probe_in_flight,
                 generation: guard.generation,
             };
+            let was_probe = guard.probe_in_flight;
             guard.probe_in_flight =
                 kernel::release_cancelled_probe(ks, self.generation).probe_in_flight;
+            if guard.probe_in_flight != was_probe {
+                guard.window_telemetry_revision = guard.window_telemetry_revision.saturating_add(1);
+            }
         }
     }
 }
@@ -932,7 +936,12 @@ impl OriginRouter {
                         generation: guard.generation,
                     };
                     let begun = kernel::begin_route(ks, allow_probe);
+                    let was_probe = guard.probe_in_flight;
                     guard.probe_in_flight = begun.state.probe_in_flight;
+                    if guard.probe_in_flight != was_probe {
+                        guard.window_telemetry_revision =
+                            guard.window_telemetry_revision.saturating_add(1);
+                    }
                     let claim = begun.claimed_probe.then(|| ProbeClaim {
                         state: Arc::clone(&self.state),
                         generation: begun.state.generation,
@@ -1121,8 +1130,12 @@ impl OriginRouter {
             failed_over,
             sticky_enabled,
         );
+        let prev_probe = guard.probe_in_flight;
         guard.probe_in_flight = next.probe_in_flight;
         if next.generation == prev_gen {
+            if guard.probe_in_flight != prev_probe {
+                guard.window_telemetry_revision = guard.window_telemetry_revision.saturating_add(1);
+            }
             if failed_over && origin_index != 0 && !sticky_enabled && start_gen == prev_gen {
                 guard.failover_count = guard.failover_count.saturating_add(1);
                 guard.last_switch_at = Some(wall_now);
@@ -1170,6 +1183,7 @@ impl OriginRouter {
         }
         guard.observation_generation = guard.observation_generation.saturating_add(1);
         guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
+        guard.window_telemetry_revision = guard.window_telemetry_revision.saturating_add(1);
     }
 
     pub fn record_unusable_completion(
@@ -1214,6 +1228,7 @@ impl OriginRouter {
             material_change = true;
         }
 
+        let prev_probe = guard.probe_in_flight;
         if was_probe {
             match probe_outage_reason {
                 Some(reason) if start_gen >= guard.generation && guard.preferred != 0 => {
@@ -1241,6 +1256,9 @@ impl OriginRouter {
             }
         }
 
+        if material_change || guard.probe_in_flight != prev_probe {
+            guard.window_telemetry_revision = guard.window_telemetry_revision.saturating_add(1);
+        }
         if material_change {
             guard.observation_generation = guard.observation_generation.saturating_add(1);
             guard.telemetry_revision = guard.telemetry_revision.saturating_add(1);
@@ -1280,6 +1298,32 @@ impl OriginRouter {
             .lock()
             .map(|guard| guard.window_telemetry_revision)
             .unwrap_or(0)
+    }
+
+    pub fn current_preference_explanation(&self) -> &'static str {
+        self.current_preference_explanation_at(Instant::now())
+    }
+
+    pub fn current_preference_explanation_at(&self, now_instant: Instant) -> &'static str {
+        if !self.plan.has_fallbacks() {
+            return "primary_only_configured";
+        }
+        match self.state.lock() {
+            Ok(guard) => {
+                if guard.probe_in_flight {
+                    "primary_probe_in_flight"
+                } else if guard.preferred == 0 {
+                    "primary_preferred"
+                } else if self.plan.sticky_seconds > 0
+                    && guard.sticky_until.is_some_and(|u| now_instant < u)
+                {
+                    "sticky_fallback_active"
+                } else {
+                    "primary_reprobe_due"
+                }
+            }
+            Err(_) => "primary_preferred",
+        }
     }
 
     pub fn record_window_outcome(
@@ -1414,7 +1458,7 @@ impl OriginRouter {
                 } else if guard.probe_in_flight {
                     "primary_probe_in_flight"
                 } else if guard.preferred == 0 {
-                    "primary_healthy"
+                    "primary_preferred"
                 } else if self.plan.sticky_seconds > 0
                     && guard.sticky_until.is_some_and(|u| now_instant < u)
                 {
@@ -1439,7 +1483,7 @@ impl OriginRouter {
                     configured_origins,
                     sampled_at: wall_now.max(0),
                     preference_explanation: if self.plan.has_fallbacks() {
-                        "primary_healthy"
+                        "primary_preferred"
                     } else {
                         "primary_only_configured"
                     }

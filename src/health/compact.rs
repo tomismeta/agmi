@@ -618,11 +618,34 @@ pub fn compact_diagnostics(data: &mut Value) {
             &mut truncated,
         );
         if source["work"][lane]["answerloop"].is_object() {
-            out["work"][lane]["answerloop"] = fields(
+            let mut al_compact = fields(
                 &source["work"][lane]["answerloop"],
-                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused,observability",
+                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused",
                 &mut truncated,
             );
+            if source["work"][lane]["answerloop"]["observability"].is_object() {
+                let mut obs_compact = fields(
+                    &source["work"][lane]["answerloop"]["observability"],
+                    "usage_coverage,reported_calls,executed_calls,duration_seconds,max_slot_duration_seconds,output_tokens",
+                    &mut truncated,
+                );
+                if let Some(hl) =
+                    source["work"][lane]["answerloop"]["observability"]["highlights"].as_array()
+                {
+                    let bounded: Vec<Value> = hl
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .take(8)
+                        .map(|s| json!(s))
+                        .collect();
+                    if hl.len() > bounded.len() {
+                        truncated = true;
+                    }
+                    obs_compact["highlights"] = Value::Array(bounded);
+                }
+                al_compact["observability"] = obs_compact;
+            }
+            out["work"][lane]["answerloop"] = al_compact;
         }
         out["work"][lane]["retry"] = fields(
             &source["work"][lane]["retry"],
@@ -1024,6 +1047,14 @@ pub fn compact_diagnostics(data: &mut Value) {
             scoped_work(&mut out["work"][lane], work, &mut truncated);
         }
         push_omitted_unique(&mut omitted, "extended_details");
+        truncated = true;
+        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
+    }
+    if !fits && out.get("origin_delivery_windows").is_some() {
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("origin_delivery_windows");
+        }
+        push_omitted_unique(&mut omitted, "origin_delivery_windows");
         truncated = true;
         fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }

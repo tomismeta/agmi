@@ -7,7 +7,7 @@ use crate::config::EffectiveAnswerLoop;
 use crate::solver::contract::*;
 use crate::solver::{
     InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart, ReceivedInference,
-    SelectRequest, SharpenRequest, new_invocation_id, start_preflight_with_invocation,
+    SelectRequest, SharpenRequest, new_invocation_id, start_preflight_with_deadline,
 };
 use crate::store::LaneAdmissionContext;
 use crate::store::answerloop::{
@@ -968,40 +968,58 @@ impl AnswerLoopSlot {
             preflight_started_at: None,
             inference_spawned_at: None,
         };
+        let adapter_label = selection.adapter_label();
         let Some(preflight_deadline) = Self::slot_launch_deadline(run) else {
+            let expired_attr = Some(crate::solver::contract::TimeoutAttribution {
+                controlling_limit: if crate::store::now() >= run.run_deadline_at {
+                    crate::solver::contract::ControllingTimeoutLimit::WallHeadroom
+                } else {
+                    crate::solver::contract::ControllingTimeoutLimit::MonotonicHeadroom
+                },
+                adapter: adapter_label,
+                stage: active_slot.stage.as_str(),
+            });
             drop(lane);
             drop(account);
             let run = self.run.as_ref().expect("active loop run");
-            Self::finish_not_started_slot(
+            Self::finish_not_started_slot_with_timeout(
                 host,
                 run,
                 &active_slot,
                 NativeReasonCode::ModelDeadlineExceeded.as_str(),
+                expired_attr,
             )?;
             self.clear_if_closed(host)?;
             return Ok(false);
         };
-        let Some(slot_budget) = preflight_deadline
+        if preflight_deadline
             .at
             .checked_duration_since(tokio::time::Instant::now())
             .filter(|d| !d.is_zero())
-        else {
+            .is_none()
+        {
+            let expired_attr = Some(crate::solver::contract::TimeoutAttribution {
+                controlling_limit: preflight_deadline.expired_limit(),
+                adapter: adapter_label,
+                stage: active_slot.stage.as_str(),
+            });
             drop(lane);
             drop(account);
             let run = self.run.as_ref().expect("active loop run");
-            Self::finish_not_started_slot(
+            Self::finish_not_started_slot_with_timeout(
                 host,
                 run,
                 &active_slot,
                 NativeReasonCode::ModelDeadlineExceeded.as_str(),
+                expired_attr,
             )?;
             self.clear_if_closed(host)?;
             return Ok(false);
-        };
-        let started = start_preflight_with_invocation(
+        }
+        let started = start_preflight_with_deadline(
             native_req,
             selection,
-            slot_budget,
+            preflight_deadline,
             Some(invocation_id),
         );
         match started {
@@ -1491,14 +1509,35 @@ impl AnswerLoopSlot {
         slot: &ActiveSlot,
         reason: &'static str,
     ) -> Result<()> {
+        Self::finish_not_started_slot_with_timeout(host, run, slot, reason, None)
+    }
+
+    fn finish_not_started_slot_with_timeout(
+        host: &mut HostContext,
+        run: &ActiveRun,
+        slot: &ActiveSlot,
+        reason: &'static str,
+        timeout_attribution: Option<crate::solver::contract::TimeoutAttribution>,
+    ) -> Result<()> {
         let decision = (slot.stage == Stage::Select).then_some(SlotDecision::KeepIncumbent);
         let reason_code = reason;
+        let observed_route_json = timeout_attribution
+            .map(|attr| {
+                serde_json::to_string(&json!({
+                    "timeout_attribution": {
+                        "controlling_limit": attr.controlling_limit.as_str(),
+                        "adapter": attr.adapter,
+                        "stage": slot.stage.as_str(),
+                    }
+                }))
+            })
+            .transpose()?;
         host.store.finish_answerloop_slot(
             &host.config,
             &run.binding,
             AnswerLoopSlotOutcome {
                 slot_id: slot.slot_id,
-                observed_route_json: None,
+                observed_route_json: observed_route_json.as_deref(),
                 execution: SlotExecution::NotStarted,
                 outcome: SlotOutcome::NotStarted,
                 decision,

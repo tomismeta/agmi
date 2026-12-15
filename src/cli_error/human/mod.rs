@@ -1344,12 +1344,12 @@ mod tests {
             "close_epoch": null,
             "summary": {
                 "answer_rows": 2,
-                "submitted_answer_rows": 1,
+                "dispatched_answer_rows": 1,
                 "unsent_answer_rows": 1,
                 "graded": 0, "passed": 0, "failed": 0, "expired": 0,
                 "pending_as_of_close": 0,
                 "unknown_answer_outcomes": 2,
-                "submitted_unknown_answer_outcomes": 1,
+                "dispatched_unknown_answer_outcomes": 1,
                 "usage_summary": {
                     "executed_calls": 3,
                     "reported_calls": 1,
@@ -1407,7 +1407,7 @@ mod tests {
         });
         let epoch_out = render_human("epoch", &epoch, &ui);
         assert!(
-            epoch_out.contains("(submitted=1, unsent=1, submitted_unknown=1)")
+            epoch_out.contains("(dispatched=1, unsent=1, dispatched_unknown=1)")
                 && epoch_out.contains("Observability (local, non-gating): missing_usage_telemetry, slow_slot")
                 && epoch_out.contains("Tokens (reported): in=500 · out=1200 · reported_calls=1/3 (coverage=partial; missing_usage_calls=2)")
                 && epoch_out.contains("[rationale=2501/2500 chars]")

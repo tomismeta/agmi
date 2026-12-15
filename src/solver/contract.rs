@@ -391,6 +391,13 @@ impl ModelSelection {
     pub fn reasoning_effort(&self) -> &str {
         &self.reasoning_effort
     }
+    pub(crate) fn adapter_label(&self) -> &'static str {
+        match self.harness {
+            Harness::Hermes => "hermes",
+            Harness::Omp => "omp",
+            Harness::Openclaw => "openclaw",
+        }
+    }
     pub(super) fn config(&self) -> ModelConfig {
         ModelConfig {
             harness: self.harness,

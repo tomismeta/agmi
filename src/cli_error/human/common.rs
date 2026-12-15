@@ -496,7 +496,7 @@ pub(super) fn render_origin_delivery(out: &mut String, delivery: &OriginDelivery
 fn preference_explanation_label(explanation: Option<&str>) -> &'static str {
     match explanation {
         Some("primary_only_configured") => "primary only",
-        Some("primary_healthy") => "primary healthy",
+        Some("primary_preferred") => "primary preferred",
         Some("sticky_fallback_active") => "sticky fallback active",
         Some("primary_reprobe_due") => "primary reprobe due",
         Some("primary_probe_in_flight") => "primary probe in flight",

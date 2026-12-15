@@ -2528,4 +2528,42 @@ fn wave3_execution_deadline_reports_exact_controlling_timeout_limit() {
         d_wall_expired.expired_limit(),
         ControllingTimeoutLimit::WallHeadroom
     );
+
+    // 5. W3-01: start_preflight_with_deadline preserves controlling_limit on synchronous setup deadline expiry.
+    let model_cfg = ModelConfig {
+        harness: Harness::Omp,
+        executable: "omp".into(),
+        model: "openai/gpt-5.4".into(),
+        ..ModelConfig::default()
+    };
+    let sel = contract::ModelSelection::new(&model_cfg).unwrap();
+    let req = contract::NativeRequest::Answer(contract::AnswerTask::new(request()).unwrap());
+    let expired_wall_deadline = ExecutionDeadline {
+        at: now_mono
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(now_mono),
+        unix_seconds: now_unix - 5,
+        controlling_limit: ControllingTimeoutLimit::WallHeadroom,
+    };
+    match launch::start_preflight_with_deadline(req, sel, expired_wall_deadline, None) {
+        launch::PreflightStart::Finished(comp) => {
+            assert_eq!(
+                comp.evidence.reason_code,
+                contract::NativeReasonCode::ModelDeadlineExceeded
+            );
+            let attr = comp
+                .diagnostics
+                .timeout_attribution
+                .expect("synchronous preflight expiry must carry timeout_attribution");
+            assert_eq!(
+                attr.controlling_limit,
+                ControllingTimeoutLimit::WallHeadroom
+            );
+            assert_eq!(attr.adapter, "omp");
+            assert_eq!(attr.stage, "answer");
+        }
+        launch::PreflightStart::Started(_) => {
+            panic!("already-expired deadline must finish synchronously during preflight setup")
+        }
+    }
 }

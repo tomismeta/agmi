@@ -931,7 +931,7 @@ pub(super) struct EpochUsageSummaryView {
 #[serde(default)]
 pub(super) struct EpochSummaryView {
     pub(super) answer_rows: Option<u64>,
-    pub(super) submitted_answer_rows: Option<u64>,
+    pub(super) dispatched_answer_rows: Option<u64>,
     pub(super) unsent_answer_rows: Option<u64>,
     pub(super) graded: Option<u64>,
     pub(super) passed: Option<u64>,
@@ -939,7 +939,7 @@ pub(super) struct EpochSummaryView {
     pub(super) expired: Option<u64>,
     pub(super) pending_as_of_close: Option<u64>,
     pub(super) unknown_answer_outcomes: Option<u64>,
-    pub(super) submitted_unknown_answer_outcomes: Option<u64>,
+    pub(super) dispatched_unknown_answer_outcomes: Option<u64>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) usage_summary: Option<EpochUsageSummaryView>,
     #[serde(deserialize_with = "de_vec")]

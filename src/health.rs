@@ -316,7 +316,7 @@ pub(crate) fn sanitize_origin_delivery_windows(value: &Value) -> Option<Value> {
     let valid_explanation = matches!(
         snapshot.preference_explanation.as_str(),
         "primary_only_configured"
-            | "primary_healthy"
+            | "primary_preferred"
             | "sticky_fallback_active"
             | "primary_reprobe_due"
             | "primary_probe_in_flight"
@@ -369,17 +369,32 @@ pub(crate) fn sanitize_origin_delivery_windows(value: &Value) -> Option<Value> {
 }
 
 pub(crate) fn extract_origin_delivery_windows(status: &Value) -> Option<Value> {
+    const MAX_WINDOW_SNAPSHOT_STALE_SECONDS: i64 = 300;
     if status["controller_stopped"] == true
         || matches!(
             status["process_identity"].as_str(),
             Some("stopped" | "mismatch")
         )
+        || matches!(
+            status["components"]["controller"]["state"].as_str(),
+            Some("stale" | "stopped" | "unobserved")
+        )
     {
         return None;
     }
-    status
+    let sanitized = status
         .get("origin_delivery_windows")
-        .and_then(sanitize_origin_delivery_windows)
+        .and_then(sanitize_origin_delivery_windows)?;
+    let reference_at = status["sampled_at"]
+        .as_i64()
+        .or_else(|| status["checked_at"].as_i64());
+    if let (Some(at), Some(win_at)) = (reference_at, sanitized["sampled_at"].as_i64())
+        && (at.saturating_sub(win_at) > MAX_WINDOW_SNAPSHOT_STALE_SECONDS
+            || win_at > at.saturating_add(60))
+    {
+        return None;
+    }
+    Some(sanitized)
 }
 
 /// Project the same local readiness/risk evaluation as health and doctor.
@@ -412,6 +427,14 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
         status["origin_delivery"] = delivery.clone();
     } else if let Some(obj) = status.as_object_mut() {
         obj.remove("origin_delivery");
+    }
+    if let Some(windows) = report
+        .get("origin_delivery_windows")
+        .filter(|v| v.is_object())
+    {
+        status["origin_delivery_windows"] = windows.clone();
+    } else if let Some(obj) = status.as_object_mut() {
+        obj.remove("origin_delivery_windows");
     }
 }
 
@@ -652,6 +675,7 @@ fn local_status_with(
         && let Some(object) = status.as_object_mut()
     {
         object.remove("origin_delivery");
+        object.remove("origin_delivery_windows");
     }
     status["process_observation"] = process;
     status["selected_image"] = selected;

@@ -114,7 +114,7 @@ impl ExecutionDeadline {
         })
     }
 
-    pub(super) fn expired_limit(self) -> ControllingTimeoutLimit {
+    pub(crate) fn expired_limit(self) -> ControllingTimeoutLimit {
         let instant = tokio::time::Instant::now();
         let mono_expired = self
             .at
@@ -502,23 +502,48 @@ pub(crate) fn start_preflight_with_invocation(
     total_budget: Duration,
     invocation_id: Option<String>,
 ) -> PreflightStart {
+    let harness = selection.config().harness;
+    let stage = request_stage_name(&request);
     let started = tokio::time::Instant::now();
-    let setup = || -> Result<PreflightFlight> {
-        let deadline = started
-            .checked_add(total_budget)
-            .filter(|_| !total_budget.is_zero())
-            .context(SolverNotStarted("model_deadline_exceeded"))?;
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .saturating_add(total_budget);
-        let execution_deadline = ExecutionDeadline {
-            at: deadline,
-            unix_seconds: i64::try_from(wall.as_secs())
-                .unwrap_or(i64::MAX)
-                .saturating_add(i64::from(wall.subsec_nanos() != 0)),
+    let Some(deadline) = started
+        .checked_add(total_budget)
+        .filter(|_| !total_budget.is_zero())
+    else {
+        let mut comp = failed(
+            SolverNotStarted("model_deadline_exceeded").into(),
+            evidence(NativePhase::Preflight, None, None),
+        );
+        comp.diagnostics.timeout_attribution = Some(TimeoutAttribution {
             controlling_limit: ControllingTimeoutLimit::SlotTimeout,
-        };
+            adapter: adapter_name(harness),
+            stage,
+        });
+        return PreflightStart::Finished(comp);
+    };
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_add(total_budget);
+    let execution_deadline = ExecutionDeadline {
+        at: deadline,
+        unix_seconds: i64::try_from(wall.as_secs())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::from(wall.subsec_nanos() != 0)),
+        controlling_limit: ControllingTimeoutLimit::SlotTimeout,
+    };
+    start_preflight_with_deadline(request, selection, execution_deadline, invocation_id)
+}
+
+pub(crate) fn start_preflight_with_deadline(
+    request: NativeRequest,
+    selection: ModelSelection,
+    execution_deadline: ExecutionDeadline,
+    invocation_id: Option<String>,
+) -> PreflightStart {
+    let harness = selection.config().harness;
+    let stage = request_stage_name(&request);
+    let deadline = execution_deadline.at;
+    let setup = || -> Result<PreflightFlight> {
         let model = selection.config();
         ensure!(
             ModelSelection::new(&model)? == selection,
@@ -583,7 +608,15 @@ pub(crate) fn start_preflight_with_invocation(
     match setup() {
         Ok(flight) => PreflightStart::Started(flight),
         Err(error) => {
-            PreflightStart::Finished(failed(error, evidence(NativePhase::Preflight, None, None)))
+            let mut comp = failed(error, evidence(NativePhase::Preflight, None, None));
+            if is_timeout_reason(comp.evidence.reason_code) {
+                comp.diagnostics.timeout_attribution = Some(TimeoutAttribution {
+                    controlling_limit: execution_deadline.expired_limit(),
+                    adapter: adapter_name(harness),
+                    stage,
+                });
+            }
+            PreflightStart::Finished(comp)
         }
     }
 }

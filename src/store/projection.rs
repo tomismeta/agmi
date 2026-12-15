@@ -1802,8 +1802,11 @@ impl Store {
         )?;
         let origin_delivery =
             self.diagnostic_origin_delivery(policy.as_ref(), facts_snapshot.authority_epoch)?;
-        let origin_delivery_windows = self
-            .diagnostic_origin_delivery_windows(policy.as_ref(), facts_snapshot.authority_epoch)?;
+        let origin_delivery_windows = self.diagnostic_origin_delivery_windows(
+            policy.as_ref(),
+            facts_snapshot.authority_epoch,
+            facts_snapshot.at,
+        )?;
         snapshot.commit()?;
         let mut out = json!({
             "sampled_at": facts_snapshot.at,
@@ -2483,12 +2486,15 @@ impl Store {
     }
 
     /// Extract and validate sibling `origin_delivery_windows` from `runtime_policy` JSON
-    /// under the exact same live-instance/authority/generation gate as `origin_delivery`.
+    /// under the exact same live-instance/authority/generation gate as `origin_delivery`,
+    /// plus rolling freshness bounds so unclean controller exits do not project stale windows.
     pub(super) fn diagnostic_origin_delivery_windows(
         &self,
         policy: Option<&Value>,
         authority_epoch: Option<u64>,
+        at: i64,
     ) -> Result<Option<Value>> {
+        const MAX_WINDOW_SNAPSHOT_STALE_SECONDS: i64 = 300;
         let Some(policy) = policy else {
             return Ok(None);
         };
@@ -2501,18 +2507,21 @@ impl Store {
         if !self.has_table("runtime_state")? {
             return Ok(None);
         }
-        let Some((stopped, runtime_instance)): Option<(bool, Option<String>)> = self
-            .db
-            .query_row(
-                "SELECT COALESCE(controller_stopped,0), runtime_instance FROM runtime_state WHERE singleton=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
+        let Some((stopped, runtime_instance, observed_at)): Option<(bool, Option<String>, i64)> =
+            self.db
+                .query_row(
+                    "SELECT COALESCE(controller_stopped,0), runtime_instance, observed_at FROM runtime_state WHERE singleton=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
         else {
             return Ok(None);
         };
-        if stopped {
+        if stopped
+            || observed_at < 0
+            || at.saturating_sub(observed_at) > MAX_WINDOW_SNAPSHOT_STALE_SECONDS
+        {
             return Ok(None);
         }
         let Some(instance) = runtime_instance.filter(|value| !value.is_empty()) else {
@@ -2537,7 +2546,7 @@ impl Store {
         let valid_explanation = matches!(
             snapshot.preference_explanation.as_str(),
             "primary_only_configured"
-                | "primary_healthy"
+                | "primary_preferred"
                 | "sticky_fallback_active"
                 | "primary_reprobe_due"
                 | "primary_probe_in_flight"
@@ -2547,6 +2556,8 @@ impl Store {
             || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
             || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
             || snapshot.sampled_at < 0
+            || at.saturating_sub(snapshot.sampled_at) > MAX_WINDOW_SNAPSHOT_STALE_SECONDS
+            || snapshot.sampled_at > at.saturating_add(60)
             || snapshot.window_15m.window_seconds != crate::net::origins::SHORT_WINDOW_SECONDS
             || snapshot.window_1h.window_seconds != crate::net::origins::LONG_WINDOW_SECONDS
         {
@@ -3452,7 +3463,7 @@ impl Store {
             status["origin_delivery"] = delivery;
         }
         if let Some(windows) =
-            self.diagnostic_origin_delivery_windows(policy.as_ref(), authority_epoch)?
+            self.diagnostic_origin_delivery_windows(policy.as_ref(), authority_epoch, status_at)?
         {
             status["origin_delivery_windows"] = windows;
         }
@@ -3726,6 +3737,7 @@ impl Store {
             let mut tie_slots = 0u64;
             let mut finished_slots = 0u64;
             let mut rep_calls = 0u64;
+            let mut out_rep_calls = 0u64;
             let mut out_tokens: Option<u64> = None;
             let mut slot_rows = stmt.query([op_id])?;
             while let Some(r) = slot_rows.next()? {
@@ -3737,17 +3749,20 @@ impl Store {
                 let la: Option<i64> = r.get(5)?;
                 let ca: Option<i64> = r.get(6)?;
                 let obs: Option<String> = r.get(7)?;
-                if let Some(t) = la {
-                    first_launch = Some(first_launch.map_or(t, |p| p.min(t)));
-                }
-                if let Some(t) = ca {
-                    last_finish = Some(last_finish.map_or(t, |p| p.max(t)));
-                }
-                if let (Some(s), Some(e)) = (la, ca)
-                    && e >= s
-                {
-                    let d = (e - s) as u64;
-                    max_slot_dur = Some(max_slot_dur.map_or(d, |p| p.max(d)));
+                let recovery_interrupted = ex == "unknown" && rc.as_deref() == Some("interrupted");
+                if !recovery_interrupted {
+                    if let Some(t) = la {
+                        first_launch = Some(first_launch.map_or(t, |p| p.min(t)));
+                    }
+                    if let Some(t) = ca {
+                        last_finish = Some(last_finish.map_or(t, |p| p.max(t)));
+                    }
+                    if let (Some(s), Some(e)) = (la, ca)
+                        && e >= s
+                    {
+                        let d = (e - s) as u64;
+                        max_slot_dur = Some(max_slot_dur.map_or(d, |p| p.max(d)));
+                    }
                 }
                 if super::epoch::sanitize_public_stage(&st) == "select"
                     && rc.as_deref() == Some("incumbent_kept_tie")
@@ -3764,6 +3779,7 @@ impl Store {
                     if let Some(u) = super::epoch::sanitize_observed_usage(obs.as_deref()) {
                         rep_calls = rep_calls.saturating_add(1);
                         if let Some(ot) = u.output_tokens {
+                            out_rep_calls = out_rep_calls.saturating_add(1);
                             out_tokens = Some(out_tokens.unwrap_or(0).saturating_add(ot));
                         }
                     }
@@ -3778,6 +3794,7 @@ impl Store {
                     &super::epoch::AnswerLoopObservabilityInput {
                         executed_calls: finished_slots,
                         reported_calls: rep_calls,
+                        output_reported_calls: out_rep_calls,
                         output_tokens: out_tokens,
                         duration_seconds: total_dur,
                         max_slot_duration_seconds: max_slot_dur,

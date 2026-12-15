@@ -993,7 +993,7 @@ fn wave3_rolling_15m_1h_windows_primary_only_aging_latency_and_preference_explan
         multi
             .delivery_windows_snapshot_at(t0, base_unix)
             .preference_explanation,
-        "primary_healthy"
+        "primary_preferred"
     );
 
     // Failover -> sticky_fallback_active.
@@ -1024,11 +1024,19 @@ fn wave3_rolling_15m_1h_windows_primary_only_aging_latency_and_preference_explan
     let sticky_snap =
         multi.delivery_windows_snapshot_at(t0 + Duration::from_secs(10), base_unix + 10);
     assert_eq!(sticky_snap.preference_explanation, "sticky_fallback_active");
+    assert_eq!(
+        multi.current_preference_explanation_at(t0 + Duration::from_secs(10)),
+        "sticky_fallback_active"
+    );
     assert_eq!(sticky_snap.window_15m.origins[0].failures, 1);
     assert_eq!(sticky_snap.window_15m.origins[1].successes, 1);
 
-    // After sticky expiry -> primary_reprobe_due.
+    // After sticky expiry -> primary_reprobe_due (W3-08: detected via current_preference_explanation_at).
     let t_due = t0 + Duration::from_secs(61);
+    assert_eq!(
+        multi.current_preference_explanation_at(t_due),
+        "primary_reprobe_due"
+    );
     assert_eq!(
         multi
             .delivery_windows_snapshot_at(t_due, base_unix + 61)
@@ -1036,7 +1044,27 @@ fn wave3_rolling_15m_1h_windows_primary_only_aging_latency_and_preference_explan
         "primary_reprobe_due"
     );
 
-    // While primary probe is claimed -> primary_probe_in_flight.
+    // W3-08: claiming and cancelling a primary probe both advance window_telemetry_revision.
+    let rev_before_probe = multi.window_telemetry_revision();
+    let cancelled_probe = multi.begin_at(t_due, true);
+    assert!(cancelled_probe.is_primary_probe());
+    assert_eq!(multi.window_telemetry_revision(), rev_before_probe + 1);
+    assert_eq!(
+        multi
+            .delivery_windows_snapshot_at(t_due, base_unix + 61)
+            .preference_explanation,
+        "primary_probe_in_flight"
+    );
+    drop(cancelled_probe);
+    assert_eq!(multi.window_telemetry_revision(), rev_before_probe + 2);
+    assert_eq!(
+        multi
+            .delivery_windows_snapshot_at(t_due, base_unix + 61)
+            .preference_explanation,
+        "primary_reprobe_due"
+    );
+
+    // While primary probe is claimed -> primary_probe_in_flight, then succeeds -> primary_preferred.
     let mut probe = multi.begin_at(t_due, true);
     assert!(probe.is_primary_probe());
     assert_eq!(
@@ -1051,7 +1079,44 @@ fn wave3_rolling_15m_1h_windows_primary_only_aging_latency_and_preference_explan
         multi
             .delivery_windows_snapshot_at(t_due, base_unix + 61)
             .preference_explanation,
-        "primary_healthy"
+        "primary_preferred"
+    );
+
+    // W3-07: with stickiness disabled, primary failure + mirror success stays neutral primary_preferred.
+    let fence3 = Arc::new(RetryAdmissionFence::new());
+    let non_sticky_plan = OriginPlan::validated(
+        url("https://primary.example"),
+        vec![url("https://mirror-one.example")],
+        None,
+        5,
+        15,
+        0,
+        true,
+    )
+    .unwrap();
+    let non_sticky = OriginRouter::new(non_sticky_plan, fence3);
+    let mut ns = non_sticky.begin_at(t0, true);
+    assert_eq!(ns.take_next_origin(), Some(0));
+    non_sticky.record_origin_failure_at(
+        base_unix,
+        0,
+        OriginFailure::Connect,
+        OriginEndpointClass::Read,
+    );
+    assert_eq!(ns.take_next_origin(), Some(1));
+    non_sticky.record_success_at(
+        t0,
+        base_unix,
+        &mut ns,
+        1,
+        true,
+        Some(OriginFailure::Connect),
+    );
+    assert_eq!(
+        non_sticky
+            .delivery_windows_snapshot_at(t0, base_unix)
+            .preference_explanation,
+        "primary_preferred"
     );
 
     // Zero URLs and lossless JSON round-trip.

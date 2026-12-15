@@ -673,11 +673,18 @@ impl HostAccess {
                         .protocol
                         .origin_router()
                         .window_telemetry_revision();
+                    let cur_expl = self
+                        .ctx
+                        .protocol
+                        .origin_router()
+                        .current_preference_explanation();
                     let now_minute = now().max(0) / 60;
                     let windows_need_refresh = match self.ctx.last_window_telemetry_revision {
                         None => true,
-                        Some((prev_rev, prev_min, prev_active)) => {
-                            prev_rev != win_rev || (prev_active && prev_min != now_minute)
+                        Some((prev_rev, prev_min, prev_active, prev_expl)) => {
+                            prev_rev != win_rev
+                                || prev_expl != cur_expl
+                                || (prev_active && prev_min != now_minute)
                         }
                     };
                     let updated_windows =
@@ -691,7 +698,7 @@ impl HostAccess {
                     }
                     if let Some(ref win) = updated_windows {
                         self.ctx.last_window_telemetry_revision =
-                            Some((win_rev, win.sampled_at / 60, win.has_activity()));
+                            Some((win_rev, win.sampled_at / 60, win.has_activity(), cur_expl));
                     }
                     *last_written = now_instant;
                 }
@@ -704,6 +711,11 @@ impl HostAccess {
                     .protocol
                     .origin_router()
                     .window_telemetry_revision();
+                let cur_expl = self
+                    .ctx
+                    .protocol
+                    .origin_router()
+                    .current_preference_explanation();
                 let windows = self.ctx.protocol.delivery_windows_snapshot();
                 self.ctx.store.runtime_state_for_instance_with_windows(
                     &self.ctx.config,
@@ -715,8 +727,12 @@ impl HostAccess {
                 )?;
                 self.ctx.last_runtime_state = Some((key, now_instant));
                 self.ctx.last_delivery_telemetry_revision = Some(delivery_rev);
-                self.ctx.last_window_telemetry_revision =
-                    Some((win_rev, windows.sampled_at / 60, windows.has_activity()));
+                self.ctx.last_window_telemetry_revision = Some((
+                    win_rev,
+                    windows.sampled_at / 60,
+                    windows.has_activity(),
+                    cur_expl,
+                ));
                 self.ctx.last_admission_observations = std::array::from_fn(|_| None);
             }
         }

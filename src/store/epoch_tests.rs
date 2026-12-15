@@ -1282,7 +1282,7 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
         )
         .unwrap();
 
-    // 2. Unsent single-shot Answer op (502) timed out via slot_timeout on hermes/answer with no usage.
+    // 2. Unsent single-shot Answer op (502) timed out (execution=unknown) via slot_timeout on hermes/answer with no usage.
     seed(&store, 502, "answer:50:2", json!(50), "answer", None, None);
     store
         .db
@@ -1292,7 +1292,7 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
         )
         .unwrap();
     let ma_json = json!({
-        "completion": {"execution": "completed", "outcome": "invalid", "reported": {}}
+        "completion": {"execution": "unknown", "outcome": "unknown", "reported": {}}
     })
     .to_string();
     let pol_json = json!({
@@ -1364,10 +1364,10 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
     .unwrap();
     let s50 = &ep50["summary"];
     assert_eq!(s50["answer_rows"], 2);
-    assert_eq!(s50["submitted_answer_rows"], 1);
+    assert_eq!(s50["dispatched_answer_rows"], 1);
     assert_eq!(s50["unsent_answer_rows"], 1);
     assert_eq!(s50["unknown_answer_outcomes"], 2);
-    assert_eq!(s50["submitted_unknown_answer_outcomes"], 1);
+    assert_eq!(s50["dispatched_unknown_answer_outcomes"], 1);
     let us50 = &s50["usage_summary"];
     assert_eq!(us50["executed_calls"], 4); // 3 slots on 501 + 1 completed call on 502
     assert_eq!(us50["reported_calls"], 1);
@@ -1543,7 +1543,7 @@ fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_i
         .heartbeat_with_origin_delivery(Some(&delivery), Some(&windows))
         .unwrap();
 
-    // Verify policy["origin_delivery"] remains 100% v0.5.0 round-trip clean (zero extra keys!).
+    // Verify policy["origin_delivery"] remains 100% prior-release round-trip clean (zero extra keys!).
     let raw_policy: String = store
         .db
         .query_row(
@@ -1559,7 +1559,7 @@ fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_i
     assert_eq!(
         serde_json::to_value(&parsed_legacy).unwrap(),
         *legacy_delivery,
-        "legacy origin_delivery must stay byte-for-byte v0.5.0 compatible"
+        "legacy origin_delivery must stay byte-for-byte N-1 compatible"
     );
 
     // Verify status, reads, and health --summary project sibling origin_delivery_windows.
@@ -1593,4 +1593,305 @@ fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_i
         .unwrap();
     let stopped_status = store.status(&cfg).unwrap();
     assert!(stopped_status.get("origin_delivery_windows").is_none());
+}
+
+#[test]
+fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stale_windows() {
+    use crate::net::origins::{OriginPlan, OriginRouter, RetryAdmissionFence, WindowOutcome};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.capabilities.answer.mode = crate::config::Mode::Active;
+    let store = Store::open(&cfg).unwrap();
+    let identity = json!({
+        "chain": cfg.network.chain,
+        "address": cfg.network.address,
+        "base_url": cfg.network.base_url,
+    });
+    store
+        .db
+        .execute(
+            "UPDATE control SET identity=?1, paused=0, generation=1 WHERE singleton=1",
+            [identity.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+    store
+        .runtime_state_for_instance(&cfg, false, false, Some("inst-r1"), None)
+        .unwrap();
+    let at = crate::store::now();
+
+    // W3-03: Active AnswerLoop run with 1 completed slot (with usage) + 1 in-flight reserved slot
+    // must report complete coverage and zero missing_usage_telemetry in BOTH epoch and health.
+    seed(&store, 601, "answer:60:1", json!(60), "answer", None, None);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='loop_active', updated_at=?1 WHERE id=601",
+            [at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES(601,'db1','answer:60:1',60,'rev','pdig','rdig','{\"max_calls_per_run\":3}',?1,'active',NULL,?2,?3)",
+            params![at + 120, at - 20, at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES
+             (6011,601,0,'pitch',0,'{}','{\"usage\":{\"input_tokens\":100,\"output_tokens\":200}}','inv-0',?1,?2,'completed','captured','candidate_valid','captured',?1,?2),
+             (6012,601,1,'sharpen',1,'{}',NULL,'inv-1',?2,NULL,'reserved','pending',NULL,NULL,?2,?2)",
+            params![at - 20, at - 5],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES('answer',1,1,1,?1,?1,60,?1,0,'fp60','{}')",
+            [at],
+        )
+        .unwrap();
+    let ep60 = crate::epoch::view(
+        &cfg,
+        crate::epoch::EpochQuery {
+            work_epoch: Some(60),
+            ..crate::epoch::EpochQuery::default()
+        },
+    )
+    .unwrap();
+    let al60 = &ep60["rows"][0]["answerloop"];
+    assert_eq!(al60["slots_executed"], 2);
+    assert_eq!(al60["usage_coverage"], "complete");
+    assert_eq!(al60["observability"]["usage_coverage"], "complete");
+    assert!(
+        al60["observability"]["highlights"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "in-flight reserved slot must not trigger missing_usage_telemetry: {al60}"
+    );
+    assert_eq!(ep60["summary"]["usage_summary"]["coverage"], "complete");
+    assert_eq!(ep60["summary"]["usage_summary"]["executed_calls"], 1);
+    let st60 = store.status(&cfg).unwrap();
+    assert_eq!(
+        st60["work"]["answer"]["answerloop"]["observability"]["usage_coverage"],
+        "complete"
+    );
+
+    // W3-10: compact projection preserves work.answer.answerloop.observability!
+    let mut compact_st = st60.clone();
+    crate::health::compact_diagnostics(&mut compact_st);
+    assert_eq!(
+        compact_st["work"]["answer"]["answerloop"]["observability"]["usage_coverage"], "complete",
+        "compact_diagnostics must preserve nested observability object: {compact_st}"
+    );
+
+    // W3-04: recovery-interrupted slot with 10-minute crash downtime must NOT emit slow_slot.
+    seed(&store, 602, "answer:61:1", json!(61), "answer", None, None);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='model_unknown', updated_at=?1 WHERE id=602",
+            [at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES(602,'db1','answer:61:1',61,'rev','pdig','rdig','{\"max_calls_per_run\":2}',?1,'aborted_unknown','interrupted_recovery',?2,?3)",
+            params![at - 500, at - 600, at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES(6021,602,0,'pitch',0,'{}',NULL,'inv-crash',?1,?2,'unknown','unknown',NULL,'interrupted',?1,?2)",
+            params![at - 600, at],
+        )
+        .unwrap();
+    let ep61 = crate::epoch::view(
+        &cfg,
+        crate::epoch::EpochQuery {
+            work_epoch: Some(61),
+            ..crate::epoch::EpochQuery::default()
+        },
+    )
+    .unwrap();
+    let al61 = &ep61["rows"][0]["answerloop"];
+    assert!(al61["slots"][0]["duration_seconds"].is_null(), "{al61}");
+    let hl61: Vec<&str> = al61["observability"]["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !hl61.contains(&"slow_slot"),
+        "crash downtime must not fire slow_slot: {hl61:?}"
+    );
+
+    // W3-05: partial output-token telemetry (slot 1 reports input_tokens only) suppresses high_output_tokens.
+    seed(&store, 603, "answer:62:1", json!(62), "answer", None, None);
+    store
+        .db
+        .execute(
+            "UPDATE operations SET state='confirmed', updated_at=?1 WHERE id=603",
+            [at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES(603,'db1','answer:62:1',62,'rev','pdig','rdig','{\"max_calls_per_run\":2}',?1,'completed_winner','plan_completed',?2,?3)",
+            params![at + 60, at - 20, at],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,observed_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES
+             (6031,603,0,'pitch',0,'{}','{\"usage\":{\"input_tokens\":100,\"output_tokens\":7500}}','inv-p',?1,?2,'completed','captured','candidate_valid','captured',?1,?2),
+             (6032,603,1,'sharpen',1,'{}','{\"usage\":{\"input_tokens\":200}}','inv-s',?2,?3,'completed','captured','candidate_valid','captured',?2,?3)",
+            params![at - 20, at - 10, at],
+        )
+        .unwrap();
+    let ep62 = crate::epoch::view(
+        &cfg,
+        crate::epoch::EpochQuery {
+            work_epoch: Some(62),
+            ..crate::epoch::EpochQuery::default()
+        },
+    )
+    .unwrap();
+    let al62 = &ep62["rows"][0]["answerloop"];
+    assert_eq!(al62["usage_coverage"], "complete");
+    let hl62: Vec<&str> = al62["observability"]["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !hl62.contains(&"high_output_tokens"),
+        "partial output_tokens telemetry must suppress high_output_tokens: {hl62:?}"
+    );
+
+    // W3-09: stale rolling windows (>300s old after unclean exit with controller_stopped=0)
+    // and process_identity=mismatch both drop origin_delivery_windows.
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::validated(
+        reqwest::Url::parse("https://primary.example").unwrap(),
+        vec![],
+        None,
+        5,
+        15,
+        0,
+        false,
+    )
+    .unwrap();
+    let router = OriginRouter::new(plan, fence);
+    let t0 = std::time::Instant::now();
+    router.record_window_outcome_at(at, 0, WindowOutcome::Success, Some(100));
+    let fresh_win = router.delivery_windows_snapshot_at(t0, at);
+    store
+        .heartbeat_with_origin_delivery(None, Some(&fresh_win))
+        .unwrap();
+    let mut live_st = store.status(&cfg).unwrap();
+    assert!(live_st.get("origin_delivery_windows").is_some());
+    live_st["process_identity"] = json!("mismatch");
+    crate::health::enrich_status(&mut live_st, crate::health::Options::default(), at);
+    assert!(
+        live_st.get("origin_delivery_windows").is_none(),
+        "enrich_status must strip origin_delivery_windows on process mismatch"
+    );
+    store
+        .db
+        .execute(
+            "UPDATE runtime_state SET observed_at=?1, controller_stopped=0 WHERE singleton=1",
+            [at - 600],
+        )
+        .unwrap();
+    assert!(
+        store
+            .status(&cfg)
+            .unwrap()
+            .get("origin_delivery_windows")
+            .is_none()
+    );
+    assert!(
+        crate::health::reads_projection(&cfg)
+            .unwrap()
+            .get("origin_delivery_windows")
+            .is_none()
+    );
+
+    // W3-11: dense report over compact budget drops origin_delivery_windows atomically rather than slicing origins.
+    let mut dense = store.status(&cfg).unwrap();
+    let big_warnings: Vec<Value> = (0..120)
+        .map(|i| {
+            json!(format!(
+                "synthetic_warning_padding_entry_{i:04}_{}",
+                "x".repeat(120)
+            ))
+        })
+        .collect();
+    dense["warnings"] = Value::Array(big_warnings);
+    dense["origin_delivery_windows"] = json!({
+        "policy_revision": "a".repeat(64),
+        "configured_origins": 4,
+        "sampled_at": at,
+        "preference_explanation": "sticky_fallback_active",
+        "window_15m": {
+            "window_seconds": 900,
+            "origins": [
+                {"index": 0, "role": "primary", "requests": 0, "successes": 0, "failures": 0},
+                {"index": 1, "role": "fallback", "requests": 0, "successes": 0, "failures": 0},
+                {"index": 2, "role": "fallback", "requests": 5, "successes": 5, "failures": 0},
+                {"index": 3, "role": "fallback", "requests": 0, "successes": 0, "failures": 0}
+            ]
+        },
+        "window_1h": {
+            "window_seconds": 3600,
+            "origins": [
+                {"index": 0, "role": "primary", "requests": 0, "successes": 0, "failures": 0},
+                {"index": 1, "role": "fallback", "requests": 0, "successes": 0, "failures": 0},
+                {"index": 2, "role": "fallback", "requests": 5, "successes": 5, "failures": 0},
+                {"index": 3, "role": "fallback", "requests": 0, "successes": 0, "failures": 0}
+            ]
+        }
+    });
+    let mut compact_dense = dense.clone();
+    crate::health::compact_diagnostics(&mut compact_dense);
+    if let Some(w) = compact_dense.get("origin_delivery_windows") {
+        assert_eq!(w["window_15m"]["origins"].as_array().unwrap().len(), 4);
+    } else {
+        assert!(
+            compact_dense["presentation"]["omitted_sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "origin_delivery_windows"),
+            "{compact_dense}"
+        );
+    }
 }

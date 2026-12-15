@@ -364,7 +364,7 @@ fn render(
     let mut failed = 0u64;
     let mut expired = 0u64;
     let mut answer_rows = 0u64;
-    let mut submitted_answer_rows = 0u64;
+    let mut dispatched_answer_rows = 0u64;
     let mut pending = 0u64;
     let mut jury = 0u64;
     let mut al_quality_rows = 0u64;
@@ -400,7 +400,7 @@ fn render(
             if row["kind"] == "answer" {
                 answer_rows += 1;
                 if was_dispatched {
-                    submitted_answer_rows += 1;
+                    dispatched_answer_rows += 1;
                 }
             }
             if matches!(row["kind"].as_str(), Some("answer" | "judge"))
@@ -411,16 +411,28 @@ fn render(
                     .filter(|v| v.is_object())
                     .or_else(|| row.get("usage").filter(|v| v.is_object()));
                 let row_exec = if row.get("answerloop").is_some_and(Value::is_object) {
-                    row["answerloop"]
-                        .get("slots_executed")
+                    if let Some(finished) = row["answerloop"]
+                        .pointer("/observability/executed_calls")
                         .and_then(Value::as_u64)
-                        .unwrap_or(0)
+                    {
+                        finished
+                    } else if matches!(
+                        row["answerloop"]["status"].as_str(),
+                        Some("active" | "running" | "pending")
+                    ) {
+                        0
+                    } else {
+                        row["answerloop"]
+                            .get("slots_executed")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    }
                 } else if let Some(u) = row_usage {
                     u["executed_calls"]
                         .as_u64()
                         .or_else(|| u["reported_calls"].as_u64())
                         .unwrap_or(1)
-                } else if model_execution.as_deref() == Some("completed") {
+                } else if matches!(model_execution.as_deref(), Some("completed" | "unknown")) {
                     1
                 } else {
                     0
@@ -634,11 +646,11 @@ fn render(
     let mut output = json!({"work_epoch":query.work_epoch,"close_epoch":query.close_epoch,"private":query.private,
         "cache":cache_status,"rows":page["rows"],"next_before":page["next_before"],"truncated":page["truncated"],
         "summary":{"scope":"selected_local_operation_page","local_rows":page["rows"].as_array().map_or(0,Vec::len),
-            "answer_rows":answer_rows,"submitted_answer_rows":submitted_answer_rows,
-            "unsent_answer_rows":answer_rows.saturating_sub(submitted_answer_rows),
+            "answer_rows":answer_rows,"dispatched_answer_rows":dispatched_answer_rows,
+            "unsent_answer_rows":answer_rows.saturating_sub(dispatched_answer_rows),
             "sourced_outcomes":sourced,"graded":passed+failed,"passed":passed,"failed":failed,"expired":expired,
             "pending_as_of_close":pending,"unknown_answer_outcomes":answer_rows-sourced-pending,
-            "submitted_unknown_answer_outcomes":submitted_answer_rows.saturating_sub(sourced+pending),
+            "dispatched_unknown_answer_outcomes":dispatched_answer_rows.saturating_sub(sourced+pending),
             "jury_facts":jury,
             "page_truncated":page["truncated"],"settlement_source_coverage":settled.map(|v|&v["coverage"]).unwrap_or(&Value::Null)},
         "sources":sources,"account_close_reward":reward,"authority":"report_evidence_only","absence_means":"unknown",

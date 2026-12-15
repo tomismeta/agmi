@@ -63,10 +63,10 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     if s.unsent_answer_rows.is_some_and(|n| n > 0) {
         let _ = write!(
             out,
-            " (submitted={}, unsent={}, submitted_unknown={})",
-            fmt_opt_u64(s.submitted_answer_rows),
+            " (dispatched={}, unsent={}, dispatched_unknown={})",
+            fmt_opt_u64(s.dispatched_answer_rows),
             fmt_opt_u64(s.unsent_answer_rows),
-            fmt_opt_u64(s.submitted_unknown_answer_outcomes),
+            fmt_opt_u64(s.dispatched_unknown_answer_outcomes),
         );
     }
     let _ = writeln!(out);
