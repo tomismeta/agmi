@@ -19,6 +19,7 @@ printf '%s\n' '{"capabilities":{"answer":{"participation":{"mode":"participation
 # Remove --dry-run to save the validated patch.
 agmi --json status
 agmi --json reads
+agmi --json operations list --outstanding --limit 20
 agmi --json operations list --state unknown --limit 20
 agmi --json recover grants --limit 20
 ```
@@ -49,14 +50,16 @@ For interrupted identity creation, inspect `identity status`. A complete retaine
 
 ```sh
 agmi epoch
+agmi epoch --recent 5
 agmi --json epoch --work-epoch "$WORK_EPOCH" # --epoch aliases --work-epoch
+agmi --json epoch --work-epoch "$WORK_EPOCH" --refresh # evidence-directed close discovery
 agmi --json epoch --close-epoch "$CLOSE_EPOCH" --refresh
 agmi --json epoch --work-epoch "$WORK_EPOCH" --close-epoch "$CLOSE_EPOCH" --refresh --raw
 ```
 
-Bare `agmi epoch` defaults to the latest local work epoch; passing both `--work-epoch` (or `--epoch`) and `--close-epoch` is useful when older work settles at a later close. The default is local-only, with 50 rows; `--limit 1..100` and `next_before`/`--before` paginate selected operation history. Counts describe that page and its coverage, not an inferred complete account history. Passed, failed, expired, pending-as-of-close and unknown remain distinct; jury alignment is not proof a local grade transaction settled.
+Bare `agmi epoch` defaults to the latest local work epoch; `--recent <N>` (`1..=20`) summarizes the latest distinct local work epochs without querying the network; passing both `--work-epoch` (or `--epoch`) and `--close-epoch` is useful when older work settles at a later close. The default is local-only, with 50 rows; `--limit 1..100` and `next_before`/`--before` paginate selected operation history. Counts describe that page and its coverage, not an inferred complete account history. Passed, failed, expired, pending-as-of-close and unknown remain distinct; jury alignment is not proof a local grade transaction settled.
 
-`--refresh` requires a close epoch and explicitly reads up to three bounded public reports without credentials, guidance or models. Unsupported/custom authorities refuse rather than query another network. Failed refreshes preserve each source's original last-good time and coverage and exit nonzero even when some positive evidence was retained. A local view may succeed with unknown outcomes. Reports never resolve journal uncertainty or authorize replay.
+`--refresh` explicitly reads bounded public reports without credentials, guidance or models. With `--close-epoch`, it refreshes that published close directly; without `--close-epoch`, it runs bounded evidence-directed discovery against published close candidates for the selected work epoch, failing closed when discovery is ambiguous or incomplete and persisting failed probe retry floors. Unsupported/custom authorities refuse rather than query another network. Failed refreshes preserve each source's original last-good time and coverage and exit nonzero even when some positive evidence was retained. A local view may succeed with unknown outcomes. Reports never resolve journal uncertainty or authorize replay.
 
 `--raw` additionally downloads a bounded close record to a private temporary file, verifies the publisher-index length/hash, then retains relevant facts. It can read up to 65 MiB beyond compact reports and take another 60 seconds. An exact account reward is a node-reported close amount, not independently verified payment or an allocation to answers/lanes. Explicit zero differs from a missing account entry. Aggregate expiry reports and absent rows cannot prove an individual answer failed or remains pending.
 

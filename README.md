@@ -41,7 +41,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 > first (see [Updates](#updates)).
 
 `install.sh` refuses to overwrite a symlink or directory. Pin a tag with
-`AGMI_VERSION=v0.5.0` or choose a directory with `AGMI_INSTALL_DIR`.
+`AGMI_VERSION=v0.5.1` or choose a directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust `1.96+`** (requires MSRV Rust `1.96+`
 and a C compiler/linker for bundled SQLite):
@@ -219,8 +219,9 @@ commits one winning answer for submission.
 | Quick 1-screen health verdict? | `agmi health --summary` (or `agmi health`) |
 | Should I wait or intervene? | `agmi doctor` (or `agmi doctor --verbose`) |
 | Which upstream reads are backing off or retired? | `agmi reads` (or `agmi reads --all`) |
-| Triage, inspect, or acknowledge old unknowns? | `agmi recover triage --unacknowledged` / `agmi recover inspect --operation ID` / `agmi recover ack --operation ID` (or `--bucket historical_unbound_unacknowledged --dry-run`) |
-| What was recorded for an epoch? | `agmi epoch` (or `agmi epoch --work-epoch N`) |
+| Triage, inspect, or acknowledge old unknowns? | `agmi recover triage --unacknowledged` (or `--hide-retired`) / `agmi recover inspect --operation ID` / `agmi recover ack --operation ID` (or `--bucket historical_unbound_unacknowledged` / `--bucket retired_404 --dry-run`) |
+| List non-terminal operations? | `agmi operations list --outstanding` |
+| What was recorded for an epoch? | `agmi epoch` (or `agmi epoch --recent 5`, `--work-epoch N`, or `--refresh`) |
 | Inspect or prune old managed releases? | `agmi releases list` / `agmi releases prune --keep 2 --dry-run` |
 | Preview AnswerLoop on a past answer? | `agmi simulate answer --operation ID` |
 
@@ -264,11 +265,11 @@ shell:
 
   python3 -B tools/sign-release.py verify \
     --assets "$ASSETS" \
-    --version 0.5.0 \
+    --version 0.5.1 \
     --target x86_64-unknown-linux-musl \
     --public-key ./agmi-release-key.pub.pem \
     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 && \
-  tar -xzf "$ASSETS/agmi-v0.5.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
+  tar -xzf "$ASSETS/agmi-v0.5.1-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
   BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$ASSETS/BUILD-INFO.txt")" && \
   printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check && \
   agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"
@@ -291,7 +292,7 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
-- **Rollback-safe `v0.4.4 <-> v0.5.0`:** stays on journal format `5` with zero
+- **Rollback-safe `v0.5.0 <-> v0.5.1`:** stays on journal format `5` with zero
   schema migration; `--drain-seconds` drains active AnswerLoop runs cleanly
   before restarting the controller.
 - **Journal upgrades (`format 4 -> 5`):** plain `agmi update` converts
