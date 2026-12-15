@@ -313,59 +313,10 @@ pub(crate) fn extract_origin_delivery(status: &Value) -> Option<Value> {
 pub(crate) fn sanitize_origin_delivery_windows(value: &Value) -> Option<Value> {
     let snapshot: crate::net::origins::OriginDeliveryWindowsSnapshot =
         serde_json::from_value(value.clone()).ok()?;
-    let valid_explanation = matches!(
-        snapshot.preference_explanation.as_str(),
-        "primary_only_configured"
-            | "primary_preferred"
-            | "sticky_fallback_active"
-            | "primary_reprobe_due"
-            | "primary_probe_in_flight"
-    );
-    if !valid_explanation
-        || snapshot.configured_origins == 0
-        || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
-        || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
-        || snapshot.sampled_at < 0
-        || snapshot.window_15m.window_seconds != crate::net::origins::SHORT_WINDOW_SECONDS
-        || snapshot.window_1h.window_seconds != crate::net::origins::LONG_WINDOW_SECONDS
-    {
-        return None;
-    }
-    let valid_window = |w: &crate::net::origins::OriginWindowSummary| -> bool {
-        if w.origins.len() > snapshot.configured_origins {
-            return false;
-        }
-        let mut seen = std::collections::HashSet::with_capacity(w.origins.len());
-        for ep in &w.origins {
-            let expected_role = if ep.index == 0 {
-                crate::net::origins::OriginRole::Primary
-            } else {
-                crate::net::origins::OriginRole::Fallback
-            };
-            if ep.index >= snapshot.configured_origins
-                || !seen.insert(ep.index)
-                || ep.role != expected_role
-                || ep.requests != ep.successes.saturating_add(ep.failures)
-                || ep.failures_by_reason.keys().any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "connect"
-                            | "header_timeout"
-                            | "stale_connection"
-                            | "edge_unavailable"
-                            | "unusable_http"
-                    )
-                })
-            {
-                return false;
-            }
-        }
-        true
-    };
-    if !valid_window(&snapshot.window_15m) || !valid_window(&snapshot.window_1h) {
-        return None;
-    }
-    serde_json::to_value(&snapshot).ok()
+    snapshot
+        .is_valid()
+        .then(|| serde_json::to_value(&snapshot).ok())
+        .flatten()
 }
 
 pub(crate) fn extract_origin_delivery_windows(status: &Value) -> Option<Value> {

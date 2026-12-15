@@ -243,14 +243,6 @@ enum Received {
     },
 }
 
-fn adapter_name(harness: Harness) -> &'static str {
-    match harness {
-        Harness::Hermes => "hermes",
-        Harness::Omp => "omp",
-        Harness::Openclaw => "openclaw",
-    }
-}
-
 fn request_stage_name(request: &NativeRequest) -> &'static str {
     match request {
         NativeRequest::Answer(_) => "answer",
@@ -278,7 +270,7 @@ fn attach_timeout_attribution(
     if is_timeout_reason(comp.evidence.reason_code) {
         comp.diagnostics.timeout_attribution = Some(TimeoutAttribution {
             controlling_limit: deadline.expired_limit(),
-            adapter: adapter_name(harness),
+            adapter: super::contract::harness_label(harness),
             stage: request_stage_name(request),
         });
     }
@@ -493,15 +485,6 @@ pub(crate) fn start_preflight(
     selection: ModelSelection,
     total_budget: Duration,
 ) -> PreflightStart {
-    start_preflight_with_invocation(request, selection, total_budget, None)
-}
-
-pub(crate) fn start_preflight_with_invocation(
-    request: NativeRequest,
-    selection: ModelSelection,
-    total_budget: Duration,
-    invocation_id: Option<String>,
-) -> PreflightStart {
     let harness = selection.config().harness;
     let stage = request_stage_name(&request);
     let started = tokio::time::Instant::now();
@@ -515,7 +498,7 @@ pub(crate) fn start_preflight_with_invocation(
         );
         comp.diagnostics.timeout_attribution = Some(TimeoutAttribution {
             controlling_limit: ControllingTimeoutLimit::SlotTimeout,
-            adapter: adapter_name(harness),
+            adapter: super::contract::harness_label(harness),
             stage,
         });
         return PreflightStart::Finished(comp);
@@ -531,7 +514,7 @@ pub(crate) fn start_preflight_with_invocation(
             .saturating_add(i64::from(wall.subsec_nanos() != 0)),
         controlling_limit: ControllingTimeoutLimit::SlotTimeout,
     };
-    start_preflight_with_deadline(request, selection, execution_deadline, invocation_id)
+    start_preflight_with_deadline(request, selection, execution_deadline, None)
 }
 
 pub(crate) fn start_preflight_with_deadline(
@@ -616,7 +599,7 @@ pub(crate) fn start_preflight_with_deadline(
             if is_timeout_reason(comp.evidence.reason_code) {
                 comp.diagnostics.timeout_attribution = Some(TimeoutAttribution {
                     controlling_limit: execution_deadline.expired_limit(),
-                    adapter: adapter_name(harness),
+                    adapter: super::contract::harness_label(harness),
                     stage,
                 });
             }

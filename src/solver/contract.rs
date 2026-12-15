@@ -323,6 +323,14 @@ pub(crate) struct ModelSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     omp: Option<crate::config::OmpConfig>,
 }
+pub(crate) fn harness_label(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Hermes => "hermes",
+        Harness::Omp => "omp",
+        Harness::Openclaw => "openclaw",
+    }
+}
+
 impl ModelSelection {
     pub fn new(model: &ModelConfig) -> Result<Self> {
         const INVALID_SETUP: SolverNotStarted = SolverNotStarted("invalid_solver_setup");
@@ -392,11 +400,7 @@ impl ModelSelection {
         &self.reasoning_effort
     }
     pub(crate) fn adapter_label(&self) -> &'static str {
-        match self.harness {
-            Harness::Hermes => "hermes",
-            Harness::Omp => "omp",
-            Harness::Openclaw => "openclaw",
-        }
+        harness_label(self.harness)
     }
     pub(super) fn config(&self) -> ModelConfig {
         ModelConfig {

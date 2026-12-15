@@ -1,6 +1,17 @@
 //! Operator recovery inspection, refusal handling, and paged operation listing.
 use super::*;
 
+struct BatchAckResponse<'a> {
+    bucket: BulkAckBucket,
+    selected: &'a [AckCandidate],
+    total_matching: Option<usize>,
+    truncated: bool,
+    lane: Option<LaneId>,
+    older_than_seconds: Option<u64>,
+    dry_run: bool,
+    ack_at: Option<i64>,
+}
+
 /// Hard ceiling on operations acknowledged in a single `recover ack --bucket` batch.
 pub const MAX_BULK_ACK_BATCH: usize = 500;
 const MAX_DURATION_SECONDS: u64 = 3_650 * 86_400;
@@ -596,12 +607,29 @@ impl Store {
         let has_timing = self.has_table("operation_timing")?;
         let has_events = self.has_table("events")?;
         let has_restrictions = self.has_table("request_restrictions")?;
+        let has_read_state = self.has_table("read_state")?;
         let timing_diag = inspection::load_operation_timing_diagnostics(
             &self.db, has_timing, has_events, id, &op.state, window.1,
         )?;
         let id_keys = inspection::diagnostic_identity_keys(self);
         let inspect_at = now();
-        let snapshot = inspection::SnapshotFacts::load(&self.db, inspect_at).ok();
+        let needs_bound_ctx = (op.txid.is_some() || op.job_id.is_some())
+            && matches!(
+                op.state.as_str(),
+                "loop_active"
+                    | "generating"
+                    | "generated"
+                    | "prepared"
+                    | "retry"
+                    | "queued"
+                    | "unknown"
+                    | "confirmed"
+            );
+        let snapshot = if needs_bound_ctx {
+            inspection::SnapshotFacts::load(&self.db, inspect_at).ok()
+        } else {
+            None
+        };
         let lane_contexts = match (config, snapshot.as_ref()) {
             (Some(cfg), Some(_)) => {
                 let accounting = accounting::AccountingReadSnapshot::load(&self.db, cfg)?;
@@ -618,6 +646,7 @@ impl Store {
             inspection::ActiveRestrictionQuery {
                 has_timing,
                 has_restrictions,
+                has_read_state,
                 identity: id_keys.as_ref(),
                 bound: snapshot
                     .as_ref()
@@ -1214,92 +1243,23 @@ impl Store {
         ) else {
             return Ok(false);
         };
-        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
-        let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
-        let prov_col = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
-        let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
-        let read_join = inspection::SQL_READ_STATE_JOIN;
-        let sql = format!(
-            "SELECT o.kind, o.work_key, o.state, {strict_epoch}, {decay_epoch},
-                    o.created_at, o.updated_at, o.job_id, o.txid, o.next_at, o.binding_revision,
-                    {prov_col}, {read_cols}
-             FROM operations o
-             LEFT JOIN operation_evidence e ON e.operation_id=o.id
-             {read_join}
-             WHERE o.id=?1"
-        );
-        let row = self
-            .db
-            .query_row(&sql, [op_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<u64>>(3)?,
-                    r.get::<_, Option<u64>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                    inspection::PageReadState::from_row(r, 12)?,
-                ))
-            })
-            .optional()?;
-        let Some((
-            kind_raw,
-            work_key,
-            state_raw,
-            epoch,
-            decay_ep,
-            created_at,
-            updated_at,
-            job_id,
-            txid,
-            next_at,
-            binding_revision,
-            raw_provenance,
-            read,
-        )) = row
-        else {
+        let Some(fact) = self.load_page_fact_by_id(op_id)? else {
             return Ok(false);
         };
-        let Some(kind) = parse_lane_id(&kind_raw) else {
-            return Ok(false);
-        };
-        let idx = inspection::lane_index(kind);
+        let idx = inspection::lane_index(fact.kind);
         if ctx.decay_contexts[idx].is_none() {
             ctx.decay_contexts[idx] = Some(self.lane_decay_context_cached(
                 eff,
-                kind,
+                fact.kind,
                 at,
-                revs[kind.as_str()].as_str(),
-                &mut ctx.per_lane_totals,
-                &mut ctx.finite_totals,
-                &mut ctx.strict_blocked,
+                revs[fact.kind.as_str()].as_str(),
+                projection::LaneDecayCache {
+                    per_lane_totals: &mut ctx.per_lane_totals,
+                    finite_totals: &mut ctx.finite_totals,
+                    strict_blocked: &mut ctx.strict_blocked,
+                },
             )?);
         }
-        let fact = inspection::PageFact {
-            id: op_id,
-            kind,
-            key: work_key,
-            state: state_raw,
-            job_id,
-            txid,
-            next_at,
-            binding_revision,
-            epoch: decay_ep,
-            settlement_epoch: epoch,
-            created_at,
-            updated_at,
-            provenance: inspection::parse_reconciliation_provenance(
-                raw_provenance.as_deref(),
-                binding_revision,
-            )?,
-            read,
-        };
         let disp = facts.eval_polling_disposition(
             &fact,
             Some((
@@ -1722,12 +1682,11 @@ impl Store {
             {
                 continue;
             }
-            if policy_raw.is_some()
-                && matches!(
-                    parse_policy_retired_binding_ack(policy_raw.as_deref(), id),
-                    Ok((_, Some((ack_rev, _)))) if ack_rev == binding_revision
-                )
-            {
+            let parsed_ack = parse_policy_retired_binding_ack(policy_raw.as_deref(), id);
+            if matches!(
+                parsed_ack,
+                Ok((_, Some((ack_rev, _)))) if ack_rev == binding_revision
+            ) {
                 continue;
             }
             let idx = inspection::lane_index(kind);
@@ -1737,9 +1696,11 @@ impl Store {
                     kind,
                     at,
                     revs[kind.as_str()].as_str(),
-                    &mut per_lane_totals,
-                    &mut finite_totals,
-                    &mut strict_blocked,
+                    projection::LaneDecayCache {
+                        per_lane_totals: &mut per_lane_totals,
+                        finite_totals: &mut finite_totals,
+                        strict_blocked: &mut strict_blocked,
+                    },
                 )?);
             }
             let fact = inspection::PageFact {
@@ -1773,10 +1734,7 @@ impl Store {
             if !disp.retired {
                 continue;
             }
-            let (_, existing_ack) = parse_policy_retired_binding_ack(policy_raw.as_deref(), id)?;
-            if existing_ack.is_some_and(|(rev, _)| rev == binding_revision) {
-                continue;
-            }
+            parsed_ack?;
             total_matching = total_matching.saturating_add(1);
             if selected.len() < MAX_BULK_ACK_BATCH {
                 selected.push(AckCandidate {
@@ -1804,17 +1762,17 @@ impl Store {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn format_batch_ack_response(
-        bucket: BulkAckBucket,
-        selected: &[AckCandidate],
-        total_matching: Option<usize>,
-        truncated: bool,
-        lane: Option<LaneId>,
-        older_than_seconds: Option<u64>,
-        dry_run: bool,
-        ack_at: Option<i64>,
-    ) -> Value {
+    fn format_batch_ack_response(response: BatchAckResponse<'_>) -> Value {
+        let BatchAckResponse {
+            bucket,
+            selected,
+            total_matching,
+            truncated,
+            lane,
+            older_than_seconds,
+            dry_run,
+            ack_at,
+        } = response;
         let operation_ids: Vec<i64> = selected.iter().map(|c| c.id).collect();
         let items: Vec<Value> = selected
             .iter()
@@ -2052,16 +2010,16 @@ impl Store {
             }
         };
         snapshot.commit()?;
-        Ok(Self::format_batch_ack_response(
+        Ok(Self::format_batch_ack_response(BatchAckResponse {
             bucket,
-            &selected,
+            selected: &selected,
             total_matching,
             truncated,
             lane,
             older_than_seconds,
-            true,
-            None,
-        ))
+            dry_run: true,
+            ack_at: None,
+        }))
     }
 
     /// Verify the preselected `BulkAckPlan` file identity, SQLite `PRAGMA data_version`
@@ -2346,9 +2304,11 @@ impl Store {
                                 planned.kind,
                                 at,
                                 revs[planned.kind.as_str()].as_str(),
-                                &mut precomputed_lane_totals,
-                                &mut finite_totals,
-                                &mut precomputed_strict_blocked,
+                                projection::LaneDecayCache {
+                                    per_lane_totals: &mut precomputed_lane_totals,
+                                    finite_totals: &mut finite_totals,
+                                    strict_blocked: &mut precomputed_strict_blocked,
+                                },
                             )?);
                         }
                         let fact = inspection::PageFact {
@@ -2446,16 +2406,16 @@ impl Store {
         };
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
-        Ok(Self::format_batch_ack_response(
+        Ok(Self::format_batch_ack_response(BatchAckResponse {
             bucket,
-            &selected,
-            None,
+            selected: &selected,
+            total_matching: None,
             truncated,
             lane,
             older_than_seconds,
-            false,
+            dry_run: false,
             ack_at,
-        ))
+        }))
     }
 
     /// Convenience batch ack that pre-selects outside `BEGIN IMMEDIATE` and then applies

@@ -359,14 +359,16 @@ pub fn view_recent(
         (1..=100).contains(&limit_per_epoch),
         "epoch pagination requires limit 1..100"
     );
-    let epochs = match Store::read_only(config)? {
+    let store = Store::read_only(config)?;
+    let epochs = match store.as_ref() {
         Some(store) => store.recent_work_epochs(count)?,
         None => Vec::new(),
     };
     let mut rendered = Vec::with_capacity(epochs.len());
     for work_epoch in epochs {
-        rendered.push(view(
+        rendered.push(render_with_store(
             config,
+            store.as_ref(),
             EpochQuery {
                 work_epoch: Some(work_epoch),
                 close_epoch: None,
@@ -374,6 +376,8 @@ pub fn view_recent(
                 limit: limit_per_epoch,
                 private,
             },
+            None,
+            "not_selected",
         )?);
     }
     Ok(json!({
@@ -396,8 +400,9 @@ pub fn view(config: &Config, mut query: EpochQuery) -> Result<Value> {
         (1..=100).contains(&query.limit) && query.before.is_none_or(|n| n > 0),
         "epoch pagination requires limit 1..100 and positive before"
     );
+    let store = Store::read_only(config)?;
     if query.work_epoch.is_none() && query.close_epoch.is_none() {
-        query.work_epoch = match Store::read_only(config)? {
+        query.work_epoch = match store.as_ref() {
             Some(store) => store.latest_work_epoch()?,
             None => None,
         };
@@ -410,10 +415,20 @@ pub fn view(config: &Config, mut query: EpochQuery) -> Result<Value> {
         },
         None => (None, "not_selected"),
     };
-    render(config, query, cache, cache_status)
+    render_with_store(config, store.as_ref(), query, cache, cache_status)
 }
 fn render(
     config: &Config,
+    query: EpochQuery,
+    cache: Option<Cache>,
+    cache_status: &str,
+) -> Result<Value> {
+    let store = Store::read_only(config)?;
+    render_with_store(config, store.as_ref(), query, cache, cache_status)
+}
+fn render_with_store(
+    config: &Config,
+    store: Option<&Store>,
     query: EpochQuery,
     cache: Option<Cache>,
     cache_status: &str,
@@ -438,16 +453,16 @@ fn render(
         matched.extend(pending.keys().cloned());
     }
     let mut page = match query.work_epoch.or(query.close_epoch) {
-        Some(work) => match Store::read_only(config)? {
-            Some(store) => store.epoch_page_with_config(
-                Some(config),
+        Some(work) => match store {
+            Some(store) => store.epoch_page_with_config(crate::store::EpochPageQuery {
+                config: Some(config),
                 work,
-                query.work_epoch.is_some(),
-                &matched,
-                query.before,
-                query.limit,
-                query.private,
-            )?,
+                exact_work: query.work_epoch.is_some(),
+                matches: &matched,
+                before: query.before,
+                limit: query.limit,
+                private: query.private,
+            })?,
             None => json!({"rows":[],"truncated":false,"next_before":null}),
         },
         None => json!({"rows":[],"truncated":false,"next_before":null}),
@@ -883,15 +898,15 @@ async fn refresh_with_source(
             let mut ans_txs = std::collections::BTreeSet::<String>::new();
             let mut cand_txs = std::collections::BTreeSet::<String>::new();
             if let Some(work_ep) = work {
-                let page = store.epoch_page_with_config(
-                    Some(&config_for_interest),
-                    work_ep,
-                    true,
-                    &[],
-                    query_before,
-                    query_limit,
-                    false,
-                )?;
+                let page = store.epoch_page_with_config(crate::store::EpochPageQuery {
+                    config: None,
+                    work: work_ep,
+                    exact_work: true,
+                    matches: &[],
+                    before: query_before,
+                    limit: query_limit,
+                    private: false,
+                })?;
                 if let Some(rows) = page["rows"].as_array() {
                     for row in rows {
                         if row["kind"] == "answer"

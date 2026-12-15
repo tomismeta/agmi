@@ -1512,6 +1512,17 @@ impl AnswerLoopSlot {
         Self::finish_not_started_slot_with_timeout(host, run, slot, reason, None)
     }
 
+    fn timeout_attribution_json(
+        attr: crate::solver::contract::TimeoutAttribution,
+        stage: Stage,
+    ) -> Value {
+        json!({
+            "controlling_limit": attr.controlling_limit.as_str(),
+            "adapter": attr.adapter,
+            "stage": stage.as_str(),
+        })
+    }
+
     fn finish_not_started_slot_with_timeout(
         host: &mut HostContext,
         run: &ActiveRun,
@@ -1524,11 +1535,7 @@ impl AnswerLoopSlot {
         let observed_route_json = timeout_attribution
             .map(|attr| {
                 serde_json::to_string(&json!({
-                    "timeout_attribution": {
-                        "controlling_limit": attr.controlling_limit.as_str(),
-                        "adapter": attr.adapter,
-                        "stage": slot.stage.as_str(),
-                    }
+                    "timeout_attribution": Self::timeout_attribution_json(attr, slot.stage)
                 }))
             })
             .transpose()?;
@@ -1607,11 +1614,7 @@ impl AnswerLoopSlot {
                 );
                 if let Some(attr) = comp.diagnostics.timeout_attribution {
                     let obj = observed_route_val.get_or_insert_with(|| json!({}));
-                    obj["timeout_attribution"] = json!({
-                        "controlling_limit": attr.controlling_limit.as_str(),
-                        "adapter": attr.adapter,
-                        "stage": slot.stage.as_str(),
-                    });
+                    obj["timeout_attribution"] = Self::timeout_attribution_json(attr, slot.stage);
                 }
                 let observed_route_json = observed_route_val
                     .map(|v| serde_json::to_string(&v))
@@ -1702,11 +1705,7 @@ impl AnswerLoopSlot {
                 );
                 if let Some(attr) = comp.diagnostics.timeout_attribution {
                     let obj = observed_route_val.get_or_insert_with(|| json!({}));
-                    obj["timeout_attribution"] = json!({
-                        "controlling_limit": attr.controlling_limit.as_str(),
-                        "adapter": attr.adapter,
-                        "stage": slot.stage.as_str(),
-                    });
+                    obj["timeout_attribution"] = Self::timeout_attribution_json(attr, slot.stage);
                 }
                 if let Some(chars) = comp.diagnostics.select_rationale_chars {
                     let obj = observed_route_val.get_or_insert_with(|| json!({}));

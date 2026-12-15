@@ -399,6 +399,7 @@ pub(super) struct BoundRestrictionContext<'a> {
 pub(super) struct ActiveRestrictionQuery<'a> {
     pub(super) has_timing: bool,
     pub(super) has_restrictions: bool,
+    pub(super) has_read_state: bool,
     pub(super) identity: Option<&'a (String, String, String)>,
     pub(super) bound: Option<BoundRestrictionContext<'a>>,
     pub(super) operation_id: i64,
@@ -452,11 +453,6 @@ pub(super) fn load_active_operation_restriction(
         consider("operation_retry_minimum", retry_not_before);
     }
     let mut restriction_endpoints: Vec<(Endpoint, Option<&str>, bool)> = Vec::new();
-    let has_read_state: bool = db
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_state')",
-        )?
-        .query_row([], |r| r.get(0))?;
     if q.txid.is_some() || q.job_id.is_some() {
         let mut bound_fact_used = false;
         if let Some(bound_ctx) = q.bound.as_ref()
@@ -493,40 +489,21 @@ pub(super) fn load_active_operation_restriction(
             }
             bound_fact_used = true;
         }
-        if let Some(tx) = q.txid {
-            restriction_endpoints.push((Endpoint::Receipt, Some(tx), false));
+        if let Some((endpoint, resource, purpose)) = q
+            .txid
+            .map(|tx| (Endpoint::Receipt, tx, "receipt"))
+            .or_else(|| q.job_id.map(|job| (Endpoint::Job, job, "job")))
+        {
+            restriction_endpoints.push((endpoint, Some(resource), false));
             if !bound_fact_used
-                && has_read_state
+                && q.has_read_state
                 && let Some((local, server, retained)) = db
                     .prepare_cached(
                         "SELECT local_next_at,server_not_before,retained_conservative_floor
-                         FROM read_state WHERE operation_id=?1 AND purpose='receipt' AND retired=0
+                         FROM read_state WHERE operation_id=?1 AND purpose=?2 AND retired=0
                          ORDER BY binding_revision DESC LIMIT 1",
                     )?
-                    .query_row([q.operation_id], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .optional()?
-            {
-                consider("read_local_backoff", local);
-                consider("read_server_restriction", server);
-                consider("retained_legacy_floor", retained);
-            }
-        } else if let Some(job) = q.job_id {
-            restriction_endpoints.push((Endpoint::Job, Some(job), false));
-            if !bound_fact_used
-                && has_read_state
-                && let Some((local, server, retained)) = db
-                    .prepare_cached(
-                        "SELECT local_next_at,server_not_before,retained_conservative_floor
-                         FROM read_state WHERE operation_id=?1 AND purpose='job' AND retired=0
-                         ORDER BY binding_revision DESC LIMIT 1",
-                    )?
-                    .query_row([q.operation_id], |r| {
+                    .query_row(params![q.operation_id, purpose], |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, i64>(1)?,
@@ -554,7 +531,7 @@ pub(super) fn load_active_operation_restriction(
             };
             restriction_endpoints.push((discovery_endpoint, None, true));
             restriction_endpoints.push((reads::effect_endpoint(lane), None, false));
-            if has_read_state
+            if q.has_read_state
                 && let Some((local, server, retained)) = db
                     .prepare_cached(
                         "SELECT local_next_at,server_not_before,retained_conservative_floor

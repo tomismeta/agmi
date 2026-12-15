@@ -512,12 +512,13 @@ impl ModelSlot {
             .context("pending operation missing")?;
         op.state = "discarded".into();
         op.next_at = model_retry_deadline(host, &op)?;
-        host.store.finish_model_attempt_with_detail(
+        host.store.finish_model_attempt_with_diagnostics(
             &work.producer.operation,
             &op,
             &completion.evidence,
             reason,
             detail,
+            None,
         )
     }
     fn interrupted(work: &ModelWork, running: bool, cancelled_at: Option<i64>) -> NativeCompletion {

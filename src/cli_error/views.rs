@@ -523,7 +523,6 @@ pub(super) struct OriginWindowEndpointView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct OriginWindowSummaryView {
-    pub(super) window_seconds: Option<u64>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) origins: Vec<OriginWindowEndpointView>,
 }
@@ -531,8 +530,6 @@ pub(super) struct OriginWindowSummaryView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct OriginDeliveryWindowsView {
-    pub(super) configured_origins: Option<u64>,
-    pub(super) sampled_at: Option<i64>,
     pub(super) preference_explanation: Option<String>,
     #[serde(deserialize_with = "de_default")]
     pub(super) window_15m: OriginWindowSummaryView,
@@ -917,7 +914,6 @@ pub(super) struct LinkedRetryView {
 pub(super) struct DiscardedUsageView {
     pub(super) discarded_attempts: Option<u64>,
     pub(super) attempts_with_usage: Option<u64>,
-    pub(super) attempts_without_usage: Option<u64>,
     pub(super) reported_calls: Option<u64>,
     pub(super) executed_calls: Option<u64>,
     pub(super) coverage: Option<String>,
@@ -1113,10 +1109,8 @@ pub(super) struct EpochView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RecentEpochsView {
-    pub(super) recent: Option<bool>,
     pub(super) requested_epochs: Option<u64>,
     pub(super) returned_epochs: Option<u64>,
-    pub(super) per_epoch_limit: Option<u64>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) epochs: Vec<EpochView>,
 }
@@ -1334,7 +1328,6 @@ pub(super) struct TriageBucketView {
     pub(super) sample_truncated: Option<bool>,
     pub(super) active_bound_count: Option<u64>,
     pub(super) missing_job_retired_count: Option<u64>,
-    pub(super) retired_acknowledged_count: Option<u64>,
     pub(super) automatic_eligible: Option<bool>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) sample_items: Vec<TriageSampleItemView>,

@@ -548,6 +548,59 @@ impl OriginDeliveryWindowsSnapshot {
         self.window_15m.origins.iter().any(|o| o.requests > 0)
             || self.window_1h.origins.iter().any(|o| o.requests > 0)
     }
+
+    pub fn is_valid(&self) -> bool {
+        let valid_explanation = matches!(
+            self.preference_explanation.as_str(),
+            "primary_only_configured"
+                | "primary_preferred"
+                | "sticky_fallback_active"
+                | "primary_reprobe_due"
+                | "primary_probe_in_flight"
+        );
+        if !valid_explanation
+            || self.configured_origins == 0
+            || self.configured_origins > MAX_CANDIDATE_ORIGINS
+            || !crate::fs_util::is_lower_hex(&self.policy_revision, 64)
+            || self.sampled_at < 0
+            || self.window_15m.window_seconds != SHORT_WINDOW_SECONDS
+            || self.window_1h.window_seconds != LONG_WINDOW_SECONDS
+        {
+            return false;
+        }
+        let valid_window = |w: &OriginWindowSummary| -> bool {
+            if w.origins.len() > self.configured_origins {
+                return false;
+            }
+            let mut seen = std::collections::HashSet::with_capacity(w.origins.len());
+            for ep in &w.origins {
+                let expected_role = if ep.index == 0 {
+                    OriginRole::Primary
+                } else {
+                    OriginRole::Fallback
+                };
+                if ep.index >= self.configured_origins
+                    || !seen.insert(ep.index)
+                    || ep.role != expected_role
+                    || ep.requests != ep.successes.saturating_add(ep.failures)
+                    || ep.failures_by_reason.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "connect"
+                                | "header_timeout"
+                                | "stale_connection"
+                                | "edge_unavailable"
+                                | "unusable_http"
+                        )
+                    })
+                {
+                    return false;
+                }
+            }
+            true
+        };
+        valid_window(&self.window_15m) && valid_window(&self.window_1h)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1300,6 +1353,22 @@ impl OriginRouter {
             .unwrap_or(0)
     }
 
+    fn preference_explanation(&self, guard: &RouterState, now_instant: Instant) -> &'static str {
+        if !self.plan.has_fallbacks() {
+            "primary_only_configured"
+        } else if guard.probe_in_flight {
+            "primary_probe_in_flight"
+        } else if guard.preferred == 0 {
+            "primary_preferred"
+        } else if self.plan.sticky_seconds > 0
+            && guard.sticky_until.is_some_and(|u| now_instant < u)
+        {
+            "sticky_fallback_active"
+        } else {
+            "primary_reprobe_due"
+        }
+    }
+
     pub fn current_preference_explanation(&self) -> &'static str {
         self.current_preference_explanation_at(Instant::now())
     }
@@ -1309,19 +1378,7 @@ impl OriginRouter {
             return "primary_only_configured";
         }
         match self.state.lock() {
-            Ok(guard) => {
-                if guard.probe_in_flight {
-                    "primary_probe_in_flight"
-                } else if guard.preferred == 0 {
-                    "primary_preferred"
-                } else if self.plan.sticky_seconds > 0
-                    && guard.sticky_until.is_some_and(|u| now_instant < u)
-                {
-                    "sticky_fallback_active"
-                } else {
-                    "primary_reprobe_due"
-                }
-            }
+            Ok(guard) => self.preference_explanation(&guard, now_instant),
             Err(_) => "primary_preferred",
         }
     }
@@ -1453,19 +1510,7 @@ impl OriginRouter {
         };
         match self.state.lock() {
             Ok(guard) => {
-                let explanation = if !self.plan.has_fallbacks() {
-                    "primary_only_configured"
-                } else if guard.probe_in_flight {
-                    "primary_probe_in_flight"
-                } else if guard.preferred == 0 {
-                    "primary_preferred"
-                } else if self.plan.sticky_seconds > 0
-                    && guard.sticky_until.is_some_and(|u| now_instant < u)
-                {
-                    "sticky_fallback_active"
-                } else {
-                    "primary_reprobe_due"
-                };
+                let explanation = self.preference_explanation(&guard, now_instant);
                 OriginDeliveryWindowsSnapshot {
                     policy_revision,
                     configured_origins,

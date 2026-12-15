@@ -332,6 +332,16 @@ pub(super) fn sanitize_public_stop_reason(raw: Option<&str>) -> Option<&'static 
     })
 }
 
+pub(crate) struct EpochPageQuery<'a> {
+    pub(crate) config: Option<&'a Config>,
+    pub(crate) work: u64,
+    pub(crate) exact_work: bool,
+    pub(crate) matches: &'a [String],
+    pub(crate) before: Option<i64>,
+    pub(crate) limit: usize,
+    pub(crate) private: bool,
+}
+
 impl Store {
     /// Fill remaining bounded transaction interest from global history, preserving any
     /// selected-page bindings already prioritized by the caller.
@@ -406,26 +416,34 @@ impl Store {
         limit: usize,
         private: bool,
     ) -> Result<Value> {
-        self.epoch_page_with_config(None, work, exact_work, matches, before, limit, private)
+        self.epoch_page_with_config(EpochPageQuery {
+            config: None,
+            work,
+            exact_work,
+            matches,
+            before,
+            limit,
+            private,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn epoch_page_with_config(
-        &self,
-        config: Option<&Config>,
-        work: u64,
-        exact_work: bool,
-        matches: &[String],
-        before: Option<i64>,
-        limit: usize,
-        private: bool,
-    ) -> Result<Value> {
+    pub(crate) fn epoch_page_with_config(&self, query: EpochPageQuery<'_>) -> Result<Value> {
+        let EpochPageQuery {
+            config,
+            work,
+            exact_work,
+            matches,
+            before,
+            limit,
+            private,
+        } = query;
         let matches = serde_json::to_string(matches)?;
         let strict_epoch = sql_strict_solver_epoch_expr("o.request");
         let has_links = self.has_table("operation_links")?;
         let has_timing = self.has_table("operation_timing")?;
         let has_events = self.has_table("events")?;
         let has_restrictions = self.has_table("request_restrictions")?;
+        let has_read_state = self.has_table("read_state")?;
         let id_keys = inspection::diagnostic_identity_keys(self);
         let snapshot_at = now();
         let snapshot = inspection::SnapshotFacts::load(&self.db, snapshot_at).ok();
@@ -633,6 +651,7 @@ impl Store {
                 inspection::ActiveRestrictionQuery {
                     has_timing,
                     has_restrictions,
+                    has_read_state,
                     identity: id_keys.as_ref(),
                     bound: snapshot
                         .as_ref()

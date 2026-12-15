@@ -2466,7 +2466,7 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
     }
 
     // 4. W2-03: Pending Answer model retirement on epoch change persists typed supersession_reason
-    //    atomically inside finish_model_attempt_with_detail.
+    //    atomically inside finish_model_attempt_with_diagnostics.
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bin_dir = tempfile::tempdir().unwrap();

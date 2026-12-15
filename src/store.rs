@@ -60,6 +60,7 @@ use lane_control::{
 };
 pub(crate) use model_attempt::{ModelAttemptRequest, ModelProducerDraft, ModelProducerProvenance};
 mod epoch;
+pub(crate) use epoch::EpochPageQuery;
 mod inspection;
 pub mod migration;
 mod projection;
@@ -1404,16 +1405,8 @@ pub(crate) fn is_strictly_historical_unbound_unknown(
     }
 }
 
-/// Decode `operation_evidence.policy` and any existing `operator_acknowledged_at`.
-/// Returns `Ok((policy_obj, None))` ONLY when the key is ABSENT; `Ok((policy_obj, Some(ts)))`
-/// when it is an exact representable `i64`; and `Err` on malformed JSON, non-object policy,
-/// or ANY present non-`i64` `operator_acknowledged_at` (including JSON `null`, strings,
-/// booleans, floats, or oversized integers).
-pub(super) fn parse_policy_ack_timestamp(
-    policy_raw: Option<&str>,
-    op_id: i64,
-) -> Result<(Value, Option<i64>)> {
-    let policy = match policy_raw {
+fn parse_policy_object(policy_raw: Option<&str>, op_id: i64) -> Result<Value> {
+    match policy_raw {
         Some(raw) => {
             let parsed: Value = serde_json::from_str(raw).with_context(|| {
                 format!(
@@ -1425,10 +1418,22 @@ pub(super) fn parse_policy_ack_timestamp(
                     "existing operation_evidence.policy for operation #{op_id} is not a JSON object; refusing to overwrite"
                 );
             }
-            parsed
+            Ok(parsed)
         }
-        None => json!({}),
-    };
+        None => Ok(json!({})),
+    }
+}
+
+/// Decode `operation_evidence.policy` and any existing `operator_acknowledged_at`.
+/// Returns `Ok((policy_obj, None))` ONLY when the key is ABSENT; `Ok((policy_obj, Some(ts)))`
+/// when it is an exact representable `i64`; and `Err` on malformed JSON, non-object policy,
+/// or ANY present non-`i64` `operator_acknowledged_at` (including JSON `null`, strings,
+/// booleans, floats, or oversized integers).
+pub(super) fn parse_policy_ack_timestamp(
+    policy_raw: Option<&str>,
+    op_id: i64,
+) -> Result<(Value, Option<i64>)> {
+    let policy = parse_policy_object(policy_raw, op_id)?;
     let existing_ack = match policy.get("operator_acknowledged_at") {
         None => None,
         Some(Value::Number(n)) if n.as_i64().is_some() => n.as_i64(),
@@ -1447,22 +1452,7 @@ pub(super) fn parse_policy_retired_binding_ack(
     policy_raw: Option<&str>,
     op_id: i64,
 ) -> Result<(Value, Option<(i64, i64)>)> {
-    let policy = match policy_raw {
-        Some(raw) => {
-            let parsed: Value = serde_json::from_str(raw).with_context(|| {
-                format!(
-                    "existing operation_evidence.policy for operation #{op_id} is malformed JSON; refusing to overwrite"
-                )
-            })?;
-            if !parsed.is_object() {
-                bail!(
-                    "existing operation_evidence.policy for operation #{op_id} is not a JSON object; refusing to overwrite"
-                );
-            }
-            parsed
-        }
-        None => json!({}),
-    };
+    let policy = parse_policy_object(policy_raw, op_id)?;
     let existing = match policy.get("retired_binding_acknowledged") {
         None => None,
         Some(Value::Object(obj)) => {

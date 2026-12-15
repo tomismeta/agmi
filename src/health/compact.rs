@@ -1115,13 +1115,6 @@ pub fn compact_diagnostics(data: &mut Value) {
         truncated = true;
         attach_presentation(&mut out, truncated, &omitted);
         if !within_budget(&out)
-            && let Some(obj) = out.as_object_mut()
-            && obj.remove("origin_delivery_windows").is_some()
-        {
-            push_omitted_unique(&mut omitted, "origin_delivery_windows");
-            attach_presentation(&mut out, truncated, &omitted);
-        }
-        if !within_budget(&out)
             && let Some(delivery) = out
                 .get_mut("origin_delivery")
                 .and_then(Value::as_object_mut)

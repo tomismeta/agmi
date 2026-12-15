@@ -522,24 +522,6 @@ impl Store {
         self.finish_model_attempt_with_diagnostics(binding, op, completion, event, None, None)
     }
 
-    pub(crate) fn finish_model_attempt_with_detail(
-        &mut self,
-        binding: &OperationBinding,
-        op: &Operation,
-        completion: &NativeAttemptCompletion,
-        event: &str,
-        supersession_reason: Option<&str>,
-    ) -> Result<()> {
-        self.finish_model_attempt_with_diagnostics(
-            binding,
-            op,
-            completion,
-            event,
-            supersession_reason,
-            None,
-        )
-    }
-
     pub(crate) fn finish_model_attempt_with_diagnostics(
         &mut self,
         binding: &OperationBinding,

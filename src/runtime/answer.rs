@@ -330,19 +330,14 @@ impl AnswerLane {
                 services.record_wait_transition(op.id, "prepared_awaiting_operation_backoff");
             } else if self.read.is_none()
                 && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
+                && let Some(flight) = services.begin_discovery()?
             {
-                if let Some(flight) = services.begin_discovery()? {
-                    services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
-                    self.read = Some(ChallengeRead {
-                        flight,
-                        target: Some(Target::Prepared(Box::new(op))),
-                    });
-                    services.start_identity()?;
-                } else if services.discovery_backed_off()? {
-                    services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
-                } else {
-                    services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
-                }
+                services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
+                self.read = Some(ChallengeRead {
+                    flight,
+                    target: Some(Target::Prepared(Box::new(op))),
+                });
+                services.start_identity()?;
             } else if self.read.is_none() && services.discovery_backed_off()? {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
             } else {

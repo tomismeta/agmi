@@ -2,6 +2,12 @@ use super::*;
 use crate::endpoints::Endpoint;
 use crate::solver::contract::{NativeAttemptCompletion, NativeOutcome};
 
+pub(super) struct LaneDecayCache<'a> {
+    pub(super) per_lane_totals: &'a mut [Option<UncertaintyAccounting>; LaneId::COUNT],
+    pub(super) finite_totals: &'a mut Option<[UncertaintyAccounting; LaneId::COUNT]>,
+    pub(super) strict_blocked: &'a mut Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LanePendingWorkTotals {
     pub background: u64,
@@ -909,24 +915,28 @@ impl Store {
             lane,
             at,
             lane_revision,
-            &mut per_lane,
-            finite_totals,
-            strict_blocked,
+            LaneDecayCache {
+                per_lane_totals: &mut per_lane,
+                finite_totals,
+                strict_blocked,
+            },
         )?;
         Ok(ctx)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn lane_decay_context_cached(
         &self,
         config: &Config,
         lane: LaneId,
         at: i64,
         lane_revision: Option<&str>,
-        per_lane_totals: &mut [Option<UncertaintyAccounting>; LaneId::COUNT],
-        finite_totals: &mut Option<[UncertaintyAccounting; LaneId::COUNT]>,
-        strict_blocked: &mut Option<bool>,
+        cache: LaneDecayCache<'_>,
     ) -> Result<RemoteWorkContext> {
+        let LaneDecayCache {
+            per_lane_totals,
+            finite_totals,
+            strict_blocked,
+        } = cache;
         let mut context =
             self.remote_observation_context_with_revision(config, lane, at, true, lane_revision)?;
         let policy = config.participation(lane);
@@ -1878,9 +1888,7 @@ impl Store {
             None,
             lane_revisions,
         )?;
-        let origin_delivery =
-            self.diagnostic_origin_delivery(policy.as_ref(), facts_snapshot.authority_epoch)?;
-        let origin_delivery_windows = self.diagnostic_origin_delivery_windows(
+        let (origin_delivery, origin_delivery_windows) = self.diagnostic_origin_delivery_pair(
             policy.as_ref(),
             facts_snapshot.authority_epoch,
             facts_snapshot.at,
@@ -2472,124 +2480,28 @@ impl Store {
     /// Extract and validate diagnostic `origin_delivery` from the current `runtime_policy` JSON.
     /// Returns `None` when absent (e.g. prior-version controllers), stopped, stale/mismatched against
     /// current runtime instance / authority epoch / account generation, or structurally invalid.
-    pub(super) fn diagnostic_origin_delivery(
-        &self,
-        policy: Option<&Value>,
-        authority_epoch: Option<u64>,
-    ) -> Result<Option<Value>> {
-        let Some(policy) = policy else {
-            return Ok(None);
-        };
-        let Some(raw_delivery) = policy.get("origin_delivery").filter(|v| v.is_object()) else {
-            return Ok(None);
-        };
-        if !self.has_table("runtime_state")? {
-            return Ok(None);
-        }
-        let Some((stopped, runtime_instance)): Option<(bool, Option<String>)> = self
-            .db
-            .query_row(
-                "SELECT COALESCE(controller_stopped,0), runtime_instance FROM runtime_state WHERE singleton=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        if stopped {
-            return Ok(None);
-        }
-        let Some(instance) = runtime_instance.filter(|value| !value.is_empty()) else {
-            return Ok(None);
-        };
-        let Some(epoch) = authority_epoch else {
-            return Ok(None);
-        };
-        let generation = self.control()?.generation;
-        let recorded = &policy["process"];
-        if recorded["runtime_instance"].as_str() != Some(instance.as_str())
-            || recorded["authority_epoch"].as_u64() != Some(epoch)
-            || recorded["account_generation"].as_i64() != Some(generation)
-        {
-            return Ok(None);
-        }
-        let Ok(snapshot) = serde_json::from_value::<crate::net::origins::OriginDeliverySnapshot>(
-            raw_delivery.clone(),
-        ) else {
-            return Ok(None);
-        };
-        let valid_failure_reason = |reason: &str| {
-            matches!(
-                reason,
-                "connect" | "header_timeout" | "stale_connection" | "edge_unavailable"
-            )
-        };
-        if snapshot.configured_origins == 0
-            || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
-            || snapshot.preferred_index >= snapshot.configured_origins
-            || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
-            || snapshot.last_switch_at.is_some_and(|ts| ts < 0)
-            || snapshot.preference_until.is_some_and(|ts| ts < 0)
-            || snapshot.last_failover_at.is_some_and(|ts| ts < 0)
-            || snapshot
-                .last_switch_reason
-                .as_deref()
-                .is_some_and(|reason| !valid_failure_reason(reason))
-            || snapshot.usable_fallback_completions > snapshot.logical_requests_attempting_fallback
-            || snapshot.origins.len() > crate::net::origins::MAX_CANDIDATE_ORIGINS
-        {
-            return Ok(None);
-        }
-        let mut seen_origin_indices =
-            std::collections::HashSet::with_capacity(snapshot.origins.len());
-        for ep in &snapshot.origins {
-            let expected_role = if ep.index == 0 {
-                crate::net::origins::OriginRole::Primary
-            } else {
-                crate::net::origins::OriginRole::Fallback
-            };
-            if ep.index >= snapshot.configured_origins
-                || !seen_origin_indices.insert(ep.index)
-                || ep.role != expected_role
-                || ep.last_success_at.is_some_and(|ts| ts < 0)
-                || ep.last_failure_at.is_some_and(|ts| ts < 0)
-                || ep
-                    .last_failure_reason
-                    .as_deref()
-                    .is_some_and(|reason| !valid_failure_reason(reason))
-            {
-                return Ok(None);
-            }
-        }
-        let validated = serde_json::to_value(&snapshot)?;
-        if &validated != raw_delivery {
-            return Ok(None);
-        }
-        Ok(Some(validated))
-    }
-
-    /// Extract and validate sibling `origin_delivery_windows` from `runtime_policy` JSON
-    /// under the exact same live-instance/authority/generation gate as `origin_delivery`,
-    /// plus rolling freshness bounds so unclean controller exits do not project stale windows.
-    pub(super) fn diagnostic_origin_delivery_windows(
+    /// Extract and validate `origin_delivery` and sibling `origin_delivery_windows` from
+    /// `runtime_policy` JSON using a single `runtime_state` + `control` gate lookup, applying
+    /// rolling freshness bounds to the windowed telemetry so unclean exits never project stale windows.
+    pub(super) fn diagnostic_origin_delivery_pair(
         &self,
         policy: Option<&Value>,
         authority_epoch: Option<u64>,
         at: i64,
-    ) -> Result<Option<Value>> {
+    ) -> Result<(Option<Value>, Option<Value>)> {
         const MAX_WINDOW_SNAPSHOT_STALE_SECONDS: i64 = 300;
         let Some(policy) = policy else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        let Some(raw_windows) = policy
+        let raw_delivery = policy.get("origin_delivery").filter(|v| v.is_object());
+        let raw_windows = policy
             .get("origin_delivery_windows")
-            .filter(|v| v.is_object())
-        else {
-            return Ok(None);
-        };
+            .filter(|v| v.is_object());
+        if raw_delivery.is_none() && raw_windows.is_none() {
+            return Ok((None, None));
+        }
         if !self.has_table("runtime_state")? {
-            return Ok(None);
+            return Ok((None, None));
         }
         let Some((stopped, runtime_instance, observed_at)): Option<(bool, Option<String>, i64)> =
             self.db
@@ -2600,19 +2512,16 @@ impl Store {
                 )
                 .optional()?
         else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        if stopped
-            || observed_at < 0
-            || at.saturating_sub(observed_at) > MAX_WINDOW_SNAPSHOT_STALE_SECONDS
-        {
-            return Ok(None);
+        if stopped {
+            return Ok((None, None));
         }
         let Some(instance) = runtime_instance.filter(|value| !value.is_empty()) else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let Some(epoch) = authority_epoch else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let generation = self.control()?.generation;
         let recorded = &policy["process"];
@@ -2620,72 +2529,80 @@ impl Store {
             || recorded["authority_epoch"].as_u64() != Some(epoch)
             || recorded["account_generation"].as_i64() != Some(generation)
         {
-            return Ok(None);
+            return Ok((None, None));
         }
-        let Ok(snapshot) = serde_json::from_value::<
-            crate::net::origins::OriginDeliveryWindowsSnapshot,
-        >(raw_windows.clone()) else {
-            return Ok(None);
-        };
-        let valid_explanation = matches!(
-            snapshot.preference_explanation.as_str(),
-            "primary_only_configured"
-                | "primary_preferred"
-                | "sticky_fallback_active"
-                | "primary_reprobe_due"
-                | "primary_probe_in_flight"
-        );
-        if !valid_explanation
-            || snapshot.configured_origins == 0
-            || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
-            || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
-            || snapshot.sampled_at < 0
-            || at.saturating_sub(snapshot.sampled_at) > MAX_WINDOW_SNAPSHOT_STALE_SECONDS
-            || snapshot.sampled_at > at.saturating_add(60)
-            || snapshot.window_15m.window_seconds != crate::net::origins::SHORT_WINDOW_SECONDS
-            || snapshot.window_1h.window_seconds != crate::net::origins::LONG_WINDOW_SECONDS
-        {
-            return Ok(None);
-        }
-        let valid_window = |w: &crate::net::origins::OriginWindowSummary| -> bool {
-            if w.origins.len() > snapshot.configured_origins {
-                return false;
+        let delivery = raw_delivery.and_then(|raw| {
+            let snapshot =
+                serde_json::from_value::<crate::net::origins::OriginDeliverySnapshot>(raw.clone())
+                    .ok()?;
+            let valid_failure_reason = |reason: &str| {
+                matches!(
+                    reason,
+                    "connect" | "header_timeout" | "stale_connection" | "edge_unavailable"
+                )
+            };
+            if snapshot.configured_origins == 0
+                || snapshot.configured_origins > crate::net::origins::MAX_CANDIDATE_ORIGINS
+                || snapshot.preferred_index >= snapshot.configured_origins
+                || !crate::fs_util::is_lower_hex(&snapshot.policy_revision, 64)
+                || snapshot.last_switch_at.is_some_and(|ts| ts < 0)
+                || snapshot.preference_until.is_some_and(|ts| ts < 0)
+                || snapshot.last_failover_at.is_some_and(|ts| ts < 0)
+                || snapshot
+                    .last_switch_reason
+                    .as_deref()
+                    .is_some_and(|reason| !valid_failure_reason(reason))
+                || snapshot.usable_fallback_completions
+                    > snapshot.logical_requests_attempting_fallback
+                || snapshot.origins.len() > crate::net::origins::MAX_CANDIDATE_ORIGINS
+            {
+                return None;
             }
-            let mut seen = std::collections::HashSet::with_capacity(w.origins.len());
-            for ep in &w.origins {
+            let mut seen_origin_indices =
+                std::collections::HashSet::with_capacity(snapshot.origins.len());
+            for ep in &snapshot.origins {
                 let expected_role = if ep.index == 0 {
                     crate::net::origins::OriginRole::Primary
                 } else {
                     crate::net::origins::OriginRole::Fallback
                 };
                 if ep.index >= snapshot.configured_origins
-                    || !seen.insert(ep.index)
+                    || !seen_origin_indices.insert(ep.index)
                     || ep.role != expected_role
-                    || ep.requests != ep.successes.saturating_add(ep.failures)
-                    || ep.failures_by_reason.keys().any(|k| {
-                        !matches!(
-                            k.as_str(),
-                            "connect"
-                                | "header_timeout"
-                                | "stale_connection"
-                                | "edge_unavailable"
-                                | "unusable_http"
-                        )
-                    })
+                    || ep.last_success_at.is_some_and(|ts| ts < 0)
+                    || ep.last_failure_at.is_some_and(|ts| ts < 0)
+                    || ep
+                        .last_failure_reason
+                        .as_deref()
+                        .is_some_and(|reason| !valid_failure_reason(reason))
                 {
-                    return false;
+                    return None;
                 }
             }
-            true
+            let validated = serde_json::to_value(&snapshot).ok()?;
+            (&validated == raw).then_some(validated)
+        });
+        let windows_fresh =
+            observed_at >= 0 && at.saturating_sub(observed_at) <= MAX_WINDOW_SNAPSHOT_STALE_SECONDS;
+        let windows = if windows_fresh {
+            raw_windows.and_then(|raw| {
+                let snapshot = serde_json::from_value::<
+                    crate::net::origins::OriginDeliveryWindowsSnapshot,
+                >(raw.clone())
+                .ok()?;
+                if !snapshot.is_valid()
+                    || at.saturating_sub(snapshot.sampled_at) > MAX_WINDOW_SNAPSHOT_STALE_SECONDS
+                    || snapshot.sampled_at > at.saturating_add(60)
+                {
+                    return None;
+                }
+                let validated = serde_json::to_value(&snapshot).ok()?;
+                (&validated == raw).then_some(validated)
+            })
+        } else {
+            None
         };
-        if !valid_window(&snapshot.window_15m) || !valid_window(&snapshot.window_1h) {
-            return Ok(None);
-        }
-        let validated = serde_json::to_value(&snapshot)?;
-        if &validated != raw_windows {
-            return Ok(None);
-        }
-        Ok(Some(validated))
+        Ok((delivery, windows))
     }
 
     pub(super) fn diagnostic_applied_config(
@@ -3620,12 +3537,12 @@ impl Store {
         status["last_progress_at"] = json!(last_progress);
         status["last_safety_observation_at"] = json!(safety);
         status["last_reported_build"] = json!(policy.as_ref().map(|p| &p["build"]));
-        if let Some(delivery) = self.diagnostic_origin_delivery(policy.as_ref(), authority_epoch)? {
+        let (origin_delivery, origin_delivery_windows) =
+            self.diagnostic_origin_delivery_pair(policy.as_ref(), authority_epoch, status_at)?;
+        if let Some(delivery) = origin_delivery {
             status["origin_delivery"] = delivery;
         }
-        if let Some(windows) =
-            self.diagnostic_origin_delivery_windows(policy.as_ref(), authority_epoch, status_at)?
-        {
+        if let Some(windows) = origin_delivery_windows {
             status["origin_delivery_windows"] = windows;
         }
         status["process_identity"] = json!("not_assessed");
