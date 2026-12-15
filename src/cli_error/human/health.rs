@@ -1,6 +1,6 @@
 use super::common::{
-    anchor_ui, epoch_label, fmt_opt_bool, join_slice, opt_u64, render_answerloop_strip,
-    render_origin_delivery, render_origin_delivery_windows,
+    anchor_ui, epoch_label, fmt_opt_bool, format_operational_disposition, join_slice, opt_u64,
+    render_answerloop_strip, render_origin_delivery, render_origin_delivery_windows,
 };
 use super::doctor::render_diagnostic_tail;
 use super::{render_actions, sanitized_step};
@@ -203,6 +203,16 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         let _ = write!(out, " · notes={}", risk_tags.join(","));
     }
     let _ = writeln!(out);
+    if let Some(disp) = view
+        .diag
+        .risk
+        .operational_disposition
+        .as_ref()
+        .or(view.diag.operational_disposition.as_ref())
+        .and_then(format_operational_disposition)
+    {
+        let _ = writeln!(out, "  {} {disp}", ui.bold("Disposition:  "));
+    }
     if view
         .diag
         .warnings
@@ -488,6 +498,13 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         ui.bold("Historical:"),
         ui.status_badge(hist.status.as_deref().unwrap_or("unknown"))
     );
+    if let Some(disp) = hist
+        .operational_disposition
+        .as_ref()
+        .and_then(format_operational_disposition)
+    {
+        let _ = writeln!(out, "  {}  {disp}", ui.bold("Disposition:"));
+    }
     if hist
         .uncertainty_summary
         .as_ref()

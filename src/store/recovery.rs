@@ -139,6 +139,7 @@ pub(crate) fn classify_historical_answer_payload(
 pub struct OperationsFilter<'a> {
     pub kind: Option<LaneId>,
     pub state: Option<&'a str>,
+    pub outstanding: bool,
     pub epoch: Option<u64>,
     pub since: Option<i64>,
     pub unacknowledged: bool,
@@ -151,6 +152,22 @@ pub struct TriageFilter {
     pub lane: Option<LaneId>,
     pub epoch: Option<u64>,
     pub unacknowledged: bool,
+    pub hide_retired: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkAckBucket {
+    HistoricalUnboundUnacknowledged,
+    Retired404,
+}
+
+impl BulkAckBucket {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HistoricalUnboundUnacknowledged => "historical_unbound_unacknowledged",
+            Self::Retired404 => "retired_404",
+        }
+    }
 }
 
 pub(super) fn parse_lane_id(raw: &str) -> Option<LaneId> {
@@ -231,12 +248,14 @@ struct PlannedAckCandidate {
     epoch: Option<u64>,
     created_at: i64,
     updated_at: i64,
+    binding_revision: Option<i64>,
 }
 
 /// Read-only preselected bulk-ack plan bound to verified journal file identity, an
 /// independent SQLite `PRAGMA data_version` change observer, and an O(1) change witness
 /// covering all eligibility inputs so writer-locked apply performs strictly O(<= 500) PK checks.
 pub struct BulkAckPlan {
+    bucket: BulkAckBucket,
     candidates: Vec<PlannedAckCandidate>,
     truncated: bool,
     has_judge_candidates: bool,
@@ -252,6 +271,7 @@ struct AckCandidate {
     epoch: Option<u64>,
     created_at: i64,
     updated_at: i64,
+    binding_revision: Option<i64>,
 }
 
 pub fn recovery_refusal(config_path: &Path, operation: i64, apply: Option<&str>) -> Result<Value> {
@@ -899,6 +919,7 @@ impl Store {
             OperationsFilter {
                 kind,
                 state,
+                outstanding: false,
                 epoch,
                 since: None,
                 unacknowledged: false,
@@ -916,6 +937,7 @@ impl Store {
         let OperationsFilter {
             kind,
             state,
+            outstanding,
             epoch,
             since,
             unacknowledged,
@@ -923,6 +945,9 @@ impl Store {
             limit,
         } = filter;
         validate_page(before, limit)?;
+        if outstanding && state.is_some() {
+            bail!("--outstanding cannot be combined with --state");
+        }
         if since.is_some_and(|ts| ts < 0) {
             bail!("invalid --since timestamp; must be non-negative");
         }
@@ -974,6 +999,7 @@ impl Store {
             None => None,
         };
         let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        let non_terminal_sql = OperationState::NON_TERMINAL_SQL_IN_LIST;
         let mut statement = self.db.prepare(&format!(
             "SELECT o.id,o.kind,o.state,
                 {strict_epoch},
@@ -990,6 +1016,7 @@ impl Store {
                 AND (?5 IS NULL OR {strict_epoch}=?5)
                 AND (?6 IS NULL OR o.created_at>=?6)
                 AND (?7 = 0 OR ({ack_expr}) IS NULL)
+                AND (?8 = 0 OR o.state IN ({non_terminal_sql}))
             ORDER BY o.id DESC LIMIT ?4",
         ))?;
         let rows = statement.query_map(
@@ -1001,6 +1028,7 @@ impl Store {
                 epoch_i64,
                 since,
                 i64::from(unacknowledged),
+                i64::from(outstanding),
             ],
             |r| {
                 let ack_at: Option<i64> = r.get(17)?;
@@ -1377,6 +1405,7 @@ impl Store {
                     epoch,
                     created_at,
                     updated_at,
+                    binding_revision: None,
                 });
             } else {
                 truncated = true;
@@ -1388,7 +1417,169 @@ impl Store {
         Ok((selected, count_all.then_some(total_matching), truncated))
     }
 
+    /// Collect bound `queued`/`unknown` operations whose current `binding_revision` is
+    /// dynamically retired after 14d+ 404 streak under canonical `SnapshotFacts::eval_polling_disposition`,
+    /// excluding bindings already acknowledged for the exact same `binding_revision`.
+    fn collect_retired_404_ack_candidates(
+        &self,
+        config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+        at: i64,
+        count_all: bool,
+    ) -> Result<(Vec<AckCandidate>, Option<usize>, bool)> {
+        let facts_snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
+        let policy = if self.has_table("runtime_policy")? && self.has_table("runtime_state")? {
+            self.diagnostic_runtime_policy()?
+        } else {
+            None
+        };
+        let effective_config = if let Some(ref policy) = policy {
+            let (_, stored) = self.diagnostic_journal_identity()?;
+            Self::diagnostic_applied_config(config, &stored, Some(policy))?
+        } else {
+            None
+        };
+        let Some(eff) = effective_config.as_ref() else {
+            return Ok((Vec::new(), count_all.then_some(0), false));
+        };
+        let Some(revs) = policy.as_ref().map(|p| &p["lane_revisions"]) else {
+            return Ok((Vec::new(), count_all.then_some(0), false));
+        };
+        let has_ev = self.has_table("operation_evidence")?;
+        let has_read_state = self.has_table("read_state")?;
+        if !has_ev || !has_read_state {
+            return Ok((Vec::new(), count_all.then_some(0), false));
+        }
+        let min_age_i64 = older_than_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
+        let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+        let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
+        let prov_col = inspection::SQL_RECONCILIATION_PROVENANCE_EXPR;
+        let read_cols = inspection::SQL_PAGE_FACT_READ_COLUMNS;
+        let read_join = inspection::SQL_READ_STATE_JOIN;
+        let sql = format!(
+            "SELECT o.id, o.kind, o.work_key, o.state, {strict_epoch}, {decay_epoch},
+                    o.created_at, o.updated_at, o.job_id, o.txid, o.next_at, o.binding_revision,
+                    e.policy, {prov_col}, {read_cols}
+             FROM operations o
+             LEFT JOIN operation_evidence e ON e.operation_id=o.id
+             {read_join}
+             WHERE o.state IN ('queued','unknown') AND o.job_id IS NOT NULL AND o.txid IS NULL
+               AND (?1 IS NULL OR o.kind=?1)
+             ORDER BY o.id ASC"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let mut decay_contexts: [Option<projection::RemoteWorkContext>; LaneId::COUNT] =
+            std::array::from_fn(|_| None);
+        let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
+        let mut strict_blocked: Option<bool> = None;
+        let mut selected = Vec::new();
+        let mut total_matching = 0usize;
+        let mut truncated = false;
+        let mut rows = stmt.query(params![lane.map(|l| l.as_str())])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let kind_raw: String = r.get(1)?;
+            let work_key: String = r.get(2)?;
+            let state_raw: String = r.get(3)?;
+            let epoch: Option<u64> = r.get(4)?;
+            let decay_ep: Option<u64> = r.get(5)?;
+            let created_at: i64 = r.get(6)?;
+            let updated_at: i64 = r.get(7)?;
+            let job_id: Option<String> = r.get(8)?;
+            let txid: Option<String> = r.get(9)?;
+            let next_at: i64 = r.get(10)?;
+            let binding_revision: i64 = r.get(11)?;
+            let policy_raw: Option<String> = r.get(12)?;
+            let raw_provenance: Option<String> = r.get(13)?;
+            let read = inspection::PageReadState::from_row(r, 14)?;
+
+            let Some(kind) = parse_lane_id(&kind_raw) else {
+                continue;
+            };
+            if let Some(min_age) = min_age_i64
+                && at.saturating_sub(created_at) < min_age
+            {
+                continue;
+            }
+            if policy_raw.is_some()
+                && matches!(
+                    parse_policy_retired_binding_ack(policy_raw.as_deref(), id),
+                    Ok((_, Some((ack_rev, _)))) if ack_rev == binding_revision
+                )
+            {
+                continue;
+            }
+            let idx = inspection::lane_index(kind);
+            if decay_contexts[idx].is_none() {
+                decay_contexts[idx] = Some(self.lane_decay_context(
+                    eff,
+                    kind,
+                    at,
+                    revs[kind.as_str()].as_str(),
+                    &mut finite_totals,
+                    &mut strict_blocked,
+                )?);
+            }
+            let fact = inspection::PageFact {
+                id,
+                kind,
+                key: work_key.clone(),
+                state: state_raw,
+                job_id,
+                txid,
+                next_at,
+                binding_revision,
+                epoch: decay_ep,
+                settlement_epoch: epoch,
+                created_at,
+                updated_at,
+                provenance: inspection::parse_reconciliation_provenance(
+                    raw_provenance.as_deref(),
+                    binding_revision,
+                )?,
+                read,
+            };
+            let disp = facts_snapshot.eval_polling_disposition(
+                &fact,
+                Some((
+                    eff,
+                    decay_contexts[idx]
+                        .as_ref()
+                        .expect("initialized decay context"),
+                )),
+            )?;
+            if !disp.retired {
+                continue;
+            }
+            let (_, existing_ack) = parse_policy_retired_binding_ack(policy_raw.as_deref(), id)?;
+            if existing_ack.is_some_and(|(rev, _)| rev == binding_revision) {
+                continue;
+            }
+            total_matching = total_matching.saturating_add(1);
+            if selected.len() < MAX_BULK_ACK_BATCH {
+                selected.push(AckCandidate {
+                    id,
+                    kind,
+                    work_key,
+                    epoch,
+                    created_at,
+                    updated_at,
+                    binding_revision: Some(binding_revision),
+                });
+            } else {
+                truncated = true;
+                if !count_all {
+                    break;
+                }
+            }
+        }
+        Ok((selected, count_all.then_some(total_matching), truncated))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn format_batch_ack_response(
+        bucket: BulkAckBucket,
         selected: &[AckCandidate],
         total_matching: Option<usize>,
         truncated: bool,
@@ -1401,12 +1592,16 @@ impl Store {
         let items: Vec<Value> = selected
             .iter()
             .map(|c| {
-                json!({
+                let mut item = json!({
                     "operation_id": c.id,
                     "kind": c.kind.as_str(),
                     "epoch": c.epoch,
                     "created_at": c.created_at,
-                })
+                });
+                if let Some(rev) = c.binding_revision {
+                    item["binding_revision"] = json!(rev);
+                }
+                item
             })
             .collect();
         let matched_count = if truncated {
@@ -1416,7 +1611,7 @@ impl Store {
         };
         json!({
             "batch": true,
-            "bucket": "historical_unbound_unacknowledged",
+            "bucket": bucket.as_str(),
             "dry_run": dry_run,
             "filters": {
                 "lane": lane.map(|l| l.as_str()),
@@ -1430,6 +1625,7 @@ impl Store {
             "operation_ids": operation_ids,
             "items": items,
             "operator_acknowledged_at": ack_at,
+            "binding_scoped": bucket == BulkAckBucket::Retired404,
             "ledger_mutated": false,
             "replay_authorized": false,
         })
@@ -1460,8 +1656,23 @@ impl Store {
     /// an O(1) change witness covering every eligibility input. Executed OUTSIDE managed,
     /// config-directory, admission, and writer locks so sparse or multi-epoch scans never
     /// hold mutation locks.
+    #[cfg(test)]
     pub(crate) fn preselect_historical_ack_plan_for_config(
         config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+    ) -> Result<BulkAckPlan> {
+        Self::preselect_ack_plan_for_config(
+            config,
+            BulkAckBucket::HistoricalUnboundUnacknowledged,
+            lane,
+            older_than_seconds,
+        )
+    }
+
+    pub(crate) fn preselect_ack_plan_for_config(
+        config: &Config,
+        bucket: BulkAckBucket,
         lane: Option<LaneId>,
         older_than_seconds: Option<u64>,
     ) -> Result<BulkAckPlan> {
@@ -1482,13 +1693,23 @@ impl Store {
                     .query_row("PRAGMA data_version", [], |r| r.get(0))?;
             let witness = observer.capture_bulk_ack_witness()?;
             let at = now();
-            let (selected, _, truncated) = observer.collect_historical_ack_candidates(
-                config,
-                lane,
-                older_than_seconds,
-                at,
-                false,
-            )?;
+            let (selected, _, truncated) = match bucket {
+                BulkAckBucket::HistoricalUnboundUnacknowledged => observer
+                    .collect_historical_ack_candidates(
+                        config,
+                        lane,
+                        older_than_seconds,
+                        at,
+                        false,
+                    )?,
+                BulkAckBucket::Retired404 => observer.collect_retired_404_ack_candidates(
+                    config,
+                    lane,
+                    older_than_seconds,
+                    at,
+                    false,
+                )?,
+            };
             snapshot.commit()?;
             let has_judge_candidates = selected.iter().any(|c| c.kind == LaneId::Judge);
             let candidates = selected
@@ -1500,6 +1721,7 @@ impl Store {
                     epoch: c.epoch,
                     created_at: c.created_at,
                     updated_at: c.updated_at,
+                    binding_revision: c.binding_revision,
                 })
                 .collect();
             (
@@ -1511,6 +1733,7 @@ impl Store {
             )
         };
         Ok(BulkAckPlan {
+            bucket,
             candidates,
             truncated,
             has_judge_candidates,
@@ -1530,12 +1753,28 @@ impl Store {
         Self::preselect_historical_ack_plan_for_config(config, lane, older_than_seconds)
     }
 
-    /// Read-only preview of `recover ack --bucket historical_unbound_unacknowledged --dry-run`.
+    /// Read-only preview of `recover ack --bucket <bucket> --dry-run`.
     /// Validates account identity AND API routing match inside the read snapshot so preview
     /// refuses whenever apply would.
+    #[cfg(test)]
     pub(crate) fn preview_acknowledge_historical_batch(
         &self,
         config: &Config,
+        lane: Option<LaneId>,
+        older_than_seconds: Option<u64>,
+    ) -> Result<Value> {
+        self.preview_acknowledge_batch(
+            config,
+            BulkAckBucket::HistoricalUnboundUnacknowledged,
+            lane,
+            older_than_seconds,
+        )
+    }
+
+    pub(crate) fn preview_acknowledge_batch(
+        &self,
+        config: &Config,
+        bucket: BulkAckBucket,
         lane: Option<LaneId>,
         older_than_seconds: Option<u64>,
     ) -> Result<Value> {
@@ -1547,10 +1786,17 @@ impl Store {
         );
         self.check_bulk_ack_binding_parity(config)?;
         let at = now();
-        let (selected, total_matching, truncated) =
-            self.collect_historical_ack_candidates(config, lane, older_than_seconds, at, true)?;
+        let (selected, total_matching, truncated) = match bucket {
+            BulkAckBucket::HistoricalUnboundUnacknowledged => {
+                self.collect_historical_ack_candidates(config, lane, older_than_seconds, at, true)?
+            }
+            BulkAckBucket::Retired404 => {
+                self.collect_retired_404_ack_candidates(config, lane, older_than_seconds, at, true)?
+            }
+        };
         snapshot.commit()?;
         Ok(Self::format_batch_ack_response(
+            bucket,
             &selected,
             total_matching,
             truncated,
@@ -1594,6 +1840,7 @@ impl Store {
         guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
     ) -> Result<Value> {
         let BulkAckPlan {
+            bucket,
             candidates: planned_candidates,
             truncated,
             has_judge_candidates,
@@ -1640,7 +1887,7 @@ impl Store {
         drop(observer);
 
         let at = now();
-        if has_judge_candidates {
+        if has_judge_candidates && bucket == BulkAckBucket::HistoricalUnboundUnacknowledged {
             anyhow::ensure!(
                 live_witness
                     .judge_valid_until
@@ -1654,21 +1901,31 @@ impl Store {
         let min_age_i64 = older_than_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
         let mut updates: Vec<(AckCandidate, String)> = Vec::with_capacity(planned_candidates.len());
         if !planned_candidates.is_empty() {
-            let (policy_col, ev_join) = if self.has_table("operation_evidence")? {
+            let (policy_col, ev_join, prov_col) = if self.has_table("operation_evidence")? {
                 (
                     "e.policy",
                     "LEFT JOIN operation_evidence e ON e.operation_id=o.id",
+                    inspection::SQL_RECONCILIATION_PROVENANCE_EXPR,
                 )
             } else {
-                ("NULL", "")
+                ("NULL", "", "NULL")
+            };
+            let (read_cols, read_join) = if self.has_table("read_state")? {
+                (
+                    inspection::SQL_PAGE_FACT_READ_COLUMNS,
+                    inspection::SQL_READ_STATE_JOIN,
+                )
+            } else {
+                ("0,NULL,NULL,NULL,NULL,NULL,0,0,0,0,0", "")
             };
             let strict_epoch = sql_strict_solver_epoch_expr("o.request");
+            let decay_epoch = sql_strict_solver_epoch_for_kind_expr("o.request", "o.kind");
             let mut sql = format!(
                 "SELECT o.id, o.kind, o.work_key,
-                        {strict_epoch},
-                        o.state, o.job_id IS NOT NULL, o.txid IS NOT NULL,
-                        o.created_at, o.updated_at, {policy_col}
-                 FROM operations o {ev_join}
+                        {strict_epoch}, {decay_epoch},
+                        o.state, o.job_id, o.txid, o.next_at, o.binding_revision,
+                        o.created_at, o.updated_at, {policy_col}, {prov_col}, {read_cols}
+                 FROM operations o {ev_join} {read_join}
                  WHERE o.id IN ("
             );
             let mut bound_params: Vec<rusqlite::types::Value> =
@@ -1685,12 +1942,17 @@ impl Store {
                 kind: String,
                 work_key: String,
                 epoch: Option<u64>,
+                decay_epoch: Option<u64>,
                 state: String,
-                has_job: bool,
-                has_tx: bool,
+                job_id: Option<String>,
+                txid: Option<String>,
+                next_at: i64,
+                binding_revision: i64,
                 created_at: i64,
                 updated_at: i64,
                 policy_raw: Option<String>,
+                raw_provenance: Option<String>,
+                read: Option<inspection::PageReadState>,
             }
             let mut by_id: std::collections::HashMap<i64, LiveAckRow> =
                 std::collections::HashMap::with_capacity(planned_candidates.len());
@@ -1704,16 +1966,45 @@ impl Store {
                             kind: r.get(1)?,
                             work_key: r.get(2)?,
                             epoch: r.get(3)?,
-                            state: r.get(4)?,
-                            has_job: r.get(5)?,
-                            has_tx: r.get(6)?,
-                            created_at: r.get(7)?,
-                            updated_at: r.get(8)?,
-                            policy_raw: r.get(9)?,
+                            decay_epoch: r.get(4)?,
+                            state: r.get(5)?,
+                            job_id: r.get(6)?,
+                            txid: r.get(7)?,
+                            next_at: r.get(8)?,
+                            binding_revision: r.get(9)?,
+                            created_at: r.get(10)?,
+                            updated_at: r.get(11)?,
+                            policy_raw: r.get(12)?,
+                            raw_provenance: r.get(13)?,
+                            read: inspection::PageReadState::from_row(r, 14)?,
                         },
                     );
                 }
             }
+            // For Retired404, revalidate dynamic retirement inside the write transaction at commit time `at`.
+            let retired_eval = if bucket == BulkAckBucket::Retired404 {
+                let facts_snapshot = inspection::SnapshotFacts::load(&tx, at)?;
+                let rt_policy =
+                    if self.has_table("runtime_policy")? && self.has_table("runtime_state")? {
+                        self.diagnostic_runtime_policy()?
+                    } else {
+                        None
+                    };
+                let eff_cfg = if let Some(ref p) = rt_policy {
+                    let (_, stored) = self.diagnostic_journal_identity()?;
+                    Self::diagnostic_applied_config(config, &stored, Some(p))?
+                } else {
+                    None
+                };
+                Some((facts_snapshot, rt_policy, eff_cfg))
+            } else {
+                None
+            };
+            let mut decay_contexts: [Option<projection::RemoteWorkContext>; LaneId::COUNT] =
+                std::array::from_fn(|_| None);
+            let mut finite_totals: Option<[UncertaintyAccounting; LaneId::COUNT]> = None;
+            let mut strict_blocked: Option<bool> = None;
+
             for planned in &planned_candidates {
                 let Some(row) = by_id.get(&planned.id) else {
                     bail!(
@@ -1722,10 +2013,7 @@ impl Store {
                     );
                 };
                 anyhow::ensure!(
-                    row.state == "unknown"
-                        && !row.has_job
-                        && !row.has_tx
-                        && row.kind == planned.kind.as_str()
+                    row.kind == planned.kind.as_str()
                         && row.work_key == planned.work_key
                         && row.epoch == planned.epoch
                         && lane.is_none_or(|l| l == planned.kind)
@@ -1741,23 +2029,112 @@ impl Store {
                         planned.id
                     );
                 }
-                if planned.kind == LaneId::Judge {
-                    anyhow::ensure!(
-                        live_witness
-                            .judge_observed_at
-                            .is_some_and(|obs| obs > row.updated_at),
-                        "judge inventory no longer strictly postdates operation #{}; rerun to reselect",
-                        planned.id
-                    );
-                }
-                let (mut policy, existing_ack) =
-                    parse_policy_ack_timestamp(row.policy_raw.as_deref(), planned.id)?;
-                anyhow::ensure!(
-                    existing_ack.is_none(),
-                    "preselected operation #{} was acknowledged concurrently; rerun to reselect",
-                    planned.id
-                );
-                policy["operator_acknowledged_at"] = json!(at);
+                let serialized_policy = match bucket {
+                    BulkAckBucket::HistoricalUnboundUnacknowledged => {
+                        anyhow::ensure!(
+                            row.state == "unknown" && row.job_id.is_none() && row.txid.is_none(),
+                            "preselected operation #{} changed before acknowledgement; rerun to reselect",
+                            planned.id
+                        );
+                        if planned.kind == LaneId::Judge {
+                            anyhow::ensure!(
+                                live_witness
+                                    .judge_observed_at
+                                    .is_some_and(|obs| obs > row.updated_at),
+                                "judge inventory no longer strictly postdates operation #{}; rerun to reselect",
+                                planned.id
+                            );
+                        }
+                        let (mut policy, existing_ack) =
+                            parse_policy_ack_timestamp(row.policy_raw.as_deref(), planned.id)?;
+                        anyhow::ensure!(
+                            existing_ack.is_none(),
+                            "preselected operation #{} was acknowledged concurrently; rerun to reselect",
+                            planned.id
+                        );
+                        policy["operator_acknowledged_at"] = json!(at);
+                        serde_json::to_string(&policy)?
+                    }
+                    BulkAckBucket::Retired404 => {
+                        anyhow::ensure!(
+                            matches!(row.state.as_str(), "queued" | "unknown")
+                                && row.job_id.is_some()
+                                && row.txid.is_none()
+                                && planned.binding_revision == Some(row.binding_revision),
+                            "preselected retired operation #{} changed binding or state before acknowledgement; rerun to reselect",
+                            planned.id
+                        );
+                        let (facts_snapshot, rt_policy, eff_cfg) =
+                            retired_eval.as_ref().expect("retired_eval initialized");
+                        let (Some(eff), Some(revs)) = (
+                            eff_cfg.as_ref(),
+                            rt_policy.as_ref().map(|p| &p["lane_revisions"]),
+                        ) else {
+                            bail!(
+                                "effective runtime policy unavailable to revalidate retired operation #{}; rerun to reselect",
+                                planned.id
+                            );
+                        };
+                        let idx = inspection::lane_index(planned.kind);
+                        if decay_contexts[idx].is_none() {
+                            decay_contexts[idx] = Some(self.lane_decay_context(
+                                eff,
+                                planned.kind,
+                                at,
+                                revs[planned.kind.as_str()].as_str(),
+                                &mut finite_totals,
+                                &mut strict_blocked,
+                            )?);
+                        }
+                        let fact = inspection::PageFact {
+                            id: planned.id,
+                            kind: planned.kind,
+                            key: row.work_key.clone(),
+                            state: row.state.clone(),
+                            job_id: row.job_id.clone(),
+                            txid: row.txid.clone(),
+                            next_at: row.next_at,
+                            binding_revision: row.binding_revision,
+                            epoch: row.decay_epoch,
+                            settlement_epoch: row.epoch,
+                            created_at: row.created_at,
+                            updated_at: row.updated_at,
+                            provenance: inspection::parse_reconciliation_provenance(
+                                row.raw_provenance.as_deref(),
+                                row.binding_revision,
+                            )?,
+                            read: row.read,
+                        };
+                        let disp = facts_snapshot.eval_polling_disposition(
+                            &fact,
+                            Some((
+                                eff,
+                                decay_contexts[idx]
+                                    .as_ref()
+                                    .expect("initialized decay context"),
+                            )),
+                        )?;
+                        anyhow::ensure!(
+                            disp.retired,
+                            "preselected operation #{} is no longer dynamically retired at commit time; rerun to reselect",
+                            planned.id
+                        );
+                        let (mut policy, existing_ack) = parse_policy_retired_binding_ack(
+                            row.policy_raw.as_deref(),
+                            planned.id,
+                        )?;
+                        anyhow::ensure!(
+                            existing_ack.is_none_or(|(rev, _)| rev != row.binding_revision),
+                            "preselected retired operation #{} was acknowledged concurrently; rerun to reselect",
+                            planned.id
+                        );
+                        policy["retired_binding_acknowledged"] = json!({
+                            "binding_revision": row.binding_revision,
+                            "acknowledged_at": at,
+                        });
+                        serde_json::to_string(&policy)?
+                    }
+                };
                 updates.push((
                     AckCandidate {
                         id: planned.id,
@@ -1766,12 +2143,19 @@ impl Store {
                         epoch: planned.epoch,
                         created_at: planned.created_at,
                         updated_at: planned.updated_at,
+                        binding_revision: planned.binding_revision,
                     },
-                    serde_json::to_string(&policy)?,
+                    serialized_policy,
                 ));
             }
         }
         let mut selected = Vec::with_capacity(updates.len());
+        let ack_event = match bucket {
+            BulkAckBucket::HistoricalUnboundUnacknowledged => {
+                "operator_uncertainty_acknowledged_batch"
+            }
+            BulkAckBucket::Retired404 => "operator_retired_binding_acknowledged_batch",
+        };
         let ack_at = if !updates.is_empty() {
             Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
             if let Some(g) = guard {
@@ -1788,8 +2172,8 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO events(at,code,kind,operation_id)
-                 VALUES (?1,'operator_uncertainty_acknowledged_batch',?2,NULL)",
-                params![at, lane.map(|l| l.as_str())],
+                 VALUES (?1,?2,?3,NULL)",
+                params![at, ack_event, lane.map(|l| l.as_str())],
             )?;
             Some(at)
         } else {
@@ -1798,6 +2182,7 @@ impl Store {
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
         Ok(Self::format_batch_ack_response(
+            bucket,
             &selected,
             None,
             truncated,
@@ -2031,6 +2416,30 @@ impl Store {
     ) -> Result<Value> {
         let snapshot = self.db.unchecked_transaction()?;
         let at = now();
+        let (report, _) = self.uncertainty_triage_in_tx(config, filter, at, true)?;
+        snapshot.commit()?;
+        Ok(report)
+    }
+
+    /// Compute the exact canonical disjoint `OperationalDisposition` inside an already-open
+    /// read snapshot transaction, sharing the exact classification rules of `uncertainty_triage`.
+    pub(super) fn operational_disposition_in_tx(
+        &self,
+        config: &Config,
+        at: i64,
+    ) -> Result<crate::store::state::OperationalDisposition> {
+        let (_, disp) =
+            self.uncertainty_triage_in_tx(config, TriageFilter::default(), at, false)?;
+        Ok(disp)
+    }
+
+    fn uncertainty_triage_in_tx(
+        &self,
+        config: &Config,
+        filter: TriageFilter,
+        at: i64,
+        include_samples: bool,
+    ) -> Result<(Value, crate::store::state::OperationalDisposition)> {
         let facts_snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
         let latest_epoch = facts_snapshot.latest_epoch;
         let judge_assessment = self.judge_assessment_snapshot()?;
@@ -2103,6 +2512,7 @@ impl Store {
             state: &'static str,
             epoch: Option<u64>,
             acknowledged: bool,
+            retired_acknowledged: bool,
             settlement_window_closed: bool,
             polling_retired: bool,
             polling_status: Option<&'static str>,
@@ -2137,7 +2547,13 @@ impl Store {
                     ..Self::default()
                 }
             }
-            fn push(&mut self, mut seed: SampleSeed, created_at: i64, acknowledged: bool) {
+            fn push(
+                &mut self,
+                mut seed: SampleSeed,
+                created_at: i64,
+                acknowledged: bool,
+                collect_sample: bool,
+            ) {
                 seed.acknowledged = acknowledged;
                 self.count = self.count.saturating_add(1);
                 if epoch_relation(seed.epoch, self.latest_epoch) == "past" {
@@ -2151,11 +2567,13 @@ impl Store {
                     self.oldest_created_at
                         .map_or(created_at, |p| p.min(created_at)),
                 );
-                if self.sample_ids.len() < 16 {
-                    self.sample_ids.push(seed.id);
-                    self.sample_seeds.push(seed);
-                } else {
-                    self.ids_truncated = true;
+                if collect_sample {
+                    if self.sample_ids.len() < 16 {
+                        self.sample_ids.push(seed.id);
+                        self.sample_seeds.push(seed);
+                    } else {
+                        self.ids_truncated = true;
+                    }
                 }
             }
             fn to_json(
@@ -2234,6 +2652,9 @@ impl Store {
                         if seed.polling_retired {
                             item["automatic_eligible"] = json!(false);
                             item["next_eligible_at"] = Value::Null;
+                            if seed.retired_acknowledged {
+                                item["retired_acknowledged"] = json!(true);
+                            }
                         }
                     }
                     if has_links {
@@ -2280,6 +2701,8 @@ impl Store {
         let mut live_dispatching = Bucket::with_latest_epoch(latest_epoch);
         let mut current_bound = Bucket::with_latest_epoch(latest_epoch);
         let mut current_bound_retired_404 = 0u64;
+        let mut current_bound_retired_ack = 0u64;
+        let mut overdue_bound_dispatching = 0u64;
         let mut current_unbound = Bucket::with_latest_epoch(latest_epoch);
         let mut current_model_unknown = Bucket::with_latest_epoch(latest_epoch);
         let mut superseded_model_unknown = Bucket::with_latest_epoch(latest_epoch);
@@ -2287,6 +2710,7 @@ impl Store {
         let mut settlement_window_closed = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_bound = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_bound_retired_404 = 0u64;
+        let mut historical_bound_retired_ack = 0u64;
         let mut historical_unbound_unack = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_unbound_ack = Bucket::with_latest_epoch(latest_epoch);
         let mut historical_model_unknown = Bucket::with_latest_epoch(latest_epoch);
@@ -2516,12 +2940,21 @@ impl Store {
                 } else {
                     None
                 };
+                // Dynamically revalidate binding-scoped retired_404 acknowledgement:
+                // honored ONLY while the exact same binding_revision stays dynamically retired.
+                let retired_acknowledged = polling_retired
+                    && parse_policy_retired_binding_ack(row.policy_raw.as_deref(), id)
+                        .ok()
+                        .and_then(|(_, ack)| ack)
+                        .is_some_and(|(ack_rev, _)| ack_rev == row.binding_revision);
+                let sample_visible = include_samples && !(filter.hide_retired && polling_retired);
                 let seed = SampleSeed {
                     id,
                     kind: safe_kind,
                     state: safe_state,
                     epoch: row.epoch,
                     acknowledged: false,
+                    retired_acknowledged,
                     settlement_window_closed: closed,
                     polling_retired,
                     polling_status,
@@ -2536,7 +2969,7 @@ impl Store {
                     } else {
                         &mut awaiting_checkpoint
                     };
-                    target.push(seed, row.created_at, false);
+                    target.push(seed, row.created_at, false, include_samples);
                 } else if row.state_raw == "dispatching" {
                     let write_timeout = lane_parsed
                         .map(|k| {
@@ -2556,42 +2989,51 @@ impl Store {
                         |deadline| at <= deadline,
                     );
                     if controller_live_for_dispatch && timing_bounded {
-                        live_dispatching.push(seed, row.created_at, false);
+                        live_dispatching.push(seed, row.created_at, false, include_samples);
                     } else if bound {
-                        current_bound.push(seed, row.created_at, acknowledged);
+                        overdue_bound_dispatching = overdue_bound_dispatching.saturating_add(1);
+                        current_bound.push(seed, row.created_at, acknowledged, include_samples);
                     } else {
-                        current_unbound.push(seed, row.created_at, acknowledged);
+                        current_unbound.push(seed, row.created_at, acknowledged, include_samples);
                     }
                 } else if row.state_raw == "superseded_model_unknown" {
-                    superseded_model_unknown.push(seed, row.created_at, false);
+                    superseded_model_unknown.push(seed, row.created_at, false, include_samples);
                 } else if row.state_raw == "model_unknown" {
                     let target = if is_historical {
                         &mut historical_model_unknown
                     } else {
                         &mut current_model_unknown
                     };
-                    target.push(seed, row.created_at, false);
+                    target.push(seed, row.created_at, false, include_samples);
                 } else if !is_historical {
                     if bound {
                         if polling_retired {
                             current_bound_retired_404 = current_bound_retired_404.saturating_add(1);
+                            if retired_acknowledged {
+                                current_bound_retired_ack =
+                                    current_bound_retired_ack.saturating_add(1);
+                            }
                         }
-                        current_bound.push(seed, row.created_at, acknowledged);
+                        current_bound.push(seed, row.created_at, acknowledged, sample_visible);
                     } else {
-                        current_unbound.push(seed, row.created_at, acknowledged);
+                        current_unbound.push(seed, row.created_at, acknowledged, include_samples);
                     }
                 } else if bound {
                     if polling_retired {
                         historical_bound_retired_404 =
                             historical_bound_retired_404.saturating_add(1);
+                        if retired_acknowledged {
+                            historical_bound_retired_ack =
+                                historical_bound_retired_ack.saturating_add(1);
+                        }
                     }
-                    historical_bound.push(seed, row.created_at, acknowledged);
+                    historical_bound.push(seed, row.created_at, acknowledged, sample_visible);
                 } else if row.state_raw != "unknown" {
-                    current_unbound.push(seed, row.created_at, false);
+                    current_unbound.push(seed, row.created_at, false, include_samples);
                 } else if acknowledged {
-                    historical_unbound_ack.push(seed, row.created_at, true);
+                    historical_unbound_ack.push(seed, row.created_at, true, include_samples);
                 } else {
-                    historical_unbound_unack.push(seed, row.created_at, false);
+                    historical_unbound_unack.push(seed, row.created_at, false, include_samples);
                 }
             }
             if page_count < 256 {
@@ -2607,9 +3049,36 @@ impl Store {
         let current_bound_active = current_bound
             .count
             .saturating_sub(current_bound_retired_404);
+        let current_bound_active_pollable =
+            current_bound_active.saturating_sub(overdue_bound_dispatching);
         let historical_bound_active = historical_bound
             .count
             .saturating_sub(historical_bound_retired_404);
+        let retired_bound_count =
+            current_bound_retired_404.saturating_add(historical_bound_retired_404);
+        let retired_acknowledged_count =
+            current_bound_retired_ack.saturating_add(historical_bound_retired_ack);
+        let mut operational_disposition = crate::store::state::OperationalDisposition {
+            in_flight: live_dispatching.count,
+            blocker: overdue_bound_dispatching
+                .saturating_add(current_unbound.count)
+                .saturating_add(current_model_unknown.count)
+                .saturating_add(historical_unbound_unack.count),
+            auto_wait: current_bound_active_pollable
+                .saturating_add(historical_bound_active)
+                .saturating_add(awaiting_checkpoint.count),
+            retained_risk: retired_bound_count
+                .saturating_add(settlement_window_closed.count)
+                .saturating_add(historical_unbound_ack.count)
+                .saturating_add(superseded_model_unknown.count)
+                .saturating_add(historical_model_unknown.count),
+            unassessed: 0,
+            total: 0,
+        };
+        operational_disposition.recompute_total();
+        if !include_samples {
+            return Ok((Value::Null, operational_disposition));
+        }
         let mut current_bound_json = current_bound.to_json(
             &self.db,
             has_read_state,
@@ -2625,6 +3094,7 @@ impl Store {
             },
         )?;
         current_bound_json["missing_job_retired_count"] = json!(current_bound_retired_404);
+        current_bound_json["retired_acknowledged_count"] = json!(current_bound_retired_ack);
         current_bound_json["active_bound_count"] = json!(current_bound_active);
         if current_bound.count > 0 && current_bound_active == 0 {
             current_bound_json["automatic_eligible"] = json!(false);
@@ -2645,6 +3115,7 @@ impl Store {
             },
         )?;
         historical_bound_json["missing_job_retired_count"] = json!(historical_bound_retired_404);
+        historical_bound_json["retired_acknowledged_count"] = json!(historical_bound_retired_ack);
         historical_bound_json["active_bound_count"] = json!(historical_bound_active);
         if historical_bound.count > 0 && historical_bound_active == 0 {
             historical_bound_json["automatic_eligible"] = json!(false);
@@ -2768,11 +3239,9 @@ impl Store {
             .saturating_add(historical_unbound_unack.count);
         let retained_count = total.saturating_sub(actionable_count);
         let in_flight_count = live_dispatching.count;
-        let active_background_bound_count = current_bound_active
+        let active_background_bound_count = current_bound_active_pollable
             .saturating_add(historical_bound_active)
             .saturating_add(awaiting_checkpoint.count);
-        let retired_bound_count =
-            current_bound_retired_404.saturating_add(historical_bound_retired_404);
         let note = match linked_answer_retry_mode {
             "automatic" => {
                 "Read-only local triage. Unknown outcomes stay immutable in the ledger and same-operation replay remains fenced; triage never authorizes replay. Configured linked Answer retries (`retry_uncertain_answers`) remain policy-authorized with accepted duplicate-submission risk."
@@ -2784,27 +3253,32 @@ impl Store {
                 "Read-only local triage. Unknown outcomes stay immutable in the ledger and same-operation replay remains fenced; triage never authorizes replay. Linked Answer retries are disabled under the current Answer policy."
             }
         };
-        snapshot.commit()?;
-        Ok(json!({
-            "checked_at": at,
-            "latest_observed_epoch": latest_epoch,
-            "total_unresolved": total,
-            "actionable_count": actionable_count,
-            "retained_count": retained_count,
-            "in_flight_count": in_flight_count,
-            "active_background_bound_count": active_background_bound_count,
-            "retired_bound_count": retired_bound_count,
-            "linked_answer_retry_enabled": linked_answer_retry_enabled,
-            "linked_answer_retry_mode": linked_answer_retry_mode,
-            "uncertainty_summary": uncertainty_summary,
-            "replay_authorized": false,
-            "filters": {
-                "lane": filter.lane.map(|l| l.as_str()),
-                "epoch": filter.epoch,
-                "unacknowledged": filter.unacknowledged,
-            },
-            "buckets": buckets,
-            "note": note,
-        }))
+        Ok((
+            json!({
+                "checked_at": at,
+                "latest_observed_epoch": latest_epoch,
+                "total_unresolved": total,
+                "actionable_count": actionable_count,
+                "retained_count": retained_count,
+                "in_flight_count": in_flight_count,
+                "active_background_bound_count": active_background_bound_count,
+                "retired_bound_count": retired_bound_count,
+                "retired_acknowledged_count": retired_acknowledged_count,
+                "linked_answer_retry_enabled": linked_answer_retry_enabled,
+                "linked_answer_retry_mode": linked_answer_retry_mode,
+                "uncertainty_summary": uncertainty_summary,
+                "operational_disposition": operational_disposition,
+                "replay_authorized": false,
+                "filters": {
+                    "lane": filter.lane.map(|l| l.as_str()),
+                    "epoch": filter.epoch,
+                    "unacknowledged": filter.unacknowledged,
+                    "hide_retired": filter.hide_retired,
+                },
+                "buckets": buckets,
+                "note": note,
+            }),
+            operational_disposition,
+        ))
     }
 }

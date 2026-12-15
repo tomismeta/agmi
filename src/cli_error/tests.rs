@@ -668,7 +668,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     assert!(rendered_ops.contains("epoch=420"));
     assert!(rendered_ops.contains("[job, tx, reconcile=polling]"));
     assert!(rendered_ops.contains(
-        "rerun with --before 88 (preserving any --config/--kind/--state/--epoch/--since/--unacknowledged/--limit filters)"
+        "rerun with --before 88 (preserving any --config/--kind/--state/--outstanding/--epoch/--since/--unacknowledged/--limit filters)"
     ));
 
     let rendered_epoch = render_human(
@@ -1486,7 +1486,7 @@ fn dirty_state_operator_ux_contracts() {
 
     // 5. Parser errors for recognized subcommands offer `<subcommand> --help` preserving `--config`,
     //    and never echo arbitrary/unrecognized argv tokens.
-    let epoch_args: Vec<OsString> = ["agmi", "--config", "/tmp/c.toml", "epoch", "--refresh"]
+    let epoch_args: Vec<OsString> = ["agmi", "--config", "/tmp/c.toml", "epoch", "--recent", "0"]
         .into_iter()
         .map(OsString::from)
         .collect();

@@ -713,6 +713,9 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
             if let Some(windows) = extract_origin_delivery_windows(&status) {
                 out["origin_delivery_windows"] = windows;
             }
+            if status["operational_disposition"].is_object() {
+                out["operational_disposition"] = status["operational_disposition"].clone();
+            }
             Ok(out)
         }
         Err(_) => {
@@ -1277,8 +1280,12 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "capacity_exempt_answers":status["participation"]["lanes"]["answer"]["capacity_exempt_count"].as_u64(),
         "unresolved_model_attempts":unresolved_models,
         "uncertainty_summary":status["uncertainty_summary"].clone(),
+        "operational_disposition":status["operational_disposition"].clone(),
         "retained_uncertainty_nonblocking_lanes":LANES.into_iter().filter(|lane|status["participation"]["lanes"][*lane]["retained_uncertainty_nonblocking"]==true).collect::<Vec<_>>(),
     });
+    if status["operational_disposition"].is_object() {
+        result["operational_disposition"] = status["operational_disposition"].clone();
+    }
     result["risk"]["background_remote_work"] = json!(
         status["pending_work_totals"]["nonblocking_background"]
             .as_u64()
@@ -1800,6 +1807,7 @@ pub fn summary_report(report: &Value) -> Value {
             "background_remote_work": report["risk"]["background_remote_work"],
             "attention_required": report["risk"]["attention_required"],
             "uncertainty_summary": report["risk"]["uncertainty_summary"],
+            "operational_disposition": report["risk"]["operational_disposition"],
         },
         "current_epoch": report["current_epoch"],
         "answerloop": report["work"]["answer"]["answerloop"],

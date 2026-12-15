@@ -3,9 +3,10 @@ use crate::cli_error::render_argv;
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
     AnswerLoopObservabilityView, AnswerLoopStripView, ComponentView, CurrentEpochView,
-    DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView, OriginDeliveryView,
-    OriginDeliveryWindowsView, OriginLatencyHistogramView, OriginWindowSummaryView,
-    QualityTelemetryView, ReadinessView, ReleaseAdvisoryView, RouteView, TimeoutAttributionView,
+    DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView, OperationalDispositionView,
+    OriginDeliveryView, OriginDeliveryWindowsView, OriginLatencyHistogramView,
+    OriginWindowSummaryView, QualityTelemetryView, ReadinessView, ReleaseAdvisoryView, RouteView,
+    TimeoutAttributionView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
@@ -194,6 +195,27 @@ pub(super) fn format_timing_diagnostics(
         }
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub(super) fn format_operational_disposition(disp: &OperationalDispositionView) -> Option<String> {
+    let total = disp.total.unwrap_or(0);
+    if total == 0 {
+        return None;
+    }
+    let in_flight = disp.in_flight.unwrap_or(0);
+    let blocker = disp.blocker.unwrap_or(0);
+    let auto_wait = disp.auto_wait.unwrap_or(0);
+    let retained_risk = disp.retained_risk.unwrap_or(0);
+    let unassessed = disp.unassessed.unwrap_or(0);
+    if unassessed > 0 {
+        Some(format!(
+            "in_flight={in_flight} · blocker={blocker} · auto_wait={auto_wait} · retained_risk={retained_risk} · unassessed={unassessed} (total={total})"
+        ))
+    } else {
+        Some(format!(
+            "in_flight={in_flight} · blocker={blocker} · auto_wait={auto_wait} · retained_risk={retained_risk} (total={total})"
+        ))
+    }
 }
 
 pub(super) fn format_timeout_attribution(attr: &TimeoutAttributionView) -> Option<String> {

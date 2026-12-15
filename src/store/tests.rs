@@ -5564,6 +5564,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Judge),
                 epoch: Some(80),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6004,6 +6005,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                         lane: Some(LaneId::Mine),
                         epoch: Some(70),
                         unacknowledged: true,
+                        hide_retired: false,
                     },
                 )
                 .unwrap();
@@ -6183,6 +6185,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(65),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6228,6 +6231,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(70),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6309,6 +6313,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(70),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6362,6 +6367,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(70),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6388,6 +6394,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(70),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6435,6 +6442,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(70),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6512,6 +6520,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                     lane: Some(LaneId::Mine),
                     epoch: Some(70),
                     unacknowledged: true,
+                    hide_retired: false,
                 },
             )
             .unwrap();
@@ -6538,6 +6547,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(70),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();
@@ -6564,6 +6574,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
                 lane: Some(LaneId::Mine),
                 epoch: Some(70),
                 unacknowledged: true,
+                hide_retired: false,
             },
         )
         .unwrap();

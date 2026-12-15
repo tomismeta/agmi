@@ -1,6 +1,6 @@
 use super::common::{
-    fmt_opt_bool, format_linked_retries, format_route_short, format_timing_diagnostics,
-    linked_answer_retry_clause, op_hash, opt_dur, opt_u64,
+    fmt_opt_bool, format_linked_retries, format_operational_disposition, format_route_short,
+    format_timing_diagnostics, linked_answer_retry_clause, op_hash, opt_dur, opt_u64,
 };
 use crate::cli_error::ui::{self, Ui};
 use crate::cli_error::views::{
@@ -298,10 +298,17 @@ pub(super) fn render_recovery_ack(out: &mut String, data: &Value, ui: &Ui) {
         if let Some(at) = view.operator_acknowledged_at {
             let _ = writeln!(out, "  Acknowledged at: {}", ui.format_datetime(at));
         }
-        let _ = writeln!(
-            out,
-            "  Ledger state remains 'unknown' (ledger_mutated=false, replay_authorized=false)."
-        );
+        if view.binding_scoped == Some(true) {
+            let _ = writeln!(
+                out,
+                "  Ledger state remains unchanged (binding-scoped acknowledgement; automatically resurfaces if retirement clears; ledger_mutated=false, replay_authorized=false)."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  Ledger state remains 'unknown' (ledger_mutated=false, replay_authorized=false)."
+            );
+        }
         if dry_run {
             let _ = writeln!(out, "  No journal metadata was modified.");
         }
@@ -358,6 +365,9 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     if view.filters.unacknowledged == Some(true) {
         filters.push("unacknowledged=true".to_owned());
     }
+    if view.filters.hide_retired == Some(true) {
+        filters.push("hide_retired=true".to_owned());
+    }
     let filter_part = if filters.is_empty() {
         String::new()
     } else {
@@ -386,12 +396,25 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         );
         return;
     }
+    if let Some(disp) = view
+        .operational_disposition
+        .as_ref()
+        .and_then(format_operational_disposition)
+    {
+        let _ = writeln!(out, "  {} {disp}", ui.bold("Disposition:"));
+    }
     if view.active_background_bound_count.is_some() || view.retired_bound_count.is_some() {
         let active_bg = view.active_background_bound_count.unwrap_or(0);
         let retired_bg = view.retired_bound_count.unwrap_or(0);
+        let retired_ack = view.retired_acknowledged_count.unwrap_or(0);
+        let ack_part = if retired_ack > 0 {
+            format!(" ({retired_ack} binding-acked)")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "  {} active_background={active_bg} · retired_404={retired_bg} {}",
+            "  {} active_background={active_bg} · retired_404={retired_bg}{ack_part} {}",
             ui.bold("Bound polling breakdown:"),
             ui.dim("(subset of reviewable/retained above; retired jobs perform 0 automatic polls)")
         );
@@ -600,7 +623,11 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                     if item.polling_retired == Some(true)
                         || item.polling_status.as_deref() == Some("retired")
                     {
-                        parts.push("polling retired (14d 404)".to_owned());
+                        if item.retired_acknowledged == Some(true) {
+                            parts.push("polling retired (14d 404; binding-acked)".to_owned());
+                        } else {
+                            parts.push("polling retired (14d 404)".to_owned());
+                        }
                     }
                     if let Some(parent) = item.retry_of {
                         parts.push(format!("retry_of=#{parent}"));
@@ -636,6 +663,30 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             };
             let _ = writeln!(out, "    path: {}", ui.dim(safe_path));
         }
+    }
+    let unack_hist = view
+        .buckets
+        .get("historical_unbound_unacknowledged")
+        .and_then(|b| b.count)
+        .unwrap_or(0);
+    if unack_hist > 0 {
+        let _ = writeln!(
+            out,
+            "Hint: preview bulk acknowledgement with `agmi recover ack --bucket historical_unbound_unacknowledged --dry-run` (never replays or mutates ledger state)."
+        );
+    }
+    let retired_total = view.retired_bound_count.unwrap_or(0);
+    let retired_acked = view.retired_acknowledged_count.unwrap_or(0);
+    if retired_total > 0 {
+        let ack_hint = if retired_acked < retired_total {
+            ", or preview binding-scoped acknowledgement with `agmi recover ack --bucket retired_404 --dry-run`"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "Hint: hide retired 14d-404 samples with `agmi recover triage --hide-retired`{ack_hint}."
+        );
     }
     if let Some(note) = view.note.as_deref() {
         let _ = writeln!(out, "{}", ui.dim(note));

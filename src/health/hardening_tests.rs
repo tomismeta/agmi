@@ -1315,3 +1315,237 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         spare_status["participation"]["lanes"]["mine"]
     );
 }
+
+#[test]
+fn wave4_operational_disposition_reconciles_across_status_health_summary_reads_triage_and_compact()
+{
+    use crate::config::{Config, Mode};
+    use crate::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.network.chain = format!(
+        "test-wave4-disp-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    cfg.network.address = format!("poa1{}", "9".repeat(32));
+    cfg.network.base_url = "https://api.example.invalid".to_owned();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.answer.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.judge.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities.mine.mode = Mode::Active;
+    cfg.capabilities.mine.participation.mode = crate::config::ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    let store = Store::open(&cfg).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+    let mine_rev = cfg.lane_revision(crate::capability::LaneId::Mine).unwrap();
+    let ans_rev = cfg
+        .lane_revision(crate::capability::LaneId::Answer)
+        .unwrap();
+    let at = crate::store::now();
+
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE control SET paused=0, generation=1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE lane_control SET paused=0, control_revision=1 WHERE lane IN ('answer','mine')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE runtime_state SET lane_participation=?1 WHERE singleton=1",
+            [json!({
+                "challenge_provenance": {
+                    "answer": {
+                        "stamp": {"account_generation": 1, "lane_control_revision": 1, "authority_epoch": 1, "lane_config_revision": ans_rev},
+                        "request_sequence": 1
+                    },
+                    "mine": {
+                        "stamp": {"account_generation": 1, "lane_control_revision": 1, "authority_epoch": 1, "lane_config_revision": mine_rev},
+                        "request_sequence": 1
+                    }
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,1,1,?1,?1,200,?1,0,'fp200','{}'),
+                    ('mine',1,1,1,?1,?1,200,?1,0,'fp200','{}')",
+            [at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 10],
+        )
+        .unwrap();
+        // 1. Live in-flight dispatching (within deadline) -> in_flight
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (4001,'answer','200:live','dispatching','{\"solver\":{\"kind\":\"answer\",\"epoch\":200}}',1,'rev',1,?1,?2)",
+            rusqlite::params![at - 10, at - 2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,http_deadline,observed_at) VALUES (4001,?1,?2)",
+            rusqlite::params![at + 85, at - 2],
+        )
+        .unwrap();
+        // 2. Overdue bound dispatching -> blocker (NOT in_flight!)
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (4002,'judge','200:overdue','dispatching','job-overdue','{\"solver\":{\"kind\":\"judge\",\"epoch\":200}}',1,'rev',1,?1,?2)",
+            rusqlite::params![at - 300, at - 200],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,http_deadline,observed_at) VALUES (4002,?1,?2)",
+            rusqlite::params![at - 120, at - 200],
+        )
+        .unwrap();
+        // 3. Current unbound unknown -> blocker
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (4003,'answer','200:unk','unknown','{\"solver\":{\"kind\":\"answer\",\"epoch\":200}}',1,'rev',1,?1,?1)",
+            [at - 60],
+        )
+        .unwrap();
+        // 4. Active bound unknown (not retired) -> auto_wait
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (4004,'judge','199:bound','unknown','job-active','{\"solver\":{\"kind\":\"judge\",\"epoch\":199}}',1,'rev',1,?1,?1)",
+            [at - 120],
+        )
+        .unwrap();
+        // 5. Confirmed awaiting checkpoint finality -> auto_wait
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,txid,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (4005,'answer','199:conf','confirmed','1111111111111111111111111111111111111111111111111111111111111111','{\"solver\":{\"kind\":\"answer\",\"epoch\":199}}',1,'rev',1,?1,?1)",
+            [at - 60],
+        )
+        .unwrap();
+        // 6. Retired 404 bound unknown -> retained_risk
+        let retired_pol = json!({
+            "reconciliation": {
+                "binding_revision": 1,
+                "bound_since": at - 15 * 86_400,
+                "first_observed_at": at - 15 * 86_400,
+                "consecutive_404": 2,
+                "last_result_at": at - 60,
+                "last_status": 404,
+                "observer_authority_epoch": 1,
+                "active_request_sequence": null
+            }
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (4006,'mine','150:ret','unknown','job-ret-404','{\"solver\":{\"kind\":\"mine\",\"epoch\":150}}',1,?2,1,?1,?1)",
+            rusqlite::params![at - 15 * 86_400, &mine_rev],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,policy,observed_at) VALUES (4006,?1,?2)",
+            rusqlite::params![retired_pol, at - 60],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('mine','job','4006:1',4006,1,0,4,0,?1,?1,404,?2,0,0)",
+            rusqlite::params![at - 60, at + 60],
+        )
+        .unwrap();
+        // 7. Acknowledged historical unbound -> retained_risk
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (4007,'mine','140:acked','unknown','{\"solver\":{\"kind\":\"mine\",\"epoch\":140}}',1,'rev',1,?1,?1)",
+            [at - 10 * 86_400],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,policy,observed_at) VALUES (4007,?1,?2)",
+            rusqlite::params![
+                json!({"operator_acknowledged_at": at - 100}).to_string(),
+                at - 100
+            ],
+        )
+        .unwrap();
+    }
+
+    let status = store.status(&cfg).unwrap();
+    let health = evaluate(&cfg, Options::default(), &status, at);
+    let summary = summary_report(&health);
+    let triage = store.uncertainty_triage(&cfg).unwrap();
+    let reads = reads_projection(&cfg).unwrap();
+
+    let expected = json!({
+        "in_flight": 1,
+        "blocker": 2,
+        "auto_wait": 2,
+        "retained_risk": 2,
+        "unassessed": 0,
+        "total": 7,
+    });
+    assert_eq!(
+        status["operational_disposition"], expected,
+        "status: {status}"
+    );
+    assert_eq!(
+        health["operational_disposition"], expected,
+        "health: {health}"
+    );
+    assert_eq!(
+        health["risk"]["operational_disposition"], expected,
+        "health risk: {health}"
+    );
+    assert_eq!(
+        summary["historical_reconciliation"]["operational_disposition"], expected,
+        "summary: {summary}"
+    );
+    assert_eq!(
+        triage["operational_disposition"], expected,
+        "triage: {triage}"
+    );
+    assert_eq!(reads["operational_disposition"], expected, "reads: {reads}");
+    assert_eq!(
+        expected["total"], status["uncertainty_summary"]["total_tracked"],
+        "operational_disposition.total must match uncertainty_summary.total_tracked"
+    );
+
+    let mut compact_status = status.clone();
+    compact_diagnostics(&mut compact_status);
+    assert_eq!(compact_status["operational_disposition"], expected);
+    let mut compact_health = health.clone();
+    compact_diagnostics(&mut compact_health);
+    assert_eq!(compact_health["operational_disposition"], expected);
+    assert_eq!(compact_health["risk"]["operational_disposition"], expected);
+}

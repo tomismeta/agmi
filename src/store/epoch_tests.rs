@@ -1899,3 +1899,462 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
         );
     }
 }
+
+#[test]
+fn wave4_operations_list_outstanding_matches_non_terminal_and_preserves_cursor_pagination() {
+    use crate::store::{OperationState, OperationsFilter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    let store = Store::open(&cfg).unwrap();
+    let at = crate::store::now();
+
+    // Exhaustively prove NON_TERMINAL_SQL_IN_LIST stays 100% aligned with !is_terminal() across all 24 states.
+    let expected_sql: Vec<String> = OperationState::ALL
+        .iter()
+        .filter(|s| !s.is_terminal())
+        .map(|s| format!("'{}'", s.as_str()))
+        .collect();
+    assert_eq!(
+        OperationState::NON_TERMINAL_SQL_IN_LIST,
+        expected_sql.join(",")
+    );
+
+    // Seed 8 non-terminal ops interleaved beneath 12 newer terminal ops so naive post-LIMIT
+    // filtering would return 0 rows on page 1.
+    let non_terminal = [
+        (601_i64, "queued"),
+        (602, "prepared"),
+        (603, "dispatching"),
+        (604, "unknown"),
+        (605, "loop_active"),
+        (606, "model_unknown"),
+        (607, "included_pending"),
+        (608, "confirmed"),
+    ];
+    for (id, st) in non_terminal {
+        assert!(!OperationState::parse(st).unwrap().is_terminal());
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,created_at,updated_at)
+                 VALUES (?1,'answer',?2,?3,'{\"solver\":{\"kind\":\"answer\",\"epoch\":60}}',0,'rev',?4,?4)",
+                params![id, format!("60:nt-{id}"), st, at - 1000 + id],
+            )
+            .unwrap();
+    }
+    let terminal_states = [
+        "final",
+        "discarded",
+        "expired",
+        "rejected",
+        "refused",
+        "completed",
+    ];
+    for idx in 0..12_i64 {
+        let id = 700 + idx;
+        let st = terminal_states[(idx as usize) % terminal_states.len()];
+        assert!(OperationState::parse(st).unwrap().is_terminal());
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,created_at,updated_at)
+                 VALUES (?1,'answer',?2,?3,'{\"solver\":{\"kind\":\"answer\",\"epoch\":61}}',0,'rev',?4,?4)",
+                params![id, format!("61:term-{id}"), st, at - 100 + idx],
+            )
+            .unwrap();
+    }
+
+    // Reject conflicting --outstanding + --state filter at store boundary too.
+    assert!(
+        store
+            .operations_list_query(
+                &cfg,
+                OperationsFilter {
+                    outstanding: true,
+                    state: Some("queued"),
+                    ..OperationsFilter::default()
+                },
+            )
+            .is_err()
+    );
+
+    // Page 1 (limit=3): returns top 3 non-terminal ops (608, 607, 606), skipping all 12 newer terminal rows!
+    let page1 = store
+        .operations_list_query(
+            &cfg,
+            OperationsFilter {
+                outstanding: true,
+                limit: 3,
+                ..OperationsFilter::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(page1["next_before"], 606);
+    let ids1: Vec<i64> = page1["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["operation_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids1, vec![608, 607, 606]);
+
+    // Walk remaining pages with cursor pagination and verify exact full set of non-terminal ops.
+    let mut collected = ids1;
+    let mut cursor = page1["next_before"].as_i64();
+    while let Some(before_id) = cursor {
+        let page = store
+            .operations_list_query(
+                &cfg,
+                OperationsFilter {
+                    outstanding: true,
+                    before: Some(before_id),
+                    limit: 3,
+                    ..OperationsFilter::default()
+                },
+            )
+            .unwrap();
+        for op in page["operations"].as_array().unwrap() {
+            collected.push(op["operation_id"].as_i64().unwrap());
+        }
+        cursor = page["next_before"].as_i64();
+    }
+    assert_eq!(collected, vec![608, 607, 606, 605, 604, 603, 602, 601]);
+}
+
+#[test]
+fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
+    use crate::store::{BulkAckBucket, TriageFilter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.capabilities.answer.mode = crate::config::Mode::Active;
+    cfg.capabilities.answer.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities.mine.mode = crate::config::Mode::Active;
+    cfg.capabilities.mine.participation.mode = crate::config::ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    let mut store = Store::open(&cfg).unwrap();
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+    let mine_rev = cfg.lane_revision(crate::capability::LaneId::Mine).unwrap();
+    let ans_rev = cfg
+        .lane_revision(crate::capability::LaneId::Answer)
+        .unwrap();
+    let at = crate::store::now();
+
+    store
+        .db
+        .execute(
+            "UPDATE control SET paused=0, generation=1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE lane_control SET paused=0, control_revision=1 WHERE lane IN ('answer','mine')",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE runtime_state SET lane_participation=?1 WHERE singleton=1",
+            [json!({
+                "challenge_provenance": {
+                    "answer": {
+                        "stamp": {"account_generation": 1, "lane_control_revision": 1, "authority_epoch": 1, "lane_config_revision": ans_rev},
+                        "request_sequence": 1
+                    },
+                    "mine": {
+                        "stamp": {"account_generation": 1, "lane_control_revision": 1, "authority_epoch": 1, "lane_config_revision": mine_rev},
+                        "request_sequence": 1
+                    }
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,1,1,?1,?1,200,?1,0,'fp200','{}'),
+                    ('mine',1,1,1,?1,?1,200,?1,0,'fp200','{}')",
+            [at - 5],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 10],
+        )
+        .unwrap();
+
+    // Op 801: retired 404 bound unknown (binding_revision=1, 15d old, consecutive_404=2).
+    let retired_pol = json!({
+        "reconciliation": {
+            "binding_revision": 1,
+            "bound_since": at - 15 * 86_400,
+            "first_observed_at": at - 15 * 86_400,
+            "consecutive_404": 2,
+            "last_result_at": at - 60,
+            "last_status": 404,
+            "observer_authority_epoch": 1,
+            "active_request_sequence": null
+        }
+    })
+    .to_string();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (801,'mine','150:ret404','unknown','job-ret-801','{\"solver\":{\"kind\":\"mine\",\"epoch\":150}}',1,?2,1,?1,?1)",
+            params![at - 15 * 86_400, &mine_rev],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id,policy,observed_at) VALUES (801,?1,?2)",
+            params![retired_pol, at - 60],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('mine','job','801:1',801,1,0,4,0,?1,?1,404,?2,0,0)",
+            params![at - 60, at + 60],
+        )
+        .unwrap();
+
+    // Op 802: active non-retired bound unknown (consecutive_404=1) — MUST NOT be selected by retired_404!
+    let active_pol = json!({
+        "reconciliation": {
+            "binding_revision": 1,
+            "bound_since": at - 15 * 86_400,
+            "first_observed_at": at - 15 * 86_400,
+            "consecutive_404": 1,
+            "last_result_at": at - 60,
+            "last_status": 404,
+            "observer_authority_epoch": 1,
+            "active_request_sequence": null
+        }
+    })
+    .to_string();
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES (802,'mine','151:act404','unknown','job-act-802','{\"solver\":{\"kind\":\"mine\",\"epoch\":151}}',1,?2,1,?1,?1)",
+            params![at - 15 * 86_400, &mine_rev],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id,policy,observed_at) VALUES (802,?1,?2)",
+            params![active_pol, at - 60],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('mine','job','802:1',802,1,0,1,0,?1,?1,404,?2,0,0)",
+            params![at - 60, at + 60],
+        )
+        .unwrap();
+
+    // Dry-run preview selects ONLY Op 801.
+    let preview = store
+        .preview_acknowledge_batch(&cfg, BulkAckBucket::Retired404, None, None)
+        .unwrap();
+    assert_eq!(preview["bucket"], "retired_404");
+    assert_eq!(preview["binding_scoped"], true);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["matched_count"], 1);
+    assert_eq!(preview["operation_ids"], json!([801]));
+
+    // Live apply via preselected plan acknowledges Op 801 under sibling $.retired_binding_acknowledged ONLY.
+    let plan =
+        Store::preselect_ack_plan_for_config(&cfg, BulkAckBucket::Retired404, None, None).unwrap();
+    let applied = store
+        .acknowledge_historical_batch_with_plan(&cfg, None, None, plan)
+        .unwrap();
+    assert_eq!(applied["bucket"], "retired_404");
+    assert_eq!(applied["binding_scoped"], true);
+    assert_eq!(applied["applied"], 1);
+    assert_eq!(applied["operation_ids"], json!([801]));
+    assert_eq!(applied["ledger_mutated"], false);
+    assert_eq!(applied["replay_authorized"], false);
+
+    // Verify Op 801 ledger & legacy $.operator_acknowledged_at untouched; sibling key written cleanly.
+    let (st801, job801, pol801_raw): (String, Option<String>, String) = store
+        .db
+        .query_row(
+            "SELECT o.state, o.job_id, e.policy FROM operations o JOIN operation_evidence e ON e.operation_id=o.id WHERE o.id=801",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(st801, "unknown");
+    assert_eq!(job801.as_deref(), Some("job-ret-801"));
+    let pol801: Value = serde_json::from_str(&pol801_raw).unwrap();
+    assert!(pol801.get("operator_acknowledged_at").is_none());
+    assert_eq!(
+        pol801["retired_binding_acknowledged"]["binding_revision"],
+        1
+    );
+    assert!(
+        pol801["retired_binding_acknowledged"]["acknowledged_at"]
+            .as_i64()
+            .is_some()
+    );
+
+    // Second preview is idempotent (0 remaining retired_404 unacknowledged).
+    let preview2 = store
+        .preview_acknowledge_batch(&cfg, BulkAckBucket::Retired404, None, None)
+        .unwrap();
+    assert_eq!(preview2["matched_count"], 0);
+
+    // Triage without --hide-retired shows Op 801 with retired_acknowledged=true.
+    let triage_default = store
+        .uncertainty_triage_filtered(&cfg, TriageFilter::default())
+        .unwrap();
+    let hb = &triage_default["buckets"]["historical_bound"];
+    assert_eq!(hb["count"], 2);
+    assert_eq!(hb["missing_job_retired_count"], 1);
+    assert_eq!(hb["retired_acknowledged_count"], 1);
+    let item801 = hb["sample_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["operation_id"] == 801)
+        .unwrap();
+    assert_eq!(item801["polling_retired"], true);
+    assert_eq!(item801["retired_acknowledged"], true);
+
+    // Triage WITH --hide-retired suppresses retired samples while preserving ALL counts!
+    let triage_hidden = store
+        .uncertainty_triage_filtered(
+            &cfg,
+            TriageFilter {
+                hide_retired: true,
+                ..TriageFilter::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(triage_hidden["filters"]["hide_retired"], true);
+    assert_eq!(triage_hidden["buckets"]["historical_bound"]["count"], 2);
+    assert_eq!(
+        triage_hidden["buckets"]["historical_bound"]["missing_job_retired_count"],
+        1
+    );
+    assert_eq!(
+        triage_hidden["buckets"]["historical_bound"]["sample_operation_ids"],
+        json!([802])
+    );
+
+    // Automatic resurface 1: advancing binding_revision from 1 -> 2 invalidates old ack!
+    let mut pol_rev2 = pol801.clone();
+    pol_rev2["reconciliation"]["binding_revision"] = json!(2);
+    store
+        .db
+        .execute("UPDATE operations SET binding_revision=2 WHERE id=801", [])
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET binding_revision=2, resource='801:2' WHERE operation_id=801",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE operation_evidence SET policy=?1 WHERE operation_id=801",
+            [pol_rev2.to_string()],
+        )
+        .unwrap();
+    let triage_resurfaced = store
+        .uncertainty_triage_filtered(&cfg, TriageFilter::default())
+        .unwrap();
+    assert_eq!(
+        triage_resurfaced["buckets"]["historical_bound"]["missing_job_retired_count"], 1,
+        "op 801 must still be retired under binding_revision=2"
+    );
+    assert_eq!(
+        triage_resurfaced["buckets"]["historical_bound"]["retired_acknowledged_count"], 0,
+        "advancing binding_revision must automatically invalidate prior retired_binding_acknowledged"
+    );
+    let preview_resurfaced = store
+        .preview_acknowledge_batch(&cfg, BulkAckBucket::Retired404, None, None)
+        .unwrap();
+    assert_eq!(preview_resurfaced["matched_count"], 1);
+    assert_eq!(preview_resurfaced["operation_ids"], json!([801]));
+
+    // Automatic resurface 2: if retirement clears (consecutive_404=0 on same binding_revision=1),
+    // retired_acknowledged MUST be false and item MUST NOT be hidden by --hide-retired.
+    store
+        .db
+        .execute("UPDATE operations SET binding_revision=1 WHERE id=801", [])
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET binding_revision=1, resource='801:1' WHERE operation_id=801",
+            [],
+        )
+        .unwrap();
+    let mut pol_cleared = pol801;
+    pol_cleared["reconciliation"]["consecutive_404"] = json!(0);
+    store
+        .db
+        .execute(
+            "UPDATE operation_evidence SET policy=?1 WHERE operation_id=801",
+            [pol_cleared.to_string()],
+        )
+        .unwrap();
+    let triage_cleared = store
+        .uncertainty_triage_filtered(
+            &cfg,
+            TriageFilter {
+                hide_retired: true,
+                ..TriageFilter::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        triage_cleared["buckets"]["historical_bound"]["missing_job_retired_count"],
+        0
+    );
+    assert_eq!(
+        triage_cleared["buckets"]["historical_bound"]["retired_acknowledged_count"],
+        0
+    );
+    assert!(
+        triage_cleared["buckets"]["historical_bound"]["sample_operation_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(801)),
+        "clearing retirement must resurface Op 801 even under --hide-retired"
+    );
+}

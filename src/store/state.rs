@@ -125,6 +125,10 @@ impl OperationState {
         }
     }
 
+    /// SQL `IN (...)` list of all non-terminal operation states (`!is_terminal()`),
+    /// used by `operations list --outstanding` prior to cursor pagination.
+    pub(crate) const NON_TERMINAL_SQL_IN_LIST: &'static str = "'generating','loop_active','retry_model','model_unknown','generated','prepared','retry','dispatching','queued','included_pending','confirmed','unknown'";
+
     /// Terminal states that require no further local preparation, submission, or polling.
     pub(crate) const fn is_terminal(self) -> bool {
         match self {
@@ -429,6 +433,40 @@ impl UncertaintySummary {
             }
         }
         out
+    }
+}
+
+/// Mutually exclusive operational disposition across the canonical tracked uncertainty
+/// population (`UncertaintySummary::total_tracked`), shared identically across `status`,
+/// `health`, `health --summary`, `doctor`, `reads`, and `recover triage`.
+///
+/// Precedence: `in_flight -> blocker -> auto_wait -> retained_risk -> unassessed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct OperationalDisposition {
+    /// Active live submissions currently in flight (`live_dispatching`).
+    pub in_flight: u64,
+    /// Actionable items requiring operator review or currently blocking
+    /// (overdue dispatching, current/historical unacknowledged unbound, current model_unknown).
+    pub blocker: u64,
+    /// Bound operations actively eligible for automatic background or checkpoint polling.
+    pub auto_wait: u64,
+    /// Non-blocking retained historical uncertainty (retired 14d-404 bindings,
+    /// settlement-closed confirmations, acknowledged historical unknowns, superseded/historical model_unknown).
+    pub retained_risk: u64,
+    /// Tracked items whose operational disposition could not be assessed from available evidence.
+    pub unassessed: u64,
+    /// Exact sum of the five disjoint buckets above (matches `UncertaintySummary::total_tracked`).
+    pub total: u64,
+}
+
+impl OperationalDisposition {
+    pub(crate) fn recompute_total(&mut self) {
+        self.total = self
+            .in_flight
+            .saturating_add(self.blocker)
+            .saturating_add(self.auto_wait)
+            .saturating_add(self.retained_risk)
+            .saturating_add(self.unassessed);
     }
 }
 

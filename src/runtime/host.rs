@@ -101,7 +101,21 @@ pub fn preselect_recovery_ack_batch(
     lane: Option<LaneId>,
     older_than_seconds: Option<u64>,
 ) -> Result<crate::store::BulkAckPlan> {
-    Store::preselect_historical_ack_plan_for_config(config, lane, older_than_seconds)
+    preselect_recovery_ack_bucket(
+        config,
+        crate::store::BulkAckBucket::HistoricalUnboundUnacknowledged,
+        lane,
+        older_than_seconds,
+    )
+}
+
+pub fn preselect_recovery_ack_bucket(
+    config: &Config,
+    bucket: crate::store::BulkAckBucket,
+    lane: Option<LaneId>,
+    older_than_seconds: Option<u64>,
+) -> Result<crate::store::BulkAckPlan> {
+    Store::preselect_ack_plan_for_config(config, bucket, lane, older_than_seconds)
 }
 
 pub fn apply_recovery_ack_batch(
@@ -127,11 +141,27 @@ pub fn recovery_ack_batch(
     older_than_seconds: Option<u64>,
     dry_run: bool,
 ) -> Result<Value> {
+    recovery_ack_bucket(
+        config,
+        crate::store::BulkAckBucket::HistoricalUnboundUnacknowledged,
+        lane,
+        older_than_seconds,
+        dry_run,
+    )
+}
+
+pub fn recovery_ack_bucket(
+    config: &Config,
+    bucket: crate::store::BulkAckBucket,
+    lane: Option<LaneId>,
+    older_than_seconds: Option<u64>,
+    dry_run: bool,
+) -> Result<Value> {
     if dry_run {
         let existing = Store::read_only(config)?.context("journal not initialized")?;
-        return existing.preview_acknowledge_historical_batch(config, lane, older_than_seconds);
+        return existing.preview_acknowledge_batch(config, bucket, lane, older_than_seconds);
     }
-    let plan = preselect_recovery_ack_batch(config, lane, older_than_seconds)?;
+    let plan = preselect_recovery_ack_bucket(config, bucket, lane, older_than_seconds)?;
     apply_recovery_ack_batch(config, lane, older_than_seconds, plan, None)
 }
 
@@ -149,11 +179,13 @@ pub fn recovery_triage_filtered(
             "checked_at": now(),
             "latest_observed_epoch": null,
             "total_unresolved": 0,
+            "operational_disposition": crate::store::state::OperationalDisposition::default(),
             "replay_authorized": false,
             "filters": {
                 "lane": filter.lane.map(|l| l.as_str()),
                 "epoch": filter.epoch,
                 "unacknowledged": filter.unacknowledged,
+                "hide_retired": filter.hide_retired,
             },
             "buckets": {},
             "note": "Journal not initialized."
@@ -361,6 +393,7 @@ pub fn operations_list_filtered(
         crate::store::OperationsFilter {
             kind,
             state,
+            outstanding: false,
             epoch,
             since: None,
             unacknowledged: false,

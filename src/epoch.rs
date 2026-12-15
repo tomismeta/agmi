@@ -295,6 +295,54 @@ fn interest(config: &Config) -> Result<ReportInterest> {
         None => Ok(ReportInterest::new(config.network.address.clone())),
     }
 }
+pub const MAX_RECENT_EPOCHS: usize = 20;
+pub const MAX_AUTO_CLOSE_PROBES: usize = 4;
+
+/// Bounded local multi-epoch overview across the most recent distinct local work epochs.
+/// Never queries the network or guesses settlement close epochs.
+pub fn view_recent(
+    config: &Config,
+    count: usize,
+    limit_per_epoch: usize,
+    private: bool,
+) -> Result<Value> {
+    ensure!(
+        (1..=MAX_RECENT_EPOCHS).contains(&count),
+        "recent epoch count must be 1..={MAX_RECENT_EPOCHS}"
+    );
+    ensure!(
+        (1..=100).contains(&limit_per_epoch),
+        "epoch pagination requires limit 1..100"
+    );
+    let epochs = match Store::read_only(config)? {
+        Some(store) => store.recent_work_epochs(count)?,
+        None => Vec::new(),
+    };
+    let mut rendered = Vec::with_capacity(epochs.len());
+    for work_epoch in epochs {
+        rendered.push(view(
+            config,
+            EpochQuery {
+                work_epoch: Some(work_epoch),
+                close_epoch: None,
+                before: None,
+                limit: limit_per_epoch,
+                private,
+            },
+        )?);
+    }
+    Ok(json!({
+        "recent": true,
+        "requested_epochs": count,
+        "returned_epochs": rendered.len(),
+        "per_epoch_limit": limit_per_epoch,
+        "private": private,
+        "epochs": rendered,
+        "authority": "report_evidence_only",
+        "absence_means": "unknown",
+    }))
+}
+
 /// Pure local view: missing/corrupt/foreign report cache is unavailable, never an account error.
 /// When neither selector is supplied, resolves the latest locally evidenced work epoch from the
 /// read-only store (returning an explicit unobserved/empty result if no local work exists yet).
@@ -763,19 +811,104 @@ pub async fn refresh_with_plan(
 }
 async fn refresh_with_source(
     config: &Config,
-    query: EpochQuery,
+    mut query: EpochQuery,
     raw: bool,
     source: ReportSource,
 ) -> Result<Value> {
-    let close_epoch = query.close_epoch.context("refresh requires close epoch")?;
     ensure!(
         (1..=100).contains(&query.limit) && query.before.is_none_or(|n| n > 0),
         "epoch pagination requires limit 1..100 and positive before"
     );
     let config_for_interest = config.clone();
-    let interest = tokio::task::spawn_blocking(move || interest(&config_for_interest))
+    let query_work = query.work_epoch;
+    let query_before = query.before;
+    let query_limit = query.limit;
+    let need_discovery = query.close_epoch.is_none();
+    let (interest, resolved_work, local_answer_txs, local_candidate_txs) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let int = interest(&config_for_interest)?;
+            if !need_discovery {
+                return Ok((int, query_work, Vec::new(), Vec::new()));
+            }
+            let Some(store) = Store::read_only(&config_for_interest)? else {
+                return Ok((int, query_work, Vec::new(), Vec::new()));
+            };
+            let work = match query_work {
+                Some(ep) => Some(ep),
+                None => store.latest_work_epoch()?,
+            };
+            let Some(work_ep) = work else {
+                return Ok((int, None, Vec::new(), Vec::new()));
+            };
+            let page = store.epoch_page_with_config(
+                Some(&config_for_interest),
+                work_ep,
+                true,
+                &[],
+                query_before,
+                query_limit,
+                false,
+            )?;
+            let mut ans_txs = std::collections::BTreeSet::<String>::new();
+            let mut cand_txs = std::collections::BTreeSet::<String>::new();
+            if let Some(rows) = page["rows"].as_array() {
+                for row in rows {
+                    if row["kind"] == "answer"
+                        && let Some(tx) = row["_tx"].as_str()
+                    {
+                        ans_txs.insert(tx.to_owned());
+                    }
+                    if row["kind"] == "judge"
+                        && let Some(cand) = row["_candidate"].as_str()
+                    {
+                        cand_txs.insert(cand.to_owned());
+                    }
+                }
+            }
+            Ok((
+                int,
+                Some(work_ep),
+                ans_txs.into_iter().collect(),
+                cand_txs.into_iter().collect(),
+            ))
+        })
         .await
         .context("epoch interest task panicked")??; // Drop the read-only connection before HTTP.
+    if need_discovery {
+        query.work_epoch = resolved_work;
+    }
+    if need_discovery && resolved_work.is_none() {
+        let config_for_render = config.clone();
+        let mut output = tokio::task::spawn_blocking(move || {
+            render(&config_for_render, query, None, "not_selected")
+        })
+        .await
+        .context("epoch render task panicked")??;
+        output["close_discovery"] = json!({
+            "status": "no_local_work",
+            "probed_close_epochs": [],
+            "matched_close_epochs": [],
+        });
+        output["refresh_ok"] = json!(true);
+        output["errors"] = json!([]);
+        return Ok(output);
+    }
+    if need_discovery && local_answer_txs.is_empty() && local_candidate_txs.is_empty() {
+        let config_for_render = config.clone();
+        let mut output = tokio::task::spawn_blocking(move || {
+            render(&config_for_render, query, None, "not_selected")
+        })
+        .await
+        .context("epoch render task panicked")??;
+        output["close_discovery"] = json!({
+            "status": "no_local_bindings",
+            "probed_close_epochs": [],
+            "matched_close_epochs": [],
+        });
+        output["refresh_ok"] = json!(true);
+        output["errors"] = json!([]);
+        return Ok(output);
+    }
     if !config.state_dir.try_exists()? {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -803,6 +936,127 @@ async fn refresh_with_source(
         crate::os::files::try_lock_exclusive(&lease).unwrap_or(false),
         "report_refresh_in_progress"
     );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut prefetched_settled: Option<(u64, Result<Value, reports::Failure>)> = None;
+    let mut close_discovery_json: Option<Value> = None;
+    let close_epoch = if let Some(explicit_close) = query.close_epoch {
+        explicit_close
+    } else {
+        let work_ep = resolved_work.expect("resolved work epoch checked above");
+        let candidates: Vec<u64> = (1..=MAX_AUTO_CLOSE_PROBES)
+            .filter_map(|delta| work_ep.checked_add(delta as u64))
+            .collect();
+        let mut probed = Vec::new();
+        let mut matched = Vec::new();
+        let mut matched_payload: Option<(u64, Value)> = None;
+        let mut probe_errors = Vec::new();
+        for cand_close in candidates {
+            if Instant::now() >= deadline {
+                probe_errors.push(json!({
+                    "component": "settled",
+                    "close_epoch": cand_close,
+                    "reason": "deadline",
+                }));
+                break;
+            }
+            probed.push(cand_close);
+            let existing_floor = read_cache(config, cand_close)
+                .ok()
+                .flatten()
+                .and_then(|c| {
+                    c.components
+                        .get("settled")
+                        .and_then(|comp| comp.last_attempt.as_ref())
+                        .and_then(|a| a.retry_not_before)
+                })
+                .filter(|&at| at > reports::now());
+            let attempt = if let Some(floor) = existing_floor {
+                Err(reports::Failure {
+                    reason: "retry_after".into(),
+                    retry_not_before: Some(floor),
+                })
+            } else {
+                reports::fetch_compact(&source, "settled", cand_close, &interest, deadline).await
+            };
+            match attempt {
+                Ok(good) => {
+                    let has_match = good["rows"].as_array().is_some_and(|rows| {
+                        rows.iter().any(|r| {
+                            let Some(tx) = r["tx"].as_str() else {
+                                return false;
+                            };
+                            (r["own_answer"] == true
+                                && !r["outcome"].is_null()
+                                && local_answer_txs.iter().any(|local| local == tx))
+                                || (r["jury_alignment"].is_boolean()
+                                    && local_candidate_txs.iter().any(|local| local == tx))
+                        })
+                    });
+                    if has_match {
+                        matched.push(cand_close);
+                        if matched.len() == 1 {
+                            matched_payload = Some((cand_close, good));
+                        }
+                    }
+                }
+                Err(failure) => {
+                    probe_errors.push(json!({
+                        "component": "settled",
+                        "close_epoch": cand_close,
+                        "reason": failure.reason,
+                        "retry_not_before": failure.retry_not_before,
+                    }));
+                }
+            }
+        }
+        if matched.len() == 1 {
+            let (found_close, good_settled) = matched_payload.expect("single match payload");
+            query.close_epoch = Some(found_close);
+            prefetched_settled = Some((found_close, Ok(good_settled)));
+            close_discovery_json = Some(json!({
+                "status": "matched",
+                "probed_close_epochs": probed,
+                "matched_close_epochs": matched,
+            }));
+            found_close
+        } else {
+            let status = if matched.len() > 1 {
+                "ambiguous"
+            } else if probe_errors.is_empty() {
+                "unmatched"
+            } else {
+                "unavailable"
+            };
+            let mut errs = probe_errors;
+            if matched.len() > 1 {
+                errs.push(json!({
+                    "component": "close_discovery",
+                    "reason": "ambiguous_close_match",
+                }));
+            }
+            let config_for_render = config.clone();
+            let mut output = tokio::task::spawn_blocking(move || {
+                render(&config_for_render, query, None, "not_selected")
+            })
+            .await
+            .context("epoch render task panicked")??;
+            output["close_discovery"] = json!({
+                "status": status,
+                "probed_close_epochs": probed,
+                "matched_close_epochs": matched,
+            });
+            output["refresh_ok"] = json!(errs.is_empty());
+            output["errors"] = json!(errs);
+            if source.configured_origins() > 1 || source.alternate_used() {
+                output["delivery"] = json!({
+                    "alternate_used": source.alternate_used(),
+                    "configured_origins": source.configured_origins(),
+                });
+            }
+            drop(lease);
+            return Ok(output);
+        }
+    };
     let (mut cache, cache_error) = match read_cache(config, close_epoch) {
         Ok(Some(cache)) => (cache, false),
         Ok(None) => (Cache::new(config, close_epoch), false),
@@ -812,10 +1066,14 @@ async fn refresh_with_source(
     if cache_error {
         errors.push(json!({"component":"cache","reason":"prior_cache_unavailable"}));
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
     for name in COMPONENTS {
         let component = cache.components.entry(name.into()).or_default();
-        let attempt = if component
+        let attempt = if name == "settled"
+            && let Some((ep, pre)) = prefetched_settled.take()
+            && ep == close_epoch
+        {
+            pre
+        } else if component
             .last_attempt
             .as_ref()
             .and_then(|a| a.retry_not_before)
@@ -935,6 +1193,9 @@ async fn refresh_with_source(
     .context("epoch render task panicked")??;
     output["refresh_ok"] = json!(errors.is_empty());
     output["errors"] = json!(errors);
+    if let Some(disc) = close_discovery_json {
+        output["close_discovery"] = disc;
+    }
     if source.configured_origins() > 1 || source.alternate_used() {
         output["delivery"] = json!({
             "alternate_used": source.alternate_used(),

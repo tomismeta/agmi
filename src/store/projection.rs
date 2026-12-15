@@ -1807,11 +1807,17 @@ impl Store {
             facts_snapshot.authority_epoch,
             facts_snapshot.at,
         )?;
+        let default_cfg = Config::default();
+        let operational_disposition = self.operational_disposition_in_tx(
+            effective_config.as_ref().unwrap_or(&default_cfg),
+            facts_snapshot.at,
+        )?;
         snapshot.commit()?;
         let mut out = json!({
             "sampled_at": facts_snapshot.at,
             "reads": reads,
             "reads_truncated": reads_truncated,
+            "operational_disposition": operational_disposition,
         });
         if let Some(delivery) = origin_delivery {
             out["origin_delivery"] = delivery;
@@ -3450,7 +3456,9 @@ impl Store {
         status["last_event"] = json!(last_event);
         status["migration"] = json!(migration);
         status["participation"] = participation;
+        let operational_disposition = self.operational_disposition_in_tx(config, status_at)?;
         status["uncertainty_summary"] = json!(uncertainty_summary);
+        status["operational_disposition"] = json!(operational_disposition);
         status["admission_blocked"] =
             json!(effective_config.as_ref().map(|_| !affected.is_empty()));
         status["affected_capabilities"] = json!(affected);

@@ -237,12 +237,20 @@ enum Command {
     },
     /// Inspect local epoch evidence (defaults to latest local work epoch); fetch public reports only with --refresh.
     Epoch {
-        #[arg(long, alias = "epoch")]
+        #[arg(long, alias = "epoch", conflicts_with = "recent")]
         work_epoch: Option<u64>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "recent")]
         close_epoch: Option<u64>,
-        /// Refresh bounded public close-report evidence without credentials.
-        #[arg(long, requires = "close_epoch")]
+        /// Show bounded local overviews for the N most recent distinct local work epochs (1..=20; no network calls).
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = clap::value_parser!(u16).range(1..=20),
+            conflicts_with_all = ["work_epoch", "close_epoch", "refresh", "raw", "before"]
+        )]
+        recent: Option<u16>,
+        /// Refresh bounded public close-report evidence without credentials (if --close-epoch is omitted, probes up to 4 candidate closes for a positive binding match).
+        #[arg(long)]
         refresh: bool,
         /// Also verify and filter the larger raw close record.
         #[arg(long, requires = "refresh")]
@@ -563,10 +571,10 @@ enum RecoveryCommand {
             required_unless_present = "bucket"
         )]
         operation: Option<i64>,
-        /// Bulk-acknowledge strictly historical, unbound, unacknowledged unknown operations (capped at 500 per run).
+        /// Bulk-acknowledge either strictly historical unbound unknowns or dynamically retired 14d-404 bindings (capped at 500 per run).
         #[arg(
             long,
-            value_parser = ["historical_unbound_unacknowledged"],
+            value_parser = ["historical_unbound_unacknowledged", "retired_404"],
             conflicts_with = "operation",
             required_unless_present = "operation"
         )]
@@ -592,6 +600,9 @@ enum RecoveryCommand {
         /// Exclude operations that already have an operator acknowledgement note.
         #[arg(long)]
         unacknowledged: bool,
+        /// Hide dynamically retired 14d-404 bound operations from sample display (preserves all totals and replay fences).
+        #[arg(long)]
+        hide_retired: bool,
     },
     /// Verify bound terminal evidence, or preview/retire a retained pre-enqueue refusal locally.
     Resolve {
@@ -634,8 +645,11 @@ enum OperationsCommand {
     List {
         #[arg(long, value_parser = lane_parser())]
         kind: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "outstanding")]
         state: Option<String>,
+        /// Filter to non-terminal operations (`!OperationState::is_terminal()`) prior to cursor pagination.
+        #[arg(long, conflicts_with = "state")]
+        outstanding: bool,
         /// Filter to operations matching a specific solver work epoch.
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
         epoch: Option<u64>,
@@ -2053,6 +2067,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 OperationsCommand::List {
                     kind,
                     state,
+                    outstanding,
                     epoch,
                     since,
                     unacknowledged,
@@ -2071,6 +2086,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     agmi::store::OperationsFilter {
                         kind: kind.as_deref().map(work_kind),
                         state: state.as_deref(),
+                        outstanding: *outstanding,
                         epoch: *epoch,
                         since: since_ts,
                         unacknowledged: *unacknowledged,
@@ -2083,12 +2099,18 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         Command::Epoch {
             work_epoch,
             close_epoch,
+            recent,
             refresh,
             raw,
             private,
             before,
             limit,
         } => {
+            if let Some(count) = *recent {
+                let report =
+                    epoch::view_recent(&config, usize::from(count), usize::from(*limit), *private)?;
+                return Ok(("epoch", report));
+            }
             let query = epoch::EpochQuery {
                 work_epoch: *work_epoch,
                 close_epoch: *close_epoch,
@@ -2137,19 +2159,31 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 dry_run,
             } => {
                 if let Some(bucket_name) = bucket.as_deref() {
-                    anyhow::ensure!(
-                        bucket_name == "historical_unbound_unacknowledged",
-                        "unsupported bulk acknowledgement bucket '{bucket_name}'"
-                    );
+                    let parsed_bucket = match bucket_name {
+                        "historical_unbound_unacknowledged" => {
+                            agmi::store::BulkAckBucket::HistoricalUnboundUnacknowledged
+                        }
+                        "retired_404" => agmi::store::BulkAckBucket::Retired404,
+                        _ => {
+                            anyhow::bail!("unsupported bulk acknowledgement bucket '{bucket_name}'")
+                        }
+                    };
                     let lane_filter = lane.as_deref().map(work_kind);
                     if *dry_run {
                         Ok((
                             "recovery_ack",
-                            runtime::recovery_ack_batch(&config, lane_filter, *older_than, true)?,
+                            runtime::recovery_ack_bucket(
+                                &config,
+                                parsed_bucket,
+                                lane_filter,
+                                *older_than,
+                                true,
+                            )?,
                         ))
                     } else {
-                        let plan = runtime::preselect_recovery_ack_batch(
+                        let plan = runtime::preselect_recovery_ack_bucket(
                             &config,
+                            parsed_bucket,
                             lane_filter,
                             *older_than,
                         )?;
@@ -2179,6 +2213,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 lane,
                 epoch,
                 unacknowledged,
+                hide_retired,
             } => Ok((
                 "recovery_triage",
                 runtime::recovery_triage_filtered(
@@ -2187,6 +2222,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         lane: lane.as_deref().map(work_kind),
                         epoch: *epoch,
                         unacknowledged: *unacknowledged,
+                        hide_retired: *hide_retired,
                     },
                 )?,
             )),

@@ -1,5 +1,6 @@
 use super::common::{
-    anchor_ui, render_origin_delivery, render_origin_delivery_windows, short_chars,
+    anchor_ui, format_operational_disposition, render_origin_delivery,
+    render_origin_delivery_windows, short_chars,
 };
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{self, ReadRowView, ReadsView};
@@ -197,6 +198,18 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
     }
     if let Some(windows) = &view.origin_delivery_windows {
         render_origin_delivery_windows(out, windows, ui);
+    }
+    if let Some(disp) = view
+        .operational_disposition
+        .as_ref()
+        .and_then(format_operational_disposition)
+    {
+        let _ = writeln!(
+            out,
+            "{} {disp} {}",
+            ui.bold("Disposition:"),
+            ui.dim("(all tracked operations)")
+        );
     }
     if view.reads.is_empty() {
         let _ = writeln!(out, "  none recorded");

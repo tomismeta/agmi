@@ -382,10 +382,23 @@ pub(super) struct EffectiveRuntimeView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct OperationalDispositionView {
+    pub(super) in_flight: Option<u64>,
+    pub(super) blocker: Option<u64>,
+    pub(super) auto_wait: Option<u64>,
+    pub(super) retained_risk: Option<u64>,
+    pub(super) unassessed: Option<u64>,
+    pub(super) total: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct RiskView {
     pub(super) unresolved_effects: Option<u64>,
     pub(super) unresolved_model_attempts: Option<u64>,
     pub(super) background_remote_work: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) operational_disposition: Option<OperationalDispositionView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) retained_uncertainty_nonblocking_lanes: Vec<String>,
 }
@@ -613,6 +626,8 @@ pub(super) struct DiagnosticView {
     pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) operational_disposition: Option<OperationalDispositionView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) next_actions: Vec<Value>,
 }
@@ -686,6 +701,8 @@ pub(super) struct HistoricalUncertaintyView {
     pub(super) background_remote_work: Option<u64>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) uncertainty_summary: Option<UncertaintySummaryView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) operational_disposition: Option<OperationalDispositionView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1065,6 +1082,16 @@ pub(super) struct EpochRowView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct CloseDiscoveryView {
+    pub(super) status: Option<String>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) probed_close_epochs: Vec<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) matched_close_epochs: Vec<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct EpochView {
     pub(super) work_epoch: Option<u64>,
     pub(super) close_epoch: Option<u64>,
@@ -1074,10 +1101,23 @@ pub(super) struct EpochView {
     pub(super) account_close_reward: AccountCloseRewardView,
     pub(super) refresh_ok: Option<bool>,
     #[serde(deserialize_with = "de_obj")]
+    pub(super) close_discovery: Option<CloseDiscoveryView>,
+    #[serde(deserialize_with = "de_obj")]
     pub(super) delivery: Option<EpochDeliveryView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) rows: Vec<EpochRowView>,
     pub(super) next_before: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct RecentEpochsView {
+    pub(super) recent: Option<bool>,
+    pub(super) requested_epochs: Option<u64>,
+    pub(super) returned_epochs: Option<u64>,
+    pub(super) per_epoch_limit: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) epochs: Vec<EpochView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1244,6 +1284,8 @@ pub(super) struct ReadsView {
     pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) operational_disposition: Option<OperationalDispositionView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) reads: Vec<ReadRowView>,
 }
@@ -1256,6 +1298,7 @@ pub(super) struct TriageFiltersView {
     pub(super) lane: Option<String>,
     pub(super) epoch: Option<u64>,
     pub(super) unacknowledged: Option<bool>,
+    pub(super) hide_retired: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1269,6 +1312,7 @@ pub(super) struct TriageSampleItemView {
     #[serde(deserialize_with = "de_vec")]
     pub(super) category_history: Vec<String>,
     pub(super) polling_retired: Option<bool>,
+    pub(super) retired_acknowledged: Option<bool>,
     pub(super) polling_status: Option<String>,
     pub(super) retry_of: Option<i64>,
     #[serde(deserialize_with = "de_vec")]
@@ -1289,6 +1333,7 @@ pub(super) struct TriageBucketView {
     pub(super) sample_truncated: Option<bool>,
     pub(super) active_bound_count: Option<u64>,
     pub(super) missing_job_retired_count: Option<u64>,
+    pub(super) retired_acknowledged_count: Option<u64>,
     pub(super) automatic_eligible: Option<bool>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) sample_items: Vec<TriageSampleItemView>,
@@ -1304,6 +1349,9 @@ pub(super) struct RecoveryTriageView {
     pub(super) in_flight_count: Option<u64>,
     pub(super) active_background_bound_count: Option<u64>,
     pub(super) retired_bound_count: Option<u64>,
+    pub(super) retired_acknowledged_count: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) operational_disposition: Option<OperationalDispositionView>,
     pub(super) linked_answer_retry_enabled: Option<bool>,
     #[serde(default)]
     pub(super) linked_answer_retry_mode: Option<String>,
@@ -1432,6 +1480,7 @@ pub(super) struct RecoveryAckView {
     pub(super) kind: Option<String>,
     pub(super) already_acknowledged: Option<bool>,
     pub(super) operator_acknowledged_at: Option<i64>,
+    pub(super) binding_scoped: Option<bool>,
 }
 
 // Simulate

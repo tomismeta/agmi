@@ -775,7 +775,7 @@ if k == 'answer':
     (root / 'n.txt').write_text(str(n))
     out = json.dumps({'answer': f'A clock delays each bridge crossing with receipt {n}. Every identity locks ten units daily.', 'score': None, 'reasoning': None})
 elif k == 'sharpen':
-    if mode == 'stall_sharpen':
+    if mode in ('stall_sharpen', 'stall_sharpen_long_rationale'):
         (root / 'sharpen_started.flag').write_text('1')
         time.sleep(5)
     n = int((root / 'n.txt').read_text()) + 1 if (root / 'n.txt').exists() else 1
@@ -790,6 +790,11 @@ elif k == 'select':
         out = json.dumps({'choice': 'B', 'reason_code': 'stronger_mechanism', 'grade_a': 3, 'grade_b': 3,
                           'preserves_rules_a': True, 'preserves_rules_b': True,
                           'rationale': 'Candidate B deepens mechanism cleanly at equal passing grade 3/3.'})
+    elif mode in ('long_rationale_2000', 'stall_sharpen_long_rationale'):
+        long_rat = 'Candidate B deepens mechanism cleanly over Candidate A. ' + ('r' * 1945)
+        out = json.dumps({'choice': 'B', 'reason_code': 'stronger_mechanism', 'grade_a': 3, 'grade_b': 3,
+                          'preserves_rules_a': True, 'preserves_rules_b': True,
+                          'rationale': long_rat})
     else:
         out = json.dumps({'choice': 'A', 'reason_code': 'better_constraint_fit', 'grade_a': 3, 'grade_b': 2,
                           'preserves_rules_a': True, 'preserves_rules_b': True,
@@ -964,14 +969,15 @@ mode = "off"
                 run_complete_epoch(300, "prior_clean", prior, cand, p_lbl, c_lbl, 1)
                 run_complete_epoch(301, "equal_grade_22", cand, prior, c_lbl, p_lbl, 2)
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
+                run_complete_epoch(303, "long_rationale_2000", cand, prior, c_lbl, p_lbl, 4)
                 print(
-                    f"PASS [8/13]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 (2 rounds) compat (0 replays, 0 extra launches)"
+                    f"PASS [8/15]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
                 )
 
-                def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False):
+                def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False, mode_name: str = "stall_sharpen"):
                     al_srv_state["epoch"] = epoch_num
                     writes_before = al_srv_state["writes"]
-                    (al_dir / "mode.txt").write_text("stall_sharpen")
+                    (al_dir / "mode.txt").write_text(mode_name)
                     flag = al_dir / "sharpen_started.flag"
                     if flag.exists():
                         flag.unlink()
@@ -1064,12 +1070,21 @@ mode = "off"
                         f"forbidden extra model launch during interrupted recovery! before={launches_before_recover} after={count_launches()}",
                     )
 
-                run_interrupted_sharpen(303, cand, prior, c_lbl, p_lbl, paused_recovery=False)
-                run_interrupted_sharpen(304, prior, cand, p_lbl, c_lbl, paused_recovery=False)
-                run_interrupted_sharpen(305, cand, prior, c_lbl, p_lbl, paused_recovery=True)
+                run_interrupted_sharpen(304, cand, prior, c_lbl, p_lbl, paused_recovery=False)
+                run_interrupted_sharpen(305, prior, cand, p_lbl, c_lbl, paused_recovery=False)
+                run_interrupted_sharpen(306, cand, prior, c_lbl, p_lbl, paused_recovery=True)
+                run_interrupted_sharpen(
+                    307,
+                    cand,
+                    prior,
+                    c_lbl,
+                    p_lbl,
+                    paused_recovery=False,
+                    mode_name="stall_sharpen_long_rationale",
+                )
 
                 con = sqlite3.connect(al_state / "state.sqlite3")
-                last_op_id = con.execute("SELECT id FROM operations WHERE kind='answer' AND work_key LIKE '305:%'").fetchone()[0]
+                last_op_id = con.execute("SELECT id FROM operations WHERE kind='answer' AND work_key LIKE '307:%'").fetchone()[0]
                 con.execute("UPDATE operations SET state='loop_active' WHERE id=?", (last_op_id,))
                 con.execute("UPDATE answerloop_run SET status='active', stop_reason=NULL WHERE operation_id=?", (last_op_id,))
                 con.execute("UPDATE answerloop_slot SET execution='not_started', outcome='not_started' WHERE operation_id=? AND execution='unknown'", (last_op_id,))
@@ -3249,8 +3264,165 @@ mode = "manual"
             )
 
             print(
-                f"PASS [14/14]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
+                f"PASS [14/15]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
                 f"(canonical 429 floor enforced on zero-backoff due read, positive due-read control dispatched cleanly by {p_lbl}, companion preserved and resumed on roll-forward)"
+            )
+
+            # Case 15: Candidate sibling telemetry/metadata (origin_delivery_windows alongside legacy
+            # origin_delivery, retired_binding_acknowledged alongside untouched operator_acknowledged_at,
+            # supersession_reason, timeout_attribution, prepared_awaiting_* events) rolls back cleanly
+            # to Prior (v0.5.0) and rolls forward cleanly to Candidate with full operator-UX parity.
+            sh_15 = run_json(cand, ["--config", str(pos_cfg), "config", "show"], expect_ok=True)
+            rev_15 = sh_15["data"]["file_revision"]
+            p_15_mine = subprocess.run(
+                [cand, "--json", "--config", str(pos_cfg), "config", "apply", "--expected-revision", rev_15],
+                input=json.dumps({
+                    "capabilities": {
+                        "answer": {
+                            "participation": {
+                                "mode": "participation_first",
+                                "max_unresolved_operations": "unbounded",
+                            }
+                        },
+                        "judge": {
+                            "participation": {
+                                "mode": "participation_first",
+                                "max_unresolved_operations": "unbounded",
+                            }
+                        },
+                        "mine": {
+                            "mode": "active",
+                            "participation": {
+                                "mode": "participation_first",
+                                "max_unresolved_operations": "unbounded",
+                            }
+                        },
+                    }
+                }),
+                capture_output=True, text=True,
+            )
+            check(p_15_mine.returncode == 0, f"case 15 mine participation config apply failed: {p_15_mine.stderr}")
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind='mine'")
+            con.execute(
+                "INSERT OR REPLACE INTO schedule(kind, next_at) VALUES ('mine:participation', ?)",
+                (int(time.time()) + 86400,),
+            )
+            con.execute("UPDATE read_state SET local_next_at=0, server_not_before=0, retained_conservative_floor=0 WHERE owner='mine' AND purpose='discovery'")
+            con.commit()
+            con.close()
+            run_json(cand, ["--config", str(pos_cfg), "run", "--once"], expect_ok=True)
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            rt_pol_row = con.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+            check(rt_pol_row and rt_pol_row[0], "expected runtime_policy.policy after candidate failover")
+            rt_pol = json.loads(rt_pol_row[0])
+            check("origin_delivery" in rt_pol, f"legacy origin_delivery missing: {rt_pol}")
+            check("origin_delivery_windows" in rt_pol, f"sibling origin_delivery_windows missing: {rt_pol}")
+            mine_rev_15 = (rt_pol.get("lane_revisions") or {}).get("mine", "rev9501")
+            auth_ep_row = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()
+            auth_ep_15 = auth_ep_row[0] if auth_ep_row else 1
+            now_15 = int(time.time())
+            con.execute(
+                """INSERT INTO operations(id, kind, work_key, state, job_id, request, created_at, updated_at, next_at, generation, revision, binding_revision)
+                   SELECT 9501, 'mine', '110:ret404', 'unknown', 'job-ret-9501',
+                          '{"solver":{"kind":"mine","epoch":110}}', ?, ?, ?, generation, ?, 1 FROM control""",
+                (now_15 - 15 * 86400, now_15 - 15 * 86400, now_15, mine_rev_15),
+            )
+            con.execute(
+                "INSERT INTO operation_evidence(operation_id, policy, observed_at) VALUES (9501, ?, ?)",
+                (
+                    json.dumps({
+                        "reconciliation": {
+                            "binding_revision": 1,
+                            "bound_since": now_15 - 15 * 86400,
+                            "first_observed_at": now_15 - 15 * 86400,
+                            "consecutive_404": 2,
+                            "last_result_at": now_15 - 60,
+                            "last_status": 404,
+                            "observer_authority_epoch": auth_ep_15,
+                            "active_request_sequence": None,
+                        }
+                    }),
+                    now_15 - 60,
+                ),
+            )
+            con.execute(
+                """INSERT INTO read_state(owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, status, local_next_at, server_not_before, retained_conservative_floor)
+                   VALUES ('mine', 'job', '9501:1', 9501, 1, 0, 4, 0, ?, ?, 404, ?, 0, 0)""",
+                (now_15 - 60, now_15 - 60, now_15 + 60),
+            )
+            con.execute(
+                """INSERT INTO operations(id, kind, work_key, state, request, created_at, updated_at, next_at, generation, revision, binding_revision)
+                   SELECT 9502, 'answer', '501:sup', 'discarded',
+                          '{"solver":{"kind":"answer","epoch":501}}', ?, ?, ?, generation, 'rev9502', 1 FROM control""",
+                (now_15 - 600, now_15 - 500, now_15),
+            )
+            con.execute(
+                "INSERT INTO operation_evidence(operation_id, policy, observed_at) VALUES (9502, ?, ?)",
+                (
+                    json.dumps({
+                        "supersession_reason": "epoch_changed",
+                        "timeout_attribution": {
+                            "controlling_limit": "slot_timeout",
+                            "adapter": "omp",
+                            "stage": "answer",
+                        },
+                    }),
+                    now_15 - 500,
+                ),
+            )
+            con.execute(
+                "INSERT INTO events(at, code, kind, operation_id) VALUES (?, 'prepared_awaiting_preflight_backoff', 'answer', 9502)",
+                (now_15 - 520,),
+            )
+            con.commit()
+            con.close()
+
+            # Candidate runs binding-scoped retired_404 ack (writes sibling $.retired_binding_acknowledged only).
+            ack15 = run_json(cand, ["--config", str(pos_cfg), "recover", "ack", "--bucket", "retired_404"], expect_ok=True)
+            check(ack15["data"]["binding_scoped"] is True and ack15["data"]["applied"] == 1, f"retired_404 ack failed: {ack15}")
+            check(ack15["data"]["operation_ids"] == [9501], f"unexpected retired_404 ids: {ack15}")
+
+            # Prior (v0.5.0) must cleanly read EVERY surface on Candidate's sibling-enriched journal.
+            for p_cmd in (
+                ["--config", str(pos_cfg), "status"],
+                ["--config", str(pos_cfg), "reads"],
+                ["--config", str(pos_cfg), "operations", "list"],
+                ["--config", str(pos_cfg), "recover", "triage"],
+                ["--config", str(pos_cfg), "recover", "inspect", "--operation", "9501"],
+                ["--config", str(pos_cfg), "recover", "inspect", "--operation", "9502"],
+                ["--config", str(pos_cfg), "epoch", "--work-epoch", "501"],
+                ["--config", str(pos_cfg), "logs"],
+            ):
+                run_json(prior, p_cmd, expect_ok=True)
+            run_json(prior, ["--config", str(pos_cfg), "health", "--min-free-mib", "0"], expect_ok=None)
+            doc15_p = run_json(prior, ["--config", str(pos_cfg), "doctor"], expect_ok=None)
+            check(doc15_p.get("type") == "doctor", f"prior doctor failed on case 15: {doc15_p}")
+
+            # Roll forward to Candidate: verify retired_acknowledged, --hide-retired, --outstanding,
+            # operational_disposition parity, and epoch --recent 3!
+            t15 = run_json(cand, ["--config", str(pos_cfg), "recover", "triage"], expect_ok=True)["data"]
+            check(t15["retired_acknowledged_count"] == 1, f"candidate lost retired_acknowledged_count: {t15}")
+            t15_hide = run_json(cand, ["--config", str(pos_cfg), "recover", "triage", "--hide-retired"], expect_ok=True)["data"]
+            check(t15_hide["buckets"]["historical_bound"]["count"] == 1, f"hide-retired altered count: {t15_hide}")
+            check(t15_hide["buckets"]["historical_bound"]["sample_operation_ids"] == [], f"hide-retired failed to hide 9501: {t15_hide}")
+            ops15_out = run_json(cand, ["--config", str(pos_cfg), "operations", "list", "--outstanding"], expect_ok=True)["data"]
+            out_ids15 = [o["operation_id"] for o in ops15_out["operations"]]
+            check(9501 in out_ids15 and 9502 not in out_ids15, f"--outstanding filter mismatch: {out_ids15}")
+            st15 = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            rd15 = run_json(cand, ["--config", str(pos_cfg), "reads"], expect_ok=True)["data"]
+            hs15 = run_json(cand, ["--config", str(pos_cfg), "health", "--summary", "--min-free-mib", "0"], expect_ok=None)["data"]
+            check(
+                st15["operational_disposition"] == t15["operational_disposition"]
+                == rd15["operational_disposition"]
+                == hs15["historical_reconciliation"]["operational_disposition"],
+                f"operational_disposition drift across surfaces: st={st15.get('operational_disposition')} t={t15.get('operational_disposition')} rd={rd15.get('operational_disposition')} hs={hs15.get('historical_reconciliation')}",
+            )
+            rec15 = run_json(cand, ["--config", str(pos_cfg), "epoch", "--recent", "3"], expect_ok=True)["data"]
+            check(rec15["recent"] is True and rec15["returned_epochs"] >= 1, f"epoch --recent 3 failed: {rec15}")
+            print(
+                f"PASS [15/15]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
+                f"(origin_delivery_windows + legacy origin_delivery, binding-scoped retired_404 ack, supersession/timeout metadata, operational_disposition & --outstanding/--recent parity)"
             )
         finally:
             fb_srv_a.shutdown()

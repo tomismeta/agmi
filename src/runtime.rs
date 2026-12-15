@@ -25,10 +25,10 @@ use host::{
 };
 pub use host::{
     apply_recovery_ack_batch, build_info, events, operations_list, operations_list_filtered,
-    operations_list_query, pause, preselect_recovery_ack_batch, reads, recover_model, recovery_ack,
-    recovery_ack_batch, recovery_adopt, recovery_authorize, recovery_grants, recovery_inspect,
-    recovery_resolve, recovery_revoke, recovery_triage, recovery_triage_filtered, resume, run,
-    status, status_compact,
+    operations_list_query, pause, preselect_recovery_ack_batch, preselect_recovery_ack_bucket,
+    reads, recover_model, recovery_ack, recovery_ack_batch, recovery_ack_bucket, recovery_adopt,
+    recovery_authorize, recovery_grants, recovery_inspect, recovery_resolve, recovery_revoke,
+    recovery_triage, recovery_triage_filtered, resume, run, status, status_compact,
 };
 pub(crate) use host::{restore_update_pause, status_evidence};
 use registry::NativeLanes;

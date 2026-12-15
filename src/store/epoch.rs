@@ -375,6 +375,27 @@ impl Store {
         Ok(latest.and_then(|v| u64::try_from(v).ok()))
     }
 
+    /// Distinct locally recorded work epochs in descending numeric order, bounded to `limit`.
+    pub(crate) fn recent_work_epochs(&self, limit: usize) -> Result<Vec<u64>> {
+        let strict_epoch = sql_strict_solver_epoch_expr("request");
+        let sql = format!(
+            "SELECT DISTINCT {strict_epoch} AS ep FROM operations
+             WHERE {strict_epoch} IS NOT NULL
+               AND json_extract(CASE WHEN json_valid(request) THEN request ELSE '{{}}' END,'$.solver.kind')=kind
+             ORDER BY ep DESC LIMIT ?1"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let rows = stmt
+            .query_map([i64::try_from(limit).unwrap_or(20)], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|v| u64::try_from(v).ok())
+            .collect())
+    }
+
     #[cfg(test)]
     pub(crate) fn epoch_page(
         &self,

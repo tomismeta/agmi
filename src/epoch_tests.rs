@@ -767,4 +767,197 @@ mod summary_tests {
             "inspect on logically retired binding must not project a retry deadline: {insp301_retired}"
         );
     }
+
+    #[tokio::test]
+    async fn wave4_epoch_recent_and_evidence_directed_close_refresh() {
+        let (_dir, config) = super::fixture();
+        let store = Store::open(&config).unwrap();
+        let at = reports::now();
+        let tx40 = "a".repeat(64);
+        let tx41 = "b".repeat(64);
+        let tx42 = "c".repeat(64);
+
+        {
+            let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+            for (id, ep, tx) in [(901_i64, 40_u64, &tx40), (902, 41, &tx41), (903, 42, &tx42)] {
+                db.execute(
+                    "INSERT INTO operations(id,kind,work_key,state,txid,request,payload,generation,revision,created_at,updated_at)
+                     VALUES (?1,'answer',?2,'confirmed',?3,?4,'{\"answer\":\"Answer text.\"}',0,'rev',?5,?5)",
+                    rusqlite::params![
+                        id,
+                        format!("{ep}:wk"),
+                        tx,
+                        json!({"solver": {"kind": "answer", "epoch": ep}}).to_string(),
+                        at - 100 + id,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        drop(store);
+
+        // 1. view_recent returns distinct work epochs descending, capped at requested count.
+        let recent = view_recent(&config, 2, 100, false).unwrap();
+        assert_eq!(recent["recent"], true);
+        assert_eq!(recent["requested_epochs"], 2);
+        assert_eq!(recent["returned_epochs"], 2);
+        let epochs = recent["epochs"].as_array().unwrap();
+        assert_eq!(epochs[0]["work_epoch"], 42);
+        assert_eq!(epochs[1]["work_epoch"], 41);
+        assert_eq!(epochs[0]["summary"]["answer_rows"], 1);
+        assert_eq!(epochs[0]["summary"]["dispatched_answer_rows"], 1);
+
+        // 2. Evidence-directed close refresh (close_epoch: None) for work_epoch=42:
+        //    - probes 43, 44, 45, 46 (4 bounded probes to guarantee unambiguous matching)
+        //    - probe 44 has exact canonical tx42 match (43/45/46 have none)
+        //    - follow-up fetches ONLY close-report(44) + expiry-schedule(44) (reuses prefetched settled(44) -> 6 HTTP calls!)
+        let settled_empty = |ep: u64| {
+            serde_json::to_vec(&json!({
+                "epoch": ep,
+                "count": 0,
+                "rows": []
+            }))
+            .unwrap()
+        };
+        let settled_44 = serde_json::to_vec(&json!({
+            "epoch": 44,
+            "count": 1,
+            "rows": [{"answer": tx42.to_uppercase(), "from": config.network.address, "outcome": "passed", "jury": []}]
+        }))
+        .unwrap();
+        let close_44 = serde_json::to_vec(&json!({
+            "close_epoch": 44, "close_ts": at, "settled_count": 1
+        }))
+        .unwrap();
+        let expiry_44 = serde_json::to_vec(&json!({
+            "as_of_close": 44, "pending_ttl_epochs": 16, "total_pending": 0, "schedule": []
+        }))
+        .unwrap();
+        let (source, task) = reports::fixture_server(vec![
+            (200, String::new(), settled_empty(43)),
+            (200, String::new(), settled_44),
+            (200, String::new(), settled_empty(45)),
+            (200, String::new(), settled_empty(46)),
+            (200, String::new(), close_44),
+            (200, String::new(), expiry_44),
+        ])
+        .await;
+        let matched = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(42),
+                close_epoch: None,
+                ..EpochQuery::default()
+            },
+            false,
+            source,
+        )
+        .await
+        .unwrap();
+        let seen = task.await.unwrap();
+        assert_eq!(
+            seen.len(),
+            6,
+            "must probe 43..=46 then reuse prefetched settled(44) and fetch only close-report + expiry-schedule: {seen:?}"
+        );
+        assert_eq!(matched["refresh_ok"], true);
+        assert_eq!(matched["close_epoch"], 44);
+        assert_eq!(matched["close_discovery"]["status"], "matched");
+        assert_eq!(
+            matched["close_discovery"]["matched_close_epochs"],
+            json!([44])
+        );
+        assert_eq!(
+            matched["close_discovery"]["probed_close_epochs"],
+            json!([43, 44, 45, 46])
+        );
+        assert_eq!(matched["summary"]["passed"], 1);
+        assert_eq!(matched["rows"][0]["settlement"]["status"], "passed");
+
+        // 3. Unmatched discovery across all 4 bounded probes (work_epoch=41 -> probes 42..=45, none match tx41).
+        let unmatched_replies = (42..=45)
+            .map(|ep| (200, String::new(), settled_empty(ep)))
+            .collect();
+        let (source_unm, task_unm) = reports::fixture_server(unmatched_replies).await;
+        let unmatched = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(41),
+                close_epoch: None,
+                ..EpochQuery::default()
+            },
+            false,
+            source_unm,
+        )
+        .await
+        .unwrap();
+        let seen_unm = task_unm.await.unwrap();
+        assert_eq!(seen_unm.len(), 4);
+        assert_eq!(unmatched["refresh_ok"], true);
+        assert!(unmatched["close_epoch"].is_null());
+        assert_eq!(unmatched["close_discovery"]["status"], "unmatched");
+        assert_eq!(
+            unmatched["close_discovery"]["probed_close_epochs"],
+            json!([42, 43, 44, 45])
+        );
+        assert_eq!(
+            unmatched["close_discovery"]["matched_close_epochs"],
+            json!([])
+        );
+
+        // 4. Ambiguous discovery: add a second tx in work_epoch=40 so probe 41 matches tx40 and
+        //    probe 42 matches tx40b -> must report ambiguous and NOT bind close_epoch!
+        let tx40b = "d".repeat(64);
+        {
+            let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+            db.execute(
+                "INSERT INTO operations(id,kind,work_key,state,txid,request,payload,generation,revision,created_at,updated_at)
+                 VALUES (904,'answer','40:wk2','confirmed',?1,'{\"solver\":{\"kind\":\"answer\",\"epoch\":40}}','{\"answer\":\"Second.\"}',0,'rev',?2,?2)",
+                rusqlite::params![&tx40b, at],
+            )
+            .unwrap();
+        }
+        let amb_replies = vec![
+            (
+                200,
+                String::new(),
+                serde_json::to_vec(&json!({
+                    "epoch": 41, "count": 1, "rows": [{"answer": tx40, "from": config.network.address, "outcome": "passed", "jury": []}]
+                }))
+                .unwrap(),
+            ),
+            (
+                200,
+                String::new(),
+                serde_json::to_vec(&json!({
+                    "epoch": 42, "count": 1, "rows": [{"answer": tx40b, "from": config.network.address, "outcome": "passed", "jury": []}]
+                }))
+                .unwrap(),
+            ),
+            (200, String::new(), settled_empty(43)),
+            (200, String::new(), settled_empty(44)),
+        ];
+        let (source_amb, task_amb) = reports::fixture_server(amb_replies).await;
+        let ambiguous = refresh_with_source(
+            &config,
+            EpochQuery {
+                work_epoch: Some(40),
+                close_epoch: None,
+                ..EpochQuery::default()
+            },
+            false,
+            source_amb,
+        )
+        .await
+        .unwrap();
+        let seen_amb = task_amb.await.unwrap();
+        assert_eq!(seen_amb.len(), 4);
+        assert_eq!(ambiguous["refresh_ok"], false);
+        assert!(ambiguous["close_epoch"].is_null());
+        assert_eq!(ambiguous["close_discovery"]["status"], "ambiguous");
+        assert_eq!(
+            ambiguous["close_discovery"]["matched_close_epochs"],
+            json!([41, 42])
+        );
+    }
 }

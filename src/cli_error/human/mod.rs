@@ -1490,4 +1490,166 @@ mod tests {
             "{reads_out}"
         );
     }
+
+    #[test]
+    fn wave4_human_renderers_cover_disposition_recent_epochs_close_discovery_and_ack_hints() {
+        let ui = Ui::fixed(1_700_000_000);
+        let disp = json!({
+            "in_flight": 1,
+            "blocker": 2,
+            "auto_wait": 3,
+            "retained_risk": 4,
+            "unassessed": 0,
+            "total": 10
+        });
+
+        let hs = json!({
+            "healthy": true,
+            "operational": {"status": "clear", "issues": []},
+            "components": {"controller": {"state": "ok"}},
+            "work": {},
+            "historical_reconciliation": {"operational_disposition": disp}
+        });
+        let hs_out = render_human("health_summary", &hs, &ui);
+        assert!(
+            hs_out.contains(
+                "Disposition:  in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
+            ),
+            "{hs_out}"
+        );
+
+        let reads = json!({
+            "sampled_at": 1_700_000_000,
+            "operational_disposition": disp,
+            "reads": []
+        });
+        let reads_out = render_human("reads", &reads, &ui);
+        assert!(
+            reads_out.contains(
+                "Disposition: in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
+            ),
+            "{reads_out}"
+        );
+
+        let ops = json!({
+            "operations": [{"operation_id": 606, "kind": "answer", "state": "queued", "epoch": 60, "updated_at": 1_700_000_000}],
+            "next_before": 606
+        });
+        let ops_out = render_human("operations_list", &ops, &ui);
+        assert!(
+            ops_out.contains("rerun with --before 606 (preserving any --config/--kind/--state/--outstanding/--epoch/--since/--unacknowledged/--limit filters)"),
+            "{ops_out}"
+        );
+
+        let triage = json!({
+            "total_unresolved": 5,
+            "actionable_count": 1,
+            "retained_count": 4,
+            "in_flight_count": 0,
+            "active_background_bound_count": 0,
+            "retired_bound_count": 2,
+            "retired_acknowledged_count": 1,
+            "operational_disposition": disp,
+            "filters": {"hide_retired": true},
+            "buckets": {
+                "historical_unbound_unacknowledged": {
+                    "count": 1,
+                    "by_lane": {"mine": 1},
+                    "sample_operation_ids": [701]
+                },
+                "historical_bound": {
+                    "count": 2,
+                    "by_lane": {"mine": 2},
+                    "missing_job_retired_count": 2,
+                    "retired_acknowledged_count": 1,
+                    "active_bound_count": 0,
+                    "sample_operation_ids": [801],
+                    "sample_items": [
+                        {"operation_id": 801, "epoch": 150, "epoch_relation": "past", "polling_retired": true, "retired_acknowledged": true}
+                    ]
+                }
+            }
+        });
+        let triage_out = render_human("recovery_triage", &triage, &ui);
+        assert!(
+            triage_out.contains(
+                "Disposition: in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
+            ) && triage_out.contains("hide_retired=true")
+                && triage_out.contains("retired_404=2 (1 binding-acked)")
+                && triage_out.contains("binding-acked")
+                && triage_out.contains(
+                    "agmi recover ack --bucket historical_unbound_unacknowledged --dry-run"
+                )
+                && triage_out.contains("agmi recover ack --bucket retired_404 --dry-run")
+                && triage_out.contains("agmi recover triage --hide-retired"),
+            "{triage_out}"
+        );
+
+        let ack_batch = json!({
+            "batch": true,
+            "bucket": "retired_404",
+            "binding_scoped": true,
+            "dry_run": false,
+            "matched_count": 1,
+            "selected_count": 1,
+            "applied": 1,
+            "operation_ids": [801],
+            "ledger_mutated": false,
+            "replay_authorized": false
+        });
+        let ack_out = render_human("recovery_ack", &ack_batch, &ui);
+        assert!(
+            ack_out.contains("bucket=retired_404 · matched=1 · applied=1")
+                && ack_out.contains("binding-scoped acknowledgement; automatically resurfaces"),
+            "{ack_out}"
+        );
+
+        let recent = json!({
+            "recent": true,
+            "requested_epochs": 2,
+            "returned_epochs": 1,
+            "epochs": [
+                {
+                    "work_epoch": 42,
+                    "rows": [{"operation_id": 1}],
+                    "summary": {
+                        "answer_rows": 1,
+                        "dispatched_answer_rows": 1,
+                        "unsent_answer_rows": 0,
+                        "usage_summary": {"coverage": "complete"},
+                        "observability_highlights": ["slow_slot"]
+                    }
+                }
+            ]
+        });
+        let recent_out = render_human("epoch", &recent, &ui);
+        assert!(
+            recent_out.contains("Recent local epochs: 1 of 2 requested local work epoch(s)")
+                && recent_out.contains("work=42")
+                && recent_out.contains("answers=1 (dispatched=1, unsent=0)")
+                && recent_out.contains("highlights=[slow_slot]"),
+            "{recent_out}"
+        );
+
+        let ep_disc = json!({
+            "work_epoch": 42,
+            "close_epoch": 44,
+            "close_discovery": {
+                "status": "matched",
+                "probed_close_epochs": [43, 44, 45, 46],
+                "matched_close_epochs": [44]
+            },
+            "summary": {
+                "graded": 1, "passed": 1, "failed": 0, "expired": 0,
+                "pending_as_of_close": 0, "unknown_answer_outcomes": 0
+            },
+            "account_close_reward": {"status": "not_verified", "amount": null},
+            "rows": []
+        });
+        let ep_out = render_human("epoch", &ep_disc, &ui);
+        assert!(
+            ep_out.contains("Close discovery: matched (probed=[43, 44, 45, 46], matched=[44])"),
+            "{ep_out}"
+        );
+    }
 }

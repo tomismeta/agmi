@@ -34,7 +34,7 @@ use authority::{
 };
 pub(crate) use events::{EventCursorError, JournalEvent};
 pub use recovery::{
-    BulkAckPlan, OperationsFilter, TriageFilter, parse_human_duration_seconds,
+    BulkAckBucket, BulkAckPlan, OperationsFilter, TriageFilter, parse_human_duration_seconds,
     parse_since_timestamp, parse_since_timestamp_now, recovery_refusal,
     recovery_refusal_with_guard,
 };
@@ -1439,6 +1439,60 @@ pub(super) fn parse_policy_ack_timestamp(
         }
     };
     Ok((policy, existing_ack))
+}
+
+/// Strictly parse sibling `operation_evidence.policy.retired_binding_acknowledged`
+/// (`{"binding_revision": i64, "acknowledged_at": i64}`), never overloading `operator_acknowledged_at`.
+pub(super) fn parse_policy_retired_binding_ack(
+    policy_raw: Option<&str>,
+    op_id: i64,
+) -> Result<(Value, Option<(i64, i64)>)> {
+    let policy = match policy_raw {
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw).with_context(|| {
+                format!(
+                    "existing operation_evidence.policy for operation #{op_id} is malformed JSON; refusing to overwrite"
+                )
+            })?;
+            if !parsed.is_object() {
+                bail!(
+                    "existing operation_evidence.policy for operation #{op_id} is not a JSON object; refusing to overwrite"
+                );
+            }
+            parsed
+        }
+        None => json!({}),
+    };
+    let existing = match policy.get("retired_binding_acknowledged") {
+        None => None,
+        Some(Value::Object(obj)) => {
+            let rev = obj
+                .get("binding_revision")
+                .and_then(Value::as_i64)
+                .filter(|&r| r >= 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "existing operation_evidence.policy.retired_binding_acknowledged.binding_revision for operation #{op_id} has invalid type; refusing to overwrite"
+                    )
+                })?;
+            let at = obj
+                .get("acknowledged_at")
+                .and_then(Value::as_i64)
+                .filter(|&ts| ts >= 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "existing operation_evidence.policy.retired_binding_acknowledged.acknowledged_at for operation #{op_id} has invalid type; refusing to overwrite"
+                    )
+                })?;
+            Some((rev, at))
+        }
+        Some(_) => {
+            bail!(
+                "existing operation_evidence.policy.retired_binding_acknowledged for operation #{op_id} has invalid type; refusing to overwrite"
+            );
+        }
+    };
+    Ok((policy, existing))
 }
 
 impl Store {

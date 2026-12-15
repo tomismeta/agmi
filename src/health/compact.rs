@@ -7,6 +7,8 @@ const ADMISSION: &str = "state,allowed,reason,structural_blocker,scope,own_count
 const OBSERVATION_FIELDS: &str = "status,owner,purpose,operation_id,binding_revision,not_before,floor_kind,http_status,scope,historical_cadence_qualified,cadence_seconds,binding_age_seconds,consecutive_404";
 const UNCERTAINTY_SUMMARY_FIELDS: &str =
     "unresolved_effects,unresolved_model_attempts,awaiting_checkpoint_finality,total_tracked";
+const OPERATIONAL_DISPOSITION_FIELDS: &str =
+    "in_flight,blocker,auto_wait,retained_risk,unassessed,total";
 const SECTION_FIELDS: &str = "status,issues,evidence,evidence_fresh,attention_required,unresolved_effects,historical_eligible_answers,capacity_exempt_answers,unresolved_model_attempts,background_remote_work,retained_uncertainty_nonblocking_lanes,other_unresolved_scope,state_filesystem,epoch,answered,source,version,commit,target,dirty,build_profile,build_timestamp,observed_at,last_verified_at,rejection,legacy_failure,answer,judge,mine,pending,required,format,reason,direct_network_requests,direct_model_calls,unknown_submissions_replayed,model_attempts_abandoned,configuration_changed,pause_state_changed,identity_verified,read_deadlines_reset,restored_runtime_may_participate";
 const POLICY_SECTION_FIELDS: &str = "read_http_seconds,http_seconds,model_seconds,poll_seconds,retry_seconds,backoff_max_seconds,jitter_seconds,observation_max_age_seconds,each_epoch,max_attempts_per_work,max_uncertain_replacements_per_work,while_blocked,retry_uncertain,mode,max_unresolved_operations,uncertainty_grace_seconds,retry_uncertain_answers,uncertain_answer_retry_seconds,max_answer_attempts_per_epoch,max_historical_unknown_answers,historical_unknown_answer_capacity,interval_seconds,discovery_retry_seconds,discovery_backoff_max_seconds";
 const OBS_KEYS: [&str; 3] = [
@@ -483,10 +485,18 @@ pub fn compact_diagnostics(data: &mut Value) {
                     &mut truncated,
                 );
             }
+            if name == "risk" && source["risk"]["operational_disposition"].is_object() {
+                out["risk"]["operational_disposition"] = fields(
+                    &source["risk"]["operational_disposition"],
+                    OPERATIONAL_DISPOSITION_FIELDS,
+                    &mut truncated,
+                );
+            }
         }
     }
     for (name, cols) in [
         ("uncertainty_summary", UNCERTAINTY_SUMMARY_FIELDS),
+        ("operational_disposition", OPERATIONAL_DISPOSITION_FIELDS),
         ("linger", "checked,enabled,note"),
         (
             "service_autostart",
@@ -981,6 +991,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                     "operational"
                         | "risk"
                         | "uncertainty_summary"
+                        | "operational_disposition"
                         | "historical_uncertainty"
                         | "intervention"
                         | "work"
@@ -1246,7 +1257,11 @@ fn trim_hard_floor_to_budget(
             iv.remove(key);
         }
     }
-    for key in ["historical_uncertainty", "uncertainty_summary"] {
+    for key in [
+        "historical_uncertainty",
+        "uncertainty_summary",
+        "operational_disposition",
+    ] {
         if out.get(key).is_some_and(Value::is_object) {
             out[key] = json!({});
         }

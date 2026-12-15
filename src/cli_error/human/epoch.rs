@@ -5,7 +5,8 @@ use super::common::{
 };
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
-    self, AgentsView, EpochUsageView, EpochView, LogRowView, OperationsListView, RouteView,
+    self, AgentsView, EpochUsageView, EpochView, LogRowView, OperationsListView, RecentEpochsView,
+    RouteView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
@@ -40,6 +41,50 @@ fn format_usage_fields(u: &EpochUsageView) -> Option<String> {
 }
 
 pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
+    if data.get("recent").and_then(Value::as_bool) == Some(true) {
+        let recent: RecentEpochsView = views::from_value(data);
+        let _ = writeln!(
+            out,
+            "{} {} of {} requested local work epoch(s) {}",
+            ui.bold("Recent local epochs:"),
+            fmt_opt_u64(recent.returned_epochs),
+            fmt_opt_u64(recent.requested_epochs),
+            ui.dim("(local journal only; no close-epoch guessing)")
+        );
+        if recent.epochs.is_empty() {
+            let _ = writeln!(out, "  no local work epochs recorded yet.");
+        } else {
+            for ep in &recent.epochs {
+                let s = &ep.summary;
+                let rows = ep.rows.len();
+                let answers = s.answer_rows.unwrap_or(0);
+                let dispatched = s.dispatched_answer_rows.unwrap_or(answers);
+                let unsent = s.unsent_answer_rows.unwrap_or(0);
+                let cov = s
+                    .usage_summary
+                    .as_ref()
+                    .and_then(|u| u.coverage.as_deref())
+                    .unwrap_or("none");
+                let mut line = format!(
+                    "  work={:<6} rows={rows:<3} answers={answers} (dispatched={dispatched}, unsent={unsent}) · usage_coverage={cov}",
+                    fmt_opt_u64(ep.work_epoch)
+                );
+                if !s.observability_highlights.is_empty() {
+                    let _ = write!(
+                        line,
+                        " · highlights=[{}]",
+                        s.observability_highlights.join(", ")
+                    );
+                }
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "Absence remains unknown; inspect an epoch with `agmi epoch --work-epoch <E> [--refresh]`."
+        );
+        return;
+    }
     let view: EpochView = views::from_value(data);
     let _ = writeln!(
         out,
@@ -196,6 +241,25 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                 "Discarded unsent work (page): {attempts} attempt(s){reason_str} · reported usage unavailable"
             );
         }
+    }
+    if let Some(disc) = &view.close_discovery {
+        let status = disc.status.as_deref().unwrap_or("unknown");
+        let probed: Vec<String> = disc
+            .probed_close_epochs
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let matched: Vec<String> = disc
+            .matched_close_epochs
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let _ = writeln!(
+            out,
+            "Close discovery: {status} (probed=[{}], matched=[{}])",
+            probed.join(", "),
+            matched.join(", ")
+        );
     }
     if let Some(complete) = view.refresh_ok {
         let _ = writeln!(
@@ -540,7 +604,7 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
     if let Some(next_before) = view.next_before {
         let _ = writeln!(
             out,
-            "Next page: rerun with --before {next_before} (preserving any --config/--kind/--state/--epoch/--since/--unacknowledged/--limit filters)"
+            "Next page: rerun with --before {next_before} (preserving any --config/--kind/--state/--outstanding/--epoch/--since/--unacknowledged/--limit filters)"
         );
     }
 }

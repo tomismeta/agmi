@@ -587,10 +587,49 @@ fn operator_cli_flags_validate_bounds_and_conflicts() {
                 lane: Some(_),
                 epoch: Some(120),
                 unacknowledged: true,
+                hide_retired: false,
             }
         }
     ));
     assert!(Cli::try_parse_from(["agmi", "recover", "triage"]).is_ok());
+    let cli_triage_hide =
+        Cli::try_parse_from(["agmi", "recover", "triage", "--hide-retired"]).unwrap();
+    assert!(matches!(
+        cli_triage_hide.command,
+        Command::Recover {
+            command: RecoveryCommand::Triage {
+                hide_retired: true,
+                ..
+            }
+        }
+    ));
+    let cli_retired_ack = Cli::try_parse_from([
+        "agmi",
+        "recover",
+        "ack",
+        "--bucket",
+        "retired_404",
+        "--dry-run",
+    ])
+    .unwrap();
+    assert!(!managed_control_mutation(&cli_retired_ack.command));
+    assert!(Cli::try_parse_from(["agmi", "operations", "list", "--outstanding"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "agmi",
+            "operations",
+            "list",
+            "--outstanding",
+            "--state",
+            "queued",
+        ])
+        .is_err()
+    );
+    assert!(Cli::try_parse_from(["agmi", "epoch", "--recent", "3"]).is_ok());
+    assert!(Cli::try_parse_from(["agmi", "epoch", "--recent", "0"]).is_err());
+    assert!(Cli::try_parse_from(["agmi", "epoch", "--recent", "21"]).is_err());
+    assert!(Cli::try_parse_from(["agmi", "epoch", "--refresh"]).is_ok());
+    assert!(Cli::try_parse_from(["agmi", "epoch", "--recent", "3", "--refresh"]).is_err());
 
     // health --summary conflicts with --verbose
     assert!(Cli::try_parse_from(["agmi", "health", "--summary"]).is_ok());
