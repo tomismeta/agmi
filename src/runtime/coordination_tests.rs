@@ -1463,9 +1463,13 @@ async fn ambiguous_503_answer_dispatch_fences_unknown_without_same_operation_rep
     );
     let truncated_response = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"error\":\"truncated";
 
-    for (raw_response, expected_class) in [
-        (invalid_json_response.as_bytes(), "invalid_json"),
-        (truncated_response.as_bytes(), "transport_interrupted"),
+    for (raw_response, expected_class, expected_body_failure) in [
+        (
+            invalid_json_response.as_bytes(),
+            "http_5xx",
+            Some("invalid_json"),
+        ),
+        (truncated_response.as_bytes(), "transport_interrupted", None),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
@@ -1510,6 +1514,10 @@ async fn ambiguous_503_answer_dispatch_fences_unknown_without_same_operation_rep
             .expect("dispatch_outcome_unknown event");
         assert_eq!(unknown["stage"], "dispatch");
         assert_eq!(unknown["failure_class"], expected_class);
+        assert_eq!(
+            unknown.get("body_failure").and_then(Value::as_str),
+            expected_body_failure
+        );
         assert_eq!(unknown["http_status"], 503);
         assert_eq!(unknown["retry_decision"], "fenced_unknown");
         assert_eq!(unknown["retry_reason"], "duplicate_risk_fenced");
@@ -1533,7 +1541,7 @@ async fn ambiguous_503_answer_dispatch_fences_unknown_without_same_operation_rep
 #[tokio::test]
 async fn bound_job_poll_ambiguity_emits_bound_poll_unknown_and_preserves_job_binding() {
     for (body_timeout, expected_class, expected_status) in [
-        (false, "invalid_json", 503u16),
+        (false, "http_5xx", 503u16),
         (true, "transport_timeout", 200u16),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1845,7 +1853,8 @@ async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_u
             .expect("original dispatch_outcome_unknown event");
         assert!(orig_unknown.get("retry_of").is_none());
         assert_eq!(orig_unknown["stage"], "dispatch");
-        assert_eq!(orig_unknown["failure_class"], "invalid_json");
+        assert_eq!(orig_unknown["failure_class"], "http_5xx");
+        assert_eq!(orig_unknown["body_failure"], "invalid_json");
         assert_eq!(orig_unknown["http_status"], 503);
     }
 }

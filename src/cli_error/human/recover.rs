@@ -363,9 +363,18 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     } else {
         format!(" · filters=[{}]", filters.join(", "))
     };
+    let in_flight = view
+        .in_flight_count
+        .or_else(|| view.buckets.get("live_dispatching").and_then(|b| b.count))
+        .unwrap_or(0);
+    let in_flight_part = if in_flight > 0 {
+        format!(" · in_flight={in_flight}")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "{} reviewable={reviewable} · retained={retained} · total_unresolved={total}{ep_part}{filter_part} {}",
+        "{} reviewable={reviewable} · retained={retained}{in_flight_part} · total_unresolved={total}{ep_part}{filter_part} {}",
         ui.bold("Uncertainty triage:"),
         ui.dim("(read-only · replay_authorized=false)")
     );
@@ -394,6 +403,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         let _ = writeln!(out, "  {} {clause}", ui.bold("Policy note:"));
     }
     for (key, base_label) in [
+        ("live_dispatching", "In-flight · dispatching (active write)"),
         ("current_bound", "Current · bound (reconcilable)"),
         (
             "current_unbound",
@@ -565,6 +575,15 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                         Some(format!("{ep}{}", item.category_history.join(" -> ")))
                     } else {
                         match (item.last_http_status, item.last_error_category.as_deref()) {
+                            (Some(s), Some("invalid_json")) if s >= 300 => {
+                                let status_cls = match s {
+                                    429 => "http_429",
+                                    500..=599 => "http_5xx",
+                                    400..=499 => "http_4xx",
+                                    _ => "redirect_refused",
+                                };
+                                Some(format!("{ep}HTTP {s} · {status_cls} (body: invalid_json)"))
+                            }
                             (Some(s), Some(c)) => Some(format!("{ep}HTTP {s} · {c}")),
                             (Some(s), None) => Some(format!("{ep}HTTP {s}")),
                             (None, Some(c)) => Some(format!("{ep}{c}")),

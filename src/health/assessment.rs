@@ -522,6 +522,53 @@ pub(super) fn managed_controller_ready(report: &Value) -> bool {
         && controller["owner"] == "managed"
 }
 
+pub(super) fn unattended_unknown_reason(report: &Value) -> Option<&'static str> {
+    if !report["intervention"]["unattended"].is_null() {
+        return None;
+    }
+    let process = &report["process_observation"];
+    let controller = &report["intervention"]["controller"];
+    if process["state"] != "observed_match" {
+        return Some("process_identity_unverified");
+    }
+    if controller["state"] != "running" {
+        return Some("controller_not_running");
+    }
+    if controller["run_mode"] != "continuous"
+        || !matches!(controller["owner"].as_str(), Some("managed" | "foreground"))
+    {
+        return Some("controller_not_continuous");
+    }
+    if controller["evidence_fresh"] != true {
+        return Some("controller_evidence_stale");
+    }
+    if controller["ready"] != true {
+        return Some("controller_not_ready");
+    }
+    if LANES
+        .iter()
+        .any(|lane| report["work"][*lane]["required_missing_observation"].is_object())
+    {
+        return Some("required_observation_missing");
+    }
+    if LANES
+        .iter()
+        .any(|lane| report["work"][*lane]["intervention"]["resolution"] == "polling_not_guaranteed")
+    {
+        return Some("polling_not_guaranteed");
+    }
+    if LANES
+        .iter()
+        .any(|lane| report["work"][*lane]["continuation"]["state"] == "unknown")
+    {
+        return Some("lane_continuation_unknown");
+    }
+    if report["intervention"]["status"] == "undetermined" {
+        return Some("intervention_undetermined");
+    }
+    Some("unattended_unverified")
+}
+
 pub(super) fn qualify_unattended(report: &mut Value) {
     if report["intervention"]["unattended"] == true
         && (!controller_continuous(report)
@@ -532,6 +579,11 @@ pub(super) fn qualify_unattended(report: &mut Value) {
             }))
     {
         report["intervention"]["unattended"] = Value::Null;
+    }
+    if let Some(reason) = unattended_unknown_reason(report) {
+        report["intervention"]["unattended_reason"] = json!(reason);
+    } else if let Some(obj) = report["intervention"].as_object_mut() {
+        obj.remove("unattended_reason");
     }
 }
 

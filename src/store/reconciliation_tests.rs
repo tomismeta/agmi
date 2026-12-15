@@ -4376,3 +4376,138 @@ fn judge_absent_or_incomplete_inventory_never_marks_bound_404_reads_historical()
         assert_eq!(work_row["nonblocking_for_fresh_work"], true);
     }
 }
+
+#[test]
+fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real_blockers_still_close()
+ {
+    let (_dir, mut config, store, _key, at) = mine_relevance_fixture();
+    config.capabilities.judge.mode = Mode::Active;
+    config.capabilities.judge.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .judge
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    store.runtime_state(&config, false).unwrap();
+
+    // Seed op #1 (Mine, historical epoch) as a 15-day-old 404 retired bound job.
+    let mut p = store.binding_provenance_at(1, 1, at).unwrap();
+    p.bound_since = Some(at - 15 * 86_400);
+    p.first_observed_at = at - 15 * 86_400;
+    p.consecutive_404 = 2;
+    p.observer_authority_epoch = Some(1);
+    p.last_status = Some(404);
+    p.last_result_at = Some(at - 60);
+    store.save_reconciliation_provenance(1, &p).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET started_at=?1,finished_at=?1,status=404,failures=200,local_next_at=?2,last_http_success_at=NULL WHERE operation_id=1",
+            params![at - 86_400 * 10, at - 100],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 30],
+        )
+        .unwrap();
+
+    // Baseline before live write: op #1 is retired.
+    assert!(
+        store
+            .reconciliation_decay_binding_at(1, at)
+            .unwrap()
+            .unwrap()
+            .is_retired()
+    );
+
+    // Live cross-lane judge operation currently dispatching (2s old).
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,revision,generation,binding_revision,next_at,created_at,updated_at)
+             VALUES (2098,'judge','204:live-judge','dispatching','{\"solver\":{\"kind\":\"judge\",\"epoch\":204}}',?1,1,1,0,?2,?2)",
+            params![config.lane_revision(LaneId::Judge).unwrap(), at - 2],
+        )
+        .unwrap();
+
+    // 1. Under transient effect_in_flight (unbounded participation_first):
+    //    - Real dispatch admission stays fenced (`allowed=false`, `reason=effect_in_flight`).
+    //    - 14d+ 404 retirement & retained_background MUST NOT collapse to 0.
+    //    - Live reconciliation MUST NOT schedule the retired 404 job.
+    //    - Triage MUST isolate #2098 in `live_dispatching` (not `current_unbound`) and keep `retired_bound_count=1`.
+    let status = store.status_compact(&config).unwrap();
+    assert_eq!(status["participation"]["lanes"]["mine"]["allowed"], false);
+    assert_eq!(
+        status["participation"]["lanes"]["mine"]["reason"],
+        "effect_in_flight"
+    );
+    assert_eq!(status["pending_work_totals"]["historical_retired_404"], 1);
+    assert!(
+        status["pending_work_totals"]["background_retained"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "retained_background collapsed during live write: {status}"
+    );
+    assert!(
+        store
+            .reconciliation_selection(&config, LaneId::Mine, at)
+            .unwrap()
+            .is_empty(),
+        "retired 14d+ 404 job was scheduled for active polling during live write"
+    );
+    let triage = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(triage["in_flight_count"], 1);
+    assert_eq!(triage["buckets"]["live_dispatching"]["count"], 1);
+    assert_eq!(triage["buckets"]["current_unbound"]["count"], 0);
+    assert_eq!(triage["retired_bound_count"], 1);
+    assert_eq!(
+        triage["actionable_count"].as_u64().unwrap() + triage["retained_count"].as_u64().unwrap(),
+        triage["total_unresolved"].as_u64().unwrap()
+    );
+
+    // 2. Negative control: simultaneous real structural blocker (Strict mode) MUST still close capacity.
+    let mut strict_cfg = config.clone();
+    strict_cfg.capabilities.mine.participation.mode = ParticipationMode::Strict;
+    store.runtime_state(&strict_cfg, false).unwrap();
+    let strict_status = store.status_compact(&strict_cfg).unwrap();
+    assert_eq!(
+        strict_status["pending_work_totals"]["historical_retired_404"], 0,
+        "Strict blocker must not be hidden by transient effect_in_flight"
+    );
+
+    // 3. Negative control: simultaneous finite capacity limit (1) filled by active op MUST still close capacity.
+    let mut finite_cfg = config.clone();
+    finite_cfg
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = CountLimit::Bounded(1);
+    store.runtime_state(&finite_cfg, false).unwrap();
+    let finite_status = store.status_compact(&finite_cfg).unwrap();
+    assert_eq!(
+        finite_status["pending_work_totals"]["historical_retired_404"], 0,
+        "Finite capacity blocker must not be hidden by transient effect_in_flight"
+    );
+
+    // 4. Negative control: simultaneous lane pause MUST still close capacity.
+    store.runtime_state(&config, false).unwrap();
+    store
+        .db
+        .execute("UPDATE lane_control SET paused=1 WHERE lane='mine'", [])
+        .unwrap();
+    let paused_status = store.status_compact(&config).unwrap();
+    assert_eq!(
+        paused_status["pending_work_totals"]["historical_retired_404"], 0,
+        "Lane pause blocker must not be hidden by transient effect_in_flight"
+    );
+}

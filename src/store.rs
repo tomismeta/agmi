@@ -3071,7 +3071,17 @@ impl Store {
         granted: bool,
         cutoff: AdmissionCutoff,
     ) -> Option<(&'static str, Option<i64>)> {
-        if accounting.writing {
+        Self::account_blocker_with_occupancy_at(policy, accounting, granted, cutoff, false)
+    }
+
+    fn account_blocker_with_occupancy_at(
+        policy: Participation,
+        accounting: &UncertaintyAccounting,
+        granted: bool,
+        cutoff: AdmissionCutoff,
+        ignore_writer_occupancy: bool,
+    ) -> Option<(&'static str, Option<i64>)> {
+        if !ignore_writer_occupancy && accounting.writing {
             return Some(("effect_in_flight", None));
         }
         if accounting.retry_origin_floor > cutoff.at {
@@ -3160,6 +3170,28 @@ impl Store {
             self.manual_authorized_at(kind, epoch, cutoff)?
                 .unwrap_or(false),
             cutoff,
+        ))
+    }
+
+    /// Evaluate structural fresh-work capacity ignoring only temporary
+    /// single-writer `effect_in_flight` occupancy. All real blockers (finite
+    /// capacity including the live dispatching op, strict/manual modes, retry
+    /// and server floors, grace) remain enforced.
+    fn uncertainty_blocker_ignoring_occupancy_with_at(
+        &self,
+        config: &Config,
+        kind: LaneId,
+        epoch: Option<u64>,
+        accounting: &UncertaintyAccounting,
+        cutoff: AdmissionCutoff,
+    ) -> Result<Option<(&'static str, Option<i64>)>> {
+        Ok(Self::account_blocker_with_occupancy_at(
+            config.participation(kind),
+            accounting,
+            self.manual_authorized_at(kind, epoch, cutoff)?
+                .unwrap_or(false),
+            cutoff,
+            true,
         ))
     }
 

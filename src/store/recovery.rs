@@ -2237,6 +2237,7 @@ impl Store {
             }
         }
 
+        let mut live_dispatching = Bucket::with_latest_epoch(latest_epoch);
         let mut current_bound = Bucket::with_latest_epoch(latest_epoch);
         let mut current_bound_retired_404 = 0u64;
         let mut current_unbound = Bucket::with_latest_epoch(latest_epoch);
@@ -2494,6 +2495,8 @@ impl Store {
                         &mut awaiting_checkpoint
                     };
                     target.push(seed, row.created_at, false);
+                } else if row.state_raw == "dispatching" {
+                    live_dispatching.push(seed, row.created_at, false);
                 } else if row.state_raw == "superseded_model_unknown" {
                     superseded_model_unknown.push(seed, row.created_at, false);
                 } else if row.state_raw == "model_unknown" {
@@ -2615,6 +2618,14 @@ impl Store {
             }
         };
         let buckets = json!({
+            "live_dispatching": live_dispatching.to_json(
+                &self.db,
+                has_read_state,
+                has_links,
+                at,
+                false,
+                "Active submission currently in flight; controller tracks completion automatically. Never manually replay."
+            )?,
             "current_bound": current_bound_json,
             "current_unbound": current_unbound.to_json(
                 &self.db,
@@ -2669,8 +2680,9 @@ impl Store {
             )?,
         });
         let uncertainty_summary = crate::store::state::UncertaintySummary {
-            unresolved_effects: current_bound
+            unresolved_effects: live_dispatching
                 .count
+                .saturating_add(current_bound.count)
                 .saturating_add(current_unbound.count)
                 .saturating_add(historical_bound.count)
                 .saturating_add(historical_unbound_unack.count)
@@ -2690,6 +2702,7 @@ impl Store {
             .saturating_add(current_model_unknown.count)
             .saturating_add(historical_unbound_unack.count);
         let retained_count = total.saturating_sub(actionable_count);
+        let in_flight_count = live_dispatching.count;
         let active_background_bound_count = current_bound_active
             .saturating_add(historical_bound_active)
             .saturating_add(awaiting_checkpoint.count);
@@ -2713,6 +2726,7 @@ impl Store {
             "total_unresolved": total,
             "actionable_count": actionable_count,
             "retained_count": retained_count,
+            "in_flight_count": in_flight_count,
             "active_background_bound_count": active_background_bound_count,
             "retired_bound_count": retired_bound_count,
             "linked_answer_retry_enabled": linked_answer_retry_enabled,

@@ -127,12 +127,22 @@ pub(super) fn render_doctor(out: &mut String, data: &Value, ui: &Ui, verbose: bo
             } else {
                 "unknown"
             });
+    let unattended_text = match (
+        view.diag.intervention.unattended,
+        view.diag.intervention.unattended_reason.as_deref(),
+    ) {
+        (None, Some(reason)) => format!(
+            "{} {}",
+            unattended_label(None),
+            ui.dim(&format!("({reason})"))
+        ),
+        (val, _) => unattended_label(val).to_owned(),
+    };
     let _ = writeln!(
         out,
-        "{} local assessment {}; unattended={}; repair_outcome={}",
+        "{} local assessment {}; unattended={unattended_text}; repair_outcome={}",
         ui.bold("Doctor:"),
         ui.dim("(local evidence only)"),
-        unattended_label(view.diag.intervention.unattended),
         ui.status_badge(outcome)
     );
     for (section, label, disabled_label, default_note) in [
@@ -340,10 +350,27 @@ pub(super) fn render_doctor_repairs(out: &mut String, view: &DoctorView, ui: &Ui
             .unwrap_or(repairs.ineligible.len() as u64)
             .max(repairs.ineligible.len() as u64);
         if n > 0 {
-            let _ = writeln!(
-                out,
-                "  ineligible: {n} non-repair items omitted (re-run with --verbose to list all)"
-            );
+            let breakdown: Vec<String> = repairs
+                .ineligible_summary
+                .iter()
+                .filter_map(|item| {
+                    let reason = item.reason.as_deref()?;
+                    let count = item.count.filter(|&c| c > 0)?;
+                    Some(format!("{count} {reason}"))
+                })
+                .collect();
+            if breakdown.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  ineligible: {n} non-repair items omitted (re-run with --verbose to list all)"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  ineligible: {n} non-repair items omitted ({}; re-run with --verbose to list all)",
+                    breakdown.join(", ")
+                );
+            }
         }
         n
     } else {

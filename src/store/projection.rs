@@ -836,7 +836,8 @@ impl Store {
         accounting::apply_floor(&self.db, config, kind, totals)?;
         let mut cutoff = AdmissionCutoff::current();
         cutoff.at = at;
-        let blocker = self.uncertainty_blocker_with_at(config, kind, epoch, totals, cutoff)?;
+        let blocker = self
+            .uncertainty_blocker_ignoring_occupancy_with_at(config, kind, epoch, totals, cutoff)?;
         Ok(self
             .admission_intent(config, kind, blocker)?
             .blocker
@@ -1169,8 +1170,21 @@ impl Store {
         } else {
             None
         };
+        // Structural capacity for background/decay classification ignores only
+        // temporary single-writer `effect_in_flight` occupancy while keeping
+        // real dispatch admission (`lane_admission`) and all structural blockers
+        // (finite capacity, strict/manual, server floors, pauses, identity) intact.
+        let structural_admission_open = if lane_admission["allowed"] == true {
+            true
+        } else if lane_admission["reason"] == "effect_in_flight" {
+            let mut structural_totals =
+                accounting.accounting(&self.db, config, kind, None, None)?;
+            self.fresh_lane_admission_open(config, kind, epoch, at, &mut structural_totals)?
+        } else {
+            false
+        };
         let scope = RemoteWorkScope {
-            admission_open: lane_admission["allowed"] == true,
+            admission_open: structural_admission_open,
             epoch,
             independent: match kind {
                 LaneId::Judge => false,

@@ -1186,4 +1186,85 @@ mod tests {
             "{drift_out}"
         );
     }
+
+    #[test]
+    fn wave1_human_diagnostics_render_live_dispatching_http503_split_and_doctor_summaries() {
+        let ui = Ui::fixed(1_700_000_000);
+        let triage = json!({
+            "total_unresolved": 2,
+            "actionable_count": 1,
+            "retained_count": 1,
+            "in_flight_count": 1,
+            "latest_observed_epoch": 205,
+            "buckets": {
+                "live_dispatching": {
+                    "count": 1,
+                    "past_epoch_count": 1,
+                    "by_lane": {"judge": 1},
+                    "oldest_age_seconds": 2,
+                    "sample_operation_ids": [2098],
+                    "recovery_path": "Active submission currently in flight; controller tracks completion automatically. Never manually replay."
+                },
+                "current_unbound": {
+                    "count": 1,
+                    "past_epoch_count": 1,
+                    "by_lane": {"answer": 1},
+                    "oldest_age_seconds": 60,
+                    "sample_operation_ids": [2083],
+                    "sample_items": [{"operation_id": 2083, "epoch": 202, "epoch_relation": "past", "last_http_status": 503, "last_error_category": "invalid_json"}]
+                }
+            }
+        });
+        let triage_out = render_human("recovery_triage", &triage, &ui);
+        assert!(
+            triage_out.contains("in_flight=1")
+                && triage_out.contains("In-flight · dispatching (active write)")
+                && triage_out.contains("HTTP 503 · http_5xx (body: invalid_json)"),
+            "{triage_out}"
+        );
+
+        let reads = json!({
+            "sampled_at": 1_700_000_000,
+            "reads": [
+                {"owner": "answer", "purpose": "discovery", "resource": "challenge", "state": "idle", "status": 503, "failures": 2, "failure_category": "invalid_json"}
+            ]
+        });
+        let reads_out = render_human("reads", &reads, &ui);
+        assert!(
+            reads_out.contains("HTTP 503") && reads_out.contains("(http_5xx; body: invalid_json)"),
+            "{reads_out}"
+        );
+
+        let logs = json!([
+            {"at": 1_700_000_000, "event": "dispatch_outcome_unknown", "kind": "answer", "operation_id": 2083, "stage": "dispatch", "http_status": 503, "failure_class": "http_5xx", "body_failure": "invalid_json"}
+        ]);
+        let logs_out = render_human("logs", &logs, &ui);
+        assert!(
+            logs_out.contains("HTTP 503 (http_5xx; body: invalid_json)"),
+            "{logs_out}"
+        );
+
+        let doctor = json!({
+            "repair_requested": false,
+            "repair_outcome": "not_requested",
+            "intervention": {"unattended": null, "unattended_reason": "process_identity_unverified", "status": "none_required", "controller": {"ready": true}},
+            "components": {"controller": {"state": "ok"}},
+            "work": {},
+            "repairs": {
+                "counts": {"eligible": 0, "ineligible": 77, "applied": 0, "skipped": 0},
+                "ineligible_summary": [
+                    {"reason": "historical_refusal_retired", "count": 61},
+                    {"reason": "retained_refusal_not_proven", "count": 16}
+                ],
+                "failure": null
+            }
+        });
+        let doc_out = render_human("doctor", &doctor, &ui);
+        assert!(
+            doc_out.contains("unattended=unknown (process_identity_unverified)")
+                && doc_out
+                    .contains("61 historical_refusal_retired, 16 retained_refusal_not_proven"),
+            "{doc_out}"
+        );
+    }
 }

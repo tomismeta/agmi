@@ -431,11 +431,25 @@ pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
         if let Some(stage) = row.stage.as_deref() {
             details.push(format!("stage={stage}"));
         }
-        match (row.http_status, row.failure_class.as_deref()) {
-            (Some(status), Some(class)) => details.push(format!("HTTP {status} ({class})")),
-            (Some(status), None) => details.push(format!("HTTP {status}")),
-            (None, Some(class)) => details.push(format!("failure={class}")),
-            (None, None) => {}
+        match (
+            row.http_status,
+            row.failure_class.as_deref(),
+            row.body_failure.as_deref(),
+        ) {
+            (Some(status), Some(class), Some(body)) => {
+                details.push(format!("HTTP {status} ({class}; body: {body})"))
+            }
+            (Some(status), Some(class), None) => details.push(format!("HTTP {status} ({class})")),
+            (Some(status), None, Some(body)) => {
+                details.push(format!("HTTP {status} (body: {body})"))
+            }
+            (Some(status), None, None) => details.push(format!("HTTP {status}")),
+            (None, Some(class), Some(body)) => {
+                details.push(format!("failure={class} (body: {body})"))
+            }
+            (None, Some(class), None) => details.push(format!("failure={class}")),
+            (None, None, Some(body)) => details.push(format!("body_failure={body}")),
+            (None, None, None) => {}
         }
         match (row.retry_decision.as_deref(), row.retry_reason.as_deref()) {
             (Some(dec), Some(reason)) => details.push(format!("retry={dec} ({reason})")),

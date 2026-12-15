@@ -2,7 +2,7 @@ use super::{LANES, operational_summary};
 use serde_json::{Value, json};
 
 const TOP_FIELDS: &str = "healthy,checked_at,sampled_at,issues,warnings,attention_required,initialized,paused,reload_blocked,controller_stopped,hosted_identity_verified,heartbeat_age_seconds,observation_age_seconds,heartbeat_recent,observing,preparing,pending_age_seconds,epoch_observed_age_seconds,admission_blocked,unresolved_model_attempts,oldest_unresolved_operation,oldest_unresolved_since,oldest_unresolved_age_seconds,affected_capabilities,progress_age_seconds,last_safety_observation_at,process_identity,evidence,notifications,mutations,expect_participation,state_free_mib,operational_now,operator_action_required,severity,repair_requested,repair_outcome,next_before,reads_truncated";
-const FINDING: &str = "status,state,reason,reasons,observed_at,age_seconds,progress,next_action,next_at,unattended,evidence_fresh,observation_fresh,requires_fresh_eligibility,ready,owner,run_mode,mode,process_identity,last_http_status,last_http_status_observed_at,last_success_at,last_failure_at,failure_category,retry_at,server_floor_at,local_retry_at,retained_floor_at,unattributed_shared_floor_at,blocker_ids,required_release,release_scope,release_truncated,bound_missing,bound_read_status,bound_read_category,resolution,retry_floor,evidence,valid_until,count,bound_count,unbound_count,required_for_participation,completeness,locally_judgeable,observed_opportunities,eligible_candidates,assessment_reason";
+const FINDING: &str = "status,state,reason,reasons,observed_at,age_seconds,progress,next_action,next_at,unattended,unattended_reason,evidence_fresh,observation_fresh,requires_fresh_eligibility,ready,owner,run_mode,mode,process_identity,last_http_status,last_http_status_observed_at,last_success_at,last_failure_at,failure_category,retry_at,server_floor_at,local_retry_at,retained_floor_at,unattributed_shared_floor_at,blocker_ids,required_release,release_scope,release_truncated,bound_missing,bound_read_status,bound_read_category,resolution,retry_floor,evidence,valid_until,count,bound_count,unbound_count,required_for_participation,completeness,locally_judgeable,observed_opportunities,eligible_candidates,assessment_reason";
 const ADMISSION: &str = "state,allowed,reason,scope,own_count,own_limit,own_remaining,account_unresolved,required_release,blocker_ids,blocker_ids_truncated,not_before,restriction_basis,request_restriction_at,retained_uncertainty_nonblocking,linked_answer_retry_enabled,linked_answer_retry_mode,historical_eligible_count,capacity_exempt_count,unresolved_count";
 const OBSERVATION_FIELDS: &str = "status,owner,purpose,operation_id,binding_revision,not_before,floor_kind,http_status,scope,historical_cadence_qualified,cadence_seconds,binding_age_seconds,consecutive_404";
 const UNCERTAINTY_SUMMARY_FIELDS: &str =
@@ -747,6 +747,15 @@ pub fn compact_diagnostics(data: &mut Value) {
             "eligible,ineligible,applied,skipped",
             &mut truncated,
         );
+        if let Some(summary) = source["repairs"]["ineligible_summary"].as_array() {
+            out["repairs"]["ineligible_summary"] = Value::Array(
+                summary
+                    .iter()
+                    .take(8)
+                    .map(|r| fields(r, "reason,count", &mut truncated))
+                    .collect(),
+            );
+        }
         for name in REPAIR_BUCKETS {
             if let Some(rows) = source["repairs"][name].as_array() {
                 if rows.len() > 4 {
@@ -1034,6 +1043,9 @@ pub fn compact_diagnostics(data: &mut Value) {
                 }
             }
             out["repairs"]["details_truncated"] = json!(true);
+            if let Some(obj) = out["repairs"].as_object_mut() {
+                obj.remove("ineligible_summary");
+            }
         }
         for lane in LANES {
             if let Some(wl) = out["work"][lane].as_object_mut() {

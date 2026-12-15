@@ -669,6 +669,27 @@ fn finish_repairs(
             *row = repair_row(row);
         }
     }
+    // Aggregate sanitized ineligible reasons across the full preview BEFORE
+    // compact projection truncates `repairs.ineligible` to 4 rows.
+    let mut by_reason: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for row in rows(&preview, "ineligible") {
+        let reason = row["reason"]
+            .as_str()
+            .and_then(known_repair_reason)
+            .unwrap_or("unavailable");
+        *by_reason.entry(reason.to_owned()).or_insert(0) += 1;
+    }
+    if !by_reason.is_empty() {
+        let mut grouped: Vec<(String, u64)> = by_reason.into_iter().collect();
+        grouped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        preview["ineligible_summary"] = Value::Array(
+            grouped
+                .into_iter()
+                .take(8)
+                .map(|(reason, count)| json!({"reason": reason, "count": count}))
+                .collect(),
+        );
+    }
     preview
 }
 
@@ -1882,5 +1903,63 @@ mod tests {
         );
         assert!(json_serialized_len(&no_trim) <= strict_limit);
         assert_eq!(no_trim["presentation"]["truncated"], true);
+    }
+
+    #[test]
+    fn doctor_aggregates_ineligible_summary_before_compaction_and_explains_null_unattended() {
+        let mut preview = json!({
+            "eligible": [],
+            "ineligible": [
+                {"operation_id": 1, "kind": "answer", "classification": "legacy_429_policy_refusal", "eligible": false, "applied": false, "reason": "historical_refusal_retired"},
+                {"operation_id": 2, "kind": "answer", "classification": "legacy_429_policy_refusal", "eligible": false, "applied": false, "reason": "historical_refusal_retired"},
+                {"operation_id": 3, "kind": "answer", "classification": "legacy_429_policy_refusal", "eligible": false, "applied": false, "reason": "historical_refusal_retired"},
+                {"operation_id": 4, "kind": "answer", "classification": "legacy_429_policy_refusal", "eligible": false, "applied": false, "reason": "historical_refusal_retired"},
+                {"operation_id": 5, "kind": "answer", "classification": "legacy_429_policy_refusal", "eligible": false, "applied": false, "reason": "historical_refusal_retired"},
+                {"operation_id": 6, "kind": "judge", "classification": "submit_429_pre_enqueue", "eligible": false, "applied": false, "reason": "retained_refusal_not_proven"},
+                {"operation_id": 7, "kind": "judge", "classification": "submit_429_pre_enqueue", "eligible": false, "applied": false, "reason": "retained_refusal_not_proven"}
+            ],
+            "applied": [],
+            "skipped": [],
+            "failure": null,
+            "restoration": {"manager_action": "none", "runtime": "unchanged", "verified": null}
+        });
+        let finished = finish_repairs(preview.take(), false, |_| unreachable!());
+        assert_eq!(
+            finished["ineligible_summary"],
+            json!([
+                {"reason": "historical_refusal_retired", "count": 5},
+                {"reason": "retained_refusal_not_proven", "count": 2}
+            ])
+        );
+        let mut report = json!({
+            "healthy": true,
+            "repair_requested": false,
+            "repair_outcome": "not_requested",
+            "repairs": finished,
+            "intervention": {
+                "status": "none_required",
+                "unattended": null,
+                "unattended_reason": "process_identity_unverified",
+                "controller": {"ready": true, "status": "none_required", "reason": "controller_recent"}
+            }
+        });
+        compact_report(&mut report);
+        assert_eq!(
+            report["repairs"]["ineligible"].as_array().unwrap().len(),
+            4,
+            "compact projection still truncates row list to 4"
+        );
+        assert_eq!(
+            report["repairs"]["ineligible_summary"],
+            json!([
+                {"reason": "historical_refusal_retired", "count": 5},
+                {"reason": "retained_refusal_not_proven", "count": 2}
+            ]),
+            "grouped ineligible_summary must survive compaction with full pre-compaction counts"
+        );
+        assert_eq!(
+            report["intervention"]["unattended_reason"],
+            "process_identity_unverified"
+        );
     }
 }

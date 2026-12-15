@@ -12,6 +12,21 @@ fn format_confirming_404_label(streak: u8, required: u8) -> String {
     }
 }
 
+fn format_http_category(status: Option<u64>, category: &str) -> String {
+    if category == "invalid_json"
+        && let Some(code) = status.filter(|&c| c >= 300)
+    {
+        let status_cls = match code {
+            429 => "http_429",
+            500..=599 => "http_5xx",
+            400..=499 => "http_4xx",
+            _ => "redirect_refused",
+        };
+        return format!("{status_cls}; body: invalid_json");
+    }
+    category.to_owned()
+}
+
 fn read_floor_source_label(source: &str) -> Option<&'static str> {
     Some(match source {
         "operation_cadence" => "operation cadence",
@@ -56,7 +71,8 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
             latest.push(format!("HTTP {status}"));
         }
         if let Some(cat) = row.failure_category.as_deref() {
-            latest.push(ui.err(cat));
+            let display_cat = format_http_category(row.status, cat);
+            latest.push(ui.err(&display_cat));
         }
         if !latest.is_empty() {
             let _ = write!(out, " · latest failure: {}", latest.join(" "));
@@ -72,7 +88,8 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
             let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
         }
         if let Some(cat) = row.failure_category.as_deref() {
-            let _ = write!(out, " ({})", ui.err(cat));
+            let display_cat = format_http_category(row.status, cat);
+            let _ = write!(out, " ({})", ui.err(&display_cat));
         }
     }
     let cadence = row.cadence_reason.as_deref();

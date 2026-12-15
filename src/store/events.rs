@@ -278,6 +278,9 @@ impl Store {
                 if let Some(failure_class) = diag.failure_class {
                     obj["failure_class"] = json!(failure_class);
                 }
+                if let Some(body_failure) = diag.body_failure {
+                    obj["body_failure"] = json!(body_failure);
+                }
                 if let Some(http_status) = diag.http_status {
                     obj["http_status"] = json!(http_status);
                 }
@@ -345,6 +348,7 @@ struct EventContext<'a> {
 struct EventDiagnostic {
     stage: Option<&'static str>,
     failure_class: Option<&'static str>,
+    body_failure: Option<&'static str>,
     http_status: Option<u16>,
     retry_decision: Option<&'static str>,
     retry_reason: Option<&'static str>,
@@ -455,7 +459,6 @@ fn classify_evidence_failure(evidence: &ParsedEvidence) -> Option<&'static str> 
         Some("connect") => return Some("transport_connect"),
         Some("body_interrupted") => return Some("transport_interrupted"),
         Some("request") => return Some("transport_error"),
-        Some("invalid_json") => return Some("invalid_json"),
         Some("response_too_large") => return Some("response_too_large"),
         Some("credential_echo_redacted") => return Some("credential_redacted"),
         Some(crate::protocol::BOUND_JOB_EXPIRY_CONFLICT) => return Some("conflict"),
@@ -477,6 +480,9 @@ fn classify_evidence_failure(evidence: &ParsedEvidence) -> Option<&'static str> 
         Some(400..=499) => return Some("http_4xx"),
         Some(300..=399) => return Some("redirect_refused"),
         _ => {}
+    }
+    if evidence.error_category.as_deref() == Some("invalid_json") {
+        return Some("invalid_json");
     }
     match evidence.error_category.as_deref() {
         Some(
@@ -698,9 +704,16 @@ fn project_event_diagnostic(ctx: &EventContext<'_>) -> EventDiagnostic {
         ),
         _ => (None, None, None),
     };
+    let body_failure = matched
+        .filter(|ev| {
+            ev.error_category.as_deref() == Some("invalid_json")
+                && failure_class != Some("invalid_json")
+        })
+        .map(|_| "invalid_json");
     EventDiagnostic {
         stage,
         failure_class,
+        body_failure,
         http_status,
         retry_decision,
         retry_reason,
@@ -795,11 +808,57 @@ mod tests {
 
         let dispatch_unknown = find("dispatch_outcome_unknown", 1);
         assert_eq!(dispatch_unknown["stage"], "dispatch");
-        assert_eq!(dispatch_unknown["failure_class"], "invalid_json");
+        assert_eq!(dispatch_unknown["failure_class"], "http_5xx");
+        assert_eq!(dispatch_unknown["body_failure"], "invalid_json");
         assert_eq!(dispatch_unknown["http_status"], 503);
         assert_eq!(dispatch_unknown["retry_decision"], "fenced_unknown");
         assert_eq!(dispatch_unknown["retry_reason"], "duplicate_risk_fenced");
         assert!(dispatch_unknown.get("retry_of").is_none());
+
+        // HTTP 200 with invalid_json stays primary failure_class="invalid_json" without duplicate body_failure.
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,kind,work_key,state,request,job_id,generation,revision,created_at,updated_at)
+                 VALUES (3,'answer','9:fp','unknown','{}',NULL,0,'rev',130,130)",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO operation_evidence(operation_id,evidence,observed_at)
+                 VALUES (3,?1,130)",
+                params![
+                    json!({
+                        "stage": "submit",
+                        "route": "answer",
+                        "status": 200,
+                        "reason": "response_shape_unknown",
+                        "shape": "unavailable",
+                        "error_category": "invalid_json"
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO events(at,code,kind,operation_id) VALUES (130,'dispatch_outcome_unknown','answer',3)",
+                [],
+            )
+            .unwrap();
+        let rows_with_200 = store.events(20).unwrap();
+        let ok_bad_json = rows_with_200
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation_id"] == 3 && r["event"] == "dispatch_outcome_unknown")
+            .expect("200 invalid_json event");
+        assert_eq!(ok_bad_json["failure_class"], "invalid_json");
+        assert!(ok_bad_json.get("body_failure").is_none());
+        assert_eq!(ok_bad_json["http_status"], 200);
 
         let retry_prepared = find("prepared", 2);
         assert_eq!(retry_prepared["retry_of"], 1);

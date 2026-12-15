@@ -1384,29 +1384,41 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
             && intervention["next_observation"]["status"] == "in_flight";
         let is_judge_pending = lane == "judge" && in_flight_judge_assessment;
         let dispatching_in_flight_bounded = report["pending_work"].as_array().is_some_and(|rows| {
-            let target_id = report["work"][lane]["operation_id"].as_i64();
-            let mut matched = false;
+            let target_id = (report["work"][lane]["state"].as_str() == Some("dispatching"))
+                .then(|| report["work"][lane]["operation_id"].as_i64())
+                .flatten();
+            let mut matched = 0u64;
+            let mut target_matched = target_id.is_none();
             for row in rows {
-                if row["kind"].as_str() != Some(lane)
-                    || row["state"].as_str() != Some("dispatching")
-                {
+                if row["state"].as_str() != Some("dispatching") {
                     continue;
                 }
+                let Some(owner_lane) = row["kind"].as_str() else {
+                    return false;
+                };
                 if let Some(tid) = target_id
-                    && row["operation_id"].as_i64() != Some(tid)
+                    && owner_lane == lane
+                    && row["operation_id"].as_i64() == Some(tid)
                 {
-                    continue;
+                    target_matched = true;
                 }
-                matched = true;
+                let owner_write_timeout =
+                    report["thresholds"]["lanes"][owner_lane]["write_http_seconds"]
+                        .as_u64()
+                        .filter(|&s| s > 0)
+                        .unwrap_or(lane_write_timeout);
                 let within_budget = row["http_deadline"].as_i64().map_or_else(
-                    || age(&row["updated_at"], at).is_some_and(|s| s <= lane_write_timeout),
+                    || age(&row["updated_at"], at).is_some_and(|s| s <= owner_write_timeout),
                     |deadline| at <= deadline,
                 );
                 if !within_budget {
                     return false;
                 }
+                matched = matched.saturating_add(1);
             }
-            matched
+            let expected = report["pending_work_totals"]["by_status"]["dispatching"].as_u64();
+            let all_observed = expected.is_none_or(|exp| matched >= exp);
+            matched > 0 && target_matched && all_observed
         });
         let is_active_effect_wait = component["mode"] == "active"
             && lane_blocked

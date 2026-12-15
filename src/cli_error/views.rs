@@ -187,6 +187,7 @@ pub(super) struct InterventionView {
     pub(super) status: Option<String>,
     pub(super) reason: Option<String>,
     pub(super) unattended: Option<bool>,
+    pub(super) unattended_reason: Option<String>,
     pub(super) evidence_fresh: Option<bool>,
     pub(super) observation_fresh: Option<bool>,
     pub(super) next_action: Option<String>,
@@ -713,12 +714,21 @@ pub(super) struct RepairRowView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct IneligibleSummaryRowView {
+    pub(super) reason: Option<String>,
+    pub(super) count: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct RepairsView {
     #[serde(deserialize_with = "de_default")]
     pub(super) counts: RepairCountsView,
     pub(super) failure: Option<Value>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) restoration: Option<RepairRestorationView>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) ineligible_summary: Vec<IneligibleSummaryRowView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) applied: Vec<RepairRowView>,
     #[serde(deserialize_with = "de_vec")]
@@ -977,6 +987,7 @@ pub(super) struct LogRowView {
     pub(super) payload_reused: Option<bool>,
     pub(super) stage: Option<String>,
     pub(super) failure_class: Option<String>,
+    pub(super) body_failure: Option<String>,
     pub(super) http_status: Option<u16>,
     pub(super) retry_decision: Option<String>,
     pub(super) retry_reason: Option<String>,
@@ -1149,6 +1160,7 @@ pub(super) struct RecoveryTriageView {
     pub(super) total_unresolved: Option<u64>,
     pub(super) actionable_count: Option<u64>,
     pub(super) retained_count: Option<u64>,
+    pub(super) in_flight_count: Option<u64>,
     pub(super) active_background_bound_count: Option<u64>,
     pub(super) retired_bound_count: Option<u64>,
     pub(super) linked_answer_retry_enabled: Option<bool>,

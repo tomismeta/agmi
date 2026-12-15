@@ -1111,3 +1111,101 @@ fn managed_health_wait_rejects_unattributed_or_rollover_controller_on_every_wait
     assert_eq!(reads[4]["dependency"], "background_remote_work");
     assert_eq!(reads[5]["dependency"], "current_or_unclassified");
 }
+
+#[test]
+fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when_overdue() {
+    use crate::config::{Config, Mode};
+    use crate::store::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    cfg.network.chain = format!(
+        "test-cross-lane-eff-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    cfg.network.address = format!("poa1{}", "8".repeat(32));
+    cfg.network.base_url = "https://api.example.invalid".to_owned();
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.mine.mode = Mode::Active;
+    let store = Store::open(&cfg).unwrap();
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("UPDATE control SET paused=0 WHERE singleton=1", [])
+            .unwrap();
+    }
+    store.set_authority_epoch(1).unwrap();
+    store.runtime_state(&cfg, false).unwrap();
+    let at = crate::store::now();
+    {
+        let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO hosted_identity_evidence(singleton,status,observed_at,last_verified_at,rejection,legacy_failure)
+             VALUES (1,'verified',?1,?1,NULL,0)",
+            [at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status)
+             VALUES ('account','identity','hosted_me',0,0,?1,?1,?1,?1,200),
+                    ('answer','discovery','challenge',0,0,?1,?1,?1,?1,200),
+                    ('judge','discovery','assignments',0,0,?1,?1,?1,?1,200),
+                    ('mine','discovery','challenge',0,0,?1,?1,?1,?1,200)",
+            [at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('answer',1,0,1,?1,?1,205,?1,1,'fp205','{}'),
+                    ('mine',1,0,1,?1,?1,205,?1,1,'fp205','{}')",
+            [at - 5],
+        )
+        .unwrap();
+        // Judge owns the single account-wide dispatching write (2s old), while Answer & Mine are blocked cross-lane.
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,generation,revision,created_at,updated_at)
+             VALUES (2098,'judge','204:j-live','dispatching','{\"solver\":{\"kind\":\"judge\",\"epoch\":204}}',0,'rev',?1,?2)",
+            rusqlite::params![at - 10, at - 2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,http_deadline,blocked_since,observed_at)
+             VALUES (2098,?1,?2,?2)",
+            rusqlite::params![at + 85, at - 2],
+        )
+        .unwrap();
+    }
+    let status = store.status(&cfg).unwrap();
+    let eval_at = crate::store::now().max(at);
+    let health_ok = evaluate_managed(&cfg, Options::default(), &status, eval_at);
+    assert_eq!(
+        classify_managed_wait(&health_ok),
+        WaitClass::ActiveInFlight,
+        "cross-lane account-wide judge dispatch within deadline must classify ActiveInFlight: {health_ok}"
+    );
+    // Negative control 1: overdue judge dispatch must fail closed for all lanes.
+    let mut overdue = status.clone();
+    overdue["pending_work"][0]["http_deadline"] = json!(eval_at - 1);
+    let health_overdue = evaluate(&cfg, Options::default(), &overdue, eval_at);
+    assert_eq!(
+        classify_managed_wait(&health_overdue),
+        WaitClass::None,
+        "overdue cross-lane dispatch must fail closed: {health_overdue}"
+    );
+    // Negative control 2: truncated unobserved dispatching row must fail closed.
+    let mut truncated = status.clone();
+    truncated["pending_work_totals"]["by_status"]["dispatching"] = json!(2);
+    let health_trunc = evaluate_managed(&cfg, Options::default(), &truncated, eval_at);
+    assert_eq!(
+        classify_managed_wait(&health_trunc),
+        WaitClass::None,
+        "unobserved truncated dispatching row must fail closed: {health_trunc}"
+    );
+}
