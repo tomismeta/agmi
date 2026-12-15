@@ -181,7 +181,7 @@ impl HostContext {
             };
             let mut coordinator_exclusion = if !self.ready_current(ready)? {
                 Some("ready_not_current")
-            } else if permit_admit_before.is_none() || !self.admission_allowed(&ready.op)? {
+            } else if permit_admit_before.is_none() {
                 Some("coordinator_admission_closed")
             } else if self
                 .store
@@ -189,6 +189,8 @@ impl HostContext {
                 > now()
             {
                 Some("request_restricted")
+            } else if !self.admission_allowed(&ready.op)? {
+                Some("coordinator_admission_closed")
             } else {
                 None
             };

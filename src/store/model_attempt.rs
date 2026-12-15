@@ -518,6 +518,17 @@ impl Store {
         completion: &NativeAttemptCompletion,
         event: &str,
     ) -> Result<()> {
+        self.finish_model_attempt_with_detail(binding, op, completion, event, None)
+    }
+
+    pub(crate) fn finish_model_attempt_with_detail(
+        &mut self,
+        binding: &OperationBinding,
+        op: &Operation,
+        completion: &NativeAttemptCompletion,
+        event: &str,
+        supersession_reason: Option<&str>,
+    ) -> Result<()> {
         self.continuity()?;
         validate_completion(completion)?;
         ensure!(
@@ -627,6 +638,7 @@ impl Store {
         replace_attempt_in(&tx, op.id, &previous, &record)?;
         // No current-control admission check: safely sourced results survive fences.
         let revision = Self::save_transition_in(&tx, op, event, &op.state, None)?;
+        persist_supersession_reason_in(&tx, op.id, supersession_reason)?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
         Self::transition_committed(op, &op.state, revision);

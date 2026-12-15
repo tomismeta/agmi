@@ -694,6 +694,7 @@ impl Store {
         op: &Operation,
         event: &str,
         effect: bool,
+        supersession_reason: Option<&str>,
     ) -> Result<()> {
         self.continuity()?;
         ensure!(
@@ -755,19 +756,21 @@ impl Store {
             );
         }
         let revision = Self::save_transition_in(&tx, op, event, &op.state, None)?;
+        persist_supersession_reason_in(&tx, op.id, supersession_reason)?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
         tx.commit()?;
         Self::transition_committed(op, &op.state, revision);
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_preparation(
         &mut self,
         binding: &OperationBinding,
         op: &Operation,
         event: &str,
     ) -> Result<()> {
-        self.finish_bound_transition(binding, op, event, false)
+        self.finish_bound_transition(binding, op, event, false, None)
     }
 
     pub(crate) fn complete_effect(
@@ -785,7 +788,7 @@ impl Store {
         );
         // The account guard remains owned through this response bookkeeping.
         lane.validate_account(account)?;
-        self.finish_bound_transition(binding, op, event, true)
+        self.finish_bound_transition(binding, op, event, true, None)
     }
 
     pub(crate) fn complete_reconciliation(
@@ -794,7 +797,7 @@ impl Store {
         op: &Operation,
         event: &str,
     ) -> Result<()> {
-        self.finish_bound_transition(binding, op, event, true)
+        self.finish_bound_transition(binding, op, event, true, None)
     }
 
     pub(crate) fn retire_unsent(&mut self, binding: &OperationBinding, reason: &str) -> Result<()> {
@@ -827,19 +830,8 @@ impl Store {
                 "finalize model execution evidence before retirement"
             );
         }
-        let safe_detail = detail.and_then(safe_supersession_reason);
         op.state = "discarded".into();
-        self.complete_preparation(binding, &op, reason)?;
-        if let Some(sub_reason) = safe_detail {
-            self.db.execute(
-                "INSERT INTO operation_evidence(operation_id,policy) VALUES (?1,json_object('supersession_reason',?2))
-                 ON CONFLICT(operation_id) DO UPDATE SET policy=json_set(
-                    CASE WHEN json_valid(operation_evidence.policy) THEN operation_evidence.policy ELSE '{}' END,
-                    '$.supersession_reason',?2)",
-                params![op.id, sub_reason],
-            )?;
-        }
-        Ok(())
+        self.finish_bound_transition(binding, &op, reason, false, detail)
     }
 
     #[cfg(test)]

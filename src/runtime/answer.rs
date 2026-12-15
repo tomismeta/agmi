@@ -66,6 +66,16 @@ impl AnswerLane {
         self.read.as_ref().map(|r| r.flight.sequence)
     }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn model(&self) -> &AnswerModelSlot {
+        &self.model
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn model_mut(&mut self) -> &mut AnswerModelSlot {
+        &mut self.model
+    }
+
     pub(super) fn finalize_stalled_once(
         &mut self,
         services: &mut AnswerServices<'_>,
@@ -214,6 +224,7 @@ impl AnswerLane {
             return Ok(());
         }
         let key = pending.key.clone();
+        let pending_epoch = pending.task.request().epoch;
         let current = services.observation_current(&observation)?;
         let decision = match_pending(
             challenge,
@@ -228,7 +239,18 @@ impl AnswerLane {
                 services.launch_pending(&mut self.model, matched)
             }
             PendingInputDecision::Retire(reason) => {
-                services.retire_pending(&mut self.model, &key, reason.code())
+                let detail = if reason == PendingRetirementReason::InputChanged {
+                    if pending_epoch != challenge.epoch {
+                        Some("epoch_changed")
+                    } else if challenge.answered {
+                        Some("already_answered")
+                    } else {
+                        Some("challenge_changed")
+                    }
+                } else {
+                    None
+                };
+                services.retire_pending(&mut self.model, &key, reason.code(), detail)
             }
             PendingInputDecision::Wait(_reason) => Ok(()),
         }
@@ -263,7 +285,7 @@ impl AnswerLane {
         if self.model.pending_work().is_some() {
             if services.config().mode == Mode::Off {
                 let key = self.model.pending_work().expect("pending answer").key;
-                services.retire_pending(&mut self.model, &key, "model_lane_off")?;
+                services.retire_pending(&mut self.model, &key, "model_lane_off", None)?;
             } else if services.active()? {
                 if let Some(observed) = self.observed.as_ref() {
                     if services.observation_current(&observed.observation)? {
@@ -321,6 +343,8 @@ impl AnswerLane {
                 } else {
                     services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
                 }
+            } else if self.read.is_none() && services.discovery_backed_off()? {
+                services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
             } else {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
             }
@@ -335,9 +359,6 @@ impl AnswerLane {
                 target: None,
             });
         }
-        // Plan foreground discovery & prepared preflight BEFORE background
-        // reconciliation so live work launches ahead of historical polling.
-        services.poll_reconciliation()?;
         if self.model.occupied()
             || self.answerloop.occupied()
             || services.effect_busy()

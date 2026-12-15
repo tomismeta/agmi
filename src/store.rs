@@ -297,6 +297,23 @@ pub(crate) fn safe_supersession_reason(reason: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn persist_supersession_reason_in(
+    tx: &rusqlite::Transaction<'_>,
+    op_id: i64,
+    detail: Option<&str>,
+) -> Result<()> {
+    if let Some(sub_reason) = detail.and_then(safe_supersession_reason) {
+        tx.execute(
+            "INSERT INTO operation_evidence(operation_id,policy) VALUES (?1,json_object('supersession_reason',?2))
+             ON CONFLICT(operation_id) DO UPDATE SET policy=json_set(
+                CASE WHEN json_valid(operation_evidence.policy) THEN operation_evidence.policy ELSE '{}' END,
+                '$.supersession_reason',?2)",
+            params![op_id, sub_reason],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn safe_read_category(category: &str) -> &'static str {
     match category {
         "timeout" => "timeout",

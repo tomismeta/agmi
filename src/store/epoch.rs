@@ -261,8 +261,23 @@ impl Store {
         Ok(latest.and_then(|v| u64::try_from(v).ok()))
     }
 
+    #[cfg(test)]
     pub(crate) fn epoch_page(
         &self,
+        work: u64,
+        exact_work: bool,
+        matches: &[String],
+        before: Option<i64>,
+        limit: usize,
+        private: bool,
+    ) -> Result<Value> {
+        self.epoch_page_with_config(None, work, exact_work, matches, before, limit, private)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn epoch_page_with_config(
+        &self,
+        config: Option<&Config>,
         work: u64,
         exact_work: bool,
         matches: &[String],
@@ -278,6 +293,23 @@ impl Store {
         let has_restrictions = self.has_table("request_restrictions")?;
         let id_keys = inspection::diagnostic_identity_keys(self);
         let snapshot_at = now();
+        let snapshot = inspection::SnapshotFacts::load(&self.db, snapshot_at).ok();
+        let lane_contexts = match (config, snapshot.as_ref()) {
+            (Some(cfg), Some(_)) => {
+                let accounting = accounting::AccountingReadSnapshot::load(&self.db, cfg)?;
+                Some([
+                    self.remote_work_context(cfg, LaneId::Answer, snapshot_at, &accounting)?,
+                    self.remote_work_context(cfg, LaneId::Judge, snapshot_at, &accounting)?,
+                    self.remote_work_context(cfg, LaneId::Mine, snapshot_at, &accounting)?,
+                ])
+            }
+            _ => None,
+        };
+        let dispatched_expr = if has_events {
+            "(o.job_id IS NOT NULL OR o.txid IS NOT NULL OR EXISTS(SELECT 1 FROM events de WHERE de.operation_id=o.id AND de.code='dispatch_intent'))"
+        } else {
+            "(o.job_id IS NOT NULL OR o.txid IS NOT NULL)"
+        };
         let mut statement = self.db.prepare(&format!(
             "SELECT o.id,o.kind,o.state,o.txid,o.job_id,
             {strict_epoch},json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind'),
@@ -292,7 +324,9 @@ impl Store {
                 'history',json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.history')
             ) ELSE NULL END,
             e.model_attempt,o.updated_at,o.next_at,
-            json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.supersession_reason')
+            json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{{}}' END,'$.supersession_reason'),
+            {dispatched_expr},
+            json_extract(CASE WHEN json_valid(e.model_attempt) THEN e.model_attempt ELSE '{{}}' END,'$.completion.execution')
             FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             WHERE (?1 IS NULL OR o.id<?1) AND (({strict_epoch}=?2 AND json_extract(CASE WHEN json_valid(o.request) THEN o.request ELSE '{{}}' END,'$.solver.kind')=o.kind)
               OR (?3=0 AND (lower(o.txid) IN (SELECT value FROM json_each(?4))
@@ -329,13 +363,22 @@ impl Store {
             let updated_at: i64 = row.get(12)?;
             let next_at: i64 = row.get(13)?;
             let raw_supersession_reason: Option<String> = row.get(14)?;
-            let supersession_reason = matches!(state.as_str(), "discarded" | "stale")
-                .then(|| {
-                    raw_supersession_reason
-                        .as_deref()
-                        .and_then(safe_supersession_reason)
-                })
-                .flatten();
+            let was_dispatched: bool = row.get::<_, Option<bool>>(15)?.unwrap_or(false);
+            let raw_model_execution: Option<String> = row.get(16)?;
+            let model_execution = match raw_model_execution.as_deref() {
+                Some("completed") => Some("completed"),
+                Some("not_started") => Some("not_started"),
+                Some("unknown") => Some("unknown"),
+                _ => None,
+            };
+            let supersession_reason = (!was_dispatched
+                && matches!(state.as_str(), "discarded" | "stale"))
+            .then(|| {
+                raw_supersession_reason
+                    .as_deref()
+                    .and_then(safe_supersession_reason)
+            })
+            .flatten();
             let mining = evidence
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(|e| {
@@ -353,7 +396,9 @@ impl Store {
                 "mining":{"status":if mining.is_some(){"recorded"}else{"not_recorded"},"attested":mining},
                 "settlement":{"status":"unknown"},"jury":null,
                 "_tx":tx.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok()),
-                "_candidate":candidate.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok())});
+                "_candidate":candidate.as_deref().and_then(|s|crate::protocol::canonical_txid(s).ok()),
+                "_dispatched":was_dispatched,
+                "_model_execution":model_execution});
             if let Some(sub_reason) = supersession_reason {
                 value["supersession_reason"] = json!(sub_reason);
             }
@@ -439,6 +484,14 @@ impl Store {
                     has_timing,
                     has_restrictions,
                     identity: id_keys.as_ref(),
+                    bound: snapshot
+                        .as_ref()
+                        .map(|snap| inspection::BoundRestrictionContext {
+                            store: self,
+                            snapshot: snap,
+                            config,
+                            lane_contexts: lane_contexts.as_ref(),
+                        }),
                     operation_id: id,
                     kind: &kind,
                     state: &state,

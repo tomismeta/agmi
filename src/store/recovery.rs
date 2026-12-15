@@ -421,7 +421,12 @@ pub(crate) struct SimulationSelectionOverrides<'a> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn inspect(&self, id: i64) -> Result<Value> {
+        self.inspect_with_config(None, id)
+    }
+
+    pub(crate) fn inspect_with_config(&self, config: Option<&Config>, id: i64) -> Result<Value> {
         let op = self.operation(id)?.context("operation not found")?;
         let policy = self.db.query_row("SELECT policy,evidence,dispatch_sequence,blocked_since,resolution FROM operation_evidence WHERE operation_id=?1",
             [id], |r| Ok(json!({"captured_policy":r.get::<_,Option<String>>(0)?,
@@ -555,19 +560,40 @@ impl Store {
             &self.db, has_timing, has_events, id, &op.state, window.1,
         )?;
         let id_keys = inspection::diagnostic_identity_keys(self);
+        let inspect_at = now();
+        let snapshot = inspection::SnapshotFacts::load(&self.db, inspect_at).ok();
+        let lane_contexts = match (config, snapshot.as_ref()) {
+            (Some(cfg), Some(_)) => {
+                let accounting = accounting::AccountingReadSnapshot::load(&self.db, cfg)?;
+                Some([
+                    self.remote_work_context(cfg, LaneId::Answer, inspect_at, &accounting)?,
+                    self.remote_work_context(cfg, LaneId::Judge, inspect_at, &accounting)?,
+                    self.remote_work_context(cfg, LaneId::Mine, inspect_at, &accounting)?,
+                ])
+            }
+            _ => None,
+        };
         let active_restriction = inspection::load_active_operation_restriction(
             &self.db,
             inspection::ActiveRestrictionQuery {
                 has_timing,
                 has_restrictions,
                 identity: id_keys.as_ref(),
+                bound: snapshot
+                    .as_ref()
+                    .map(|snap| inspection::BoundRestrictionContext {
+                        store: self,
+                        snapshot: snap,
+                        config,
+                        lane_contexts: lane_contexts.as_ref(),
+                    }),
                 operation_id: id,
                 kind: op.kind.as_str(),
                 state: &op.state,
                 next_at: op.next_at,
                 job_id: op.job_id.as_deref(),
                 txid: op.txid.as_deref(),
-                at: now(),
+                at: inspect_at,
             },
         )?;
         let mut out = json!({"private":true,"operation_id":id,"kind":op.kind,"state":op.state,

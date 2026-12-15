@@ -56,6 +56,7 @@ struct Observation {
     admit_before: Instant,
     admit_before_unix: i64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingRetirementReason {
     ConfigChanged,
     InputChanged,

@@ -409,7 +409,7 @@ mod summary_tests {
         db.execute(
             "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,local_next_at,server_not_before,retained_conservative_floor)
              VALUES ('answer','discovery','challenge',NULL,0,0,2,0,?1,0,0),
-                    ('answer','job','job-106',106,0,0,3,0,?2,0,0)",
+                    ('answer','job','106:0',106,0,0,3,0,?2,0,0)",
             rusqlite::params![at + 90, at + 180],
         )
         .unwrap();
@@ -452,5 +452,308 @@ mod summary_tests {
         assert_eq!(du["coverage"], "partial");
         assert_eq!(du["by_supersession_reason"]["epoch_changed"], 1);
         assert_eq!(du["by_supersession_reason"]["already_answered"], 1);
+    }
+
+    #[test]
+    fn wave2_r1_w2_04_05_08_discarded_usage_attribution_executed_calls_and_non_executions() {
+        let (_dir, config) = super::fixture();
+        let store = Store::open(&config).unwrap();
+        drop(store);
+        let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        let at = crate::store::now();
+        let ans_req = json!({"solver":{"epoch":8,"kind":"answer","words":["amber","harbor","compass"],"history":[]}}).to_string();
+        let completed_usage_attempt = json!({
+            "completion": {
+                "execution": "completed",
+                "reported": {
+                    "usage": {
+                        "input_tokens": 300,
+                        "output_tokens": 90
+                    }
+                }
+            }
+        })
+        .to_string();
+        let not_started_attempt = json!({
+            "completion": {
+                "execution": "not_started"
+            }
+        })
+        .to_string();
+        // Op 201: dispatched stale_seed answer (has job_id + usage) -> MUST NOT count as unsent waste.
+        // Op 202: unsent local invalid answer (state='rejected', job_id=NULL, completed + usage) -> MUST count (1/1).
+        // Op 203: unsent retry_model AnswerLoop with 2 executed slots and NO usage -> MUST count (0/2 -> total 1/3, partial).
+        // Op 204: pending retired answer with execution='not_started' & supersession='epoch_changed' -> excluded from discarded_usage, keeps row reason.
+        // Op 205: zero-slot discarded AnswerLoop (slots_executed=0) -> excluded from discarded_usage.
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,generation,revision,next_at,created_at,updated_at)
+             VALUES (201,'answer','8:fp1','stale',?1,'job-stale-seed',0,'test',0,?2,?2),
+                    (202,'answer','8:fp2','rejected',?1,NULL,0,'test',0,?2,?2),
+                    (203,'answer','8:fp3','retry_model',?1,NULL,0,'test',0,?2,?2),
+                    (204,'answer','8:fp4','discarded',?1,NULL,0,'test',0,?2,?2),
+                    (205,'answer','8:fp5','discarded',?1,NULL,0,'test',0,?2,?2)",
+            rusqlite::params![ans_req, at - 60],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,policy,model_attempt)
+             VALUES (201,'{}',?1),
+                    (202,'{}',?1),
+                    (204,?2,?3),
+                    (205,?2,NULL)",
+            rusqlite::params![
+                completed_usage_attempt,
+                json!({"supersession_reason": "epoch_changed"}).to_string(),
+                not_started_attempt,
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO answerloop_run(operation_id,database_id,work_key,epoch,producer_revision,plan_digest,rubric_digest,plan_json,run_deadline_at,status,stop_reason,created_at,updated_at)
+             VALUES (203,'db1','8:fp3',8,'rev','pdig','rdig','{\"max_calls_per_run\":3}',?1,'completed_no_winner','no_valid_candidate',?2,?2),
+                    (205,'db1','8:fp5',8,'rev','pdig','rdig','{\"max_calls_per_run\":3}',?1,'retired','retired',?2,?2)",
+            rusqlite::params![at + 1000, at - 60],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO answerloop_slot(id,operation_id,slot_index,stage,round,requested_route_json,invocation_id,launch_at,completed_at,execution,outcome,decision,reason_code,created_at,updated_at)
+             VALUES (21,203,0,'pitch',0,'{}','inv-203-0',?1,?2,'completed','invalid','candidate_invalid','answer_too_long',?1,?2),
+                    (22,203,1,'pitch',0,'{}','inv-203-1',?1,?2,'completed','invalid','candidate_invalid','answer_too_short',?1,?2)",
+            rusqlite::params![at - 50, at - 40],
+        )
+        .unwrap();
+        drop(db);
+
+        let value = render(
+            &config,
+            EpochQuery {
+                work_epoch: Some(8),
+                ..EpochQuery::default()
+            },
+            None,
+            "not_selected",
+        )
+        .unwrap();
+        let rows = value["rows"].as_array().unwrap();
+        let op204 = rows.iter().find(|r| r["operation_id"] == 204).unwrap();
+        assert_eq!(op204["supersession_reason"], "epoch_changed");
+        assert!(op204.get("_dispatched").is_none());
+        assert!(op204.get("_model_execution").is_none());
+
+        let du = &value["summary"]["discarded_usage"];
+        assert_eq!(
+            du["discarded_attempts"], 2,
+            "only Op 202 (local rejected) + Op 203 (retry_model 2-slot loop) count: {du}"
+        );
+        assert_eq!(du["attempts_with_usage"], 1);
+        assert_eq!(du["attempts_without_usage"], 1);
+        assert_eq!(du["reported_calls"], 1);
+        assert_eq!(
+            du["executed_calls"], 3,
+            "must include 1 reported native + 2 unreported AnswerLoop slots: {du}"
+        );
+        assert_eq!(du["input_tokens"], 300);
+        assert_eq!(du["output_tokens"], 90);
+        assert_eq!(du["coverage"], "partial");
+    }
+
+    #[test]
+    fn wave2_r1_w2_06_bound_active_restriction_honors_decay_service_floor_and_retirement() {
+        let (_dir, mut config) = super::fixture();
+        config.capabilities.mine.mode = crate::config::Mode::Active;
+        config.capabilities.mine.participation.mode =
+            crate::config::ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .mine
+            .participation
+            .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+        let store = Store::open(&config).unwrap();
+        let at = crate::store::now();
+        let rev = config
+            .lane_revision(crate::capability::LaneId::Mine)
+            .unwrap();
+        store.runtime_state(&config, false).unwrap();
+        let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE control SET paused=0, generation=1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE lane_control SET paused=0, control_revision=1 WHERE lane='mine'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO runtime_authority(singleton,authority_epoch) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO runtime_policy(singleton,policy) VALUES (1,?1)",
+            [json!({"lane_revisions": {"mine": rev}}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE runtime_state SET lane_participation=?1 WHERE singleton=1",
+            rusqlite::params![
+                json!({
+                    "challenge_provenance": {
+                        "mine": {
+                            "stamp": {
+                                "account_generation": 1,
+                                "lane_control_revision": 1,
+                                "authority_epoch": 1,
+                                "lane_config_revision": rev
+                            },
+                            "request_sequence": 1
+                        }
+                    }
+                })
+                .to_string(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+             VALUES ('mine',1,1,1,?1,?1,20,?1,0,'fp20','{}')",
+            [at - 5],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,started_at,finished_at,last_http_success_at,last_success_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('account','identity','account:identity',0,0,0,?1,?1,?1,?1,200,0,0,0)",
+            [at - 10],
+        )
+        .unwrap();
+        // Op 301: 2-day-old historical missing mine job (epoch 10 < observed 20), consecutive_404=2,
+        // short local backoff (+30s) -> 6h decay cadence must control!
+        // Op 302: ordinary bound job (epoch 20) with reconciliation service schedule at +400s (> +30s local).
+        let req10 = json!({"solver":{"epoch":10,"kind":"mine"}}).to_string();
+        let req20 = json!({"solver":{"epoch":20,"kind":"mine"}}).to_string();
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,job_id,generation,revision,binding_revision,next_at,created_at,updated_at)
+             VALUES (301,'mine','10:m-miss','unknown',?1,'job-301',1,?3,1,0,?4,?4),
+                    (302,'mine','20:m-ord','queued',?2,'job-302',1,?3,1,0,?5,?5)",
+            rusqlite::params![req10, req20, rev, at - 2 * 86_400, at - 60],
+        )
+        .unwrap();
+        let prov_2d = json!({
+            "reconciliation": {
+                "binding_revision": 1,
+                "bound_since": at - 2 * 86_400,
+                "first_observed_at": at - 2 * 86_400,
+                "consecutive_404": 2,
+                "last_result_at": at - 30,
+                "last_status": 404,
+                "observer_authority_epoch": 1,
+                "active_request_sequence": null
+            }
+        });
+        db.execute(
+            "INSERT INTO operation_evidence(operation_id,policy) VALUES (301,?1)",
+            [prov_2d.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+             VALUES ('mine','job','301:1',301,1,0,4,0,?1,?1,404,?2,0,0),
+                    ('mine','job','302:1',302,1,0,1,0,?1,?1,503,?2,0,0)",
+            rusqlite::params![at - 30, at + 30],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO schedule(kind,next_at) VALUES ('reconciliation:mine',?1),('reconciliation:fair:mine',?1)",
+            [at + 400],
+        )
+        .unwrap();
+        drop(db);
+        drop(store);
+
+        // 1. 2-day missing job reports historical_missing_binding (~6h cadence), not 30s local backoff.
+        let ep10 = render(
+            &config,
+            EpochQuery {
+                work_epoch: Some(10),
+                ..EpochQuery::default()
+            },
+            None,
+            "not_selected",
+        )
+        .unwrap();
+        let row301 = &ep10["rows"][0];
+        assert_eq!(
+            row301["active_restriction_reason"], "historical_missing_binding",
+            "{row301}"
+        );
+        assert!(
+            row301["active_restriction_not_before"].as_i64().unwrap() >= at + 6 * 3600 - 60,
+            "{row301}"
+        );
+        let insp301 = crate::runtime::recovery_inspect(&config, 301).unwrap();
+        assert_eq!(
+            insp301["active_restriction_reason"],
+            "historical_missing_binding"
+        );
+
+        // 2. Ordinary bound job reports reconciliation_service (+400s > +30s local backoff).
+        let ep20 = render(
+            &config,
+            EpochQuery {
+                work_epoch: Some(20),
+                ..EpochQuery::default()
+            },
+            None,
+            "not_selected",
+        )
+        .unwrap();
+        let row302 = &ep20["rows"][0];
+        assert_eq!(
+            row302["active_restriction_reason"], "reconciliation_service",
+            "{row302}"
+        );
+        assert_eq!(row302["active_restriction_not_before"], at + 400);
+
+        // 3. Age Op 301 past 14d retirement (physical retired=0 stays 0) -> no misleading retry deadline!
+        let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        let prov_15d = json!({
+            "reconciliation": {
+                "binding_revision": 1,
+                "bound_since": at - 15 * 86_400,
+                "first_observed_at": at - 15 * 86_400,
+                "consecutive_404": 2,
+                "last_result_at": at - 30,
+                "last_status": 404,
+                "observer_authority_epoch": 1,
+                "active_request_sequence": null
+            }
+        });
+        db.execute(
+            "UPDATE operation_evidence SET policy=?1 WHERE operation_id=301",
+            [prov_15d.to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let ep10_retired = render(
+            &config,
+            EpochQuery {
+                work_epoch: Some(10),
+                ..EpochQuery::default()
+            },
+            None,
+            "not_selected",
+        )
+        .unwrap();
+        let row301_retired = &ep10_retired["rows"][0];
+        assert!(
+            row301_retired.get("active_restriction_reason").is_none(),
+            "logically retired binding must not project a retry deadline: {row301_retired}"
+        );
+        let insp301_retired = crate::runtime::recovery_inspect(&config, 301).unwrap();
+        assert!(
+            insp301_retired.get("active_restriction_reason").is_none(),
+            "inspect on logically retired binding must not project a retry deadline: {insp301_retired}"
+        );
     }
 }

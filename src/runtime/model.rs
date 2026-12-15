@@ -241,7 +241,7 @@ impl ModelSlot {
         // A committed producer is not proof that the input is still fresh after SQLite waits.
         let current = Self::final_start_current(host, &work, observation);
         if !matches!(current, Ok(true)) {
-            Self::finish_not_started(host, &work, "model_preflight_no_longer_current")?;
+            Self::finish_not_started(host, &work, "model_preflight_no_longer_current", None)?;
             current?;
             return Ok(true);
         }
@@ -279,7 +279,7 @@ impl ModelSlot {
             && Self::pending_expired(work)
         {
             let key = Self::key(work);
-            return self.retire(host, &key, "model_execution_deadline_expired");
+            return self.retire(host, &key, "model_execution_deadline_expired", None);
         }
         if let Some(work) = self.work.as_ref()
             && matches!(work.stage, Stage::Pending)
@@ -289,7 +289,7 @@ impl ModelSlot {
                 || host.config.mode(work.op.kind) == Mode::Off)
         {
             let key = Self::key(work);
-            return self.retire(host, &key, "model_origin_no_longer_current");
+            return self.retire(host, &key, "model_origin_no_longer_current", None);
         }
         let Some(work) = self.work.as_mut() else {
             return Ok(());
@@ -307,7 +307,7 @@ impl ModelSlot {
                     work.stage = Stage::Pending;
                     if Self::pending_expired(work) {
                         let key = Self::key(work);
-                        return self.retire(host, &key, "model_execution_deadline_expired");
+                        return self.retire(host, &key, "model_execution_deadline_expired", None);
                     }
                     return Ok(());
                 }
@@ -352,7 +352,7 @@ impl ModelSlot {
             return Ok(());
         }
         if Self::pending_expired(work) {
-            return self.retire(host, &key, "model_execution_deadline_expired");
+            return self.retire(host, &key, "model_execution_deadline_expired", None);
         }
         let kind = work.op.kind;
         if revision != work.producer.lane_config_revision
@@ -386,7 +386,7 @@ impl ModelSlot {
         if !pending.omp_session_healthy() {
             drop(lane);
             drop(account);
-            return self.retire(host, &key, "native_process_failed");
+            return self.retire(host, &key, "native_process_failed", None);
         }
         let deadline = pending.execution_deadline();
         if !host.store.admit_model_launch(
@@ -401,7 +401,7 @@ impl ModelSlot {
             observation.admit_before,
         )? {
             if Self::pending_expired(self.work.as_ref().expect("pending model work")) {
-                return self.retire(host, &key, "model_execution_deadline_expired");
+                return self.retire(host, &key, "model_execution_deadline_expired", None);
             }
             return Ok(());
         }
@@ -425,7 +425,7 @@ impl ModelSlot {
                 let _ = work.pending.take();
                 Self::capture(host, &work, Self::interrupted(&work, true, None))?;
             } else {
-                Self::finish_not_started(host, &work, "model_launch_no_longer_current")?;
+                Self::finish_not_started(host, &work, "model_launch_no_longer_current", None)?;
             }
             current?;
             return Ok(());
@@ -483,6 +483,7 @@ impl ModelSlot {
         host: &mut HostContext,
         key: &PendingWorkKey,
         reason: &'static str,
+        detail: Option<&'static str>,
     ) -> Result<()> {
         let Some(work) = self.work.as_ref() else {
             return Ok(());
@@ -491,12 +492,13 @@ impl ModelSlot {
             return Ok(());
         }
         let work = self.work.take().expect("retired pending model work");
-        Self::finish_not_started(host, &work, reason)
+        Self::finish_not_started(host, &work, reason, detail)
     }
     fn finish_not_started(
         host: &mut HostContext,
         work: &ModelWork,
         reason: &'static str,
+        detail: Option<&'static str>,
     ) -> Result<()> {
         let mut completion = Self::interrupted(work, false, None);
         if work.pending.is_some() {
@@ -510,8 +512,13 @@ impl ModelSlot {
             .context("pending operation missing")?;
         op.state = "discarded".into();
         op.next_at = model_retry_deadline(host, &op)?;
-        host.store
-            .finish_model_attempt(&work.producer.operation, &op, &completion.evidence, reason)
+        host.store.finish_model_attempt_with_detail(
+            &work.producer.operation,
+            &op,
+            &completion.evidence,
+            reason,
+            detail,
+        )
     }
     fn interrupted(work: &ModelWork, running: bool, cancelled_at: Option<i64>) -> NativeCompletion {
         NativeCompletion {
@@ -749,16 +756,18 @@ impl HostContext {
         slot: &mut AnswerModelSlot,
         key: &PendingWorkKey,
         reason: &'static str,
+        detail: Option<&'static str>,
     ) -> Result<()> {
-        slot.0.retire(self, key, reason)
+        slot.0.retire(self, key, reason, detail)
     }
     pub(in crate::runtime) fn retire_grade_model(
         &mut self,
         slot: &mut GradeModelSlot,
         key: &PendingWorkKey,
         reason: &'static str,
+        detail: Option<&'static str>,
     ) -> Result<()> {
-        slot.0.retire(self, key, reason)
+        slot.0.retire(self, key, reason, detail)
     }
     pub(in crate::runtime) async fn cancel_answer_model(
         &mut self,

@@ -1082,7 +1082,6 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn remote_work_context(
         &self,
         config: &Config,

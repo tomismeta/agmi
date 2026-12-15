@@ -58,9 +58,6 @@ macro_rules! common_services {
             pub(super) fn collect_reconciliation(&mut self) -> Result<()> {
                 self.host.collect_reconciliation(LaneId::$lane)
             }
-            pub(super) fn poll_reconciliation(&mut self) -> Result<()> {
-                self.host.poll_reconciliation(LaneId::$lane)
-            }
             pub(super) async fn cancel_reconciliation(
                 &mut self,
                 deadline: tokio::time::Instant,
@@ -258,8 +255,9 @@ impl AnswerServices<'_> {
         slot: &mut AnswerModelSlot,
         key: &PendingWorkKey,
         reason: &'static str,
+        detail: Option<&'static str>,
     ) -> Result<()> {
-        self.host.retire_answer_model(slot, key, reason)
+        self.host.retire_answer_model(slot, key, reason, detail)
     }
     pub(super) async fn cancel_model(
         &mut self,
@@ -358,8 +356,9 @@ impl GradeServices<'_> {
         slot: &mut GradeModelSlot,
         key: &PendingWorkKey,
         reason: &'static str,
+        detail: Option<&'static str>,
     ) -> Result<()> {
-        self.host.retire_grade_model(slot, key, reason)
+        self.host.retire_grade_model(slot, key, reason, detail)
     }
     pub(super) async fn cancel_model(
         &mut self,

@@ -2178,3 +2178,388 @@ async fn wave2_foreground_first_wait_transitions_and_typed_supersession_end_to_e
         .expect("retired event for prepared answer");
     assert_eq!(retired["supersession_reason"], "epoch_changed");
 }
+
+#[tokio::test]
+async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_restriction_and_paced_judge()
+ {
+    // 1. W2-01: Foreground Mine discovery write during runtime.plan() must NOT invalidate
+    //    shared ReconciliationPass and bypass Mine's 14-day missing-job retirement.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.answer.participation.mode =
+            crate::config::ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .answer
+            .participation
+            .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+        config.capabilities.judge.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Active;
+        config.capabilities.mine.participation.mode =
+            crate::config::ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .mine
+            .participation
+            .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        identity(&mut runtime, &listener).await;
+        // Disable Answer foreground discovery so Answer only evaluates reconciliation, while
+        // Mine's foreground discovery IS due and will write `read_state` during Pass 1!
+        let at = now();
+        let ans_rev = runtime.ctx.config.lane_revision(LaneId::Answer).unwrap();
+        let mine_rev = runtime.ctx.config.lane_revision(LaneId::Mine).unwrap();
+        let auth_epoch = runtime.ctx.authority_epoch;
+        let acct_gen = runtime.ctx.store.control().unwrap().generation;
+        let ans_ctrl = runtime
+            .ctx
+            .store
+            .lane_control(LaneId::Answer)
+            .unwrap()
+            .control_revision;
+        let mine_ctrl = runtime
+            .ctx
+            .store
+            .lane_control(LaneId::Mine)
+            .unwrap()
+            .control_revision;
+        let ans_hist = seed_bound(&mut runtime, LaneId::Answer, "5:ans-miss", "job-ans-miss");
+        let mine_ret = seed_bound(&mut runtime, LaneId::Mine, "5:mine-ret", "job-mine-ret");
+        {
+            let db = rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3"))
+                .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO schedule(kind,next_at) VALUES ('answer',?1)",
+                [at + 600],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO runtime_policy(singleton,policy) VALUES (1,?1)",
+                [json!({"lane_revisions": {"answer": ans_rev, "mine": mine_rev}}).to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE runtime_state SET lane_participation=?1 WHERE singleton=1",
+                [json!({
+                    "challenge_provenance": {
+                        "answer": {
+                            "stamp": {
+                                "account_generation": acct_gen,
+                                "lane_control_revision": ans_ctrl,
+                                "authority_epoch": auth_epoch,
+                                "lane_config_revision": ans_rev
+                            },
+                            "request_sequence": 1
+                        },
+                        "mine": {
+                            "stamp": {
+                                "account_generation": acct_gen,
+                                "lane_control_revision": mine_ctrl,
+                                "authority_epoch": auth_epoch,
+                                "lane_config_revision": mine_rev
+                            },
+                            "request_sequence": 1
+                        }
+                    }
+                })
+                .to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO lane_observations(lane,authority_epoch,generation,request_sequence,started_at,observed_at,epoch,first_observed_at,answered,fingerprint,challenge)
+                 VALUES ('answer',?1,?2,1,?3,?3,20,?3,1,'fp20','{}'),
+                        ('mine',?1,?2,1,?3,?3,20,?3,0,'fp20','{}')",
+                rusqlite::params![auth_epoch, acct_gen, at - 5],
+            )
+            .unwrap();
+            // Answer has a 2-day delayed missing job (would populate ReconciliationPass stamp).
+            // Mine has a 15-day retired missing job (must receive ZERO polls!).
+            let prov_ans = json!({
+                "reconciliation": {
+                    "binding_revision": 1,
+                    "bound_since": at - 2 * 86_400,
+                    "first_observed_at": at - 2 * 86_400,
+                    "consecutive_404": 2,
+                    "last_result_at": at - 30,
+                    "last_status": 404,
+                    "observer_authority_epoch": auth_epoch,
+                    "active_request_sequence": null
+                }
+            });
+            let prov_mine = json!({
+                "reconciliation": {
+                    "binding_revision": 1,
+                    "bound_since": at - 15 * 86_400,
+                    "first_observed_at": at - 15 * 86_400,
+                    "consecutive_404": 2,
+                    "last_result_at": at - 30,
+                    "last_status": 404,
+                    "observer_authority_epoch": auth_epoch,
+                    "active_request_sequence": null
+                }
+            });
+            db.execute(
+                "INSERT OR REPLACE INTO operation_evidence(operation_id,policy) VALUES (?1,?2),(?3,?4)",
+                rusqlite::params![ans_hist.id, prov_ans.to_string(), mine_ret.id, prov_mine.to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO read_state(owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+                 VALUES ('answer','job',?1,?2,1,0,4,0,?5,?5,404,0,0,0),
+                        ('mine','job',?3,?4,1,0,200,0,?5,?5,404,0,0,0)",
+                rusqlite::params![
+                    format!("{}:1", ans_hist.id),
+                    ans_hist.id,
+                    format!("{}:1", mine_ret.id),
+                    mine_ret.id,
+                    at - 30
+                ],
+            )
+            .unwrap();
+        }
+        runtime.plan().unwrap();
+        // Verify Mine foreground discovery actually launched (wrote read_state before Phase 2).
+        let (_disc_stream, disc_path) = accept(&listener).await;
+        assert!(
+            disc_path.contains("challenge"),
+            "Mine foreground discovery must have launched: {disc_path}"
+        );
+        // And NEITHER delayed Answer NOR 14d retired Mine job polled!
+        assert!(
+            runtime.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Mine)]
+                .reads
+                .is_empty(),
+            "W2-01: Mine 14d retired missing job MUST NOT be polled after Mine foreground discovery write"
+        );
+        assert!(
+            runtime.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
+                .reads
+                .is_empty(),
+            "Answer 2-day delayed missing job must remain paced"
+        );
+    }
+
+    // 2. W2-07: Active Endpoint::Answer restriction must record prepared_awaiting_effect_restriction,
+    //    not be shadowed by generic prepared_awaiting_admission.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.judge.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Off;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        no_discovery(&runtime);
+        identity(&mut runtime, &listener).await;
+        let control = runtime.ctx.store.control().unwrap();
+        let op = runtime
+            .ctx
+            .store
+            .seed_operation_for_test(
+                LaneId::Answer,
+                "8:w207",
+                "prepared",
+                &json!({"solver": request(LaneId::Answer)}),
+                control,
+                &runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
+            )
+            .unwrap();
+        let binding = runtime.ctx.store.operation_binding(&op).unwrap();
+        let observed = observation(&runtime, LaneId::Answer);
+        runtime.lanes.answer.ready = Some(
+            runtime
+                .ctx
+                .answer_ready(
+                    crate::protocol::AnswerIntent::new(&json!({"answer": "amber harbor compass"}))
+                        .unwrap(),
+                    binding,
+                    observed,
+                )
+                .unwrap(),
+        );
+        {
+            let db = rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3"))
+                .unwrap();
+            let authority = format!(
+                "{}\n{}",
+                runtime.ctx.config.network.chain, runtime.ctx.config.network.address
+            );
+            let origin = reqwest::Url::parse(&runtime.ctx.config.network.base_url)
+                .unwrap()
+                .origin()
+                .ascii_serialization();
+            let ts = now();
+            db.execute(
+                "INSERT INTO request_restrictions(authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
+                 VALUES(?1,?2,'answer_judge_effects','*','server_retry_after',?3,?4,'r-w207','answer',0,1)",
+                rusqlite::params![authority, origin, ts + 120, ts],
+            )
+            .unwrap();
+        }
+        runtime.arbitrate().unwrap();
+        assert!(runtime.effect.is_none(), "restriction must block dispatch");
+        let events = runtime.ctx.store.events(20).unwrap();
+        assert!(
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["operation_id"] == op.id
+                    && e["event"] == "prepared_awaiting_effect_restriction"),
+            "W2-07: active effect restriction must not be shadowed by admission: {events}"
+        );
+    }
+
+    // 3. W2-09: Paced Judge prepared preflight (`fresh_pace` active -> JudgeAction::Idle) with
+    //    discovery backoff must record prepared_awaiting_preflight_backoff (not preflight_read).
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Off;
+        config.capabilities.judge.mode = Mode::Active;
+        config.capabilities.mine.mode = Mode::Off;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        identity(&mut runtime, &listener).await;
+        let control = runtime.ctx.store.control().unwrap();
+        let op = runtime
+            .ctx
+            .store
+            .seed_operation_for_test(
+                LaneId::Judge,
+                "w209-assign",
+                "prepared",
+                &json!({"solver": request(LaneId::Judge)}),
+                control,
+                &runtime.ctx.config.lane_revision(LaneId::Judge).unwrap(),
+            )
+            .unwrap();
+        runtime.ctx.pace_fresh(
+            LaneId::Judge,
+            op.id,
+            crate::runtime::host::FreshTarget::Prepared,
+        );
+        {
+            let db = rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3"))
+                .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO read_state(owner,purpose,resource,retired,failures,in_flight,local_next_at,server_not_before,retained_conservative_floor)
+                 VALUES ('judge','discovery','assignments',0,2,0,?1,0,0)",
+                [now() + 120],
+            )
+            .unwrap();
+        }
+        runtime.plan().unwrap();
+        let events = runtime.ctx.store.events(20).unwrap();
+        assert!(
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["operation_id"] == op.id
+                    && e["event"] == "prepared_awaiting_preflight_backoff"),
+            "W2-09: paced Judge preflight under discovery backoff must record preflight_backoff: {events}"
+        );
+    }
+
+    // 4. W2-03: Pending Answer model retirement on epoch change persists typed supersession_reason
+    //    atomically inside finish_model_attempt_with_detail.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let script = bin_dir.path().join("fake-omp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ \"$1\" = \"auth-gateway\" ] && [ \"$2\" = \"stdio\" ] || exit 2\necho '{\"ready\":true}'\nIFS= read -r _req || exit 1\necho '{\"id\":\"preflight\",\"status\":200,\"body\":{\"models\":[{\"provider\":\"fixture\",\"id\":\"model\",\"kind\":\"chat\",\"reasoning\":true,\"thinking\":{\"efforts\":[\"high\"]},\"maxTokens\":4096}]}}'\nexec sleep 60\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.answer.model.harness = crate::config::Harness::Omp;
+        config.capabilities.answer.model.executable = script.clone();
+        config.capabilities.answer.model.model = "fixture/model".into();
+        config.capabilities.answer.model.omp = Some(crate::config::OmpConfig {
+            provider_discovery_cwd: Some("/".into()),
+            ..Default::default()
+        });
+        config.capabilities.judge.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Off;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        no_discovery(&runtime);
+        identity(&mut runtime, &listener).await;
+        let observed = observation(&runtime, LaneId::Answer);
+        let task = crate::solver::contract::AnswerTask::new(task_request(&runtime, LaneId::Answer))
+            .unwrap();
+        assert!(
+            runtime
+                .ctx
+                .begin_answer_model(
+                    runtime.lanes.answer.model_mut(),
+                    task,
+                    "fp8".into(),
+                    "8:fp8",
+                    None,
+                    &observed,
+                )
+                .unwrap()
+        );
+        collect_until(&mut runtime, |rt| {
+            rt.lanes.answer.model().pending_work().is_some()
+        })
+        .await;
+        let op_id = runtime
+            .lanes
+            .answer
+            .model()
+            .pending_work()
+            .expect("pending work after preflight")
+            .key
+            .operation
+            .operation_id;
+        // Now trigger revalidation via a live epoch-9 challenge -> must retire pending with epoch_changed!
+        runtime.plan().unwrap();
+        let (stream, path) = accept(&listener).await;
+        assert!(
+            path.contains("challenge"),
+            "expected challenge preflight: {path}"
+        );
+        reply(
+            stream,
+            200,
+            None,
+            json!({
+                "epoch": 9,
+                "words": ["amber", "harbor", "compass"],
+                "min_chars": 10,
+                "max_chars": 200,
+                "answered": false,
+                "history": [],
+                "author_history": []
+            }),
+        )
+        .await;
+        collect_until(&mut runtime, |rt| {
+            rt.ctx.store.operation(op_id).unwrap().unwrap().state == "discarded"
+        })
+        .await;
+        let events = runtime.ctx.store.events(20).unwrap();
+        let retired = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["operation_id"] == op_id && e["event"] == "request_no_longer_current")
+            .expect("pending retired event");
+        assert_eq!(retired["supersession_reason"], "epoch_changed");
+    }
+}

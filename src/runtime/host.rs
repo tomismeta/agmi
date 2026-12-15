@@ -50,7 +50,7 @@ pub fn build_info() -> Value {
 pub fn recovery_inspect(config: &Config, operation: i64) -> Result<Value> {
     Store::read_only(config)?
         .context("journal not initialized")?
-        .inspect(operation)
+        .inspect_with_config(Some(config), operation)
 }
 
 pub fn recovery_adopt(

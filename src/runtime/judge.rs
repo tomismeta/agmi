@@ -608,6 +608,7 @@ impl JudgeLane {
             && let Some(pending) = self.model.pending_work()
         {
             let key = pending.key.clone();
+            let pending_epoch = pending.task.request().epoch;
             let decision = match_pending(
                 &selected.assignment,
                 pending,
@@ -620,7 +621,16 @@ impl JudgeLane {
                     services.launch_pending(&mut self.model, matched)?
                 }
                 PendingInputDecision::Retire(reason) => {
-                    services.retire_pending(&mut self.model, &key, reason.code())?
+                    let detail = if reason == PendingRetirementReason::InputChanged {
+                        if pending_epoch != selected.assignment.epoch {
+                            Some("epoch_changed")
+                        } else {
+                            Some("assignment_changed")
+                        }
+                    } else {
+                        None
+                    };
+                    services.retire_pending(&mut self.model, &key, reason.code(), detail)?
                 }
                 PendingInputDecision::Wait(_reason) => {}
             }
@@ -636,7 +646,7 @@ impl JudgeLane {
                 .context("grade task assignment missing")?
                 .clone();
             if services.config().mode == Mode::Off || services.assignment_excluded(&id) {
-                services.retire_pending(&mut self.model, &key, "model_lane_closed")?;
+                services.retire_pending(&mut self.model, &key, "model_lane_closed", None)?;
                 targeted_handled = true;
             } else if services.active()? && self.read.is_none() && self.selected.is_none() {
                 let op_id = key.operation.operation_id;
@@ -671,6 +681,7 @@ impl JudgeLane {
                             &mut self.model,
                             &key,
                             "request_no_longer_current",
+                            Some("assignment_absent"),
                         )?;
                         self.inventory = None;
                         self.clear_target_cursor();
@@ -776,7 +787,12 @@ impl JudgeLane {
                         services.pace_fresh(op_id, fresh_kind);
                         self.inventory = None;
                     }
-                    services.record_wait_transition(op_id, "prepared_awaiting_preflight_read");
+                    if self.read.is_none() && services.discovery_backed_off()? {
+                        services
+                            .record_wait_transition(op_id, "prepared_awaiting_preflight_backoff");
+                    } else {
+                        services.record_wait_transition(op_id, "prepared_awaiting_preflight_read");
+                    }
                 }
                 JudgeAction::Refresh => {
                     if matched && more && current && page == Page::Partial {
@@ -803,6 +819,9 @@ impl JudgeLane {
                     if op_backoff {
                         services
                             .record_wait_transition(op_id, "prepared_awaiting_operation_backoff");
+                    } else if self.read.is_none() && services.discovery_backed_off()? {
+                        services
+                            .record_wait_transition(op_id, "prepared_awaiting_preflight_backoff");
                     } else {
                         services.record_wait_transition(op_id, "prepared_awaiting_preflight_read");
                     }
@@ -878,9 +897,6 @@ impl JudgeLane {
         {
             self.start_inventory(services, None)?;
         }
-        // Plan foreground discovery & prepared preflight BEFORE background
-        // reconciliation so live work launches ahead of historical polling.
-        services.poll_reconciliation()?;
         Ok(())
     }
     fn candidates(&self, services: &GradeServices<'_>) -> Result<CandidateSelection> {
@@ -1020,6 +1036,7 @@ impl JudgeLane {
                             &mut self.model,
                             &key,
                             "request_no_longer_current",
+                            Some("assignment_absent"),
                         )?,
                     }
                     self.inventory = None;
@@ -1168,6 +1185,7 @@ impl JudgeLane {
                     if let Some(pending) = self.model.pending_work()
                         && pending.key == key
                     {
+                        let pending_epoch = pending.task.request().epoch;
                         let decision = match_pending(
                             &assignment,
                             pending,
@@ -1180,7 +1198,21 @@ impl JudgeLane {
                                 services.launch_pending(&mut self.model, matched)?
                             }
                             PendingInputDecision::Retire(reason) => {
-                                services.retire_pending(&mut self.model, &key, reason.code())?
+                                let detail = if reason == PendingRetirementReason::InputChanged {
+                                    if pending_epoch != assignment.epoch {
+                                        Some("epoch_changed")
+                                    } else {
+                                        Some("assignment_changed")
+                                    }
+                                } else {
+                                    None
+                                };
+                                services.retire_pending(
+                                    &mut self.model,
+                                    &key,
+                                    reason.code(),
+                                    detail,
+                                )?
                             }
                             PendingInputDecision::Wait(_reason) => {}
                         }

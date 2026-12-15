@@ -114,6 +114,8 @@ impl MineLane {
                 } else {
                     services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
                 }
+            } else if self.read.is_none() && services.discovery_backed_off()? {
+                services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
             } else {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
             }
@@ -128,9 +130,6 @@ impl MineLane {
                 target: None,
             });
         }
-        // Plan foreground discovery & prepared preflight BEFORE background
-        // reconciliation so live work launches ahead of historical polling.
-        services.poll_reconciliation()?;
         if !services.active()? || !services.effect_allowed() || services.has_preparation()? {
             return Ok(());
         }

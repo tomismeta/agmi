@@ -346,7 +346,8 @@ fn render(
     }
     let mut page = match query.work_epoch.or(query.close_epoch) {
         Some(work) => match Store::read_only(config)? {
-            Some(store) => store.epoch_page(
+            Some(store) => store.epoch_page_with_config(
+                Some(config),
                 work,
                 query.work_epoch.is_some(),
                 &matched,
@@ -403,7 +404,10 @@ fn render(
                     }
                 }
             }
+            let was_dispatched = row["_dispatched"].as_bool().unwrap_or(false);
+            let model_execution = row["_model_execution"].as_str().map(str::to_owned);
             let is_discarded_model_work = matches!(row["kind"].as_str(), Some("answer" | "judge"))
+                && !was_dispatched
                 && matches!(
                     row["local_effect"].as_str(),
                     Some(
@@ -413,10 +417,20 @@ fn render(
                             | "superseded_model_unknown"
                             | "locally_rejected"
                             | "abstained"
+                            | "rejected"
+                            | "retry_model"
                     )
                 )
                 && row["payload_reused"].as_bool() != Some(true);
-            if is_discarded_model_work {
+            let confirmed_not_started = if row.get("answerloop").is_some_and(Value::is_object) {
+                row["answerloop"]
+                    .get("slots_executed")
+                    .and_then(Value::as_u64)
+                    == Some(0)
+            } else {
+                model_execution.as_deref() == Some("not_started")
+            };
+            if is_discarded_model_work && !confirmed_not_started {
                 discarded_attempts = discarded_attempts.saturating_add(1);
                 if let Some(sub) = row["supersession_reason"].as_str() {
                     *discarded_by_supersession.entry(sub.to_owned()).or_insert(0) += 1;
@@ -425,13 +439,28 @@ fn render(
                     .get("usage")
                     .filter(|v| v.is_object())
                     .or_else(|| row.get("usage").filter(|v| v.is_object()));
+                let row_executed_calls = if row.get("answerloop").is_some_and(Value::is_object) {
+                    row["answerloop"]
+                        .get("slots_executed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                } else if let Some(u) = usage {
+                    u["executed_calls"]
+                        .as_u64()
+                        .or_else(|| u["reported_calls"].as_u64())
+                        .unwrap_or(1)
+                } else if model_execution.as_deref() == Some("completed") {
+                    1
+                } else {
+                    0
+                };
+                discarded_executed_calls =
+                    discarded_executed_calls.saturating_add(row_executed_calls);
                 if let Some(u) = usage {
                     discarded_with_usage = discarded_with_usage.saturating_add(1);
                     let rep = u["reported_calls"].as_u64().unwrap_or(1);
-                    let exec = u["executed_calls"].as_u64().unwrap_or(rep);
                     discarded_reported_calls = discarded_reported_calls.saturating_add(rep);
-                    discarded_executed_calls = discarded_executed_calls.saturating_add(exec);
-                    if rep < exec {
+                    if rep < row_executed_calls {
                         discarded_all_reported_complete = false;
                     }
                     let acc = |dst: &mut Option<u64>, val: Option<u64>| {
@@ -454,13 +483,7 @@ fn render(
                         u["reasoning_tokens"].as_u64(),
                     );
                 } else {
-                    let zero_al_slots = row["answerloop"]
-                        .get("slots_executed")
-                        .and_then(Value::as_u64)
-                        == Some(0);
-                    if !zero_al_slots {
-                        discarded_without_usage = discarded_without_usage.saturating_add(1);
-                    }
+                    discarded_without_usage = discarded_without_usage.saturating_add(1);
                 }
             }
             if let Some(evidence) = settled.and_then(|v| v["rows"].as_array()) {
@@ -501,6 +524,8 @@ fn render(
             if let Some(object) = row.as_object_mut() {
                 object.remove("_tx");
                 object.remove("_candidate");
+                object.remove("_dispatched");
+                object.remove("_model_execution");
             }
         }
     }

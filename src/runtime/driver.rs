@@ -615,11 +615,17 @@ impl HostAccess {
             self.ctx.store.prune_retained_observation_tables(now())?;
             self.ctx.last_table_prune_at = Some(Instant::now());
         }
+        // Pass 1: foreground discovery, preflight & model scheduling across all lanes
+        // completes before background reconciliation opens a shared pass stamp, preventing
+        // cross-lane foreground writes from invalidating historical decay/retirement checks.
         self.ctx.reconciliation_pass = Default::default();
-        let result = self
-            .lanes
+        self.lanes
             .iter_mut()
-            .try_for_each(|mut lane| lane.advance(&mut self.ctx));
+            .try_for_each(|mut lane| lane.advance(&mut self.ctx))?;
+        self.ctx.reconciliation_pass = Default::default();
+        let result = LaneId::ALL
+            .into_iter()
+            .try_for_each(|lane| self.ctx.poll_reconciliation(lane));
         self.ctx.reconciliation_pass = Default::default();
         result?;
         self.ctx.record_admission_observations(&self.lanes)?;

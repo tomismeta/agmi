@@ -389,10 +389,18 @@ pub(super) fn diagnostic_identity_keys(store: &Store) -> Option<(String, String,
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct BoundRestrictionContext<'a> {
+    pub(super) store: &'a Store,
+    pub(super) snapshot: &'a SnapshotFacts,
+    pub(super) config: Option<&'a Config>,
+    pub(super) lane_contexts: Option<&'a [RemoteWorkContext; LaneId::COUNT]>,
+}
+
 pub(super) struct ActiveRestrictionQuery<'a> {
     pub(super) has_timing: bool,
     pub(super) has_restrictions: bool,
     pub(super) identity: Option<&'a (String, String, String)>,
+    pub(super) bound: Option<BoundRestrictionContext<'a>>,
     pub(super) operation_id: i64,
     pub(super) kind: &'a str,
     pub(super) state: &'a str,
@@ -449,49 +457,88 @@ pub(super) fn load_active_operation_restriction(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_state')",
         )?
         .query_row([], |r| r.get(0))?;
-    if let Some(tx) = q.txid {
-        restriction_endpoints.push((Endpoint::Receipt, Some(tx), false));
-        if has_read_state
-            && let Some((local, server, retained)) = db
-                .prepare_cached(
-                    "SELECT local_next_at,server_not_before,retained_conservative_floor
-                     FROM read_state WHERE operation_id=?1 AND purpose='receipt' AND retired=0
-                     ORDER BY binding_revision DESC LIMIT 1",
-                )?
-                .query_row([q.operation_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })
-                .optional()?
+    if q.txid.is_some() || q.job_id.is_some() {
+        let mut bound_fact_used = false;
+        if let Some(bound_ctx) = q.bound.as_ref()
+            && let Some(fact) = bound_ctx.store.load_page_fact_by_id(q.operation_id)?
+            && fact.read_key().is_some()
+            && fact.pollable()
         {
-            consider("read_local_backoff", local);
-            consider("read_server_restriction", server);
-            consider("retained_legacy_floor", retained);
+            let relevance = bound_ctx
+                .config
+                .zip(bound_ctx.lane_contexts)
+                .map(|(cfg, ctxs)| (cfg, &ctxs[lane_index(fact.kind)]));
+            let disp = bound_ctx
+                .snapshot
+                .eval_polling_disposition(&fact, relevance)?;
+            if !disp.automatic_eligible || disp.in_flight {
+                return Ok(None);
+            }
+            if let Decay::Paced(_, due_at) = disp.decay {
+                consider("historical_missing_binding", due_at);
+            }
+            let (read_status, read_failures) =
+                fact.read.map_or((None, 0), |r| (r.status, r.failures));
+            let service = reconciliation_service_floor(
+                fact.txid.is_some(),
+                read_status,
+                read_failures,
+                bound_ctx.snapshot.schedules[lane_index(fact.kind)],
+            );
+            consider("reconciliation_service", service);
+            if let Some(read) = fact.read {
+                consider("read_local_backoff", read.local);
+                consider("read_server_restriction", read.server);
+                consider("retained_legacy_floor", read.retained);
+            }
+            bound_fact_used = true;
         }
-    } else if let Some(job) = q.job_id {
-        restriction_endpoints.push((Endpoint::Job, Some(job), false));
-        if has_read_state
-            && let Some((local, server, retained)) = db
-                .prepare_cached(
-                    "SELECT local_next_at,server_not_before,retained_conservative_floor
-                     FROM read_state WHERE operation_id=?1 AND purpose='job' AND retired=0
-                     ORDER BY binding_revision DESC LIMIT 1",
-                )?
-                .query_row([q.operation_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })
-                .optional()?
-        {
-            consider("read_local_backoff", local);
-            consider("read_server_restriction", server);
-            consider("retained_legacy_floor", retained);
+        if let Some(tx) = q.txid {
+            restriction_endpoints.push((Endpoint::Receipt, Some(tx), false));
+            if !bound_fact_used
+                && has_read_state
+                && let Some((local, server, retained)) = db
+                    .prepare_cached(
+                        "SELECT local_next_at,server_not_before,retained_conservative_floor
+                         FROM read_state WHERE operation_id=?1 AND purpose='receipt' AND retired=0
+                         ORDER BY binding_revision DESC LIMIT 1",
+                    )?
+                    .query_row([q.operation_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()?
+            {
+                consider("read_local_backoff", local);
+                consider("read_server_restriction", server);
+                consider("retained_legacy_floor", retained);
+            }
+        } else if let Some(job) = q.job_id {
+            restriction_endpoints.push((Endpoint::Job, Some(job), false));
+            if !bound_fact_used
+                && has_read_state
+                && let Some((local, server, retained)) = db
+                    .prepare_cached(
+                        "SELECT local_next_at,server_not_before,retained_conservative_floor
+                         FROM read_state WHERE operation_id=?1 AND purpose='job' AND retired=0
+                         ORDER BY binding_revision DESC LIMIT 1",
+                    )?
+                    .query_row([q.operation_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()?
+            {
+                consider("read_local_backoff", local);
+                consider("read_server_restriction", server);
+                consider("retained_legacy_floor", retained);
+            }
         }
     } else if matches!(q.state, "prepared" | "generated" | "retry") {
         let lane = match q.kind {
