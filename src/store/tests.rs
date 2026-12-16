@@ -8114,7 +8114,7 @@ fn r1_9_answerloop_status_summary_traverses_multihop_linked_retry_chain() {
 
 #[test]
 fn wave5_status_evidence_reads_finality_and_triage_unordered_outcome_separation() {
-    let (_temp, config, store) = participation_fixture();
+    let (_temp, config, mut store) = participation_fixture();
     store.set_authority_epoch(1).unwrap();
     let at = now();
     observe(&store, 207, false).unwrap();
@@ -8298,17 +8298,13 @@ fn wave5_status_evidence_reads_finality_and_triage_unordered_outcome_separation(
         .expect("op #7007");
     assert_eq!(item_7007["observations_ordered"], false);
 
-    // 5. W5-11: advancing #7001 from `confirmed` to `final` retires/excludes it from active `reads`.
+    // 5. W5-11: advancing #7001 from `confirmed` to `final` via the real store finalization
+    //    transition retires the bound read automatically and removes #7001 from active `reads`.
+    let mut op_7001 = store.operation(7001).unwrap().expect("op #7001");
+    let binding_7001 = store.operation_binding(&op_7001).unwrap();
+    op_7001.state = "final".to_owned();
     store
-        .db
-        .execute("UPDATE operations SET state='final' WHERE id=7001", [])
-        .unwrap();
-    store
-        .db
-        .execute(
-            "UPDATE read_state SET retired=1 WHERE operation_id=7001",
-            [],
-        )
+        .complete_reconciliation(&binding_7001, &op_7001, "checkpoint_coverage_reported")
         .unwrap();
     let reads_after_final = crate::health::reads_projection(&config).unwrap();
     assert!(
@@ -8317,6 +8313,6 @@ fn wave5_status_evidence_reads_finality_and_triage_unordered_outcome_separation(
             .unwrap()
             .iter()
             .any(|r| r["operation_id"] == 7001),
-        "finalized operation must leave active reads projection (check epoch/operations list for terminal finality)"
+        "finalized operation must leave active reads projection via real store transition"
     );
 }
