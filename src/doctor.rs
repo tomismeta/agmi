@@ -297,7 +297,17 @@ fn trim_non_essential_for_budget(report: &mut Value, limit: usize) -> bool {
             .as_object_mut()
             .and_then(|obj| obj.get_mut(key))
             .is_some_and(|val| {
-                if val.as_object().is_some_and(|m| !m.is_empty()) {
+                if key == "hosted_identity" {
+                    let trimmed =
+                        health::minimal_hosted_identity(&json!({ "hosted_identity": val }))
+                            .unwrap_or_else(|| json!({}));
+                    if *val != trimmed {
+                        *val = trimmed;
+                        true
+                    } else {
+                        false
+                    }
+                } else if val.as_object().is_some_and(|m| !m.is_empty()) {
                     *val = json!({});
                     true
                 } else {
@@ -454,6 +464,14 @@ pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
             report["origin_delivery"] = full;
             if json_fits_compact_budget(report) {
                 kept = true;
+                if had_origins
+                    && let Some(omitted) = report
+                        .get_mut("presentation")
+                        .and_then(|p| p.get_mut("omitted_sections"))
+                        .and_then(Value::as_array_mut)
+                {
+                    omitted.retain(|v| v.as_str() != Some("origin_delivery_endpoints"));
+                }
             } else {
                 dropped_endpoints = had_origins;
                 if let Some(obj) = report.as_object_mut() {

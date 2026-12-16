@@ -473,7 +473,7 @@ pub(crate) fn is_live_dispatching_row(
 /// `health`, `health --summary`, `doctor`, `reads`, and `recover triage`.
 ///
 /// Precedence: `in_flight -> blocker -> auto_wait -> retained_risk -> unassessed`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OperationalDisposition {
     /// Active live submissions currently in flight (`live_dispatching`).
     pub in_flight: u64,
@@ -489,6 +489,21 @@ pub struct OperationalDisposition {
     pub unassessed: u64,
     /// Exact sum of the five disjoint buckets above (matches `UncertaintySummary::total_tracked`).
     pub total: u64,
+}
+
+impl serde::Serialize for OperationalDisposition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("OperationalDisposition", 7)?;
+        s.serialize_field("scope", "tracked_operations")?;
+        s.serialize_field("in_flight", &self.in_flight)?;
+        s.serialize_field("blocker", &self.blocker)?;
+        s.serialize_field("auto_wait", &self.auto_wait)?;
+        s.serialize_field("retained_risk", &self.retained_risk)?;
+        s.serialize_field("unassessed", &self.unassessed)?;
+        s.serialize_field("total", &self.total)?;
+        s.end()
+    }
 }
 
 impl OperationalDisposition {

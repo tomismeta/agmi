@@ -209,11 +209,11 @@ pub(super) fn format_operational_disposition(disp: &OperationalDispositionView) 
     let unassessed = disp.unassessed.unwrap_or(0);
     if unassessed > 0 {
         Some(format!(
-            "in_flight={in_flight} · blocker={blocker} · auto_wait={auto_wait} · retained_risk={retained_risk} · unassessed={unassessed} (total={total})"
+            "dispatch_in_flight={in_flight} · review_or_blocking={blocker} · auto_wait={auto_wait} · retained_risk={retained_risk} · unassessed={unassessed} (total={total})"
         ))
     } else {
         Some(format!(
-            "in_flight={in_flight} · blocker={blocker} · auto_wait={auto_wait} · retained_risk={retained_risk} (total={total})"
+            "dispatch_in_flight={in_flight} · review_or_blocking={blocker} · auto_wait={auto_wait} · retained_risk={retained_risk} (total={total})"
         ))
     }
 }
@@ -529,9 +529,9 @@ fn preference_explanation_label(explanation: Option<&str>) -> &'static str {
 fn format_latency_histogram(hist: &OriginLatencyHistogramView) -> Option<String> {
     let buckets: Vec<String> = [
         (hist.le_250, "<=250ms"),
-        (hist.le_1000, "<=1s"),
-        (hist.le_3000, "<=3s"),
-        (hist.le_10000, "<=10s"),
+        (hist.le_1000, "250ms-1s"),
+        (hist.le_3000, "1-3s"),
+        (hist.le_10000, "3-10s"),
         (hist.gt_10000, ">10s"),
     ]
     .into_iter()

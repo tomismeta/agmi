@@ -13,6 +13,7 @@ mod compact;
 mod intervention;
 pub(crate) mod vocabulary;
 pub use compact::compact_diagnostics;
+pub(crate) use compact::minimal_hosted_identity;
 pub use intervention::lane_intervention_uses_synthetic_checked_at;
 
 /// A bounded view of canonical evidence, not an upstream-response classifier.

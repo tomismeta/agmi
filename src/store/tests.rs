@@ -8111,3 +8111,120 @@ fn r1_9_answerloop_status_summary_traverses_multihop_linked_retry_chain() {
     assert_eq!(al_fresh["linked_retry_operation_id"], 2615);
     assert_eq!(al_fresh["linked_retry_payload_reused"], false);
 }
+
+#[test]
+fn wave5_status_evidence_reads_finality_and_triage_unordered_outcome_separation() {
+    let (_temp, config, store) = participation_fixture();
+    store.set_authority_epoch(1).unwrap();
+    let at = now();
+    observe(&store, 207, false).unwrap();
+    store.runtime_state(&config, false).unwrap();
+
+    // Seed:
+    // - #7001 confirmed answer with receipt read in flight (previous HTTP 200 + later timeout)
+    // - #7002 unknown judge op with dated 503:invalid_json evidence + undated read timeout
+    // - #7003 confirmed judge op with dated 200:included evidence + undated read timeout
+    // - #7004 confirmed judge op with ONLY dated 200:included evidence (no errors at all)
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,txid,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES
+             (7001,'answer','207:ans','confirmed','job-7001','tx-7001','{\"solver\":{\"kind\":\"answer\",\"epoch\":207}}',1,'rev',1,?1,?1),
+             (7002,'judge','207:j1','unknown','job-7002',NULL,'{\"solver\":{\"kind\":\"judge\",\"epoch\":207}}',1,'rev',1,?1,?1),
+             (7003,'judge','207:j2','confirmed','job-7003','tx-7003','{\"solver\":{\"kind\":\"judge\",\"epoch\":207}}',1,'rev',1,?1,?1),
+             (7004,'judge','207:j3','confirmed','job-7004','tx-7004','{\"solver\":{\"kind\":\"judge\",\"epoch\":207}}',1,'rev',1,?1,?1)",
+            [at - 120],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id,evidence,observed_at)
+             VALUES
+             (7002,'{\"status\":503,\"error_category\":\"invalid_json\"}',?1),
+             (7003,'{\"status\":200,\"reason\":\"included\"}',?1),
+             (7004,'{\"status\":200,\"reason\":\"included\"}',?1)",
+            [at - 90],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,in_flight,started_at,finished_at,last_http_success_at,last_failure_at,failures,status,failure_category,local_next_at,server_not_before,retained_conservative_floor,retired)
+             VALUES
+             ('account','identity','identity',NULL,NULL,0,NULL,?1,?1,NULL,0,200,NULL,?1,0,0,0),
+             ('answer','receipt','tx-7001',7001,1,1,?2,?1,?1,?1,1,200,'timeout',?1,0,0,0),
+             ('judge','job','job-7002',7002,1,0,NULL,?2,NULL,?2,3,503,'timeout',?2,0,0,0),
+             ('judge','receipt','tx-7003',7003,1,0,NULL,?2,?1,?2,2,200,'timeout',?2,0,0,0)",
+            params![at - 60, at - 10],
+        )
+        .unwrap();
+
+    // 1. Status JSON reports evidence == "local_only" and qualified operational_disposition.scope.
+    let status = store.status(&config).unwrap();
+    assert_eq!(status["evidence"], "local_only");
+    assert_eq!(
+        status["operational_disposition"]["scope"],
+        "tracked_operations"
+    );
+
+    // 2. Reads JSON distinguishes receipt_confirmed vs checkpoint_finality_recorded, timing_authority, and status_scope.
+    let reads = crate::health::reads_projection(&config).unwrap();
+    let rows = reads["reads"].as_array().unwrap();
+    let id_row = rows
+        .iter()
+        .find(|r| r["purpose"] == "identity")
+        .expect("identity read row");
+    assert_eq!(id_row["timing_authority"], "next_at");
+    assert!(id_row.get("status_scope").is_none());
+
+    let rx_row = rows
+        .iter()
+        .find(|r| r["operation_id"] == 7001)
+        .expect("op #7001 receipt read row");
+    assert_eq!(rx_row["timing_authority"], "effective_next_at");
+    assert_eq!(rx_row["confirmed_finality"], true);
+    assert_eq!(rx_row["receipt_confirmed"], true);
+    assert_eq!(rx_row["checkpoint_finality_recorded"], false);
+    assert_eq!(rx_row["status_scope"], "last_completed_attempt");
+
+    // 3. Triage marks mixed dated + undated observations as unordered and never places "included" into last_error_category.
+    let triage = store.uncertainty_triage(&config).unwrap();
+    let current_bound = triage["buckets"]["current_bound"]["sample_items"]
+        .as_array()
+        .unwrap();
+    let item_7002 = current_bound
+        .iter()
+        .find(|i| i["operation_id"] == 7002)
+        .expect("op #7002 triage item");
+    assert_eq!(item_7002["observations_ordered"], false);
+    assert_eq!(item_7002["last_error_category"], "invalid_json");
+    assert_eq!(item_7002["last_error_source"], "operation_evidence");
+    assert!(item_7002.get("last_outcome_reason").is_none());
+
+    let awaiting = triage["buckets"]["awaiting_checkpoint"]["sample_items"]
+        .as_array()
+        .unwrap();
+    let item_7003 = awaiting
+        .iter()
+        .find(|i| i["operation_id"] == 7003)
+        .expect("op #7003 triage item");
+    assert_eq!(item_7003["observations_ordered"], false);
+    assert_eq!(item_7003["last_error_category"], "timeout");
+    assert_eq!(item_7003["last_error_source"], "read_state");
+    assert_eq!(item_7003["last_outcome_reason"], "included");
+    assert_eq!(item_7003["last_outcome_source"], "operation_evidence");
+
+    let item_7004 = awaiting
+        .iter()
+        .find(|i| i["operation_id"] == 7004)
+        .expect("op #7004 triage item");
+    assert_eq!(item_7004["observations_ordered"], true);
+    assert!(
+        item_7004["last_error_category"].is_null(),
+        "successful 200:included must never set last_error_category: {item_7004}"
+    );
+    assert_eq!(item_7004["last_outcome_reason"], "included");
+    assert_eq!(item_7004["last_outcome_source"], "operation_evidence");
+}

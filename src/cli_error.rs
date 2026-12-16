@@ -583,7 +583,10 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                 "pending_outcome_uncertain" | "dispatch_outcome_uncertain" | "pending_work_overdue"
                 | "model_work_overdue" | "model_execution_unresolved" | "participation_risk_admitted"
                 | "admission_blocked" => (&["operations", "list"], false),
-                "unbound_outcome_requires_evidence" => (&["recover", "triage"], false),
+                "unbound_outcome_requires_evidence"
+                | "historical_outcome_uncertain"
+                | "current_work_outcome_unresolved" => (&["recover", "triage"], false),
+                "background_remote_work_retained" => (&["reads"], false),
                 "challenge_unobserved" | "challenge_observation_stale" | "current_epoch_unanswered"
                 | "answer_evidence_unavailable" | "work_evidence_unavailable" | "hosted_identity_unverified"
                 | "hosted_identity_unobserved" | "hosted_identity_unavailable"

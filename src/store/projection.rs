@@ -1683,7 +1683,11 @@ impl Store {
                 "retained_conservative_floor":read.retained,"shared_not_before":shared,
                 "shared_server_not_before":shared_server,"shared_local_not_before":shared_local,
                 "shared_retained_not_before":shared_retained,"resource_not_before":resource_floor,
-                "next_at":next,"due_in_seconds":next.saturating_sub(at).max(0)});
+                "next_at":next,"due_in_seconds":next.saturating_sub(at).max(0),
+                "timing_authority":"next_at"});
+            if read.in_flight {
+                row["status_scope"] = json!("last_completed_attempt");
+            }
             if let Some(op_id) = op_id
                 && r.get::<_, Option<String>>(10)?.is_some()
             {
@@ -1746,9 +1750,13 @@ impl Store {
                 .max_by_key(|(_, ts)| *ts)
                 .expect("read floors");
                 row["operation_next_at"] = json!(fact.next_at);
+                row["timing_authority"] = json!("effective_next_at");
                 row["reconciliation_service_not_before"] = json!(service_floor);
                 row["historical"] = json!(row_historical);
                 row["confirmed_finality"] = json!(fact.state == "confirmed");
+                row["receipt_confirmed"] =
+                    json!(matches!(fact.state.as_str(), "confirmed" | "final"));
+                row["checkpoint_finality_recorded"] = json!(fact.state == "final");
                 row["nonblocking_for_fresh_work"] = json!(nonblocking_flat == Some(true));
                 row["settlement_window_closed"] = json!(disp.settlement_closed);
                 row["automatic_eligible"] = json!(disp.automatic_eligible);
@@ -3546,7 +3554,7 @@ impl Store {
             status["origin_delivery_windows"] = windows;
         }
         status["process_identity"] = json!("not_assessed");
-        status["evidence"] = json!("authenticated_hosted_response");
+        status["evidence"] = json!("local_only");
         status["finality"] = json!("node_reported_only");
         status["paid"] = json!("not_verified");
         snapshot.commit()?;
@@ -3901,6 +3909,7 @@ impl Store {
             "current_slot_index": current_slot_index,
             "terminal_slot_stage": terminal_slot_stage,
             "terminal_slot_outcome": terminal_slot_outcome,
+            "winner_committed": winner_slot_id.is_some(),
             "winner_retained": winner_retained,
             "has_incumbent": incumbent_slot_id.is_some(),
             "run_deadline_at": run_deadline_at,

@@ -3074,8 +3074,17 @@ async fn main() {
                     }
             ) || matches!(&cli.command, Command::Service { action, .. } if action != "status")
             {
-                data["authorization"] = json!({"required":true,"source":"explicit_command",
-                    "dry_run":data["dry_run"].as_bool().or_else(|| data["update"]["dry_run"].as_bool()).or_else(|| data["plan"]["dry_run"].as_bool()).unwrap_or(false)});
+                let is_dry_run = data["dry_run"]
+                    .as_bool()
+                    .or_else(|| data["update"]["dry_run"].as_bool())
+                    .or_else(|| data["plan"]["dry_run"].as_bool())
+                    .unwrap_or(false);
+                data["authorization"] = json!({
+                    "required": true,
+                    "source": "explicit_command",
+                    "dry_run": is_dry_run,
+                    "applies_to": if is_dry_run { "mutation_when_executed" } else { "executed_mutation" }
+                });
             }
             let ok = match kind {
                 "health" => data["healthy"].as_bool() == Some(true),

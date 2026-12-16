@@ -1475,7 +1475,7 @@ mod tests {
         let hs_out = render_human("health_summary", &health_summary, &ui);
         assert!(
             hs_out.contains("Observability: missing_usage_telemetry, slow_slot (max_slot=1m 35s, usage_coverage=partial (1/3)) (read-only; non-gating)")
-                && hs_out.contains("Network windows: primary only · 15m: #0 primary 9/10 ok [edge_unavailable=1] (<=250ms:8 <=1s:2) · 1h: #0 primary 39/40 ok [edge_unavailable=1] (<=250ms:35 <=1s:5)"),
+                && hs_out.contains("Network windows: primary only · 15m: #0 primary 9/10 ok [edge_unavailable=1] (<=250ms:8 250ms-1s:2) · 1h: #0 primary 39/40 ok [edge_unavailable=1] (<=250ms:35 250ms-1s:5)"),
             "{hs_out}"
         );
 
@@ -1513,7 +1513,7 @@ mod tests {
         let hs_out = render_human("health_summary", &hs, &ui);
         assert!(
             hs_out.contains(
-                "Disposition:  in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
+                "Disposition:  dispatch_in_flight=1 · review_or_blocking=2 · auto_wait=3 · retained_risk=4 (total=10)"
             ),
             "{hs_out}"
         );
@@ -1526,7 +1526,7 @@ mod tests {
         let reads_out = render_human("reads", &reads, &ui);
         assert!(
             reads_out.contains(
-                "Disposition: in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
+                "Disposition: dispatch_in_flight=1 · review_or_blocking=2 · auto_wait=3 · retained_risk=4 (total=10)"
             ),
             "{reads_out}"
         );
@@ -1573,8 +1573,8 @@ mod tests {
         let triage_out = render_human("recovery_triage", &triage, &ui);
         assert!(
             triage_out.contains(
-                "Disposition: in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
-            ) && triage_out.contains("hide_retired=true")
+                "Disposition: dispatch_in_flight=1 · review_or_blocking=2 · auto_wait=3 · retained_risk=4 (total=10)"
+            ) && triage_out.contains("hide_retired=true (samples hidden; totals unchanged)")
                 && triage_out.contains("retired_404=2 (1 binding-acked)")
                 && triage_out.contains("binding-acked")
                 && triage_out.contains(
@@ -1626,7 +1626,7 @@ mod tests {
         });
         let recent_out = render_human("epoch", &recent, &ui);
         assert!(
-            recent_out.contains("Recent local epochs: 1 of 2 requested local work epoch(s)")
+            recent_out.contains("Recent local epochs: 1/2 local work epoch(s)")
                 && recent_out.contains("work=42")
                 && recent_out.contains("page_rows=1")
                 && recent_out.contains("truncated (more: --before 99)")
@@ -1638,7 +1638,7 @@ mod tests {
         let st_out = render_human("status", &json!({"operational_disposition": disp}), &ui);
         assert!(
             st_out.contains(
-                "Disposition: in_flight=1 · blocker=2 · auto_wait=3 · retained_risk=4 (total=10)"
+                "Disposition: dispatch_in_flight=1 · review_or_blocking=2 · auto_wait=3 · retained_risk=4 (total=10)"
             ),
             "{st_out}"
         );
@@ -1662,6 +1662,174 @@ mod tests {
         assert!(
             ep_out.contains("Close discovery: matched (probed=[43, 44, 45, 46], matched=[44])"),
             "{ep_out}"
+        );
+    }
+
+    #[test]
+    fn wave5_human_renderers_cover_compact_identity_api_stale_finality_inflight_reads_and_unordered_triage()
+     {
+        let ui = Ui::fixed(1_700_000_000);
+
+        // 1. Compact health separates verified hosted identity from stale API identity reads.
+        let health = json!({
+            "healthy": true,
+            "checked_at": 1_700_000_000,
+            "hosted_identity_verified": true,
+            "hosted_identity": {"status": "verified"},
+            "components": {
+                "controller": {"state": "ok"},
+                "api": {
+                    "state": "degraded",
+                    "identity": {"state": "unknown", "reasons": ["stale_read_evidence"]},
+                    "lanes": {"answer": {"state": "ok"}, "judge": {"state": "ok"}, "mine": {"state": "ok"}}
+                }
+            },
+            "request_restrictions_count": 0
+        });
+        let health_out = render_human("health", &health, &ui);
+        assert!(
+            health_out.contains("identity=verified · reads=degraded (api identity stale)"),
+            "{health_out}"
+        );
+
+        // Omitted hosted_identity with no verified boolean says omitted (never manufactures unknown).
+        let health_omitted = json!({
+            "healthy": true,
+            "hosted_identity": {},
+            "components": {"api": {"state": "ok", "identity": {"state": "unknown", "reasons": ["stale_read_evidence"]}}},
+            "presentation": {"omitted_sections": ["hosted_identity"]}
+        });
+        let health_omitted_out = render_human("health", &health_omitted, &ui);
+        assert!(
+            health_omitted_out.contains("identity=omitted · reads=degraded (api identity stale)"),
+            "{health_omitted_out}"
+        );
+
+        // 2. Reads distinguishes last_completed on in-flight attempts, eligible on demand for idle 200 identity,
+        //    and names exact op IDs on grouped background earliest deadlines.
+        let reads = json!({
+            "sampled_at": 1_700_000_000,
+            "reads": [
+                {
+                    "owner": "account", "purpose": "identity", "state": "idle",
+                    "status": 200, "failures": 0, "next_at": 1_699_999_900
+                },
+                {
+                    "owner": "judge", "purpose": "receipt", "operation_id": 2513,
+                    "state": "in_flight", "started_at": 1_699_999_990,
+                    "status": 200, "failures": 1, "failure_category": "timeout"
+                },
+                {
+                    "owner": "mine", "purpose": "job", "operation_id": 101, "binding_revision": 1,
+                    "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true,
+                    "state": "idle", "status": 404, "failures": 10, "effective_next_at": 1_700_000_060
+                },
+                {
+                    "owner": "mine", "purpose": "job", "operation_id": 102, "binding_revision": 1,
+                    "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true,
+                    "state": "idle", "status": 404, "failures": 50, "effective_next_at": 1_700_000_300
+                },
+                {
+                    "owner": "mine", "purpose": "job", "operation_id": 103, "binding_revision": 1,
+                    "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true,
+                    "state": "idle", "status": 404, "failures": 20, "effective_next_at": 1_700_000_400
+                },
+                {
+                    "owner": "mine", "purpose": "job", "operation_id": 104, "binding_revision": 1,
+                    "dependency": "background_remote_work", "historical": true, "nonblocking_for_fresh_work": true,
+                    "state": "idle", "status": 404, "failures": 30, "effective_next_at": 1_700_000_500
+                }
+            ]
+        });
+        let reads_out = render_human("reads", &reads, &ui);
+        assert!(
+            reads_out.contains("account/identity · idle · HTTP 200 · eligible on demand")
+                && reads_out.contains("last_completed: HTTP 200 failures=1 (timeout) · in flight")
+                && reads_out.contains("max_failures=50 on op #102")
+                && reads_out.contains("on op #101"),
+            "{reads_out}"
+        );
+
+        // 3. Operations list and epoch distinguish receipt-confirmed from checkpoint finality and surface reconciliation reasons.
+        let ops = json!({
+            "operations": [
+                {
+                    "operation_id": 2708, "kind": "answer", "state": "confirmed",
+                    "epoch": 207, "updated_at": 1_700_000_000,
+                    "has_job_id": true, "has_txid": true,
+                    "reconciliation": {"reason": "awaiting_checkpoint_finality"}
+                }
+            ]
+        });
+        let ops_out = render_human("operations_list", &ops, &ui);
+        assert!(
+            ops_out.contains("confirmed (receipt confirmed; checkpoint not recorded)")
+                && ops_out.contains("reconcile=awaiting_checkpoint_finality"),
+            "{ops_out}"
+        );
+
+        let ep = json!({
+            "work_epoch": 207,
+            "close_epoch": null,
+            "summary": {"graded": 0, "passed": 0, "failed": 0, "expired": 0, "pending_as_of_close": 0, "unknown_answer_outcomes": 1},
+            "rows": [
+                {"operation_id": 2708, "kind": "answer", "work_epoch": 207, "local_effect": "confirmed", "settlement": {"status": "unknown"}}
+            ]
+        });
+        let ep_out = render_human("epoch", &ep, &ui);
+        assert!(
+            ep_out.contains("work=207 close_report=unknown")
+                && ep_out.contains("unknown_outcomes=1")
+                && ep_out.contains("local=confirmed (receipt confirmed; checkpoint not recorded)"),
+            "{ep_out}"
+        );
+
+        // 4. Triage renders unordered observations without fake chronological arrows and labels single positive outcomes cleanly.
+        let triage = json!({
+            "total_unresolved": 2,
+            "actionable_count": 0,
+            "retained_count": 2,
+            "active_background_bound_count": 2,
+            "retired_bound_count": 0,
+            "buckets": {
+                "current_bound": {
+                    "count": 2,
+                    "by_lane": {"judge": 2},
+                    "sample_operation_ids": [2515, 2518],
+                    "sample_items": [
+                        {
+                            "operation_id": 2515,
+                            "category_history": ["timeout", "503:invalid_json"],
+                            "observations_ordered": false
+                        },
+                        {
+                            "operation_id": 2518,
+                            "last_http_status": 200,
+                            "last_error_category": null,
+                            "last_outcome_reason": "included",
+                            "category_history": ["200:included"],
+                            "observations_ordered": true
+                        }
+                    ]
+                }
+            }
+        });
+        let triage_out = render_human("recovery_triage", &triage, &ui);
+        assert!(
+            triage_out.contains("#2515 (unordered: timeout; 503:http_5xx(body:invalid_json))")
+                && !triage_out.contains("timeout -> 503")
+                && triage_out.contains("#2518 (HTTP 200 · outcome=included)")
+                && triage_out.contains("pollable bound ops incl. checkpoint receipts"),
+            "{triage_out}"
+        );
+
+        // 5. Logs footer directs operators to reads --all / status for repeated poll failures.
+        let logs =
+            json!([{"id": 1, "at": 1_700_000_000, "level": "info", "code": "receipt_confirmed"}]);
+        let logs_out = render_human("logs", &logs, &ui);
+        assert!(
+            logs_out.contains("agmi reads --all") && logs_out.contains("agmi status"),
+            "{logs_out}"
         );
     }
 }

@@ -193,6 +193,32 @@ fn safe_native_reason_code(value: &Value) -> Option<&'static str> {
 
 /// Closed allowlist for `operation_evidence.evidence` (`error_category` / `reason`)
 /// so unrecognized or corrupted journal text can never leak onto public diagnostic views.
+fn is_positive_outcome_label(label: &str) -> bool {
+    matches!(
+        label,
+        "queued" | "included" | "completed" | "confirmed" | "final"
+    )
+}
+
+struct TriageDiagnosticTail {
+    last_http_status: Option<u16>,
+    last_error_category: Option<&'static str>,
+    last_error_source: Option<&'static str>,
+    last_outcome_reason: Option<&'static str>,
+    last_outcome_source: Option<&'static str>,
+    category_history: Vec<String>,
+    observations_ordered: bool,
+    last_observed_at: Option<i64>,
+}
+
+fn triage_source_name(seq: u8) -> &'static str {
+    match seq {
+        0 => "operation_evidence",
+        1 => "read_state",
+        _ => "model_attempt",
+    }
+}
+
 fn safe_operation_evidence_label(raw: &str) -> &'static str {
     match raw {
         "queued" => "queued",
@@ -2538,29 +2564,47 @@ impl Store {
             .collect())
     }
 
-    /// Merge retained diagnostic observations chronologically by attributable observation
-    /// timestamp using strictly closed enum/static-label allowlists. Observations without an
-    /// attributable timestamp retain unknown timing (never synthesized from creation, update,
-    /// read-start, or cancellation timestamps) and cannot outrank dated observations.
+    /// Merge retained diagnostic observations by attributable observation timestamp using
+    /// strictly closed enum/static-label allowlists. Observations without an attributable
+    /// timestamp retain unknown timing (never synthesized from creation, update, read-start,
+    /// or cancellation timestamps) and cannot outrank dated observations; when undated and
+    /// dated observations coexist, `observations_ordered` is `false` so renderers do not
+    /// present a fake chronological timeline. Positive outcome reasons (`included`, `queued`,
+    /// `completed`) are separated into `last_outcome_reason` rather than `last_error_category`.
     fn build_triage_diagnostic_tail(
         evidence_observed_at: Option<i64>,
         evidence_raw: Option<&str>,
         model_attempt_raw: Option<&str>,
         reads: &[(Option<i64>, Option<u16>, Option<String>)],
-    ) -> (Option<u16>, Option<&'static str>, Vec<String>, Option<i64>) {
-        let mut dated: Vec<(i64, u8, Option<u16>, Option<&'static str>)> = Vec::new();
-        let mut undated: Vec<(u8, Option<u16>, Option<&'static str>)> = Vec::new();
+    ) -> TriageDiagnosticTail {
+        type DatedEntry = (
+            i64,
+            u8,
+            Option<u16>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        type UndatedEntry = (u8, Option<u16>, Option<&'static str>, Option<&'static str>);
+        let mut dated: Vec<DatedEntry> = Vec::new();
+        let mut undated: Vec<UndatedEntry> = Vec::new();
         if let Some(ev) = evidence_raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) {
             let st = ev["status"].as_u64().and_then(|s| u16::try_from(s).ok());
-            let cat = ev["error_category"]
+            let err_cat = ev["error_category"]
                 .as_str()
-                .or_else(|| ev["reason"].as_str())
                 .map(safe_operation_evidence_label);
-            if st.is_some() || cat.is_some() {
+            let reason_lbl = ev["reason"].as_str().map(safe_operation_evidence_label);
+            let (error_cat, outcome_lbl) = match (err_cat, reason_lbl) {
+                (Some(err), Some(r)) if is_positive_outcome_label(r) => (Some(err), Some(r)),
+                (Some(err), _) => (Some(err), None),
+                (None, Some(r)) if is_positive_outcome_label(r) => (None, Some(r)),
+                (None, Some(r)) => (Some(r), None),
+                (None, None) => (None, None),
+            };
+            if st.is_some() || error_cat.is_some() || outcome_lbl.is_some() {
                 if let Some(ts) = evidence_observed_at {
-                    dated.push((ts, 0, st, cat));
+                    dated.push((ts, 0, st, error_cat, outcome_lbl));
                 } else {
-                    undated.push((0, st, cat));
+                    undated.push((0, st, error_cat, outcome_lbl));
                 }
             }
         }
@@ -2568,9 +2612,9 @@ impl Store {
             let mapped_cat = cat.as_deref().map(safe_read_category);
             if st.is_some() || mapped_cat.is_some() {
                 if let Some(ts) = fail_at {
-                    dated.push((*ts, 1, *st, mapped_cat));
+                    dated.push((*ts, 1, *st, mapped_cat, None));
                 } else {
-                    undated.push((1, *st, mapped_cat));
+                    undated.push((1, *st, mapped_cat, None));
                 }
             }
         }
@@ -2585,30 +2629,42 @@ impl Store {
                 .map(|val| safe_native_reason_code(val).unwrap_or("unrecognized_reason"));
             if rc.is_some() {
                 if let Some(ts) = ts {
-                    dated.push((ts, 2, None, rc));
+                    dated.push((ts, 2, None, rc, None));
                 } else {
-                    undated.push((2, None, rc));
+                    undated.push((2, None, rc, None));
                 }
             }
         }
-        dated.sort_by_key(|(ts, seq, _, _)| (*ts, *seq));
-        let last_observed_at = dated.last().map(|(ts, _, _, _)| *ts);
+        dated.sort_by_key(|(ts, seq, _, _, _)| (*ts, *seq));
+        let last_observed_at = dated.last().map(|(ts, _, _, _, _)| *ts);
+        let observations_ordered = undated.is_empty() || (dated.is_empty() && undated.len() <= 1);
 
         let mut last_status: Option<u16> = None;
         let mut last_cat: Option<&'static str> = None;
+        let mut last_err_src: Option<&'static str> = None;
+        let mut last_outcome: Option<&'static str> = None;
+        let mut last_outcome_src: Option<&'static str> = None;
         let mut history: Vec<String> = Vec::new();
-        let ordered = undated
-            .into_iter()
-            .map(|(_, st, cat)| (st, cat))
-            .chain(dated.into_iter().map(|(_, _, st, cat)| (st, cat)));
-        for (status, clean_cat) in ordered {
+        let ordered = undated.into_iter().chain(
+            dated
+                .into_iter()
+                .map(|(_, seq, st, err, out)| (seq, st, err, out)),
+        );
+        for (seq, status, err_cat, outcome_lbl) in ordered {
+            let source = triage_source_name(seq);
             if let Some(s) = status {
                 last_status = Some(s);
             }
-            if let Some(c) = clean_cat {
+            if let Some(c) = err_cat {
                 last_cat = Some(c);
+                last_err_src = Some(source);
             }
-            let token = match (status, clean_cat) {
+            if let Some(o) = outcome_lbl {
+                last_outcome = Some(o);
+                last_outcome_src = Some(source);
+            }
+            let display_lbl = err_cat.or(outcome_lbl);
+            let token = match (status, display_lbl) {
                 (Some(s), Some(c)) => Some(format!("{s}:{c}")),
                 (Some(s), None) => Some(s.to_string()),
                 (None, Some(c)) => Some(c.to_owned()),
@@ -2623,7 +2679,16 @@ impl Store {
         if history.len() > 5 {
             history.drain(..history.len() - 5);
         }
-        (last_status, last_cat, history, last_observed_at)
+        TriageDiagnosticTail {
+            last_http_status: last_status,
+            last_error_category: last_cat,
+            last_error_source: last_err_src,
+            last_outcome_reason: last_outcome,
+            last_outcome_source: last_outcome_src,
+            category_history: history,
+            observations_ordered,
+            last_observed_at,
+        }
     }
 
     /// Read-only uncertainty triage grouped by current vs. historical, bound vs. unbound,
@@ -2867,13 +2932,12 @@ impl Store {
                     } else {
                         Vec::new()
                     };
-                    let (last_http_status, last_error_category, category_history, last_observed_at) =
-                        Store::build_triage_diagnostic_tail(
-                            seed.evidence_observed_at,
-                            seed.evidence_raw.as_deref(),
-                            seed.model_attempt_raw.as_deref(),
-                            &reads,
-                        );
+                    let tail = Store::build_triage_diagnostic_tail(
+                        seed.evidence_observed_at,
+                        seed.evidence_raw.as_deref(),
+                        seed.model_attempt_raw.as_deref(),
+                        &reads,
+                    );
                     let mut item = json!({
                         "operation_id": seed.id,
                         "kind": seed.kind,
@@ -2881,11 +2945,21 @@ impl Store {
                         "epoch": seed.epoch,
                         "epoch_relation": epoch_relation(seed.epoch, self.latest_epoch),
                         "acknowledged": seed.acknowledged,
-                        "last_observed_at": last_observed_at,
-                        "last_http_status": last_http_status,
-                        "last_error_category": last_error_category,
-                        "category_history": category_history,
+                        "last_observed_at": tail.last_observed_at,
+                        "last_http_status": tail.last_http_status,
+                        "last_error_category": tail.last_error_category,
+                        "category_history": tail.category_history,
+                        "observations_ordered": tail.observations_ordered,
                     });
+                    if let Some(err_source) = tail.last_error_source {
+                        item["last_error_source"] = json!(err_source);
+                    }
+                    if let Some(outcome_reason) = tail.last_outcome_reason {
+                        item["last_outcome_reason"] = json!(outcome_reason);
+                    }
+                    if let Some(outcome_source) = tail.last_outcome_source {
+                        item["last_outcome_source"] = json!(outcome_source);
+                    }
                     if seed.settlement_window_closed {
                         item["settlement_window_closed"] = json!(true);
                         item["automatic_eligible"] = json!(false);

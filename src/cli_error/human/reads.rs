@@ -87,6 +87,21 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
         if failures > 0 {
             let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
         }
+    } else if row.is_in_flight() {
+        let mut prior = Vec::new();
+        if let Some(status) = row.status {
+            prior.push(format!("HTTP {status}"));
+        }
+        if failures > 0 {
+            prior.push(format!("failures={}", ui.warn(&failures.to_string())));
+        }
+        if let Some(cat) = row.failure_category.as_deref() {
+            let display_cat = format_http_category(row.status, cat);
+            prior.push(format!("({})", ui.err(&display_cat)));
+        }
+        if !prior.is_empty() {
+            let _ = write!(out, " · last_completed: {}", prior.join(" "));
+        }
     } else {
         if let Some(status) = row.status {
             let _ = write!(out, " · HTTP {status}");
@@ -163,7 +178,11 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
         if is_future {
             let _ = write!(out, " · next {}{note}", ui.format_ts(next_at));
         } else if next_at > 0 {
-            let _ = write!(out, " · due now{note}");
+            if purpose == "identity" && row.status == Some(200) && failures == 0 {
+                let _ = write!(out, " · eligible on demand{note}");
+            } else {
+                let _ = write!(out, " · due now{note}");
+            }
         } else if let Some((streak, required)) = row.reconfirming_404() {
             let _ = write!(out, " · {}", format_confirming_404_label(streak, required));
         }
@@ -272,16 +291,19 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
                 && matches!(r.reconfirming_404(), Some((s, _)) if s > 0)
         })
         .count();
-    let effective_ts = |r: &&ReadRowView| -> Option<i64> { r.polling_next_at() };
-    let any_due_now = bg
+    let effective_ts = |r: &&ReadRowView| -> Option<(i64, Option<i64>)> {
+        Some((r.polling_next_at()?, r.operation_id))
+    };
+    let due_now_op = bg
         .iter()
         .filter_map(effective_ts)
-        .any(|ts| ts > 0 && ts <= ui.now_unix);
+        .filter(|(ts, _)| *ts > 0 && *ts <= ui.now_unix)
+        .min_by_key(|(ts, _)| *ts);
     let earliest_next = bg
         .iter()
         .filter_map(effective_ts)
-        .filter(|&ts| ts > ui.now_unix)
-        .min();
+        .filter(|(ts, _)| *ts > ui.now_unix)
+        .min_by_key(|(ts, _)| *ts);
     let worst = |retired: bool| {
         bg.iter()
             .filter(|r| r.is_retired() == retired)
@@ -318,10 +340,18 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
     } else if let Some((f, op)) = worst(true) {
         let _ = write!(out, " · max_failures={f} on op #{op} (retired)");
     }
-    if any_due_now {
-        let _ = write!(out, " · next due now");
-    } else if let Some(ts) = earliest_next {
-        let _ = write!(out, " · next {}", ui.format_ts(ts));
+    if let Some((_, op)) = due_now_op {
+        if let Some(op_id) = op {
+            let _ = write!(out, " · next due now on op #{op_id}");
+        } else {
+            let _ = write!(out, " · next due now");
+        }
+    } else if let Some((ts, op)) = earliest_next {
+        if let Some(op_id) = op {
+            let _ = write!(out, " · earliest next {} on op #{op_id}", ui.format_ts(ts));
+        } else {
+            let _ = write!(out, " · earliest next {}", ui.format_ts(ts));
+        }
     } else if retired_404 == bg.len() {
         let _ = write!(out, " · polling retired");
     } else if retired_404 + closed_settlement == bg.len() {

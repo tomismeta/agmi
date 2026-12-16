@@ -588,6 +588,7 @@ pub(super) struct DiagnosticView {
     pub(super) sampled_at: Option<i64>,
     pub(super) healthy: Option<bool>,
     pub(super) attention_required: Option<bool>,
+    pub(super) hosted_identity_verified: Option<bool>,
     pub(super) reads_truncated: Option<bool>,
     #[serde(deserialize_with = "de_default")]
     pub(super) presentation: PresentationView,
@@ -1123,6 +1124,14 @@ pub(super) struct OperationWaitView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct OperationReconciliationView {
+    pub(super) status: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) cadence_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct OperationRowView {
     pub(super) operation_id: Option<i64>,
     pub(super) kind: Option<String>,
@@ -1136,7 +1145,7 @@ pub(super) struct OperationRowView {
     #[serde(deserialize_with = "de_default")]
     pub(super) wait: OperationWaitView,
     #[serde(deserialize_with = "de_default")]
-    pub(super) reconciliation: StatusFieldView,
+    pub(super) reconciliation: OperationReconciliationView,
     #[serde(deserialize_with = "de_obj")]
     pub(super) naturalness: Option<NaturalnessView>,
 }
@@ -1304,6 +1313,8 @@ pub(super) struct TriageSampleItemView {
     pub(super) epoch_relation: Option<String>,
     pub(super) last_http_status: Option<u64>,
     pub(super) last_error_category: Option<String>,
+    pub(super) last_outcome_reason: Option<String>,
+    pub(super) observations_ordered: Option<bool>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) category_history: Vec<String>,
     pub(super) polling_retired: Option<bool>,

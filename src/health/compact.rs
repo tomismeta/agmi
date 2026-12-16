@@ -8,7 +8,7 @@ const OBSERVATION_FIELDS: &str = "status,owner,purpose,operation_id,binding_revi
 const UNCERTAINTY_SUMMARY_FIELDS: &str =
     "unresolved_effects,unresolved_model_attempts,awaiting_checkpoint_finality,total_tracked";
 const OPERATIONAL_DISPOSITION_FIELDS: &str =
-    "in_flight,blocker,auto_wait,retained_risk,unassessed,total";
+    "scope,in_flight,blocker,auto_wait,retained_risk,unassessed,total";
 const SECTION_FIELDS: &str = "status,issues,evidence,evidence_fresh,attention_required,unresolved_effects,historical_eligible_answers,capacity_exempt_answers,unresolved_model_attempts,background_remote_work,retained_uncertainty_nonblocking_lanes,other_unresolved_scope,state_filesystem,epoch,answered,source,version,commit,target,dirty,build_profile,build_timestamp,observed_at,last_verified_at,rejection,legacy_failure,answer,judge,mine,pending,required,format,reason,direct_network_requests,direct_model_calls,unknown_submissions_replayed,model_attempts_abandoned,configuration_changed,pause_state_changed,identity_verified,read_deadlines_reset,restored_runtime_may_participate";
 const POLICY_SECTION_FIELDS: &str = "read_http_seconds,http_seconds,model_seconds,poll_seconds,retry_seconds,backoff_max_seconds,jitter_seconds,observation_max_age_seconds,each_epoch,max_attempts_per_work,max_uncertain_replacements_per_work,while_blocked,retry_uncertain,mode,max_unresolved_operations,uncertainty_grace_seconds,retry_uncertain_answers,uncertain_answer_retry_seconds,max_answer_attempts_per_epoch,max_historical_unknown_answers,historical_unknown_answer_capacity,interval_seconds,discovery_retry_seconds,discovery_backoff_max_seconds";
 const OBS_KEYS: [&str; 3] = [
@@ -421,6 +421,76 @@ fn minimal_component_entry(source_entry: &Value, include_mode: bool) -> Option<V
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+pub(crate) fn minimal_hosted_identity(source: &Value) -> Option<Value> {
+    let hi = source.get("hosted_identity")?.as_object()?;
+    let mut out = serde_json::Map::new();
+    if let Some(status) = hi
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 32)
+    {
+        out.insert("status".to_owned(), json!(status));
+    }
+    if let Some(rej) = hi
+        .get("rejection")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+    {
+        out.insert("rejection".to_owned(), json!(rej));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn minimal_api_identity_and_lanes(
+    source: &Value,
+    current: &Value,
+) -> (Option<Value>, Option<Value>) {
+    let api_src = source.get("components").and_then(|c| c.get("api"));
+    let api_cur = current.get("components").and_then(|c| c.get("api"));
+    let id_src = api_src
+        .and_then(|a| a.get("identity"))
+        .or_else(|| api_cur.and_then(|a| a.get("identity")));
+    let identity = id_src.and_then(|id| {
+        let state = id
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 32)?;
+        let mut obj = serde_json::Map::new();
+        obj.insert("state".to_owned(), json!(state));
+        if let Some(reasons) = id.get("reasons").and_then(Value::as_array) {
+            let kept: Vec<Value> = reasons
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|r| !r.is_empty() && r.len() <= 48)
+                .take(2)
+                .map(|r| json!(r))
+                .collect();
+            if !kept.is_empty() {
+                obj.insert("reasons".to_owned(), Value::Array(kept));
+            }
+        }
+        Some(Value::Object(obj))
+    });
+    let lanes_src = api_src
+        .and_then(|a| a.get("lanes"))
+        .or_else(|| api_cur.and_then(|a| a.get("lanes")));
+    let lanes = lanes_src.and_then(Value::as_object).and_then(|map| {
+        let mut out = serde_json::Map::new();
+        for lane in LANES {
+            if let Some(state) = map
+                .get(lane)
+                .and_then(|v| v.get("state"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 32)
+            {
+                out.insert(lane.to_owned(), json!({ "state": state }));
+            }
+        }
+        (!out.is_empty()).then_some(Value::Object(out))
+    });
+    (identity, lanes)
+}
+
 fn minimal_components(source: &Value, current: &Value, background: Value) -> Value {
     let mut comps = serde_json::Map::new();
     if let Some(ctrl) = minimal_component_entry(&source["components"]["controller"], false)
@@ -447,6 +517,13 @@ fn minimal_components(source: &Value, current: &Value, background: Value) -> Val
         .filter(|s| !s.is_empty() && s.len() <= 32)
     {
         api.insert("state".to_owned(), json!(state));
+    }
+    let (api_id, api_lanes) = minimal_api_identity_and_lanes(source, current);
+    if let Some(id) = api_id {
+        api.insert("identity".to_owned(), id);
+    }
+    if let Some(lanes) = api_lanes {
+        api.insert("lanes".to_owned(), lanes);
     }
     api.insert("background_resources".to_owned(), background);
     api.insert("details_omitted".to_owned(), json!(true));
@@ -630,7 +707,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         if source["work"][lane]["answerloop"].is_object() {
             let mut al_compact = fields(
                 &source["work"][lane]["answerloop"],
-                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused",
+                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_committed,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused",
                 &mut truncated,
             );
             if source["work"][lane]["answerloop"]["observability"].is_object() {
@@ -927,6 +1004,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         let api_state = source["components"]["api"]["state"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 32);
+        let (api_id, api_lanes) = minimal_api_identity_and_lanes(source, &out);
         let mut api_compact = json!({
             "resources": [],
             "resources_count": resources.map(Vec::len),
@@ -937,8 +1015,22 @@ pub fn compact_diagnostics(data: &mut Value) {
         if let Some(state) = api_state {
             api_compact["state"] = json!(state);
         }
+        if let Some(id) = api_id {
+            api_compact["identity"] = id;
+        }
+        if let Some(lanes) = api_lanes {
+            api_compact["lanes"] = lanes;
+        }
         out["components"]["api"] = api_compact;
         push_omitted_unique(&mut omitted, "work_detail_and_api");
+        truncated = true;
+        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
+    }
+    if !fits && out.get("origin_delivery_windows").is_some() {
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("origin_delivery_windows");
+        }
+        push_omitted_unique(&mut omitted, "origin_delivery_windows");
         truncated = true;
         fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }
@@ -962,7 +1054,15 @@ pub fn compact_diagnostics(data: &mut Value) {
         if fits {
             break;
         }
-        if out[name].is_object() {
+        if name == "hosted_identity" && out[name].is_object() {
+            let trimmed = minimal_hosted_identity(source).unwrap_or_else(|| json!({}));
+            if out[name] != trimmed {
+                out[name] = trimmed;
+                push_omitted_unique(&mut omitted, name);
+                truncated = true;
+                fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
+            }
+        } else if out[name].is_object() {
             out[name] = json!({});
             push_omitted_unique(&mut omitted, name);
             truncated = true;
@@ -984,6 +1084,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         let preserved_caps = minimal_effective_capabilities(source, &out);
         let preserved_comps = minimal_components(source, &out, background);
         let preserved_participation = minimal_participation(source, &out);
+        let preserved_identity = minimal_hosted_identity(source);
         for (name, value) in out.as_object_mut().expect("compact object") {
             if value.is_object()
                 && !matches!(
@@ -1010,6 +1111,9 @@ pub fn compact_diagnostics(data: &mut Value) {
         }
         if let Some(part) = preserved_participation {
             out["participation"] = part;
+        }
+        if let Some(hi) = preserved_identity {
+            out["hosted_identity"] = hi;
         }
         out["components"] = preserved_comps;
         for lane in LANES {
@@ -1058,14 +1162,6 @@ pub fn compact_diagnostics(data: &mut Value) {
             scoped_work(&mut out["work"][lane], work, &mut truncated);
         }
         push_omitted_unique(&mut omitted, "extended_details");
-        truncated = true;
-        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
-    }
-    if !fits && out.get("origin_delivery_windows").is_some() {
-        if let Some(obj) = out.as_object_mut() {
-            obj.remove("origin_delivery_windows");
-        }
-        push_omitted_unique(&mut omitted, "origin_delivery_windows");
         truncated = true;
         fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }
@@ -1158,6 +1254,7 @@ fn trim_hard_floor_to_budget(
         return;
     }
     let preserved_participation = minimal_participation(source, out);
+    let preserved_identity = minimal_hosted_identity(source);
     if let Some(obj) = out.as_object_mut() {
         for name in [
             "release_advisory",
@@ -1191,6 +1288,9 @@ fn trim_hard_floor_to_budget(
     }
     if let Some(part) = preserved_participation {
         out["participation"] = part;
+    }
+    if let Some(hi) = preserved_identity {
+        out["hosted_identity"] = hi;
     }
     if within_budget(out) {
         return;

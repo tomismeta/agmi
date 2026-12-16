@@ -147,9 +147,24 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
     let _ = writeln!(out);
 
     let api = &view.diag.components.api;
+    let api_identity_note = match api.identity.state.as_deref() {
+        Some("ok") | None => String::new(),
+        Some(other) => {
+            if api
+                .identity
+                .reasons
+                .iter()
+                .any(|r| r == "stale_read_evidence")
+            {
+                " (api identity stale)".to_owned()
+            } else {
+                format!(" (api identity {other})")
+            }
+        }
+    };
     let reads_state =
         if view.diag.reads_truncated == Some(true) || api.resources_truncated == Some(true) {
-            ui.warn("truncated")
+            format!("{}{api_identity_note}", ui.warn("truncated"))
         } else if let Some(lanes) = &api.lanes {
             if api.identity.state.as_deref().is_some_and(|s| s != "ok")
                 || LaneId::NAMES.iter().any(|l| {
@@ -159,10 +174,21 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
                         .is_some_and(|s| !matches!(s, "ok" | "disabled"))
                 })
             {
-                ui.warn("degraded")
+                format!("{}{api_identity_note}", ui.warn("degraded"))
             } else {
                 ui.ok("clear")
             }
+        } else if let Some(state) = api.state.as_deref() {
+            let label = if state == "ok" && !api_identity_note.is_empty() {
+                ui.warn("degraded")
+            } else if state == "ok" {
+                ui.ok("clear")
+            } else {
+                ui.status_badge(state)
+            };
+            format!("{label}{api_identity_note}")
+        } else if !api_identity_note.is_empty() {
+            format!("{}{api_identity_note}", ui.warn("degraded"))
         } else {
             ui.dim("details_omitted")
         };
@@ -170,11 +196,25 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         .request_restrictions_count
         .or_else(|| view.request_restrictions.as_ref().map(|r| r.len() as u64))
         .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    let hosted_identity_label = if let Some(status) = view.hosted_identity.status.as_deref() {
+        ui.status_badge(status)
+    } else if view.diag.hosted_identity_verified == Some(true) {
+        ui.status_badge("verified")
+    } else if view
+        .diag
+        .presentation
+        .omitted_sections
+        .iter()
+        .any(|s| s == "hosted_identity" || s == "extended_details")
+    {
+        ui.dim("omitted")
+    } else {
+        ui.status_badge("unknown")
+    };
     let _ = writeln!(
         out,
-        "  {}      identity={} · reads={reads_state} · restrictions={restrictions}",
+        "  {}      identity={hosted_identity_label} · reads={reads_state} · restrictions={restrictions}",
         ui.bold("Upstream:"),
-        ui.status_badge(view.hosted_identity.status.as_deref().unwrap_or("unknown"))
     );
 
     let eff = opt_u64(

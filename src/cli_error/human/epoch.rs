@@ -45,7 +45,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         let recent: RecentEpochsView = views::from_value(data);
         let _ = writeln!(
             out,
-            "{} {} of {} requested local work epoch(s) {}",
+            "{} {}/{} local work epoch(s) {}",
             ui.bold("Recent local epochs:"),
             fmt_opt_u64(recent.returned_epochs),
             fmt_opt_u64(recent.requested_epochs),
@@ -95,7 +95,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let view: EpochView = views::from_value(data);
     let _ = writeln!(
         out,
-        "{} work={} close={} {}",
+        "{} work={} close_report={} {}",
         ui.bold("Epoch evidence:"),
         fmt_opt_u64(view.work_epoch),
         fmt_opt_u64(view.close_epoch),
@@ -104,7 +104,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let s = &view.summary;
     let _ = write!(
         out,
-        "Answers: graded={} passed={} failed={} expired={} pending_as_of_close={} unknown={}",
+        "Answers: graded={} passed={} failed={} expired={} pending_as_of_close={} unknown_outcomes={}",
         fmt_opt_u64(s.graded),
         fmt_opt_u64(s.passed),
         fmt_opt_u64(s.failed),
@@ -303,13 +303,21 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
             if local_effect == "final" && settlement == "unknown" {
                 has_unsettled_local_final = true;
             }
+            let local_badge = if local_effect == "confirmed" {
+                format!(
+                    "{} {}",
+                    ui.status_badge(local_effect),
+                    ui.dim("(receipt confirmed; checkpoint not recorded)")
+                )
+            } else {
+                ui.status_badge(local_effect)
+            };
             let _ = write!(
                 out,
-                "  {:<6} {:<6} epoch={:<6} local={} · settlement={}",
+                "  {:<6} {:<6} epoch={:<6} local={local_badge} · settlement={}",
                 op_hash(row.operation_id),
                 kind,
                 opt_u64(row.work_epoch, "-"),
-                ui.status_badge(local_effect),
                 ui.status_badge(settlement)
             );
             if kind == "answer" {
@@ -589,16 +597,32 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
         if let Some(reason) = op.wait.reason.as_deref() {
             flags.push(format!("wait={reason}"));
         }
-        if let Some(rec) = op.reconciliation.status.as_deref().filter(|s| *s != "none") {
+        let rec_reason = op
+            .reconciliation
+            .cadence_reason
+            .as_deref()
+            .or(op.reconciliation.reason.as_deref())
+            .or(op.reconciliation.status.as_deref())
+            .filter(|s| *s != "none");
+        if let Some(rec) = rec_reason {
             flags.push(format!("reconcile={rec}"));
         }
+        let state_raw = op.state.as_deref().unwrap_or("unknown");
+        let state_badge = if state_raw == "confirmed" {
+            format!(
+                "{} {}",
+                ui.status_badge(state_raw),
+                ui.dim("(receipt confirmed; checkpoint not recorded)")
+            )
+        } else {
+            ui.status_badge(state_raw)
+        };
         let _ = write!(
             out,
-            "  {:<6} {:<6} epoch={:<6} {} · updated {updated}",
+            "  {:<6} {:<6} epoch={:<6} {state_badge} · updated {updated}",
             op_hash(op.operation_id),
             op.kind.as_deref().unwrap_or("unknown"),
             opt_u64(op.epoch, "-"),
-            ui.status_badge(op.state.as_deref().unwrap_or("unknown"))
         );
         if !flags.is_empty() {
             let _ = write!(out, " · [{}]", flags.join(", "));
@@ -695,6 +719,11 @@ pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
             let _ = writeln!(out, "{}  {kind:<6}  {event}{suffix}", ui.dim(&ts));
         }
     }
+    let _ = writeln!(
+        out,
+        "{}",
+        ui.dim("Transition events only; use `agmi reads --all` for per-read backoff/404 status and `agmi status` for rolling network windows.")
+    );
 }
 
 pub(super) fn render_agents(out: &mut String, data: &Value, ui: &Ui) {

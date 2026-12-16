@@ -1508,6 +1508,7 @@ fn wave4_operational_disposition_reconciles_across_status_health_summary_reads_t
     let reads = reads_projection(&cfg).unwrap();
 
     let expected = json!({
+        "scope": "tracked_operations",
         "in_flight": 1,
         "blocker": 2,
         "auto_wait": 2,
@@ -1599,6 +1600,7 @@ fn wave4_r1_w4_04_disposition_classifies_capacity_and_strict_admission_blockers(
 
     // Case A: Bounded(1) Mine lane at capacity with 1 pollable bound job -> blocker=1, auto_wait=0 across ALL surfaces!
     let expected = json!({
+        "scope": "tracked_operations",
         "in_flight": 0,
         "blocker": 1,
         "auto_wait": 0,
@@ -1658,5 +1660,142 @@ fn wave4_r1_w4_04_disposition_classifies_capacity_and_strict_admission_blockers(
     assert_eq!(
         rd_b["operational_disposition"], expected,
         "strict reads: {rd_b}"
+    );
+}
+
+#[test]
+fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_15kib_and_cleans_stale_omission()
+ {
+    // Use real allowlisted fields sized > 15 KiB so deep compaction (`work_detail_and_api`,
+    // `origin_delivery_windows`, `hosted_identity`, and `origin_delivery_endpoints`) executes.
+    let pad = "r".repeat(155);
+    let pad_reasons = vec![pad.clone(); 8];
+    let closure = json!({
+        "state": "not_closed", "status": pad, "reason": pad, "progress": pad,
+        "next_action": pad, "evidence": pad, "failure_category": pad,
+        "resolution": pad, "retry_floor": pad, "reasons": pad_reasons
+    });
+    let mut big = json!({
+        "healthy": true,
+        "checked_at": 1_797_379_000_i64,
+        "sampled_at": 1_797_379_000_i64,
+        "hosted_identity_verified": true,
+        "hosted_identity": {
+            "status": "verified",
+            "rejection": null,
+            "observed_at": 1_797_378_038_i64,
+            "last_verified_at": 1_797_378_038_i64,
+            "reason": pad
+        },
+        "components": {
+            "controller": {"state": "ok", "reasons": pad_reasons},
+            "database": {"state": "ok", "reasons": pad_reasons},
+            "answer": {"state": "ok", "mode": "active", "reasons": pad_reasons},
+            "judge": {"state": "ok", "mode": "active", "reasons": pad_reasons},
+            "mine": {"state": "ok", "mode": "active", "reasons": pad_reasons},
+            "api": {
+                "state": "degraded",
+                "identity": {
+                    "state": "unknown",
+                    "reasons": ["stale_read_evidence", "extra_reason_2", "extra_reason_3"],
+                    "observed_at": 1_797_378_038_i64
+                },
+                "lanes": {
+                    "answer": {"state": "ok", "reasons": pad_reasons},
+                    "judge": {"state": "degraded", "reasons": pad_reasons},
+                    "mine": {"state": "ok", "reasons": pad_reasons}
+                },
+                "resources": (0..40).map(|i| json!({
+                    "owner": "judge",
+                    "purpose": "job",
+                    "resource": format!("res-{i}-{}", "z".repeat(120)),
+                    "status": 503,
+                    "failure_category": "http_5xx",
+                    "operation_id": i
+                })).collect::<Vec<_>>()
+            }
+        },
+        "lane_controls": {
+            "answer": {"paused": false, "authoritative_closure": closure},
+            "judge": {"paused": false, "authoritative_closure": closure},
+            "mine": {"paused": false, "authoritative_closure": closure}
+        },
+        "migration": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+        "legacy_observation": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+        "desired_capabilities": {"answer": pad, "judge": pad, "mine": pad, "reason": pad, "issues": pad_reasons},
+        "origin_delivery": {
+            "enabled": true,
+            "policy_revision": "a".repeat(64),
+            "configured_origins": 2,
+            "preferred_index": 0,
+            "last_switch_at": 1_797_378_900_i64,
+            "preference_until": null,
+            "last_switch_reason": "edge_unavailable",
+            "failover_count": 2,
+            "last_failover_at": 1_797_378_500_i64,
+            "logical_requests_attempting_fallback": 10,
+            "usable_fallback_completions": 8,
+            "origins": [
+                {"index": 0, "role": "primary", "last_success_at": 1_797_378_990_i64, "last_endpoint_class": "read", "usable_completions": 30},
+                {"index": 1, "role": "fallback", "last_success_at": 1_797_378_600_i64, "last_endpoint_class": "read", "usable_completions": 8}
+            ]
+        },
+        "operational_disposition": {
+            "scope": "tracked_operations",
+            "in_flight": 0,
+            "blocker": 2,
+            "auto_wait": 3,
+            "retained_risk": 4,
+            "unassessed": 0,
+            "total": 9
+        }
+    });
+    let mut doctor_copy = big.clone();
+    compact_diagnostics(&mut big);
+    let compact_bytes = serde_json::to_vec(&big).unwrap().len();
+    assert!(
+        compact_bytes <= 15 * 1024,
+        "compact payload exceeded 15 KiB: {compact_bytes}"
+    );
+    let omitted = big["presentation"]["omitted_sections"]
+        .as_array()
+        .expect("omitted_sections");
+    assert!(
+        omitted.iter().any(|v| v == "work_detail_and_api"),
+        "fixture must actually exercise deep compaction: {omitted:?}"
+    );
+    assert_eq!(big["hosted_identity"]["status"], "verified");
+    assert_eq!(big["components"]["api"]["identity"]["state"], "unknown");
+    assert_eq!(
+        big["components"]["api"]["identity"]["reasons"],
+        json!(["stale_read_evidence", "extra_reason_2"])
+    );
+    assert_eq!(
+        big["components"]["api"]["lanes"]["judge"]["state"],
+        "degraded"
+    );
+    assert_eq!(
+        big["operational_disposition"]["scope"],
+        "tracked_operations"
+    );
+
+    crate::doctor::compact_diagnostics_with_release_advisory(&mut doctor_copy);
+    let doc_bytes = serde_json::to_vec(&doctor_copy).unwrap().len();
+    assert!(
+        doc_bytes <= 15 * 1024,
+        "doctor compact exceeded 15 KiB: {doc_bytes}"
+    );
+    assert_eq!(doctor_copy["hosted_identity"]["status"], "verified");
+    assert!(
+        doctor_copy["origin_delivery"].get("origins").is_some(),
+        "doctor compact must restore origin_delivery.origins: {}",
+        doctor_copy["origin_delivery"]
+    );
+    let doc_omitted = doctor_copy["presentation"]["omitted_sections"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !doc_omitted.iter().any(|v| v == "origin_delivery_endpoints"),
+        "restored origin_delivery.origins must clear stale origin_delivery_endpoints omission: {doc_omitted:?}"
     );
 }

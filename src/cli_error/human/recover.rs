@@ -366,7 +366,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         filters.push("unacknowledged=true".to_owned());
     }
     if view.filters.hide_retired == Some(true) {
-        filters.push("hide_retired=true".to_owned());
+        filters.push("hide_retired=true (samples hidden; totals unchanged)".to_owned());
     }
     let filter_part = if filters.is_empty() {
         String::new()
@@ -416,7 +416,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             out,
             "  {} active_background={active_bg} · retired_404={retired_bg}{ack_part} {}",
             ui.bold("Bound polling breakdown:"),
-            ui.dim("(subset of reviewable/retained above; retired jobs perform 0 automatic polls)")
+            ui.dim("(pollable bound ops incl. checkpoint receipts; retired jobs perform 0 automatic polls)")
         );
     }
     if let Some(clause) = linked_answer_retry_clause(
@@ -600,21 +600,34 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                             .iter()
                             .map(|entry| format_history_entry(entry))
                             .collect();
-                        Some(format!("{ep}{}", formatted.join(" -> ")))
-                    } else {
-                        match (item.last_http_status, item.last_error_category.as_deref()) {
-                            (Some(s), Some("invalid_json"))
-                                if super::reads::http_status_error_class(s).is_some() =>
+                        if item.observations_ordered == Some(false) {
+                            Some(format!("{ep}unordered: {}", formatted.join("; ")))
+                        } else {
+                            Some(format!("{ep}{}", formatted.join(" -> ")))
+                        }
+                    } else if let Some(err) = item.last_error_category.as_deref() {
+                        match item.last_http_status {
+                            Some(s)
+                                if err == "invalid_json"
+                                    && super::reads::http_status_error_class(s).is_some() =>
                             {
                                 let status_cls =
                                     super::reads::http_status_error_class(s).expect("checked");
                                 Some(format!("{ep}HTTP {s} · {status_cls} (body: invalid_json)"))
                             }
-                            (Some(s), Some(c)) => Some(format!("{ep}HTTP {s} · {c}")),
-                            (Some(s), None) => Some(format!("{ep}HTTP {s}")),
-                            (None, Some(c)) => Some(format!("{ep}{c}")),
-                            (None, None) if !ep.is_empty() => Some(ep.trim_end().to_owned()),
-                            (None, None) => None,
+                            Some(s) => Some(format!("{ep}HTTP {s} · {err}")),
+                            None => Some(format!("{ep}{err}")),
+                        }
+                    } else if let Some(outcome) = item.last_outcome_reason.as_deref() {
+                        match item.last_http_status {
+                            Some(s) => Some(format!("{ep}HTTP {s} · outcome={outcome}")),
+                            None => Some(format!("{ep}outcome={outcome}")),
+                        }
+                    } else {
+                        match item.last_http_status {
+                            Some(s) => Some(format!("{ep}HTTP {s}")),
+                            None if !ep.is_empty() => Some(ep.trim_end().to_owned()),
+                            None => None,
                         }
                     };
                     if let Some(base) = base {
