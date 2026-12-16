@@ -88,19 +88,15 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
             let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
         }
     } else if row.is_in_flight() {
-        let mut prior = Vec::new();
         if let Some(status) = row.status {
-            prior.push(format!("HTTP {status}"));
+            let _ = write!(out, " · last_completed: HTTP {status}");
         }
         if failures > 0 {
-            prior.push(format!("failures={}", ui.warn(&failures.to_string())));
+            let _ = write!(out, " · failures={}", ui.warn(&failures.to_string()));
         }
         if let Some(cat) = row.failure_category.as_deref() {
             let display_cat = format_http_category(row.status, cat);
-            prior.push(format!("({})", ui.err(&display_cat)));
-        }
-        if !prior.is_empty() {
-            let _ = write!(out, " · last_completed: {}", prior.join(" "));
+            let _ = write!(out, " · last_error={}", ui.err(&display_cat));
         }
     } else {
         if let Some(status) = row.status {
@@ -177,12 +173,10 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
         };
         if is_future {
             let _ = write!(out, " · next {}{note}", ui.format_ts(next_at));
+        } else if purpose == "identity" && row.status == Some(200) && failures == 0 {
+            let _ = write!(out, " · eligible on demand{note}");
         } else if next_at > 0 {
-            if purpose == "identity" && row.status == Some(200) && failures == 0 {
-                let _ = write!(out, " · eligible on demand{note}");
-            } else {
-                let _ = write!(out, " · due now{note}");
-            }
+            let _ = write!(out, " · due now{note}");
         } else if let Some((streak, required)) = row.reconfirming_404() {
             let _ = write!(out, " · {}", format_confirming_404_label(streak, required));
         }

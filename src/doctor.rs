@@ -2009,4 +2009,25 @@ mod tests {
             json!([{"reason": "retained_refusal_not_proven", "count": REPAIR_ROW_BUDGET as u64 + 1}])
         );
     }
+
+    #[test]
+    fn wave5_secondary_trim_preserves_hosted_identity_status_and_rejection() {
+        let mut report = json!({
+            "hosted_identity": {
+                "status": "authentication_failed",
+                "rejection": "authentication_failed",
+                "observed_at": 1_797_378_038_i64,
+                "reason": "r".repeat(200)
+            },
+            "presentation": {"truncated": false, "omitted_sections": []}
+        });
+        assert!(trim_non_essential_for_budget(&mut report, 180));
+        assert_eq!(
+            report["hosted_identity"],
+            json!({
+                "status": "authentication_failed",
+                "rejection": "authentication_failed"
+            })
+        );
+    }
 }

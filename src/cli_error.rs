@@ -542,6 +542,15 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
     json!({"code": final_code, "message": final_message, "details": details, "next_actions": next_actions})
 }
 
+fn routes_to_recover_triage(reason: &str) -> bool {
+    matches!(
+        reason,
+        "unbound_outcome_requires_evidence"
+            | "historical_outcome_uncertain"
+            | "current_work_outcome_unresolved"
+    )
+}
+
 pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
     let mut codes: Vec<&str> = Vec::new();
     for code in [
@@ -583,9 +592,7 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                 "pending_outcome_uncertain" | "dispatch_outcome_uncertain" | "pending_work_overdue"
                 | "model_work_overdue" | "model_execution_unresolved" | "participation_risk_admitted"
                 | "admission_blocked" => (&["operations", "list"], false),
-                "unbound_outcome_requires_evidence"
-                | "historical_outcome_uncertain"
-                | "current_work_outcome_unresolved" => (&["recover", "triage"], false),
+                code if routes_to_recover_triage(code) => (&["recover", "triage"], false),
                 "background_remote_work_retained" => (&["reads"], false),
                 "challenge_unobserved" | "challenge_observation_stale" | "current_epoch_unanswered"
                 | "answer_evidence_unavailable" | "work_evidence_unavailable" | "hosted_identity_unverified"
@@ -741,9 +748,13 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
         actions.push(action(config, &["doctor", "--repair"], true));
     }
     if !gated
-        && (data["intervention"]["reason"] == "unbound_outcome_requires_evidence"
+        && (data["intervention"]["reason"]
+            .as_str()
+            .is_some_and(routes_to_recover_triage)
             || agmi::capability::LaneId::NAMES.into_iter().any(|lane| {
-                data["work"][lane]["intervention"]["reason"] == "unbound_outcome_requires_evidence"
+                data["work"][lane]["intervention"]["reason"]
+                    .as_str()
+                    .is_some_and(routes_to_recover_triage)
             }))
     {
         let triage = action(config, &["recover", "triage"], false);
@@ -925,7 +936,9 @@ fn intervention_actions(
                 Some("recover_model") => &["recover-model"],
                 Some("authorize") => &["recover", "authorize", "--help"],
                 Some("inspect_operations")
-                    if detail["reason"] == "unbound_outcome_requires_evidence" =>
+                    if detail["reason"]
+                        .as_str()
+                        .is_some_and(routes_to_recover_triage) =>
                 {
                     &["recover", "triage"]
                 }

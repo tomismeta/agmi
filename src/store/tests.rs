@@ -8227,4 +8227,96 @@ fn wave5_status_evidence_reads_finality_and_triage_unordered_outcome_separation(
     );
     assert_eq!(item_7004["last_outcome_reason"], "included");
     assert_eq!(item_7004["last_outcome_source"], "operation_evidence");
+
+    // 4. W5-05 (same-second receipt collapse vs distinct same-second tie) & W5-06 (`checkpoint_reported` positive outcome).
+    let same_ts = at - 30;
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,txid,request,generation,revision,binding_revision,created_at,updated_at)
+             VALUES
+             (7005,'judge','207:j4','confirmed','job-7005','tx-7005','{\"solver\":{\"kind\":\"judge\",\"epoch\":207}}',1,'rev',1,?1,?1),
+             (7006,'judge','207:j5','confirmed','job-7006','tx-7006','{\"solver\":{\"kind\":\"judge\",\"epoch\":207}}',1,'rev',1,?1,?1),
+             (7007,'judge','207:j6','unknown','job-7007',NULL,'{\"solver\":{\"kind\":\"judge\",\"epoch\":207}}',1,'rev',1,?1,?1)",
+            [at - 120],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO operation_evidence(operation_id,evidence,observed_at)
+             VALUES
+             (7005,'{\"status\":200,\"reason\":\"included\"}',?1),
+             (7006,'{\"status\":200,\"reason\":\"checkpoint_reported\"}',?1),
+             (7007,'{\"status\":503,\"error_category\":\"http_5xx\"}',?1)",
+            [same_ts],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO read_state(owner,purpose,resource,operation_id,binding_revision,in_flight,started_at,finished_at,last_http_success_at,last_failure_at,failures,status,failure_category,local_next_at,server_not_before,retained_conservative_floor,retired)
+             VALUES
+             ('judge','receipt','tx-7005',7005,1,0,NULL,?1,?1,NULL,0,200,NULL,?1,0,0,0),
+             ('judge','job','job-7007',7007,1,0,NULL,?1,?1,NULL,0,200,NULL,?1,0,0,0)",
+            [same_ts],
+        )
+        .unwrap();
+
+    let triage2 = store.uncertainty_triage(&config).unwrap();
+    let awaiting2 = triage2["buckets"]["awaiting_checkpoint"]["sample_items"]
+        .as_array()
+        .unwrap();
+    // #7005: same-second `200:included` + bare read `200` collapses cleanly into `["200:included"]` (no `200:included -> 200`).
+    let item_7005 = awaiting2
+        .iter()
+        .find(|i| i["operation_id"] == 7005)
+        .expect("op #7005");
+    assert_eq!(item_7005["category_history"], json!(["200:included"]));
+    assert_eq!(item_7005["observations_ordered"], true);
+    assert!(item_7005["last_error_category"].is_null());
+
+    // #7006: `checkpoint_reported` recorded before `final` transition is a positive outcome, never an error.
+    let item_7006 = awaiting2
+        .iter()
+        .find(|i| i["operation_id"] == 7006)
+        .expect("op #7006");
+    assert!(
+        item_7006["last_error_category"].is_null(),
+        "checkpoint_reported must not populate last_error_category: {item_7006}"
+    );
+    assert_eq!(item_7006["last_outcome_reason"], "checkpoint_reported");
+    assert_eq!(item_7006["last_outcome_source"], "operation_evidence");
+
+    // #7007: two distinct dated observations in the exact same Unix second (`503:http_5xx` + `200`) -> `observations_ordered: false`.
+    let current_bound2 = triage2["buckets"]["current_bound"]["sample_items"]
+        .as_array()
+        .unwrap();
+    let item_7007 = current_bound2
+        .iter()
+        .find(|i| i["operation_id"] == 7007)
+        .expect("op #7007");
+    assert_eq!(item_7007["observations_ordered"], false);
+
+    // 5. W5-11: advancing #7001 from `confirmed` to `final` retires/excludes it from active `reads`.
+    store
+        .db
+        .execute("UPDATE operations SET state='final' WHERE id=7001", [])
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET retired=1 WHERE operation_id=7001",
+            [],
+        )
+        .unwrap();
+    let reads_after_final = crate::health::reads_projection(&config).unwrap();
+    assert!(
+        !reads_after_final["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["operation_id"] == 7001),
+        "finalized operation must leave active reads projection (check epoch/operations list for terminal finality)"
+    );
 }

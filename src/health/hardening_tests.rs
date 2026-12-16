@@ -1666,8 +1666,10 @@ fn wave4_r1_w4_04_disposition_classifies_capacity_and_strict_admission_blockers(
 #[test]
 fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_15kib_and_cleans_stale_omission()
  {
-    // Use real allowlisted fields sized > 15 KiB so deep compaction (`work_detail_and_api`,
-    // `origin_delivery_windows`, `hosted_identity`, and `origin_delivery_endpoints`) executes.
+    // Use real allowlisted fields (including valid `origin_delivery_windows` and `resources_truncated: true`)
+    // sized > 15 KiB so deep compaction (`work_detail_and_api`, `origin_delivery_windows`,
+    // `origin_delivery_endpoints`, `hosted_identity`, `extended_details`, and doctor secondary trimming)
+    // all execute and can be asserted explicitly.
     let pad = "r".repeat(155);
     let pad_reasons = vec![pad.clone(); 8];
     let closure = json!({
@@ -1675,17 +1677,35 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
         "next_action": pad, "evidence": pad, "failure_category": pad,
         "resolution": pad, "retry_floor": pad, "reasons": pad_reasons
     });
+    let policy_rev = "a".repeat(64);
+    let win_row = |idx: usize, role: &str| {
+        json!({
+            "index": idx,
+            "role": role,
+            "requests": 50,
+            "successes": 40,
+            "failures": 10,
+            "failures_by_reason": {"edge_unavailable": 5, "header_timeout": 5},
+            "latency_ms_histogram": {"le_250": 20, "le_1000": 20, "le_3000": 10}
+        })
+    };
     let mut big = json!({
         "healthy": true,
         "checked_at": 1_797_379_000_i64,
         "sampled_at": 1_797_379_000_i64,
-        "hosted_identity_verified": true,
+        "hosted_identity_verified": false,
         "hosted_identity": {
-            "status": "verified",
-            "rejection": null,
+            "status": "authentication_failed",
+            "rejection": "authentication_failed",
             "observed_at": 1_797_378_038_i64,
-            "last_verified_at": 1_797_378_038_i64,
+            "last_verified_at": null,
             "reason": pad
+        },
+        "authorization": {
+            "required": true,
+            "source": "explicit_command",
+            "dry_run": false,
+            "applies_to": "mutation_request"
         },
         "components": {
             "controller": {"state": "ok", "reasons": pad_reasons},
@@ -1694,7 +1714,8 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
             "judge": {"state": "ok", "mode": "active", "reasons": pad_reasons},
             "mine": {"state": "ok", "mode": "active", "reasons": pad_reasons},
             "api": {
-                "state": "degraded",
+                "state": "ok",
+                "resources_truncated": true,
                 "identity": {
                     "state": "unknown",
                     "reasons": ["stale_read_evidence", "extra_reason_2", "extra_reason_3"],
@@ -1702,7 +1723,7 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
                 },
                 "lanes": {
                     "answer": {"state": "ok", "reasons": pad_reasons},
-                    "judge": {"state": "degraded", "reasons": pad_reasons},
+                    "judge": {"state": "ok", "reasons": pad_reasons},
                     "mine": {"state": "ok", "reasons": pad_reasons}
                 },
                 "resources": (0..40).map(|i| json!({
@@ -1725,7 +1746,7 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
         "desired_capabilities": {"answer": pad, "judge": pad, "mine": pad, "reason": pad, "issues": pad_reasons},
         "origin_delivery": {
             "enabled": true,
-            "policy_revision": "a".repeat(64),
+            "policy_revision": policy_rev,
             "configured_origins": 2,
             "preferred_index": 0,
             "last_switch_at": 1_797_378_900_i64,
@@ -1740,6 +1761,14 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
                 {"index": 1, "role": "fallback", "last_success_at": 1_797_378_600_i64, "last_endpoint_class": "read", "usable_completions": 8}
             ]
         },
+        "origin_delivery_windows": {
+            "policy_revision": policy_rev,
+            "configured_origins": 2,
+            "sampled_at": 1_797_379_000_i64,
+            "preference_explanation": "primary_preferred",
+            "window_15m": {"window_seconds": 900, "origins": [win_row(0, "primary"), win_row(1, "fallback")]},
+            "window_1h": {"window_seconds": 3600, "origins": [win_row(0, "primary"), win_row(1, "fallback")]}
+        },
         "operational_disposition": {
             "scope": "tracked_operations",
             "in_flight": 0,
@@ -1750,6 +1779,11 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
             "total": 9
         }
     });
+    // Also verify uninitialized `enrich_status` copies top-level `evidence == "local_only"` (W5-10).
+    let mut uninit_status = json!({"initialized": false, "checked_at": 1_797_379_000_i64});
+    enrich_status(&mut uninit_status, Options::default(), 1_797_379_000);
+    assert_eq!(uninit_status["evidence"], "local_only");
+
     let mut doctor_copy = big.clone();
     compact_diagnostics(&mut big);
     let compact_bytes = serde_json::to_vec(&big).unwrap().len();
@@ -1761,23 +1795,26 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
         .as_array()
         .expect("omitted_sections");
     assert!(
-        omitted.iter().any(|v| v == "work_detail_and_api"),
-        "fixture must actually exercise deep compaction: {omitted:?}"
+        omitted.iter().any(|v| v == "work_detail_and_api")
+            && omitted.iter().any(|v| v == "origin_delivery_windows")
+            && omitted.iter().any(|v| v == "origin_delivery_endpoints")
+            && omitted.iter().any(|v| v == "extended_details"),
+        "fixture must exercise work_detail_and_api, origin_delivery_windows, origin_delivery_endpoints, and extended_details: {omitted:?}"
     );
-    assert_eq!(big["hosted_identity"]["status"], "verified");
+    assert_eq!(big["hosted_identity"]["status"], "authentication_failed");
+    assert_eq!(big["hosted_identity"]["rejection"], "authentication_failed");
+    assert_eq!(big["components"]["api"]["resources_truncated"], true);
     assert_eq!(big["components"]["api"]["identity"]["state"], "unknown");
     assert_eq!(
         big["components"]["api"]["identity"]["reasons"],
         json!(["stale_read_evidence", "extra_reason_2"])
     );
-    assert_eq!(
-        big["components"]["api"]["lanes"]["judge"]["state"],
-        "degraded"
-    );
+    assert_eq!(big["components"]["api"]["lanes"]["judge"]["state"], "ok");
     assert_eq!(
         big["operational_disposition"]["scope"],
         "tracked_operations"
     );
+    assert_eq!(big["authorization"]["applies_to"], "mutation_request");
 
     crate::doctor::compact_diagnostics_with_release_advisory(&mut doctor_copy);
     let doc_bytes = serde_json::to_vec(&doctor_copy).unwrap().len();
@@ -1785,7 +1822,18 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
         doc_bytes <= 15 * 1024,
         "doctor compact exceeded 15 KiB: {doc_bytes}"
     );
-    assert_eq!(doctor_copy["hosted_identity"]["status"], "verified");
+    assert_eq!(
+        doctor_copy["hosted_identity"]["status"],
+        "authentication_failed"
+    );
+    assert_eq!(
+        doctor_copy["hosted_identity"]["rejection"],
+        "authentication_failed"
+    );
+    assert_eq!(
+        doctor_copy["authorization"]["applies_to"],
+        "mutation_request"
+    );
     assert!(
         doctor_copy["origin_delivery"].get("origins").is_some(),
         "doctor compact must restore origin_delivery.origins: {}",

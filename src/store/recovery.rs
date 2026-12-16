@@ -196,7 +196,7 @@ fn safe_native_reason_code(value: &Value) -> Option<&'static str> {
 fn is_positive_outcome_label(label: &str) -> bool {
     matches!(
         label,
-        "queued" | "included" | "completed" | "confirmed" | "final"
+        "queued" | "included" | "completed" | "confirmed" | "final" | "checkpoint_reported"
     )
 }
 
@@ -223,6 +223,10 @@ fn safe_operation_evidence_label(raw: &str) -> &'static str {
     match raw {
         "queued" => "queued",
         "included" => "included",
+        "confirmed" => "confirmed",
+        "final" => "final",
+        "checkpoint_reported" => "checkpoint_reported",
+        "unresolved" => "unresolved",
         "proven_not_accepted" => "proven_not_accepted",
         "bound_job_expired" => "bound_job_expired",
         "completed" => "completed",
@@ -2636,8 +2640,24 @@ impl Store {
             }
         }
         dated.sort_by_key(|(ts, seq, _, _, _)| (*ts, *seq));
+        // Collapse a redundant bare-status `read_state` observation (seq=1, no error/outcome)
+        // that shares the exact timestamp and HTTP status with an `operation_evidence` entry
+        // (seq=0) so one successful receipt never synthesizes `200:included -> 200`.
+        let op_ev_dated_statuses: Vec<(i64, u16)> = dated
+            .iter()
+            .filter(|(_, seq, _, _, _)| *seq == 0)
+            .filter_map(|(ts, _, st, _, _)| st.map(|s| (*ts, s)))
+            .collect();
+        dated.retain(|(ts, seq, st, err, out)| {
+            !(*seq == 1
+                && err.is_none()
+                && out.is_none()
+                && st.is_some_and(|s| op_ev_dated_statuses.contains(&(*ts, s))))
+        });
         let last_observed_at = dated.last().map(|(ts, _, _, _, _)| *ts);
-        let observations_ordered = undated.is_empty() || (dated.is_empty() && undated.len() <= 1);
+        let has_same_second_tie = dated.windows(2).any(|pair| pair[0].0 == pair[1].0);
+        let observations_ordered = !has_same_second_tie
+            && (undated.is_empty() || (dated.is_empty() && undated.len() <= 1));
 
         let mut last_status: Option<u16> = None;
         let mut last_cat: Option<&'static str> = None;

@@ -1753,6 +1753,9 @@ impl Store {
                 row["timing_authority"] = json!("effective_next_at");
                 row["reconciliation_service_not_before"] = json!(service_floor);
                 row["historical"] = json!(row_historical);
+                // `reads` projects only active non-terminal operations (advancing to `final`
+                // retires the read binding and excludes the row here; check `epoch` or
+                // `operations list` for terminal `final` checkpoint evidence).
                 row["confirmed_finality"] = json!(fact.state == "confirmed");
                 row["receipt_confirmed"] =
                     json!(matches!(fact.state.as_str(), "confirmed" | "final"));

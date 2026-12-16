@@ -3033,10 +3033,11 @@ async fn main() {
             } = &cli.command
             {
                 data["authorization"] = json!({
-                    "required":true,
-                    "source":if *confirm { "explicit_confirmation" } else { "not_confirmed" },
-                    "confirmed":confirm,
-                    "dry_run":!confirm
+                    "required": true,
+                    "source": if *confirm { "explicit_confirmation" } else { "not_confirmed" },
+                    "confirmed": confirm,
+                    "dry_run": !confirm,
+                    "applies_to": if *confirm { "mutation_request" } else { "mutation_when_executed" }
                 });
             }
             if matches!(
@@ -3083,7 +3084,7 @@ async fn main() {
                     "required": true,
                     "source": "explicit_command",
                     "dry_run": is_dry_run,
-                    "applies_to": if is_dry_run { "mutation_when_executed" } else { "executed_mutation" }
+                    "applies_to": if is_dry_run { "mutation_when_executed" } else { "mutation_request" }
                 });
             }
             let ok = match kind {

@@ -365,6 +365,7 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
         "warnings",
         "attention_required",
         "checked_at",
+        "evidence",
         "thresholds",
         "expect_participation",
         "assessment_scope",

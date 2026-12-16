@@ -1705,19 +1705,40 @@ mod tests {
             "{health_omitted_out}"
         );
 
-        // 2. Reads distinguishes last_completed on in-flight attempts, eligible on demand for idle 200 identity,
+        // Deep-compacted truncated API coverage with healthy lanes must still report `reads=truncated` (W5-01).
+        let health_trunc = json!({
+            "healthy": true,
+            "hosted_identity": {"status": "verified"},
+            "components": {
+                "api": {
+                    "state": "ok",
+                    "resources_truncated": true,
+                    "identity": {"state": "ok"},
+                    "lanes": {"answer": {"state": "ok"}, "judge": {"state": "ok"}, "mine": {"state": "ok"}}
+                }
+            }
+        });
+        let health_trunc_out = render_human("health", &health_trunc, &ui);
+        assert!(
+            health_trunc_out.contains("reads=truncated")
+                && !health_trunc_out.contains("reads=clear"),
+            "{health_trunc_out}"
+        );
+
+        // 2. Reads distinguishes last_completed HTTP status separately from retained failures/categories (W5-04),
+        //    labels unrestricted next_at=0 idle HTTP 200 identity as eligible on demand (W5-03),
         //    and names exact op IDs on grouped background earliest deadlines.
         let reads = json!({
             "sampled_at": 1_700_000_000,
             "reads": [
                 {
                     "owner": "account", "purpose": "identity", "state": "idle",
-                    "status": 200, "failures": 0, "next_at": 1_699_999_900
+                    "status": 200, "failures": 0, "next_at": 0
                 },
                 {
                     "owner": "judge", "purpose": "receipt", "operation_id": 2513,
                     "state": "in_flight", "started_at": 1_699_999_990,
-                    "status": 200, "failures": 1, "failure_category": "timeout"
+                    "status": 200, "failures": 2, "failure_category": "timeout"
                 },
                 {
                     "owner": "mine", "purpose": "job", "operation_id": 101, "binding_revision": 1,
@@ -1744,27 +1765,50 @@ mod tests {
         let reads_out = render_human("reads", &reads, &ui);
         assert!(
             reads_out.contains("account/identity · idle · HTTP 200 · eligible on demand")
-                && reads_out.contains("last_completed: HTTP 200 failures=1 (timeout) · in flight")
+                && reads_out.contains(
+                    "last_completed: HTTP 200 · failures=2 · last_error=timeout · in flight"
+                )
                 && reads_out.contains("max_failures=50 on op #102")
                 && reads_out.contains("on op #101"),
             "{reads_out}"
         );
 
-        // 3. Operations list and epoch distinguish receipt-confirmed from checkpoint finality and surface reconciliation reasons.
+        // 3. Operations list and epoch distinguish receipt-confirmed from checkpoint finality and surface
+        //    real reconciliation reasons even when `cadence_reason == "ordinary_reconciliation"` (W5-02).
         let ops = json!({
             "operations": [
                 {
                     "operation_id": 2708, "kind": "answer", "state": "confirmed",
                     "epoch": 207, "updated_at": 1_700_000_000,
                     "has_job_id": true, "has_txid": true,
-                    "reconciliation": {"reason": "awaiting_checkpoint_finality"}
+                    "reconciliation": {"cadence_reason": "ordinary_reconciliation", "reason": "receipt_pending"}
+                },
+                {
+                    "operation_id": 2709, "kind": "judge", "state": "unknown",
+                    "epoch": 207, "updated_at": 1_700_000_000,
+                    "reconciliation": {"cadence_reason": "ordinary_reconciliation", "reason": "no_safe_binding"}
+                },
+                {
+                    "operation_id": 2710, "kind": "mine", "state": "unknown",
+                    "epoch": 150, "updated_at": 1_700_000_000,
+                    "has_job_id": true,
+                    "reconciliation": {"cadence_reason": "missing_job_retired", "reason": "job_missing"}
+                },
+                {
+                    "operation_id": 2711, "kind": "answer", "state": "final",
+                    "epoch": 206, "updated_at": 1_700_000_000,
+                    "reconciliation": {"cadence_reason": "ordinary_reconciliation", "reason": "terminal_evidence"}
                 }
             ]
         });
         let ops_out = render_human("operations_list", &ops, &ui);
         assert!(
             ops_out.contains("confirmed (receipt confirmed; checkpoint not recorded)")
-                && ops_out.contains("reconcile=awaiting_checkpoint_finality"),
+                && ops_out.contains("reconcile=receipt_pending")
+                && ops_out.contains("reconcile=no_safe_binding")
+                && ops_out.contains("reconcile=missing_job_retired")
+                && !ops_out.contains("ordinary_reconciliation")
+                && !ops_out.contains("reconcile=terminal_evidence"),
             "{ops_out}"
         );
 
@@ -1823,13 +1867,20 @@ mod tests {
             "{triage_out}"
         );
 
-        // 5. Logs footer directs operators to reads --all / status for repeated poll failures.
+        // 5. Logs footer directs operators to reads --all / status (--verbose) on both nonempty and empty logs (W5-12).
         let logs =
             json!([{"id": 1, "at": 1_700_000_000, "level": "info", "code": "receipt_confirmed"}]);
         let logs_out = render_human("logs", &logs, &ui);
         assert!(
-            logs_out.contains("agmi reads --all") && logs_out.contains("agmi status"),
+            logs_out.contains("agmi reads --all") && logs_out.contains("agmi status --verbose"),
             "{logs_out}"
+        );
+        let empty_logs_out = render_human("logs", &json!([]), &ui);
+        assert!(
+            empty_logs_out.contains("No sanitized events recorded.")
+                && empty_logs_out.contains("agmi reads --all")
+                && empty_logs_out.contains("agmi status --verbose"),
+            "{empty_logs_out}"
         );
     }
 }

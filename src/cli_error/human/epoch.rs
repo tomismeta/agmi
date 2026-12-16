@@ -601,9 +601,14 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
             .reconciliation
             .cadence_reason
             .as_deref()
-            .or(op.reconciliation.reason.as_deref())
-            .or(op.reconciliation.status.as_deref())
-            .filter(|s| *s != "none");
+            .filter(|s| !matches!(*s, "ordinary_reconciliation" | "none"))
+            .or_else(|| {
+                op.reconciliation
+                    .reason
+                    .as_deref()
+                    .filter(|s| !matches!(*s, "none" | "terminal_evidence"))
+            })
+            .or_else(|| op.reconciliation.status.as_deref().filter(|s| *s != "none"));
         if let Some(rec) = rec_reason {
             flags.push(format!("reconcile={rec}"));
         }
@@ -644,6 +649,11 @@ pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
     let events: Vec<LogRowView> = views::from_array_value(data);
     if events.is_empty() {
         let _ = writeln!(out, "No sanitized events recorded.");
+        let _ = writeln!(
+            out,
+            "{}",
+            ui.dim("Transition events only; use `agmi reads --all` for per-read backoff/404 status and `agmi status` (or `agmi status --verbose` if compacted) for rolling network windows.")
+        );
         return;
     }
     for row in &events {
@@ -722,7 +732,7 @@ pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
     let _ = writeln!(
         out,
         "{}",
-        ui.dim("Transition events only; use `agmi reads --all` for per-read backoff/404 status and `agmi status` for rolling network windows.")
+        ui.dim("Transition events only; use `agmi reads --all` for per-read backoff/404 status and `agmi status` (or `agmi status --verbose` if compacted) for rolling network windows.")
     );
 }
 

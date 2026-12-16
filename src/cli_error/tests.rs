@@ -3473,3 +3473,32 @@ fn triage_mixed_epoch_labels_unbound_doctor_json_routing_and_subcommand_missing_
         assert!(!parsed.to_string().contains("private-marker"));
     }
 }
+
+#[test]
+fn wave5_r1_w5_07_current_work_outcome_unresolved_routes_identically_to_recover_triage() {
+    let mut data = json!({
+        "checked_at": 1_700_000_000_i64,
+        "issues": ["current_work_outcome_unresolved"],
+        "warnings": [],
+        "intervention": {
+            "status": "operator_action_required",
+            "reason": "current_work_outcome_unresolved",
+            "next_action": "inspect_operations",
+            "controller": {"state": "running", "run_mode": "continuous", "ready": true, "owner": "managed"}
+        },
+        "work": {
+            "answer": {
+                "intervention": {
+                    "status": "operator_action_required",
+                    "reason": "current_work_outcome_unresolved",
+                    "next_action": "inspect_operations"
+                }
+            }
+        }
+    });
+    diagnostics(&mut data, None);
+    let expected = json!(["agmi", "recover", "triage"]);
+    assert_eq!(data["diagnostics"][0]["next_actions"][0]["argv"], expected);
+    assert_eq!(data["work"]["answer"]["next_actions"][0]["argv"], expected);
+    assert_eq!(data["next_actions"][0]["argv"], expected);
+}
