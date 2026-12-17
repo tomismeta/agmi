@@ -253,6 +253,150 @@ pub enum Harness {
     Hermes,
     Openclaw,
     Omp,
+    Spool,
+}
+
+pub fn default_spool_dir_path() -> PathBuf {
+    PathBuf::from("~/.local/share/agmi/spool")
+}
+
+pub fn default_spool_webhook_retry_seconds() -> u64 {
+    75
+}
+
+pub fn default_spool_webhook_max_attempts() -> u32 {
+    2
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpoolConfig {
+    #[serde(default = "default_spool_dir_path")]
+    pub dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret_file: Option<PathBuf>,
+    #[serde(default = "default_spool_webhook_retry_seconds")]
+    pub webhook_retry_seconds: u64,
+    #[serde(default = "default_spool_webhook_max_attempts")]
+    pub webhook_max_attempts: u32,
+    #[serde(default)]
+    pub context_isolation: crate::spool::ContextIsolation,
+    #[serde(default)]
+    pub tool_isolation: crate::spool::ToolIsolation,
+    #[serde(default)]
+    pub credential_separation: crate::spool::CredentialSeparation,
+}
+
+impl Default for SpoolConfig {
+    fn default() -> Self {
+        Self {
+            dir: default_spool_dir_path(),
+            webhook_url: None,
+            webhook_secret_file: None,
+            webhook_retry_seconds: default_spool_webhook_retry_seconds(),
+            webhook_max_attempts: default_spool_webhook_max_attempts(),
+            context_isolation: crate::spool::ContextIsolation::default(),
+            tool_isolation: crate::spool::ToolIsolation::default(),
+            credential_separation: crate::spool::CredentialSeparation::default(),
+        }
+    }
+}
+
+impl SpoolConfig {
+    pub(crate) fn validate_typed(
+        &self,
+        allow_loopback_http: bool,
+    ) -> std::result::Result<(), (&'static str, &'static str)> {
+        if self.dir.as_os_str().is_empty()
+            || self.dir.as_os_str().len() > 4096
+            || self
+                .dir
+                .to_str()
+                .is_none_or(|s| s.chars().any(char::is_control))
+        {
+            return Err((
+                "spool.dir",
+                "Spool directory must be a nonempty path without control characters.",
+            ));
+        }
+        if crate::spool::reject_ephemeral_path(&self.dir, false).is_err() {
+            return Err((
+                "spool.dir",
+                "Spool directory must reside on persistent local storage (never /tmp, /var/tmp, or /dev/shm).",
+            ));
+        }
+        if !(1..=3600).contains(&self.webhook_retry_seconds) {
+            return Err((
+                "spool.webhook_retry_seconds",
+                "Spool webhook_retry_seconds must be between 1 and 3600.",
+            ));
+        }
+        if !(1..=10).contains(&self.webhook_max_attempts) {
+            return Err((
+                "spool.webhook_max_attempts",
+                "Spool webhook_max_attempts must be between 1 and 10.",
+            ));
+        }
+        match (&self.webhook_url, &self.webhook_secret_file) {
+            (Some(raw_url), Some(secret_file)) => {
+                if raw_url.is_empty()
+                    || raw_url.len() > 2048
+                    || raw_url.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || raw_url.contains('\\')
+                {
+                    return Err(("spool.webhook_url", "Spool webhook_url is invalid."));
+                }
+                let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
+                    (
+                        "spool.webhook_url",
+                        "Spool webhook_url must be a valid URL.",
+                    )
+                })?;
+                let scheme_ok = parsed.scheme() == "https"
+                    || (allow_loopback_http
+                        && parsed.scheme() == "http"
+                        && crate::net::is_loopback(&parsed));
+                if !scheme_ok
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.fragment().is_some()
+                    || parsed.host_str().is_none()
+                {
+                    return Err((
+                        "spool.webhook_url",
+                        "Spool webhook_url requires HTTPS without embedded credentials or fragments.",
+                    ));
+                }
+                if secret_file.as_os_str().is_empty()
+                    || secret_file.as_os_str().len() > 4096
+                    || secret_file
+                        .to_str()
+                        .is_none_or(|s| s.chars().any(char::is_control))
+                {
+                    return Err((
+                        "spool.webhook_secret_file",
+                        "Spool webhook_secret_file must be a nonempty path without control characters.",
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err((
+                    "spool.webhook_secret_file",
+                    "Spool webhook_url requires webhook_secret_file for HMAC signing.",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err((
+                    "spool.webhook_secret_file",
+                    "Spool webhook_secret_file cannot be set without webhook_url.",
+                ));
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,18 +516,23 @@ impl OmpConfig {
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     pub harness: Harness,
+    #[serde(default)]
     pub executable: PathBuf,
     /// Optional explicit provider for Hermes (e.g. `xai-oauth`, `opencode-go`,
     /// `openai`, `openrouter`). Omitted / `None` defaults to `openai-codex`.
-    /// Must be `None` for OpenClaw and OMP (which carry `provider/model` in `model`).
+    /// Must be `None` for OpenClaw, OMP, and Spool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub reasoning: String,
     #[serde(default = "default_hermes_api_url")]
     pub hermes_api_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp: Option<OmpConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool: Option<SpoolConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +641,15 @@ impl ModelConfig {
         }
         Ok((provider, model))
     }
+    pub(crate) fn spool_selection(&self) -> (&str, &str) {
+        if self.model.is_empty() {
+            return ("spool", "default");
+        }
+        match self.model.split_once('/') {
+            Some((provider, name)) => (provider, name),
+            None => ("spool", self.model.as_str()),
+        }
+    }
 }
 
 impl std::fmt::Debug for ModelConfig {
@@ -503,6 +661,7 @@ impl std::fmt::Debug for ModelConfig {
             .field("model", &self.model)
             .field("reasoning", &self.reasoning)
             .field("omp", &self.omp)
+            .field("spool", &self.spool)
             .field("guidance_file", &self.guidance_file)
             .field("core_guidance_file", &self.core_guidance_file)
             .finish_non_exhaustive()
@@ -891,6 +1050,7 @@ impl Default for ModelConfig {
             hermes_api_url: default_hermes_api_url(),
             guidance_file: None,
             omp: None,
+            spool: None,
             core_guidance_file: None,
             core_guidance: Arc::from(""),
             guidance: Arc::from(""),
@@ -1164,15 +1324,20 @@ fn default_material_max_runs() -> u32 {
 #[serde(deny_unknown_fields)]
 pub(crate) struct StageModelOverride {
     pub harness: Harness,
+    #[serde(default)]
     pub executable: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub reasoning: String,
     #[serde(default = "default_hermes_api_url")]
     pub hermes_api_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp: Option<OmpConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool: Option<SpoolConfig>,
 }
 
 impl StageModelOverride {
@@ -1185,6 +1350,7 @@ impl StageModelOverride {
             reasoning: self.reasoning.clone(),
             hermes_api_url: self.hermes_api_url.clone(),
             omp: self.omp.clone(),
+            spool: self.spool.clone(),
             guidance_file: base.guidance_file.clone(),
             core_guidance_file: base.core_guidance_file.clone(),
             core_guidance: Arc::clone(&base.core_guidance),
@@ -1338,30 +1504,55 @@ impl std::fmt::Debug for EffectiveAnswerLoop {
 
 impl EffectiveAnswerLoop {
     fn append_route(digest: &mut Sha256, model: &ModelConfig) -> Result<()> {
-        if model.harness == Harness::Omp {
-            let bytes = serde_json::to_vec(&(
-                model.harness,
-                &model.executable,
-                &model.model,
-                &model.reasoning,
-                &model.omp,
-            ))?;
-            digest.update((bytes.len() as u64).to_le_bytes());
-            digest.update(&bytes);
-        } else {
-            let bytes = serde_json::to_vec(&(
-                model.harness,
-                &model.executable,
-                &model.model,
-                &model.reasoning,
-                &model.hermes_api_url,
-            ))?;
-            digest.update((bytes.len() as u64).to_le_bytes());
-            digest.update(&bytes);
-            if let Some(provider) = &model.provider {
-                digest.update(b"agmi.model.provider");
-                digest.update((provider.len() as u64).to_le_bytes());
-                digest.update(provider.as_bytes());
+        match model.harness {
+            Harness::Omp => {
+                let bytes = serde_json::to_vec(&(
+                    model.harness,
+                    &model.executable,
+                    &model.model,
+                    &model.reasoning,
+                    &model.omp,
+                ))?;
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(&bytes);
+            }
+            Harness::Spool => {
+                let canonical_spool = serde_json::to_value(&model.spool)?;
+                let bytes = serde_json::to_vec(&(
+                    model.harness,
+                    &model.model,
+                    &model.reasoning,
+                    canonical_spool,
+                ))?;
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(&bytes);
+                if let Some((spool_id, profile_digest)) = model
+                    .spool
+                    .as_ref()
+                    .and_then(|s| crate::spool::read_spool_identity_if_present(&s.dir))
+                {
+                    digest.update(b"agmi.spool.identity");
+                    digest.update((spool_id.len() as u64).to_le_bytes());
+                    digest.update(spool_id.as_bytes());
+                    digest.update((profile_digest.len() as u64).to_le_bytes());
+                    digest.update(profile_digest.as_bytes());
+                }
+            }
+            Harness::Hermes | Harness::Openclaw => {
+                let bytes = serde_json::to_vec(&(
+                    model.harness,
+                    &model.executable,
+                    &model.model,
+                    &model.reasoning,
+                    &model.hermes_api_url,
+                ))?;
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(&bytes);
+                if let Some(provider) = &model.provider {
+                    digest.update(b"agmi.model.provider");
+                    digest.update((provider.len() as u64).to_le_bytes());
+                    digest.update(provider.as_bytes());
+                }
             }
         }
         Ok(())
@@ -1717,6 +1908,9 @@ impl Config {
                     *path = resolve_path(root, path);
                 }
             }
+            if let Some(spool) = &mut model.spool {
+                resolve_spool_paths(root, spool);
+            }
             for path in [&mut model.guidance_file, &mut model.core_guidance_file]
                 .into_iter()
                 .flatten()
@@ -1745,6 +1939,9 @@ impl Config {
                     {
                         *path = resolve_path(root, path);
                     }
+                }
+                if let Some(spool) = &mut stage.spool {
+                    resolve_spool_paths(root, spool);
                 }
             }
             for path in [
@@ -2676,26 +2873,49 @@ impl Config {
         digest.update(kind.as_str().as_bytes());
         if let Some(model) = self.model(kind) {
             ensure!(self.guidance_loaded, "model guidance has not been loaded");
-            if model.harness == Harness::Omp {
-                digest.update(serde_json::to_vec(&(
-                    model.harness,
-                    &model.executable,
-                    &model.model,
-                    &model.reasoning,
-                    &model.omp,
-                ))?);
-            } else {
-                digest.update(serde_json::to_vec(&(
-                    model.harness,
-                    &model.executable,
-                    &model.model,
-                    &model.reasoning,
-                    &model.hermes_api_url,
-                ))?);
-                if let Some(provider) = &model.provider {
-                    digest.update(b"agmi.model.provider");
-                    digest.update((provider.len() as u64).to_le_bytes());
-                    digest.update(provider.as_bytes());
+            match model.harness {
+                Harness::Omp => {
+                    digest.update(serde_json::to_vec(&(
+                        model.harness,
+                        &model.executable,
+                        &model.model,
+                        &model.reasoning,
+                        &model.omp,
+                    ))?);
+                }
+                Harness::Spool => {
+                    let canonical_spool = serde_json::to_value(&model.spool)?;
+                    digest.update(serde_json::to_vec(&(
+                        model.harness,
+                        &model.model,
+                        &model.reasoning,
+                        canonical_spool,
+                    ))?);
+                    if let Some((spool_id, profile_digest)) = model
+                        .spool
+                        .as_ref()
+                        .and_then(|s| crate::spool::read_spool_identity_if_present(&s.dir))
+                    {
+                        digest.update(b"agmi.spool.identity");
+                        digest.update((spool_id.len() as u64).to_le_bytes());
+                        digest.update(spool_id.as_bytes());
+                        digest.update((profile_digest.len() as u64).to_le_bytes());
+                        digest.update(profile_digest.as_bytes());
+                    }
+                }
+                Harness::Hermes | Harness::Openclaw => {
+                    digest.update(serde_json::to_vec(&(
+                        model.harness,
+                        &model.executable,
+                        &model.model,
+                        &model.reasoning,
+                        &model.hermes_api_url,
+                    ))?);
+                    if let Some(provider) = &model.provider {
+                        digest.update(b"agmi.model.provider");
+                        digest.update((provider.len() as u64).to_le_bytes());
+                        digest.update(provider.as_bytes());
+                    }
                 }
             }
             for guidance in [&model.guidance, &model.core_guidance] {
@@ -2745,142 +2965,260 @@ impl Config {
     }
 }
 
-fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
-    ensure!(
-        !model
-            .executable
-            .as_os_str()
-            .to_string_lossy()
-            .chars()
-            .any(char::is_control)
-            && !model.executable.starts_with("~")
-            && !model.executable.as_os_str().is_empty(),
-        ConfigDiagnostic::model(kind, "executable", "Model executable is invalid.")
-    );
-    if model.harness == Harness::Omp {
-        ensure!(
-            model.provider.is_none(),
-            ConfigDiagnostic::model(
-                kind,
-                "provider",
-                "Explicit provider setting is only supported for the hermes harness."
-            )
-        );
-        model.omp_selection().map_err(|error| match error {
-            OmpSelectionError::Route => ConfigDiagnostic::model(
-                kind,
-                "model",
-                "Omp requires a provider/model route with nonempty identifier segments.",
-            ),
-            OmpSelectionError::Effort => ConfigDiagnostic::model(
-                kind,
-                "reasoning",
-                "Omp reasoning must be off, minimal, low, medium, high, xhigh or max.",
-            ),
-            OmpSelectionError::ToolEnabled => ConfigDiagnostic::model(
-                kind,
-                "model",
-                "Tool-enabled and web-search models are not supported.",
-            ),
-        })?;
-        if let Some(omp) = &model.omp {
-            omp.validate_typed().map_err(|err| match err {
-                OmpConfigError::IgnoredBrokerAccount => ConfigDiagnostic::model(
-                    kind,
-                    "omp.env",
-                    "OMP_AUTH_BROKER_ACCOUNT is ignored by omp; use OMP_AUTH_BROKER_ACCOUNT_POOL_FILE or broker-side scoping.",
-                ),
-                OmpConfigError::Invalid => {
-                    ConfigDiagnostic::model(kind, "omp", "Invalid omp native route.")
-                }
-            })?;
+fn resolve_spool_paths(root: &Path, spool: &mut SpoolConfig) {
+    if !spool.dir.as_os_str().is_empty() {
+        if spool.dir.starts_with("~") {
+            if let Ok(expanded) = crate::spool::expand_spool_dir(&spool.dir) {
+                spool.dir = expanded;
+            }
+        } else {
+            spool.dir = resolve_path(root, &spool.dir);
         }
-    } else {
-        ensure!(
-            model.omp.is_none(),
-            ConfigDiagnostic::model(kind, "omp", "Omp settings require the omp harness.")
-        );
-        ensure!(
-            model.harness == Harness::Hermes || model.provider.is_none(),
-            ConfigDiagnostic::model(
-                kind,
-                "provider",
-                "Explicit provider setting is only supported for the hermes harness."
-            )
-        );
-        if let Some(provider) = &model.provider {
+    }
+    if let Some(secret) = &mut spool.webhook_secret_file
+        && !secret.as_os_str().is_empty()
+    {
+        if secret.starts_with("~") {
+            if let Ok(expanded) = crate::spool::expand_spool_dir(secret) {
+                *secret = expanded;
+            }
+        } else {
+            *secret = resolve_path(root, secret);
+        }
+    }
+}
+
+fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
+    match model.harness {
+        Harness::Spool => {
             ensure!(
-                valid_provider_id(provider),
+                model.executable.as_os_str().is_empty(),
+                ConfigDiagnostic::model(
+                    kind,
+                    "executable",
+                    "Spool harness does not accept an executable setting."
+                )
+            );
+            ensure!(
+                model.provider.is_none(),
                 ConfigDiagnostic::model(
                     kind,
                     "provider",
-                    "Hermes provider must be a nonempty identifier without slashes."
+                    "Explicit provider setting is only supported for the hermes harness."
                 )
             );
-        }
-        for (field, value) in [("model", &model.model), ("reasoning", &model.reasoning)] {
             ensure!(
-                !value.trim().is_empty()
-                    && value.len() <= 256
-                    && !value.chars().any(char::is_control),
+                model.omp.is_none(),
+                ConfigDiagnostic::model(kind, "omp", "Omp settings require the omp harness.")
+            );
+            let spool = model.spool.as_ref().ok_or_else(|| {
                 ConfigDiagnostic::model(
                     kind,
-                    field,
-                    "Model and reasoning settings must be nonempty, at most 256 bytes and contain no control characters."
+                    "spool",
+                    "Spool harness requires a [capabilities.<lane>.model.spool] section.",
+                )
+            })?;
+            spool
+                .validate_typed(false)
+                .map_err(|(field, message)| ConfigDiagnostic::model(kind, field, message))?;
+            if !model.model.is_empty() {
+                ensure!(
+                    !model.model.trim().is_empty()
+                        && model.model.len() <= 256
+                        && !model.model.chars().any(char::is_control),
+                    ConfigDiagnostic::model(
+                        kind,
+                        "model",
+                        "Spool model label must be at most 256 bytes and contain no control characters."
+                    )
+                );
+                let (provider, name) = model.spool_selection();
+                ensure!(
+                    valid_provider_id(provider) && valid_model_segments(name, true),
+                    ConfigDiagnostic::model(
+                        kind,
+                        "model",
+                        "Spool model label must contain valid identifier segments."
+                    )
+                );
+            }
+            if !model.reasoning.is_empty() {
+                ensure!(
+                    !model.reasoning.trim().is_empty()
+                        && model.reasoning.len() <= 256
+                        && !model.reasoning.chars().any(char::is_control)
+                        && model
+                            .reasoning
+                            .bytes()
+                            .all(|b| { b.is_ascii_alphanumeric() || b"-_.:/".contains(&b) }),
+                    ConfigDiagnostic::model(
+                        kind,
+                        "reasoning",
+                        "Spool reasoning label must be a valid identifier."
+                    )
+                );
+            }
+        }
+        Harness::Omp => {
+            ensure!(
+                model.spool.is_none(),
+                ConfigDiagnostic::model(kind, "spool", "Spool settings require the spool harness.")
+            );
+            ensure!(
+                !model
+                    .executable
+                    .as_os_str()
+                    .to_string_lossy()
+                    .chars()
+                    .any(char::is_control)
+                    && !model.executable.starts_with("~")
+                    && !model.executable.as_os_str().is_empty(),
+                ConfigDiagnostic::model(kind, "executable", "Model executable is invalid.")
+            );
+            ensure!(
+                model.provider.is_none(),
+                ConfigDiagnostic::model(
+                    kind,
+                    "provider",
+                    "Explicit provider setting is only supported for the hermes harness."
                 )
             );
+            model.omp_selection().map_err(|error| match error {
+                OmpSelectionError::Route => ConfigDiagnostic::model(
+                    kind,
+                    "model",
+                    "Omp requires a provider/model route with nonempty identifier segments.",
+                ),
+                OmpSelectionError::Effort => ConfigDiagnostic::model(
+                    kind,
+                    "reasoning",
+                    "Omp reasoning must be off, minimal, low, medium, high, xhigh or max.",
+                ),
+                OmpSelectionError::ToolEnabled => ConfigDiagnostic::model(
+                    kind,
+                    "model",
+                    "Tool-enabled and web-search models are not supported.",
+                ),
+            })?;
+            if let Some(omp) = &model.omp {
+                omp.validate_typed().map_err(|err| match err {
+                    OmpConfigError::IgnoredBrokerAccount => ConfigDiagnostic::model(
+                        kind,
+                        "omp.env",
+                        "OMP_AUTH_BROKER_ACCOUNT is ignored by omp; use OMP_AUTH_BROKER_ACCOUNT_POOL_FILE or broker-side scoping.",
+                    ),
+                    OmpConfigError::Invalid => {
+                        ConfigDiagnostic::model(kind, "omp", "Invalid omp native route.")
+                    }
+                })?;
+            }
         }
-        if model.harness == Harness::Openclaw {
-            let (provider, name) = match model.model.split_once('/') {
-                Some((p, n)) => {
+        Harness::Hermes | Harness::Openclaw => {
+            ensure!(
+                model.spool.is_none(),
+                ConfigDiagnostic::model(kind, "spool", "Spool settings require the spool harness.")
+            );
+            ensure!(
+                !model
+                    .executable
+                    .as_os_str()
+                    .to_string_lossy()
+                    .chars()
+                    .any(char::is_control)
+                    && !model.executable.starts_with("~")
+                    && !model.executable.as_os_str().is_empty(),
+                ConfigDiagnostic::model(kind, "executable", "Model executable is invalid.")
+            );
+            ensure!(
+                model.omp.is_none(),
+                ConfigDiagnostic::model(kind, "omp", "Omp settings require the omp harness.")
+            );
+            ensure!(
+                model.harness == Harness::Hermes || model.provider.is_none(),
+                ConfigDiagnostic::model(
+                    kind,
+                    "provider",
+                    "Explicit provider setting is only supported for the hermes harness."
+                )
+            );
+            if let Some(provider) = &model.provider {
+                ensure!(
+                    valid_provider_id(provider),
+                    ConfigDiagnostic::model(
+                        kind,
+                        "provider",
+                        "Hermes provider must be a nonempty identifier without slashes."
+                    )
+                );
+            }
+            for (field, value) in [("model", &model.model), ("reasoning", &model.reasoning)] {
+                ensure!(
+                    !value.trim().is_empty()
+                        && value.len() <= 256
+                        && !value.chars().any(char::is_control),
+                    ConfigDiagnostic::model(
+                        kind,
+                        field,
+                        "Model and reasoning settings must be nonempty, at most 256 bytes and contain no control characters."
+                    )
+                );
+            }
+            match model.harness {
+                Harness::Openclaw => {
+                    let (provider, name) = match model.model.split_once('/') {
+                        Some((p, n)) => {
+                            ensure!(
+                                valid_provider_id(p) && valid_model_segments(n, true),
+                                ConfigDiagnostic::model(
+                                    kind,
+                                    "model",
+                                    "OpenClaw model must contain valid nonempty identifier segments."
+                                )
+                            );
+                            (p, n)
+                        }
+                        None => {
+                            ensure!(
+                                valid_model_segments(&model.model, true),
+                                ConfigDiagnostic::model(
+                                    kind,
+                                    "model",
+                                    "OpenClaw model must contain valid nonempty identifier segments."
+                                )
+                            );
+                            ("", model.model.as_str())
+                        }
+                    };
                     ensure!(
-                        valid_provider_id(p) && valid_model_segments(n, true),
+                        !is_tool_enabled_model(provider, name),
                         ConfigDiagnostic::model(
                             kind,
                             "model",
-                            "OpenClaw model must contain valid nonempty identifier segments."
+                            "Tool-enabled and web-search models are not supported."
                         )
                     );
-                    (p, n)
                 }
-                None => {
+                Harness::Hermes => {
+                    let (provider, name) = model.hermes_selection();
                     ensure!(
-                        valid_model_segments(&model.model, true),
+                        valid_model_segments(name, true),
                         ConfigDiagnostic::model(
                             kind,
                             "model",
-                            "OpenClaw model must contain valid nonempty identifier segments."
+                            "Hermes model must contain valid nonempty identifier segments."
                         )
                     );
-                    ("", model.model.as_str())
+                    ensure!(
+                        !is_tool_enabled_model(provider, name),
+                        ConfigDiagnostic::model(
+                            kind,
+                            "model",
+                            "Tool-enabled and web-search models are not supported."
+                        )
+                    );
                 }
-            };
-            ensure!(
-                !is_tool_enabled_model(provider, name),
-                ConfigDiagnostic::model(
-                    kind,
-                    "model",
-                    "Tool-enabled and web-search models are not supported."
-                )
-            );
-        } else {
-            let (provider, name) = model.hermes_selection();
-            ensure!(
-                valid_model_segments(name, true),
-                ConfigDiagnostic::model(
-                    kind,
-                    "model",
-                    "Hermes model must contain valid nonempty identifier segments."
-                )
-            );
-            ensure!(
-                !is_tool_enabled_model(provider, name),
-                ConfigDiagnostic::model(
-                    kind,
-                    "model",
-                    "Tool-enabled and web-search models are not supported."
-                )
-            );
+                Harness::Omp | Harness::Spool => unreachable!(),
+            }
         }
     }
     // The URL is present in saved config and diagnostics even when the harness ignores it.

@@ -17,6 +17,7 @@ pub(crate) enum ClientKind {
     PublicReports,
     Release,
     Advisory,
+    SpoolWebhook,
 }
 
 fn base_builder() -> ClientBuilder {
@@ -68,6 +69,11 @@ pub(crate) fn client(kind: ClientKind) -> Result<Client> {
             .user_agent("agmi-stable-update")
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(5)),
+        ClientKind::SpoolWebhook => base_builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION"))),
     };
     builder
         .build()

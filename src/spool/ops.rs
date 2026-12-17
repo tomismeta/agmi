@@ -208,6 +208,24 @@ pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult
     Ok(())
 }
 
+/// Passive, lock-free lookup of `(spool_id, profile_digest)` from an initialized
+/// `spool.json`, used to bind spool identity into `producer_revision` without
+/// failing when a spool directory has not yet been initialized.
+#[cfg(unix)]
+pub fn read_spool_identity_if_present(path: &Path) -> Option<(String, String)> {
+    let abs = expand_spool_dir(path).ok()?;
+    let root = crate::os::files::open_dir_nofollow(&abs).ok()?;
+    let bytes = read_bounded_in_dir(&root, "spool.json", 64 * 1024).ok()?;
+    let meta: SpoolMeta = decode_unique_json(&bytes).ok()?;
+    meta.validate().ok()?;
+    Some((meta.spool_id, meta.profile_digest))
+}
+
+#[cfg(not(unix))]
+pub fn read_spool_identity_if_present(_path: &Path) -> Option<(String, String)> {
+    None
+}
+
 #[cfg(unix)]
 pub fn init_spool(path: &Path, settings: InitSettings) -> SpoolResult<SpoolMeta> {
     init_spool_inner(path, settings, true)

@@ -322,12 +322,15 @@ pub(crate) struct ModelSelection {
     hermes_api_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     omp: Option<crate::config::OmpConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spool: Option<crate::config::SpoolConfig>,
 }
 pub(crate) fn harness_label(harness: Harness) -> &'static str {
     match harness {
         Harness::Hermes => "hermes",
         Harness::Omp => "omp",
         Harness::Openclaw => "openclaw",
+        Harness::Spool => "spool",
     }
 }
 
@@ -338,54 +341,97 @@ impl ModelSelection {
             model.harness == Harness::Hermes || model.provider.is_none(),
             INVALID_SETUP
         );
-        let (provider, name) = match model.harness {
-            Harness::Hermes => model.hermes_selection(),
-            Harness::Openclaw => model.model.split_once('/').context(INVALID_SETUP)?,
-            Harness::Omp => model.omp_selection().map_err(|_| INVALID_SETUP)?,
-        };
-        ensure!(
-            model.executable.as_os_str().len() <= 4096
-                && !model.executable.as_os_str().is_empty()
-                && (model.harness == Harness::Omp
-                    || (model.hermes_api_url.len() <= 2048
-                        && !model.hermes_api_url.chars().any(char::is_control))),
-            INVALID_SETUP
-        );
-        ensure!(
-            model.harness == Harness::Omp
-                || (crate::config::valid_provider_id(provider)
-                    && crate::config::valid_model_segments(name, true)
-                    && safe_identifier(&model.reasoning)
-                    && !crate::config::is_tool_enabled_model(provider, name)),
-            INVALID_SETUP
-        );
         ensure!(
             model.harness == Harness::Omp || model.omp.is_none(),
             INVALID_SETUP
         );
-        if let Some(omp) = &model.omp {
-            omp.validate().context(INVALID_SETUP)?;
-            ensure!(
-                omp.agent_dir
-                    .iter()
-                    .chain(omp.provider_discovery_cwd.iter())
-                    .all(|path| path.is_absolute()),
-                INVALID_SETUP
-            );
+        ensure!(
+            model.harness == Harness::Spool || model.spool.is_none(),
+            INVALID_SETUP
+        );
+        match model.harness {
+            Harness::Spool => {
+                ensure!(model.executable.as_os_str().is_empty(), INVALID_SETUP);
+                let spool = model.spool.as_ref().context(INVALID_SETUP)?;
+                #[cfg(not(test))]
+                let allow_loopback_http = false;
+                #[cfg(test)]
+                let allow_loopback_http = true;
+                spool
+                    .validate_typed(allow_loopback_http)
+                    .map_err(|_| INVALID_SETUP)?;
+                let (provider, name) = model.spool_selection();
+                ensure!(
+                    crate::config::valid_provider_id(provider)
+                        && crate::config::valid_model_segments(name, true),
+                    INVALID_SETUP
+                );
+                let reasoning = if model.reasoning.is_empty() {
+                    "off".to_owned()
+                } else {
+                    ensure!(safe_identifier(&model.reasoning), INVALID_SETUP);
+                    model.reasoning.clone()
+                };
+                Ok(Self {
+                    harness: Harness::Spool,
+                    provider: provider.into(),
+                    model: name.into(),
+                    reasoning_effort: reasoning,
+                    native_route: PathBuf::new(),
+                    hermes_api_url: String::new(),
+                    omp: None,
+                    spool: Some(spool.clone()),
+                })
+            }
+            Harness::Hermes | Harness::Openclaw | Harness::Omp => {
+                let (provider, name) = match model.harness {
+                    Harness::Hermes => model.hermes_selection(),
+                    Harness::Openclaw => model.model.split_once('/').context(INVALID_SETUP)?,
+                    Harness::Omp => model.omp_selection().map_err(|_| INVALID_SETUP)?,
+                    Harness::Spool => unreachable!(),
+                };
+                ensure!(
+                    model.executable.as_os_str().len() <= 4096
+                        && !model.executable.as_os_str().is_empty()
+                        && (model.harness == Harness::Omp
+                            || (model.hermes_api_url.len() <= 2048
+                                && !model.hermes_api_url.chars().any(char::is_control))),
+                    INVALID_SETUP
+                );
+                ensure!(
+                    model.harness == Harness::Omp
+                        || (crate::config::valid_provider_id(provider)
+                            && crate::config::valid_model_segments(name, true)
+                            && safe_identifier(&model.reasoning)
+                            && !crate::config::is_tool_enabled_model(provider, name)),
+                    INVALID_SETUP
+                );
+                if let Some(omp) = &model.omp {
+                    omp.validate().context(INVALID_SETUP)?;
+                    ensure!(
+                        omp.agent_dir
+                            .iter()
+                            .chain(omp.provider_discovery_cwd.iter())
+                            .all(|path| path.is_absolute()),
+                        INVALID_SETUP
+                    );
+                }
+                Ok(Self {
+                    harness: model.harness,
+                    provider: provider.into(),
+                    model: name.into(),
+                    reasoning_effort: model.reasoning.clone(),
+                    native_route: model.executable.clone(),
+                    hermes_api_url: if model.harness == Harness::Omp {
+                        String::new()
+                    } else {
+                        model.hermes_api_url.clone()
+                    },
+                    omp: model.omp.clone(),
+                    spool: None,
+                })
+            }
         }
-        Ok(Self {
-            harness: model.harness,
-            provider: provider.into(),
-            model: name.into(),
-            reasoning_effort: model.reasoning.clone(),
-            native_route: model.executable.clone(),
-            hermes_api_url: if model.harness == Harness::Omp {
-                String::new()
-            } else {
-                model.hermes_api_url.clone()
-            },
-            omp: model.omp.clone(),
-        })
     }
     #[cfg(test)]
     pub fn provider(&self) -> &str {
@@ -409,12 +455,15 @@ impl ModelSelection {
             provider: (self.harness == Harness::Hermes && self.provider != "openai-codex")
                 .then(|| self.provider.clone()),
             model: match self.harness {
-                Harness::Openclaw | Harness::Omp => format!("{}/{}", self.provider, self.model),
+                Harness::Openclaw | Harness::Omp | Harness::Spool => {
+                    format!("{}/{}", self.provider, self.model)
+                }
                 Harness::Hermes => self.model.clone(),
             },
             reasoning: self.reasoning_effort.clone(),
             hermes_api_url: self.hermes_api_url.clone(),
             omp: self.omp.clone(),
+            spool: self.spool.clone(),
             guidance_file: None,
             core_guidance_file: None,
             guidance: Default::default(),
@@ -650,6 +699,12 @@ codes!(NativeReasonCode {
     ArtifactKindMismatch,
     NativeExecutionEvidenceMismatch,
     NativeOutputLimit,
+    SpoolBusy,
+    SpoolIsolationRefused,
+    SpoolCredentialSeparationRefused,
+    SpoolClaimUnbound,
+    SpoolResponseLate,
+    SpoolFault,
 });
 impl NativeReasonCode {
     pub fn as_str(self) -> &'static str {
@@ -660,6 +715,12 @@ impl NativeReasonCode {
             Self::NativeWorkspaceFailure => "native_workspace_failure",
             Self::NativeExecutionEvidenceMismatch => "native_execution_evidence_mismatch",
             Self::NativeOutputLimit => "native_output_limit",
+            Self::SpoolBusy => "spool_busy",
+            Self::SpoolIsolationRefused => "spool_isolation_refused",
+            Self::SpoolCredentialSeparationRefused => "spool_credential_separation_refused",
+            Self::SpoolClaimUnbound => "spool_claim_unbound",
+            Self::SpoolResponseLate => "spool_response_late",
+            Self::SpoolFault => "spool_fault",
             Self::CoreGuidanceMissing => "core_guidance_missing",
             Self::HermesTimeout => "hermes_timeout",
             Self::HermesCancelled => "hermes_cancelled",
@@ -746,6 +807,12 @@ impl NativeReasonCode {
             "native_pipe_failed" => Self::NativePipeFailed,
             "native_process_failed" => Self::NativeProcessFailed,
             "native_stream_failed" => Self::NativeStreamFailed,
+            "spool_busy" => Self::SpoolBusy,
+            "spool_isolation_refused" => Self::SpoolIsolationRefused,
+            "spool_credential_separation_refused" => Self::SpoolCredentialSeparationRefused,
+            "spool_claim_unbound" => Self::SpoolClaimUnbound,
+            "spool_response_late" => Self::SpoolResponseLate,
+            "spool_fault" => Self::SpoolFault,
             _ => Self::NativeFailure,
         }
     }
@@ -831,6 +898,10 @@ pub struct NativeReportedEvidence {
     pub prompt_channel: Option<Reported<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<NativeUsageEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_profile_digest: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancellationEvidence {
@@ -997,6 +1068,8 @@ pub(super) fn reported(value: &Value) -> NativeReportedEvidence {
         bootstrap_file_count: count("bootstrap_file_count").or_else(|| count("bootstrapFileCount")),
         prompt_channel: None,
         usage: value.get("usage").and_then(|u| parse_usage(u, None)),
+        spool_id: None,
+        spool_profile_digest: None,
     }
 }
 

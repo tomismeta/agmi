@@ -1221,6 +1221,7 @@ async fn answerloop_once_allows_genuine_one_call_pitch_override() {
                 .hermes_api_url
                 .clone(),
             omp: None,
+            spool: None,
         }),
         slot_timeout_seconds: Some(30),
         run_timeout_seconds: Some(120),

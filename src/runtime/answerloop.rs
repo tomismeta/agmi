@@ -1200,7 +1200,7 @@ impl AnswerLoopSlot {
         let stamp = host.admission_stamp(kind)?;
         let slot = run.slot.as_ref().expect("pending loop slot");
         let pending = slot.pending.as_ref().expect("pending loop launch");
-        if !pending.omp_session_healthy() {
+        if !pending.session_healthy() {
             drop(lane);
             drop(account);
             return self.retire_pending(

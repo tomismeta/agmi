@@ -71,6 +71,39 @@ reasoning = "high"
 core_guidance_file = "answer/core-guidance.md"
 guidance_file = "answer/user-guidance.md"
 
+# Alternative built-in POSIX spool harness for hosted/async agents (see docs/SPOOL-HARNESS.md).
+# Initialize once with `agmi spool init --preset webhook` (e.g. Grok Bot) or `--preset polling` (e.g. Muse).
+#
+# Example A — Grok Bot (webhook wake, isolated worker, transport-only tools):
+# [capabilities.answer.model]
+# harness = "spool"
+# model = "grokbot/default"
+# reasoning = "off"
+# core_guidance_file = "answer/core-guidance.md"
+# guidance_file = "answer/user-guidance.md"
+# [capabilities.answer.model.spool]
+# dir = "~/.local/share/agmi/spool"
+# webhook_url = "https://your-webhook-endpoint.example/agmi"
+# webhook_secret_file = "~/.config/agmi/spool-webhook.secret"
+# webhook_retry_seconds = 75
+# webhook_max_attempts = 2
+# context_isolation = "isolated"
+# tool_isolation = "transport_only"
+# credential_separation = "none"
+#
+# Example B — Muse (polling hook, procedural isolation, root/shared-UID guest VM):
+# [capabilities.answer.model]
+# harness = "spool"
+# model = "muse/default"
+# reasoning = "off"
+# core_guidance_file = "answer/core-guidance.md"
+# guidance_file = "answer/user-guidance.md"
+# [capabilities.answer.model.spool]
+# dir = "~/.local/share/agmi/spool"
+# context_isolation = "procedural"
+# tool_isolation = "none"
+# credential_separation = "none"
+
 [capabilities.answer.timeouts]
 http_seconds = 90
 read_http_seconds = 120 # Independent of the effect deadline; no inheritance.

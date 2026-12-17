@@ -5,6 +5,7 @@ enum PreflightProcess {
     Hermes(OwnedChild),
     Omp(Box<omp::OmpSession>),
     Openclaw,
+    Spool,
 }
 
 enum NativePayload {
@@ -21,6 +22,7 @@ enum PendingTransport {
         payload: NativePayload,
     },
     Omp(Box<omp::OmpSession>),
+    Spool(Box<spool::PendingSpool>),
 }
 
 pub(crate) struct PendingLaunch {
@@ -217,6 +219,7 @@ enum FlightProcess {
         input: Vec<u8>,
     },
     Omp(Box<omp::OmpSession>),
+    Spool(Box<spool::ActiveSpool>),
 }
 pub(crate) struct InferenceFlight {
     // Keep the running process strictly before `scratch` so Drop tears it down before TMPDIR removal.
@@ -237,6 +240,13 @@ enum Received {
     Omp {
         terminal: Result<omp::ReceivedTerminal>,
         model: String,
+        request: NativeRequest,
+        evidence: NativeAttemptCompletion,
+        deadline: ExecutionDeadline,
+    },
+    #[cfg(unix)]
+    Spool {
+        terminal: Result<spool::ReceivedSpool>,
         request: NativeRequest,
         evidence: NativeAttemptCompletion,
         deadline: ExecutionDeadline,
@@ -297,6 +307,18 @@ impl ReceivedInference {
                 let result = envelope.and_then(|output| validated_result(&request, output));
                 let comp = inference_completion(result, evidence);
                 attach_timeout_attribution(comp, deadline, Harness::Omp, &request)
+            }
+            #[cfg(unix)]
+            Received::Spool {
+                terminal,
+                request,
+                mut evidence,
+                deadline,
+            } => {
+                let envelope = terminal.and_then(|item| item.verify(&mut evidence.reported));
+                let result = envelope.and_then(|output| validated_result(&request, output));
+                let comp = inference_completion(result, evidence);
+                attach_timeout_attribution(comp, deadline, Harness::Spool, &request)
             }
         }
     }
@@ -538,12 +560,20 @@ pub(crate) fn start_preflight_with_deadline(
                     safe_identifier(&id) && id != "preflight",
                     SolverNotStarted("invalid_solver_setup")
                 );
+                if model.harness == Harness::Spool {
+                    ensure!(
+                        crate::spool::is_strict_uuid_v4(&id),
+                        SolverNotStarted("invalid_solver_setup")
+                    );
+                }
                 id
             }
             None => new_invocation_id()?,
         };
         let prompt = match model.harness {
-            Harness::Openclaw | Harness::Omp => request.prompt_envelope_for(true)?,
+            Harness::Openclaw | Harness::Omp | Harness::Spool => {
+                request.prompt_envelope_for(true)?
+            }
             Harness::Hermes => {
                 // Non-OpenAI Hermes providers (e.g. opencode-go, openrouter)
                 // may use chat_completions without strict json_schema overrides;
@@ -558,8 +588,13 @@ pub(crate) fn start_preflight_with_deadline(
             SolverNotStarted("model_deadline_exceeded")
         );
         let scratch = Scratch::new()?;
-        let executable = resolve_executable(&model.executable)
-            .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?;
+        let executable = match model.harness {
+            Harness::Spool => PathBuf::new(),
+            Harness::Hermes | Harness::Openclaw | Harness::Omp => {
+                resolve_executable(&model.executable)
+                    .map_err(|e| e.context(SolverNotStarted("executable_unavailable")))?
+            }
+        };
         ensure!(
             execution_deadline.remaining_before_spawn().is_some(),
             SolverNotStarted("model_deadline_exceeded")
@@ -577,6 +612,7 @@ pub(crate) fn start_preflight_with_deadline(
                 model.omp.as_ref().unwrap_or(&Default::default()),
             )?)),
             Harness::Openclaw => PreflightProcess::Openclaw,
+            Harness::Spool => PreflightProcess::Spool,
         };
         let started_at = now();
         Ok(PreflightFlight {
@@ -701,6 +737,17 @@ impl PreflightFlight {
                     .await?;
                     None
                 }
+                PreflightProcess::Spool => {
+                    let pending = spool::preflight(
+                        &self.model,
+                        &self.request,
+                        policy,
+                        &self.prompt,
+                        &self.invocation_id,
+                        self.execution_deadline,
+                    )?;
+                    Some(PendingTransport::Spool(Box::new(pending)))
+                }
             };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             ensure!(
@@ -718,6 +765,7 @@ impl PreflightFlight {
                         native
                     }
                     (Some(native), PreflightProcess::Openclaw) => native,
+                    (Some(spool_transport), PreflightProcess::Spool) => spool_transport,
                     (None, PreflightProcess::Omp(session)) => PendingTransport::Omp(session),
                     _ => unreachable!("preflight process/transport mismatch"),
                 };
@@ -740,7 +788,7 @@ impl PreflightFlight {
                         }
                         drop(session);
                     }
-                    PreflightProcess::Openclaw => {}
+                    PreflightProcess::Openclaw | PreflightProcess::Spool => {}
                 }
                 drop(self.scratch);
                 match outcome {
@@ -809,13 +857,13 @@ impl PendingLaunch {
     pub(crate) fn execution_deadline(&self) -> ExecutionDeadline {
         self.deadline
     }
-    pub(crate) fn omp_session_healthy(&self) -> bool {
+    pub(crate) fn session_healthy(&self) -> bool {
         match &self.transport {
             PendingTransport::Omp(session) => session.is_healthy(),
-            PendingTransport::Native { .. } => true,
+            PendingTransport::Native { .. } | PendingTransport::Spool(_) => true,
         }
     }
-    pub(crate) fn is_omp(&self) -> bool {
+    pub(crate) fn has_live_preflight_child(&self) -> bool {
         matches!(self.transport, PendingTransport::Omp(_))
     }
     pub fn start(self, deadline: ExecutionDeadline) -> InferenceStart {
@@ -877,6 +925,61 @@ impl PendingLaunch {
                     preflight_started_at,
                     spawned_at,
                 }))
+            }
+            PendingTransport::Spool(pending) => {
+                let facts = evidence(NativePhase::Inference, Some(preflight_started_at), None);
+                if deadline_mismatch || deadline.remaining_before_spawn().is_none() {
+                    drop(pending);
+                    drop(scratch);
+                    return InferenceStart::Finished(Box::new(attach_timeout_attribution(
+                        failed(SolverNotStarted("model_deadline_exceeded").into(), facts),
+                        deadline,
+                        model.harness,
+                        &request,
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    match spool::publish(*pending, &request, &invocation_id, deadline) {
+                        Ok(active) => InferenceStart::Started(Box::new(InferenceFlight {
+                            process: FlightProcess::Spool(Box::new(active)),
+                            model,
+                            request,
+                            invocation_id,
+                            scratch,
+                            deadline,
+                            preflight_started_at,
+                            spawned_at: now(),
+                        })),
+                        Err(error) => {
+                            let post_facts = if execution_may_have_started(&error) {
+                                evidence(
+                                    NativePhase::Inference,
+                                    Some(preflight_started_at),
+                                    Some(now()),
+                                )
+                            } else {
+                                facts
+                            };
+                            drop(scratch);
+                            InferenceStart::Finished(Box::new(attach_timeout_attribution(
+                                failed(error, post_facts),
+                                deadline,
+                                model.harness,
+                                &request,
+                            )))
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    drop(pending);
+                    drop(scratch);
+                    InferenceStart::Finished(Box::new(failed(
+                        SolverNotStarted("invalid_solver_setup").into(),
+                        facts,
+                    )))
+                }
             }
             PendingTransport::Native {
                 executable,
@@ -1016,11 +1119,62 @@ impl InferenceFlight {
             value: match model.harness {
                 Harness::Hermes | Harness::Omp => "privileged_policy",
                 Harness::Openclaw => "shared_gateway_message",
+                Harness::Spool => "spool_request_payload",
             }
             .into(),
             source: EvidenceSource::AdapterContract,
         });
         match process {
+            FlightProcess::Spool(mut active) => {
+                #[cfg(unix)]
+                {
+                    let (provider_label, _) = model.spool_selection();
+                    let provider_label = provider_label.to_owned();
+                    let model_label = if model.model.is_empty() {
+                        format!("{provider_label}/default")
+                    } else if model.model.contains('/') {
+                        model.model.clone()
+                    } else {
+                        format!("{provider_label}/{}", model.model)
+                    };
+                    let request_id = active.request_id().to_owned();
+                    let expected_payload_sha256 = active.payload_sha256().to_owned();
+                    let spool_id = active.spool_id().to_owned();
+                    let profile_digest = active.profile_digest().to_owned();
+                    facts.reported.spool_id = Some(spool_id.clone());
+                    facts.reported.spool_profile_digest = Some(profile_digest.clone());
+                    let terminal = spool::dispatch(&mut active, deadline).await.map(|record| {
+                        spool::ReceivedSpool {
+                            record,
+                            expected_payload_sha256,
+                            request_id,
+                            provider: provider_label,
+                            model: model_label,
+                            spool_id,
+                            profile_digest,
+                        }
+                    });
+                    let _ = sender.send(ReceivedInference(Received::Spool {
+                        terminal,
+                        request,
+                        evidence: facts,
+                        deadline,
+                    }));
+                    wake.notify_one();
+                    drop(active);
+                    drop(scratch);
+                }
+                #[cfg(not(unix))]
+                {
+                    drop(active);
+                    drop(scratch);
+                    let _ = sender.send(ReceivedInference(Received::Finished(failed(
+                        SolverNotStarted("invalid_solver_setup").into(),
+                        facts,
+                    ))));
+                    wake.notify_one();
+                }
+            }
             FlightProcess::Omp(mut session) => {
                 if deadline.remaining_before_spawn().is_none() {
                     let requested_at = now();
@@ -1187,7 +1341,9 @@ impl InferenceFlight {
                                 .to_owned();
                             (provider.to_owned(), model.model.clone(), run, output)
                         }
-                        Harness::Omp => unreachable!("omp terminal collected separately"),
+                        Harness::Omp | Harness::Spool => {
+                            unreachable!("omp and spool terminals collected separately")
+                        }
                     };
                     validated_result(&request, output)
                 };

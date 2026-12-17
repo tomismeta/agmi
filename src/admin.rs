@@ -704,6 +704,7 @@ fn defaults() -> Value {
         model["guidance_file"] = Value::Null;
         model["core_guidance_file"] = Value::Null;
         model["omp"] = Value::Null;
+        model["spool"] = Value::Null;
         value["capabilities"][lane]["preparation"]["max_uncertain_replacements_per_work"] =
             json!(1);
     }
@@ -720,12 +721,23 @@ fn patch_shape() -> Value {
             json!({"initial_seconds":1,"max_seconds":1});
     }
     let omp_shape = json!({"profile":null,"agent_dir":null,"provider_discovery_cwd":null,"env":[]});
+    let spool_shape = json!({
+        "dir": "~/.local/share/agmi/spool",
+        "webhook_url": null,
+        "webhook_secret_file": null,
+        "webhook_retry_seconds": 75,
+        "webhook_max_attempts": 2,
+        "context_isolation": "isolated",
+        "tool_isolation": "disabled",
+        "credential_separation": "os_enforced"
+    });
     for lane in crate::capability::DESCRIPTORS
         .iter()
         .filter(|descriptor| descriptor.model_task.is_some())
         .map(|descriptor| descriptor.id.as_str())
     {
         shape["capabilities"][lane]["model"]["omp"] = omp_shape.clone();
+        shape["capabilities"][lane]["model"]["spool"] = spool_shape.clone();
     }
     let stage_model_shape = json!({
         "harness":"hermes",
@@ -734,7 +746,8 @@ fn patch_shape() -> Value {
         "model":"",
         "reasoning":"",
         "hermes_api_url":"",
-        "omp": omp_shape
+        "omp": omp_shape,
+        "spool": spool_shape
     });
     shape["capabilities"]["answer"]["preparation"]["answer_loop"] = json!({
         "enabled": false,
@@ -778,6 +791,7 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         Value::Null
             if path.ends_with(".schedule.queued_job_polling")
                 || path.ends_with(".model.omp")
+                || path.ends_with(".model.spool")
                 || path == "capabilities.answer.preparation.answer_loop" =>
         {
             "object|null"
@@ -798,7 +812,7 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
     ) {
         json!(["active", "read_only", "off"])
     } else if path.ends_with(".harness") {
-        json!(["hermes", "openclaw", "omp"])
+        json!(["hermes", "openclaw", "omp", "spool"])
     } else if path.ends_with(".participation.mode") {
         json!(["strict", "participation_first", "manual"])
     } else if path == "capabilities.answer.participation.historical_unknown_answer_capacity" {
@@ -879,6 +893,24 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         );
         setting["description"] = json!(
             "Omp-only native profile, config-relative agent/discovery paths, and explicitly inherited environment variable names; never credential values. Omitted settings use the native default profile and an isolated private scratch directory as working directory (setting provider_discovery_cwd explicitly authorizes OMP project config/extension/dotenv loading from that directory)."
+        );
+    }
+    if path.ends_with(".model.spool") {
+        setting["properties"] = json!({
+            "dir":{"type":"string","default":"~/.local/share/agmi/spool"},
+            "webhook_url":{"type":["string","null"]},
+            "webhook_secret_file":{"type":["string","null"]},
+            "webhook_retry_seconds":{"type":"integer","minimum":1,"maximum":3600,"default":75},
+            "webhook_max_attempts":{"type":"integer","minimum":1,"maximum":10,"default":2},
+            "context_isolation":{"type":"string","enum":["isolated","procedural"],"default":"isolated"},
+            "tool_isolation":{"type":"string","enum":["disabled","transport_only","none"],"default":"disabled"},
+            "credential_separation":{"type":"string","enum":["os_enforced","none"],"default":"os_enforced"}
+        });
+        setting["constraint"] = json!(
+            "dir must reside on persistent local storage (never /tmp, /var/tmp, /dev/shm, tmpfs, or network FS). Setting webhook_url requires HTTPS and a private 0600 webhook_secret_file (32..=4096 bytes)."
+        );
+        setting["description"] = json!(
+            "Spool-only configuration for async/hosted agents bridged through a persistent local POSIX spool directory and optional signed HTTPS webhook notification."
         );
     }
     if path == "capabilities.answer.preparation.answer_loop" {

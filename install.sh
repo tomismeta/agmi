@@ -58,6 +58,19 @@ case "$TAG" in
     ;;
 esac
 
+# Refuse downgrading below v0.6.0 on hosts configured for the built-in spool harness.
+TAG_NO_V="${TAG#v}"
+TAG_MAJOR="${TAG_NO_V%%.*}"
+TAG_REST="${TAG_NO_V#*.}"
+TAG_MINOR="${TAG_REST%%.*}"
+CONFIG_FILE="${AGMI_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agmi/config.toml}"
+if [ "$TAG_MAJOR" -eq 0 ] && [ "$TAG_MINOR" -lt 6 ] && [ -f "$CONFIG_FILE" ]; then
+  if grep -Eq '^[[:space:]]*harness[[:space:]]*=[[:space:]]*"spool"' "$CONFIG_FILE"; then
+    printf 'Refusing to install %s: %s configures harness = "spool", which requires agmi >= v0.6.0.\n' "$TAG" "$CONFIG_FILE" >&2
+    exit 1
+  fi
+fi
+
 ARCHIVE="agmi-${TAG}-x86_64-unknown-linux-musl.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 

@@ -32,6 +32,7 @@ use contract::SelectFailure;
 pub(crate) use launch::install_pre_spawn_delay_for_test;
 mod launch;
 mod omp;
+mod spool;
 pub(crate) use launch::{
     ExecutionDeadline, InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart,
     start_preflight, start_preflight_with_deadline,

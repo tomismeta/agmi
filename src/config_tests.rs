@@ -1364,6 +1364,7 @@ fn model_provider_field_and_uniform_search_and_dot_segment_guards_apply_across_h
                     bad.capabilities.answer.model.model =
                         format!("{}/{model}", provider.unwrap_or("openai"));
                 }
+                Harness::Spool => unreachable!(),
             }
             assert!(
                 bad.validate().is_err(),
@@ -1697,5 +1698,121 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
             "origin_policy_unsafe_target"
         );
         std::fs::remove_file(&companion).unwrap();
+    }
+}
+
+#[test]
+fn spool_config_validation_revision_identity_and_native_serialization_parity() {
+    // 1. Native configs serialize identically without a `spool` key so existing
+    //    lane_revision and producer_revision hashes remain byte-identical.
+    let native = Config::default();
+    let answer_json = serde_json::to_value(&native.capabilities.answer.model).unwrap();
+    assert!(answer_json.get("spool").is_none());
+
+    // 2. Spool config validation enforces clean boundaries.
+    let mut cfg = Config::default();
+    cfg.capabilities.answer.model = ModelConfig {
+        harness: Harness::Spool,
+        executable: PathBuf::new(),
+        provider: None,
+        model: "worker/default".into(),
+        reasoning: "off".into(),
+        hermes_api_url: default_hermes_api_url(),
+        omp: None,
+        spool: Some(SpoolConfig {
+            dir: PathBuf::from("~/.local/share/agmi/spool"),
+            webhook_url: Some("https://example.invalid/hooks/agmi".into()),
+            webhook_secret_file: Some(PathBuf::from("~/.config/agmi/spool-webhook.secret")),
+            webhook_retry_seconds: 75,
+            webhook_max_attempts: 2,
+            context_isolation: crate::spool::ContextIsolation::Isolated,
+            tool_isolation: crate::spool::ToolIsolation::TransportOnly,
+            credential_separation: crate::spool::CredentialSeparation::None,
+        }),
+        guidance_file: None,
+        core_guidance_file: None,
+        core_guidance: Arc::from(""),
+        guidance: Arc::from(""),
+    };
+    cfg.validate().unwrap();
+
+    // Missing spool table is rejected.
+    let mut bad = cfg.clone();
+    bad.capabilities.answer.model.spool = None;
+    assert!(bad.validate().is_err());
+
+    // Specifying executable on spool is rejected.
+    let mut bad = cfg.clone();
+    bad.capabilities.answer.model.executable = PathBuf::from("sh");
+    assert!(bad.validate().is_err());
+
+    // Specifying spool table on native harness is rejected.
+    let mut bad = Config::default();
+    bad.capabilities.answer.model.spool = Some(SpoolConfig::default());
+    assert!(bad.validate().is_err());
+
+    // Ephemeral /tmp spool dir is rejected.
+    let mut bad = cfg.clone();
+    bad.capabilities.answer.model.spool.as_mut().unwrap().dir = PathBuf::from("/tmp/bad-spool");
+    assert!(bad.validate().is_err());
+
+    // Non-HTTPS webhook URL is rejected.
+    let mut bad = cfg.clone();
+    bad.capabilities
+        .answer
+        .model
+        .spool
+        .as_mut()
+        .unwrap()
+        .webhook_url = Some("http://example.invalid/hook".into());
+    assert!(bad.validate().is_err());
+
+    // Webhook URL without secret file (or secret without URL) is rejected.
+    let mut bad = cfg.clone();
+    bad.capabilities
+        .answer
+        .model
+        .spool
+        .as_mut()
+        .unwrap()
+        .webhook_secret_file = None;
+    assert!(bad.validate().is_err());
+
+    let mut bad = cfg.clone();
+    bad.capabilities
+        .answer
+        .model
+        .spool
+        .as_mut()
+        .unwrap()
+        .webhook_url = None;
+    assert!(bad.validate().is_err());
+
+    // 3. Re-initializing spool.json changes producer_revision via (spool_id, profile_digest).
+    #[cfg(unix)]
+    {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(".cache"))
+            .unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("agmi-cfg-spool-")
+            .tempdir_in(&base)
+            .unwrap();
+        let dir_a = tmp.path().join("spool-a");
+        let dir_b = tmp.path().join("spool-b");
+        crate::spool::init_spool(&dir_a, crate::spool::SpoolPreset::Polling.defaults()).unwrap();
+        crate::spool::init_spool(&dir_b, crate::spool::SpoolPreset::Polling.defaults()).unwrap();
+
+        let mut cfg_a = cfg.clone();
+        cfg_a.guidance_loaded = true;
+        cfg_a.capabilities.answer.model.spool.as_mut().unwrap().dir = dir_a.clone();
+        let rev_a1 = cfg_a.producer_revision(LaneId::Answer).unwrap();
+
+        // Replace spool.json with spool-b's metadata (different spool_id).
+        std::fs::copy(dir_b.join("spool.json"), dir_a.join("spool.json")).unwrap();
+        let rev_a2 = cfg_a.producer_revision(LaneId::Answer).unwrap();
+        assert_ne!(rev_a1, rev_a2);
     }
 }

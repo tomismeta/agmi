@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
       shift 1
       ;;
     *)
-      echo "usage: $0 [--prior /path/to/prior-agmi|v0.5.0] [--prior-sha256 HEX] [--rehearsal] [--skip-formal]" >&2
+      echo "usage: $0 [--prior /path/to/prior-agmi|v0.5.1] [--prior-sha256 HEX] [--rehearsal] [--skip-formal]" >&2
       exit 2
       ;;
   esac

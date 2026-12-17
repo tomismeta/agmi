@@ -128,6 +128,7 @@ pub(super) fn sanitize_timeout_attribution(raw: Option<&Value>) -> Option<Value>
         "omp" => "omp",
         "hermes" => "hermes",
         "openclaw" => "openclaw",
+        "spool" => "spool",
         _ => return None,
     };
     let stage = match obj.get("stage").and_then(Value::as_str)? {

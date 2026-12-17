@@ -120,20 +120,26 @@ fn resolve_override_model(base: &ModelConfig, override_spec: Option<&str>) -> Re
         (Some(Harness::Hermes), rest)
     } else if let Some(rest) = spec.strip_prefix("openclaw:") {
         (Some(Harness::Openclaw), rest)
+    } else if let Some(rest) = spec.strip_prefix("spool:") {
+        (Some(Harness::Spool), rest)
     } else {
         (None, spec)
     };
     if let Some(harness) = harness_opt {
         if harness != resolved.harness {
-            resolved.executable = PathBuf::from(match harness {
-                Harness::Omp => "omp",
-                Harness::Hermes => "hermes",
-                Harness::Openclaw => "openclaw",
-            });
+            resolved.executable = match harness {
+                Harness::Omp => PathBuf::from("omp"),
+                Harness::Hermes => PathBuf::from("hermes"),
+                Harness::Openclaw => PathBuf::from("openclaw"),
+                Harness::Spool => PathBuf::new(),
+            };
         }
         resolved.harness = harness;
         if harness != Harness::Omp {
             resolved.omp = None;
+        }
+        if harness != Harness::Spool {
+            resolved.spool = None;
         }
         if harness != Harness::Hermes {
             resolved.provider = None;
@@ -145,21 +151,24 @@ fn resolve_override_model(base: &ModelConfig, override_spec: Option<&str>) -> Re
     } else {
         rest
     };
-    if resolved.harness == Harness::Hermes {
-        if let Some((provider, model)) = model_spec.split_once('/') {
-            resolved.provider = if provider == "openai-codex" {
-                None
+    match resolved.harness {
+        Harness::Hermes => {
+            if let Some((provider, model)) = model_spec.split_once('/') {
+                resolved.provider = if provider == "openai-codex" {
+                    None
+                } else {
+                    Some(provider.to_owned())
+                };
+                resolved.model = model.to_owned();
             } else {
-                Some(provider.to_owned())
-            };
-            resolved.model = model.to_owned();
-        } else {
+                resolved.provider = None;
+                resolved.model = model_spec.to_owned();
+            }
+        }
+        Harness::Openclaw | Harness::Omp | Harness::Spool => {
             resolved.provider = None;
             resolved.model = model_spec.to_owned();
         }
-    } else {
-        resolved.provider = None;
-        resolved.model = model_spec.to_owned();
     }
     if resolved.harness != orig_harness || resolved.provider != orig_provider {
         resolved.hermes_api_url = crate::config::default_hermes_api_url();

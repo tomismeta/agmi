@@ -75,6 +75,7 @@ impl HostAccess {
                 last_admission_observations: std::array::from_fn(|_| None),
                 fresh_pace: std::array::from_fn(|_| None),
                 last_wait: std::array::from_fn(|_| None),
+                spool_busy_streak: [0; LaneId::COUNT],
             },
             lanes: NativeLanes::default(),
         })

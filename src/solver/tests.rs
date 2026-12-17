@@ -1112,6 +1112,7 @@ async fn missing_executable_is_proven_not_started() {
         reasoning: "high".into(),
         hermes_api_url: crate::config::default_hermes_api_url(),
         omp: None,
+        spool: None,
         guidance_file: None,
         core_guidance_file: None,
         core_guidance: "".into(),

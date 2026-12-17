@@ -383,7 +383,7 @@ impl ModelSlot {
         }
         let stamp = host.admission_stamp(kind)?;
         let pending = work.pending.as_ref().expect("pending model launch");
-        if !pending.omp_session_healthy() {
+        if !pending.session_healthy() {
             drop(lane);
             drop(account);
             return self.retire(host, &key, "native_process_failed", None);
@@ -421,7 +421,11 @@ impl ModelSlot {
         work.stage = Stage::Admitting;
         let current = Self::final_start_current(host, &work, &observation);
         if !matches!(current, Ok(true)) || Self::pending_expired(&work) {
-            if work.pending.as_ref().is_some_and(PendingLaunch::is_omp) {
+            if work
+                .pending
+                .as_ref()
+                .is_some_and(PendingLaunch::has_live_preflight_child)
+            {
                 let _ = work.pending.take();
                 Self::capture(host, &work, Self::interrupted(&work, true, None))?;
             } else {
@@ -576,6 +580,7 @@ impl ModelSlot {
         if op.state != "generating" || op.binding_revision != work.op.binding_revision {
             return Ok(());
         }
+        let is_spool_busy = matches!(completion.result, Err(NativeReasonCode::SpoolBusy));
         let event = match completion.result {
             Ok(artifact) => {
                 let result = artifact.into_result();
@@ -620,10 +625,26 @@ impl ModelSlot {
                     _ => "model_unknown",
                 }
                 .into();
-                op.next_at = model_retry_deadline(host, &op)?;
+                op.next_at = if code == NativeReasonCode::SpoolBusy {
+                    spool_busy_retry_deadline(host, op.kind)
+                } else {
+                    model_retry_deadline(host, &op)?
+                };
                 code.as_str()
             }
         };
+        if !is_spool_busy {
+            // Reset busy streaks once any model attempt completes and wake any sibling lane
+            // waiting on a shared single-slot spool.
+            host.spool_busy_streak = [0; LaneId::COUNT];
+            if host
+                .config
+                .model(op.kind)
+                .is_some_and(|m| m.harness == crate::config::Harness::Spool)
+            {
+                host.wake.notify_one();
+            }
+        }
         host.store.finish_model_attempt_with_diagnostics(
             &work.producer.operation,
             &op,
@@ -679,6 +700,16 @@ impl ModelSlot {
         Self::capture(host, &work, completion)
     }
 }
+fn spool_busy_retry_deadline(host: &mut HostContext, kind: LaneId) -> i64 {
+    const SCHEDULE: [u64; 4] = [5, 10, 20, 30];
+    let idx = kind as usize;
+    let streak = host.spool_busy_streak[idx];
+    let base = SCHEDULE[usize::try_from(streak).unwrap_or(3).min(SCHEDULE.len() - 1)];
+    host.spool_busy_streak[idx] = streak.saturating_add(1);
+    let jitter = host.jitter(kind, "spool-busy").min(2);
+    not_before(base.saturating_add(jitter))
+}
+
 fn model_retry_deadline(host: &HostContext, op: &Operation) -> Result<i64> {
     let schedule = host.config.schedule(op.kind);
     let attempts = host.store.attempt_count(op.kind, &op.key)?;
