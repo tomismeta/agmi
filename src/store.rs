@@ -116,6 +116,15 @@ impl std::fmt::Display for RefusalRecoveryError {
 impl std::error::Error for RefusalRecoveryError {}
 
 #[derive(Debug)]
+pub struct AccountLockHeldError(pub &'static str);
+impl std::fmt::Display for AccountLockHeldError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl std::error::Error for AccountLockHeldError {}
+
+#[derive(Debug)]
 struct MissingRefusalOperation;
 impl std::fmt::Display for MissingRefusalOperation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -609,6 +618,21 @@ pub(super) fn materialize_bare_origin_restrictions(
 }
 
 impl Store {
+    pub(crate) fn challenge_observed_answered(&self, epoch: u64) -> Result<bool> {
+        if !self.has_table("lane_observations")? {
+            return Ok(false);
+        }
+        let Ok(epoch_i64) = i64::try_from(epoch) else {
+            return Ok(false);
+        };
+        let observed: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lane_observations WHERE lane='answer' AND epoch=?1 AND answered=1)",
+            [epoch_i64],
+            |row| row.get(0),
+        )?;
+        Ok(observed)
+    }
+
     fn schema_version(&self) -> Result<i64> {
         Ok(self
             .db

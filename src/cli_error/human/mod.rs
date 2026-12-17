@@ -46,7 +46,8 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         "reads" => reads::render_reads(&mut out, data, ui, false),
         "reads_all" => reads::render_reads(&mut out, data, ui, true),
         "operations_list" => epoch::render_operations_list(&mut out, data, ui),
-        "logs" => epoch::render_logs(&mut out, data, ui),
+        "logs" => epoch::render_logs(&mut out, data, ui, false),
+        "logs_reverse" => epoch::render_logs(&mut out, data, ui, true),
         "agents" => epoch::render_agents(&mut out, data, ui),
         "recovery_inspect" => recover::render_recovery_inspect(&mut out, data, ui),
         "recovery_ack" => recover::render_recovery_ack(&mut out, data, ui),
@@ -198,10 +199,40 @@ pub(crate) fn sanitize_for_human(value: &Value) -> Value {
     }
 }
 
+const VERBOSE_HUMAN_ARRAY_LIMIT: usize = 25;
+
+fn bound_verbose_arrays(value: Value) -> Value {
+    match value {
+        Value::Array(mut items) => {
+            let total = items.len();
+            if total > VERBOSE_HUMAN_ARRAY_LIMIT {
+                items.truncate(VERBOSE_HUMAN_ARRAY_LIMIT);
+                let mut bounded: Vec<Value> = items.into_iter().map(bound_verbose_arrays).collect();
+                bounded.push(json!({
+                    "_truncated": true,
+                    "shown": VERBOSE_HUMAN_ARRAY_LIMIT,
+                    "total": total,
+                    "hint": "use --json for complete array"
+                }));
+                Value::Array(bounded)
+            } else {
+                Value::Array(items.into_iter().map(bound_verbose_arrays).collect())
+            }
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, bound_verbose_arrays(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 pub(crate) fn format_verbose_human(value: &Value) -> String {
+    let bounded = bound_verbose_arrays(sanitize_for_human(value));
     format!(
         "--- verbose diagnostics (json) ---\n{}\n",
-        serde_json::to_string_pretty(&sanitize_for_human(value)).expect("diagnostic JSON")
+        serde_json::to_string_pretty(&bounded).expect("diagnostic JSON")
     )
 }
 
@@ -1881,6 +1912,99 @@ mod tests {
                 && empty_logs_out.contains("agmi reads --all")
                 && empty_logs_out.contains("agmi status --verbose"),
             "{empty_logs_out}"
+        );
+    }
+
+    #[test]
+    fn v060_wave1_ox_fixes_restriction_banner_verbose_cap_logs_order_epoch_note_and_lock_error() {
+        let ui = Ui::fixed(1_700_000_000);
+
+        // 1. Pure shared_server_restriction outage never claims a Local/lane blocker.
+        let restricted = json!({
+            "summary": true,
+            "healthy": false,
+            "checked_at": 1_700_000_000,
+            "controller": {"state": "running", "component_state": "ok", "reload_blocked": false},
+            "components": {
+                "answer": {"state": "blocked", "reasons": ["shared_server_restriction"]},
+                "judge": {"state": "degraded", "reasons": ["shared_server_restriction"]},
+                "mine": {"state": "ok"}
+            },
+            "participation": {
+                "status": "degraded",
+                "hosted_identity": "ok",
+                "lanes": {
+                    "answer": {"state": "blocked", "reason": "shared_server_restriction", "intervention": "automatic_recovery"},
+                    "judge": {"state": "degraded", "reason": "shared_server_restriction", "intervention": "automatic_recovery"},
+                    "mine": {"state": "ok"}
+                }
+            },
+            "issues": ["shared_server_restriction", "admission_blocked"]
+        });
+        let restricted_out = render_human("health_summary", &restricted, &ui);
+        assert!(
+            restricted_out.contains("degraded (sustained upstream)")
+                && restricted_out.contains("Sustained upstream outage · automatic retry active")
+                && !restricted_out.contains("Local/lane blocker"),
+            "{restricted_out}"
+        );
+
+        // 2. format_verbose_human bounds huge arrays while leaving small arrays untouched.
+        let big: Vec<Value> = (0..40).map(|i| json!({"id": i})).collect();
+        let verbose_out = format_verbose_human(&json!({"reads": big, "small": [1, 2]}));
+        assert!(
+            verbose_out.contains("\"_truncated\": true")
+                && verbose_out.contains("\"shown\": 25")
+                && verbose_out.contains("\"total\": 40")
+                && !verbose_out.contains("\"id\": 39"),
+            "{verbose_out}"
+        );
+
+        // 3. render_logs defaults oldest-first and reverses when requested.
+        let desc_rows = json!([
+            {"at": 1_700_000_200, "event": "newer_event", "kind": "answer", "operation_id": 2},
+            {"at": 1_700_000_100, "event": "older_event", "kind": "answer", "operation_id": 1}
+        ]);
+        let asc_out = render_human("logs", &desc_rows, &ui);
+        let rev_out = render_human("logs_reverse", &desc_rows, &ui);
+        assert!(
+            asc_out.find("older_event").unwrap() < asc_out.find("newer_event").unwrap(),
+            "{asc_out}"
+        );
+        assert!(
+            rev_out.find("newer_event").unwrap() < rev_out.find("older_event").unwrap(),
+            "{rev_out}"
+        );
+
+        // 4. Epoch renderer displays read-only observed answered=true note for unknown answer outcomes.
+        let epoch_unknown_answered = json!({
+            "work_epoch": 210,
+            "close_epoch": null,
+            "summary": {
+                "graded": 0, "passed": 0, "failed": 0, "expired": 0,
+                "pending_as_of_close": 0, "unknown_answer_outcomes": 1,
+                "challenge_observed_answered": true
+            },
+            "account_close_reward": {"status": "not_verified"},
+            "rows": []
+        });
+        let epoch_out = render_human("epoch", &epoch_unknown_answered, &ui);
+        assert!(
+            epoch_out.contains("local challenge observation reports answered=true"),
+            "{epoch_out}"
+        );
+
+        // 5. AccountLockHeldError produces actionable account_lock_held diagnostic.
+        let err = anyhow::Error::new(agmi::store::AccountLockHeldError(
+            "another runtime already owns this account",
+        ));
+        let diag = crate::cli_error::execution(&err, None);
+        assert_eq!(diag["code"], "account_lock_held");
+        assert!(
+            diag["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("agmi service stop")),
+            "{diag}"
         );
     }
 }

@@ -954,6 +954,7 @@ pub(super) struct EpochSummaryView {
     pub(super) pending_as_of_close: Option<u64>,
     pub(super) unknown_answer_outcomes: Option<u64>,
     pub(super) dispatched_unknown_answer_outcomes: Option<u64>,
+    pub(super) challenge_observed_answered: Option<bool>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) usage_summary: Option<EpochUsageSummaryView>,
     #[serde(deserialize_with = "de_vec")]

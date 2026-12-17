@@ -763,6 +763,12 @@ fn render_with_store(
             "page_truncated":page["truncated"],"settlement_source_coverage":settled.map(|v|&v["coverage"]).unwrap_or(&Value::Null)},
         "sources":sources,"account_close_reward":reward,"authority":"report_evidence_only","absence_means":"unknown",
         "settlement_source":if query.close_epoch.is_some(){"selected_close"}else{"not_selected"}});
+    if let Some(work_ep) = query.work_epoch
+        && let Some(store) = store
+        && store.challenge_observed_answered(work_ep)?
+    {
+        output["summary"]["challenge_observed_answered"] = json!(true);
+    }
     if page_executed_calls > 0 {
         let coverage = if page_reported_calls == 0 {
             "unavailable"

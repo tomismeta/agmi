@@ -345,12 +345,19 @@ fn is_sustained_upstream_outage(view: &HealthSummaryView) -> bool {
         return false;
     }
     if LaneId::NAMES.iter().any(|l| {
-        view.participation
-            .lanes
-            .get(*l)
-            .and_then(|info| info.state.as_deref())
-            == Some("blocked")
-            || view.components.component(l).state.as_deref() == Some("blocked")
+        let lane_blocked = view.participation.lanes.get(*l).is_some_and(|info| {
+            info.state.as_deref() == Some("blocked")
+                && !(info.reason.as_deref() == Some("shared_server_restriction")
+                    && info.intervention.as_deref() == Some("automatic_recovery"))
+        });
+        let comp = view.components.component(l);
+        let comp_blocked = comp.state.as_deref() == Some("blocked")
+            && (comp.reasons.is_empty()
+                || !comp
+                    .reasons
+                    .iter()
+                    .all(|r| r == "shared_server_restriction"));
+        lane_blocked || comp_blocked
     }) {
         return false;
     }
@@ -360,12 +367,16 @@ fn is_sustained_upstream_outage(view: &HealthSummaryView) -> bool {
     view.issues.iter().any(|i| {
         matches!(
             i.as_str(),
-            "api_dependency_unavailable" | "hosted_identity_unavailable"
+            "api_dependency_unavailable"
+                | "hosted_identity_unavailable"
+                | "shared_server_restriction"
         )
     }) && view.issues.iter().all(|i| {
         matches!(
             i.as_str(),
             "api_dependency_unavailable"
+                | "shared_server_restriction"
+                | "admission_blocked"
                 | "challenge_observation_stale"
                 | "challenge_unobserved"
                 | "work_evidence_unavailable"

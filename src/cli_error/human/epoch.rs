@@ -122,6 +122,15 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         );
     }
     let _ = writeln!(out);
+    if s.unknown_answer_outcomes.is_some_and(|n| n > 0)
+        && s.challenge_observed_answered == Some(true)
+    {
+        let _ = writeln!(
+            out,
+            "  {} local challenge observation reports answered=true for this epoch (read-only context; immutable 'unknown' op is unchanged).",
+            ui.dim("Note:")
+        );
+    }
     if let Some(qt) = s
         .quality_telemetry
         .as_ref()
@@ -645,8 +654,8 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
     }
 }
 
-pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
-    let events: Vec<LogRowView> = views::from_array_value(data);
+pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui, reverse: bool) {
+    let mut events: Vec<LogRowView> = views::from_array_value(data);
     if events.is_empty() {
         let _ = writeln!(out, "No sanitized events recorded.");
         let _ = writeln!(
@@ -655,6 +664,11 @@ pub(super) fn render_logs(out: &mut String, data: &Value, ui: &Ui) {
             ui.dim("Transition events only; use `agmi reads --all` for per-read backoff/404 status and `agmi status` (or `agmi status --verbose` if compacted) for rolling network windows.")
         );
         return;
+    }
+    // `Store::events()` fetches the newest `limit` rows in DESC order; print chronologically
+    // (oldest-first) by default to match `--follow` and `journalctl`, unless `--reverse` is set.
+    if !reverse {
+        events.reverse();
     }
     for row in &events {
         let ts = row

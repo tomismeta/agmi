@@ -319,14 +319,17 @@ enum Command {
     RecoverModel,
     /// Read sanitized local runtime events.
     #[command(
-        after_help = "EXAMPLES\n  agmi logs --limit 50\n  agmi logs --follow\n  agmi --json logs --follow\n\nFollowing prints the initial retained tail oldest-first, then new event IDs.\nJSON following emits one agmi.cli.v1 log_event envelope per line. No credentials,\nguidance or private event detail is read. Ctrl-C or SIGTERM stops following.\nRetention gaps or journal replacement stop the stream rather than silently skipping."
+        after_help = "EXAMPLES\n  agmi logs --limit 50\n  agmi logs --reverse --limit 20\n  agmi logs --follow\n  agmi --json logs --follow\n\nDefault human output prints the retained tail oldest-first to match --follow.\nPass --reverse for newest-first. JSON output preserves newest-first array order.\nJSON following emits one agmi.cli.v1 log_event envelope per line. No credentials,\nguidance or private event detail is read. Ctrl-C or SIGTERM stops following.\nRetention gaps or journal replacement stop the stream rather than silently skipping."
     )]
     Logs {
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=1000))]
         limit: u16,
         /// Follow newly recorded sanitized events without network requests.
-        #[arg(long, short)]
+        #[arg(long, short, conflicts_with = "reverse")]
         follow: bool,
+        /// Print newest events first in human output (cannot combine with --follow).
+        #[arg(long, conflicts_with = "follow")]
+        reverse: bool,
     },
     /// Print shell completions; does not install or modify shell files.
     #[command(
@@ -562,7 +565,7 @@ enum RecoveryCommand {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         grant: i64,
     },
-    /// Record an audited operator acknowledgement on immutable 'unknown' operation(s) (never mutates state or permits replay).
+    /// Record an audited operator acknowledgement on immutable 'unknown' operation(s) while stopped (never mutates state or permits replay; use --dry-run while running).
     Ack {
         /// Acknowledge a single specific operation ID.
         #[arg(
@@ -2317,6 +2320,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         Command::Logs {
             limit,
             follow: false,
+            ..
         } => Ok(("logs", runtime::events(&config, usize::from(*limit))?)),
         Command::Agents => {
             let mut body = json!({
@@ -2975,6 +2979,7 @@ async fn main() {
     if let Command::Logs {
         limit,
         follow: true,
+        ..
     } = cli.command
     {
         let result = async {
@@ -3132,6 +3137,10 @@ async fn main() {
                     "health_summary"
                 } else if matches!(cli.command, Command::Reads { all: true }) && kind == "reads" {
                     "reads_all"
+                } else if matches!(cli.command, Command::Logs { reverse: true, .. })
+                    && kind == "logs"
+                {
+                    "logs_reverse"
                 } else if verbose && kind == "doctor" {
                     "doctor_verbose"
                 } else {

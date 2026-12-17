@@ -276,6 +276,14 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             "next_actions": actions
         });
     }
+    if error.is::<agmi::store::AccountLockHeldError>() {
+        return json!({
+            "code": "account_lock_held",
+            "message": "Account writer lock is held by a running agmi controller; stop the service (e.g. `agmi service stop`) before running stopped maintenance, then start it again.",
+            "details": {},
+            "next_actions": [action(config, &["service", "status"], false), action(config, &["service", "stop"], false)]
+        });
+    }
     if error.is::<agmi::store::RoutingProfileError>() {
         return json!({
             "code": "api_routing_pending",

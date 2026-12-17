@@ -709,11 +709,17 @@ impl AccountLock {
     /// Caller holds admission. Migration validates its own approved historical snapshot.
     pub(super) fn stopped_for_migration(config: &Config) -> Result<Self> {
         let file = Self::rotation_lock_file(config, "writer")?;
-        file.try_lock()
-            .map_err(std::io::Error::from)
-            .context("stop the runtime before account maintenance")?;
+        Self::try_lock_exclusive(&file, "stop the runtime before account maintenance")?;
         lane_control::check_opened_path(&lock_path(config, "writer")?, &file)?;
         Ok(Self(file))
+    }
+
+    fn try_lock_exclusive(file: &File, message: &'static str) -> Result<()> {
+        match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => Err(AccountLockHeldError(message).into()),
+            Err(std::fs::TryLockError::Error(err)) => Err(err).context(message),
+        }
     }
 
     /// Ordinary stopped maintenance requires current, independently anchored authority.
@@ -743,9 +749,7 @@ impl AccountLock {
         let gate = AccountAdmissionGuard::acquire(config)?;
         let mut file = lane_control::opened_file(&lock_path(config, "writer")?, true, false)
             .context("writer authority missing or unsafe; authoritative recovery required")?;
-        file.try_lock()
-            .map_err(std::io::Error::from)
-            .context("another runtime already owns this account")?;
+        Self::try_lock_exclusive(&file, "another runtime already owns this account")?;
         let store = Self::open_bound_store_inner(
             &mut file,
             config,
@@ -776,9 +780,7 @@ impl AccountLock {
         let gate = AccountAdmissionGuard::acquire(config)?;
         let mut file = lane_control::opened_file(&lock_path(config, "writer")?, true, false)
             .context("writer authority missing or unsafe; authoritative recovery required")?;
-        file.try_lock()
-            .map_err(std::io::Error::from)
-            .context("another runtime already owns this account")?;
+        Self::try_lock_exclusive(&file, "another runtime already owns this account")?;
         {
             let ro = Store::read_only(config)?.context("journal not initialized")?;
             migration::ensure_complete(&ro.db)?;
