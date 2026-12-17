@@ -1613,7 +1613,9 @@ mod tests {
             .unwrap()
             .webhook_secret_file = Some(secret_path.clone());
         let server_task = tokio::spawn(async move {
-            // Serve 200 on first request, 401 on second; read full headers + Content-Length body.
+            // Serve 200 on first request, 401 on second; read full headers + Content-Length body
+            // with explicit 64 KiB caps on accumulated headers and declared body size (W5B-14).
+            const MAX_TEST_HTTP_BYTES: usize = 64 * 1024;
             for status_line in ["HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized"] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut raw = Vec::new();
@@ -1623,8 +1625,16 @@ mod tests {
                     assert!(n > 0, "EOF before end of HTTP headers");
                     raw.extend_from_slice(&chunk[..n]);
                     if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        assert!(
+                            pos + 4 <= MAX_TEST_HTTP_BYTES,
+                            "HTTP headers exceeded 64 KiB cap"
+                        );
                         break pos + 4;
                     }
+                    assert!(
+                        raw.len() <= MAX_TEST_HTTP_BYTES,
+                        "HTTP headers exceeded 64 KiB cap"
+                    );
                 };
                 let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
                 let content_len: usize = headers
@@ -1636,10 +1646,19 @@ mod tests {
                             .flatten()
                     })
                     .expect("webhook POST must send Content-Length");
-                while raw.len() < header_end + content_len {
+                assert!(
+                    content_len <= MAX_TEST_HTTP_BYTES,
+                    "Content-Length {content_len} exceeded 64 KiB cap"
+                );
+                let total_expected = header_end + content_len;
+                while raw.len() < total_expected {
                     let n = stream.read(&mut chunk).await.unwrap();
                     assert!(n > 0, "EOF before full Content-Length body");
                     raw.extend_from_slice(&chunk[..n]);
+                    assert!(
+                        raw.len() <= total_expected + chunk.len(),
+                        "unexpected over-read beyond declared Content-Length"
+                    );
                 }
                 let body =
                     String::from_utf8(raw[header_end..header_end + content_len].to_vec()).unwrap();

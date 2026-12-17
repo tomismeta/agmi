@@ -586,7 +586,14 @@ fn probe_drain_once(
                 report.active_answerloops = report.active_answerloops.max(post.active_answerloops);
                 report.generating_ops = report.generating_ops.max(post.generating_ops);
                 report.dispatching_ops = report.dispatching_ops.max(post.dispatching_ops);
+                let prev_spools = seen_spools.len();
                 seen_spools.extend(post.spool_dirs);
+                if seen_spools.len() > prev_spools {
+                    // W5B-03: a spool directory first discovered by the post-spool bracket
+                    // has not yet been inspected; invalidate this idle proof so the next
+                    // iteration probes it (or fails closed as indeterminate at deadline).
+                    report.indeterminate = true;
+                }
             }
             _ => {
                 report.journal_verified = false;
