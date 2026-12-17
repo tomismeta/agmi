@@ -691,8 +691,11 @@ impl SpoolDir {
                 .unwrap_or_default();
             let created_at_ms = idx.as_ref().map_or(now_ms, |i| i.created_at_ms);
 
-            // 1. Existing tombstone already written before a crash? Finish unlinking request/index.
+            // 1. Existing tombstone already written before a crash? Sync tombstone dir before unlinking request/index.
             if self.entry_exists(&self.tombstones, &id)? {
+                self.tombstones.sync_all().map_err(|e| {
+                    SpoolError::internal("spool_sync_failed", format!("fsync tombstones: {e}"))
+                })?;
                 self.unlink_live_request_locked(&id)?;
                 continue;
             }
@@ -767,7 +770,12 @@ impl SpoolDir {
                                 report.voided_unclaimed += 1;
                             }
                             Err(PublishError::AlreadyExists) => {
-                                let _ = self.claims.sync_all();
+                                self.claims.sync_all().map_err(|e| {
+                                    SpoolError::internal(
+                                        "spool_sync_failed",
+                                        format!("fsync claims: {e}"),
+                                    )
+                                })?;
                             }
                             Err(_) => {}
                         }
@@ -1011,10 +1019,15 @@ impl SpoolDir {
             SpoolError::internal("spool_response_corrupt", format!("corrupt response: {e}"))
         })?;
         let lock = self.lock_meta()?;
-        let _ = self.terminalize_locked(
+        let status = if record.responded_at_ms >= index.expires_unix_ms {
+            TombstoneStatus::Late
+        } else {
+            TombstoneStatus::Done
+        };
+        let actual = self.terminalize_locked(
             id,
             TombstoneRecord {
-                status: TombstoneStatus::Done,
+                status,
                 task: index.task,
                 payload_sha256: index.payload_sha256.clone(),
                 response_sha256: Some(record.response_sha256.clone()),
@@ -1023,6 +1036,13 @@ impl SpoolDir {
             },
         )?;
         drop(lock);
+        if actual.status != TombstoneStatus::Done {
+            return Err(SpoolError::new(
+                SpoolExit::TooLate,
+                "spool_response_late",
+                "response arrived after expiry or was already terminalized as late/abandoned",
+            ));
+        }
         Ok(Some(record))
     }
 
@@ -1069,7 +1089,9 @@ impl SpoolDir {
                 Ok(true)
             }
             Err(PublishError::AlreadyExists) => {
-                let _ = self.claims.sync_all();
+                self.claims.sync_all().map_err(|e| {
+                    SpoolError::internal("spool_sync_failed", format!("fsync claims: {e}"))
+                })?;
                 let won = matches!(self.read_arbiter(id)?, ArbiterState::Void);
                 drop(lock);
                 Ok(won)
@@ -1351,7 +1373,9 @@ impl SpoolDir {
                         && let Ok(idx) = self.read_index_entry(&target_id)
                         && self.entry_exists(&self.requests, &format!("{target_id}.json"))?
                     {
-                        let _ = self.claims.sync_all();
+                        self.claims.sync_all().map_err(|e| {
+                            SpoolError::internal("spool_sync_failed", format!("fsync claims: {e}"))
+                        })?;
                         let remaining_ms = idx.expires_unix_ms.saturating_sub(now_ms);
                         drop(lock);
                         return Ok(ClaimReport {
@@ -1433,6 +1457,25 @@ impl SpoolDir {
             ));
         }
 
+        // Refuse overwriting a `--claim-file` that already proves a DIFFERENT live active claim.
+        if let Ok(existing) = read_private_claim_file(&claim_path) {
+            let existing_hash = sha256_hex(existing.trim().as_bytes());
+            for other_id in self.list_live_request_ids()? {
+                if other_id == target_id {
+                    continue;
+                }
+                if let ArbiterState::Claim(info) = self.read_arbiter(&other_id)?
+                    && ct_eq(existing_hash.as_bytes(), info.claim_hash.as_bytes())
+                {
+                    return Err(SpoolError::new(
+                        SpoolExit::Conflict,
+                        "spool_claim_file_in_use",
+                        "claim file already proves another active claim; pass a distinct --claim-file",
+                    ));
+                }
+            }
+        }
+
         // Generate 32-byte random secret and durably write + fsync `--claim-file` BEFORE
         // publishing `claims/<id>` so a crash or ENOSPC never strands an un-provable claim.
         let mut raw_secret = Zeroizing::new([0u8; 32]);
@@ -1463,7 +1506,9 @@ impl SpoolDir {
             Ok(()) => {}
             Err(PublishError::AlreadyExists) => {
                 let _ = fs::remove_file(&claim_path);
-                let _ = self.claims.sync_all();
+                self.claims.sync_all().map_err(|e| {
+                    SpoolError::internal("spool_sync_failed", format!("fsync claims: {e}"))
+                })?;
                 return match self.read_arbiter(&target_id)? {
                     ArbiterState::Void => Err(SpoolError::new(
                         SpoolExit::Void,
@@ -1707,6 +1752,10 @@ impl SpoolDir {
                 SpoolError::internal("spool_response_corrupt", format!("corrupt response: {e}"))
             })?;
             return if existing.response_sha256 == response_sha256 {
+                // Ensure the existing response directory entry is durable before acknowledging replay.
+                self.responses.sync_all().map_err(|e| {
+                    SpoolError::internal("spool_sync_failed", format!("fsync responses: {e}"))
+                })?;
                 // If waiter died before terminalizing, complete Late terminalization now.
                 if !self.is_waiter_alive(id)? {
                     let idx = self.read_index_entry(id).ok();
@@ -1735,7 +1784,9 @@ impl SpoolDir {
         match publish_staged_noreplace(&self.tmp, &staged, &self.responses, &json_name) {
             Ok(()) => {}
             Err(PublishError::AlreadyExists) => {
-                let _ = self.responses.sync_all();
+                self.responses.sync_all().map_err(|e| {
+                    SpoolError::internal("spool_sync_failed", format!("fsync responses: {e}"))
+                })?;
                 let existing_bytes =
                     read_bounded_in_dir(&self.responses, &json_name, MAX_RESPONSE_FILE_BYTES)
                         .map_err(|e| {
@@ -1800,14 +1851,26 @@ impl SpoolDir {
         let lock = self.lock_meta()?;
         let now_ms = now_unix_ms();
         let idx = self.read_index_entry(id).ok();
+        let existing_resp_sha = self
+            .read_optional_in_dir(
+                &self.responses,
+                &format!("{id}.json"),
+                MAX_RESPONSE_FILE_BYTES,
+            )?
+            .and_then(|b| decode_unique_json::<ResponseRecord>(&b).ok())
+            .map(|r| r.response_sha256);
+        let (status, response_sha256) = match existing_resp_sha {
+            Some(sha) => (TombstoneStatus::Late, Some(sha)),
+            None => (TombstoneStatus::Abandoned, None),
+        };
         let tomb = TombstoneRecord {
-            status: TombstoneStatus::Abandoned,
+            status,
             task: idx.as_ref().map_or(SpoolTask::Answer, |i| i.task),
             payload_sha256: idx
                 .as_ref()
                 .map(|i| i.payload_sha256.clone())
                 .unwrap_or_default(),
-            response_sha256: None,
+            response_sha256,
             created_at_ms: idx.as_ref().map_or(now_ms, |i| i.created_at_ms),
             terminalized_at_ms: now_ms,
         };
@@ -2031,7 +2094,9 @@ impl SpoolDir {
         {
             Ok(()) => tombstone,
             Err(PublishError::AlreadyExists) => {
-                let _ = self.tombstones.sync_all();
+                self.tombstones.sync_all().map_err(|e| {
+                    SpoolError::internal("spool_sync_failed", format!("fsync tombstones: {e}"))
+                })?;
                 self.read_optional_in_dir(&self.tombstones, id, 64 * 1024)?
                     .and_then(|b| decode_unique_json::<TombstoneRecord>(&b).ok())
                     .unwrap_or(tombstone)

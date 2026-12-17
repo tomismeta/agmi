@@ -22,8 +22,20 @@ fn test_payload(id: &str, task: SpoolTask, ttl_ms: u64, claim_margin_ms: u64) ->
     }
 }
 
+fn persistent_test_dir() -> tempfile::TempDir {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".cache"))
+        .expect("HOME must be set for persistent spool tests");
+    fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix("agmi-spool-unit-")
+        .tempdir_in(&base)
+        .expect("create persistent spool test dir")
+}
+
 fn make_spool(preset: SpoolPreset) -> (tempfile::TempDir, SpoolDir) {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = persistent_test_dir();
     let dir = tmp.path().join("spool");
     init_spool_for_test(&dir, preset.defaults()).unwrap();
     let spool = SpoolDir::open_for_test(&dir).unwrap();
@@ -65,7 +77,7 @@ fn ephemeral_paths_and_malformed_uuids_are_rejected() {
 
 #[test]
 fn init_is_idempotent_on_match_and_refuses_mismatch() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = persistent_test_dir();
     let dir = tmp.path().join("spool");
     let first = init_spool_for_test(&dir, SpoolPreset::Webhook.defaults()).unwrap();
     let second = init_spool_for_test(&dir, SpoolPreset::Webhook.defaults()).unwrap();
@@ -198,18 +210,22 @@ fn full_happy_path_claim_file_show_needed_respond_and_idempotency() {
 fn sixteen_way_preflight_slot_race_never_exceeds_single_slot() {
     let (_tmp, spool) = make_spool(SpoolPreset::Polling);
     let path = spool.path().to_path_buf();
-    let barrier = Arc::new(Barrier::new(16));
+    let start_barrier = Arc::new(Barrier::new(16));
+    let done_barrier = Arc::new(Barrier::new(16));
     let mut handles = Vec::new();
     for _ in 0..16 {
         let p = path.clone();
-        let b = Arc::clone(&barrier);
+        let start = Arc::clone(&start_barrier);
+        let done = Arc::clone(&done_barrier);
         handles.push(std::thread::spawn(move || {
             let s = SpoolDir::open_for_test(&p).unwrap();
-            b.wait();
+            start.wait();
             let guard = s.preflight_reserve();
-            // Hold guard briefly so all 16 threads overlap in preflight.
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            guard.is_ok()
+            // Hold guard until all 16 contenders have completed their reservation attempt.
+            done.wait();
+            let won = guard.is_ok();
+            drop(guard);
+            won
         }));
     }
     let winners = handles
@@ -474,4 +490,132 @@ fn reverse_order_gc_and_active_scan_stays_fast_with_history() {
     assert_eq!(leftover_claims, 10);
     assert_eq!(leftover_resps, 10);
     assert_eq!(leftover_tombs, 10);
+}
+
+#[test]
+fn w2_01_waiter_rejects_response_already_terminalized_as_late() {
+    let tmp = persistent_test_dir();
+    let dir = tmp.path().join("spool");
+    let mut settings = SpoolPreset::Webhook.defaults();
+    settings.min_budget_seconds = 3;
+    settings.min_claim_seconds = 1;
+    init_spool(&dir, settings).unwrap();
+    let spool = SpoolDir::open(&dir).unwrap();
+    let claim_file = tmp.path().join("worker/claim");
+
+    let slot = spool.preflight_reserve().unwrap();
+    let id = new_uuid_v4().unwrap();
+    let payload = test_payload(&id, SpoolTask::Answer, 1_500, 1_000);
+    let (waiter, index) = spool.publish_request(slot, &payload).unwrap();
+    spool
+        .claim(ClaimSelector::Id(id.clone()), &claim_file, "w1")
+        .unwrap();
+
+    // Sleep past request expiry while waiter stays alive, then respond (writes Late tombstone).
+    let wait_ms = index.expires_unix_ms.saturating_sub(now_unix_ms()) + 20;
+    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+    spool
+        .respond(&id, &claim_file, "late answer".into(), false, None)
+        .unwrap();
+
+    // Waiter must reject the late response with TooLate / spool_response_late, never Ok(Some(_)).
+    let err = spool
+        .waiter_try_collect_response(&waiter, &index)
+        .unwrap_err();
+    assert_eq!(err.exit, SpoolExit::TooLate);
+    assert_eq!(err.reason, "spool_response_late");
+    drop(waiter);
+}
+
+#[test]
+fn w2_02_abandon_preserves_existing_response_idempotency() {
+    let tmp = persistent_test_dir();
+    let dir = tmp.path().join("spool");
+    let mut settings = SpoolPreset::Polling.defaults();
+    settings.min_budget_seconds = 3;
+    settings.min_claim_seconds = 1;
+    init_spool(&dir, settings).unwrap();
+    let spool = SpoolDir::open(&dir).unwrap();
+    let claim_file = tmp.path().join("worker/claim");
+
+    let slot = spool.preflight_reserve().unwrap();
+    let id = new_uuid_v4().unwrap();
+    let payload = test_payload(&id, SpoolTask::Answer, 1_500, 1_000);
+    let (waiter, index) = spool.publish_request(slot, &payload).unwrap();
+    spool
+        .claim(ClaimSelector::Id(id.clone()), &claim_file, "w1")
+        .unwrap();
+
+    // Worker writes response while waiter is alive, then waiter dies before tombstoning.
+    let first = spool
+        .respond(&id, &claim_file, "acknowledged answer".into(), false, None)
+        .unwrap();
+    drop(waiter);
+    let wait_ms = index.expires_unix_ms.saturating_sub(now_unix_ms()) + 20;
+    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+
+    // Operator calls abandon --confirm instead of repair; response_sha256 must be preserved.
+    let tomb = spool.abandon(&id, true).unwrap();
+    assert_eq!(tomb.status, TombstoneStatus::Late);
+    assert_eq!(
+        tomb.response_sha256.as_deref(),
+        Some(first.response_sha256.as_str())
+    );
+
+    // Identical response replay still exits 0 (idempotent)!
+    let replay = spool
+        .respond(&id, &claim_file, "acknowledged answer".into(), false, None)
+        .unwrap();
+    assert_eq!(replay.response_sha256, first.response_sha256);
+}
+
+#[test]
+fn w2_03_second_claim_refuses_to_overwrite_live_claim_file() {
+    let tmp = persistent_test_dir();
+    let dir = tmp.path().join("spool");
+    let mut settings = SpoolPreset::Polling.defaults();
+    settings.slots = NonZeroU32::new(2).unwrap();
+    settings.min_budget_seconds = 30;
+    settings.min_claim_seconds = 10;
+    init_spool(&dir, settings).unwrap();
+    let spool = SpoolDir::open(&dir).unwrap();
+    let shared_claim = tmp.path().join("worker/shared.claim");
+
+    let id_a = new_uuid_v4().unwrap();
+    let id_b = new_uuid_v4().unwrap();
+    let (_waiter_a, _) = spool
+        .publish_request(
+            spool.preflight_reserve().unwrap(),
+            &test_payload(&id_a, SpoolTask::Answer, 120_000, 10_000),
+        )
+        .unwrap();
+    let (_waiter_b, _) = spool
+        .publish_request(
+            spool.preflight_reserve().unwrap(),
+            &test_payload(&id_b, SpoolTask::Answer, 120_000, 10_000),
+        )
+        .unwrap();
+
+    // First claim succeeds with shared_claim.
+    let claimed_a = spool
+        .claim(ClaimSelector::Id(id_a.clone()), &shared_claim, "worker-a")
+        .unwrap();
+    assert_eq!(claimed_a.request_id, id_a);
+
+    // Second claim attempting to reuse shared_claim for B must fail with Conflict (14)
+    // and leave A's claim proof completely intact.
+    let err = spool
+        .claim(
+            ClaimSelector::Next {
+                task: Some(SpoolTask::Answer),
+            },
+            &shared_claim,
+            "worker-b",
+        )
+        .unwrap_err();
+    assert_eq!(err.exit, SpoolExit::Conflict);
+    assert_eq!(err.reason, "spool_claim_file_in_use");
+
+    // A's proof still unlocks show() and respond().
+    assert!(spool.show(&id_a, &shared_claim).is_ok());
 }

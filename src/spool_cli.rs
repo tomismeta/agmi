@@ -330,7 +330,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
                 Ok(write_json_envelope(
                     "spool_init",
                     true,
-                    json!({"spool_dir": dir, "meta": meta}),
+                    json!({"spool_dir": dir.display().to_string(), "meta": meta}),
                 ))
             } else {
                 let _ = writeln!(
@@ -381,7 +381,11 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             let spool = SpoolDir::open(&dir)?;
             let (exit, report) = spool.poll(*wake_on_stuck)?;
             if json_mode {
-                let _ = write_json_envelope("spool_poll", exit == SpoolExit::Ok, json!(report));
+                let write_rc =
+                    write_json_envelope("spool_poll", exit == SpoolExit::Ok, json!(report));
+                if write_rc != SpoolExit::Ok.code() {
+                    return Ok(write_rc);
+                }
             } else if exit == SpoolExit::Ok {
                 let mut out = io::stdout().lock();
                 if report.action == "wake" {
@@ -425,11 +429,17 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             if json_mode {
                 Ok(write_json_envelope("spool_claim", true, json!(report)))
             } else {
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "{}",
-                    serde_json::to_string(&report).unwrap_or_default()
-                );
+                let line = serde_json::to_string(&report).map_err(|e| {
+                    SpoolError::internal("spool_serialize_failed", format!("serialize claim: {e}"))
+                })?;
+                if let Err(err) = writeln!(io::stdout().lock(), "{line}")
+                    && err.kind() != io::ErrorKind::BrokenPipe
+                {
+                    return Err(SpoolError::internal(
+                        "spool_stdout_failed",
+                        format!("write claim output: {err}"),
+                    ));
+                }
                 Ok(SpoolExit::Ok.code())
             }
         }
