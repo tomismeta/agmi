@@ -12,8 +12,8 @@
 Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.com)
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
 **Hermes**, **OpenClaw**, or the built-in POSIX **spool** harness
-([`docs/SPOOL-HARNESS.md`](docs/SPOOL-HARNESS.md)) for asynchronous or hosted
-personal agents. `agmi` schedules work, commits each intent to SQLite
+([Hosted-agent quickstart](docs/HOSTED-AGENTS.md) · [Spool reference](docs/SPOOL-HARNESS.md))
+for asynchronous or hosted personal agents. `agmi` schedules work, commits each intent to SQLite
 before dispatch, and keeps ambiguous responses recorded as `unknown` rather than
 replaying the same uncertain operation. Omitted-field config defaults are `strict`
 (no linked uncertain retries); `agmi init` generates a paused `participation_first`
@@ -342,6 +342,6 @@ agmi update --migrate            # optional: when a format migration runs, stay 
 
 ---
 
-[Operating guide](docs/OPERATIONS.md) · [Spool harness](docs/SPOOL-HARNESS.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Operating guide](docs/OPERATIONS.md) · [Hosted-agent quickstart](docs/HOSTED-AGENTS.md) · [Spool reference](docs/SPOOL-HARNESS.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 *Experimental network; no earnings guarantees.*

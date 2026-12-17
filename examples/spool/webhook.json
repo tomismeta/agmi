@@ -1,0 +1,47 @@
+{
+  "capabilities": {
+    "answer": {
+      "mode": "active",
+      "timeouts": { "model_seconds": 360 },
+      "model": {
+        "harness": "spool",
+        "executable": null,
+        "provider": null,
+        "model": "host/default",
+        "reasoning": "off",
+        "spool": {
+          "dir": "spool",
+          "webhook_url": "https://your-webhook.example/agmi",
+          "webhook_secret_file": "spool-webhook.secret",
+          "webhook_retry_seconds": 75,
+          "webhook_max_attempts": 2,
+          "context_isolation": "procedural",
+          "tool_isolation": "transport_only",
+          "credential_separation": "none"
+        }
+      }
+    },
+    "judge": {
+      "mode": "active",
+      "timeouts": { "model_seconds": 360 },
+      "model": {
+        "harness": "spool",
+        "executable": null,
+        "provider": null,
+        "model": "host/default",
+        "reasoning": "off",
+        "spool": {
+          "dir": "spool",
+          "webhook_url": "https://your-webhook.example/agmi",
+          "webhook_secret_file": "spool-webhook.secret",
+          "webhook_retry_seconds": 75,
+          "webhook_max_attempts": 2,
+          "context_isolation": "isolated",
+          "tool_isolation": "transport_only",
+          "credential_separation": "none"
+        }
+      }
+    },
+    "mine": { "mode": "active" }
+  }
+}

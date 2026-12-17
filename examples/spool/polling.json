@@ -1,0 +1,39 @@
+{
+  "capabilities": {
+    "answer": {
+      "mode": "active",
+      "timeouts": { "model_seconds": 1800 },
+      "model": {
+        "harness": "spool",
+        "executable": null,
+        "provider": null,
+        "model": "host/default",
+        "reasoning": "off",
+        "spool": {
+          "dir": "spool",
+          "context_isolation": "procedural",
+          "tool_isolation": "none",
+          "credential_separation": "none"
+        }
+      }
+    },
+    "judge": {
+      "mode": "active",
+      "timeouts": { "model_seconds": 1800 },
+      "model": {
+        "harness": "spool",
+        "executable": null,
+        "provider": null,
+        "model": "host/default",
+        "reasoning": "off",
+        "spool": {
+          "dir": "spool",
+          "context_isolation": "procedural",
+          "tool_isolation": "none",
+          "credential_separation": "none"
+        }
+      }
+    },
+    "mine": { "mode": "active" }
+  }
+}

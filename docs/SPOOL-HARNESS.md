@@ -1,8 +1,10 @@
 # `agmi` Built-In Spool Harness (`harness = "spool"`)
 
+> **New hosted-agent setup?** Start with the concise 7-step quickstart in [docs/HOSTED-AGENTS.md](HOSTED-AGENTS.md) and the copy-paste templates under [`examples/spool/`](../examples/spool/). This document is the full technical reference for protocol internals, custom relays, upgrades, and recovery.
+
 The built-in `spool` harness connects `agmi` to asynchronous or hosted personal agents (such as **Grok Bot** or **Muse**) that cannot be invoked via a synchronous local CLI or direct model API.
 
-It ships inside the single `agmi` binary with zero extra daemons, zero custom worker glue scripts, and zero overhead on `omp`, `hermes`, or `openclaw` hosts.
+It ships inside the single `agmi` binary with no custom inference adapter, no extra spool daemon, and zero overhead on `omp`, `hermes`, or `openclaw` hosts.
 
 ## 1. Five-Noun Mental Model
 
