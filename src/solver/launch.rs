@@ -1130,19 +1130,11 @@ impl InferenceFlight {
                 {
                     let (provider_label, _) = model.spool_selection();
                     let provider_label = provider_label.to_owned();
-                    let model_label = if model.model.is_empty() {
-                        format!("{provider_label}/default")
-                    } else if model.model.contains('/') {
-                        model.model.clone()
-                    } else {
-                        format!("{provider_label}/{}", model.model)
-                    };
+                    let model_label = model.model.clone();
                     let request_id = active.request_id().to_owned();
                     let expected_payload_sha256 = active.payload_sha256().to_owned();
-                    let spool_id = active.spool_id().to_owned();
-                    let profile_digest = active.profile_digest().to_owned();
-                    facts.reported.spool_id = Some(spool_id.clone());
-                    facts.reported.spool_profile_digest = Some(profile_digest.clone());
+                    facts.reported.spool_id = Some(active.spool_id().to_owned());
+                    facts.reported.spool_profile_digest = Some(active.profile_digest().to_owned());
                     let terminal = spool::dispatch(&mut active, deadline).await.map(|record| {
                         spool::ReceivedSpool {
                             record,
@@ -1150,8 +1142,6 @@ impl InferenceFlight {
                             request_id,
                             provider: provider_label,
                             model: model_label,
-                            spool_id,
-                            profile_digest,
                         }
                     });
                     let _ = sender.send(ReceivedInference(Received::Spool {

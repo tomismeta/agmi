@@ -29,6 +29,7 @@ EXPECTED_CORE_TEST_TARGETS: frozenset[str] = frozenset(
         "test:epoch",
         "test:formal_conformance",
         "test:health",
+        "test:spool_cli",
     }
 )
 
@@ -608,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_core = sub.add_parser(
         "run-core-tests",
-        help="Verify exact 6 core test targets, run transport boundary unit tests, then run all 6 in parallel",
+        help="Verify exact 7 core test targets, run transport boundary unit tests, then run all 7 in parallel",
     )
     p_core.add_argument("artifacts_jsonl", help="Cargo JSON artifacts output from cargo test --no-run")
     p_core.add_argument("log_dir", help="Directory for per-target test logs")

@@ -271,21 +271,15 @@ pub fn default_spool_webhook_max_attempts() -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpoolConfig {
-    #[serde(default = "default_spool_dir_path")]
     pub dir: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_secret_file: Option<PathBuf>,
-    #[serde(default = "default_spool_webhook_retry_seconds")]
     pub webhook_retry_seconds: u64,
-    #[serde(default = "default_spool_webhook_max_attempts")]
     pub webhook_max_attempts: u32,
-    #[serde(default)]
     pub context_isolation: crate::spool::ContextIsolation,
-    #[serde(default)]
     pub tool_isolation: crate::spool::ToolIsolation,
-    #[serde(default)]
     pub credential_separation: crate::spool::CredentialSeparation,
 }
 

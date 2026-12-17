@@ -200,7 +200,6 @@ fn spool_cli_end_to_end_exit_codes_stdin_and_zero_config_touch() {
 
     let bad_claim = temp.path().join("bad.tok");
     std::fs::write(&bad_claim, "deadbeef\n").unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bad_claim, std::fs::Permissions::from_mode(0o600)).unwrap();

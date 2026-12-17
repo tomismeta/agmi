@@ -112,14 +112,7 @@ pub struct HealthReport {
 /// until `requests/<id>.json` is durably published and `fsync`'d (or drop/abort).
 #[derive(Debug)]
 pub struct PreflightSlotGuard {
-    slot_index: u32,
     _file: File,
-}
-
-impl PreflightSlotGuard {
-    pub fn slot_index(&self) -> u32 {
-        self.slot_index
-    }
 }
 
 /// Held by the waiting `agmi` process from `publish_request` until completion or exit.
@@ -127,17 +120,12 @@ impl PreflightSlotGuard {
 #[derive(Debug)]
 pub struct WaiterGuard {
     request_id: String,
-    identity: (u64, u64),
     _file: File,
 }
 
 impl WaiterGuard {
     pub fn request_id(&self) -> &str {
         &self.request_id
-    }
-
-    pub fn identity(&self) -> (u64, u64) {
-        self.identity
     }
 }
 
@@ -244,24 +232,7 @@ fn init_spool_inner(
 ) -> SpoolResult<SpoolMeta> {
     let abs = expand_spool_dir(path)?;
     reject_ephemeral_path(&abs, enforce_env_and_fs)?;
-    if settings.slots.get() > 64 {
-        return Err(SpoolError::invalid(
-            "spool_meta_invalid",
-            "slots must be between 1 and 64",
-        ));
-    }
-    if settings.min_budget_seconds == 0 || settings.min_claim_seconds == 0 {
-        return Err(SpoolError::invalid(
-            "spool_meta_invalid",
-            "min_budget_seconds and min_claim_seconds must be positive",
-        ));
-    }
-    if settings.min_claim_seconds >= settings.min_budget_seconds {
-        return Err(SpoolError::invalid(
-            "spool_meta_invalid",
-            "min_claim_seconds must be strictly less than min_budget_seconds",
-        ));
-    }
+    settings.validate()?;
 
     if let Some(parent) = abs.parent()
         && !parent.as_os_str().is_empty()
@@ -806,12 +777,6 @@ impl SpoolDir {
         Ok(report)
     }
 
-    /// Daemon startup reconciliation.
-    pub fn startup_sweep(&self) -> SpoolResult<SweepReport> {
-        let lock = self.lock_meta()?;
-        self.sweep_locked(&lock, now_unix_ms())
-    }
-
     /// Preflight slot reservation: runs normative sweep under `.lock`, checks
     /// `active_requests + held_other_slots < slots` (excluding self), and acquires
     /// a kernel `flock(LOCK_EX|LOCK_NB)` on one free `slots/<i>` file.
@@ -843,10 +808,7 @@ impl SpoolDir {
                     "all spool slots are currently occupied",
                 ));
             }
-            return Ok(PreflightSlotGuard {
-                slot_index: idx,
-                _file: file,
-            });
+            return Ok(PreflightSlotGuard { _file: file });
         }
         Err(SpoolError::new(
             SpoolExit::Lost,
@@ -915,12 +877,6 @@ impl SpoolDir {
             cleanup_tmp(&self.tmp, &staged_idx);
             SpoolError::internal("spool_waiter_failed", format!("flock waiter lock: {e}"))
         })?;
-        let waiter_identity =
-            crate::os::files::fstat_identity(waiter_file.as_fd()).map_err(|e| {
-                cleanup_tmp(&self.tmp, &staged_req);
-                cleanup_tmp(&self.tmp, &staged_idx);
-                SpoolError::internal("spool_waiter_failed", format!("fstat waiter lock: {e}"))
-            })?;
         self.waiters.sync_all().map_err(|e| {
             cleanup_tmp(&self.tmp, &staged_req);
             cleanup_tmp(&self.tmp, &staged_idx);
@@ -994,7 +950,6 @@ impl SpoolDir {
         Ok((
             WaiterGuard {
                 request_id: payload.request_id.clone(),
-                identity: waiter_identity,
                 _file: waiter_file,
             },
             index_entry,
@@ -2059,7 +2014,7 @@ impl SpoolDir {
             .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
         let staged = stage_tmp_file(&self.tmp, "void", &bytes)?;
         match publish_staged_noreplace(&self.tmp, &staged, &self.claims, id) {
-            Ok(()) | Err(PublishError::AlreadyExists) => {
+            Ok(()) => {
                 let _ = self.terminalize_locked(
                     id,
                     TombstoneRecord {
@@ -2073,6 +2028,11 @@ impl SpoolDir {
                 )?;
                 Ok(())
             }
+            Err(PublishError::AlreadyExists) => Err(SpoolError::new(
+                SpoolExit::Lost,
+                "spool_claim_exists",
+                "arbiter already exists while voiding dead waiter",
+            )),
             Err(PublishError::NotCreated(e) | PublishError::DirSyncFailed(e)) => Err(
                 SpoolError::internal("spool_void_failed", format!("void caller_gone: {e}")),
             ),
@@ -2191,15 +2151,12 @@ impl SpoolDir {
         };
         match decode_unique_json::<ArbiterRecord>(&bytes) {
             Ok(ArbiterRecord::Claim {
-                worker,
                 claim_hash,
                 payload_sha256,
-                claimed_at_ms,
+                ..
             }) => Ok(ArbiterState::Claim(ClaimInfo {
-                _worker: worker,
                 claim_hash,
                 payload_sha256,
-                _claimed_at_ms: claimed_at_ms,
             })),
             Ok(ArbiterRecord::Void { .. }) => Ok(ArbiterState::Void),
             Err(_) => Ok(ArbiterState::Corrupt),
@@ -2254,10 +2211,8 @@ struct WriteResponseArgs<'a> {
 }
 
 struct ClaimInfo {
-    _worker: String,
     claim_hash: String,
     payload_sha256: String,
-    _claimed_at_ms: u64,
 }
 
 enum ArbiterState {
@@ -2513,7 +2468,5 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn decode_unique_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let val = crate::protocol::decode_unique_object(bytes)
-        .map_err(|e| format!("JSON object decode failed: {e:?}"))?;
-    serde_json::from_value(val).map_err(|e| e.to_string())
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
 }

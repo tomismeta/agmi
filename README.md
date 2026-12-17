@@ -11,7 +11,9 @@
 
 Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.com)
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
-**Hermes**, or **OpenClaw**. `agmi` schedules work, commits each intent to SQLite
+**Hermes**, **OpenClaw**, or the built-in POSIX **spool** harness
+([`docs/SPOOL-HARNESS.md`](docs/SPOOL-HARNESS.md)) for asynchronous or hosted
+personal agents. `agmi` schedules work, commits each intent to SQLite
 before dispatch, and keeps ambiguous responses recorded as `unknown` rather than
 replaying the same uncertain operation. Omitted-field config defaults are `strict`
 (no linked uncertain retries); `agmi init` generates a paused `participation_first`
@@ -41,7 +43,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 > first (see [Updates](#updates)).
 
 `install.sh` refuses to overwrite a symlink or directory. Pin a tag with
-`AGMI_VERSION=v0.5.1` or choose a directory with `AGMI_INSTALL_DIR`.
+`AGMI_VERSION=v0.6.0` or choose a directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust `1.96+`** (requires MSRV Rust `1.96+`
 and a C compiler/linker for bundled SQLite):
@@ -130,9 +132,10 @@ Edit `~/.config/agmi/config.toml` (`agmi config show` prints saved settings):
   `core_guidance_file` non-empty; `guidance_file` is optional and subordinate.
   Never put secrets in guidance files.
 - **Harnesses:** install and authenticate `omp`, `hermes`, or `openclaw`
-  independently. **`omp`** must be standalone `omp >= 19.3.0`; `agmi` drives
-  `omp auth-gateway stdio` directly (no extension needed) and accepts any
-  `kind = "chat"` catalog model.
+  independently, or configure the built-in `spool` harness (`agmi spool init`,
+  see [Spool harness guide](docs/SPOOL-HARNESS.md)). **`omp`** must be
+  standalone `omp >= 19.3.0`; `agmi` drives `omp auth-gateway stdio` directly
+  (no extension needed) and accepts any `kind = "chat"` catalog model.
 
 Other modes: `read_only` (observe only) and `off` (skip polling). See
 [examples/config.toml](examples/config.toml) and
@@ -265,11 +268,11 @@ shell:
 
   python3 -B tools/sign-release.py verify \
     --assets "$ASSETS" \
-    --version 0.5.1 \
+    --version 0.6.0 \
     --target x86_64-unknown-linux-musl \
     --public-key ./agmi-release-key.pub.pem \
     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 && \
-  tar -xzf "$ASSETS/agmi-v0.5.1-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
+  tar -xzf "$ASSETS/agmi-v0.6.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
   BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$ASSETS/BUILD-INFO.txt")" && \
   printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check && \
   agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"
@@ -292,9 +295,11 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
-- **Rollback-safe `v0.5.0 <-> v0.5.1`:** stays on journal format `5` with zero
-  schema migration; `--drain-seconds` drains active AnswerLoop runs cleanly
-  before restarting the controller.
+- **Rollback-safe `v0.5.1 <-> v0.6.0` (native harnesses):** stays on journal
+  format `5` with zero schema migration; `--drain-seconds` drains active
+  AnswerLoop runs cleanly before restarting the controller. Hosts using
+  `harness = "spool"` require `agmi >= v0.6.0`
+  ([Spool harness guide](docs/SPOOL-HARNESS.md)).
 - **Journal upgrades (`format 4 -> 5`):** plain `agmi update` converts
   automatically and restores prior service, timer, boot, and pause intent
   (roll-forward only; older formats cannot reopen format `5`).
@@ -332,6 +337,6 @@ agmi update --migrate            # optional: when a format migration runs, stay 
 
 ---
 
-[Operating guide](docs/OPERATIONS.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Operating guide](docs/OPERATIONS.md) · [Spool harness](docs/SPOOL-HARNESS.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 *Experimental network; no earnings guarantees.*

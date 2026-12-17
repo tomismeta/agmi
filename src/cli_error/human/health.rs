@@ -497,6 +497,7 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
 pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     let view: HealthSummaryView = views::from_value(data);
     let ui = &anchor_ui(view.sampled_at.or(view.checked_at), ui);
+    let degraded = upstream_degraded_kind(&view);
     let verdict = match view.healthy {
         Some(true) => ui.ok("healthy"),
         Some(false)
@@ -504,10 +505,10 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         {
             ui.warn("degraded")
         }
-        Some(false) if upstream_degraded_kind(&view) == Some(UpstreamDegradedKind::Outage) => {
+        Some(false) if degraded == Some(UpstreamDegradedKind::Outage) => {
             ui.warn("degraded (sustained upstream)")
         }
-        Some(false) if upstream_degraded_kind(&view) == Some(UpstreamDegradedKind::Restriction) => {
+        Some(false) if degraded == Some(UpstreamDegradedKind::Restriction) => {
             ui.warn("degraded (upstream restriction)")
         }
         Some(false) => ui.err("attention required"),

@@ -103,8 +103,6 @@ pub(super) struct ReceivedSpool {
     pub request_id: String,
     pub provider: String,
     pub model: String,
-    pub spool_id: String,
-    pub profile_digest: String,
 }
 
 #[cfg(unix)]
@@ -113,8 +111,6 @@ impl ReceivedSpool {
         self,
         reported: &mut NativeReportedEvidence,
     ) -> Result<(String, String, String, String)> {
-        reported.spool_id = Some(self.spool_id);
-        reported.spool_profile_digest = Some(self.profile_digest);
         // Honest provenance: the local spool cannot cryptographically verify which
         // remote model generated the artifact, so leave reported provider/model None.
         reported.provider = None;
@@ -125,25 +121,17 @@ impl ReceivedSpool {
                 && self.record.payload_sha256 == self.expected_payload_sha256,
             NativeFailure("spool_claim_unbound")
         );
-        if self.record.tools_used || self.record.fallback_used {
-            reported.tool_count = Some(Reported {
-                value: u64::from(self.record.tools_used),
-                source: EvidenceSource::AdapterContract,
-            });
-            reported.fallback_used = Some(Reported {
-                value: self.record.fallback_used,
-                source: EvidenceSource::AdapterContract,
-            });
-            return Err(NativeFailure("native_provenance_mismatch").into());
-        }
         reported.tool_count = Some(Reported {
-            value: 0,
+            value: u64::from(self.record.tools_used),
             source: EvidenceSource::AdapterContract,
         });
         reported.fallback_used = Some(Reported {
-            value: false,
+            value: self.record.fallback_used,
             source: EvidenceSource::AdapterContract,
         });
+        if self.record.tools_used || self.record.fallback_used {
+            return Err(NativeFailure("native_provenance_mismatch").into());
+        }
 
         match self.record.kind {
             ResponseKind::Fail => Err(NativeFailure("spool_fault").into()),
@@ -265,13 +253,6 @@ pub(super) fn preflight(
         .spool
         .as_ref()
         .ok_or(SolverNotStarted("invalid_solver_setup"))?;
-    #[cfg(not(test))]
-    let allow_loopback_http = false;
-    #[cfg(test)]
-    let allow_loopback_http = true;
-    spool_cfg
-        .validate_typed(allow_loopback_http)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
 
     let (budget, _) = deadline
         .remaining_before_spawn()
@@ -301,10 +282,9 @@ pub(super) fn preflight(
         SolverNotStarted("model_deadline_exceeded")
     );
 
-    let webhook_secret = match (&spool_cfg.webhook_url, &spool_cfg.webhook_secret_file) {
-        (Some(_), Some(path)) => Some(read_webhook_secret(path)?),
-        (None, None) => None,
-        _ => return Err(SolverNotStarted("invalid_solver_setup").into()),
+    let webhook_secret = match spool_cfg.webhook_secret_file.as_deref() {
+        Some(path) if spool_cfg.webhook_url.is_some() => Some(read_webhook_secret(path)?),
+        _ => None,
     };
 
     // Validate worst-case serialized payload size during preflight so publish cannot
@@ -376,10 +356,7 @@ pub(super) fn publish(
     let now_ms = now_unix_ms();
     let expires_unix_ms = deadline_unix_ms.saturating_sub(grace_ms);
     let claim_deadline_unix_ms = expires_unix_ms.saturating_sub(min_claim_ms);
-    if remaining <= report_grace
-        || remaining < report_grace.saturating_add(min_budget)
-        || claim_deadline_unix_ms <= now_ms
-    {
+    if remaining < report_grace.saturating_add(min_budget) || claim_deadline_unix_ms <= now_ms {
         drop(slot_guard);
         return Err(SolverNotStarted("model_deadline_exceeded").into());
     }
@@ -517,21 +494,6 @@ pub(super) async fn dispatch(
 
         let now_inst = Instant::now();
         if deadline.remaining_before_spawn().is_none() || now_inst >= deadline.at {
-            // One final check for a response that landed right at the deadline.
-            match active
-                .spool
-                .waiter_try_collect_response(&active.waiter, &active.index)
-            {
-                Ok(Some(record)) => {
-                    active.terminalized = true;
-                    return Ok(record);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    active.terminalized = true;
-                    return Err(map_collect_error(err).into());
-                }
-            }
             let voided = active
                 .spool
                 .waiter_try_void(&active.waiter, &active.index, VoidReason::ExpiredUnclaimed)

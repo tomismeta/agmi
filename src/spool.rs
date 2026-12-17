@@ -297,6 +297,30 @@ pub struct SpoolMeta {
     pub profile_digest: String,
 }
 
+impl InitSettings {
+    pub fn validate(&self) -> SpoolResult<()> {
+        if self.slots.get() > 64 {
+            return Err(SpoolError::invalid(
+                "spool_meta_invalid",
+                "spool slots must be between 1 and 64",
+            ));
+        }
+        if self.min_budget_seconds == 0 || self.min_claim_seconds == 0 {
+            return Err(SpoolError::invalid(
+                "spool_meta_invalid",
+                "min_budget_seconds and min_claim_seconds must be positive",
+            ));
+        }
+        if self.min_claim_seconds >= self.min_budget_seconds {
+            return Err(SpoolError::invalid(
+                "spool_meta_invalid",
+                "min_claim_seconds must be strictly less than min_budget_seconds",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl SpoolMeta {
     pub fn compute_profile_digest(settings: &InitSettings) -> String {
         let mut h = Sha256::new();
@@ -337,24 +361,7 @@ impl SpoolMeta {
                 "spool.json contains invalid spool_id",
             ));
         }
-        if self.slots.get() > 64 {
-            return Err(SpoolError::invalid(
-                "spool_meta_invalid",
-                "spool slots must be between 1 and 64",
-            ));
-        }
-        if self.min_budget_seconds == 0 || self.min_claim_seconds == 0 {
-            return Err(SpoolError::invalid(
-                "spool_meta_invalid",
-                "min_budget_seconds and min_claim_seconds must be positive",
-            ));
-        }
-        if self.min_claim_seconds >= self.min_budget_seconds {
-            return Err(SpoolError::invalid(
-                "spool_meta_invalid",
-                "min_claim_seconds must be strictly less than min_budget_seconds",
-            ));
-        }
+        self.settings().validate()?;
         let expected = Self::compute_profile_digest(&self.settings());
         if self.profile_digest != expected {
             return Err(SpoolError::invalid(
