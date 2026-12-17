@@ -2752,6 +2752,51 @@ fn w4_first_run_clarity_state_dir_untrusted_origin_and_missing_subcommand() {
     );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("minepoa.org"));
 
+    // 3b. W4-05: Malformed origin with path gets syntax guidance, not untrusted-origin guidance.
+    let out = binary()
+        .args(["--config", cfg.to_str().unwrap(), "--json"])
+        .args([
+            "init",
+            "--account",
+            "poa111111111111111111111111111111112",
+            "--base-url",
+            "https://minepoa.com/api",
+            "--api-key-file",
+            key.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "initialization_invalid");
+    assert_eq!(err["error"]["details"]["field"], "network.base_url");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("without a path"), "{msg}");
+    assert!(!msg.contains("trusted_origins"), "{msg}");
+
+    // 3c. W4-04: Invalid API path inside `--network-config` emits typed `network.api` field diagnostic.
+    let bad_net = dir.path().join("bad-net.toml");
+    fs::write(&bad_net, "[api]\nstatus = \"relative\"\n").unwrap();
+    let out = binary()
+        .args(["--config", cfg.to_str().unwrap(), "--json"])
+        .args([
+            "init",
+            "--account",
+            "poa111111111111111111111111111111112",
+            "--network-config",
+            bad_net.to_str().unwrap(),
+            "--api-key-file",
+            key.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "initialization_invalid");
+    assert_eq!(err["error"]["details"]["field"], "network.api");
+
     // 4. M-F1: Non-0700 state_dir returns typed `state_dir_not_private` (never `operation_failed`),
     //    and stale sidecar artifact returns typed `state_database_artifact_present`.
     let state_dir = dir.path().join("state");

@@ -232,6 +232,9 @@ fn safe_lifecycle_error(
         || error
             .downcast_ref::<crate::config::ConfigDiagnostic>()
             .is_some()
+        || error
+            .downcast_ref::<crate::store::StateDirError>()
+            .is_some()
         || admin::error_code(&error).is_some()
     {
         error
@@ -2096,5 +2099,18 @@ mod repair_tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn w4_06_safe_lifecycle_error_preserves_state_dir_error() {
+        let preserved = safe_lifecycle_error(
+            anyhow::Error::new(crate::store::StateDirError::NotPrivate),
+            "initialization_failed",
+            "fallback",
+        );
+        assert_eq!(
+            preserved.downcast_ref::<crate::store::StateDirError>(),
+            Some(&crate::store::StateDirError::NotPrivate)
+        );
     }
 }

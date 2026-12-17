@@ -54,18 +54,7 @@ fn network_options(
     if let Some(origin) = base_url {
         network.base_url = origin.into();
     }
-    network.origin().map_err(|_| {
-        agmi::config::ConfigDiagnostic::field(
-            "network.base_url",
-            "The selected base URL is not explicitly trusted. Pass --network-config with an authorized trusted_origins entry; --base-url alone does not authorize sending credentials to a new origin.",
-        )
-    })?;
-    network.api.validate().map_err(|_| {
-        agmi::config::ConfigDiagnostic::field(
-            "network.api",
-            "Invalid API endpoint paths; inspect the endpoint schema.",
-        )
-    })?;
+    network.validate_origin_and_api()?;
     Ok(network)
 }
 

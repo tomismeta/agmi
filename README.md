@@ -300,8 +300,9 @@ agmi update --migrate            # optional: when a format migration runs, stay 
   AnswerLoop runs cleanly before restarting the controller. **Spool upgrade
   floor:** once a host has executed `harness = "spool"`, downgrading below
   `v0.6.0` is unsupported even after switching `config.toml` back to a native
-  harness (`install.sh` refuses `< v0.6.0` when `harness = "spool"` is
-  configured; see [Spool harness guide](docs/SPOOL-HARNESS.md#7-diagnostics-recovery--upgrade-floor)).
+  harness (`install.sh` checks the default config path or `AGMI_CONFIG` and
+  refuses `< v0.6.0` when `harness = "spool"` is configured — set `AGMI_CONFIG`
+  when using a custom config path; see [Spool harness guide](docs/SPOOL-HARNESS.md#7-diagnostics-recovery--upgrade-floor)).
 - **Journal upgrades (`format 4 -> 5`):** plain `agmi update` converts
   automatically and restores prior service, timer, boot, and pause intent
   (roll-forward only; older formats cannot reopen format `5`).

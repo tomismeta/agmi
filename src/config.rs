@@ -744,10 +744,30 @@ impl NetworkConfig {
             .unwrap_or(value)
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid network configuration"))?;
-        network.origin()?;
-        network.api.validate()?;
-        ensure!(safe_segment(&network.chain, 64), "invalid network chain");
+        network.validate_origin_and_api()?;
         Ok(network)
+    }
+
+    pub fn validate_origin_and_api(&self) -> Result<()> {
+        if self.origin().is_err() {
+            let msg = if parse_origin(&self.base_url).is_err() {
+                "Invalid base_url: use an HTTPS or loopback HTTP origin without a path, credentials, query, or fragment."
+            } else {
+                "The selected base URL is not explicitly trusted. Pass --network-config with an authorized trusted_origins entry; --base-url alone does not authorize sending credentials to a new origin."
+            };
+            return Err(ConfigDiagnostic::field("network.base_url", msg).into());
+        }
+        self.api.validate().map_err(|_| {
+            ConfigDiagnostic::field(
+                "network.api",
+                "Invalid API endpoint paths; inspect the endpoint schema.",
+            )
+        })?;
+        ensure!(
+            safe_segment(&self.chain, 64),
+            ConfigDiagnostic::field("network.chain", "Invalid network chain.")
+        );
+        Ok(())
     }
 }
 fn default_origin_connect_timeout() -> u64 {
