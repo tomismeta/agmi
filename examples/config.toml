@@ -103,6 +103,8 @@ guidance_file = "answer/user-guidance.md"
 # context_isolation = "procedural"
 # tool_isolation = "none"
 # credential_separation = "none"
+# Note: with `agmi spool init --preset polling` (min_budget_seconds = 900),
+# raise `[capabilities.<lane>.timeouts] model_seconds = 1800` (>= 900s + report grace).
 
 [capabilities.answer.timeouts]
 http_seconds = 90

@@ -230,10 +230,13 @@ fn read_webhook_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         SolverNotStarted("invalid_solver_setup")
     );
     let mut buf = Zeroizing::new(Vec::new());
-    file.take((MAX_WEBHOOK_SECRET_BYTES as u64).saturating_add(1))
+    file.take((MAX_WEBHOOK_SECRET_BYTES as u64).saturating_add(3))
         .read_to_end(&mut buf)
         .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+    if buf.ends_with(b"\r\n") {
+        let trimmed = buf.len() - 2;
+        buf.truncate(trimmed);
+    } else if buf.ends_with(b"\n") {
         buf.pop();
     }
     ensure!(
@@ -367,12 +370,16 @@ pub(super) fn publish(
         drop(slot_guard);
         return Err(SolverNotStarted("model_deadline_exceeded").into());
     };
+    let min_budget = Duration::from_secs(spool.meta().min_budget_seconds);
     let grace_ms = u64::try_from(report_grace.as_millis()).unwrap_or(u64::MAX);
     let min_claim_ms = spool.meta().min_claim_seconds.saturating_mul(1000);
     let now_ms = now_unix_ms();
     let expires_unix_ms = deadline_unix_ms.saturating_sub(grace_ms);
     let claim_deadline_unix_ms = expires_unix_ms.saturating_sub(min_claim_ms);
-    if remaining <= report_grace || claim_deadline_unix_ms <= now_ms {
+    if remaining <= report_grace
+        || remaining < report_grace.saturating_add(min_budget)
+        || claim_deadline_unix_ms <= now_ms
+    {
         drop(slot_guard);
         return Err(SolverNotStarted("model_deadline_exceeded").into());
     }
@@ -471,6 +478,15 @@ async fn send_webhook_attempt(
 }
 
 #[cfg(unix)]
+fn map_collect_error(err: crate::spool::SpoolError) -> NativeFailure {
+    if err.reason == "spool_response_late" {
+        NativeFailure("spool_response_late")
+    } else {
+        NativeFailure("spool_fault")
+    }
+}
+
+#[cfg(unix)]
 pub(super) async fn dispatch(
     active: &mut ActiveSpool,
     deadline: ExecutionDeadline,
@@ -484,25 +500,37 @@ pub(super) async fn dispatch(
     let retry_interval = Duration::from_secs(active.config.webhook_retry_seconds);
 
     loop {
-        if let Some(record) = active
+        match active
             .spool
             .waiter_try_collect_response(&active.waiter, &active.index)
-            .map_err(|_| NativeFailure("spool_fault"))?
         {
-            active.terminalized = true;
-            return Ok(record);
+            Ok(Some(record)) => {
+                active.terminalized = true;
+                return Ok(record);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                active.terminalized = true;
+                return Err(map_collect_error(err).into());
+            }
         }
 
         let now_inst = Instant::now();
         if deadline.remaining_before_spawn().is_none() || now_inst >= deadline.at {
             // One final check for a response that landed right at the deadline.
-            if let Some(record) = active
+            match active
                 .spool
                 .waiter_try_collect_response(&active.waiter, &active.index)
-                .map_err(|_| NativeFailure("spool_fault"))?
             {
-                active.terminalized = true;
-                return Ok(record);
+                Ok(Some(record)) => {
+                    active.terminalized = true;
+                    return Ok(record);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    active.terminalized = true;
+                    return Err(map_collect_error(err).into());
+                }
             }
             let voided = active
                 .spool
@@ -1154,5 +1182,137 @@ mod tests {
         );
         assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
         assert_eq!(comp.evidence.reason_code, NativeReasonCode::SpoolFault);
+    }
+
+    #[tokio::test]
+    async fn w3_01_late_response_in_report_grace_window_is_unknown_spool_response_late() {
+        let tmp = persistent_dir();
+        let spool_dir = tmp.path().join("spool");
+        init_spool(&spool_dir, test_settings()).unwrap();
+        let model = spool_model(&spool_dir, None, None);
+
+        // 5s budget -> 2s report_grace, so expires_unix_ms is ~3s after publish while
+        // dispatch() still polls through the 2s grace window up to ~5s.
+        let pending = match run_preflight(answer_request(), &model, Duration::from_secs(5)).await {
+            PreflightCompletion::Pending(p) => p,
+            PreflightCompletion::Finished(c) => panic!("unexpected preflight finish: {c:?}"),
+        };
+        let deadline = pending.execution_deadline();
+        let flight = match pending.start(deadline) {
+            InferenceStart::Started(f) => f,
+            InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
+        };
+
+        let worker_dir = spool_dir.clone();
+        let claim_file = tmp.path().join("late.claim");
+        let worker = tokio::spawn(async move {
+            let sp = SpoolDir::open(&worker_dir).unwrap();
+            let claimed = sp
+                .claim(ClaimSelector::Next { task: None }, &claim_file, "w-late")
+                .unwrap();
+            // Sleep past expires_unix_ms while still inside the 2s report grace window.
+            let wait_ms = claimed
+                .expires_unix_ms
+                .saturating_sub(now_unix_ms())
+                .saturating_add(150);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let art = r#"{"answer":"Deterministic consensus aligns replicated nodes reliably.","score":null,"reasoning":null}"#;
+            sp.respond(
+                &claimed.request_id,
+                &claim_file,
+                art.to_owned(),
+                false,
+                None,
+            )
+            .unwrap();
+        });
+
+        let comp = flight.receive().await.finish();
+        worker.await.unwrap();
+        assert!(comp.result.is_err());
+        assert_eq!(comp.evidence.execution, NativeExecution::Unknown);
+        assert_eq!(
+            comp.evidence.reason_code,
+            NativeReasonCode::SpoolResponseLate
+        );
+    }
+
+    #[tokio::test]
+    async fn w3_06_publish_rejects_shortened_deadline_below_min_budget_as_not_started() {
+        let tmp = persistent_dir();
+        let spool_dir = tmp.path().join("spool");
+        init_spool(&spool_dir, test_settings()).unwrap();
+        let model = spool_model(&spool_dir, None, None);
+
+        // Preflight succeeds with 30s budget (report_grace = 2s, min_budget = 2s).
+        let pending = match run_preflight(answer_request(), &model, Duration::from_secs(30)).await {
+            PreflightCompletion::Pending(p) => p,
+            PreflightCompletion::Finished(c) => panic!("unexpected preflight finish: {c:?}"),
+        };
+        // Launch deadline re-derived to 3.5s (< min_budget 2s + report_grace 2s = 4s).
+        let shortened =
+            ExecutionDeadline::from_budget_capped(Duration::from_millis(3_500), i64::MAX).unwrap();
+        let InferenceStart::Finished(comp) = pending.start(shortened) else {
+            panic!("expected publish to refuse shortened deadline below min_budget + grace");
+        };
+        assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
+        assert_eq!(
+            comp.evidence.reason_code,
+            NativeReasonCode::ModelDeadlineExceeded
+        );
+        let sp = SpoolDir::open(&spool_dir).unwrap();
+        assert!(sp.list().unwrap().requests.is_empty());
+        // Slot must be released cleanly on refusal.
+        let _guard = sp.preflight_reserve().unwrap();
+    }
+
+    #[test]
+    fn w3_07_webhook_secret_size_and_single_newline_trim_boundaries() {
+        let tmp = persistent_dir();
+        let write_secret = |name: &str, bytes: &[u8]| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            p
+        };
+
+        // 31 bytes + LF -> too short (31 < 32).
+        let mut too_short = vec![b'a'; 31];
+        too_short.push(b'\n');
+        assert!(read_webhook_secret(&write_secret("short", &too_short)).is_err());
+
+        // 32 bytes + LF -> trimmed to exact 32 bytes.
+        let mut min_lf = vec![b'k'; 32];
+        min_lf.push(b'\n');
+        assert_eq!(
+            read_webhook_secret(&write_secret("min_lf", &min_lf))
+                .unwrap()
+                .as_slice(),
+            &[b'k'; 32]
+        );
+
+        // 4096 bytes + CRLF -> trimmed to exact 4096 bytes.
+        let mut max_crlf = vec![b'm'; MAX_WEBHOOK_SECRET_BYTES];
+        max_crlf.extend_from_slice(b"\r\n");
+        assert_eq!(
+            read_webhook_secret(&write_secret("max_crlf", &max_crlf))
+                .unwrap()
+                .len(),
+            MAX_WEBHOOK_SECRET_BYTES
+        );
+
+        // 4097 bytes (no newline) -> rejected.
+        let over_raw = vec![b'x'; MAX_WEBHOOK_SECRET_BYTES + 1];
+        assert!(read_webhook_secret(&write_secret("over_raw", &over_raw)).is_err());
+
+        // Oversized file ending in newline -> rejected (never silently truncated to prefix).
+        let mut over_lf = vec![b'y'; MAX_WEBHOOK_SECRET_BYTES + 128];
+        over_lf.push(b'\n');
+        assert!(read_webhook_secret(&write_secret("over_lf", &over_lf)).is_err());
+
+        // 4096 bytes + two trailing newlines -> rejected (only one trailing newline allowed).
+        let mut double_lf = vec![b'z'; MAX_WEBHOOK_SECRET_BYTES];
+        double_lf.extend_from_slice(b"\n\n");
+        assert!(read_webhook_secret(&write_secret("double_lf", &double_lf)).is_err());
     }
 }

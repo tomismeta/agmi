@@ -321,7 +321,9 @@ impl SpoolConfig {
                 "Spool directory must be a nonempty path without control characters.",
             ));
         }
-        if crate::spool::reject_ephemeral_path(&self.dir, false).is_err() {
+        if (self.dir.is_absolute() || self.dir.starts_with("~"))
+            && crate::spool::reject_ephemeral_path(&self.dir, false).is_err()
+        {
             return Err((
                 "spool.dir",
                 "Spool directory must reside on persistent local storage (never /tmp, /var/tmp, or /dev/shm).",
@@ -1320,17 +1322,34 @@ fn default_material_max_runs() -> u32 {
     500
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawStageModelOverride {
+    harness: Harness,
+    #[serde(default)]
+    executable: Option<PathBuf>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default = "default_hermes_api_url")]
+    hermes_api_url: String,
+    #[serde(default)]
+    omp: Option<OmpConfig>,
+    #[serde(default)]
+    spool: Option<SpoolConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawStageModelOverride")]
 pub(crate) struct StageModelOverride {
     pub harness: Harness,
-    #[serde(default)]
     pub executable: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default)]
     pub model: String,
-    #[serde(default)]
     pub reasoning: String,
     #[serde(default = "default_hermes_api_url")]
     pub hermes_api_url: String,
@@ -1338,6 +1357,35 @@ pub(crate) struct StageModelOverride {
     pub omp: Option<OmpConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spool: Option<SpoolConfig>,
+}
+
+impl TryFrom<RawStageModelOverride> for StageModelOverride {
+    type Error = &'static str;
+
+    fn try_from(raw: RawStageModelOverride) -> std::result::Result<Self, Self::Error> {
+        let (executable, model, reasoning) = match raw.harness {
+            Harness::Spool => (
+                raw.executable.unwrap_or_default(),
+                raw.model.unwrap_or_default(),
+                raw.reasoning.unwrap_or_default(),
+            ),
+            Harness::Omp | Harness::Hermes | Harness::Openclaw => (
+                raw.executable.ok_or("missing executable")?,
+                raw.model.ok_or("missing model")?,
+                raw.reasoning.ok_or("missing reasoning")?,
+            ),
+        };
+        Ok(Self {
+            harness: raw.harness,
+            executable,
+            provider: raw.provider,
+            model,
+            reasoning,
+            hermes_api_url: raw.hermes_api_url,
+            omp: raw.omp,
+            spool: raw.spool,
+        })
+    }
 }
 
 impl StageModelOverride {
@@ -1892,9 +1940,9 @@ impl Config {
         if !config.network.credential_file.as_os_str().is_empty() {
             config.network.credential_file = resolve_path(root, &config.network.credential_file);
         }
-        for model in [
-            &mut config.capabilities.answer.model,
-            &mut config.capabilities.judge.model,
+        for (kind, model) in [
+            (LaneId::Answer, &mut config.capabilities.answer.model),
+            (LaneId::Judge, &mut config.capabilities.judge.model),
         ] {
             // Bare entrypoints intentionally use PATH; explicit relative paths are config-relative.
             if model.executable.components().count() > 1 {
@@ -1910,6 +1958,14 @@ impl Config {
             }
             if let Some(spool) = &mut model.spool {
                 resolve_spool_paths(root, spool);
+                if crate::spool::reject_ephemeral_path(&spool.dir, false).is_err() {
+                    return Err(ConfigDiagnostic::model(
+                        kind,
+                        "spool.dir",
+                        "Spool directory must reside on persistent local storage (never /tmp, /var/tmp, or /dev/shm).",
+                    )
+                    .into());
+                }
             }
             for path in [&mut model.guidance_file, &mut model.core_guidance_file]
                 .into_iter()
@@ -1921,6 +1977,7 @@ impl Config {
             }
         }
         if let Some(loop_cfg) = &mut config.capabilities.answer.preparation.answer_loop {
+            let loop_effective = loop_cfg.is_effective();
             for stage in [
                 &mut loop_cfg.pitch_model,
                 &mut loop_cfg.sharpen_model,
@@ -1942,6 +1999,16 @@ impl Config {
                 }
                 if let Some(spool) = &mut stage.spool {
                     resolve_spool_paths(root, spool);
+                    if loop_effective
+                        && crate::spool::reject_ephemeral_path(&spool.dir, false).is_err()
+                    {
+                        return Err(ConfigDiagnostic::model(
+                            LaneId::Answer,
+                            "spool.dir",
+                            "Spool directory must reside on persistent local storage (never /tmp, /var/tmp, or /dev/shm).",
+                        )
+                        .into());
+                    }
                 }
             }
             for path in [

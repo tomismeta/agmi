@@ -69,7 +69,7 @@ Subcommands:
 
 ## 5. Copy-Paste Setup: Grok Bot (Webhook Wake)
 
-1. Generate a private `0600` webhook signing secret (`32..=4096` bytes):
+1. Generate a private `0600` webhook signing secret (`32..=4096` bytes; at most one trailing `\n` or `\r\n` is stripped, and oversized files are rejected):
    ```bash
    mkdir -p ~/.config/agmi && chmod 0700 ~/.config/agmi
    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > ~/.config/agmi/spool-webhook.secret
@@ -191,3 +191,4 @@ Subcommands:
 - Reconcile orphan files after a crash or power loss: `agmi spool repair`.
 - Reclaim old tombstones (safe reverse order): `agmi spool gc`.
 - Remember: `agmi spool` exit codes never authorize replaying uncertain MinePOA submissions — `agmi` owns all journal and submission accounting.
+- Upgrade floor: once a host has executed `harness = "spool"`, `v0.6.0` is the minimum supported version (downgrading below `v0.6.0` is unsupported even after switching `config.toml` back to a native harness).

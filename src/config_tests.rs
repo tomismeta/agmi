@@ -1816,3 +1816,107 @@ fn spool_config_validation_revision_identity_and_native_serialization_parity() {
         assert_ne!(rev_a1, rev_a2);
     }
 }
+
+#[test]
+fn w3_05_stage_model_override_keeps_v051_required_fields_for_native_harnesses() {
+    // Disabled native override missing executable/model/reasoning must fail deserialization
+    // (preserving v0.5.1 strictness and rollback safety).
+    let missing_native: serde_json::Value = serde_json::json!({
+        "enabled": false,
+        "pitch_model": {
+            "harness": "hermes"
+        }
+    });
+    assert!(serde_json::from_value::<AnswerLoopConfig>(missing_native).is_err());
+
+    // Explicit empty strings remain accepted at deserialization time, matching v0.5.1.
+    let empty_native: serde_json::Value = serde_json::json!({
+        "enabled": false,
+        "pitch_model": {
+            "harness": "hermes",
+            "executable": "",
+            "model": "",
+            "reasoning": ""
+        }
+    });
+    assert!(serde_json::from_value::<AnswerLoopConfig>(empty_native).is_ok());
+
+    // Spool stage overrides may omit executable/model/reasoning.
+    let spool_stage: serde_json::Value = serde_json::json!({
+        "enabled": false,
+        "pitch_model": {
+            "harness": "spool",
+            "spool": {
+                "dir": "~/.local/share/agmi/spool"
+            }
+        }
+    });
+    let parsed: AnswerLoopConfig = serde_json::from_value(spool_stage).unwrap();
+    assert_eq!(parsed.pitch_model.unwrap().harness, Harness::Spool);
+}
+
+#[test]
+fn w3_08_relative_spool_dir_is_checked_against_config_parent_not_cwd() {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".cache"))
+        .unwrap();
+    std::fs::create_dir_all(&base).unwrap();
+    let persistent = tempfile::Builder::new()
+        .prefix("agmi-w308-persistent-")
+        .tempdir_in(&base)
+        .unwrap();
+    let ephemeral = tempfile::Builder::new()
+        .prefix("agmi-w308-ephemeral-")
+        .tempdir_in("/tmp")
+        .unwrap();
+
+    let toml = r#"
+[capabilities.answer.model]
+harness = "spool"
+[capabilities.answer.model.spool]
+dir = "worker-spool"
+"#;
+
+    // Even when the relative path is validated before resolution, Config::from_bytes
+    // resolves it against the config file's parent directory (persistent -> accepted,
+    // /tmp -> rejected).
+    let ok_cfg_path = persistent.path().join("config.toml");
+    let parsed = Config::parse_bytes(&ok_cfg_path, toml.as_bytes(), false).unwrap();
+    assert_eq!(
+        parsed.capabilities.answer.model.spool.unwrap().dir,
+        persistent.path().join("worker-spool")
+    );
+
+    let bad_cfg_path = ephemeral.path().join("config.toml");
+    assert!(Config::parse_bytes(&bad_cfg_path, toml.as_bytes(), false).is_err());
+
+    // Effective AnswerLoop stage override with relative spool dir under /tmp must also be rejected.
+    let stage_toml = r#"
+[capabilities.answer.preparation]
+max_attempts_per_work = 4
+[capabilities.answer.preparation.answer_loop]
+enabled = true
+pitch_count = 2
+[capabilities.answer.preparation.answer_loop.pitch_model]
+harness = "spool"
+[capabilities.answer.preparation.answer_loop.pitch_model.spool]
+dir = "stage-spool"
+"#;
+    let parsed_stage = Config::parse_bytes(&ok_cfg_path, stage_toml.as_bytes(), false).unwrap();
+    assert_eq!(
+        parsed_stage
+            .capabilities
+            .answer
+            .preparation
+            .answer_loop
+            .unwrap()
+            .pitch_model
+            .unwrap()
+            .spool
+            .unwrap()
+            .dir,
+        persistent.path().join("stage-spool")
+    );
+    assert!(Config::parse_bytes(&bad_cfg_path, stage_toml.as_bytes(), false).is_err());
+}
