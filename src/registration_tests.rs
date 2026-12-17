@@ -229,11 +229,11 @@ fn capture_binding_partial_capture_and_local_publication() {
     write_saved(&paths, &saved);
     let loaded = last_attempt(&paths).unwrap().unwrap();
     assert_eq!(
-        summary(&paths, &loaded, classify(&loaded), false, None).unwrap()["stage"],
+        summary(&paths, &loaded, classify(&loaded), false, false, None).unwrap()["stage"],
         "response_captured"
     );
     assert!(!paths.credential.exists());
-    let output = summary(&paths, &loaded, classify(&loaded), true, None).unwrap();
+    let output = summary(&paths, &loaded, classify(&loaded), true, false, None).unwrap();
     assert_eq!(output["stage"], "created");
     assert!(!output.to_string().contains("pk_registration_fixture"));
     assert_eq!(
@@ -241,7 +241,7 @@ fn capture_binding_partial_capture_and_local_publication() {
         b"pk_registration_fixture"
     );
     assert_eq!(
-        summary(&paths, &loaded, classify(&loaded), true, None).unwrap(),
+        summary(&paths, &loaded, classify(&loaded), true, false, None).unwrap(),
         output
     );
     fs::write(paths.capture(1), b"{\"partial\":").unwrap();
@@ -1119,14 +1119,25 @@ async fn w5e_r1_portable_root_registration_normalizes_state_and_preserves_root_c
         capture: None,
         capture_staged: false,
     };
-    let init_act = init_action(&saved, &addr);
+    let init_act = init_action(&saved, &addr, true);
     assert_eq!(init_act["argv"][1], "--root");
     assert_eq!(init_act["argv"][2], json!(paths.parent));
     assert_eq!(init_act["argv"][3], "init");
-    let resume_act = resume_action(&paths, &saved);
+    let resume_act = resume_action(&paths, &saved, true);
     assert_eq!(resume_act["argv"][1], "--root");
     assert_eq!(resume_act["argv"][2], json!(paths.parent));
     assert_eq!(resume_act["argv"][3], "identity");
+    // Non-portable (`--config`) callers retain `--config` + `--state-dir` even when state_dir is `<parent>/state`.
+    let legacy_init_act = init_action(&saved, &addr, false);
+    assert_eq!(legacy_init_act["argv"][1], "--config");
+    assert!(
+        legacy_init_act["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--state-dir"))
+    );
+    let legacy_resume_act = resume_action(&paths, &saved, false);
+    assert_eq!(legacy_resume_act["argv"][1], "--config");
 
     // 3. Unconfirmed `identity resume` under portable root checks `<root>/state` for existing journals.
     let box_dir = dir.path().join("existing-box");

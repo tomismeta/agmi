@@ -1234,9 +1234,9 @@ fn portable_root_parent(binding: &Binding) -> Option<&Path> {
     }
 }
 
-fn init_action(saved: &Saved, address: &str) -> Value {
+fn init_action(saved: &Saved, address: &str, portable_root: bool) -> Value {
     let binding = &saved.intent.binding;
-    if let Some(root_dir) = portable_root_parent(binding) {
+    if portable_root && let Some(root_dir) = portable_root_parent(binding) {
         return json!({
             "kind": "command",
             "authorization_required": true,
@@ -1261,8 +1261,8 @@ fn init_action(saved: &Saved, address: &str) -> Value {
     }
     json!({"kind":"command","authorization_required":true,"argv":["agmi","--config",binding.config_file,"init","--network-config",binding.config_file.parent().map(|parent| parent.join("network.toml")),"--account",address,"--chain",binding.chain,"--base-url",binding.base_url,"--api-key-file",binding.credential_file,"--state-dir",binding.state_dir],"description":"Verify the saved hosted credential and initialize a paused local configuration; no additional registration."})
 }
-fn resume_action(paths: &Paths, saved: &Saved) -> Value {
-    if let Some(root_dir) = portable_root_parent(&saved.intent.binding) {
+fn resume_action(paths: &Paths, saved: &Saved, portable_root: bool) -> Value {
+    if portable_root && let Some(root_dir) = portable_root_parent(&saved.intent.binding) {
         return json!({
             "kind": "command",
             "authorization_required": true,
@@ -1277,6 +1277,7 @@ fn summary(
     saved: &Saved,
     outcome: Outcome,
     publish_identity: bool,
+    portable_root: bool,
     mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     match outcome {
@@ -1396,7 +1397,7 @@ fn summary(
                 "The complete response is retained privately. Confirm identity resume to finish local-only publication from retained evidence; no registration is resent."
             };
             Ok(
-                json!({"stage":stage,"attempt":saved.intent.attempt,"created":true,"credential_saved":credential_saved,"current_credential_matches_registration":if publish_identity { Some(true) } else { credential_matches_capture },"current_credential_verified":false,"metadata_saved":publish_identity || existing_metadata.is_some(),"network_config_saved":publish_identity || existing_network.is_some(),"network_config_file":paths.network,"account":address,"chain":saved.intent.binding.chain,"base_url":saved.intent.binding.base_url,"credential_file":paths.credential,"identity_verified":false,"ready_for_participation":false,"next_actions":if !complete && credential_matches_capture != Some(false) { vec![resume_action(paths, saved)] } else if complete && config.is_none() { vec![init_action(saved, &address)] } else { Vec::new() },"note":note}),
+                json!({"stage":stage,"attempt":saved.intent.attempt,"created":true,"credential_saved":credential_saved,"current_credential_matches_registration":if publish_identity { Some(true) } else { credential_matches_capture },"current_credential_verified":false,"metadata_saved":publish_identity || existing_metadata.is_some(),"network_config_saved":publish_identity || existing_network.is_some(),"network_config_file":paths.network,"account":address,"chain":saved.intent.binding.chain,"base_url":saved.intent.binding.base_url,"credential_file":paths.credential,"identity_verified":false,"ready_for_participation":false,"next_actions":if !complete && credential_matches_capture != Some(false) { vec![resume_action(paths, saved, portable_root)] } else if complete && config.is_none() { vec![init_action(saved, &address, portable_root)] } else { Vec::new() },"note":note}),
             )
         }
     }
@@ -1415,7 +1416,7 @@ fn status_inner(config_path: &Path, portable_root: bool) -> Result<Value> {
     let paths = Paths::new(config_path)?;
     let saved = last_attempt(&paths)?;
     if let Some(saved) = saved.as_ref() {
-        return summary(&paths, saved, classify(saved), false, None);
+        return summary(&paths, saved, classify(saved), false, portable_root, None);
     }
     if !parent_exists(&paths)? {
         return Ok(json!({"stage":"clean","created":false,"credential_saved":false}));
@@ -1497,7 +1498,7 @@ fn resume_inner(
             } else {
                 sync_private(&paths.capture(saved.intent.attempt))?;
             }
-            summary(&paths, &saved, outcome, true, guard)
+            summary(&paths, &saved, outcome, true, portable_root, guard)
         }
         Outcome::Unknown { rollback_hold } => Err(if rollback_hold {
             unknown_rollback_hold()
@@ -1514,7 +1515,7 @@ fn resume_inner(
             } else {
                 sync_private(&paths.capture(saved.intent.attempt))?;
             }
-            summary(&paths, &saved, outcome, false, None)
+            summary(&paths, &saved, outcome, false, portable_root, None)
         }
     }
 }
@@ -1589,7 +1590,7 @@ async fn create_inner(
                 } else {
                     sync_private(&paths.capture(last.intent.attempt))?;
                 }
-                return summary(&paths, last, outcome, true, guard);
+                return summary(&paths, last, outcome, true, options.portable_root, guard);
             }
             Outcome::Unknown { rollback_hold } => {
                 return Err(if rollback_hold {
@@ -1602,7 +1603,7 @@ async fn create_inner(
                 retry_not_before, ..
             } => {
                 if !options.retry_rejected {
-                    return summary(&paths, last, outcome, false, None);
+                    return summary(&paths, last, outcome, false, options.portable_root, None);
                 }
                 if now()? < retry_not_before {
                     return Err(error(
@@ -1776,7 +1777,7 @@ async fn create_inner(
     }
     promote_pending_capture(&paths, next_attempt)?;
     saved.capture_staged = false;
-    summary(&paths, &saved, outcome, true, None)
+    summary(&paths, &saved, outcome, true, options.portable_root, None)
 }
 
 async fn fetch_registration_challenge(
