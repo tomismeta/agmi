@@ -44,6 +44,7 @@ pub struct CreateOptions {
     pub emit_failover_notice: bool,
     pub connect_timeout_seconds: Option<u64>,
     pub read_attempt_seconds: Option<u64>,
+    pub state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -1014,10 +1015,26 @@ fn prepare_registration_plan(
     options: &CreateOptions,
     retained: Option<&Saved>,
 ) -> Result<PreparedRegistration> {
-    let state_dir = retained.map_or_else(
-        || crate::config::default_state_dir_for_config(&paths.config),
-        |saved| saved.intent.binding.state_dir.clone(),
-    );
+    let state_dir = if let Some(saved) = retained {
+        if let Some(requested) = &options.state_dir
+            && requested != &saved.intent.binding.state_dir
+        {
+            return Err(conflict());
+        }
+        saved.intent.binding.state_dir.clone()
+    } else if let Some(requested) = &options.state_dir {
+        if crate::fs_util::is_reserved_system_namespace(requested)
+            || paths.config.starts_with(requested)
+            || paths.credential.starts_with(requested)
+            || paths.metadata.starts_with(requested)
+            || paths.network.starts_with(requested)
+        {
+            return Err(unsafe_file());
+        }
+        requested.clone()
+    } else {
+        crate::config::default_state_dir_for_config(&paths.config)
+    };
     let (effective_trusted, effective_fallbacks) = resolve_effective_origins(options, retained);
     let binding = binding_with_trust(paths, options, state_dir, effective_trusted)?;
     let origin = validate_origin_with_trust(&binding.base_url, &binding.trusted_origins)
@@ -1346,9 +1363,14 @@ fn summary(
 
 /// Local inspection only: no mkdir, lockfile, network, hashing search or publication.
 pub fn status(config_path: &Path) -> Result<Value> {
-    status_inner(config_path).map_err(sanitize)
+    status_with_state_dir(config_path, None)
 }
-fn status_inner(config_path: &Path) -> Result<Value> {
+
+pub fn status_with_state_dir(config_path: &Path, state_dir: Option<&Path>) -> Result<Value> {
+    status_inner(config_path, state_dir).map_err(sanitize)
+}
+
+fn status_inner(config_path: &Path, state_dir: Option<&Path>) -> Result<Value> {
     let paths = Paths::new(config_path)?;
     let saved = last_attempt(&paths)?;
     if let Some(saved) = saved.as_ref() {
@@ -1365,7 +1387,10 @@ fn status_inner(config_path: &Path) -> Result<Value> {
     ] {
         ensure_absent(path)?;
     }
-    ensure_no_journal(&crate::config::default_state_dir_for_config(&paths.config))?;
+    let check_state = state_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::config::default_state_dir_for_config(&paths.config));
+    ensure_no_journal(&check_state)?;
     Ok(json!({"stage":"clean","created":false,"credential_saved":false}))
 }
 
@@ -1387,7 +1412,7 @@ fn resume_inner(
     mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     if !confirm {
-        let status = status_inner(config_path)?;
+        let status = status_inner(config_path, None)?;
         if status["current_credential_matches_registration"] == false {
             return Err(conflict());
         }
@@ -1474,7 +1499,7 @@ async fn create_inner(
             );
         }
         return Ok(
-            json!({"stage":"plan","confirmed":false,"created":false,"credential_saved":false,"risk":RISK,"status":status_inner(config_path)?,"chain":initial_plan.binding.chain,"base_url":initial_plan.binding.base_url,"trusted_origins":initial_plan.binding.trusted_origins,"fallback_origins":initial_plan.validated_fallback_strings,"credential_file":paths.credential,"max_pow_bits":options.max_pow_bits,"max_pow_hashes":options.max_pow_hashes,"pow_seconds":options.pow_seconds,"http_seconds":options.http_seconds,"expected_pow_algo":options.expected_pow_algo,"effects":["one challenge GET and bounded SHA256 search","private durable intent before at most one registration POST per attempt","private complete response capture before parsing","create-only credential and identity metadata; no init or participation"]}),
+            json!({"stage":"plan","confirmed":false,"created":false,"credential_saved":false,"risk":RISK,"status":status_inner(config_path, options.state_dir.as_deref())?,"chain":initial_plan.binding.chain,"base_url":initial_plan.binding.base_url,"trusted_origins":initial_plan.binding.trusted_origins,"fallback_origins":initial_plan.validated_fallback_strings,"credential_file":paths.credential,"max_pow_bits":options.max_pow_bits,"max_pow_hashes":options.max_pow_hashes,"pow_seconds":options.pow_seconds,"http_seconds":options.http_seconds,"expected_pow_algo":options.expected_pow_algo,"effects":["one challenge GET and bounded SHA256 search","private durable intent before at most one registration POST per attempt","private complete response capture before parsing","create-only credential and identity metadata; no init or participation"]}),
         );
     }
     if !parent_exists(&paths)? {

@@ -30,8 +30,12 @@ const SCHEMA: &str = "agmi.cli.v1";
 )]
 struct Cli {
     /// Local TOML configuration. Credentials are referenced, never embedded.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "root")]
     config: Option<PathBuf>,
+    /// Portable single-directory root (<DIR>/config.toml, <DIR>/state, <DIR>/spool).
+    /// Mutually exclusive with --config; account locks remain pinned to OS passwd home.
+    #[arg(long, global = true, conflicts_with = "config", value_name = "DIR")]
+    root: Option<PathBuf>,
     /// Emit a versioned JSON envelope.
     #[arg(long, global = true)]
     json: bool,
@@ -1108,9 +1112,17 @@ fn update_consequences(data: &Value) -> std::io::Result<()> {
 }
 
 fn explicit_action_config(cli: &Cli) -> Option<PathBuf> {
-    cli.config
+    if let Some(path) = cli.config.as_deref() {
+        return Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    }
+    cli.root
         .as_deref()
-        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+        .filter(|r| !r.as_os_str().is_empty())
+        .map(|root| {
+            std::path::absolute(root)
+                .unwrap_or_else(|_| root.to_path_buf())
+                .join("config.toml")
+        })
 }
 
 fn compact_status_or_health(data: &mut Value) {
@@ -1125,11 +1137,16 @@ fn compact_status_or_health(data: &mut Value) {
 
 fn config_path(cli: &Cli) -> Result<PathBuf> {
     if let Some(path) = &cli.config {
+        anyhow::ensure!(!path.as_os_str().is_empty(), "empty --config path");
         return Ok(std::path::absolute(path)?);
+    }
+    if let Some(root) = &cli.root {
+        anyhow::ensure!(!root.as_os_str().is_empty(), "empty --root path");
+        return Ok(std::path::absolute(root)?.join("config.toml"));
     }
     Ok(std::path::absolute(
         dirs::home_dir()
-            .context("cannot locate home directory; use --config")?
+            .context("cannot locate home directory; use --config or --root")?
             .join(".config/agmi/config.toml"),
     )?)
 }
@@ -1175,6 +1192,7 @@ fn write_new_private_file(path: &Path, bytes: &[u8], exists_context: &'static st
 fn initialize(
     path: &Path,
     no_mirror: bool,
+    portable_root: bool,
     guard: Option<&mut lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     let abs_path = if path.is_absolute() {
@@ -1195,7 +1213,10 @@ fn initialize(
         )
         .into());
     }
-    let config = Config::for_onboarding_with_mirror(!no_mirror);
+    let mut config = Config::for_onboarding_with_mirror(!no_mirror);
+    if portable_root {
+        config.state_dir = PathBuf::from("state");
+    }
     // D1: Apply the exact companion target guard in both mirror and `--no-mirror` modes
     // BEFORE creating directories or publishing `config.toml`, preventing configs inside
     // `state_dir` or aliasing reserved artifacts that `config check`/`config show` would reject.
@@ -1464,10 +1485,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
     }
     if let Command::Releases { command } = &cli.command {
         anyhow::ensure!(
-            cli.config.is_none(),
+            cli.config.is_none() && cli.root.is_none(),
             cli_error::BoundaryError(
                 "service_config_unsupported",
-                "Managed releases use only ~/.local/share/agmi/releases; --config is unsupported."
+                "Managed releases use only ~/.local/share/agmi/releases; --config and --root are unsupported."
             )
         );
         return match command {
@@ -1552,6 +1573,11 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     } else {
                         Vec::new()
                     };
+                    let root_state_dir = cli.root.as_deref().map(|root| {
+                        std::path::absolute(root)
+                            .unwrap_or_else(|_| root.to_path_buf())
+                            .join("state")
+                    });
                     Ok((
                         "identity_create",
                         registration::create_with_guard(
@@ -1574,6 +1600,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                                 http_seconds: *http_seconds,
                                 expected_pow_algo: expected_pow_algo.clone(),
                                 retry_rejected: *retry_rejected,
+                                state_dir: root_state_dir,
                             },
                             *confirm,
                             managed_control.as_mut(),
@@ -1581,7 +1608,17 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         .await?,
                     ))
                 }
-                IdentityCommand::Status => Ok(("identity_status", registration::status(&path)?)),
+                IdentityCommand::Status => Ok((
+                    "identity_status",
+                    if let Some(root) = cli.root.as_deref() {
+                        let root_state = std::path::absolute(root)
+                            .unwrap_or_else(|_| root.to_path_buf())
+                            .join("state");
+                        registration::status_with_state_dir(&path, Some(&root_state))?
+                    } else {
+                        registration::status(&path)?
+                    },
+                )),
                 IdentityCommand::Resume { confirm } => Ok((
                     "identity_resume",
                     registration::resume_with_guard(&path, *confirm, managed_control.as_mut())?,
@@ -1625,6 +1662,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         credential_file: api_key_file.as_deref(),
                         key_stdin: *key_stdin,
                         state_dir: state_dir.as_deref(),
+                        portable_root: cli.root.is_some(),
                         no_mirror: *no_mirror,
                         dry_run: *dry_run,
                     },
@@ -1668,10 +1706,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             );
             let binary = std::path::absolute(binary).context("cannot resolve local binary path")?;
             anyhow::ensure!(
-                cli.config.is_none(),
+                cli.config.is_none() && cli.root.is_none(),
                 cli_error::BoundaryError(
                     "service_config_unsupported",
-                    "Installer uses only ~/.config/agmi/config.toml; --config is unsupported. No installer was started."
+                    "Installer uses only ~/.config/agmi/config.toml; --config and --root are unsupported. No installer was started."
                 )
             );
             let mut arguments = vec![
@@ -1703,10 +1741,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             force,
         } => {
             anyhow::ensure!(
-                cli.config.is_none() || *check,
+                (cli.config.is_none() && cli.root.is_none()) || *check,
                 cli_error::BoundaryError(
                     "service_config_unsupported",
-                    "Managed updates use only ~/.config/agmi/config.toml; --config is unsupported. No update was started."
+                    "Managed updates use only ~/.config/agmi/config.toml; --config and --root are unsupported. No update was started."
                 )
             );
             anyhow::ensure!(
@@ -1745,10 +1783,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         }
         Command::Service { action, dry_run } => {
             anyhow::ensure!(
-                cli.config.is_none(),
+                cli.config.is_none() && cli.root.is_none(),
                 cli_error::BoundaryError(
                     "service_config_unsupported",
-                    "Service uses only ~/.config/agmi/config.toml; --config is unsupported. No installer was started."
+                    "Service uses only ~/.config/agmi/config.toml; --config and --root are unsupported. No installer was started."
                 )
             );
             return Ok((
@@ -1764,7 +1802,12 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
     {
         return Ok((
             "config_init",
-            initialize(&path, *no_mirror, managed_control.as_mut())?,
+            initialize(
+                &path,
+                *no_mirror,
+                cli.root.is_some(),
+                managed_control.as_mut(),
+            )?,
         ));
     }
     match &cli.command {
@@ -3034,7 +3077,19 @@ async fn main() {
         return;
     }
     if let Command::Spool { command } = &cli.command {
-        let code = spool_cli::run(command, cli.json);
+        let root_spool = match cli.root.as_deref() {
+            Some(r) if r.as_os_str().is_empty() => {
+                eprintln!("agmi spool: --root path cannot be empty [spool_invalid_arg]");
+                std::process::exit(2);
+            }
+            Some(r) => Some(
+                std::path::absolute(r)
+                    .unwrap_or_else(|_| r.to_path_buf())
+                    .join("spool"),
+            ),
+            None => None,
+        };
+        let code = spool_cli::run(command, cli.json, root_spool.as_deref());
         if code != 0 {
             std::process::exit(code);
         }
@@ -3311,7 +3366,7 @@ mod config_init_tests {
         std::fs::write(&companion, &default_bytes).unwrap();
 
         // Retrying with `--no-mirror` MUST refuse cleanly without touching the companion or creating config.toml.
-        assert!(initialize(&cfg_path, true, None).is_err());
+        assert!(initialize(&cfg_path, true, false, None).is_err());
         assert_eq!(std::fs::read(&companion).unwrap(), default_bytes);
         assert!(!cfg_path.exists());
 
@@ -3322,7 +3377,7 @@ mod config_init_tests {
             let meta = std::fs::symlink_metadata(&companion).unwrap();
             (meta.dev(), meta.ino())
         };
-        let out = initialize(&cfg_path, false, None).unwrap();
+        let out = initialize(&cfg_path, false, false, None).unwrap();
         assert_eq!(out["created"], true);
         assert_eq!(out["minepoa_mirror_enabled"], true);
         assert!(cfg_path.exists());
@@ -3340,7 +3395,7 @@ mod config_init_tests {
         let companion2 = agmi::fs_util::origins_companion_path(&cfg_path2);
         let custom = b"base_url = \"https://minepoa.com\"\nchain = \"poa-mainnet-1\"\nfallback_origins = []\n";
         std::fs::write(&companion2, custom).unwrap();
-        assert!(initialize(&cfg_path2, false, None).is_err());
+        assert!(initialize(&cfg_path2, false, false, None).is_err());
         assert_eq!(std::fs::read(&companion2).unwrap(), custom);
         assert!(!cfg_path2.exists());
 
@@ -3354,8 +3409,8 @@ mod config_init_tests {
             let target = dir3.path().join("target.toml");
             std::fs::write(&target, &default_bytes).unwrap();
             symlink(&target, &companion3).unwrap();
-            assert!(initialize(&cfg_path3, true, None).is_err());
-            assert!(initialize(&cfg_path3, false, None).is_err());
+            assert!(initialize(&cfg_path3, true, false, None).is_err());
+            assert!(initialize(&cfg_path3, false, false, None).is_err());
             assert!(!cfg_path3.exists());
         }
     }
@@ -3365,8 +3420,8 @@ mod config_init_tests {
         let state_dir = Config::for_onboarding().state_dir;
         let inside_state = state_dir.join("d1-regression-probe").join("config.toml");
         let inside_companion = agmi::fs_util::origins_companion_path(&inside_state);
-        assert!(initialize(&inside_state, false, None).is_err());
-        assert!(initialize(&inside_state, true, None).is_err());
+        assert!(initialize(&inside_state, false, false, None).is_err());
+        assert!(initialize(&inside_state, true, false, None).is_err());
         assert!(!inside_state.exists());
         assert!(!inside_companion.exists());
         assert!(!inside_state.parent().unwrap().exists());

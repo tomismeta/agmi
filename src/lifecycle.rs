@@ -601,8 +601,16 @@ pub struct InitOptions<'a> {
     pub credential_file: Option<&'a Path>,
     pub key_stdin: bool,
     pub state_dir: Option<&'a Path>,
+    pub portable_root: bool,
     pub dry_run: bool,
     pub no_mirror: bool,
+}
+
+fn relativize_under(base: &Path, path: &Path) -> PathBuf {
+    match path.strip_prefix(base) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+        _ => path.to_path_buf(),
+    }
 }
 
 pub async fn init(path: &Path, options: InitOptions<'_>) -> Result<Value> {
@@ -696,6 +704,8 @@ async fn init_inner(
     };
     if let Some(state) = options.state_dir {
         config.state_dir = absolute(state)?;
+    } else if options.portable_root {
+        config.state_dir = parent.join("state");
     }
     let guidance = [
         (
@@ -941,7 +951,26 @@ async fn init_inner(
             companion_policy.as_ref(),
             companion_bytes.as_deref(),
         )?;
-        let config_toml = toml::to_string_pretty(&config)?;
+        let config_toml = if options.portable_root {
+            let mut portable = config.clone();
+            portable.state_dir = relativize_under(parent, &portable.state_dir);
+            portable.network.credential_file =
+                relativize_under(parent, &portable.network.credential_file);
+            for model in [
+                &mut portable.capabilities.answer.model,
+                &mut portable.capabilities.judge.model,
+            ] {
+                if let Some(p) = &mut model.core_guidance_file {
+                    *p = relativize_under(parent, p);
+                }
+                if let Some(p) = &mut model.guidance_file {
+                    *p = relativize_under(parent, p);
+                }
+            }
+            toml::to_string_pretty(&portable)?
+        } else {
+            toml::to_string_pretty(&config)?
+        };
         _directory.check_not_reserved(&path)?;
         if companion_bytes.is_some() && !existing_companion {
             _directory.check_not_reserved(&companion_path)?;
@@ -1897,6 +1926,7 @@ mod repair_tests {
                     credential_file: None,
                     key_stdin: false,
                     state_dir: Some(&config.state_dir),
+                    portable_root: false,
                     dry_run: false,
                     no_mirror: false,
                 },
@@ -2013,6 +2043,7 @@ mod repair_tests {
                     credential_file: Some(&cred),
                     key_stdin: false,
                     state_dir: Some(&state_dir),
+                    portable_root: false,
                     dry_run,
                     no_mirror: true,
                 },
@@ -2065,6 +2096,7 @@ mod repair_tests {
                 credential_file: Some(&cred),
                 key_stdin: false,
                 state_dir: Some(&state_dir),
+                portable_root: false,
                 dry_run: true,
                 no_mirror: false,
             },
@@ -2123,5 +2155,129 @@ mod repair_tests {
             preserved.downcast_ref::<crate::store::StateDirError>(),
             Some(&crate::store::StateDirError::NotPrivate)
         );
+    }
+
+    #[tokio::test]
+    async fn w5e_init_portable_root_writes_relative_paths_and_preserves_external_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let address = format!("poa1{}", "4".repeat(32));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addr_clone = address.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = format!(r#"{{"address":"{addr_clone}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        let network = crate::config::NetworkConfig {
+            base_url: base_url.clone(),
+            trusted_origins: vec![base_url],
+            chain: format!(
+                "w5e-init-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ),
+            ..Default::default()
+        };
+
+        // Case 1: Key file INSIDE root -> written as relative `api.key`, `state_dir = "state"`, relative guidance.
+        let dir1 = tempfile::tempdir().unwrap();
+        let root1 = dir1.path().join("box1");
+        fs::create_dir_all(&root1).unwrap();
+        let cfg1 = root1.join("config.toml");
+        let cred1 = root1.join("api.key");
+        fs::write(&cred1, "pk_w5e_portable_1234567890abcdef12345678\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cred1, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        init(
+            &cfg1,
+            InitOptions {
+                account: Some(&address),
+                network: network.clone(),
+                credential_file: Some(&cred1),
+                key_stdin: false,
+                state_dir: None,
+                portable_root: true,
+                dry_run: false,
+                no_mirror: true,
+            },
+        )
+        .await
+        .unwrap();
+        let raw1 = fs::read_to_string(&cfg1).unwrap();
+        assert!(raw1.contains("state_dir = \"state\""), "{raw1}");
+        assert!(raw1.contains("credential_file = \"api.key\""), "{raw1}");
+        assert!(
+            raw1.contains("core_guidance_file = \"answer/core-guidance.md\""),
+            "{raw1}"
+        );
+        assert!(
+            raw1.contains("guidance_file = \"answer/user-guidance.md\""),
+            "{raw1}"
+        );
+        assert!(
+            raw1.contains("core_guidance_file = \"judge/core-guidance.md\""),
+            "{raw1}"
+        );
+        let loaded1 = Config::load_metadata(&cfg1).unwrap();
+        assert_eq!(loaded1.state_dir, absolute(&root1.join("state")).unwrap());
+        assert_eq!(loaded1.network.credential_file, absolute(&cred1).unwrap());
+
+        // Case 2: External key file OUTSIDE root -> stays absolute while state/guidance stay relative!
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path().join("box2");
+        let ext_cred = dir2.path().join("external.key");
+        fs::write(&ext_cred, "pk_w5e_external_1234567890abcdef12345678\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ext_cred, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cfg2 = root2.join("config.toml");
+        let mut net2 = network;
+        net2.chain = format!("{}-2", net2.chain);
+        init(
+            &cfg2,
+            InitOptions {
+                account: Some(&address),
+                network: net2,
+                credential_file: Some(&ext_cred),
+                key_stdin: false,
+                state_dir: None,
+                portable_root: true,
+                dry_run: false,
+                no_mirror: true,
+            },
+        )
+        .await
+        .unwrap();
+        let raw2 = fs::read_to_string(&cfg2).unwrap();
+        assert!(raw2.contains("state_dir = \"state\""), "{raw2}");
+        let abs_ext = absolute(&ext_cred).unwrap();
+        assert!(
+            raw2.contains(&format!("credential_file = \"{}\"", abs_ext.display())),
+            "{raw2}"
+        );
+        assert!(
+            raw2.contains("core_guidance_file = \"answer/core-guidance.md\""),
+            "{raw2}"
+        );
+        let _ = server.await;
     }
 }

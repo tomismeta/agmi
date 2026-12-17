@@ -19,6 +19,7 @@ fn options() -> CreateOptions {
         emit_failover_notice: false,
         connect_timeout_seconds: None,
         read_attempt_seconds: None,
+        state_dir: None,
     }
 }
 fn fixture(paths: &Paths, body: Value, status: u16, header_delay: Option<u64>) -> Saved {
@@ -840,6 +841,7 @@ async fn registration_default_mirror_preserves_n_minus_1_retained_binding_and_ke
         emit_failover_notice: false,
         connect_timeout_seconds: None,
         read_attempt_seconds: None,
+        state_dir: None,
     };
 
     // 1. Fresh MinePOA registration applies the new dual-origin default.

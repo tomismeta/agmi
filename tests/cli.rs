@@ -3510,3 +3510,254 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
 
     cleanup_locks();
 }
+
+#[cfg(unix)]
+#[test]
+fn w5e_portable_root_flag_end_to_end_config_spool_rebind_and_guards() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Use a persistent dir under $HOME/.cache so `spool init` persistent-storage validation accepts it.
+    let cache_base = dirs::home_dir().unwrap().join(".cache");
+    fs::create_dir_all(&cache_base).unwrap();
+    let persistent_tmp = tempfile::Builder::new()
+        .prefix("agmi-w5e-root-")
+        .tempdir_in(&cache_base)
+        .unwrap();
+    let root = persistent_tmp.path().join("agmi-box");
+
+    // 1. `--root` conflicts with `--config` and is rejected on managed commands (`install`, `service`, `releases`, non-check `update`).
+    let conflict = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--config",
+            root.join("config.toml").to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    let rel_err = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "releases",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rel_err.status.success());
+    let rv: serde_json::Value = serde_json::from_slice(&rel_err.stderr).unwrap();
+    assert_eq!(rv["error"]["code"], "service_config_unsupported");
+
+    let svc_err = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "service",
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(!svc_err.status.success());
+    let sv: serde_json::Value = serde_json::from_slice(&svc_err.stderr).unwrap();
+    assert_eq!(sv["error"]["code"], "service_config_unsupported");
+
+    // 2. `agmi --root <DIR> spool init` targets `<DIR>/spool` WITHOUT touching or requiring `config.toml`!
+    let sp_init = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "spool",
+            "init",
+            "--preset",
+            "webhook",
+            "--slots",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(sp_init.status.success(), "{sp_init:?}");
+    assert!(root.join("spool/spool.json").exists());
+    assert!(!root.join("config.toml").exists());
+
+    let sp_health = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "spool",
+            "health",
+        ])
+        .output()
+        .unwrap();
+    assert!(sp_health.status.success(), "{sp_health:?}");
+    let shv: serde_json::Value = serde_json::from_slice(&sp_health.stdout).unwrap();
+    assert_eq!(shv["data"]["slots"], 2);
+
+    // Ephemeral `--root /tmp/...` is still rejected by `spool init`.
+    let tmp_spool = binary()
+        .args([
+            "--root",
+            "/tmp/agmi-w5e-ephemeral",
+            "--json",
+            "spool",
+            "init",
+        ])
+        .output()
+        .unwrap();
+    assert!(!tmp_spool.status.success());
+    let tsv: serde_json::Value = serde_json::from_slice(&tmp_spool.stderr).unwrap();
+    assert_eq!(tsv["error"]["code"], "spool_ephemeral_path");
+
+    // 3. `agmi --root <DIR> config init --no-mirror` creates `<DIR>/config.toml` with relative `state_dir = "state"`.
+    let cfg_init = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "config",
+            "init",
+            "--no-mirror",
+        ])
+        .output()
+        .unwrap();
+    assert!(cfg_init.status.success(), "{cfg_init:?}");
+    let raw_toml = fs::read_to_string(root.join("config.toml")).unwrap();
+    assert!(
+        raw_toml.contains("state_dir = \"state\""),
+        "expected relative state_dir in portable root config:\n{raw_toml}"
+    );
+    let state_path_out = binary()
+        .args(["--root", root.to_str().unwrap(), "config", "state-path"])
+        .output()
+        .unwrap();
+    assert!(state_path_out.status.success(), "{state_path_out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&state_path_out.stdout).trim(),
+        root.join("state").to_string_lossy()
+    );
+
+    // 4. Configure a test account with relative `credential_file = "api.key"`, initialize paused state via `--root`,
+    //    verify `~/.agmi-account-locks` stays in OS passwd home (never inside `<root>`), wipe locks, and rebind via `--root`!
+    let cred = root.join("api.key");
+    fs::write(&cred, "pk_w5e_root_1234567890abcdef1234567890ab\n").unwrap();
+    fs::set_permissions(&cred, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cfg: agmi::config::Config = toml::from_str(&raw_toml).unwrap();
+    cfg.network.chain = format!(
+        "w5e-root-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    cfg.network.address = format!("poa1{}", "1".repeat(32));
+    cfg.network.credential_file = std::path::PathBuf::from("api.key");
+    fs::write(
+        root.join("config.toml"),
+        toml::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(root.join("config.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let pause_out = binary()
+        .args(["--root", root.to_str().unwrap(), "--json", "pause"])
+        .output()
+        .unwrap();
+    assert!(pause_out.status.success(), "{pause_out:?}");
+    assert!(root.join("state/state.sqlite3").exists());
+    assert!(!root.join(".agmi-account-locks").exists());
+
+    // Resolve real passwd home for lock cleanup.
+    let home = {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+        let uid = unsafe { libc::geteuid() };
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = vec![0u8; 4096];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    pwd.as_mut_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &mut res,
+                )
+            },
+            0
+        );
+        let pw_dir = unsafe { CStr::from_ptr((*res).pw_dir) };
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(pw_dir.to_bytes()))
+    };
+    let lock_dir = home.join(".agmi-account-locks");
+    let key = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!("{}\n{}", cfg.network.chain, cfg.network.address).as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let cleanup = || {
+        if let Ok(entries) = fs::read_dir(&lock_dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&key) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    };
+    assert!(lock_dir.join(format!("{key}.binding")).exists());
+    cleanup();
+
+    // `agmi --root <DIR> health` surfaces `lane_control_state_missing`, and `agmi --root <DIR> recover rebind` recovers cleanly.
+    let health_out = binary()
+        .args(["--root", root.to_str().unwrap(), "--json", "health"])
+        .output()
+        .unwrap();
+    assert!(!health_out.status.success());
+    let hv: serde_json::Value = serde_json::from_slice(&health_out.stdout).unwrap();
+    assert_eq!(
+        hv["data"]["issues"],
+        serde_json::json!(["lane_control_state_missing"])
+    );
+
+    let prev = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+        ])
+        .output()
+        .unwrap();
+    assert!(prev.status.success(), "{prev:?}");
+    let tok =
+        serde_json::from_slice::<serde_json::Value>(&prev.stdout).unwrap()["data"]["preview_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let done = binary()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+            "--apply",
+            &tok,
+            "--acknowledge-lost-witness",
+        ])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let dv: serde_json::Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(dv["data"]["rebound"], true);
+    assert_eq!(dv["data"]["paused"], true);
+    cleanup();
+}

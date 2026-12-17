@@ -13,13 +13,13 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub(crate) enum SpoolCommand {
     /// Initialize a persistent local spool directory and immutable spool.json metadata.
     Init {
-        /// Persistent local spool directory (default ~/.local/share/agmi/spool).
+        /// Persistent local spool directory (default <root>/spool when --root is set, else ~/.local/share/agmi/spool).
         #[arg(long)]
         spool_dir: Option<PathBuf>,
         /// Declarative default preset (`webhook` or `polling`).
@@ -146,10 +146,16 @@ pub(crate) enum SpoolCommand {
     },
 }
 
-fn resolve_dir(explicit: Option<&PathBuf>) -> Result<PathBuf, SpoolError> {
+fn resolve_dir(
+    explicit: Option<&PathBuf>,
+    default_root_spool: Option<&Path>,
+) -> Result<PathBuf, SpoolError> {
     match explicit {
         Some(p) => spool::expand_spool_dir(p),
-        None => spool::default_spool_dir(),
+        None => match default_root_spool {
+            Some(p) => spool::expand_spool_dir(p),
+            None => spool::default_spool_dir(),
+        },
     }
 }
 
@@ -267,22 +273,30 @@ fn emit_error(err: &SpoolError, json_mode: bool) -> i32 {
     err.exit.code()
 }
 
-pub(crate) fn run(command: &SpoolCommand, json_mode: bool) -> i32 {
+pub(crate) fn run(
+    command: &SpoolCommand,
+    json_mode: bool,
+    default_root_spool: Option<&Path>,
+) -> i32 {
     #[cfg(not(unix))]
     {
-        let _ = (command, json_mode);
+        let _ = (command, json_mode, default_root_spool);
         let err = SpoolError::invalid("spool_unsupported_os", "spool requires Unix POSIX locking");
         return emit_error(&err, json_mode);
     }
     #[cfg(unix)]
-    match run_unix(command, json_mode) {
+    match run_unix(command, json_mode, default_root_spool) {
         Ok(code) => code,
         Err(err) => emit_error(&err, json_mode),
     }
 }
 
 #[cfg(unix)]
-fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> {
+fn run_unix(
+    command: &SpoolCommand,
+    json_mode: bool,
+    default_root_spool: Option<&Path>,
+) -> Result<i32, SpoolError> {
     match command {
         SpoolCommand::Init {
             spool_dir,
@@ -295,7 +309,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             credential_separation,
             slot_on_timeout,
         } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let mut settings = match preset.as_deref() {
                 Some(raw) => SpoolPreset::parse(raw)
                     .ok_or_else(|| SpoolError::invalid("spool_invalid_preset", "invalid preset"))?
@@ -345,7 +359,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             }
         }
         SpoolCommand::List { spool_dir } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let report = spool.list()?;
             if json_mode {
@@ -377,7 +391,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             spool_dir,
             wake_on_stuck,
         } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let (exit, report) = spool.poll(*wake_on_stuck)?;
             if json_mode {
@@ -410,7 +424,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             worker,
             spool_dir,
         } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let selector = if *next {
                 let parsed_task = match task.as_deref() {
@@ -448,7 +462,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             claim_file,
             spool_dir,
         } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let bytes = spool.show(id, claim_file)?;
             let mut out = io::stdout().lock();
@@ -467,7 +481,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             }
         }
         SpoolCommand::Needed { id, spool_dir } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             spool.needed(id)?;
             if json_mode {
@@ -488,7 +502,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             run_id,
             spool_dir,
         } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let artifact = read_response_file(response_file)?;
             let record = spool.respond(id, claim_file, artifact, *tools_used, run_id.clone())?;
@@ -519,7 +533,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             reason,
             spool_dir,
         } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let record = spool.fail(id, claim_file, reason.clone())?;
             if json_mode {
@@ -547,7 +561,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             confirm,
             spool_dir,
         } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let tomb = spool.abandon(id, *confirm)?;
             if json_mode {
@@ -558,7 +572,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             }
         }
         SpoolCommand::Repair { spool_dir } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let report = spool.repair()?;
             if json_mode {
@@ -576,7 +590,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             }
         }
         SpoolCommand::Gc { spool_dir } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let report = spool.gc(
                 DEFAULT_TOMBSTONE_RETENTION_DAYS,
@@ -597,7 +611,7 @@ fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> 
             }
         }
         SpoolCommand::Health { spool_dir } => {
-            let dir = resolve_dir(spool_dir.as_ref())?;
+            let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let report = spool.health()?;
             if json_mode {
