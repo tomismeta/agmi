@@ -218,11 +218,13 @@ commits one winning answer for submission.
 
 | Question | Command |
 | --- | --- |
-| What is each lane doing? | `agmi status` (or `agmi status --watch`) |
+| What is each lane doing? | `agmi status` (or `agmi status --brief`, `agmi status --watch`) |
 | Quick 1-screen health verdict? | `agmi health --summary` (or `agmi health`) |
 | Should I wait or intervene? | `agmi doctor` (or `agmi doctor --verbose`) |
+| Pause and wait for active work to drain? | `agmi pause --drain-seconds 300` |
 | Which upstream reads are backing off or retired? | `agmi reads` (or `agmi reads --all`) |
 | Triage, inspect, or acknowledge old unknowns? | `agmi recover triage --unacknowledged` (or `--hide-retired`) / `agmi recover inspect --operation ID` / `agmi recover ack --operation ID` (or `--bucket historical_unbound_unacknowledged` / `--bucket retired_404 --dry-run`) |
+| Rebind authority after VM replacement or `state_dir` move? | `agmi recover rebind` (preview), then `--apply <token>` (plus `--acknowledge-lost-witness` after fencing prior hosts if `.binding` was lost) |
 | List non-terminal operations? | `agmi operations list --outstanding` |
 | What was recorded for an epoch? | `agmi epoch` (or `agmi epoch --recent 5`, `--work-epoch N`, or `--refresh`) |
 | Inspect or prune old managed releases? | `agmi releases list` / `agmi releases prune --keep 2 --dry-run` |
@@ -302,7 +304,7 @@ agmi update --migrate            # optional: when a format migration runs, stay 
   `v0.6.0` is unsupported even after switching `config.toml` back to a native
   harness (`install.sh` checks the default config path or `AGMI_CONFIG` and
   refuses `< v0.6.0` when `harness = "spool"` is configured — set `AGMI_CONFIG`
-  when using a custom config path; see [Spool harness guide](docs/SPOOL-HARNESS.md#7-diagnostics-recovery--upgrade-floor)).
+  when using a custom config path; see [Spool harness guide](docs/SPOOL-HARNESS.md#9-diagnostics-recovery--upgrade-floor)).
 - **Journal upgrades (`format 4 -> 5`):** plain `agmi update` converts
   automatically and restores prior service, timer, boot, and pause intent
   (roll-forward only; older formats cannot reopen format `5`).
@@ -327,13 +329,13 @@ agmi update --migrate            # optional: when a format migration runs, stay 
   parsing manifests; `install.sh` and `<= v0.4.4` network updates verify
   `SHA256SUMS` over HTTPS only
   ([key custody & rotation](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
-- **Formal decision kernels:** Seven `#![forbid(unsafe_code)]`, dependency-free
+- **Formal decision kernels:** Eight `#![forbid(unsafe_code)]`, dependency-free
   policy kernels (`outcome`, `lifecycle`, `answer_loop`, `reconciliation`,
-  `fairness`, `update_policy`, `origin_routing`) are verified with pinned
+  `fairness`, `update_policy`, `origin_routing`, `rebind`) are verified with pinned
   Lean 4 (`v4.36.0`), a differential Rust/Lean lockstep oracle, and Kani
   (`0.68.0`) bounded harnesses
   ([`tools/verify-formal.py`](tools/verify-formal.py)).
-- **Runtime TCB:** Proofs cover only the seven pure kernels under stated bounds;
+- **Runtime TCB:** Proofs cover only the eight pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
   external harnesses, and operational key custody remain outside the proofs
   ([TCB & trust boundaries](SECURITY.md#formal-verification-tcb-boundaries)).

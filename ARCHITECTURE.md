@@ -66,23 +66,25 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 
 ## Module ownership map
 
-- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): seven pure policy kernels — `outcome`,
-  `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, `update_policy`, and `origin_routing`.
+- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): eight pure policy kernels — `outcome`,
+  `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, `update_policy`, `origin_routing`, and
+  `rebind`.
 - **`src/os/`**: sole audited `unsafe` boundary (`account`, `files`, `process`, `sqlite`, `terminal`)
   owning FD-pinned atomic I/O, `flock`/inode authority, non-reaping `ProbeChild` (`waitid(WNOWAIT)`),
   process-group teardown, and terminal secrecy.
 - **`src/store.rs` & `src/store/`**: SQLite journal format `5` (WAL + `FULL`), binding-checked
-  transitions, linked uncertainty accounting, AnswerLoop storage, and stopped-writer `2/3/4 -> 5`
-  conversions.
+  transitions, linked uncertainty accounting, AnswerLoop storage, stopped-writer `2/3/4 -> 5`
+  conversions, and crash-recoverable `recover rebind` authority re-anchoring (`src/store/rebind.rs`).
 - **`src/runtime.rs` & `src/runtime/`**: single-coordinator loop, served-in-round arbitration, bounded
   discovery/reconciliation pipelines, and AnswerLoop orchestration (`src/answerloop.rs`).
 - **`src/protocol.rs`, `src/protocol/`, `src/net.rs` & `src/net/origins.rs`**: MinePOA HTTP/1.1 `rustls`-only transport
   (TLS 1.2+, embedded WebPKI roots, no proxies/redirects/retries), bounded authorized origin-fallback
   routing (`<config>.origins.toml`, pre-send-only for mutations, concurrent restriction fencing, single-flight
   failback probe), duplicate-key-rejecting raw JSON decoding, and scoped restriction ingestion.
-- **`src/solver.rs`, `src/solver/` & `adapters/`**: native authenticated harness adapters — pure-Rust
-  `omp` stdio gateway (`src/solver/omp.rs`, `omp >= 19.3.0`) plus embedded `adapters/hermes.py` and
-  `adapters/openclaw.mjs` bridges with host-owned invocation identity and deadlines.
+- **`src/solver.rs`, `src/solver/`, `src/spool.rs`, `src/spool_cli.rs` & `adapters/`**: native
+  authenticated harness adapters — pure-Rust `omp` stdio gateway (`src/solver/omp.rs`, `omp >= 19.3.0`),
+  embedded `adapters/hermes.py` and `adapters/openclaw.mjs` bridges, and the zero-dependency POSIX
+  `spool` harness + standalone `agmi spool` worker CLI with host-owned invocation identity and deadlines.
 - **`src/update.rs`, `src/update/` & `src/installer/`**: pure RFC 8032 Ed25519 updater
   (`SHA256SUMS.sig` via `ring`), durable update-advisory/restriction records (`signed1:<keyset_hash>:`),
   drain-aware `systemd --user` handoffs, and release retention/pruning.
@@ -107,8 +109,9 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 - **Signed advisories & rollback safety:** durable account-wide advisory and restriction records under
   `~/.local/share/agmi/update-advisory/` fail closed if missing or unreadable; positive availability
   requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
-  unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.4.4 <-> v0.5.0`.
-- **Formal scope vs. runtime TCB:** formal proofs cover only the seven pure kernels under stated bounds;
+  unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.5.1 <-> v0.6.0`
+  for native harnesses (`harness = "spool"` establishes a `v0.6.0` upgrade floor).
+- **Formal scope vs. runtime TCB:** formal proofs cover only the eight pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, and external harnesses
   are verified by direct tests, transport fixtures, rollback drills, and Linux qualification.
   Operational signing-key custody is a maintainer responsibility outside software verification.
