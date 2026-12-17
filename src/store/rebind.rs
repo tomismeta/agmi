@@ -1859,7 +1859,6 @@ fn ensure_private_lock_dir(
     lock_root: &Path,
     created: &mut std::collections::BTreeSet<PathBuf>,
 ) -> Result<File> {
-    let mut created_now = false;
     match fs::symlink_metadata(lock_root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
@@ -1870,7 +1869,6 @@ fn ensure_private_lock_dir(
                 .create(lock_root)
                 .context("cannot create private account lock directory")?;
             created.insert(lock_root.to_path_buf());
-            created_now = true;
         }
         Ok(_) => {}
         Err(e) => return Err(e.into()),
@@ -1879,8 +1877,9 @@ fn ensure_private_lock_dir(
     let dir = crate::os::files::open_dir_nofollow(lock_root)
         .context("cannot open private account lock directory")?;
     validate_private_dir(lock_root)?;
-    // W5C-04: persist newly created lock directory entry in its parent directory.
-    if created_now && let Some(parent) = lock_root.parent() {
+    // W5C-04: unconditionally fsync the parent directory on fresh AND resumed runs so an
+    // interrupted directory creation never skips its predecessor durability barrier.
+    if let Some(parent) = lock_root.parent() {
         use std::os::unix::fs::OpenOptionsExt;
         let parent_dir = fs::OpenOptions::new()
             .read(true)
@@ -2535,10 +2534,15 @@ fn recover_rebind_inner(
         let mut steps_taken = 0_u8;
         let mut verify_result: Option<bool> = None;
         let mut committed_in_run = false;
+        let mut mutated_authority_in_run = false;
 
-        // W5C-09: Once SQLite has committed in this invocation, ANY subsequent error must be
-        // reported as `rebind_outcome_uncertain` rather than an ordinary pre-commit refusal.
-        let wrap_post_commit = |err: anyhow::Error, stage: &'static str| -> anyhow::Error {
+        // W5C-09: Once this invocation commits SQLite or mutates authority publication
+        // (including on a resumed run that publishes `.binding` or writes `WRITER_MARKER`),
+        // ANY subsequent failure must be reported as `rebind_outcome_uncertain`.
+        let wrap_post_mutation = |err: anyhow::Error,
+                                  stage: &'static str,
+                                  committed: bool|
+         -> anyhow::Error {
             if err
                 .downcast_ref::<RebindError>()
                 .is_some_and(|e| e.code == "rebind_outcome_uncertain")
@@ -2551,8 +2555,8 @@ fn recover_rebind_inner(
                 .unwrap_or("internal_error");
             RebindError::new(
                 "rebind_outcome_uncertain",
-                "Journal commit succeeded in this invocation, but a subsequent publication or verification step failed; preserve all files and inspect `agmi recover rebind` and `agmi health`.",
-                json!({"stage": stage, "cause": cause, "committed_in_run": true}),
+                "Authority or journal state was modified in this invocation, but a subsequent publication or verification step failed; preserve all files and inspect `agmi recover rebind` and `agmi health`.",
+                json!({"stage": stage, "cause": cause, "committed_in_run": committed}),
             )
             .into()
         };
@@ -2618,8 +2622,8 @@ fn recover_rebind_inner(
         loop {
             if steps_taken > 6 {
                 let err = anyhow::anyhow!("rebind step bound exceeded");
-                return Err(if committed_in_run {
-                    wrap_post_commit(err, "step_bound")
+                return Err(if mutated_authority_in_run {
+                    wrap_post_mutation(err, "step_bound", committed_in_run)
                 } else {
                     err
                 });
@@ -2646,8 +2650,8 @@ fn recover_rebind_inner(
                 let proto = project_protocol_state(&current, false);
                 if !supported_state(proto) || ordinary_unpaused_writer_can_dispatch(proto) {
                     let err = anyhow::anyhow!("rebind protocol fencing invariant violated");
-                    return Err(if committed_in_run {
-                        wrap_post_commit(err, "protocol_invariant")
+                    return Err(if mutated_authority_in_run {
+                        wrap_post_mutation(err, "protocol_invariant", committed_in_run)
                     } else {
                         err
                     });
@@ -2660,8 +2664,8 @@ fn recover_rebind_inner(
                 ) && progress_rank(next_proto.phase) >= progress_rank(proto.phase)
                 {
                     let err = anyhow::anyhow!("rebind protocol rank must strictly decrease");
-                    return Err(if committed_in_run {
-                        wrap_post_commit(err, "protocol_rank")
+                    return Err(if mutated_authority_in_run {
+                        wrap_post_mutation(err, "protocol_rank", committed_in_run)
                     } else {
                         err
                     });
@@ -2678,8 +2682,8 @@ fn recover_rebind_inner(
                         }),
                     )
                     .into();
-                    return Err(if committed_in_run {
-                        wrap_post_commit(err, "post_commit_refusal")
+                    return Err(if mutated_authority_in_run {
+                        wrap_post_mutation(err, "post_mutation_refusal", committed_in_run)
                     } else {
                         err
                     });
@@ -2691,8 +2695,8 @@ fn recover_rebind_inner(
                         json!({}),
                     )
                     .into();
-                    return Err(if committed_in_run {
-                        wrap_post_commit(err, "post_commit_already_bound")
+                    return Err(if mutated_authority_in_run {
+                        wrap_post_mutation(err, "post_mutation_already_bound", committed_in_run)
                     } else {
                         err
                     });
@@ -2704,8 +2708,8 @@ fn recover_rebind_inner(
                         json!({}),
                     )
                     .into();
-                    return Err(if committed_in_run {
-                        wrap_post_commit(err, "post_commit_use_adopt")
+                    return Err(if mutated_authority_in_run {
+                        wrap_post_mutation(err, "post_mutation_use_adopt", committed_in_run)
                     } else {
                         err
                     });
@@ -2717,8 +2721,8 @@ fn recover_rebind_inner(
                         json!({}),
                     )
                     .into();
-                    return Err(if committed_in_run {
-                        wrap_post_commit(err, "post_commit_device_refresh")
+                    return Err(if mutated_authority_in_run {
+                        wrap_post_mutation(err, "post_mutation_device_refresh", committed_in_run)
                     } else {
                         err
                     });
@@ -2862,13 +2866,15 @@ fn recover_rebind_inner(
 
                     commit_rebind_journal(j, &config, intent, &anchor_checks)?;
                     committed_in_run = true;
+                    mutated_authority_in_run = true;
 
                     #[cfg(test)]
                     if crash_point == Some(RebindCrashPoint::CommitJournal) {
                         bail!("injected_crash_after_commit_journal");
                     }
-                    current = inspect_all(config_path, &config, false)
-                        .map_err(|e| wrap_post_commit(e, "commit_journal_reinspect"))?;
+                    current = inspect_all(config_path, &config, false).map_err(|e| {
+                        wrap_post_mutation(e, "commit_journal_reinspect", committed_in_run)
+                    })?;
                 }
                 RebindStep::PublishBinding => {
                     let j = current
@@ -2876,8 +2882,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .map_err(|e| anyhow::anyhow!("journal unavailable: {e}"))
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "publish_binding")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "publish_binding", committed_in_run)
                             } else {
                                 e
                             }
@@ -2887,8 +2893,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .context("locks unavailable")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "publish_binding")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "publish_binding", committed_in_run)
                             } else {
                                 e
                             }
@@ -2897,8 +2903,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .context("rebind intent missing")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "publish_binding")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "publish_binding", committed_in_run)
                             } else {
                                 e
                             }
@@ -2907,24 +2913,24 @@ fn recover_rebind_inner(
                     sync_anchor_set(&lock_dir_fd, &admission_file, &writer_file, &lane_files)
                         .and_then(|()| sync_journal_files(&j.db_path))
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "publish_binding_sync")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "publish_binding_sync", committed_in_run)
                             } else {
                                 e
                             }
                         })?;
                     // W5C-02: re-verify old-location absence immediately before binding publication.
                     recheck_old_location_absent(l, j).map_err(|e| {
-                        if committed_in_run {
-                            wrap_post_commit(e, "publish_binding_old_location")
+                        if mutated_authority_in_run {
+                            wrap_post_mutation(e, "publish_binding_old_location", committed_in_run)
                         } else {
                             e
                         }
                     })?;
                     let bytes = serde_json::to_vec(&intent.post_binding).map_err(|e| {
                         let err: anyhow::Error = e.into();
-                        if committed_in_run {
-                            wrap_post_commit(err, "publish_binding")
+                        if mutated_authority_in_run {
+                            wrap_post_mutation(err, "publish_binding", committed_in_run)
                         } else {
                             err
                         }
@@ -2933,8 +2939,8 @@ fn recover_rebind_inner(
                         && bytes.len() <= MAX_BINDING_BYTES)
                     {
                         let err = anyhow::anyhow!("binding exceeds protocol size bound");
-                        return Err(if committed_in_run {
-                            wrap_post_commit(err, "publish_binding")
+                        return Err(if mutated_authority_in_run {
+                            wrap_post_mutation(err, "publish_binding", committed_in_run)
                         } else {
                             err
                         });
@@ -2946,17 +2952,14 @@ fn recover_rebind_inner(
                             json!({"stage": "publish_binding"}),
                         )
                     })?;
+                    mutated_authority_in_run = true;
 
                     #[cfg(test)]
                     if crash_point == Some(RebindCrashPoint::PublishBinding) {
                         bail!("injected_crash_after_publish_binding");
                     }
                     current = inspect_all(config_path, &config, false).map_err(|e| {
-                        if committed_in_run {
-                            wrap_post_commit(e, "publish_binding_reinspect")
-                        } else {
-                            e
-                        }
+                        wrap_post_mutation(e, "publish_binding_reinspect", committed_in_run)
                     })?;
                 }
                 RebindStep::MarkWriter => {
@@ -2965,8 +2968,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .map_err(|e| anyhow::anyhow!("journal unavailable: {e}"))
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "mark_writer")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "mark_writer", committed_in_run)
                             } else {
                                 e
                             }
@@ -2976,8 +2979,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .context("locks unavailable")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "mark_writer")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "mark_writer", committed_in_run)
                             } else {
                                 e
                             }
@@ -2986,8 +2989,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .context("rebind intent missing")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "mark_writer")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "mark_writer", committed_in_run)
                             } else {
                                 e
                             }
@@ -3032,17 +3035,14 @@ fn recover_rebind_inner(
                         )
                         .into());
                     }
+                    mutated_authority_in_run = true;
 
                     #[cfg(test)]
                     if crash_point == Some(RebindCrashPoint::MarkWriter) {
                         bail!("injected_crash_after_mark_writer");
                     }
                     current = inspect_all(config_path, &config, false).map_err(|e| {
-                        if committed_in_run {
-                            wrap_post_commit(e, "mark_writer_reinspect")
-                        } else {
-                            e
-                        }
+                        wrap_post_mutation(e, "mark_writer_reinspect", committed_in_run)
                     })?;
                 }
                 RebindStep::VerifyAndClearIntent => {
@@ -3050,8 +3050,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .context("rebind intent missing")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "verify_and_clear_intent")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "verify_and_clear_intent", committed_in_run)
                             } else {
                                 e
                             }
@@ -3085,8 +3085,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .map_err(|e| anyhow::anyhow!("journal unavailable: {e}"))
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "complete")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "complete", committed_in_run)
                             } else {
                                 e
                             }
@@ -3096,8 +3096,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .context("locks unavailable")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "complete")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "complete", committed_in_run)
                             } else {
                                 e
                             }
@@ -3106,8 +3106,8 @@ fn recover_rebind_inner(
                         .as_ref()
                         .context("rebind intent missing")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "complete")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "complete", committed_in_run)
                             } else {
                                 e
                             }
@@ -3130,8 +3130,8 @@ fn recover_rebind_inner(
                         .file_name()
                         .context("intent file name missing")
                         .map_err(|e| {
-                            if committed_in_run {
-                                wrap_post_commit(e, "clear_intent")
+                            if mutated_authority_in_run {
+                                wrap_post_mutation(e, "clear_intent", committed_in_run)
                             } else {
                                 e
                             }
