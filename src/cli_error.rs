@@ -277,17 +277,17 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             ],
             LaneControlError::MissingState => vec![
                 action(config, &["health"], false),
-                action(config, &["recover", "--help"], false),
+                action(config, &["recover", "rebind"], false),
                 instr(
-                    "Required ~/.agmi-account-locks gate or lane control state is missing (often after VM or host replacement). Preserve existing journal and lock files—never delete state or locks—and inspect health/recovery before proceeding.",
+                    "Required ~/.agmi-account-locks gate or lane control state is missing (often after VM or host replacement). Preserve existing journal and lock files—never delete state or locks—and preview stopped rebinding with `agmi recover rebind`.",
                     false,
                 ),
             ],
             LaneControlError::Continuity => vec![
                 action(config, &["health"], false),
-                action(config, &["recover", "--help"], false),
+                action(config, &["recover", "rebind"], false),
                 instr(
-                    "Account, journal, witness, or lane gate continuity could not be verified (for example after relocating state_dir or replacing ~/.agmi-account-locks). Preserve existing journal and lock files—never delete state or locks—and inspect health/recovery before proceeding.",
+                    "Account, journal, witness, or lane gate continuity could not be verified (for example after relocating state_dir or replacing ~/.agmi-account-locks). Preserve existing journal and lock files—never delete state or locks—and preview stopped rebinding with `agmi recover rebind`.",
                     false,
                 ),
             ],
@@ -311,6 +311,36 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             "code": err.code(),
             "message": err.message(),
             "details": {},
+            "next_actions": next_actions
+        });
+    }
+    if let Some(err) = error.downcast_ref::<agmi::store::RebindError>() {
+        let next_actions = match err.code {
+            "rebind_use_adopt" => vec![action(config, &["recover", "adopt"], true)],
+            "rebind_outcome_uncertain" => vec![
+                action(config, &["recover", "rebind"], false),
+                action(config, &["health", "--summary"], false),
+                instr(
+                    "Preserve all journal and ~/.agmi-account-locks files; inspect `agmi recover rebind` and `agmi health --summary` before retrying.",
+                    false,
+                ),
+            ],
+            "rebind_lost_witness_ack_required" => vec![
+                action(config, &["recover", "rebind"], false),
+                instr(
+                    "Confirm externally that all prior controllers are stopped and this journal+WAL is the latest copy, then re-run with `--apply <preview_token> --acknowledge-lost-witness`.",
+                    false,
+                ),
+            ],
+            _ => vec![
+                action(config, &["recover", "rebind"], false),
+                action(config, &["health", "--summary"], false),
+            ],
+        };
+        return json!({
+            "code": err.code,
+            "message": err.message,
+            "details": err.details,
             "next_actions": next_actions
         });
     }

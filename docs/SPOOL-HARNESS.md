@@ -83,7 +83,7 @@ Once `v0.6.0` is published on GitHub Releases, `install.sh` and the public stati
 ### Step 2: Connect your existing account & key (paused, `read_only`)
 > **Already running an older `agmi` install?** Keep your existing `config.toml` and bound `state_dir`, and **skip `agmi init`**. Before applying the Step 3 active config patch or running `agmi run --once`, run `agmi pause`, stop the running controller cleanly, and confirm `agmi --json status` reports `paused: true` and `dispatch_in_flight=0`. Running `init` against a new `state_dir` creates an unbound directory that will conflict with your existing account binding.
 >
-> **File & lock-directory requirements:** `config.toml`, your API key file, and `webhook_secret_file` must be private regular files (symlinks are refused). `agmi`'s single-writer lock directory is fixed to your OS user's passwd home (`~/.agmi-account-locks`, non-configurable) and must survive host/container restores as a real directory; if a restore resets `~/.agmi-account-locks` or changes inodes, inspect recovery options before resuming (never delete locks or hand-edit `.binding`).
+> **File & lock-directory requirements:** `config.toml`, your API key file, and `webhook_secret_file` must be private regular files (symlinks are refused). `agmi`'s single-writer lock directory is fixed to your OS user's passwd home (`~/.agmi-account-locks`, non-configurable) and must survive host/container restores as a real directory; if a restore resets `~/.agmi-account-locks`, changes inodes, or you relocate `state_dir`, stop all controllers and use the explicit preview/apply workflow in [`agmi recover rebind`](#8-vm-replacement-lock-loss--box-migration-agmi-recover-rebind) (never delete locks or hand-edit `.binding`).
 
 Point `agmi init` at your existing `poa1...` address and private `0600` `pk_` key file (never register a second account):
 ```sh
@@ -185,7 +185,7 @@ AGMI_INSTALL_DIR=/home/hatch/.local/bin sh -c 'S="$(mktemp)" && trap "rm -f \"\$
 ### Step 2: Connect your existing account & key
 Keep configuration, guidance, state, spool, and worker artifacts under persistent `/home/hatch` as **sibling directories** — use a dedicated `--state-dir /home/hatch/.local/share/agmi/state` alongside sibling `/home/hatch/.local/share/agmi/spool` and `/home/hatch/.local/share/agmi/worker` so creating helper subdirectories under `umask 022` can never leave `state_dir` with `0755` permissions. Always pass `--config /home/hatch/.config/agmi/config.toml` explicitly so VM replacement resetting `/root` does not lose config (and keep config/key files as regular files, never symlinks).
 
-> **Writer-lock persistence & VM replacement:** The OS account's independent writer-lock directory (`/root/.agmi-account-locks` when running as root) is fixed to the passwd home. Where bind mounts are available, persist `/root/.agmi-account-locks` as a real directory (never a symlink). On hosted VMs where bind mounts are unavailable and VM replacement wipes `/root/.agmi-account-locks`, **intact-state `agmi recover adopt` intentionally refuses (`lane_control_state_missing`)** because the per-lane gate anchors are gone. Preserve existing journal files and all retained epoch/restriction evidence (never delete state or locks, and never hand-edit `.binding`); remain stopped pending supported lost-authority recovery.
+> **Writer-lock persistence & VM replacement:** The OS account's independent writer-lock directory (`/root/.agmi-account-locks` when running as root) is fixed to the passwd home. Where bind mounts are available, persist `/root/.agmi-account-locks` as a real directory (never a symlink). On hosted VMs where bind mounts are unavailable and VM replacement wipes `/root/.agmi-account-locks`, **intact-state `agmi recover adopt` intentionally refuses (`lane_control_state_missing`)** because the per-lane gate anchors are gone. Preserve existing journal files (`state.sqlite3` plus any `-wal`/`-shm` sidecars) and use the explicit stopped `agmi recover rebind` workflow in [§8](#8-vm-replacement-lock-loss--box-migration-agmi-recover-rebind) (never delete state or hand-edit `.binding`).
 
 - **Path A — Direct HTTPS + raw `0600` `pk_` key file:**
   ```sh
@@ -294,7 +294,38 @@ agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json
 3. Verify the new binary's SHA-256 digest, retain a copy of the prior binary (e.g. `cp <dest> <dest>.prev`), stage beside the destination, and atomically rename into place (`install -m 0755 <new-agmi> <dest>.new && mv -f <dest>.new <dest>`). Never re-run `agmi init` or modify config, keys, journal, or spool.
 4. Start the service, verify `agmi build-info` (`version`, `commit`, `source_dirty: clean`), check `agmi --config <config> health --summary` + `agmi spool health --spool-dir <dir>`, and run `agmi --config <config> resume` when ready to resume participation.
 
-## 8. Diagnostics, Recovery & Upgrade Floor
+## 8. VM Replacement, Lock Loss & Box Migration (`agmi recover rebind`)
+
+`agmi recover rebind` is a stopped-controller, crash-recoverable authority rebinding command driven by a formally verified state machine (Lean 4 + Kani). It supports:
+
+- **VM / host replacement (lost witness):** `~/.agmi-account-locks` was wiped while your journal survived on persistent storage. Because `.binding` is absent, `agmi` **cannot prove** an older journal snapshot was not restored after an executed dispatch — you must externally confirm all former controllers/supervisors are stopped and your journal+WAL is the latest copy, then pass `--acknowledge-lost-witness`.
+- **Inode / lane-gate repair:** `~/.agmi-account-locks` exists with a valid `.binding` (`journal.dispatch_sequence >= binding.dispatch_sequence`), but one or more lock files changed inode or went missing.
+- **Clean box migration / `state_dir` relocation:** Move an existing journal cleanly to a new directory or fresh host without re-initializing or losing history (`config apply` intentionally forbids mutating an initialized `state_dir`):
+  1. Drain and stop the old controller (`agmi pause --drain-seconds 300`, stop the service/supervisor, and confirm zero running processes on the old host).
+  2. Move the entire journal atomically — `state.sqlite3` **together with any `state.sqlite3-wal`, `state.sqlite3-shm`, and `state.sqlite3-journal` sidecars** — into the private (`0700`) destination `state_dir`, ensuring no database or sidecar remains at the old path.
+  3. Supply the target `config.toml` pointing at the new `state_dir` with **unchanged immutable network identity** (`chain`, `address`, `base_url`, `credential_file`) and matching `[network.api]` routing (remember relative paths inside `config.toml` resolve relative to `config.toml`).
+  4. Preview (strictly read-only; creates zero locks or files), then apply while stopped:
+     ```sh
+     # 1. Read-only preview (inspects journal, locks, old-location absence, and work summary)
+     agmi --config /path/to/config.toml recover rebind
+
+     # 2. Apply using the exact preview_token from step 1:
+     agmi --config /path/to/config.toml recover rebind --apply <preview_token>
+     # (If `.binding` was lost in VM/host replacement, also pass --acknowledge-lost-witness
+     #  ONLY after externally confirming prior controllers are fenced and journal+WAL is current.)
+
+     # 3. Account stays paused after rebind. Verify health/status, start controller, then resume:
+     agmi --config /path/to/config.toml health --summary
+     agmi --config /path/to/config.toml resume
+     ```
+
+**Safety guarantees:**
+- Never mutates SQLite schema (`journal_schema = 5`) or `.binding` format (`v0.5.1`-compatible).
+- Always leaves the account **paused** (`paused = 1`), increments `control.generation` and every lane `control_revision` exactly once, and leaves `operations`, `answerloop_run`/`answerloop_slot`, `lane_observations`, and uncertainty/grant history untouched so the next normal startup runs existing interruption recovery once.
+- If killed mid-rebind, re-running `agmi recover rebind` detects the durable `.rebind-intent` and finishes only the remaining publication steps without double-incrementing revisions.
+- Intact legacy unanchored authority still uses `agmi recover adopt`; uniform Linux block-device major shifts still refresh automatically on normal startup.
+
+## 9. Diagnostics, Recovery & Upgrade Floor
 
 - Inspect state without mutating anything: `agmi spool health --json` and `agmi spool list --json`.
 - Clear an expired dead-waiter claim under `slot_on_timeout = "hold"`: `agmi spool abandon <id> --confirm`.

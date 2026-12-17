@@ -974,7 +974,16 @@ mode = "off"
                     f"PASS [8/15]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
                 )
 
-                def run_interrupted_sharpen(epoch_num: int, producer: str, consumer: str, prod_lbl: str, cons_lbl: str, paused_recovery: bool = False, mode_name: str = "stall_sharpen"):
+                def run_interrupted_sharpen(
+                    epoch_num: int,
+                    producer: str,
+                    consumer: str,
+                    prod_lbl: str,
+                    cons_lbl: str,
+                    paused_recovery: bool = False,
+                    mode_name: str = "stall_sharpen",
+                    rebind_between: bool = False,
+                ):
                     al_srv_state["epoch"] = epoch_num
                     writes_before = al_srv_state["writes"]
                     (al_dir / "mode.txt").write_text(mode_name)
@@ -1004,6 +1013,51 @@ mode = "off"
                     check(len(pre_sharpen) == 1, f"expected 1 launched reserved sharpen, got {pre_sharpen}")
                     sharpen_slot_id, sharpen_launch_at = pre_sharpen[0][0], pre_sharpen[0][4]
 
+                    if rebind_between:
+                        # Simulate VM replacement wiping ~/.agmi-account-locks mid-Sharpen:
+                        # 1. Consumer ordinary open MUST fail closed while authority is missing.
+                        al_lock_root = Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".agmi-account-locks"
+                        al_key = hashlib.sha256(f"al-compat-{run_tag}\n{addr_live}".encode()).hexdigest()
+                        for f in al_lock_root.glob(f"{al_key}.*"):
+                            f.unlink()
+                        bad_open = subprocess.run(
+                            [consumer, "--config", str(al_cfg), "--json", "run", "--once"],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        check(bad_open.returncode != 0, f"{cons_lbl} must refuse missing authority before rebind: {bad_open.stdout} {bad_open.stderr}")
+                        # 2. Candidate previews lost_witness with work preserved, refuses unacked, applies with ack.
+                        rb_prev = run_json(cand, ["--config", str(al_cfg), "recover", "rebind"], expect_ok=True)
+                        check(rb_prev["data"]["classification"] == "lost_witness", f"rebind preview: {rb_prev}")
+                        check(rb_prev["data"]["requires_acknowledge_lost_witness"] is True, f"rebind ack flag: {rb_prev}")
+                        check(rb_prev["data"]["journal"]["work_summary"]["loop_active"] >= 1, f"rebind work summary: {rb_prev}")
+                        rb_tok = rb_prev["data"]["preview_token"]
+                        rb_unacked = subprocess.run(
+                            [cand, "--config", str(al_cfg), "--json", "recover", "rebind", "--apply", rb_tok],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        check(rb_unacked.returncode != 0, "rebind without --acknowledge-lost-witness must fail")
+                        rb_done = run_json(
+                            cand,
+                            ["--config", str(al_cfg), "recover", "rebind", "--apply", rb_tok, "--acknowledge-lost-witness"],
+                            expect_ok=True,
+                        )
+                        check(rb_done["data"]["rebound"] is True and rb_done["data"]["paused"] is True, f"rebind apply: {rb_done}")
+                        # 3. Verify rebind performed ZERO work recovery: loop_active + sharpen slot untouched.
+                        con = sqlite3.connect(al_state / "state.sqlite3")
+                        post_rb_op = con.execute("SELECT state FROM operations WHERE id=?", (op_row[0],)).fetchone()
+                        post_rb_sh = con.execute(
+                            "SELECT execution, outcome, launch_at FROM answerloop_slot WHERE id=?",
+                            (sharpen_slot_id,),
+                        ).fetchone()
+                        con.close()
+                        check(post_rb_op == ("loop_active",), f"rebind mutated op state: {post_rb_op}")
+                        check(post_rb_sh == ("reserved", "pending", sharpen_launch_at), f"rebind mutated sharpen slot: {post_rb_sh}")
+                        paused_recovery = True
+
                     st_mid = run_json(consumer, ["--config", str(al_cfg), "status"], expect_ok=True)
                     check(st_mid["data"]["initialized"] is True, f"mid status: {st_mid}")
                     ep_mid = run_json(consumer, ["--config", str(al_cfg), "epoch", "--work-epoch", str(epoch_num)], expect_ok=True)
@@ -1011,7 +1065,7 @@ mode = "off"
                     ops_mid = run_json(consumer, ["--config", str(al_cfg), "operations", "list"], expect_ok=True)
                     check(any(r["operation_id"] == op_row[0] for r in ops_mid["data"]["operations"]), f"mid ops: {ops_mid}")
 
-                    if paused_recovery:
+                    if paused_recovery and not rebind_between:
                         run_json(consumer, ["--config", str(al_cfg), "pause"], expect_ok=True)
 
                     launches_before_recover = count_launches()
@@ -1082,6 +1136,22 @@ mode = "off"
                     paused_recovery=False,
                     mode_name="stall_sharpen_long_rationale",
                 )
+                run_interrupted_sharpen(
+                    308,
+                    cand,
+                    prior,
+                    c_lbl,
+                    p_lbl,
+                    rebind_between=True,
+                )
+                run_interrupted_sharpen(
+                    309,
+                    prior,
+                    cand,
+                    p_lbl,
+                    c_lbl,
+                    rebind_between=True,
+                )
 
                 con = sqlite3.connect(al_state / "state.sqlite3")
                 last_op_id = con.execute("SELECT id FROM operations WHERE kind='answer' AND work_key LIKE '307:%'").fetchone()[0]
@@ -1113,7 +1183,7 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/13]: bidirectional interrupted launched-Sharpen (active & paused) + unlaunched-reserved rollback "
+                    f"PASS [9/13]: bidirectional interrupted launched-Sharpen (active, paused & mid-Sharpen recover rebind) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:

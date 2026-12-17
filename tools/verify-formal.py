@@ -22,7 +22,7 @@ LEAN_THEOREM_RE = re.compile(
 LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
 LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
-# Authoritative CI-enforced Lean 4 theorem inventory across all 7 pure decision kernels.
+# Authoritative CI-enforced Lean 4 theorem inventory across all 8 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     # AnswerLoop (16)
     "Agmi.AnswerLoop.reservation_unique",
@@ -150,6 +150,23 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.OriginRouting.ordinary_mirror_success_preserves_state",
     "Agmi.OriginRouting.stale_generation_ignored",
     "Agmi.OriginRouting.probe_success_restores_primary",
+    # Rebind (16)
+    "Agmi.Rebind.lost_witness_requires_ack",
+    "Agmi.Rebind.approval_mismatch_never_mutates",
+    "Agmi.Rebind.controller_active_or_pending_update_refuses",
+    "Agmi.Rebind.witness_ahead_always_refuses",
+    "Agmi.Rebind.established_marker_without_binding_refuses",
+    "Agmi.Rebind.identity_or_db_mismatch_refuses",
+    "Agmi.Rebind.relocation_requires_old_location_absent",
+    "Agmi.Rebind.already_bound_and_delegated_never_mutate",
+    "Agmi.Rebind.divergent_intent_halts",
+    "Agmi.Rebind.anchors_durable_before_commit",
+    "Agmi.Rebind.journal_commit_exactly_once",
+    "Agmi.Rebind.binding_precedes_writer_marker",
+    "Agmi.Rebind.ordinary_unpaused_writer_fenced_at_all_supported_states",
+    "Agmi.Rebind.protocol_step_preserves_supported_and_decreases_rank",
+    "Agmi.Rebind.verification_failure_is_uncertain",
+    "Agmi.Rebind.supported_ready_reaches_complete_in_five_steps",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
@@ -211,6 +228,13 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::origin_routing::kani_proofs::or_single_flight_probe",
         "decision::origin_routing::kani_proofs::or_stale_and_ordinary_invariance",
         "decision::origin_routing::kani_proofs::or_terminal_restriction",
+        # rebind (6)
+        "decision::rebind::kani_proofs::rb_five_step_bounded_termination",
+        "decision::rebind::kani_proofs::rb_lost_witness_and_approval_gates",
+        "decision::rebind::kani_proofs::rb_ordering_and_exactly_once_commit",
+        "decision::rebind::kani_proofs::rb_protocol_fencing_and_monotonic_progress",
+        "decision::rebind::kani_proofs::rb_relocation_and_delegation_boundaries",
+        "decision::rebind::kani_proofs::rb_witness_sequence_and_identity_safety",
     }
 )
 

@@ -1167,6 +1167,17 @@ pub struct ManagedMutationGuard {
 }
 
 impl ManagedMutationGuard {
+    pub(crate) fn has_pending_update(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.pending_nonce.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub fn inspect_preserves_restoration(&self) -> bool {
         #[cfg(unix)]
         {

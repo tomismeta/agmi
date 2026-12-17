@@ -53,6 +53,7 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         "recovery_inspect" => recover::render_recovery_inspect(&mut out, data, ui),
         "recovery_ack" => recover::render_recovery_ack(&mut out, data, ui),
         "recovery_triage" => recover::render_recovery_triage(&mut out, data, ui),
+        "recovery_rebind" => recover::render_recovery_rebind(&mut out, data, ui),
         "releases_list" => update::render_releases_list(&mut out, data, ui),
         "releases_prune" => update::render_releases_prune(&mut out, data, ui),
         "simulate_answer" => simulate::render_simulate_answer(&mut out, data, ui),

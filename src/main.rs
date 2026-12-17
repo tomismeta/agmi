@@ -645,6 +645,18 @@ enum RecoveryCommand {
         #[arg(long, requires = "refusal", value_name = "PREVIEW_TOKEN")]
         apply: Option<String>,
     },
+    /// Preview or apply stopped authority rebinding after host/VM replacement, lock loss, or journal relocation.
+    Rebind {
+        /// Explicit read-only preview (default when --apply is omitted); returns an approval token if eligible.
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Apply exactly the reviewed preview token while all controllers are stopped.
+        #[arg(long, value_name = "PREVIEW_TOKEN", conflicts_with = "dry_run")]
+        apply: Option<String>,
+        /// Explicitly acknowledge lost independent dispatch-witness risk (required when .binding is absent).
+        #[arg(long, requires = "apply")]
+        acknowledge_lost_witness: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1353,6 +1365,7 @@ fn discovery() -> Value {
         json!({"name":"recover-model","network_writes":false,"local_writes":true,"purpose":"abandon local model preparation; requires stopped writer; retry policy and recorded execution exposure remain binding"}),
         json!({"name":"recover inspect","network_reads":false,"network_writes":false,"local_writes":false,"purpose":"private captured operation and evidence; may contain payload/model text"}),
         json!({"name":"recover adopt","network_reads":false,"network_writes":false,"local_writes":true,"purpose":"stopped-writer anchoring of compatible intact state; legacy schema conversion uses config migrate"}),
+        json!({"name":"recover rebind","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --apply","confirmation_flag":"--apply","purpose":"stopped authority rebinding after host/VM replacement, lock loss, or journal relocation; bare command and --dry-run are strictly read-only previews; --apply TOKEN executes crash-recoverable publication keeping account paused; absent .binding requires --acknowledge-lost-witness"}),
         json!({"name":"recover resolve","network_reads":true,"network_writes":false,"local_writes":true,"purpose":"verify already-bound terminal evidence; --operation ID --refusal --dry-run is local-only and nonmutating; --refusal --apply TOKEN retires the reviewed refusal while stopped without network calls or replay"}),
         json!({"name":"recover authorize","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"stopped-writer one-dispatch manual participation grant; --epoch N --kind answer|judge|mine"}),
         json!({"name":"recover grants","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"paginated grant history; --limit N --before ID"}),
@@ -1493,7 +1506,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 refusal: true,
                 apply: Some(_),
                 ..
-            },
+            } | RecoveryCommand::Rebind { apply: Some(_), .. },
         }
     ) {
         lifecycle::guard_managed_recovery_mutation(&path)?
@@ -1890,6 +1903,24 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 )?,
             ));
         }
+        Command::Recover {
+            command:
+                RecoveryCommand::Rebind {
+                    dry_run: _,
+                    apply,
+                    acknowledge_lost_witness,
+                },
+        } => {
+            return Ok((
+                "recovery_rebind",
+                agmi::store::recover_rebind_with_guard(
+                    &path,
+                    apply.as_deref(),
+                    *acknowledge_lost_witness,
+                    managed_control.as_mut(),
+                )?,
+            ));
+        }
         Command::Guidance {
             command: GuidanceCommand::Show { kind, layer },
         } => {
@@ -2183,6 +2214,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     json!({"schema":2,"uncertainty_preserved":true}),
                 ))
             }
+            RecoveryCommand::Rebind { .. } => unreachable!("handled before metadata load"),
             RecoveryCommand::Authorize { epoch, kind } => Ok((
                 "recovery_authorize",
                 runtime::recovery_authorize(

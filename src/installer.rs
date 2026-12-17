@@ -207,6 +207,29 @@ pub(crate) fn guard_managed_run(config_path: &Path) -> Result<()> {
     native::guard_managed_run(config_path)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedStopEvidence {
+    pub(crate) managed_installation: bool,
+    pub(crate) controller_stopped: bool,
+    pub(crate) pending_update: bool,
+}
+
+pub(crate) fn verify_managed_stopped(config_path: &Path) -> ManagedStopEvidence {
+    #[cfg(unix)]
+    {
+        native::verify_managed_stopped(config_path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config_path;
+        ManagedStopEvidence {
+            managed_installation: false,
+            controller_stopped: true,
+            pending_update: false,
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn guard_managed_recovery(
     config_path: &Path,

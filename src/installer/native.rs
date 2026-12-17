@@ -272,7 +272,7 @@ pub(super) use repair::with_advisory_owner;
 use repair::*;
 pub(super) use repair::{
     guard_managed_recovery, guard_managed_run, installed_identity, managed_root,
-    pending_update_state, pending_update_target, with_repair_runtime,
+    pending_update_state, pending_update_target, verify_managed_stopped, with_repair_runtime,
 };
 use staging::*;
 use upgrade_inputs::*;

@@ -3086,3 +3086,180 @@ fn w5b_pause_drain_and_lane_webhook_test_cli_end_to_end() {
     assert_eq!(dv["data"]["drained"], true);
     assert_eq!(dv["data"]["active_answerloops"], 0);
 }
+
+#[test]
+fn w5c_recover_rebind_cli_human_json_and_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Discovery advertises `recover rebind` with `--apply` confirmation & authorization_required.
+    let cmds = binary().args(["--json", "commands"]).output().unwrap();
+    assert!(cmds.status.success(), "{cmds:?}");
+    let cmds_v: serde_json::Value = serde_json::from_slice(&cmds.stdout).unwrap();
+    let rebind_cmd = cmds_v["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "recover rebind")
+        .expect("recover rebind must appear in commands discovery");
+    assert_eq!(rebind_cmd["confirmation_flag"], "--apply");
+    assert_eq!(rebind_cmd["authorization_required"], true);
+
+    // 2. Clap rejects `--dry-run --apply` and `--acknowledge-lost-witness` without `--apply`.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let state_dir = dir.path().join("state");
+    let cred_path = dir.path().join("api.key");
+    fs::write(&cred_path, "pk_test_1234567890abcdef1234567890abcdef\n").unwrap();
+    fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut cfg = agmi::config::Config::default();
+    cfg.state_dir = state_dir.clone();
+    cfg.network.chain = format!(
+        "w5c-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    cfg.network.address = format!("poa1{}", "1".repeat(32));
+    cfg.network.credential_file = cred_path;
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let bad_conflict = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "recover",
+            "rebind",
+            "--dry-run",
+            "--apply",
+            "deadbeef",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_conflict.status.success());
+
+    let bad_ack = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "recover",
+            "rebind",
+            "--acknowledge-lost-witness",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_ack.status.success());
+
+    // 3. Initialize paused journal via `pause`, then wipe `~/.agmi-account-locks` for this test chain.
+    let init_pause = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "pause"])
+        .output()
+        .unwrap();
+    assert!(init_pause.status.success(), "{init_pause:?}");
+
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    let lock_dir = home.join(".agmi-account-locks");
+    let key = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!("{}\n{}", cfg.network.chain, cfg.network.address).as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let cleanup_locks = || {
+        if let Ok(entries) = fs::read_dir(&lock_dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&key) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    };
+    cleanup_locks();
+
+    // 4. Bare preview in human mode surfaces LOST WITNESS warning & apply command.
+    let prev_human = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "recover", "rebind"])
+        .output()
+        .unwrap();
+    assert!(prev_human.status.success(), "{prev_human:?}");
+    let prev_human_s = String::from_utf8_lossy(&prev_human.stdout);
+    assert!(prev_human_s.contains("LOST WITNESS"), "{prev_human_s}");
+    assert!(
+        prev_human_s.contains("--acknowledge-lost-witness"),
+        "{prev_human_s}"
+    );
+
+    // 5. JSON preview returns preview_token and creates zero account lock files.
+    let prev_json = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(prev_json.status.success(), "{prev_json:?}");
+    let pv: serde_json::Value = serde_json::from_slice(&prev_json.stdout).unwrap();
+    assert_eq!(pv["data"]["classification"], "lost_witness");
+    assert_eq!(pv["data"]["requires_acknowledge_lost_witness"], true);
+    assert_eq!(pv["data"]["read_only_preview"], true);
+    let token = pv["data"]["preview_token"].as_str().unwrap().to_owned();
+    assert!(!lock_dir.join(format!("{key}.binding")).exists());
+    assert!(!lock_dir.join(format!("{key}.writer")).exists());
+
+    // 6. Apply without `--acknowledge-lost-witness` fails with dedicated error code.
+    let unacked = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+            "--apply",
+            &token,
+        ])
+        .output()
+        .unwrap();
+    assert!(!unacked.status.success());
+    let uv: serde_json::Value = serde_json::from_slice(&unacked.stderr).unwrap();
+    assert_eq!(uv["error"]["code"], "rebind_lost_witness_ack_required");
+
+    // 7. Apply with `--acknowledge-lost-witness` succeeds, keeps paused, and restores ordinary status.
+    let applied = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+            "--apply",
+            &token,
+            "--acknowledge-lost-witness",
+        ])
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{applied:?}");
+    let av: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(av["data"]["rebound"], true);
+    assert_eq!(av["data"]["paused"], true);
+    assert_eq!(av["data"]["lost_witness_acknowledged"], true);
+
+    let st = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "status"])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    let stv: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(stv["data"]["initialized"], true);
+    assert_eq!(stv["data"]["paused"], true);
+
+    cleanup_locks();
+}

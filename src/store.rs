@@ -15,6 +15,7 @@ use std::sync::Mutex;
 mod accounting;
 mod authority;
 mod events;
+mod rebind;
 mod recovery;
 pub(crate) use authority::{
     AccountAdmissionGuard, AccountLock, account_home, admin_identity_initialized, validate_page,
@@ -33,6 +34,7 @@ use authority::{
     with_test_device_shift,
 };
 pub(crate) use events::{EventCursorError, JournalEvent};
+pub use rebind::{RebindError, recover_rebind_with_guard};
 pub use recovery::{
     BulkAckBucket, BulkAckPlan, OperationsFilter, TriageFilter, parse_human_duration_seconds,
     parse_since_timestamp, parse_since_timestamp_now, recovery_refusal,

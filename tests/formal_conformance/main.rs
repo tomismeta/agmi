@@ -6,6 +6,7 @@ mod fairness;
 mod lifecycle;
 mod origin_routing;
 mod outcome;
+mod rebind;
 mod reconciliation;
 mod update_policy;
 
@@ -109,6 +110,7 @@ struct BranchCoverage {
     reconciliation: reconciliation::Coverage,
     update_policy: update_policy::Coverage,
     origin_routing: origin_routing::Coverage,
+    rebind: rebind::Coverage,
 }
 
 impl BranchCoverage {
@@ -120,6 +122,7 @@ impl BranchCoverage {
         self.reconciliation.assert_complete();
         self.update_policy.assert_complete();
         self.origin_routing.assert_complete();
+        self.rebind.assert_complete();
     }
 
     fn total(&self) -> usize {
@@ -130,6 +133,7 @@ impl BranchCoverage {
             + self.reconciliation.total()
             + self.update_policy.total()
             + self.origin_routing.total()
+            + self.rebind.total()
     }
 }
 
@@ -146,6 +150,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     reconciliation::push_vectors(&mut sink, &mut cov.reconciliation);
     update_policy::push_vectors(&mut sink, &mut cov.update_policy);
     origin_routing::push_vectors(&mut sink, &mut rng, &mut cov.origin_routing);
+    rebind::push_vectors(&mut sink, &mut rng, &mut cov.rebind);
 
     cov.assert_complete();
     (sink.into_vec(), cov)

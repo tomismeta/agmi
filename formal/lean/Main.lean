@@ -1000,6 +1000,167 @@ private def encodeORBegin (r : Agmi.OriginRouting.BeginRoute) : Json :=
     Json.bool r.claimedProbe
   ]
 
+private def parseRBBinding (j : Json) : Except String Agmi.Rebind.BindingState := do
+  match ← parseUnitOrdinal j 6 with
+  | 0 => pure .absent
+  | 1 => pure .absentWithEstablishedMarker
+  | 2 => pure .presentValid
+  | 3 => pure .presentLegacyUnanchored
+  | 4 => pure .presentMismatchedIdentityOrDb
+  | 5 => pure .malformedOrContradictory
+  | _ => throw "invalid RB.BindingState ordinal"
+
+private def parseRBAnchor (j : Json) : Except String Agmi.Rebind.AnchorState := do
+  match ← parseUnitOrdinal j 5 with
+  | 0 => pure .allExact
+  | 1 => pure .uniformDeviceShift
+  | 2 => pure .inodesChangedOrMissing
+  | 3 => pure .laneGatesOnlyChangedOrMissing
+  | 4 => pure .invalidOrUnsafe
+  | _ => throw "invalid RB.AnchorState ordinal"
+
+private def parseRBLocation (j : Json) : Except String Agmi.Rebind.LocationRelation := do
+  match ← parseUnitOrdinal j 3 with
+  | 0 => pure .same
+  | 1 => pure .movedOldAbsent
+  | 2 => pure .movedOldPresentOrUncertain
+  | _ => throw "invalid RB.LocationRelation ordinal"
+
+private def parseRBIntent (j : Json) : Except String Agmi.Rebind.IntentState := do
+  match ← parseUnitOrdinal j 6 with
+  | 0 => pure .none
+  | 1 => pure .matchingPreCommit
+  | 2 => pure .matchingCommitted
+  | 3 => pure .matchingPublishedUnmarked
+  | 4 => pure .matchingFullyPublished
+  | 5 => pure .divergentOrCorrupt
+  | _ => throw "invalid RB.IntentState ordinal"
+
+private def parseRBObs (j : Json) : Except String Agmi.Rebind.RebindObservation := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 12 then
+      throw "RB.RebindObservation expects 12 elements"
+    let journalValid ← parseBool elems[0]!
+    let controllerStopped ← parseBool elems[1]!
+    let pendingManagedUpdate ← parseBool elems[2]!
+    let journalDispatchSeq := (← parseU64 elems[3]!).val
+    let bindingDispatchSeq := (← parseU64 elems[4]!).val
+    let binding ← parseRBBinding elems[5]!
+    let anchors ← parseRBAnchor elems[6]!
+    let location ← parseRBLocation elems[7]!
+    let intent ← parseRBIntent elems[8]!
+    let intentIsLostWitness ← parseBool elems[9]!
+    let incrementsSafe ← parseBool elems[10]!
+    let bindingSizeSafe ← parseBool elems[11]!
+    pure {
+      journalValid, controllerStopped, pendingManagedUpdate,
+      journalDispatchSeq, bindingDispatchSeq, binding, anchors,
+      location, intent, intentIsLostWitness, incrementsSafe, bindingSizeSafe
+    }
+  | _ => throw "expected array for RB.RebindObservation"
+
+private def encodeRBRefuse (r : Agmi.Rebind.RefuseReason) : Json :=
+  let ord : Nat := match r with
+    | .journalInvalidOrUnsupported => 0
+    | .controllerActiveOrPendingUpdate => 1
+    | .witnessAheadOfJournal => 2
+    | .identityOrDatabaseMismatch => 3
+    | .oldLocationNotAbsent => 4
+    | .unsafeOrCorruptAuthority => 5
+    | .intentDiverged => 6
+    | .approvalMismatch => 7
+    | .lostWitnessUnacknowledged => 8
+    | .integerOverflow => 9
+    | .bindingSizeExceeded => 10
+  Json.arr #[Json.num ord]
+
+private def encodeRBClassification (c : Agmi.Rebind.Classification) : Json :=
+  match c with
+  | .alreadyBound => Json.arr #[Json.num 0]
+  | .useExistingAdopt => Json.arr #[Json.num 1]
+  | .useExistingDeviceRefresh => Json.arr #[Json.num 2]
+  | .relocation => Json.arr #[Json.num 3]
+  | .inodeRepair => Json.arr #[Json.num 4]
+  | .combinedRelocationAndRepair => Json.arr #[Json.num 5]
+  | .laneRepair => Json.arr #[Json.num 6]
+  | .lostWitness => Json.arr #[Json.num 7]
+  | .interruptedRebind => Json.arr #[Json.num 8]
+  | .refuse r => Json.arr #[Json.num 9, encodeRBRefuse r]
+
+private def encodeRBStep (s : Agmi.Rebind.RebindStep) : Json :=
+  match s with
+  | .refuse r => Json.arr #[Json.num 0, encodeRBRefuse r]
+  | .noOpAlreadyBound => Json.arr #[Json.num 1]
+  | .delegatedToAdopt => Json.arr #[Json.num 2]
+  | .delegatedToDeviceRefresh => Json.arr #[Json.num 3]
+  | .syncAnchorsAndStageIntent => Json.arr #[Json.num 4]
+  | .commitJournal => Json.arr #[Json.num 5]
+  | .publishBinding => Json.arr #[Json.num 6]
+  | .markWriter => Json.arr #[Json.num 7]
+  | .verifyAndClearIntent => Json.arr #[Json.num 8]
+  | .complete => Json.arr #[Json.num 9]
+  | .outcomeUncertain => Json.arr #[Json.num 10]
+
+private def parseRBPhase (j : Json) : Except String Agmi.Rebind.ProtocolPhase := do
+  match ← parseUnitOrdinal j 6 with
+  | 0 => pure .readyToStage
+  | 1 => pure .intentPreCommit
+  | 2 => pure .journalCommitted
+  | 3 => pure .bindingPublished
+  | 4 => pure .writerMarked
+  | 5 => pure .complete
+  | _ => throw "invalid RB.ProtocolPhase ordinal"
+
+private def encodeRBPhase (p : Agmi.Rebind.ProtocolPhase) : Json :=
+  let ord : Nat := match p with
+    | .readyToStage => 0
+    | .intentPreCommit => 1
+    | .journalCommitted => 2
+    | .bindingPublished => 3
+    | .writerMarked => 4
+    | .complete => 5
+  Json.arr #[Json.num ord]
+
+private def parseRBProtocolState (j : Json) : Except String Agmi.Rebind.ProtocolState := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 9 then
+      throw "RB.ProtocolState expects 9 elements"
+    let phase ← parseRBPhase elems[0]!
+    let journalPaused ← parseBool elems[1]!
+    let journalCommitted ← parseBool elems[2]!
+    let anchorsDurable ← parseBool elems[3]!
+    let intentDurable ← parseBool elems[4]!
+    let bindingPublished ← parseBool elems[5]!
+    let writerMarked ← parseBool elems[6]!
+    let verified ← parseBool elems[7]!
+    let lostWitness ← parseBool elems[8]!
+    pure {
+      phase, journalPaused, journalCommitted, anchorsDurable,
+      intentDurable, bindingPublished, writerMarked, verified, lostWitness
+    }
+  | _ => throw "expected array for RB.ProtocolState"
+
+private def encodeRBProtocolState (s : Agmi.Rebind.ProtocolState) : Json :=
+  Json.arr #[
+    encodeRBPhase s.phase,
+    Json.bool s.journalPaused,
+    Json.bool s.journalCommitted,
+    Json.bool s.anchorsDurable,
+    Json.bool s.intentDurable,
+    Json.bool s.bindingPublished,
+    Json.bool s.writerMarked,
+    Json.bool s.verified,
+    Json.bool s.lostWitness
+  ]
+
+private def encodeRBProtocolOutcome (o : Agmi.Rebind.ProtocolOutcome) : Json :=
+  match o with
+  | .advanced s => Json.arr #[Json.num 0, encodeRBProtocolState s]
+  | .refused r => Json.arr #[Json.num 1, encodeRBRefuse r]
+  | .outcomeUncertain => Json.arr #[Json.num 2]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -1245,6 +1406,39 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
     let s ← parseORSticky args[0]!
     let startGen := (← parseU64 args[1]!).val
     pure (encodeORSticky (Agmi.OriginRouting.releaseCancelledProbe s startGen))
+  | "RB.classify" =>
+    if args.size != 1 then
+      throw "RB.classify expects 1 argument"
+    let obs ← parseRBObs args[0]!
+    pure (encodeRBClassification (Agmi.Rebind.classify obs))
+  | "RB.decide" =>
+    if args.size != 7 then
+      throw "RB.decide expects 7 arguments"
+    let obs ← parseRBObs args[0]!
+    let approval ← parseBool args[1]!
+    let acked ← parseBool args[2]!
+    let anchorsSynced ← parseBool args[3]!
+    let bindingMatches ← parseBool args[4]!
+    let writerMarked ← parseBool args[5]!
+    let verifyOk ← parseOption parseBool args[6]!
+    pure (encodeRBStep (Agmi.Rebind.decideStep obs approval acked anchorsSynced bindingMatches writerMarked verifyOk))
+  | "RB.step" =>
+    if args.size != 4 then
+      throw "RB.step expects 4 arguments"
+    let s ← parseRBProtocolState args[0]!
+    let approval ← parseBool args[1]!
+    let acked ← parseBool args[2]!
+    let verifyOk ← parseBool args[3]!
+    pure (encodeRBProtocolOutcome (Agmi.Rebind.protocolStep s approval acked verifyOk))
+  | "RB.meta" =>
+    if args.size != 1 then
+      throw "RB.meta expects 1 argument"
+    let s ← parseRBProtocolState args[0]!
+    pure (Json.arr #[
+      Json.bool (Agmi.Rebind.supportedState s),
+      Json.bool (Agmi.Rebind.ordinaryUnpausedWriterCanDispatch s),
+      Json.str (toString (Agmi.Rebind.progressRank s.phase))
+    ])
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

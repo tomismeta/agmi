@@ -706,6 +706,84 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     }
 }
 
+pub(super) fn render_recovery_rebind(out: &mut String, data: &Value, ui: &Ui) {
+    let applied = data["applied"] == true;
+    let cls = data["classification"].as_str().unwrap_or("unknown");
+    let header = if applied {
+        format!(
+            "{} {}",
+            ui.bold("Authority rebind applied:"),
+            ui.status_badge(data["scenario"].as_str().unwrap_or(cls))
+        )
+    } else {
+        format!(
+            "{} {} {}",
+            ui.bold("Authority rebind preview:"),
+            ui.status_badge(cls),
+            ui.dim("(read-only — no locks or journal changed)")
+        )
+    };
+    let _ = writeln!(out, "{header}");
+    if let Some(reason) = data["refuse_reason"].as_str() {
+        let detail = data["reason_detail"]
+            .as_str()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  Refused:   {reason}{detail}");
+    }
+    if data["journal"]["valid"] == true {
+        let db_id = data["journal"]["database_id"].as_str().unwrap_or("?");
+        let seq = data["journal"]["dispatch_sequence"].as_i64().unwrap_or(-1);
+        let generation = data["generation"]
+            .as_i64()
+            .or_else(|| data["journal"]["generation"].as_i64())
+            .unwrap_or(-1);
+        let paused = data["paused"]
+            .as_bool()
+            .or_else(|| data["journal"]["paused"].as_bool())
+            .unwrap_or(false);
+        let db_short: String = db_id.chars().take(12).collect();
+        let _ = writeln!(
+            out,
+            "  Journal:   db={db_short} · dispatch_seq={seq} · generation={generation} · paused={paused}",
+        );
+        let ws = &data["journal"]["work_summary"];
+        if ws.is_object() {
+            let _ = writeln!(
+                out,
+                "  Work:      dispatching={} · unresolved_effects={} · unresolved_model={} · loop_active={} (preserved untouched)",
+                ws["raw_dispatching"].as_i64().unwrap_or(0),
+                ws["unresolved_effects"].as_i64().unwrap_or(0),
+                ws["unresolved_model_attempts"].as_i64().unwrap_or(0),
+                ws["loop_active"].as_i64().unwrap_or(0),
+            );
+        }
+    } else if let Some(jreason) = data["journal"]["reason"].as_str() {
+        let _ = writeln!(out, "  Journal:   invalid ({jreason})");
+    }
+    if data["lost_witness"] == true {
+        let _ = writeln!(
+            out,
+            "  {} Independent dispatch witness (.binding) is absent. Confirm externally that all prior controllers are stopped and this journal+WAL is the latest copy.",
+            ui.warn("LOST WITNESS:")
+        );
+    }
+    if !applied && let Some(token) = data["preview_token"].as_str() {
+        let ack_flag = if data["requires_acknowledge_lost_witness"] == true {
+            " --acknowledge-lost-witness"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "  Apply:     agmi recover rebind --apply {token}{ack_flag}"
+        );
+    }
+    if let Some(hint) = data["next_hint"].as_str() {
+        let _ = writeln!(out, "  Next:      {}", ui.dim(hint));
+    }
+}
+
 fn format_history_entry(entry: &str) -> String {
     if let Some((status_str, cat)) = entry.split_once(':')
         && cat == "invalid_json"

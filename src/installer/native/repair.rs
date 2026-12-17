@@ -237,6 +237,41 @@ pub(super) fn require_runtime_replay_fence(executable: &File) -> Result<()> {
     Ok(())
 }
 
+pub(in super::super) fn verify_managed_stopped(
+    config_path: &Path,
+) -> crate::installer::ManagedStopEvidence {
+    let root = match managed_root(config_path) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            return crate::installer::ManagedStopEvidence {
+                managed_installation: false,
+                controller_stopped: true,
+                pending_update: false,
+            };
+        }
+        Err(_) => {
+            return crate::installer::ManagedStopEvidence {
+                managed_installation: true,
+                controller_stopped: false,
+                pending_update: true,
+            };
+        }
+    };
+    let pending_update = update_state::read(&root).map_or(true, |opt| opt.is_some());
+    #[cfg(target_os = "linux")]
+    let controller_stopped = crate::store::account_home()
+        .and_then(Installation::new)
+        .and_then(|inst| inst.verify_upgrade_stopped())
+        .is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let controller_stopped = false;
+    crate::installer::ManagedStopEvidence {
+        managed_installation: true,
+        controller_stopped,
+        pending_update,
+    }
+}
+
 pub(in super::super) fn guard_managed_recovery(
     config_path: &Path,
     root: &Path,
