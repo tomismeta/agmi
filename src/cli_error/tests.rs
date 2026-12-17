@@ -590,6 +590,13 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         "control token must never leak in human output"
     );
     assert!(rendered_status.contains("agmi lane show judge"));
+    // W5A-03: status_brief must never fall through to unsanitized root next_actions.
+    let rendered_brief = render_human("status_brief", &status_data, &ui);
+    assert!(
+        !rendered_brief.contains("SECRET_TOKEN_XYZ")
+            && !rendered_brief.contains("--expected-control"),
+        "status_brief must never leak control tokens: {rendered_brief}"
+    );
 
     // 2. health: 3-axis verdict (Local / Upstream / Retained risk) + Neon C9 + C12/C3 tags
     let health_data = json!({
@@ -3587,7 +3594,7 @@ fn w5a_status_brief_and_passive_runtime_revision_rendering() {
 }
 
 #[test]
-fn w5a_health_summary_unmanaged_controller_and_initial_warmup_wording() {
+fn w5a_health_summary_unmanaged_controller_and_no_false_warmup_masking() {
     let ui = super::ui::Ui::fixed(1_700_000_100);
     let summary = json!({
         "healthy": false,
@@ -3597,8 +3604,7 @@ fn w5a_health_summary_unmanaged_controller_and_initial_warmup_wording() {
         "controller": {
             "state": "unknown",
             "component_state": "ok",
-            "owner": "unmanaged",
-            "process_state": "unmanaged",
+            "process_reason": "unmanaged_installation",
             "runtime_revision": "11223344556677889900",
             "heartbeat_age_seconds": 3,
             "state_free_mib": 5000,
@@ -3606,41 +3612,25 @@ fn w5a_health_summary_unmanaged_controller_and_initial_warmup_wording() {
         },
         "participation": {
             "status": "blocked",
-            "paused": false,
             "hosted_identity": "verified",
             "lanes": {
-                "answer": {"state": "unknown", "progress": "waiting", "intervention": "automatic_recovery", "next_at": 1_700_000_125_i64},
+                "answer": {"state": "ok", "progress": "complete", "intervention": "automatic_recovery", "next_at": 1_700_000_125_i64},
                 "judge": {"state": "unknown", "progress": "undetermined"},
-                "mine": {"state": "unknown", "progress": "waiting", "intervention": "automatic_recovery", "next_at": 1_700_000_119_i64}
+                "mine": {"state": "ok", "progress": "complete"}
             }
         },
         "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
-        "issues": ["challenge_observation_stale", "work_evidence_unavailable"],
+        "issues": ["work_evidence_unavailable"],
         "warnings": [],
         "next_actions": []
     });
     let rendered = render_human("health_summary", &summary, &ui);
     assert!(
-        rendered.contains("Health summary: warming up"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("Initial reads in progress"), "{rendered}");
-    assert!(
         rendered.contains("unmanaged installation · process unverified · heartbeat 3s ago"),
         "{rendered}"
     );
     assert!(rendered.contains("· rev 112233445566"), "{rendered}");
-
-    // Any paused or blocked lane must NOT be masked as warmup.
-    let mut blocked = summary.clone();
-    blocked["participation"]["lanes"]["answer"]["state"] = json!("blocked");
-    let rendered_blocked = render_human("health_summary", &blocked, &ui);
-    assert!(
-        rendered_blocked.contains("attention required"),
-        "{rendered_blocked}"
-    );
-    assert!(
-        !rendered_blocked.contains("warming up"),
-        "{rendered_blocked}"
-    );
+    assert!(rendered.contains("attention required"), "{rendered}");
+    assert!(!rendered.contains("warming up"), "{rendered}");
+    assert!(!rendered.contains("no operator action"), "{rendered}");
 }

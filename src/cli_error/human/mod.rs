@@ -87,7 +87,7 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
     }
     if !matches!(
         kind,
-        "health" | "health_summary" | "doctor" | "doctor_verbose" | "status"
+        "health" | "health_summary" | "doctor" | "doctor_verbose" | "status" | "status_brief"
     ) {
         render_actions(&mut out, &data["next_actions"], ui);
     }

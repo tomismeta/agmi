@@ -261,10 +261,10 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
                 ),
             ],
             LaneControlError::NotInitialized => vec![
-                action(config, &["init", "--help"], false),
+                action(config, &["status"], false),
                 action(config, &["run", "--help"], false),
                 instr(
-                    "Initialize the account configuration and journal before managing lane control.",
+                    "Journal not initialized; do not re-run agmi init for an existing configuration. Confirm paused intent in status, then initialize the journal with agmi run --once.",
                     false,
                 ),
             ],

@@ -1774,7 +1774,14 @@ fn lane_control_refuses_missing_journal_without_initializing_it() {
             .unwrap();
         assert!(!output.status.success());
         let failure: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert_ne!(failure["error"]["code"], "operation_failed");
+        assert_eq!(failure["error"]["code"], "lane_control_not_initialized");
+        // W5A-18: do not tell an existing configuration to re-run `agmi init`.
+        let actions_text = failure["error"]["next_actions"].to_string();
+        assert!(
+            !actions_text.contains("\"init\""),
+            "must not suggest agmi init on existing config: {actions_text}"
+        );
+        assert!(actions_text.contains("\"status\""), "{actions_text}");
         assert!(!config.state_dir.exists());
     }
 }

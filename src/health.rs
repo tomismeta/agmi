@@ -373,6 +373,9 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
         "historical_uncertainty",
         "operator_action_required",
         "severity",
+        "heartbeat_age_seconds",
+        "observation_age_seconds",
+        "current_epoch",
     ] {
         status[field] = report[field].take();
     }
@@ -1184,6 +1187,10 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     result["affected_capabilities"] = status["affected_capabilities"].clone();
     result["progress_age_seconds"] = json!(age(&status["last_progress_at"], at));
     result["effective_capabilities"] = effective["policy"]["capabilities"].clone();
+    result["effective_runtime"] = json!({
+        "revision": effective["revision"].as_str(),
+        "reload_blocked": effective["reload_blocked"].as_bool(),
+    });
     // Store owns control freshness, closure and uncertainty; never infer them
     // from desired files or a successful resume.
     result["lane_controls"] = status["lane_controls"].clone();
@@ -1742,8 +1749,7 @@ pub fn summary_report(report: &Value) -> Value {
         "controller": {
             "state": controller_state,
             "component_state": report["components"]["controller"]["state"],
-            "owner": report["intervention"]["controller"]["owner"],
-            "process_state": report["process_observation"]["state"],
+            "process_reason": report["process_observation"]["reason"],
             "runtime_revision": report["effective_runtime"]["revision"],
             "heartbeat_age_seconds": report["heartbeat_age_seconds"],
             "state_free_mib": report["state_free_mib"],

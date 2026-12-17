@@ -3565,3 +3565,105 @@ fn compact_diagnostics_hard_floor_guarantees_15kib_fit_and_preserves_minimal_mod
         "manual_grant_required"
     );
 }
+
+#[test]
+fn w5a_producer_projects_runtime_revision_heartbeat_epoch_and_unmanaged_reason() {
+    use agmi::config::CountLimit;
+    let (_dir, mut config, db, at) = initialized_health_fixture();
+    diagnostic_lane(&mut config, &db, "answer", CountLimit::Unbounded, at);
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    fs::write(&cfg_path, toml::to_string(&config).unwrap()).unwrap();
+
+    // W5A-04 & W5A-06: real `agmi --json health --summary` carries `controller.runtime_revision`
+    // and real `controller.process_reason` (`unmanaged_installation` on Linux for custom --config).
+    let summary_out = Command::new(env!("CARGO_BIN_EXE_agmi"))
+        .env("AGMI_UPDATE_CHECKS", "0")
+        .env("HOME", cfg_dir.path())
+        .env("XDG_CACHE_HOME", cfg_dir.path().join("cache"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "health", "--summary", "--min-free-mib", "0"])
+        .output()
+        .unwrap();
+    let summary_json: Value = serde_json::from_slice(&summary_out.stdout).unwrap();
+    let rev = summary_json["data"]["controller"]["runtime_revision"]
+        .as_str()
+        .expect("health --summary must project controller.runtime_revision");
+    assert_eq!(rev, "fixture");
+    #[cfg(target_os = "linux")]
+    let expected_reason = "unmanaged_installation";
+    #[cfg(not(target_os = "linux"))]
+    let expected_reason = "unsupported_platform";
+    assert_eq!(
+        summary_json["data"]["controller"]["process_reason"].as_str(),
+        Some(expected_reason),
+        "real custom-config fixture process_reason: {summary_json}"
+    );
+    let summary_human = Command::new(env!("CARGO_BIN_EXE_agmi"))
+        .env("AGMI_UPDATE_CHECKS", "0")
+        .env("NO_COLOR", "1")
+        .env("HOME", cfg_dir.path())
+        .env("XDG_CACHE_HOME", cfg_dir.path().join("cache"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["health", "--summary", "--min-free-mib", "0"])
+        .output()
+        .unwrap();
+    let summary_text = String::from_utf8(summary_human.stdout).unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(
+        summary_text.contains("unmanaged installation · process unverified"),
+        "{summary_text}"
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        summary_text.contains("process unverified"),
+        "{summary_text}"
+    );
+    assert!(summary_text.contains("· rev fixture"), "{summary_text}");
+
+    // W5A-05: real `agmi --json status` carries `heartbeat_age_seconds` and `current_epoch`,
+    // and `agmi status --brief` renders both without leaking control tokens.
+    let status_out = Command::new(env!("CARGO_BIN_EXE_agmi"))
+        .env("AGMI_UPDATE_CHECKS", "0")
+        .env("HOME", cfg_dir.path())
+        .env("XDG_CACHE_HOME", cfg_dir.path().join("cache"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert!(
+        status_json["data"]["heartbeat_age_seconds"].is_u64(),
+        "status must carry heartbeat_age_seconds: {status_json}"
+    );
+    assert!(
+        status_json["data"]["current_epoch"]["epoch"].is_u64(),
+        "status must carry current_epoch.epoch: {status_json}"
+    );
+    let brief_out = Command::new(env!("CARGO_BIN_EXE_agmi"))
+        .env("AGMI_UPDATE_CHECKS", "0")
+        .env("NO_COLOR", "1")
+        .env("HOME", cfg_dir.path())
+        .env("XDG_CACHE_HOME", cfg_dir.path().join("cache"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["status", "--brief"])
+        .output()
+        .unwrap();
+    assert!(brief_out.status.success());
+    let brief_text = String::from_utf8(brief_out.stdout).unwrap();
+    assert!(brief_text.contains("Status: ["), "{brief_text}");
+    assert!(
+        !brief_text.contains("heartbeat unknown"),
+        "brief status should render observed heartbeat age: {brief_text}"
+    );
+    assert!(
+        brief_text.contains("epoch "),
+        "brief status should render observed epoch: {brief_text}"
+    );
+    assert!(brief_text.contains("rev fixture"), "{brief_text}");
+}

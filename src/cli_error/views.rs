@@ -709,8 +709,7 @@ pub(super) struct HistoricalUncertaintyView {
 pub(super) struct SummaryControllerView {
     pub(super) state: Option<String>,
     pub(super) component_state: Option<String>,
-    pub(super) owner: Option<String>,
-    pub(super) process_state: Option<String>,
+    pub(super) process_reason: Option<String>,
     pub(super) runtime_revision: Option<String>,
     pub(super) reload_blocked: Option<bool>,
     pub(super) heartbeat_age_seconds: Option<u64>,
@@ -732,7 +731,6 @@ pub(super) struct SummaryLaneView {
 #[serde(default)]
 pub(super) struct SummaryParticipationView {
     pub(super) status: Option<String>,
-    pub(super) paused: Option<bool>,
     pub(super) hosted_identity: Option<String>,
     pub(super) wait_kind: Option<String>,
     #[serde(deserialize_with = "de_map")]

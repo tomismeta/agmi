@@ -562,39 +562,6 @@ fn summary_wait_deadline(view: &HealthSummaryView, ui: &Ui) -> Option<i64> {
         })
 }
 
-fn is_initial_read_warmup(view: &HealthSummaryView, ui: &Ui) -> bool {
-    if view.healthy != Some(false)
-        || view.participation.paused == Some(true)
-        || view.controller.reload_blocked == Some(true)
-        || view.controller.component_state.as_deref() != Some("ok")
-        || view.controller.heartbeat_age_seconds.is_none()
-        || view.issues.is_empty()
-    {
-        return false;
-    }
-    if !view.issues.iter().all(|i| {
-        matches!(
-            i.as_str(),
-            "challenge_unobserved"
-                | "challenge_observation_stale"
-                | "work_evidence_unavailable"
-                | "hosted_identity_unobserved"
-        )
-    }) {
-        return false;
-    }
-    if view
-        .participation
-        .lanes
-        .values()
-        .any(|l| matches!(l.state.as_deref(), Some("blocked" | "error")))
-    {
-        return false;
-    }
-    summary_wait_deadline(view, ui)
-        .is_some_and(|ts| ts > ui.now_unix && ts.saturating_sub(ui.now_unix) <= 120)
-}
-
 pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String {
     if view.healthy == Some(true) {
         return if view.historical_reconciliation.status.as_deref() == Some("needs_triage") {
@@ -608,15 +575,6 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
     }
     if view.healthy.is_none() {
         return "Evidence unknown · inspect host".to_owned();
-    }
-    if is_initial_read_warmup(view, ui) {
-        return match summary_wait_deadline(view, ui) {
-            Some(ts) => format!(
-                "Initial reads in progress · next {} · no operator action",
-                ui.format_ts(ts)
-            ),
-            None => "Initial reads in progress · no operator action".to_owned(),
-        };
     }
     if is_automatic_policy_retry_wait(view) {
         return match summary_wait_deadline(view, ui) {
@@ -670,7 +628,6 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     let degraded = upstream_degraded_kind(&view);
     let verdict = match view.healthy {
         Some(true) => ui.ok("healthy"),
-        Some(false) if is_initial_read_warmup(&view, ui) => ui.warn("warming up"),
         Some(false)
             if is_automatic_policy_retry_wait(&view) || is_automatic_upstream_wait(&view) =>
         {
@@ -708,9 +665,7 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         && view.controller.component_state.as_deref() == Some("ok")
         && view.controller.heartbeat_age_seconds.is_some()
     {
-        if view.controller.process_state.as_deref() == Some("unmanaged")
-            || view.controller.owner.as_deref() == Some("unmanaged")
-        {
+        if view.controller.process_reason.as_deref() == Some("unmanaged_installation") {
             ui.warn("unmanaged installation · process unverified")
         } else {
             ui.warn("process unverified")
