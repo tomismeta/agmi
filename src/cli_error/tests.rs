@@ -3792,6 +3792,18 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
             && !oneshot_out.contains("Local/lane blocker"),
         "{oneshot_out}"
     );
+    // W5D-01 residual: `run_mode: "unknown"` must ALSO never advertise "automatic retry active"!
+    let mut unknown_mode_full = oneshot_full;
+    unknown_mode_full["intervention"]["controller"]["run_mode"] = json!("unknown");
+    let unknown_mode_summary = agmi::health::summary_report(&unknown_mode_full);
+    let unknown_mode_out = render_human("health_summary", &unknown_mode_summary, &ui);
+    assert!(
+        unknown_mode_out.contains("degraded (upstream restriction)")
+            && unknown_mode_out.contains("unmanaged process")
+            && !unknown_mode_out.contains("automatic retry active")
+            && !unknown_mode_out.contains("Local/lane blocker"),
+        "{unknown_mode_out}"
+    );
 
     // 7. W5D-03 + W5D-04: Unmanaged host with identity HTTP 503 (`controller.state="unknown"`,
     //    `components.controller.state="unknown"`, `component_reasons=["hosted_identity_unavailable"]`)

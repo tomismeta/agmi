@@ -438,7 +438,11 @@ fn ctrl_upstream_ok(view: &HealthSummaryView) -> bool {
     ctrl_component_ok_or_identity_only(view)
         && state != "stopped"
         && state != "unknown"
-        && view.controller.run_mode.as_deref() != Some("once")
+        && view
+            .controller
+            .run_mode
+            .as_deref()
+            .is_none_or(|m| m == "continuous")
         && view.controller.owner.as_deref() != Some("unknown")
         && view.controller.reload_blocked != Some(true)
 }
@@ -494,7 +498,11 @@ fn is_automatic_upstream_wait(view: &HealthSummaryView) -> bool {
 fn is_unmanaged_or_oneshot_heartbeat_ok(view: &HealthSummaryView) -> bool {
     let unmanaged_or_oneshot = view.controller.process_reason.as_deref()
         == Some("unmanaged_installation")
-        || view.controller.run_mode.as_deref() == Some("once")
+        || view
+            .controller
+            .run_mode
+            .as_deref()
+            .is_some_and(|m| m != "continuous")
         || (view.controller.owner.as_deref() == Some("unknown")
             && view.controller.state.as_deref() == Some("running"));
     unmanaged_or_oneshot
