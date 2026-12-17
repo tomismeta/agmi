@@ -1004,7 +1004,8 @@ impl Store {
                 if read_binding(config)?.is_some()
                     || fs::metadata(lock_path(config, "writer")?).is_ok_and(|m| m.len() != 0)
                 {
-                    bail!("bound journal is missing");
+                    return Err(anyhow::anyhow!("bound journal is missing")
+                        .context(LaneControlError::Continuity));
                 }
                 return Ok(None);
             }

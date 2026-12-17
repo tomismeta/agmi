@@ -709,6 +709,10 @@ pub(super) struct HistoricalUncertaintyView {
 pub(super) struct SummaryControllerView {
     pub(super) state: Option<String>,
     pub(super) component_state: Option<String>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) component_reasons: Vec<String>,
+    pub(super) owner: Option<String>,
+    pub(super) run_mode: Option<String>,
     pub(super) process_reason: Option<String>,
     pub(super) runtime_revision: Option<String>,
     pub(super) reload_blocked: Option<bool>,
@@ -721,6 +725,8 @@ pub(super) struct SummaryControllerView {
 pub(super) struct SummaryLaneView {
     pub(super) mode: Option<String>,
     pub(super) state: Option<String>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) reasons: Vec<String>,
     pub(super) progress: Option<String>,
     pub(super) intervention: Option<String>,
     pub(super) reason: Option<String>,

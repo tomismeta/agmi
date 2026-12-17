@@ -378,8 +378,16 @@ fn map_sqlite_busy_or_missing(error: rusqlite::Error) -> anyhow::Error {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     ) {
         anyhow::Error::new(LaneControlError::Busy)
-    } else {
+    } else if matches!(error, rusqlite::Error::QueryReturnedNoRows)
+        || matches!(
+            &error,
+            rusqlite::Error::SqliteFailure(_, Some(msg))
+                if msg.contains("no such table") || msg.contains("no such column")
+        )
+    {
         anyhow::Error::new(error).context(LaneControlError::MissingState)
+    } else {
+        anyhow::Error::new(error)
     }
 }
 
@@ -447,7 +455,16 @@ pub(super) fn classify_required_lane_state(db: &Connection) -> Result<LaneStateM
             LaneControlError::MissingState
         );
         let path = account_lock_path(chain, address, &format!("lane-{id}-{}", lane.as_str()))?;
-        let file = opened_file(&path, false, false).context(LaneControlError::MissingState)?;
+        let file = opened_file(&path, false, false).map_err(|err| {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                err.context(LaneControlError::MissingState)
+            } else {
+                err
+            }
+        })?;
         let (live_dev, live_node) = inode(&file.metadata()?)?;
         lane_checks.push((path, device, node, live_dev, live_node));
     }
@@ -973,7 +990,7 @@ impl Store {
                 [lane.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .context(LaneControlError::MissingState)?;
+            .map_err(map_sqlite_busy_or_missing)?;
         ensure!(
             matches!(paused, 0 | 1) && revision >= 0,
             LaneControlError::MissingState

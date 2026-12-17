@@ -648,7 +648,10 @@ pub(super) fn read_account_binding(path: &Path) -> Result<Option<Binding>> {
         && read_private_bytes(&path.with_extension("writer"), 64)?
             .is_some_and(|marker| marker == WRITER_MARKER)
     {
-        bail!("independent account binding is missing; authoritative recovery required");
+        return Err(anyhow::anyhow!(
+            "independent account binding is missing; authoritative recovery required"
+        )
+        .context(LaneControlError::Continuity));
     }
     Ok(binding)
 }

@@ -3426,5 +3426,87 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
         "{scv}"
     );
 
+    // 11. W5D-06: Established `.writer` marker with `.binding` removed -> `lane_control_continuity`!
+    fs::remove_file(&binding_path).unwrap();
+    let health_no_binding = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "health"])
+        .output()
+        .unwrap();
+    assert!(!health_no_binding.status.success());
+    let hnbv: serde_json::Value = serde_json::from_slice(&health_no_binding.stdout).unwrap();
+    assert_eq!(
+        hnbv["data"]["issues"],
+        serde_json::json!(["lane_control_continuity"])
+    );
+
+    // 12. W5D-06: Missing bound journal at `state_dir` while established `.writer` exists -> `lane_control_continuity`!
+    let state_db = dir.path().join("state").join("state.sqlite3");
+    let moved_db = dir.path().join("state").join("state.sqlite3.moved");
+    fs::rename(&state_db, &moved_db).unwrap();
+    let health_missing_db = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "health"])
+        .output()
+        .unwrap();
+    assert!(!health_missing_db.status.success());
+    let hmdb: serde_json::Value = serde_json::from_slice(&health_missing_db.stdout).unwrap();
+    assert_eq!(
+        hmdb["data"]["issues"],
+        serde_json::json!(["lane_control_continuity"])
+    );
+    fs::rename(&moved_db, &state_db).unwrap();
+
+    // 13. W5D-05: Unrelated lane-gate filesystem permission error (non-NotFound) stays `local_evidence_unavailable`!
+    cleanup_locks();
+    let prev3 = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+        ])
+        .output()
+        .unwrap();
+    let tok3 = serde_json::from_slice::<serde_json::Value>(&prev3.stdout).unwrap()["data"]
+        ["preview_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reapplied = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+            "--apply",
+            &tok3,
+            "--acknowledge-lost-witness",
+        ])
+        .output()
+        .unwrap();
+    assert!(reapplied.status.success(), "{reapplied:?}");
+    // Corrupt one lane gate mode (0644 instead of 0600 -> private-file validation error, NOT NotFound).
+    let mut lane_gate_path = None;
+    for e in fs::read_dir(&lock_dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&key) && name.contains(".lane-") {
+            lane_gate_path = Some(e.path());
+            break;
+        }
+    }
+    let lane_gate_path = lane_gate_path.expect("lane gate file missing");
+    fs::set_permissions(&lane_gate_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let health_perm = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "health"])
+        .output()
+        .unwrap();
+    assert!(!health_perm.status.success());
+    let hpv: serde_json::Value = serde_json::from_slice(&health_perm.stdout).unwrap();
+    assert_eq!(
+        hpv["data"]["issues"],
+        serde_json::json!(["local_evidence_unavailable"])
+    );
+
     cleanup_locks();
 }

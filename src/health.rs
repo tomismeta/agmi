@@ -1743,6 +1743,7 @@ pub fn summary_report(report: &Value) -> Value {
             json!({
                 "mode": report["components"][lane]["mode"],
                 "state": report["components"][lane]["state"],
+                "reasons": report["components"][lane]["reasons"],
                 "progress": report["work"][lane]["progress"],
                 "intervention": report["work"][lane]["intervention"]["status"],
                 "reason": report["work"][lane]["intervention"]["reason"],
@@ -1759,6 +1760,9 @@ pub fn summary_report(report: &Value) -> Value {
         "controller": {
             "state": controller_state,
             "component_state": report["components"]["controller"]["state"],
+            "component_reasons": report["components"]["controller"]["reasons"],
+            "owner": report["intervention"]["controller"]["owner"],
+            "run_mode": report["intervention"]["controller"]["run_mode"],
             "process_reason": report["process_observation"]["reason"],
             "runtime_revision": report["effective_runtime"]["revision"],
             "heartbeat_age_seconds": report["heartbeat_age_seconds"],

@@ -406,18 +406,40 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
     render_diagnostic_tail(out, &view.diag, ui, None, true);
 }
 
-fn ctrl_upstream_ok(view: &HealthSummaryView) -> bool {
+fn ctrl_component_ok_or_identity_only(view: &HealthSummaryView) -> bool {
     let comp = view
         .controller
         .component_state
         .as_deref()
         .unwrap_or("unknown");
+    if comp == "ok" {
+        return true;
+    }
+    if comp != "unknown" {
+        return false;
+    }
+    let identity_non_rejected = matches!(
+        view.participation.hosted_identity.as_deref(),
+        Some("unavailable" | "unobserved" | "invalid_response")
+    );
+    let reasons_identity_only = view.controller.component_reasons.iter().all(|r| {
+        matches!(
+            r.as_str(),
+            "hosted_identity_unavailable"
+                | "hosted_identity_unobserved"
+                | "hosted_identity_invalid_response"
+        )
+    });
+    identity_non_rejected && reasons_identity_only
+}
+
+fn ctrl_upstream_ok(view: &HealthSummaryView) -> bool {
     let state = view.controller.state.as_deref().unwrap_or("unknown");
-    (comp == "ok"
-        || (comp == "unknown"
-            && view.participation.hosted_identity.as_deref() == Some("unavailable")))
+    ctrl_component_ok_or_identity_only(view)
         && state != "stopped"
         && state != "unknown"
+        && view.controller.run_mode.as_deref() != Some("once")
+        && view.controller.owner.as_deref() != Some("unknown")
         && view.controller.reload_blocked != Some(true)
 }
 
@@ -469,12 +491,25 @@ fn is_automatic_upstream_wait(view: &HealthSummaryView) -> bool {
         && view.participation.status.as_deref() == Some("degraded_waiting_automatically")
 }
 
-fn is_unmanaged_heartbeat_ok(view: &HealthSummaryView) -> bool {
-    view.controller.process_reason.as_deref() == Some("unmanaged_installation")
-        && view.controller.component_state.as_deref() == Some("ok")
+fn is_unmanaged_or_oneshot_heartbeat_ok(view: &HealthSummaryView) -> bool {
+    let unmanaged_or_oneshot = view.controller.process_reason.as_deref()
+        == Some("unmanaged_installation")
+        || view.controller.run_mode.as_deref() == Some("once")
+        || (view.controller.owner.as_deref() == Some("unknown")
+            && view.controller.state.as_deref() == Some("running"));
+    unmanaged_or_oneshot
+        && ctrl_component_ok_or_identity_only(view)
         && view.controller.heartbeat_age_seconds.is_some()
         && view.controller.state.as_deref() != Some("stopped")
         && view.controller.reload_blocked != Some(true)
+}
+
+fn non_continuous_process_label(view: &HealthSummaryView) -> &'static str {
+    if view.controller.run_mode.as_deref() == Some("once") {
+        "one-shot process"
+    } else {
+        "unmanaged process"
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -485,7 +520,7 @@ enum UpstreamDegradedKind {
 }
 
 fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKind> {
-    let ctrl_healthy = ctrl_upstream_ok(view) || is_unmanaged_heartbeat_ok(view);
+    let ctrl_healthy = ctrl_upstream_ok(view) || is_unmanaged_or_oneshot_heartbeat_ok(view);
     if view.healthy != Some(false) || is_automatic_upstream_wait(view) || !ctrl_healthy {
         return None;
     }
@@ -499,6 +534,9 @@ fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKi
     if LaneId::NAMES.iter().any(|l| {
         let info = view.participation.lanes.get(*l);
         let comp = view.components.component(l);
+        let lane_reasons: &[String] = info
+            .filter(|i| !i.reasons.is_empty())
+            .map_or(comp.reasons.as_slice(), |i| i.reasons.as_slice());
         let lane_operator =
             info.is_some_and(|i| i.intervention.as_deref() == Some("operator_required"));
         let lane_upstream_blocked = info.is_some_and(|i| {
@@ -510,8 +548,8 @@ fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKi
                     )
                 )
         });
-        let comp_upstream_blocked = !comp.reasons.is_empty()
-            && comp.reasons.iter().all(|r| {
+        let comp_upstream_blocked = !lane_reasons.is_empty()
+            && lane_reasons.iter().all(|r| {
                 matches!(
                     r.as_str(),
                     "shared_server_restriction"
@@ -520,7 +558,7 @@ fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKi
                         | "admission_blocked"
                 )
             })
-            && comp.reasons.iter().any(|r| {
+            && lane_reasons.iter().any(|r| {
                 matches!(
                     r.as_str(),
                     "shared_server_restriction"
@@ -539,6 +577,7 @@ fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKi
     }) {
         return None;
     }
+    let cold_start_challenge = view.issues.iter().any(|i| i == "challenge_unobserved");
     if view.issues.is_empty()
         || !view.issues.iter().all(|i| {
             matches!(
@@ -552,7 +591,7 @@ fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKi
                     | "hosted_identity_unavailable"
                     | "hosted_identity_unobserved"
                     | "hosted_identity_invalid_response"
-            )
+            ) || (cold_start_challenge && i == "answer_evidence_unavailable")
         })
     {
         return None;
@@ -596,7 +635,7 @@ fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKi
                     | "work_evidence_unavailable"
                     | "hosted_identity_unobserved"
                     | "hosted_identity_invalid_response"
-            )
+            ) || (cold_start_challenge && i == "answer_evidence_unavailable")
         })
     {
         Some(UpstreamDegradedKind::StaleEvidence)
@@ -684,20 +723,24 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
     }
     match upstream_degraded_kind(view) {
         Some(UpstreamDegradedKind::Outage) => {
-            return if is_unmanaged_heartbeat_ok(view) {
-                "Upstream unavailable · controller heartbeat recent (unmanaged process)"
+            return if !ctrl_upstream_ok(view) {
+                format!(
+                    "Upstream unavailable · controller heartbeat recent ({})",
+                    non_continuous_process_label(view)
+                )
             } else {
-                "Sustained upstream outage · automatic retry active"
-            }
-            .to_owned();
+                "Sustained upstream outage · automatic retry active".to_owned()
+            };
         }
         Some(UpstreamDegradedKind::Restriction) => {
-            return if is_unmanaged_heartbeat_ok(view) {
-                "Upstream retry restriction · controller heartbeat recent (unmanaged process)"
+            return if !ctrl_upstream_ok(view) {
+                format!(
+                    "Upstream retry restriction · controller heartbeat recent ({})",
+                    non_continuous_process_label(view)
+                )
             } else {
-                "Upstream retry restriction · automatic retry active"
-            }
-            .to_owned();
+                "Upstream retry restriction · automatic retry active".to_owned()
+            };
         }
         Some(UpstreamDegradedKind::StaleEvidence) => {
             return "Participation evidence stale · inspect reads".to_owned();
@@ -731,7 +774,7 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
             ui.warn("degraded")
         }
         Some(false) if degraded == Some(UpstreamDegradedKind::Outage) => {
-            if is_unmanaged_heartbeat_ok(&view) {
+            if !ctrl_upstream_ok(&view) {
                 ui.warn("degraded (upstream)")
             } else {
                 ui.warn("degraded (sustained upstream)")
@@ -763,7 +806,7 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         .map_or_else(|| "not_assessed".to_owned(), |m| format!("{m} MiB free"));
     let ctrl_state = view.controller.state.as_deref().unwrap_or("unknown");
     let ctrl_badge = if ctrl_state == "unknown"
-        && view.controller.component_state.as_deref() == Some("ok")
+        && ctrl_component_ok_or_identity_only(&view)
         && view.controller.heartbeat_age_seconds.is_some()
     {
         if view.controller.process_reason.as_deref() == Some("unmanaged_installation") {

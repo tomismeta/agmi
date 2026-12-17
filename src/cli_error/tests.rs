@@ -3732,7 +3732,7 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
     );
 
     // 5. Broken continuity surfaces plain-language recover rebind guidance in health --summary!
-    let mut continuity = e214_stale;
+    let mut continuity = e214_stale.clone();
     continuity["controller"]["component_state"] = json!("unknown");
     continuity["issues"] = json!(["lane_control_state_missing"]);
     let cont_out = render_human("health_summary", &continuity, &ui);
@@ -3741,5 +3741,117 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         cont_out
             .contains("Authority continuity broken · preserve files and run agmi recover rebind"),
         "{cont_out}"
+    );
+
+    // 6. W5D-01 + W5D-02: Real `health::summary_report` projection on a one-shot (`run_mode: "once"`)
+    //    controller with `model_running` while `components.answer` is blocked by `shared_server_restriction`:
+    //    MUST NOT advertise "automatic retry active" and MUST propagate `components.*.reasons` through summary_report!
+    let oneshot_full = json!({
+        "healthy": false,
+        "attention_required": true,
+        "checked_at": 1_700_000_100_i64,
+        "heartbeat_age_seconds": 3,
+        "reload_blocked": false,
+        "hosted_identity": {"status": "ok"},
+        "process_observation": {"state": "observed_match", "reason": "matched_unmanaged_writer"},
+        "intervention": {
+            "controller": {
+                "state": "running",
+                "owner": "foreground",
+                "run_mode": "once",
+                "ready": true
+            }
+        },
+        "components": {
+            "controller": {"state": "ok", "reasons": []},
+            "answer": {"mode": "active", "state": "blocked", "reasons": ["shared_server_restriction", "admission_blocked"]},
+            "judge": {"mode": "active", "state": "ok", "reasons": []},
+            "mine": {"mode": "active", "state": "ok", "reasons": []}
+        },
+        "work": {
+            "answer": {
+                "progress": "working",
+                "intervention": {"status": "none_required", "reason": "model_running"}
+            },
+            "judge": {"progress": "ok"},
+            "mine": {"progress": "ok"}
+        },
+        "issues": ["shared_server_restriction", "admission_blocked"],
+        "warnings": [],
+        "next_actions": []
+    });
+    let oneshot_summary = agmi::health::summary_report(&oneshot_full);
+    let oneshot_out = render_human("health_summary", &oneshot_summary, &ui);
+    assert!(
+        oneshot_out.contains("degraded (upstream restriction)"),
+        "{oneshot_out}"
+    );
+    assert!(
+        oneshot_out.contains("one-shot process")
+            && !oneshot_out.contains("automatic retry active")
+            && !oneshot_out.contains("Local/lane blocker"),
+        "{oneshot_out}"
+    );
+
+    // 7. W5D-03 + W5D-04: Unmanaged host with identity HTTP 503 (`controller.state="unknown"`,
+    //    `components.controller.state="unknown"`, `component_reasons=["hosted_identity_unavailable"]`)
+    //    AND cold-start `challenge_unobserved` + `answer_evidence_unavailable`:
+    //    renders upstream degradation, never Local fault; bare `answer_evidence_unavailable` stays fail-closed!
+    let identity_503_full = json!({
+        "healthy": false,
+        "attention_required": true,
+        "checked_at": 1_700_000_100_i64,
+        "heartbeat_age_seconds": 3,
+        "reload_blocked": false,
+        "hosted_identity": {"status": "unavailable"},
+        "process_observation": {"state": "unavailable", "reason": "unmanaged_installation"},
+        "intervention": {
+            "controller": {
+                "state": "unknown",
+                "owner": "unknown",
+                "run_mode": "continuous"
+            }
+        },
+        "components": {
+            "controller": {"state": "unknown", "reasons": ["hosted_identity_unavailable"]},
+            "answer": {"mode": "active", "state": "unknown", "reasons": ["challenge_unobserved", "answer_evidence_unavailable"]},
+            "judge": {"mode": "active", "state": "unknown", "reasons": ["work_evidence_unavailable"]},
+            "mine": {"mode": "active", "state": "unknown", "reasons": ["work_evidence_unavailable"]}
+        },
+        "work": {
+            "answer": {"progress": "working"},
+            "judge": {"progress": "working"},
+            "mine": {"progress": "working"}
+        },
+        "issues": ["hosted_identity_unavailable", "challenge_unobserved", "answer_evidence_unavailable", "work_evidence_unavailable"],
+        "warnings": [],
+        "next_actions": []
+    });
+    let id503_summary = agmi::health::summary_report(&identity_503_full);
+    let id503_out = render_human("health_summary", &id503_summary, &ui);
+    assert!(id503_out.contains("degraded (upstream)"), "{id503_out}");
+    assert!(
+        id503_out
+            .contains("Upstream unavailable · controller heartbeat recent (unmanaged process)")
+            && !id503_out.contains("Local fault")
+            && !id503_out.contains("Local/lane blocker"),
+        "{id503_out}"
+    );
+    // Cold-start stale without outage: `challenge_unobserved` + `answer_evidence_unavailable` -> stale evidence!
+    let mut cold_stale = e214_stale.clone();
+    cold_stale["issues"] = json!(["challenge_unobserved", "answer_evidence_unavailable"]);
+    let cold_out = render_human("health_summary", &cold_stale, &ui);
+    assert!(
+        cold_out.contains("Participation evidence stale · inspect reads")
+            && !cold_out.contains("Local/lane blocker"),
+        "{cold_out}"
+    );
+    // Bare `answer_evidence_unavailable` WITHOUT `challenge_unobserved` remains fail-closed!
+    let mut bare_ans = e214_stale;
+    bare_ans["issues"] = json!(["answer_evidence_unavailable"]);
+    let bare_out = render_human("health_summary", &bare_ans, &ui);
+    assert!(
+        bare_out.contains("Local/lane blocker · operator action required"),
+        "{bare_out}"
     );
 }
