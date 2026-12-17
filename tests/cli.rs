@@ -2871,9 +2871,22 @@ fn w4_first_run_clarity_state_dir_untrusted_origin_and_missing_subcommand() {
     );
 }
 
+fn persistent_spool_test_dir() -> tempfile::TempDir {
+    let base = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|h| h.join(".cache"))
+        .expect("HOME must be set for persistent spool tests");
+    fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix("agmi-cli-spool-")
+        .tempdir_in(&base)
+        .expect("create persistent spool test dir")
+}
+
 #[test]
 fn w5b_pause_drain_and_lane_webhook_test_cli_end_to_end() {
-    let dir = tempfile::tempdir().unwrap();
+    // W5B-12: keep spool fixture on persistent local storage (not /tmp) so Linux TMPDIR=/tmp passes.
+    let dir = persistent_spool_test_dir();
     let cfg_path = dir.path().join("config.toml");
     let state_dir = dir.path().join("state");
     let mut cfg = agmi::config::Config::default();
@@ -2904,8 +2917,8 @@ fn w5b_pause_drain_and_lane_webhook_test_cli_end_to_end() {
     cfg.capabilities.answer.model.model = "worker/default".into();
     cfg.capabilities.answer.model.reasoning = "off".into();
     cfg.capabilities.answer.model.spool = Some(agmi::config::SpoolConfig {
-        dir: dir.path().join("spool"),
-        webhook_url: Some("https://hook.example.test/agmi?token=HIDE_ME".into()),
+        dir: dir.path().join("missing-spool"),
+        webhook_url: Some("https://hook.example.test/secret-route/PATH_TOKEN?token=HIDE_ME".into()),
         webhook_secret_file: Some(dir.path().join("missing-on-preview.secret")),
         webhook_retry_seconds: 75,
         webhook_max_attempts: 2,
@@ -2915,7 +2928,7 @@ fn w5b_pause_drain_and_lane_webhook_test_cli_end_to_end() {
     });
     fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
 
-    // 1. CLI bounds on pause --drain-seconds.
+    // 1. CLI bounds on pause --drain-seconds & W5B-13: mine rejected at parser level.
     assert!(
         !binary()
             .args([
@@ -2930,8 +2943,36 @@ fn w5b_pause_drain_and_lane_webhook_test_cli_end_to_end() {
             .status
             .success()
     );
+    let mine_out = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "lane",
+            "webhook-test",
+            "mine",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(mine_out.status.code(), Some(2));
 
-    // 2. lane webhook-test preview exits 0 without reading missing secret and redacts query string.
+    // 2. W5B-11: machine-readable discovery exposes `lane webhook-test` with confirmation metadata.
+    let cmds_out = binary().args(["--json", "commands"]).output().unwrap();
+    assert!(cmds_out.status.success());
+    let cmds: serde_json::Value = serde_json::from_slice(&cmds_out.stdout).unwrap();
+    assert!(
+        cmds["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| {
+                c["name"] == "lane webhook-test"
+                    && c["authorization_required"] == true
+                    && c["confirmation_flag"] == "--confirm"
+            }),
+        "commands discovery missing lane webhook-test: {cmds}"
+    );
+
+    // 3. W5B-09: lane webhook-test preview exits 0 without reading missing secret and redacts path + query.
     let preview = binary()
         .args([
             "--config",
@@ -2947,21 +2988,37 @@ fn w5b_pause_drain_and_lane_webhook_test_cli_end_to_end() {
     let pv: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert_eq!(pv["ok"], true);
     assert_eq!(pv["data"]["confirmed"], false);
-    assert_eq!(pv["data"]["endpoint"], "https://hook.example.test/agmi");
+    assert_eq!(pv["data"]["endpoint"], "https://hook.example.test");
     assert!(!pv.to_string().contains("HIDE_ME"));
+    assert!(!pv.to_string().contains("PATH_TOKEN"));
 
-    // 3. Switch to native harness for real SQLite drain tests (no /tmp spool rejection).
+    // 4. W5B-01: fresh uninitialized journal with unavailable configured spool MUST fail closed.
+    let fresh_missing = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "pause",
+            "--drain-seconds",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fresh_missing.status.success(),
+        "missing spool on fresh journal must fail closed: {fresh_missing:?}"
+    );
+    let fmv: serde_json::Value = serde_json::from_slice(&fresh_missing.stdout).unwrap();
+    assert_eq!(fmv["ok"], false);
+    assert_eq!(fmv["data"]["paused"], true);
+    assert_eq!(fmv["data"]["indeterminate"], true);
+    assert_eq!(fmv["data"]["spools_checked"], 1);
+
+    // 5. Switch to native harness for real SQLite drain tests.
     cfg.capabilities.answer.model.harness = agmi::config::Harness::Omp;
     cfg.capabilities.answer.model.executable = std::path::PathBuf::from("omp");
     cfg.capabilities.answer.model.spool = None;
     fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
-
-    // Initialize journal paused via plain pause, then unpause in SQLite.
-    let init = binary()
-        .args(["--config", cfg_path.to_str().unwrap(), "--json", "pause"])
-        .output()
-        .unwrap();
-    assert!(init.status.success(), "{init:?}");
 
     // Seed an active loop_active operation -> pause --drain-seconds 1 commits pause but exits non-zero.
     let db = rusqlite::Connection::open(state_dir.join("state.sqlite3")).unwrap();

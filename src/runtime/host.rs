@@ -456,6 +456,7 @@ pub async fn test_lane_webhook(
 
 #[derive(Clone, Debug, Default)]
 struct DrainProbeReport {
+    journal_verified: bool,
     database_id: Option<String>,
     paused: bool,
     generation: i64,
@@ -471,7 +472,8 @@ struct DrainProbeReport {
 
 impl DrainProbeReport {
     fn is_idle(&self) -> bool {
-        !self.indeterminate
+        self.journal_verified
+            && !self.indeterminate
             && self.active_answerloops == 0
             && self.generating_ops == 0
             && self.dispatching_ops == 0
@@ -481,7 +483,37 @@ impl DrainProbeReport {
     }
 }
 
-fn probe_drain_once(config: &Config, expected_db_id: &str) -> DrainProbeReport {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Phase3Decision {
+    drained: bool,
+    control_changed: bool,
+    concurrent_resume: bool,
+    paused: bool,
+}
+
+fn evaluate_phase3_probe(probe: &DrainProbeReport, paused_generation: i64) -> Phase3Decision {
+    let observed_paused = probe.journal_verified && probe.paused;
+    if probe.journal_verified && (!probe.paused || probe.generation != paused_generation) {
+        return Phase3Decision {
+            drained: false,
+            control_changed: true,
+            concurrent_resume: !probe.paused,
+            paused: observed_paused,
+        };
+    }
+    Phase3Decision {
+        drained: probe.is_idle(),
+        control_changed: false,
+        concurrent_resume: false,
+        paused: observed_paused,
+    }
+}
+
+fn probe_drain_once(
+    config: &Config,
+    expected_db_id: &str,
+    seen_spools: &mut std::collections::BTreeSet<PathBuf>,
+) -> DrainProbeReport {
     let mut report = DrainProbeReport::default();
     let Ok(Some(store)) = Store::read_only(config) else {
         report.indeterminate = true;
@@ -495,15 +527,19 @@ fn probe_drain_once(config: &Config, expected_db_id: &str) -> DrainProbeReport {
         report.indeterminate = true;
         return report;
     }
+    report.journal_verified = true;
     report.database_id = Some(snap.database_id);
     report.paused = snap.paused;
     report.generation = snap.generation;
     report.active_answerloops = snap.active_answerloops;
     report.generating_ops = snap.generating_ops;
     report.dispatching_ops = snap.dispatching_ops;
+    seen_spools.extend(snap.spool_dirs);
+    drop(store);
+
     #[cfg(unix)]
     {
-        for dir in &snap.spool_dirs {
+        for dir in seen_spools.iter() {
             report.spools_checked += 1;
             let opened = {
                 #[cfg(test)]
@@ -535,41 +571,85 @@ fn probe_drain_once(config: &Config, expected_db_id: &str) -> DrainProbeReport {
             }
         }
     }
+
+    // W5B-02: bracket spool inspection with a fresh journal control observation so
+    // a concurrent resume or new dispatch during spool probing cannot yield a false drain.
+    if !seen_spools.is_empty() {
+        match Store::read_only(config)
+            .ok()
+            .flatten()
+            .and_then(|s| s.drain_snapshot(config).ok())
+        {
+            Some(post) if post.database_id == expected_db_id => {
+                report.paused = post.paused;
+                report.generation = post.generation;
+                report.active_answerloops = report.active_answerloops.max(post.active_answerloops);
+                report.generating_ops = report.generating_ops.max(post.generating_ops);
+                report.dispatching_ops = report.dispatching_ops.max(post.dispatching_ops);
+                seen_spools.extend(post.spool_dirs);
+            }
+            _ => {
+                report.journal_verified = false;
+                report.indeterminate = true;
+            }
+        }
+    }
     report
+}
+
+fn probe_phase1_fenced(
+    config: &Config,
+    expected_db_id: &str,
+    seen_spools: &mut std::collections::BTreeSet<PathBuf>,
+) -> (DrainProbeReport, bool) {
+    // W5B-04: synchronize with Answer lane admission while UpdateDrainFence is held,
+    // matching `update.rs` so an in-flight AnswerLoop commit cannot slip past an idle probe.
+    let answer_gate = match crate::store::LaneAdmissionGuard::try_acquire_with_timeout(
+        config,
+        LaneId::Answer,
+        std::time::Duration::from_millis(250),
+    ) {
+        Ok(gate) => Some(gate),
+        Err(err)
+            if err.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<crate::store::LaneControlError>(),
+                    Some(crate::store::LaneControlError::Busy)
+                )
+            }) =>
+        {
+            return (DrainProbeReport::default(), true);
+        }
+        Err(_) => None,
+    };
+    let report = probe_drain_once(config, expected_db_id, seen_spools);
+    drop(answer_gate);
+    (report, false)
 }
 
 /// Gracefully drain active AnswerLoop, native, and spool work before committing durable
 /// `paused = true`, without holding outer managed/config locks across the drain sleep.
 pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<Value> {
     let initial_config = Config::load_metadata(config_path)?;
-    let existing = Store::read_only(&initial_config)?;
-    let Some(store) = existing else {
-        // Journal not yet initialized: commit pause immediately under canonical lock order.
-        let mut managed = crate::lifecycle::guard_managed_mutation(config_path)?;
-        let _cfg_lock = crate::admin::lock_config_directory(config_path)?;
-        let fresh_config = Config::load_metadata(config_path)?;
-        crate::store::set_paused_with_guard(&fresh_config, true, managed.as_mut())?;
-        return Ok(json!({
-            "paused": true,
-            "drained": true,
-            "drain_seconds": drain_seconds,
-            "timed_out": false,
-            "indeterminate": false,
-            "concurrent_resume": false,
-            "active_answerloops": 0,
-            "generating_ops": 0,
-            "dispatching_ops": 0,
-            "spool_active_requests": 0,
-            "spool_held_slots": 0,
-            "spool_corrupt_entries": 0,
-            "spools_checked": 0,
-            "intent": "pause",
-            "controller_started": false,
-            "server_auto_mining": "not_controlled",
-        }));
+    // W5B-01: if journal does not exist yet, initialize it paused under locks, drop locks,
+    // and pass through the common verification path so configured spools are still checked.
+    let store = match Store::read_only(&initial_config)? {
+        Some(store) => store,
+        None => {
+            {
+                let mut managed = crate::lifecycle::guard_managed_mutation(config_path)?;
+                let _cfg_lock = crate::admin::lock_config_directory(config_path)?;
+                let fresh_config = Config::load_metadata(config_path)?;
+                crate::store::set_paused_with_guard(&fresh_config, true, managed.as_mut())?;
+            }
+            Store::read_only(&initial_config)?
+                .context("journal missing immediately after initialization")?
+        }
     };
     let initial_snap = store.drain_snapshot(&initial_config)?;
     let expected_db_id = initial_snap.database_id.clone();
+    let mut seen_spools: std::collections::BTreeSet<PathBuf> =
+        initial_snap.spool_dirs.into_iter().collect();
     drop(store);
 
     // Phase 1: hold shared UpdateDrainFence so new AnswerLoop launches wait while any
@@ -578,8 +658,9 @@ pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(drain_seconds);
 
     loop {
-        let probe = probe_drain_once(&initial_config, &expected_db_id);
-        if probe.is_idle() || tokio::time::Instant::now() >= deadline {
+        let (probe, answer_busy) =
+            probe_phase1_fenced(&initial_config, &expected_db_id, &mut seen_spools);
+        if (!answer_busy && probe.is_idle()) || tokio::time::Instant::now() >= deadline {
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -600,6 +681,7 @@ pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<
             post_snap.database_id == expected_db_id && post_snap.paused,
             "pause state could not be verified after commit"
         );
+        seen_spools.extend(post_snap.spool_dirs);
         post_snap.generation
     };
     drop(fence);
@@ -608,35 +690,27 @@ pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<
     // database identity, `paused == true`, and unchanged `generation`.
     let verify_config = Config::load_metadata(config_path)?;
     let mut final_probe;
-    let mut concurrent_resume = false;
-    let mut drained = false;
+    let mut decision;
     loop {
-        final_probe = probe_drain_once(&verify_config, &expected_db_id);
-        if !final_probe.indeterminate
-            && (!final_probe.paused || final_probe.generation != paused_generation)
-        {
-            concurrent_resume = true;
-            break;
-        }
-        if final_probe.is_idle() {
-            drained = true;
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
+        final_probe = probe_drain_once(&verify_config, &expected_db_id, &mut seen_spools);
+        decision = evaluate_phase3_probe(&final_probe, paused_generation);
+        if decision.control_changed || decision.drained || tokio::time::Instant::now() >= deadline {
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
     }
 
-    let timed_out = !drained && !concurrent_resume && tokio::time::Instant::now() >= deadline;
+    let timed_out =
+        !decision.drained && !decision.control_changed && tokio::time::Instant::now() >= deadline;
     Ok(json!({
-        "paused": !concurrent_resume && final_probe.paused,
-        "drained": drained,
+        "paused": decision.paused,
+        "drained": decision.drained,
         "drain_seconds": drain_seconds,
         "timed_out": timed_out,
         "indeterminate": final_probe.indeterminate,
-        "concurrent_resume": concurrent_resume,
+        "control_changed": decision.control_changed,
+        "concurrent_resume": decision.concurrent_resume,
         "active_answerloops": final_probe.active_answerloops,
         "generating_ops": final_probe.generating_ops,
         "dispatching_ops": final_probe.dispatching_ops,
@@ -1021,3 +1095,140 @@ fn receipt(response: &Response, txid: &str, address: &str) -> Receipt {
 #[cfg(test)]
 #[path = "tests.rs"]
 pub(in crate::runtime) mod tests;
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn w5b_02_07_evaluate_phase3_probe_distinguishes_resume_second_pause_and_unreadable_spool() {
+        // 1. Clean idle while paused at matching generation -> drained.
+        let clean = DrainProbeReport {
+            journal_verified: true,
+            paused: true,
+            generation: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_phase3_probe(&clean, 5),
+            Phase3Decision {
+                drained: true,
+                control_changed: false,
+                concurrent_resume: false,
+                paused: true,
+            }
+        );
+
+        // 2. Concurrent resume -> control_changed + concurrent_resume + paused=false.
+        let resumed = DrainProbeReport {
+            journal_verified: true,
+            paused: false,
+            generation: 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_phase3_probe(&resumed, 5),
+            Phase3Decision {
+                drained: false,
+                control_changed: true,
+                concurrent_resume: true,
+                paused: false,
+            }
+        );
+
+        // 3. Second ordinary pause bumps generation while remaining paused -> NOT concurrent_resume.
+        let second_pause = DrainProbeReport {
+            journal_verified: true,
+            paused: true,
+            generation: 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_phase3_probe(&second_pause, 5),
+            Phase3Decision {
+                drained: false,
+                control_changed: true,
+                concurrent_resume: false,
+                paused: true,
+            }
+        );
+
+        // 4. Resume while a spool is unreadable -> spool indeterminacy must NOT hide real resume.
+        let resumed_with_bad_spool = DrainProbeReport {
+            journal_verified: true,
+            paused: false,
+            generation: 6,
+            indeterminate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_phase3_probe(&resumed_with_bad_spool, 5),
+            Phase3Decision {
+                drained: false,
+                control_changed: true,
+                concurrent_resume: true,
+                paused: false,
+            }
+        );
+
+        // 5. Unverified journal -> paused=false, drained=false.
+        let unverified = DrainProbeReport {
+            journal_verified: false,
+            paused: true,
+            generation: 5,
+            indeterminate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_phase3_probe(&unverified, 5),
+            Phase3Decision {
+                drained: false,
+                control_changed: false,
+                concurrent_resume: false,
+                paused: false,
+            }
+        );
+    }
+
+    #[test]
+    fn w5b_04_phase1_fenced_probe_treats_held_answer_gate_as_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            state_dir: dir.path().join("state"),
+            ..Default::default()
+        };
+        cfg.network.chain = format!(
+            "w5b04-{}",
+            dir.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .replace('.', "")
+        );
+        cfg.network.address = format!("poa1{}", "1".repeat(32));
+        cfg.network.credential_file = dir.path().join("api.key");
+        std::fs::write(&cfg.network.credential_file, "pk_test_0000000000000000").unwrap();
+        pause(&cfg).unwrap();
+        let store = Store::read_only(&cfg).unwrap().unwrap();
+        let db_id = store.drain_snapshot(&cfg).unwrap().database_id;
+        drop(store);
+
+        let held_gate = crate::store::LaneAdmissionGuard::try_acquire_with_timeout(
+            &cfg,
+            LaneId::Answer,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let mut spools = std::collections::BTreeSet::new();
+        let (_report, busy) = probe_phase1_fenced(&cfg, &db_id, &mut spools);
+        assert!(
+            busy,
+            "held Answer lane admission gate must mark phase 1 busy"
+        );
+        drop(held_gate);
+
+        let (report, busy_after) = probe_phase1_fenced(&cfg, &db_id, &mut spools);
+        assert!(!busy_after);
+        assert!(report.is_idle());
+    }
+}

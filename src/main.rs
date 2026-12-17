@@ -316,7 +316,7 @@ enum Command {
     },
     /// Durably prevent new submissions and model work; optionally drain active work first.
     Pause {
-        /// Wait up to this many seconds for active AnswerLoop, native, and spool work to settle before pausing (1..=3600).
+        /// Wait up to this many seconds for active work to settle before pausing (1..=3600). New AnswerLoop launches are held during the wait; single-shot Answer/Judge admission continues until the pause commits and is included in residual verification.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
         drain_seconds: Option<u64>,
     },
@@ -482,7 +482,7 @@ enum LaneCommand {
     },
     /// Preview or send one signed HTTPS ping to a spool lane's configured webhook endpoint.
     WebhookTest {
-        #[arg(value_parser = lane_parser())]
+        #[arg(value_parser = model_lane_parser())]
         lane: String,
         /// Authorize sending one bounded signed HTTPS ping attempt (preview only without --confirm).
         #[arg(long)]
@@ -1349,6 +1349,7 @@ fn discovery() -> Value {
         json!({"name":"lane show","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"<lane>; read desired.control_token, journal closure, sourced admission observation and dispatch uncertainty; control evidence, not health certification; use status or health for operational readiness"}),
         json!({"name":"lane pause","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; commit local admission fence only; no cancellation, settlement or uncertainty erasure"}),
         json!({"name":"lane resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; remove only lane pause override; no retry authority or proof of open admission"}),
+        json!({"name":"lane webhook-test","network_reads":false,"network_writes":"only with --confirm; one signed HTTPS ping POST to the configured spool webhook","model_calls":false,"local_writes":false,"confirmation_flag":"--confirm","purpose":"<answer|judge>; preview never reads the secret or contacts the network; never touches spool or journal"}),
         json!({"name":"recover-model","network_writes":false,"local_writes":true,"purpose":"abandon local model preparation; requires stopped writer; retry policy and recorded execution exposure remain binding"}),
         json!({"name":"recover inspect","network_reads":false,"network_writes":false,"local_writes":false,"purpose":"private captured operation and evidence; may contain payload/model text"}),
         json!({"name":"recover adopt","network_reads":false,"network_writes":false,"local_writes":true,"purpose":"stopped-writer anchoring of compatible intact state; legacy schema conversion uses config migrate"}),
@@ -1368,8 +1369,11 @@ fn discovery() -> Value {
         json!({"name":"commands","network_writes":false,"local_writes":false}),
     ];
     for command in &mut commands {
-        command["authorization_required"] =
-            json!(command["local_writes"] == true || command["local_writes"].is_string());
+        command["authorization_required"] = json!(
+            command["local_writes"] == true
+                || command["local_writes"].is_string()
+                || command["network_writes"].is_string()
+        );
     }
     json!({"commands":commands,"capabilities":LaneId::ALL,"lane_descriptors":agmi::capability::DESCRIPTORS,"modes":["active","read_only","off"],
         "participation_modes":["strict","participation_first","manual"],

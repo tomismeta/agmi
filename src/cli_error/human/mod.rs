@@ -77,7 +77,18 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
                 let status = data["http_status"].as_u64().unwrap_or(200);
                 let _ = writeln!(
                     out,
-                    "Webhook test accepted ({lane}): POST {endpoint} -> HTTP {status} (verifies HTTPS + HMAC acceptance only, not worker execution)."
+                    "Webhook test accepted ({lane}): POST {endpoint} -> HTTP {status} (receiver returned 2xx; proves HMAC verification only if the receiver enforces X-Agmi-Signature, not worker execution)."
+                );
+            } else if data["error"].as_str() == Some("connect_failed") {
+                let _ = writeln!(
+                    out,
+                    "Webhook test not sent ({lane}): POST {endpoint} -> connect_failed (no spool or journal state changed)."
+                );
+            } else if matches!(data["error"].as_str(), Some("timeout" | "request_failed")) {
+                let detail = str_or(&data["error"], "failed");
+                let _ = writeln!(
+                    out,
+                    "Webhook test delivery unknown ({lane}): POST {endpoint} -> {detail} (receiver may have processed the ping; no spool or journal state changed)."
                 );
             } else {
                 let detail = data["http_status"]
@@ -102,10 +113,20 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
                         out,
                         "Drain invalidated by concurrent resume; recheck status before stopping."
                     );
-                } else if data["indeterminate"] == true {
+                } else if data["control_changed"] == true {
                     let _ = writeln!(
                         out,
-                        "Participation paused, but drain status is indeterminate (unreadable or corrupt journal/spool). Do not stop until inspected."
+                        "Drain invalidated by a concurrent control change; participation remains paused."
+                    );
+                } else if data["indeterminate"] == true {
+                    let prefix = if data["paused"] == true {
+                        "Participation paused, but drain status is indeterminate"
+                    } else {
+                        "Drain and pause status are indeterminate"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{prefix} (unreadable or corrupt journal/spool). Do not stop until inspected."
                     );
                 } else {
                     let _ = writeln!(

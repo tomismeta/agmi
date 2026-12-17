@@ -619,7 +619,6 @@ fn sanitize_webhook_endpoint(parsed: &reqwest::Url) -> String {
         use std::fmt::Write as _;
         let _ = write!(&mut out, ":{port}");
     }
-    out.push_str(parsed.path());
     out
 }
 
@@ -778,7 +777,7 @@ pub(crate) async fn test_configured_webhook(
             "endpoint": endpoint,
             "payload": payload,
             "signature_header": "X-Agmi-Signature: t=<unix_ts>,v1=<hmac_sha256_hex>",
-            "note": "Preview only; secret file was not read and no network request was sent. Pass --confirm to send one bounded signed ping. Receivers should verify X-Agmi-Signature and handle event=='agmi.webhook.ping' before normal spool claim routing. HTTP 2xx confirms HTTPS and signature acceptance only, not worker execution."
+            "note": "Preview only; secret file was not read and no network request was sent. Pass --confirm to send one bounded signed ping. Receivers should enforce X-Agmi-Signature and handle event=='agmi.webhook.ping' before normal spool claim routing. HTTP 2xx proves HMAC verification only if the receiver enforces X-Agmi-Signature, not worker execution."
         }));
     }
 
@@ -839,20 +838,26 @@ pub(crate) async fn test_configured_webhook(
             Err(_) => (None, false, Some("timeout")),
         };
 
+        let sent = !matches!(error_code, Some("connect_failed"));
+        let note = if accepted {
+            "Receiver returned HTTP 2xx; proves HMAC verification only if the receiver enforces X-Agmi-Signature, not worker execution."
+        } else if matches!(error_code, Some("connect_failed")) {
+            "Not sent (pre-send connection failure). No spool or journal state was modified."
+        } else if matches!(error_code, Some("timeout" | "request_failed")) {
+            "Delivery unknown; the receiver may have processed the ping. No spool or journal state was modified."
+        } else {
+            "Receiver returned non-2xx HTTP status. No spool or journal state was modified."
+        };
         Ok(json!({
             "lane": lane.as_str(),
             "confirmed": true,
-            "sent": true,
+            "sent": sent,
             "accepted": accepted,
             "http_status": http_status,
             "error": error_code,
             "endpoint": endpoint,
             "payload": payload,
-            "note": if accepted {
-                "Signed ping accepted (HTTP 2xx). This verifies HTTPS transport and HMAC verification only, not downstream worker execution."
-            } else {
-                "Signed ping was not accepted (non-2xx or transport failure). No spool or journal state was modified."
-            }
+            "note": note
         }))
     }
 }
@@ -1547,7 +1552,9 @@ mod tests {
         cfg.capabilities.answer.model.harness = Harness::Spool;
         cfg.capabilities.answer.model.spool = Some(SpoolConfig {
             dir: spool_dir.clone(),
-            webhook_url: Some(format!("http://{addr}/agmi/hook?token=SECRET_QUERY")),
+            webhook_url: Some(format!(
+                "http://{addr}/hooks/PATH_SECRET_TOKEN?token=SECRET_QUERY"
+            )),
             webhook_secret_file: Some(dir.path().join("missing-secret-on-preview")),
             webhook_retry_seconds: 75,
             webhook_max_attempts: 2,
@@ -1556,13 +1563,14 @@ mod tests {
             credential_separation: crate::spool::CredentialSeparation::None,
         });
 
-        // 1. Preview succeeds without reading secret and strips query token from endpoint.
+        // 1. Preview succeeds without reading secret and redacts path + query tokens (origin-only).
         let preview = test_configured_webhook(&cfg_path, &cfg, LaneId::Answer, false)
             .await
             .unwrap();
         assert_eq!(preview["confirmed"], false);
         assert_eq!(preview["sent"], false);
-        assert_eq!(preview["endpoint"], format!("http://{addr}/agmi/hook"));
+        assert_eq!(preview["endpoint"], format!("http://{addr}"));
+        assert!(!preview.to_string().contains("PATH_SECRET_TOKEN"));
         assert!(!preview.to_string().contains("SECRET_QUERY"));
         assert_eq!(preview["payload"]["event"], "agmi.webhook.ping");
         assert!(preview["payload"].get("request_id").is_none());
@@ -1605,13 +1613,36 @@ mod tests {
             .unwrap()
             .webhook_secret_file = Some(secret_path.clone());
         let server_task = tokio::spawn(async move {
-            // Serve 200 on first request, 401 on second.
+            // Serve 200 on first request, 401 on second; read full headers + Content-Length body.
             for status_line in ["HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized"] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let (headers, body) = req.split_once("\r\n\r\n").unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "EOF before end of HTTP headers");
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .expect("webhook POST must send Content-Length");
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "EOF before full Content-Length body");
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body =
+                    String::from_utf8(raw[header_end..header_end + content_len].to_vec()).unwrap();
                 let sig_line = headers
                     .lines()
                     .find(|l| l.to_ascii_lowercase().starts_with("x-agmi-signature:"))
@@ -1624,7 +1655,7 @@ mod tests {
                 let ts: i64 = ts_str.parse().unwrap();
                 let expected = sign_webhook_body(secret_bytes, ts, body.as_bytes());
                 assert_eq!(sig_val, expected, "signature must match raw secret bytes");
-                let parsed_body: serde_json::Value = serde_json::from_str(body).unwrap();
+                let parsed_body: serde_json::Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(parsed_body["event"], "agmi.webhook.ping");
                 assert_eq!(parsed_body["lane"], "answer");
                 assert_eq!(parsed_body["ping"], true);
@@ -1641,6 +1672,8 @@ mod tests {
         assert_eq!(ok_res["sent"], true);
         assert_eq!(ok_res["accepted"], true);
         assert_eq!(ok_res["http_status"], 200);
+        assert_eq!(ok_res["endpoint"], format!("http://{addr}"));
+        assert!(!ok_res.to_string().contains("PATH_SECRET_TOKEN"));
         assert!(!ok_res.to_string().contains("SECRET_QUERY"));
         assert!(
             !spool_dir.exists(),
@@ -1655,7 +1688,20 @@ mod tests {
         assert_eq!(unauth_res["accepted"], false);
         assert_eq!(unauth_res["http_status"], 401);
         assert_eq!(unauth_res["error"], "http_non_2xx");
+        assert!(!unauth_res.to_string().contains("PATH_SECRET_TOKEN"));
 
         server_task.await.unwrap();
+
+        // 5. Closed listener reports connect_failed with sent: false.
+        let closed_res = test_configured_webhook(&cfg_path, &cfg, LaneId::Answer, true)
+            .await
+            .unwrap();
+        assert_eq!(closed_res["confirmed"], true);
+        assert_eq!(closed_res["sent"], false);
+        assert_eq!(closed_res["accepted"], false);
+        assert!(closed_res["http_status"].is_null());
+        assert_eq!(closed_res["error"], "connect_failed");
+        assert!(!closed_res.to_string().contains("PATH_SECRET_TOKEN"));
+        assert!(!closed_res.to_string().contains("SECRET_QUERY"));
     }
 }
