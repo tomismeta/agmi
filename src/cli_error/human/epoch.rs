@@ -127,7 +127,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     {
         let _ = writeln!(
             out,
-            "  {} local challenge observation reports answered=true for this epoch (read-only context; immutable 'unknown' op is unchanged).",
+            "  {} local challenge observation reports answered=true for this epoch (challenge observation only; separate from settlement or journal outcomes).",
             ui.dim("Note:")
         );
     }

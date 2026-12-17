@@ -203,7 +203,7 @@ enum Command {
         after_help = "Local snapshot only; no network or model calls. Exit zero means the snapshot was\nread successfully, not that participation is healthy; use health for that check.\nOperational health and retained risk are separate. Historical unknowns do not fail\nan open fresh-work path; actual blockers and unavailable current evidence still do.\nCurrent actions precede background reconciliation. --verbose shows retained detail.\n--watch refreshes the read-only local snapshot periodically until Ctrl-C.\nWith --json, --watch emits one compact agmi.cli.v1 status JSON object per line\non startup and whenever durable status changes (no ANSI escapes)."
     )]
     Status {
-        /// Include complete retained diagnostic evidence.
+        /// Include bounded retained diagnostic evidence (use --json --verbose for complete arrays).
         #[arg(long)]
         verbose: bool,
         /// Refresh local status periodically (read-only SQLite, no network/model calls).
@@ -221,7 +221,7 @@ enum Command {
         /// Apply eligible local repairs, briefly stopping/restoring a matching managed runtime if needed.
         #[arg(long)]
         repair: bool,
-        /// Include complete retained diagnostic evidence.
+        /// Include bounded retained diagnostic evidence (use --json --verbose for complete arrays).
         #[arg(long)]
         verbose: bool,
     },
@@ -571,7 +571,7 @@ enum RecoveryCommand {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         grant: i64,
     },
-    /// Record an audited operator acknowledgement on immutable 'unknown' operation(s) while stopped (never mutates state or permits replay; use --dry-run while running).
+    /// Record an audited operator acknowledgement on immutable 'unknown' operation(s) while stopped (never mutates state or permits replay; bulk --bucket supports --dry-run while running; use recover inspect for single operations).
     Ack {
         /// Acknowledge a single specific operation ID.
         #[arg(

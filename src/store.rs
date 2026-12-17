@@ -124,6 +124,13 @@ impl std::fmt::Display for AccountLockHeldError {
 }
 impl std::error::Error for AccountLockHeldError {}
 
+pub fn is_account_lock_held(error: &anyhow::Error) -> bool {
+    error.is::<AccountLockHeldError>()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 #[derive(Debug)]
 struct MissingRefusalOperation;
 impl std::fmt::Display for MissingRefusalOperation {

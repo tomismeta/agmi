@@ -279,9 +279,15 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
     if error.is::<agmi::store::AccountLockHeldError>() {
         return json!({
             "code": "account_lock_held",
-            "message": "Account writer lock is held by a running agmi controller; stop the service (e.g. `agmi service stop`) before running stopped maintenance, then start it again.",
+            "message": "Account writer lock is held by a running agmi controller; stop the controller that owns this selected configuration before running stopped maintenance, then start it again.",
             "details": {},
-            "next_actions": [action(config, &["service", "status"], false), action(config, &["service", "stop"], false)]
+            "next_actions": [
+                action(config, &["status"], false),
+                instr(
+                    "Stop the controller that owns this selected configuration before running stopped maintenance, then start it again. Do not stop a different account's service.",
+                    true
+                )
+            ]
         });
     }
     if error.is::<agmi::store::RoutingProfileError>() {

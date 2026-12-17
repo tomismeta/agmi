@@ -289,6 +289,7 @@ fn ctrl_upstream_ok(view: &HealthSummaryView) -> bool {
         || (comp == "unknown"
             && view.participation.hosted_identity.as_deref() == Some("unavailable")))
         && state != "stopped"
+        && state != "unknown"
         && view.controller.reload_blocked != Some(true)
 }
 
@@ -340,15 +341,22 @@ fn is_automatic_upstream_wait(view: &HealthSummaryView) -> bool {
         && view.participation.status.as_deref() == Some("degraded_waiting_automatically")
 }
 
-fn is_sustained_upstream_outage(view: &HealthSummaryView) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpstreamDegradedKind {
+    Outage,
+    Restriction,
+}
+
+fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKind> {
     if view.healthy != Some(false) || is_automatic_upstream_wait(view) || !ctrl_upstream_ok(view) {
-        return false;
+        return None;
     }
     if LaneId::NAMES.iter().any(|l| {
-        let lane_blocked = view.participation.lanes.get(*l).is_some_and(|info| {
-            info.state.as_deref() == Some("blocked")
-                && !(info.reason.as_deref() == Some("shared_server_restriction")
-                    && info.intervention.as_deref() == Some("automatic_recovery"))
+        let lane_needs_operator = view.participation.lanes.get(*l).is_some_and(|info| {
+            info.intervention.as_deref() == Some("operator_required")
+                || (info.state.as_deref() == Some("blocked")
+                    && !(info.reason.as_deref() == Some("shared_server_restriction")
+                        && info.intervention.as_deref() == Some("automatic_recovery")))
         });
         let comp = view.components.component(l);
         let comp_blocked = comp.state.as_deref() == Some("blocked")
@@ -357,34 +365,41 @@ fn is_sustained_upstream_outage(view: &HealthSummaryView) -> bool {
                     .reasons
                     .iter()
                     .all(|r| r == "shared_server_restriction"));
-        lane_blocked || comp_blocked
+        lane_needs_operator || comp_blocked
     }) {
-        return false;
+        return None;
     }
-    if view.issues.is_empty() {
-        return false;
+    if view.issues.is_empty()
+        || !view.issues.iter().all(|i| {
+            matches!(
+                i.as_str(),
+                "api_dependency_unavailable"
+                    | "shared_server_restriction"
+                    | "admission_blocked"
+                    | "challenge_observation_stale"
+                    | "challenge_unobserved"
+                    | "work_evidence_unavailable"
+                    | "hosted_identity_unavailable"
+                    | "hosted_identity_unobserved"
+                    | "hosted_identity_invalid_response"
+            )
+        })
+    {
+        return None;
     }
-    view.issues.iter().any(|i| {
+    let has_outage = view.issues.iter().any(|i| {
         matches!(
             i.as_str(),
-            "api_dependency_unavailable"
-                | "hosted_identity_unavailable"
-                | "shared_server_restriction"
+            "api_dependency_unavailable" | "hosted_identity_unavailable"
         )
-    }) && view.issues.iter().all(|i| {
-        matches!(
-            i.as_str(),
-            "api_dependency_unavailable"
-                | "shared_server_restriction"
-                | "admission_blocked"
-                | "challenge_observation_stale"
-                | "challenge_unobserved"
-                | "work_evidence_unavailable"
-                | "hosted_identity_unavailable"
-                | "hosted_identity_unobserved"
-                | "hosted_identity_invalid_response"
-        )
-    })
+    });
+    if has_outage {
+        Some(UpstreamDegradedKind::Outage)
+    } else if view.issues.iter().any(|i| i == "shared_server_restriction") {
+        Some(UpstreamDegradedKind::Restriction)
+    } else {
+        None
+    }
 }
 
 fn summary_wait_deadline(view: &HealthSummaryView, ui: &Ui) -> Option<i64> {
@@ -455,8 +470,14 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
             None => "Upstream wait · automatic recovery · no operator action".to_owned(),
         };
     }
-    if is_sustained_upstream_outage(view) {
-        return "Sustained upstream outage · automatic retry active".to_owned();
+    match upstream_degraded_kind(view) {
+        Some(UpstreamDegradedKind::Outage) => {
+            return "Sustained upstream outage · automatic retry active".to_owned();
+        }
+        Some(UpstreamDegradedKind::Restriction) => {
+            return "Upstream retry restriction · automatic retry active".to_owned();
+        }
+        None => {}
     }
     if view
         .controller
@@ -483,8 +504,11 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         {
             ui.warn("degraded")
         }
-        Some(false) if is_sustained_upstream_outage(&view) => {
+        Some(false) if upstream_degraded_kind(&view) == Some(UpstreamDegradedKind::Outage) => {
             ui.warn("degraded (sustained upstream)")
+        }
+        Some(false) if upstream_degraded_kind(&view) == Some(UpstreamDegradedKind::Restriction) => {
+            ui.warn("degraded (upstream restriction)")
         }
         Some(false) => ui.err("attention required"),
         None => ui.warn("unknown"),

@@ -834,3 +834,44 @@ fn n_minus_1_credential_aliasing_origins_companion_is_preserved_across_inspectio
     assert_eq!(error_code(&main_apply_err), Some("admin_unsafe_target"));
     assert_eq!(fs::read(&companion).unwrap(), secret);
 }
+
+#[test]
+fn routing_change_while_account_lock_held_reports_runtime_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut config = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    config.network.chain = format!(
+        "test-lock-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    config.network.address = format!("poa1{}", "1".repeat(32));
+    config.network.credential_file = dir.path().join("unused-credential");
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    // Initialize state directory and hold the real account writer lock.
+    let (_held, _store) = AccountLock::acquire(&loaded).unwrap();
+
+    // Direct stopped lock acquisition returns AccountLockHeldError recognized by is_account_lock_held.
+    let Err(second) = AccountLock::stopped(&loaded) else {
+        panic!("expected AccountLock::stopped to fail while lock held");
+    };
+    assert!(crate::store::is_account_lock_held(&second));
+
+    // API routing change while writer lock is held preserves `admin_routing_runtime_active`.
+    let rev = file_revision(&path).unwrap();
+    let err = apply(
+        &path,
+        &rev,
+        br#"{"network":{"api":{"chain_path":"/v2/{chain}"}}}"#,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error_code(&err), Some("admin_routing_runtime_active"));
+}

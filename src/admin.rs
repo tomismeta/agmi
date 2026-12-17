@@ -480,10 +480,7 @@ fn identity_guard(
     let mut writer = None;
     if old.network.api != new.network.api && admin_identity_initialized(old)? {
         writer = Some(AccountLock::stopped(old).map_err(|failure| {
-            if failure
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
-            {
+            if crate::store::is_account_lock_held(&failure) {
                 error(
                     "admin_routing_runtime_active",
                     "Stop the controller before changing API routing.",

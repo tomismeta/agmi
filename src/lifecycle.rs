@@ -1067,10 +1067,7 @@ async fn rotate_inner(
     };
     let acquire_stopped = |config: &Config| -> Result<AccountLock> {
         AccountLock::stopped(config).map_err(|error| {
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
-            {
+            if crate::store::is_account_lock_held(&error) {
                 LifecycleError {
                     code: "credential_rotation_requires_stop",
                     message: "Stop the controller before rotating this credential; no replacement was saved.",
