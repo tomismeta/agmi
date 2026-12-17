@@ -250,7 +250,14 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             "next_actions": [action(config, &["epoch", "--help"], false), action(config, &["config", "check"], false)]
         });
     }
-    if let Some(err) = error.downcast_ref::<agmi::store::LaneControlError>() {
+    if let Some(err) = error
+        .downcast_ref::<agmi::store::LaneControlError>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<agmi::store::LaneControlError>())
+        })
+    {
         use agmi::store::LaneControlError;
         let next_actions = match err {
             LaneControlError::Conflict => vec![
@@ -766,6 +773,9 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                 | "hosted_identity_invalid_response" | "hosted_identity_legacy_unknown"
                 | "hosted_identity_authentication_failed" => (&["reads"], false),
                 "hosted_identity_mismatch" => (&["config", "show"], false),
+                "lane_control_state_missing" | "lane_control_continuity" => {
+                    (&["recover", "rebind"], false)
+                }
                 "not_initialized" => (&["run", "--help"], false),
                 _ => (&["status"], false),
             };
@@ -775,6 +785,7 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                 "not_initialized" => Some("A run invocation may perform real work, including with --once. Inspect controller ownership and configured modes before starting it."),
                 "assignment_access_unverified" => Some("Inspect the recorded public assignment read and its deadline. This read does not use the account credential."),
                 "local_evidence_unavailable" => Some("Inspect local state access and integrity without deleting, replacing or opening a second writer on the journal."),
+                "lane_control_state_missing" | "lane_control_continuity" => Some("Account, journal, or lane-gate continuity is broken (common after VM replacement or moving state_dir). Stop all controllers, preserve all journal and lock files (never delete state or hand-edit .binding), and preview recovery with `agmi recover rebind`."),
                 "state_disk_space_low" | "state_disk_headroom_low" | "state_disk_space_unavailable" => Some("Inspect state filesystem capacity and access. Preserve the journal, WAL, retained evidence and credentials; do not delete state to free space."),
                 "clock_regressed" => Some("Inspect host clock synchronization before trusting age or deadline evidence."),
                 "identity_mismatch" => Some("Restore the configuration for this journal's existing identity. Do not replace its account or erase state."),

@@ -460,9 +460,10 @@ impl Binding {
                     .verified_anchor_device_shift(path, live.device)?
                     .is_some())
         {
-            bail!(
+            return Err(anyhow::anyhow!(
                 "writer inode differs from immutable account binding; authoritative recovery required"
-            );
+            )
+            .context(LaneControlError::Continuity));
         }
         lane_control::check_file_identity(path, metadata)?;
         Ok(())
@@ -479,9 +480,10 @@ impl Binding {
                     .verified_anchor_device_shift(path, live.device)?
                     .is_some())
         {
-            bail!(
+            return Err(anyhow::anyhow!(
                 "account admission inode differs from immutable account binding; authoritative recovery required"
-            );
+            )
+            .context(LaneControlError::Continuity));
         }
         lane_control::check_file_identity(path, metadata)
     }
@@ -490,7 +492,10 @@ impl Binding {
         if self.identity != digest(identity(config)?)
             || self.location != fs::canonicalize(&config.state_dir)?.to_string_lossy()
         {
-            bail!("account admission binding context differs from configuration");
+            return Err(anyhow::anyhow!(
+                "account admission binding context differs from configuration"
+            )
+            .context(LaneControlError::Continuity));
         }
         Ok(())
     }
@@ -923,9 +928,10 @@ impl AccountLock {
         let Some((old_dev, new_dev)) =
             binding.verified_anchor_device_shift(&writer_path, live_writer.device)?
         else {
-            bail!(
+            return Err(anyhow::anyhow!(
                 "writer inode differs from immutable account binding; authoritative recovery required"
-            );
+            )
+            .context(LaneControlError::Continuity));
         };
 
         let (existing, _version) = if allow_format4_authority {
@@ -939,10 +945,12 @@ impl AccountLock {
         migration::ensure_complete(&existing.db)?;
         existing.check_config_identity(config)?;
         let (db_id, db_seq) = existing.database_identity()?;
-        anyhow::ensure!(
-            db_id == binding.database_id && db_seq >= binding.dispatch_sequence,
-            "bound journal identity or dispatch witness mismatch"
-        );
+        if !(db_id == binding.database_id && db_seq >= binding.dispatch_sequence) {
+            return Err(
+                anyhow::anyhow!("bound journal identity or dispatch witness mismatch")
+                    .context(LaneControlError::Continuity),
+            );
+        }
         if adopt && !existing.routing_matches_config(config)? {
             bail!("adoption requires matching existing routing evidence");
         }

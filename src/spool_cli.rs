@@ -25,7 +25,7 @@ pub(crate) enum SpoolCommand {
         /// Declarative default preset (`webhook` or `polling`).
         #[arg(long, value_parser = ["webhook", "polling"])]
         preset: Option<String>,
-        /// Maximum concurrent in-flight slots (1..=64).
+        /// Maximum concurrent in-flight slots (1..=64; default 1; use --slots 2 for shared Answer+Judge spools with concurrent workers).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
         slots: Option<u32>,
         /// Minimum viable attempt budget in seconds.

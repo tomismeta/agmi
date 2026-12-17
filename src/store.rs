@@ -778,17 +778,40 @@ impl Store {
                 || binding.identity != digest(&stored)
                 || binding.location != fs::canonicalize(&config.state_dir)?.to_string_lossy()
             {
-                bail!("bound journal identity or dispatch witness mismatch");
+                return Err(
+                    anyhow::anyhow!("bound journal identity or dispatch witness mismatch")
+                        .context(LaneControlError::Continuity),
+                );
             }
             // Unanchored metadata is inspectable, but never grants mutation.
             if binding.writer_inode.is_some() {
                 let writer_path = path.with_extension("writer");
-                let writer = lane_control::opened_file(&writer_path, false, false)?;
+                let writer =
+                    lane_control::opened_file(&writer_path, false, false).map_err(|err| {
+                        if err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            err.context(LaneControlError::MissingState)
+                        } else {
+                            err
+                        }
+                    })?;
                 binding.check_writer(&writer_path, &writer.metadata()?)?;
             }
             if binding.admission_inode.is_some() {
                 let admission_path = path.with_extension("admission");
-                let admission = lane_control::opened_file(&admission_path, false, false)?;
+                let admission =
+                    lane_control::opened_file(&admission_path, false, false).map_err(|err| {
+                        if err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            err.context(LaneControlError::MissingState)
+                        } else {
+                            err
+                        }
+                    })?;
                 binding.check_admission(&admission_path, &admission.metadata()?)?;
             }
         }

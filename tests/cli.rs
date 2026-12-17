@@ -3297,8 +3297,52 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     assert!(lock_dir.join(format!("{key}.binding")).exists());
     assert!(!fake_home.join(".agmi-account-locks").exists());
 
-    // 8. Human-mode apply output must NOT print stale LOST WITNESS warning (W5C-12).
+    // 8. Wave 5D: missing locks surface typed `lane_control_state_missing` in BOTH `health` and `status`!
     cleanup_locks();
+    let health_missing = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "health"])
+        .output()
+        .unwrap();
+    assert!(!health_missing.status.success());
+    let hmv: serde_json::Value = serde_json::from_slice(&health_missing.stdout).unwrap();
+    assert_eq!(
+        hmv["data"]["issues"],
+        serde_json::json!(["lane_control_state_missing"])
+    );
+    let hm_actions = serde_json::to_string(&hmv["data"]["next_actions"]).unwrap();
+    assert!(hm_actions.contains("rebind"), "{hm_actions}");
+
+    let health_sum_missing = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "health",
+            "--summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(!health_sum_missing.status.success());
+    let hsm_s = String::from_utf8_lossy(&health_sum_missing.stdout);
+    assert!(
+        hsm_s.contains("Authority continuity broken · preserve files and run agmi recover rebind"),
+        "{hsm_s}"
+    );
+
+    let status_missing = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "status"])
+        .output()
+        .unwrap();
+    assert!(!status_missing.status.success());
+    let smv: serde_json::Value = serde_json::from_slice(&status_missing.stderr).unwrap();
+    assert_eq!(smv["error"]["code"], "lane_control_state_missing");
+    assert!(
+        serde_json::to_string(&smv["error"]["next_actions"])
+            .unwrap()
+            .contains("rebind"),
+        "{smv}"
+    );
+
+    // 9. Human-mode apply output must NOT print stale LOST WITNESS warning (W5C-12).
     let prev2 = binary()
         .args([
             "--config",
@@ -3343,6 +3387,44 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     let stv: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(stv["data"]["initialized"], true);
     assert_eq!(stv["data"]["paused"], true);
+
+    // 10. Wave 5D: binding location mismatch surfaces typed `lane_control_continuity` in BOTH `health` and `status`!
+    let binding_path = lock_dir.join(format!("{key}.binding"));
+    let mut binding_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&binding_path).unwrap()).unwrap();
+    binding_json["location"] = serde_json::json!("/nonexistent/prior/state_dir");
+    fs::write(&binding_path, serde_json::to_vec(&binding_json).unwrap()).unwrap();
+
+    let health_cont = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "health"])
+        .output()
+        .unwrap();
+    assert!(!health_cont.status.success());
+    let hcv: serde_json::Value = serde_json::from_slice(&health_cont.stdout).unwrap();
+    assert_eq!(
+        hcv["data"]["issues"],
+        serde_json::json!(["lane_control_continuity"])
+    );
+    assert!(
+        serde_json::to_string(&hcv["data"]["next_actions"])
+            .unwrap()
+            .contains("rebind"),
+        "{hcv}"
+    );
+
+    let status_cont = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "status"])
+        .output()
+        .unwrap();
+    assert!(!status_cont.status.success());
+    let scv: serde_json::Value = serde_json::from_slice(&status_cont.stderr).unwrap();
+    assert_eq!(scv["error"]["code"], "lane_control_continuity");
+    assert!(
+        serde_json::to_string(&scv["error"]["next_actions"])
+            .unwrap()
+            .contains("rebind"),
+        "{scv}"
+    );
 
     cleanup_locks();
 }

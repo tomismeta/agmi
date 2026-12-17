@@ -4,6 +4,8 @@
 pub(crate) const DIAGNOSTIC_REASONS: &[&str] = &[
     "not_initialized",
     "local_evidence_unavailable",
+    "lane_control_state_missing",
+    "lane_control_continuity",
     "identity_mismatch",
     "api_routing_mismatch",
     "config_reload_rejected",

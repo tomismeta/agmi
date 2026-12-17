@@ -469,31 +469,73 @@ fn is_automatic_upstream_wait(view: &HealthSummaryView) -> bool {
         && view.participation.status.as_deref() == Some("degraded_waiting_automatically")
 }
 
+fn is_unmanaged_heartbeat_ok(view: &HealthSummaryView) -> bool {
+    view.controller.process_reason.as_deref() == Some("unmanaged_installation")
+        && view.controller.component_state.as_deref() == Some("ok")
+        && view.controller.heartbeat_age_seconds.is_some()
+        && view.controller.state.as_deref() != Some("stopped")
+        && view.controller.reload_blocked != Some(true)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpstreamDegradedKind {
     Outage,
     Restriction,
+    StaleEvidence,
 }
 
 fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKind> {
-    if view.healthy != Some(false) || is_automatic_upstream_wait(view) || !ctrl_upstream_ok(view) {
+    let ctrl_healthy = ctrl_upstream_ok(view) || is_unmanaged_heartbeat_ok(view);
+    if view.healthy != Some(false) || is_automatic_upstream_wait(view) || !ctrl_healthy {
         return None;
     }
+    let has_any_blocked = LaneId::NAMES.iter().any(|l| {
+        view.participation
+            .lanes
+            .get(*l)
+            .is_some_and(|info| info.state.as_deref() == Some("blocked"))
+            || view.components.component(l).state.as_deref() == Some("blocked")
+    });
     if LaneId::NAMES.iter().any(|l| {
-        let lane_needs_operator = view.participation.lanes.get(*l).is_some_and(|info| {
-            info.intervention.as_deref() == Some("operator_required")
-                || (info.state.as_deref() == Some("blocked")
-                    && !(info.reason.as_deref() == Some("shared_server_restriction")
-                        && info.intervention.as_deref() == Some("automatic_recovery")))
-        });
+        let info = view.participation.lanes.get(*l);
         let comp = view.components.component(l);
-        let comp_blocked = comp.state.as_deref() == Some("blocked")
-            && (comp.reasons.is_empty()
-                || !comp
-                    .reasons
-                    .iter()
-                    .all(|r| r == "shared_server_restriction"));
-        lane_needs_operator || comp_blocked
+        let lane_operator =
+            info.is_some_and(|i| i.intervention.as_deref() == Some("operator_required"));
+        let lane_upstream_blocked = info.is_some_and(|i| {
+            i.intervention.as_deref() == Some("automatic_recovery")
+                && matches!(
+                    i.reason.as_deref(),
+                    Some(
+                        "shared_server_restriction" | "api_dependency_unavailable" | "read_backoff"
+                    )
+                )
+        });
+        let comp_upstream_blocked = !comp.reasons.is_empty()
+            && comp.reasons.iter().all(|r| {
+                matches!(
+                    r.as_str(),
+                    "shared_server_restriction"
+                        | "api_dependency_unavailable"
+                        | "hosted_identity_unavailable"
+                        | "admission_blocked"
+                )
+            })
+            && comp.reasons.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "shared_server_restriction"
+                        | "api_dependency_unavailable"
+                        | "hosted_identity_unavailable"
+                )
+            });
+        let lane_blocked_locally = info.is_some_and(|i| {
+            i.state.as_deref() == Some("blocked")
+                && !lane_upstream_blocked
+                && !comp_upstream_blocked
+        });
+        let comp_blocked_locally =
+            comp.state.as_deref() == Some("blocked") && !comp_upstream_blocked;
+        lane_operator || lane_blocked_locally || comp_blocked_locally
     }) {
         return None;
     }
@@ -525,6 +567,39 @@ fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKi
         Some(UpstreamDegradedKind::Outage)
     } else if view.issues.iter().any(|i| i == "shared_server_restriction") {
         Some(UpstreamDegradedKind::Restriction)
+    } else if !has_any_blocked
+        && LaneId::NAMES.iter().all(|l| {
+            view.participation.lanes.get(*l).is_none_or(|info| {
+                matches!(
+                    info.state.as_deref(),
+                    Some("ok" | "disabled" | "unknown") | None
+                )
+            }) && matches!(
+                view.components.component(l).state.as_deref(),
+                Some("ok" | "disabled" | "unknown") | None
+            )
+        })
+        && view.issues.iter().any(|i| {
+            matches!(
+                i.as_str(),
+                "challenge_observation_stale"
+                    | "challenge_unobserved"
+                    | "hosted_identity_unobserved"
+                    | "hosted_identity_invalid_response"
+            )
+        })
+        && view.issues.iter().all(|i| {
+            matches!(
+                i.as_str(),
+                "challenge_observation_stale"
+                    | "challenge_unobserved"
+                    | "work_evidence_unavailable"
+                    | "hosted_identity_unobserved"
+                    | "hosted_identity_invalid_response"
+            )
+        })
+    {
+        Some(UpstreamDegradedKind::StaleEvidence)
     } else {
         None
     }
@@ -598,12 +673,34 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
             None => "Upstream wait · automatic recovery · no operator action".to_owned(),
         };
     }
+    if view.issues.iter().any(|i| {
+        matches!(
+            i.as_str(),
+            "lane_control_state_missing" | "lane_control_continuity"
+        )
+    }) {
+        return "Authority continuity broken · preserve files and run agmi recover rebind"
+            .to_owned();
+    }
     match upstream_degraded_kind(view) {
         Some(UpstreamDegradedKind::Outage) => {
-            return "Sustained upstream outage · automatic retry active".to_owned();
+            return if is_unmanaged_heartbeat_ok(view) {
+                "Upstream unavailable · controller heartbeat recent (unmanaged process)"
+            } else {
+                "Sustained upstream outage · automatic retry active"
+            }
+            .to_owned();
         }
         Some(UpstreamDegradedKind::Restriction) => {
-            return "Upstream retry restriction · automatic retry active".to_owned();
+            return if is_unmanaged_heartbeat_ok(view) {
+                "Upstream retry restriction · controller heartbeat recent (unmanaged process)"
+            } else {
+                "Upstream retry restriction · automatic retry active"
+            }
+            .to_owned();
+        }
+        Some(UpstreamDegradedKind::StaleEvidence) => {
+            return "Participation evidence stale · inspect reads".to_owned();
         }
         None => {}
     }
@@ -634,7 +731,11 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
             ui.warn("degraded")
         }
         Some(false) if degraded == Some(UpstreamDegradedKind::Outage) => {
-            ui.warn("degraded (sustained upstream)")
+            if is_unmanaged_heartbeat_ok(&view) {
+                ui.warn("degraded (upstream)")
+            } else {
+                ui.warn("degraded (sustained upstream)")
+            }
         }
         Some(false) if degraded == Some(UpstreamDegradedKind::Restriction) => {
             ui.warn("degraded (upstream restriction)")

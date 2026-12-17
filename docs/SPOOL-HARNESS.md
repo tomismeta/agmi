@@ -28,7 +28,7 @@ Choose any writable persistent local mount (default `~/.local/share/agmi/spool`;
   ```sh
   agmi spool init --preset webhook
   ```
-  Defaults: `slots=1`, `context_isolation=isolated`, `tool_isolation=transport_only`, `credential_separation=none`, `min_budget_seconds=120`, `min_claim_seconds=60`, `slot_on_timeout=free`.
+  Defaults: `slots=1`, `context_isolation=isolated`, `tool_isolation=transport_only`, `credential_separation=none`, `min_budget_seconds=120`, `min_claim_seconds=60`, `slot_on_timeout=free`. For a shared Answer+Judge spool whose workers can execute concurrently (such as Grok Bot's main session + isolated grader), initialize with `--slots 2` (`agmi spool init --preset webhook --slots 2`) to avoid `spool_busy` contention when both lanes fire together. Keep `slots=1` for serialized or procedural single-worker hosts. Because `spool.json` is immutable, changing slot count later requires draining to idle (`agmi pause --drain-seconds 300`, stop controller, confirm `agmi spool list` is empty) and initializing a fresh spool directory (or replacing the idle spool).
 
 - **Polling-hook agents (e.g. Muse):**
   ```sh
@@ -81,7 +81,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 Once `v0.6.0` is published on GitHub Releases, `install.sh` and the public static Linux `x86_64` musl release tarball + `SHA256SUMS` + `SHA256SUMS.sig` work with `curl` (no `gh` login required) on both glibc and musl Linux distributions.
 
 ### Step 2: Connect your existing account & key (paused, `read_only`)
-> **Already running an older `agmi` install?** Keep your existing `config.toml` and bound `state_dir`, and **skip `agmi init`**. Before applying the Step 3 active config patch or running `agmi run --once`, run `agmi pause`, stop the running controller cleanly, and confirm `agmi --json status` reports `paused: true` and `dispatch_in_flight=0`. Running `init` against a new `state_dir` creates an unbound directory that will conflict with your existing account binding.
+> **Already running an older `agmi` install?** Keep your existing `config.toml` and bound `state_dir`, and **skip `agmi init`**. Before applying the Step 3 active config patch or running `agmi run --once`, run `agmi pause`, stop the running controller cleanly, and confirm `agmi --json status` reports `paused: true` and `data.operational_disposition.in_flight == 0`. Running `init` against a new `state_dir` creates an unbound directory that will conflict with your existing account binding.
 >
 > **File & lock-directory requirements:** `config.toml`, your API key file, and `webhook_secret_file` must be private regular files (symlinks are refused). `agmi`'s single-writer lock directory is fixed to your OS user's passwd home (`~/.agmi-account-locks`, non-configurable) and must survive host/container restores as a real directory; if a restore resets `~/.agmi-account-locks`, changes inodes, or you relocate `state_dir`, stop all controllers and use the explicit preview/apply workflow in [`agmi recover rebind`](#8-vm-replacement-lock-loss--box-migration-agmi-recover-rebind) (never delete locks or hand-edit `.binding`).
 
@@ -95,7 +95,9 @@ This verifies your existing key against MinePOA, provisions `~/.config/agmi/conf
 1. Generate a private `0600` webhook signing secret (`32..=4096` bytes; at most one trailing `\n` or `\r\n` is stripped, and oversized files are rejected) under `umask 077` with no-clobber creation so it is never world-readable, and initialize the spool:
    ```sh
    (umask 077 && set -C && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > ~/.config/agmi/spool-webhook.secret)
-   agmi spool init --preset webhook
+   # Use --slots 2 when Answer and Judge share one spool and your workers can run concurrently
+   # (keep the default --slots 1 for serialized/single-worker setups).
+   agmi spool init --preset webhook --slots 2
    ```
    > **HMAC key encoding:** `agmi` feeds the **raw bytes** of `webhook_secret_file` (minus at most one trailing `\n` or `\r\n`) directly into HMAC-SHA256. The command above writes 64 ASCII hex characters — configure your webhook receiver to use those **64 ASCII/UTF-8 bytes as raw text** (do **not** hex-decode them), or every signature check will fail.
 2. Patch `config.toml` cleanly from `init`'s defaults onto `harness = "spool"` using `data.file_revision` from `config check` (replace `https://your-grokbot-webhook.example/agmi`; set Answer `context_isolation` to `"procedural"` if Answer runs in your main session while Judge runs in an isolated grader; if you want a staged cutover, keep lanes at `"read_only"` first to verify reads/config before switching to `"active"` — note `read_only` exercises reads only, not spool inference):
@@ -155,13 +157,13 @@ This verifies your existing key against MinePOA, provisions `~/.config/agmi/conf
 ### Step 4: Verify paused, wire webhook, then resume
 ```sh
 agmi config check
-agmi run --once          # initializes journal while paused; zero inference or submissions
+agmi run --once          # while paused: initializes/reconciles journal locally with zero inference or submissions (if resumed with active lanes, `run --once` WILL perform real work/submissions!)
 agmi spool health --json
 ```
 - **Webhook receiver setup, self-test & routing:**
   - Load the exact raw bytes of `~/.config/agmi/spool-webhook.secret` (without hex-decoding) on your webhook receiver.
   - `agmi` sends `POST webhook_url` with body-free JSON `{"request_id":"<uuid>","task":"answer|judge|sharpen|select"}` (no prompt text travels over the webhook; workers read prompts locally via `agmi spool show`) and header `X-Agmi-Signature: t=<unix_ts>,v1=<hmac_sha256_hex>` computed over `"<unix_ts>.<raw_body>"`. Verify the HMAC in constant time against the **raw HTTP request body** and reject stale `t=` timestamps (for example `> 300s` old).
-  - **Optional self-test before going live:** Handle authenticated ping payloads `{"event":"agmi.webhook.ping","lane":"answer|judge","ping":true}` (returning HTTP `200`) **before** normal `request_id` claim routing, then run `agmi lane webhook-test answer` (preview; never reads secret) and `agmi lane webhook-test answer --confirm` to verify HTTPS reachability and receiver-side HMAC enforcement without touching the spool or journal.
+  - **Optional self-test before going live:** Handle authenticated ping payloads `{"event":"agmi.webhook.ping","lane":"answer|judge","ping":true}` (returning HTTP `200`) **before** normal `request_id` claim routing, then run `agmi lane webhook-test answer` (preview; never reads secret) and `agmi lane webhook-test answer --confirm` to verify HTTPS reachability and receiver acceptance of the signed request without touching the spool or journal (HTTP `2xx` confirms acceptance, not that the receiver actually enforced HMAC verification — confirm signature checking in your receiver logs or with an invalid-signature negative test).
   - Route `task == "judge"` directly to an isolated grader worker **without** opening `requests/<id>.json` in the main session.
   - Always pass `--spool-dir <path>` on worker `agmi spool` commands whenever your spool is not at the default `~/.local/share/agmi/spool` (otherwise `agmi spool` silently targets the default path):
     - `agmi spool claim <id> --spool-dir ~/.local/share/agmi/spool --claim-file <private> --json` (exits `10`–`13` -> stop silently)
@@ -300,7 +302,7 @@ agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json
 
 - **VM / host replacement (lost witness):** `~/.agmi-account-locks` was wiped while your journal survived on persistent storage. Because `.binding` is absent, `agmi` **cannot prove** an older journal snapshot was not restored after an executed dispatch — you must externally confirm all former controllers/supervisors are stopped and your journal+WAL is the latest copy, then pass `--acknowledge-lost-witness`.
 - **Inode / lane-gate repair:** `~/.agmi-account-locks` exists with a valid `.binding` (`journal.dispatch_sequence >= binding.dispatch_sequence`), but one or more lock files changed inode or went missing.
-- **Clean box migration / `state_dir` relocation:** Move an existing journal cleanly to a new directory or fresh host without re-initializing or losing history (`config apply` intentionally forbids mutating an initialized `state_dir`):
+- **Clean box migration / single-directory portable layout / `state_dir` relocation:** You can keep **every persistent deployment artifact inside one self-contained directory** (e.g. `<root>/bin/agmi`, `<root>/config.toml`, `<root>/api.key`, `<root>/guidance/`, sibling `<root>/state/` and `<root>/spool/`, using relative paths inside `config.toml` which resolve relative to `config.toml`). Only the host-wide single-writer lock directory (`~/.agmi-account-locks`) stays fixed to the OS passwd home so two copies of `<root>/` can never double-submit for the same account. To move an existing journal cleanly to a new directory or fresh host without re-initializing or losing history (`config apply` intentionally forbids mutating an initialized `state_dir`):
   1. Drain and stop the old controller (`agmi pause --drain-seconds 300`, stop the service/supervisor, and confirm zero running processes on the old host).
   2. Move the entire journal atomically — `state.sqlite3` **together with any `state.sqlite3-wal`, `state.sqlite3-shm`, and `state.sqlite3-journal` sidecars** — into the private (`0700`) destination `state_dir`, ensuring no database or sidecar remains at the old path.
   3. Supply the target `config.toml` pointing at the new `state_dir` with **unchanged immutable network identity** (`chain`, `address`, `base_url`, `credential_file`) and matching `[network.api]` routing (remember relative paths inside `config.toml` resolve relative to `config.toml`).

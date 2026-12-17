@@ -724,6 +724,8 @@ fn has_core_issue(issues: &[String]) -> bool {
                 | "no_active_capabilities"
                 | "effective_policy_unavailable"
                 | "local_evidence_unavailable"
+                | "lane_control_state_missing"
+                | "lane_control_continuity"
                 | "state_disk_space_low"
                 | "state_disk_space_unavailable"
                 | "config_missing"

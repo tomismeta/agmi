@@ -3634,3 +3634,112 @@ fn w5a_health_summary_unmanaged_controller_and_no_false_warmup_masking() {
     assert!(!rendered.contains("warming up"), "{rendered}");
     assert!(!rendered.contains("no operator action"), "{rendered}");
 }
+
+#[test]
+fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continuity() {
+    let ui = super::ui::Ui::fixed(1_700_000_100);
+
+    // 1. Exact E214 issue pair on unmanaged host with fresh heartbeat: honest stale evidence, never Local/lane blocker.
+    let e214_stale = json!({
+        "healthy": false,
+        "attention_required": true,
+        "sampled_at": 1_700_000_100_i64,
+        "current_epoch": {"epoch": 214, "status": "answered"},
+        "controller": {
+            "state": "unknown",
+            "component_state": "ok",
+            "process_reason": "unmanaged_installation",
+            "heartbeat_age_seconds": 4,
+            "state_free_mib": 9000,
+            "reload_blocked": false
+        },
+        "participation": {
+            "status": "blocked",
+            "hosted_identity": "verified",
+            "lanes": {
+                "answer": {"state": "unknown", "progress": "working"},
+                "judge": {"state": "unknown", "progress": "working"},
+                "mine": {"state": "unknown", "progress": "working"}
+            }
+        },
+        "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+        "issues": ["challenge_observation_stale", "work_evidence_unavailable"],
+        "warnings": [],
+        "next_actions": []
+    });
+    let stale_out = render_human("health_summary", &e214_stale, &ui);
+    assert!(stale_out.contains("attention required"), "{stale_out}");
+    assert!(
+        stale_out.contains("Participation evidence stale · inspect reads"),
+        "{stale_out}"
+    );
+    assert!(!stale_out.contains("Local/lane blocker"), "{stale_out}");
+    assert!(!stale_out.contains("Local fault"), "{stale_out}");
+    assert!(!stale_out.contains("no operator action"), "{stale_out}");
+
+    // 2. Explicit upstream outage on unmanaged host with fresh heartbeat (incl. upstream-blocked lanes).
+    let mut unmanaged_outage = e214_stale.clone();
+    unmanaged_outage["issues"] = json!([
+        "api_dependency_unavailable",
+        "shared_server_restriction",
+        "admission_blocked",
+        "challenge_observation_stale"
+    ]);
+    unmanaged_outage["components"] = json!({
+        "answer": {"state": "blocked", "reasons": ["shared_server_restriction", "admission_blocked"]},
+        "judge": {"state": "blocked", "reasons": ["api_dependency_unavailable", "admission_blocked"]},
+        "mine": {"state": "degraded", "reasons": ["api_dependency_unavailable"]}
+    });
+    unmanaged_outage["participation"]["lanes"]["answer"] = json!({
+        "state": "blocked",
+        "progress": "waiting",
+        "intervention": "automatic_recovery",
+        "reason": "shared_server_restriction"
+    });
+    let outage_out = render_human("health_summary", &unmanaged_outage, &ui);
+    assert!(outage_out.contains("degraded (upstream)"), "{outage_out}");
+    assert!(
+        outage_out
+            .contains("Upstream unavailable · controller heartbeat recent (unmanaged process)"),
+        "{outage_out}"
+    );
+    assert!(!outage_out.contains("Local/lane blocker"), "{outage_out}");
+    assert!(
+        !outage_out.contains("automatic retry active"),
+        "{outage_out}"
+    );
+
+    // 3. Mixed genuine local operator_required fault MUST stay Local/lane blocker!
+    let mut mixed_local = unmanaged_outage.clone();
+    mixed_local["participation"]["lanes"]["judge"] = json!({
+        "state": "degraded",
+        "progress": "blocked",
+        "intervention": "operator_required",
+        "reason": "read_authentication_failed"
+    });
+    let mixed_out = render_human("health_summary", &mixed_local, &ui);
+    assert!(mixed_out.contains("attention required"), "{mixed_out}");
+    assert!(mixed_out.contains("Local/lane blocker"), "{mixed_out}");
+
+    // 4. Genuine controller local fault (stale/unhealthy controller) MUST stay Local fault!
+    let mut dead_ctrl = e214_stale.clone();
+    dead_ctrl["controller"]["component_state"] = json!("degraded");
+    let dead_out = render_human("health_summary", &dead_ctrl, &ui);
+    assert!(dead_out.contains("attention required"), "{dead_out}");
+    assert!(
+        dead_out.contains("Local fault · operator action required"),
+        "{dead_out}"
+    );
+
+    // 5. Broken continuity surfaces plain-language recover rebind guidance in health --summary!
+    let mut continuity = e214_stale;
+    continuity["controller"]["component_state"] = json!("unknown");
+    continuity["issues"] = json!(["lane_control_state_missing"]);
+    let cont_out = render_human("health_summary", &continuity, &ui);
+    assert!(cont_out.contains("attention required"), "{cont_out}");
+    assert!(
+        cont_out
+            .contains("Authority continuity broken · preserve files and run agmi recover rebind"),
+        "{cont_out}"
+    );
+}

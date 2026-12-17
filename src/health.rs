@@ -514,19 +514,29 @@ fn check_with(
     };
     let status = match loaded {
         Ok(status) => status,
-        Err(_) => {
+        Err(err) => {
+            let reason = match err
+                .downcast_ref::<crate::store::LaneControlError>()
+                .or_else(|| {
+                    err.chain()
+                        .find_map(|cause| cause.downcast_ref::<crate::store::LaneControlError>())
+                }) {
+                Some(crate::store::LaneControlError::MissingState) => "lane_control_state_missing",
+                Some(crate::store::LaneControlError::Continuity) => "lane_control_continuity",
+                _ => "local_evidence_unavailable",
+            };
             let mut report = json!({
                 "components":unknown_components(),
-                "work":unknown_work("local_evidence_unavailable"),
-                "intervention":unknown_intervention("local_evidence_unavailable"),
+                "work":unknown_work(reason),
+                "intervention":unknown_intervention(reason),
                 "healthy":false,"attention_required":true,
-                "issues":["local_evidence_unavailable"],"warnings":[],
-                "operational":{"status":"unknown","issues":["local_evidence_unavailable"]},
+                "issues":[reason],"warnings":[],
+                "operational":{"status":"unknown","issues":[reason]},
                 "risk":unknown_risk(),
                 "request_restrictions":Value::Null,
                 "assessment_scope":{"evidence":"local_only","state_filesystem":"not_assessed"},
                 "evidence":"local_only","mutations":false,"process_identity":"not_assessed",
-                "process_observation":{"state":"not_assessed","reason":"local_evidence_unavailable",
+                "process_observation":{"state":"not_assessed","reason":reason,
                     "evidence_scope":"managed_invocation_and_stable_file_object_not_checksum_attestation"}
             });
             operational_summary(&mut report);
@@ -2149,6 +2159,8 @@ fn unknown_issue(code: &str) -> bool {
             | "state_disk_space_unavailable"
             | "runtime_restored_observation_pending"
             | "local_evidence_unavailable"
+            | "lane_control_state_missing"
+            | "lane_control_continuity"
             | "work_evidence_unavailable"
             | "admission_evidence_unavailable"
             | "reconciliation_evidence_unavailable"
