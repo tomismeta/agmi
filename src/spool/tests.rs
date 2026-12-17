@@ -209,16 +209,18 @@ fn full_happy_path_claim_file_show_needed_respond_and_idempotency() {
 #[test]
 fn sixteen_way_preflight_slot_race_never_exceeds_single_slot() {
     let (_tmp, spool) = make_spool(SpoolPreset::Polling);
-    let path = spool.path().to_path_buf();
+    // Sharing `Arc<SpoolDir>` reuses only the read-only directory FDs while each
+    // `preflight_reserve()` opens fresh independent `.lock` and `slots/0` file
+    // descriptions for kernel `flock` contention (avoiding macOS 256-FD EMFILE).
+    let spool = Arc::new(spool);
     let start_barrier = Arc::new(Barrier::new(16));
     let done_barrier = Arc::new(Barrier::new(16));
     let mut handles = Vec::new();
     for _ in 0..16 {
-        let p = path.clone();
+        let s = Arc::clone(&spool);
         let start = Arc::clone(&start_barrier);
         let done = Arc::clone(&done_barrier);
         handles.push(std::thread::spawn(move || {
-            let s = SpoolDir::open_for_test(&p).unwrap();
             start.wait();
             let guard = s.preflight_reserve();
             // Hold guard until all 16 contenders have completed their reservation attempt.
@@ -618,4 +620,38 @@ fn w2_03_second_claim_refuses_to_overwrite_live_claim_file() {
 
     // A's proof still unlocks show() and respond().
     assert!(spool.show(&id_a, &shared_claim).is_ok());
+}
+
+#[test]
+fn w4_01_init_creates_missing_parent_at_0700_without_touching_existing_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = persistent_test_dir();
+    let existing_share = tmp.path().join("share");
+    std::fs::create_dir(&existing_share).unwrap();
+    std::fs::set_permissions(&existing_share, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let missing_agmi_parent = existing_share.join("agmi");
+    let spool_dir = missing_agmi_parent.join("spool");
+    init_spool_for_test(&spool_dir, SpoolPreset::Polling.defaults()).unwrap();
+
+    // Existing ancestor keeps its original 0755 mode; newly created parent and spool are 0700.
+    let share_mode = std::fs::symlink_metadata(&existing_share)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let agmi_mode = std::fs::symlink_metadata(&missing_agmi_parent)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let spool_mode = std::fs::symlink_metadata(&spool_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(share_mode, 0o755);
+    assert_eq!(agmi_mode, 0o700);
+    assert_eq!(spool_mode, 0o700);
 }

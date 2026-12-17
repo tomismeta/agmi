@@ -2694,3 +2694,127 @@ fn cli_human_and_json_verify_reads_in_flight_logs_diagnostics_and_triage_retirem
         "{doctor_text}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn w4_first_run_clarity_state_dir_untrusted_origin_and_missing_subcommand() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. M-F7: Missing subcommand exposes generic `expected_subcommands` from Clap metadata.
+    let out = binary().args(["--json", "operations"]).output().unwrap();
+    assert!(!out.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "invalid_arguments");
+    assert_eq!(err["error"]["details"]["reason"], "missing_subcommand");
+    assert_eq!(
+        err["error"]["details"]["expected_subcommands"],
+        serde_json::json!(["list"])
+    );
+
+    // 2. M-F2: `config apply --help` names `data.file_revision` explicitly.
+    let help = binary()
+        .args(["config", "apply", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("data.file_revision"), "{help_text}");
+
+    // 3. M-F3: `init --base-url https://minepoa.org` returns typed `initialization_invalid`
+    //    referencing `network.base_url` and `--network-config` (never generic `operation_failed`).
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("api.key");
+    fs::write(&key, "pk_valid_test_key_0000000000000000\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let cfg = dir.path().join("init-config.toml");
+    let out = binary()
+        .args(["--config", cfg.to_str().unwrap(), "--json"])
+        .args([
+            "init",
+            "--account",
+            "poa111111111111111111111111111111112",
+            "--base-url",
+            "https://minepoa.org",
+            "--api-key-file",
+            key.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "initialization_invalid");
+    assert_eq!(err["error"]["details"]["field"], "network.base_url");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("trusted_origins") && msg.contains("--network-config"),
+        "{msg}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("minepoa.org"));
+
+    // 4. M-F1: Non-0700 state_dir returns typed `state_dir_not_private` (never `operation_failed`),
+    //    and stale sidecar artifact returns typed `state_database_artifact_present`.
+    let state_dir = dir.path().join("state");
+    fs::create_dir(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let unique_chain = format!(
+        "w4-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    let cfg_body = format!(
+        "state_dir = {:?}\n\
+         [network]\n\
+         base_url = \"https://minepoa.com\"\n\
+         chain = {:?}\n\
+         address = \"poa111111111111111111111111111111112\"\n\
+         credential_file = {:?}\n\
+         trusted_origins = [\"https://minepoa.com\"]\n\
+         [capabilities.answer]\nmode = \"off\"\n\
+         [capabilities.judge]\nmode = \"off\"\n\
+         [capabilities.mine]\nmode = \"off\"\n",
+        state_dir.to_str().unwrap(),
+        unique_chain,
+        key.to_str().unwrap(),
+    );
+    let run_cfg = dir.path().join("run-config.toml");
+    fs::write(&run_cfg, cfg_body).unwrap();
+    fs::set_permissions(&run_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let out = binary()
+        .args([
+            "--config",
+            run_cfg.to_str().unwrap(),
+            "--json",
+            "run",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "state_dir_not_private", "{err}");
+
+    // Fix permissions to 0700 and place a stale WAL artifact -> typed `state_database_artifact_present`.
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(state_dir.join("state.sqlite3-wal"), b"stale").unwrap();
+    let out = binary()
+        .args([
+            "--config",
+            run_cfg.to_str().unwrap(),
+            "--json",
+            "run",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        err["error"]["code"], "state_database_artifact_present",
+        "{err}"
+    );
+}

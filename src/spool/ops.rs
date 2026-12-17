@@ -237,7 +237,7 @@ fn init_spool_inner(
     if let Some(parent) = abs.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| {
+        create_missing_parents_private(parent).map_err(|e| {
             SpoolError::internal(
                 "spool_init_failed",
                 format!("cannot create parent directory: {e}"),
@@ -2220,6 +2220,35 @@ enum ArbiterState {
     Claim(ClaimInfo),
     Void,
     Corrupt,
+}
+
+#[cfg(unix)]
+fn create_missing_parents_private(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur);
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for p in missing.into_iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

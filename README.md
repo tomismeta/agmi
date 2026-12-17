@@ -295,11 +295,13 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
-- **Rollback-safe `v0.5.1 <-> v0.6.0` (native harnesses):** stays on journal
+- **Rollback-safe `v0.5.1 <-> v0.6.0` (native harnesses only):** stays on journal
   format `5` with zero schema migration; `--drain-seconds` drains active
-  AnswerLoop runs cleanly before restarting the controller. Hosts using
-  `harness = "spool"` require `agmi >= v0.6.0`
-  ([Spool harness guide](docs/SPOOL-HARNESS.md)).
+  AnswerLoop runs cleanly before restarting the controller. **Spool upgrade
+  floor:** once a host has executed `harness = "spool"`, downgrading below
+  `v0.6.0` is unsupported even after switching `config.toml` back to a native
+  harness (`install.sh` refuses `< v0.6.0` when `harness = "spool"` is
+  configured; see [Spool harness guide](docs/SPOOL-HARNESS.md#7-diagnostics-recovery--upgrade-floor)).
 - **Journal upgrades (`format 4 -> 5`):** plain `agmi update` converts
   automatically and restores prior service, timer, boot, and pause intent
   (roll-forward only; older formats cannot reopen format `5`).

@@ -20,13 +20,13 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
 pub(super) fn validate_private_dir(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        bail!("state and lock directories must be real directories");
+        return Err(anyhow::Error::new(StateDirError::NotPrivate));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if metadata.uid() != crate::os::account::euid() || metadata.mode() & 0o077 != 0 {
-            bail!("state and lock directories must be owned by this user and private (0700)");
+            return Err(anyhow::Error::new(StateDirError::NotPrivate));
         }
     }
     Ok(())
@@ -115,9 +115,11 @@ pub(super) fn ensure_no_stale_database_artifacts(state_dir: &Path) -> Result<()>
         match fs::symlink_metadata(state_dir.join(name)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(_) => {
-                bail!(
-                    "unexpected existing database or sidecar artifact ({name}) in state directory; authoritative recovery required"
-                );
+                return Err(anyhow::Error::new(StateDirError::DatabaseArtifactPresent).context(
+                    format!(
+                        "unexpected existing database or sidecar artifact ({name}) in state directory; authoritative recovery required"
+                    ),
+                ));
             }
             Err(error) => return Err(error.into()),
         }

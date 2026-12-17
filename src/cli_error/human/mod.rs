@@ -2045,5 +2045,21 @@ mod tests {
         assert_eq!(actions[1]["kind"], "instruction");
         assert_eq!(actions[1]["authorization_required"], true);
         assert!(agmi::store::is_account_lock_held(&err));
+
+        // 6. M-F5: First-run uninitialized paused status renders calm summary line.
+        let pre_init = json!({
+            "initialized": false,
+            "paused": true,
+            "operational": { "status": "unknown" },
+            "components": {},
+            "lanes": {}
+        });
+        let status_out = render_human("status", &pre_init, &ui);
+        assert!(
+            status_out.contains(
+                "Configured · paused · journal not initialized · no runtime observations yet."
+            ),
+            "{status_out}"
+        );
     }
 }

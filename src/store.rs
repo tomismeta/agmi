@@ -124,6 +124,39 @@ impl std::fmt::Display for AccountLockHeldError {
 }
 impl std::error::Error for AccountLockHeldError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateDirError {
+    NotPrivate,
+    DatabaseArtifactPresent,
+}
+
+impl StateDirError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotPrivate => "state_dir_not_private",
+            Self::DatabaseArtifactPresent => "state_database_artifact_present",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotPrivate => {
+                "State or lock directory must be a real directory owned by this user with mode 0700 (fix permissions with chmod 0700 without deleting existing files)."
+            }
+            Self::DatabaseArtifactPresent => {
+                "Unexpected existing database or sidecar artifact in state directory; preserve existing files and inspect recovery prerequisites."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for StateDirError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+impl std::error::Error for StateDirError {}
+
 pub fn is_account_lock_held(error: &anyhow::Error) -> bool {
     error.is::<AccountLockHeldError>()
         || error

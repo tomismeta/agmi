@@ -109,7 +109,7 @@ impl ConfigDiagnostic {
         }
     }
 
-    pub(crate) fn field(field: &'static str, message: &'static str) -> Self {
+    pub fn field(field: &'static str, message: &'static str) -> Self {
         Self {
             field: Some(field),
             ..Self::new("field_invalid", message)

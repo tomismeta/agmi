@@ -54,8 +54,18 @@ fn network_options(
     if let Some(origin) = base_url {
         network.base_url = origin.into();
     }
-    network.origin()?;
-    network.api.validate()?;
+    network.origin().map_err(|_| {
+        agmi::config::ConfigDiagnostic::field(
+            "network.base_url",
+            "The selected base URL is not explicitly trusted. Pass --network-config with an authorized trusted_origins entry; --base-url alone does not authorize sending credentials to a new origin.",
+        )
+    })?;
+    network.api.validate().map_err(|_| {
+        agmi::config::ConfigDiagnostic::field(
+            "network.api",
+            "Invalid API endpoint paths; inspect the endpoint schema.",
+        )
+    })?;
     Ok(network)
 }
 
@@ -688,6 +698,7 @@ enum ConfigCommand {
     Schema,
     /// Validate and atomically apply a nested JSON merge patch from stdin, or manage origin fallback.
     Apply {
+        /// Expected config file revision: use `data.file_revision` from `config check` or `config show` (not `revision` or `effective_revision`).
         #[arg(long)]
         expected_revision: String,
         /// Target the optional `<config>.origins.toml` companion policy instead of `config.toml`.
@@ -1570,7 +1581,11 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 network_config.as_deref(),
                 chain.as_deref(),
                 base_url.as_deref(),
-            )?;
+            )
+            .context(lifecycle::LifecycleError {
+                code: "initialization_invalid",
+                message: "Initialization inputs are invalid; no identity verification was requested and no onboarding files were written.",
+            })?;
             if !*no_mirror && network_config.is_none() && network.is_shipped_minepoa() {
                 network.trusted_origins = vec![
                     admin::MINEPOA_PRIMARY_ORIGIN.into(),

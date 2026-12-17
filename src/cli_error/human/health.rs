@@ -28,6 +28,12 @@ pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
         sampled_part,
         ui.dim("(local evidence only)")
     );
+    if view.initialized == Some(false) && view.paused == Some(true) && op_status == "unknown" {
+        let _ = writeln!(
+            out,
+            "Configured · paused · journal not initialized · no runtime observations yet."
+        );
+    }
     let mut recency = Vec::new();
     for (secs, label) in [
         (view.heartbeat_age_seconds, "heartbeat"),

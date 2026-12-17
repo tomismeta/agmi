@@ -128,6 +128,45 @@ fn recognized_help_subcommand_path(
     path
 }
 
+fn expected_subcommands_for_args(args: &[std::ffi::OsString], root: &clap::Command) -> Vec<String> {
+    let mut current = root;
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let Some(text) = arg.to_str() else { break };
+        if text == "--" {
+            break;
+        }
+        if text == "--config" {
+            skip_next = true;
+            continue;
+        }
+        if text == "--json" || text.starts_with("--config=") {
+            continue;
+        }
+        if text.starts_with('-') {
+            break;
+        }
+        let Some(sub) = current
+            .get_subcommands()
+            .find(|candidate| candidate.get_name() == text)
+        else {
+            break;
+        };
+        current = sub;
+    }
+    let mut names: Vec<String> = current
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+        .map(|sub| sub.get_name().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 pub(crate) fn parser(
     error: &clap::Error,
     config: Option<&Path>,
@@ -164,9 +203,20 @@ pub(crate) fn parser(
             })
         })
         .collect();
+    let expected_subcommands = if matches!(
+        error.kind(),
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) {
+        expected_subcommands_for_args(args, &root)
+    } else {
+        Vec::new()
+    };
     let reason = match error.kind() {
         ErrorKind::MissingRequiredArgument => "missing_required_fields",
         ErrorKind::MissingSubcommand => "missing_subcommand",
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand if !expected_subcommands.is_empty() => {
+            "missing_subcommand"
+        }
         ErrorKind::ArgumentConflict => "conflicting_fields",
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => "invalid_field_value",
         _ => "invalid_arguments",
@@ -175,14 +225,18 @@ pub(crate) fn parser(
     help_path.push("--help".to_owned());
     let help_refs: Vec<&str> = help_path.iter().map(String::as_str).collect();
     let help = action(config, &help_refs, false);
+    let mut details = json!({
+        "reason": reason,
+        "fields": fields,
+        "missing_fields": if error.kind() == ErrorKind::MissingRequiredArgument { fields.clone() } else { Vec::new() }
+    });
+    if !expected_subcommands.is_empty() {
+        details["expected_subcommands"] = json!(expected_subcommands);
+    }
     json!({
         "code": "invalid_arguments",
         "message": "Invalid command arguments.",
-        "details": {
-            "reason": reason,
-            "fields": fields,
-            "missing_fields": if error.kind() == ErrorKind::MissingRequiredArgument { fields.clone() } else { Vec::new() }
-        },
+        "details": details,
         "next_actions": [help]
     })
 }
@@ -274,6 +328,21 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             "message": diag.to_string(),
             "details": diag,
             "next_actions": actions
+        });
+    }
+    if let Some(err) = error.downcast_ref::<agmi::store::StateDirError>() {
+        return json!({
+            "code": err.code(),
+            "message": err.message(),
+            "details": {},
+            "next_actions": [
+                action(config, &["config", "state-path"], false),
+                action(config, &["status"], false),
+                instr(
+                    "Inspect the state directory path, owner, permissions (0700), and any existing database files without deleting unexplained state.",
+                    true
+                )
+            ]
         });
     }
     if error.is::<agmi::store::AccountLockHeldError>() {
