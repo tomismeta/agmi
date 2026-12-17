@@ -238,6 +238,17 @@ pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
     crate::fs_util::sha256_hex(bytes.as_ref())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DrainJournalSnapshot {
+    pub database_id: String,
+    pub paused: bool,
+    pub generation: i64,
+    pub active_answerloops: u64,
+    pub generating_ops: u64,
+    pub dispatching_ops: u64,
+    pub spool_dirs: Vec<PathBuf>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Control {
     pub paused: bool,

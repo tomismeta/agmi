@@ -655,3 +655,49 @@ fn w4_01_init_creates_missing_parent_at_0700_without_touching_existing_ancestor(
     assert_eq!(agmi_mode, 0o700);
     assert_eq!(spool_mode, 0o700);
 }
+
+#[test]
+fn w5b_drain_probe_tracks_held_slot_and_live_request_without_double_counting() {
+    let (dir, sp) = make_spool(SpoolPreset::Webhook);
+    let idle = sp.drain_probe().unwrap();
+    assert_eq!(idle.active_requests, 0);
+    assert_eq!(idle.held_slots, 0);
+    assert_eq!(idle.corrupt_entries, 0);
+
+    // Preflight slot reservation holds slots/0 before request publication.
+    let slot = sp.preflight_reserve().unwrap();
+    let reserved = sp.drain_probe().unwrap();
+    assert_eq!(reserved.active_requests, 0);
+    assert_eq!(reserved.held_slots, 1);
+
+    // Published and claimed request reports active_requests=1, held_slots=0 (no claim double-count).
+    let req_id = new_uuid_v4().unwrap();
+    let req = test_payload(&req_id, SpoolTask::Answer, 120_000, 60_000);
+    let (waiter, idx) = sp.publish_request(slot, &req).unwrap();
+    let claim_path = dir.path().join("claim.tmp");
+    sp.claim(ClaimSelector::Id(req.request_id.clone()), &claim_path, "w1")
+        .unwrap();
+    let active = sp.drain_probe().unwrap();
+    assert_eq!(active.active_requests, 1);
+    assert_eq!(active.held_slots, 0);
+    assert_eq!(active.corrupt_entries, 0);
+
+    // Respond & collect clears request -> probe returns cleanly to zero.
+    sp.respond(
+        &req.request_id,
+        &claim_path,
+        "{\"ok\":true}".to_owned(),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(
+        sp.waiter_try_collect_response(&waiter, &idx)
+            .unwrap()
+            .is_some()
+    );
+    let done = sp.drain_probe().unwrap();
+    assert_eq!(done.active_requests, 0);
+    assert_eq!(done.held_slots, 0);
+    assert_eq!(done.corrupt_entries, 0);
+}

@@ -2756,6 +2756,34 @@ impl Config {
         (max_calls_per_run, slot_timeout_seconds, run_timeout_seconds)
     }
 
+    pub(crate) fn configured_spool_dirs(&self) -> Vec<PathBuf> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut push_model = |model: &ModelConfig| {
+            if model.harness == Harness::Spool
+                && let Some(spool) = &model.spool
+                && !spool.dir.as_os_str().is_empty()
+            {
+                seen.insert(spool.dir.clone());
+            }
+        };
+        push_model(&self.capabilities.answer.model);
+        push_model(&self.capabilities.judge.model);
+        if let Some(loop_cfg) = &self.capabilities.answer.preparation.answer_loop {
+            let base = &self.capabilities.answer.model;
+            for stage in [
+                loop_cfg.pitch_model.as_ref(),
+                loop_cfg.sharpen_model.as_ref(),
+                loop_cfg.select_model.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                push_model(&stage.to_model_config(base));
+            }
+        }
+        seen.into_iter().collect()
+    }
+
     pub(crate) fn effective_answer_loop(&self) -> Option<EffectiveAnswerLoop> {
         let loop_cfg = self.capabilities.answer.preparation.answer_loop.as_ref()?;
         if !loop_cfg.is_effective() {

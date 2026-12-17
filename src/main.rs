@@ -314,8 +314,12 @@ enum Command {
         #[command(subcommand)]
         command: LaneCommand,
     },
-    /// Durably prevent new submissions and model work.
-    Pause,
+    /// Durably prevent new submissions and model work; optionally drain active work first.
+    Pause {
+        /// Wait up to this many seconds for active AnswerLoop, native, and spool work to settle before pausing (1..=3600).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        drain_seconds: Option<u64>,
+    },
     /// Explicitly resume configured capabilities (does not change their modes).
     Resume,
     /// Abandon interrupted model-only work while stopped; never refunds execution exposure or resets sent requests.
@@ -475,6 +479,14 @@ enum LaneCommand {
         /// Acquisition deadline only; stalled OS I/O is not a hard wall-clock bound.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
         wait_seconds: u64,
+    },
+    /// Preview or send one signed HTTPS ping to a spool lane's configured webhook endpoint.
+    WebhookTest {
+        #[arg(value_parser = lane_parser())]
+        lane: String,
+        /// Authorize sending one bounded signed HTTPS ping attempt (preview only without --confirm).
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -1401,7 +1413,9 @@ fn managed_control_mutation(command: &Command) -> bool {
         | Command::Lane {
             command: LaneCommand::Pause { .. } | LaneCommand::Resume { .. },
         }
-        | Command::Pause
+        | Command::Pause {
+            drain_seconds: None,
+        }
         | Command::Resume
         | Command::RecoverModel
         | Command::Recover {
@@ -1909,22 +1923,28 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
     // Use the same lock order as config apply: source directory, then admission.
     // Keep the source snapshot stable until a control command establishes binding.
     let lane_deadline = match &cli.command {
-        Command::Lane { command } => {
-            let seconds = match command {
-                LaneCommand::Show { .. } => 30,
-                LaneCommand::Pause { wait_seconds, .. }
-                | LaneCommand::Resume { wait_seconds, .. } => *wait_seconds,
-            };
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds))
-        }
+        Command::Lane { command } => match command {
+            LaneCommand::Show { .. } => {
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30))
+            }
+            LaneCommand::Pause { wait_seconds, .. } | LaneCommand::Resume { wait_seconds, .. } => {
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(*wait_seconds))
+            }
+            LaneCommand::WebhookTest { .. } => None,
+        },
         _ => None,
     };
     let _configuration_guard = match &cli.command {
-        Command::Lane { .. } => Some(admin::lock_config_directory_until(
+        Command::Lane {
+            command:
+                LaneCommand::Show { .. } | LaneCommand::Pause { .. } | LaneCommand::Resume { .. },
+        } => Some(admin::lock_config_directory_until(
             &path,
             lane_deadline.expect("lane acquisition deadline"),
         )?),
-        Command::Pause
+        Command::Pause {
+            drain_seconds: None,
+        }
         | Command::Resume
         | Command::RecoverModel
         | Command::Recover {
@@ -1996,6 +2016,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     )?,
                 ))
             }
+            LaneCommand::WebhookTest { lane, confirm } => Ok((
+                "lane_webhook_test",
+                runtime::test_lane_webhook(&path, &config, work_kind(lane), *confirm).await?,
+            )),
         },
         Command::Config {
             command: ConfigCommand::StatePath,
@@ -2311,13 +2335,21 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 },
             ))
         }
-        Command::Pause => {
+        Command::Pause {
+            drain_seconds: None,
+        } => {
             agmi::store::set_paused_with_guard(&config, true, managed_control.as_mut())?;
             Ok((
                 "pause",
                 json!({"paused":true,"intent":"pause","controller_started":false,"server_auto_mining":"not_controlled"}),
             ))
         }
+        Command::Pause {
+            drain_seconds: Some(drain_seconds),
+        } => Ok((
+            "pause",
+            runtime::pause_with_drain(&path, *drain_seconds).await?,
+        )),
         Command::Resume => {
             agmi::store::set_paused_with_guard(&config, false, managed_control.as_mut())?;
             Ok((
@@ -3068,9 +3100,21 @@ async fn main() {
                     "applies_to": if *confirm { "mutation_request" } else { "mutation_when_executed" }
                 });
             }
+            if let Command::Lane {
+                command: LaneCommand::WebhookTest { confirm, .. },
+            } = &cli.command
+            {
+                data["authorization"] = json!({
+                    "required": true,
+                    "source": if *confirm { "explicit_confirmation" } else { "not_confirmed" },
+                    "confirmed": confirm,
+                    "dry_run": !confirm,
+                    "applies_to": if *confirm { "network_request" } else { "network_when_executed" }
+                });
+            }
             if matches!(
                 cli.command,
-                Command::Pause
+                Command::Pause { .. }
                     | Command::Resume
                     | Command::Doctor { repair: true, .. }
                     | Command::Run { .. }
@@ -3124,6 +3168,8 @@ async fn main() {
                 "update" => data["success"] == true,
                 "epoch" => data.get("refresh_ok").is_none_or(|value| value == true),
                 "simulate_answer" => simulate_answer_cli_ok(&data),
+                "pause" => data.get("drained").is_none_or(|value| value == true),
+                "lane_webhook_test" => data["confirmed"] != true || data["accepted"] == true,
                 _ => true,
             };
             let managed_wait = !ok

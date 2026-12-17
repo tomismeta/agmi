@@ -38,6 +38,7 @@ pub(crate) use launch::{
     start_preflight, start_preflight_with_deadline,
 };
 pub(crate) use launch::{ReceivedInference, new_invocation_id};
+pub(crate) use spool::test_configured_webhook;
 
 pub(crate) const MAX_TASK_INPUT: usize = 128 * 1024;
 // Keep the existing task budget plus worst-case JSON escaping of both guidance layers.

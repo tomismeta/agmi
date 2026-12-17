@@ -88,6 +88,13 @@ pub struct GcReport {
     pub retained_tombstones: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpoolDrainProbe {
+    pub active_requests: usize,
+    pub held_slots: usize,
+    pub corrupt_entries: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
     pub spool_id: String,
@@ -1998,6 +2005,39 @@ impl SpoolDir {
             stuck_claims,
             corrupt_entries,
             last_webhook_status,
+        })
+    }
+
+    /// Strictly read-only drain probe (never sweeps, repairs, creates, or abandons files).
+    /// Counts live requests without double-counting claims, flags corrupt arbiters, and
+    /// checks whether any `slots/<i>` preflight reservation lock is currently held.
+    pub fn drain_probe(&self) -> SpoolResult<SpoolDrainProbe> {
+        let ids = self.list_live_request_ids()?;
+        let mut corrupt_entries = 0usize;
+        for id in &ids {
+            if matches!(self.read_arbiter(id)?, ArbiterState::Corrupt) {
+                corrupt_entries += 1;
+            }
+        }
+        let mut held_slots = 0usize;
+        for idx in 0..self.meta.slots.get() {
+            let name = idx.to_string();
+            let file = crate::os::files::openat_rdwr_nofollow(&self.slots, OsStr::new(&name), None)
+                .map_err(|e| {
+                    SpoolError::internal("spool_slot_failed", format!("open slot {idx}: {e}"))
+                })?;
+            let acquired = crate::os::files::try_lock_exclusive(&file).map_err(|e| {
+                SpoolError::internal("spool_slot_failed", format!("flock slot {idx}: {e}"))
+            })?;
+            if !acquired {
+                held_slots += 1;
+            }
+            drop(file);
+        }
+        Ok(SpoolDrainProbe {
+            active_requests: ids.len(),
+            held_slots,
+            corrupt_entries,
         })
     }
 

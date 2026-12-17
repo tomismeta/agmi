@@ -158,9 +158,10 @@ agmi config check
 agmi run --once          # initializes journal while paused; zero inference or submissions
 agmi spool health --json
 ```
-- **Webhook receiver setup & routing:**
+- **Webhook receiver setup, self-test & routing:**
   - Load the exact raw bytes of `~/.config/agmi/spool-webhook.secret` (without hex-decoding) on your webhook receiver.
   - `agmi` sends `POST webhook_url` with body-free JSON `{"request_id":"<uuid>","task":"answer|judge|sharpen|select"}` (no prompt text travels over the webhook; workers read prompts locally via `agmi spool show`) and header `X-Agmi-Signature: t=<unix_ts>,v1=<hmac_sha256_hex>` computed over `"<unix_ts>.<raw_body>"`. Verify the HMAC in constant time against the **raw HTTP request body** and reject stale `t=` timestamps (for example `> 300s` old).
+  - **Optional self-test before going live:** Handle authenticated ping payloads `{"event":"agmi.webhook.ping","lane":"answer|judge","ping":true}` (returning HTTP `200`) **before** normal `request_id` claim routing, then run `agmi lane webhook-test answer` (preview; never reads secret) and `agmi lane webhook-test answer --confirm` to verify HTTPS reachability and raw-byte HMAC verification without touching the spool or journal.
   - Route `task == "judge"` directly to an isolated grader worker **without** opening `requests/<id>.json` in the main session.
   - Always pass `--spool-dir <path>` on worker `agmi spool` commands whenever your spool is not at the default `~/.local/share/agmi/spool` (otherwise `agmi spool` silently targets the default path):
     - `agmi spool claim <id> --spool-dir ~/.local/share/agmi/spool --claim-file <private> --json` (exits `10`–`13` -> stop silently)
@@ -288,10 +289,10 @@ agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json
 
 `agmi update --binary` manages `systemd --user` units. On hosts running guest system `systemd` or a custom supervisor, upgrade cleanly between spool turns:
 
-1. Verify idle state first using your service's own `--config` and `--spool-dir`: confirm `agmi spool list --spool-dir <dir>` shows zero active requests/claims and `agmi --config <config> status` shows `dispatch_in_flight=0`.
+1. Fence and drain active work cleanly using your service's own `--config`: run `agmi --config <config> pause --drain-seconds 300` (waits for active AnswerLoop, native, and spool work to settle before committing `paused=true`; exits non-zero if work is still in flight or indeterminate). Confirm `agmi spool list --spool-dir <dir>` shows zero active requests/claims.
 2. Stop your `agmi` daemon unit cleanly, verify the process has exited, and recheck `agmi spool list --spool-dir <dir>` is still idle.
 3. Verify the new binary's SHA-256 digest, retain a copy of the prior binary (e.g. `cp <dest> <dest>.prev`), stage beside the destination, and atomically rename into place (`install -m 0755 <new-agmi> <dest>.new && mv -f <dest>.new <dest>`). Never re-run `agmi init` or modify config, keys, journal, or spool.
-4. Start the service, verify `agmi build-info` (`version`, `commit`, `source_dirty: clean`), and check `agmi --config <config> health --summary` + `agmi spool health --spool-dir <dir>`.
+4. Start the service, verify `agmi build-info` (`version`, `commit`, `source_dirty: clean`), check `agmi --config <config> health --summary` + `agmi spool health --spool-dir <dir>`, and run `agmi --config <config> resume` when ready to resume participation.
 
 ## 8. Diagnostics, Recovery & Upgrade Floor
 

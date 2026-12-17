@@ -65,11 +65,65 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
             );
         }
         "lane_show" | "lane_pause" | "lane_resume" => render_lane_control(&mut out, data),
+        "lane_webhook_test" => {
+            let lane = str_or(&data["lane"], "?");
+            let endpoint = str_or(&data["endpoint"], "?");
+            if data["confirmed"] != true {
+                let _ = writeln!(
+                    out,
+                    "Webhook test preview ({lane}): POST {endpoint} (signed ping; no request sent — pass --confirm to send)."
+                );
+            } else if data["accepted"] == true {
+                let status = data["http_status"].as_u64().unwrap_or(200);
+                let _ = writeln!(
+                    out,
+                    "Webhook test accepted ({lane}): POST {endpoint} -> HTTP {status} (verifies HTTPS + HMAC acceptance only, not worker execution)."
+                );
+            } else {
+                let detail = data["http_status"]
+                    .as_u64()
+                    .map(|c| format!("HTTP {c}"))
+                    .unwrap_or_else(|| str_or(&data["error"], "failed").to_owned());
+                let _ = writeln!(
+                    out,
+                    "Webhook test failed ({lane}): POST {endpoint} -> {detail} (no spool or journal state changed)."
+                );
+            }
+        }
         "pause" => {
-            let _ = writeln!(
-                out,
-                "Participation paused; dispatched requests and server auto-mining are not retracted."
-            );
+            if let Some(drained) = data["drained"].as_bool() {
+                if drained {
+                    let _ = writeln!(
+                        out,
+                        "Participation paused and drained (0 active AnswerLoops, 0 generating/dispatching, 0 active spool requests/slots)."
+                    );
+                } else if data["concurrent_resume"] == true {
+                    let _ = writeln!(
+                        out,
+                        "Drain invalidated by concurrent resume; recheck status before stopping."
+                    );
+                } else if data["indeterminate"] == true {
+                    let _ = writeln!(
+                        out,
+                        "Participation paused, but drain status is indeterminate (unreadable or corrupt journal/spool). Do not stop until inspected."
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "Participation paused, but drain timed out with work still active (answerloops={}, generating={}, dispatching={}, spool_requests={}, spool_slots={}).",
+                        data["active_answerloops"].as_u64().unwrap_or(0),
+                        data["generating_ops"].as_u64().unwrap_or(0),
+                        data["dispatching_ops"].as_u64().unwrap_or(0),
+                        data["spool_active_requests"].as_u64().unwrap_or(0),
+                        data["spool_held_slots"].as_u64().unwrap_or(0),
+                    );
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Participation paused; dispatched requests and server auto-mining are not retracted."
+                );
+            }
         }
         "resume" => {
             let _ = writeln!(

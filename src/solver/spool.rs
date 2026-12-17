@@ -613,6 +613,250 @@ pub(super) async fn dispatch(
     }
 }
 
+fn sanitize_webhook_endpoint(parsed: &reqwest::Url) -> String {
+    let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+    if let Some(port) = parsed.port() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, ":{port}");
+    }
+    out.push_str(parsed.path());
+    out
+}
+
+fn classify_webhook_transport_error(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect_failed"
+    } else {
+        "request_failed"
+    }
+}
+
+fn lifecycle_err(code: &'static str, message: &'static str) -> anyhow::Error {
+    crate::lifecycle::LifecycleError { code, message }.into()
+}
+
+#[cfg(unix)]
+fn read_webhook_secret_checked(
+    config_path: &Path,
+    config: &crate::config::Config,
+    secret_path: &Path,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let abs = expand_spool_dir(secret_path).map_err(|_| {
+        lifecycle_err(
+            "webhook_secret_invalid",
+            "Webhook secret path could not be resolved.",
+        )
+    })?;
+    let reserved = crate::fs_util::ReservedContext {
+        config_path,
+        credential_file: &config.network.credential_file,
+        state_dir: &config.state_dir,
+    };
+    let raw = crate::fs_util::read_bounded_regular_checked(
+        &abs,
+        MAX_WEBHOOK_SECRET_BYTES.saturating_add(2),
+        true,
+        &reserved,
+    )
+    .map_err(|err| {
+        let msg = match err {
+            crate::fs_util::RegularReadError::NotFound => "Webhook secret file does not exist.",
+            crate::fs_util::RegularReadError::TooLarge => {
+                "Webhook secret file exceeds the 4096-byte limit."
+            }
+            crate::fs_util::RegularReadError::ReservedTarget => {
+                "Webhook secret file must not point to a reserved config, credential, state, or lock path."
+            }
+            crate::fs_util::RegularReadError::UnsafeFile
+            | crate::fs_util::RegularReadError::Io => {
+                "Webhook secret file must be a private (0600) regular file owned by this user."
+            }
+        };
+        lifecycle_err("webhook_secret_invalid", msg)
+    })?;
+    let mut buf = Zeroizing::new(raw);
+    if buf.ends_with(b"\r\n") {
+        let trimmed = buf.len() - 2;
+        buf.truncate(trimmed);
+    } else if buf.ends_with(b"\n") {
+        buf.pop();
+    }
+    if !(MIN_WEBHOOK_SECRET_BYTES..=MAX_WEBHOOK_SECRET_BYTES).contains(&buf.len()) {
+        return Err(lifecycle_err(
+            "webhook_secret_invalid",
+            "Webhook secret must be 32..=4096 bytes after optional single trailing newline.",
+        ));
+    }
+    Ok(buf)
+}
+
+/// Core-owned webhook self-test (`agmi lane webhook-test <answer|judge> [--confirm]`).
+/// Preview never reads `webhook_secret_file` or contacts the network; `--confirm` sends
+/// one bounded signed ping attempt (`event: "agmi.webhook.ping"`) without touching the
+/// spool directory or SQLite journal.
+pub(crate) async fn test_configured_webhook(
+    config_path: &Path,
+    config: &crate::config::Config,
+    lane: crate::capability::LaneId,
+    confirm: bool,
+) -> Result<serde_json::Value> {
+    let Some(model) = config.model(lane) else {
+        return Err(lifecycle_err(
+            "webhook_not_supported",
+            "The selected lane does not use a model harness or spool webhook.",
+        ));
+    };
+    if model.harness != crate::config::Harness::Spool {
+        return Err(lifecycle_err(
+            "webhook_not_configured",
+            "The selected lane is not configured with harness = \"spool\".",
+        ));
+    }
+    let Some(spool_cfg) = model.spool.as_ref() else {
+        return Err(lifecycle_err(
+            "webhook_not_configured",
+            "The selected spool lane is missing its [spool] configuration.",
+        ));
+    };
+    let Some(raw_url) = spool_cfg.webhook_url.as_deref() else {
+        return Err(lifecycle_err(
+            "webhook_not_configured",
+            "The selected spool lane has no configured webhook_url (polling mode).",
+        ));
+    };
+    let Some(secret_path) = spool_cfg.webhook_secret_file.as_deref() else {
+        return Err(lifecycle_err(
+            "webhook_not_configured",
+            "The selected spool lane has no configured webhook_secret_file.",
+        ));
+    };
+    let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
+        lifecycle_err(
+            "webhook_url_invalid",
+            "Configured webhook_url is malformed.",
+        )
+    })?;
+    let scheme_ok = {
+        #[cfg(test)]
+        {
+            parsed.scheme() == "https"
+                || (parsed.scheme() == "http" && crate::net::is_loopback(&parsed))
+        }
+        #[cfg(not(test))]
+        {
+            parsed.scheme() == "https"
+        }
+    };
+    if !scheme_ok
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+        || parsed.fragment().is_some()
+    {
+        return Err(lifecycle_err(
+            "webhook_url_invalid",
+            "Configured webhook_url must be an HTTPS endpoint without embedded credentials or fragments.",
+        ));
+    }
+
+    let endpoint = sanitize_webhook_endpoint(&parsed);
+    let payload = json!({
+        "event": "agmi.webhook.ping",
+        "lane": lane.as_str(),
+        "ping": true,
+    });
+    if !confirm {
+        return Ok(json!({
+            "lane": lane.as_str(),
+            "confirmed": false,
+            "sent": false,
+            "accepted": serde_json::Value::Null,
+            "http_status": serde_json::Value::Null,
+            "error": serde_json::Value::Null,
+            "endpoint": endpoint,
+            "payload": payload,
+            "signature_header": "X-Agmi-Signature: t=<unix_ts>,v1=<hmac_sha256_hex>",
+            "note": "Preview only; secret file was not read and no network request was sent. Pass --confirm to send one bounded signed ping. Receivers should verify X-Agmi-Signature and handle event=='agmi.webhook.ping' before normal spool claim routing. HTTP 2xx confirms HTTPS and signature acceptance only, not worker execution."
+        }));
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (config_path, secret_path);
+        return Err(lifecycle_err(
+            "webhook_unsupported_platform",
+            "Spool webhook testing is supported on Unix platforms only.",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let secret = read_webhook_secret_checked(config_path, config, secret_path)?;
+        let client = {
+            #[cfg(test)]
+            {
+                if parsed.scheme() == "http" && crate::net::is_loopback(&parsed) {
+                    crate::net::test_http_client(Duration::from_secs(5))
+                } else {
+                    http_client(ClientKind::SpoolWebhook)
+                }
+            }
+            #[cfg(not(test))]
+            {
+                http_client(ClientKind::SpoolWebhook)
+            }
+        }
+        .map_err(|_| {
+            lifecycle_err(
+                "webhook_client_failed",
+                "Could not initialize HTTPS webhook client.",
+            )
+        })?;
+
+        let body = serde_json::to_vec(&payload)?;
+        let ts = crate::fs_util::now_unix_seconds();
+        let sig = sign_webhook_body(&secret, ts, &body);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(12),
+            client
+                .post(parsed)
+                .header("content-type", "application/json")
+                .header("x-agmi-signature", sig)
+                .body(body)
+                .send(),
+        )
+        .await;
+
+        let (http_status, accepted, error_code) = match outcome {
+            Ok(Ok(resp)) => {
+                let code = resp.status().as_u16();
+                let ok = (200..300).contains(&code);
+                (Some(code), ok, if ok { None } else { Some("http_non_2xx") })
+            }
+            Ok(Err(err)) => (None, false, Some(classify_webhook_transport_error(&err))),
+            Err(_) => (None, false, Some("timeout")),
+        };
+
+        Ok(json!({
+            "lane": lane.as_str(),
+            "confirmed": true,
+            "sent": true,
+            "accepted": accepted,
+            "http_status": http_status,
+            "error": error_code,
+            "endpoint": endpoint,
+            "payload": payload,
+            "note": if accepted {
+                "Signed ping accepted (HTTP 2xx). This verifies HTTPS transport and HMAC verification only, not downstream worker execution."
+            } else {
+                "Signed ping was not accepted (non-2xx or transport failure). No spool or journal state was modified."
+            }
+        }))
+    }
+}
+
 #[cfg(all(unix, test))]
 mod tests {
     use super::*;
@@ -1276,5 +1520,142 @@ mod tests {
         let mut double_lf = vec![b'z'; MAX_WEBHOOK_SECRET_BYTES];
         double_lf.extend_from_slice(b"\n\n");
         assert!(read_webhook_secret(&write_secret("double_lf", &double_lf)).is_err());
+    }
+
+    #[tokio::test]
+    async fn w5b_webhook_test_preview_confirm_hmac_reserved_target_and_non_2xx() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, b"").unwrap();
+        let secret_path = dir.path().join("webhook.secret");
+        let secret_bytes = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(&secret_path, [secret_bytes.as_slice(), b"\n"].concat()).unwrap();
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let spool_dir = dir.path().join("unused-spool");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut cfg = crate::config::Config {
+            state_dir: dir.path().join("state"),
+            ..Default::default()
+        };
+        cfg.network.credential_file = dir.path().join("api.key");
+        cfg.capabilities.answer.model.harness = Harness::Spool;
+        cfg.capabilities.answer.model.spool = Some(SpoolConfig {
+            dir: spool_dir.clone(),
+            webhook_url: Some(format!("http://{addr}/agmi/hook?token=SECRET_QUERY")),
+            webhook_secret_file: Some(dir.path().join("missing-secret-on-preview")),
+            webhook_retry_seconds: 75,
+            webhook_max_attempts: 2,
+            context_isolation: crate::spool::ContextIsolation::Procedural,
+            tool_isolation: crate::spool::ToolIsolation::TransportOnly,
+            credential_separation: crate::spool::CredentialSeparation::None,
+        });
+
+        // 1. Preview succeeds without reading secret and strips query token from endpoint.
+        let preview = test_configured_webhook(&cfg_path, &cfg, LaneId::Answer, false)
+            .await
+            .unwrap();
+        assert_eq!(preview["confirmed"], false);
+        assert_eq!(preview["sent"], false);
+        assert_eq!(preview["endpoint"], format!("http://{addr}/agmi/hook"));
+        assert!(!preview.to_string().contains("SECRET_QUERY"));
+        assert_eq!(preview["payload"]["event"], "agmi.webhook.ping");
+        assert!(preview["payload"].get("request_id").is_none());
+
+        // 2. Mine lane refused cleanly.
+        let mine_err = test_configured_webhook(&cfg_path, &cfg, LaneId::Mine, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mine_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .map(|e| e.code),
+            Some("webhook_not_supported")
+        );
+
+        // 3. Reserved target (`config_path`) refused on confirm.
+        cfg.capabilities
+            .answer
+            .model
+            .spool
+            .as_mut()
+            .unwrap()
+            .webhook_secret_file = Some(cfg_path.clone());
+        let reserved_err = test_configured_webhook(&cfg_path, &cfg, LaneId::Answer, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reserved_err
+                .downcast_ref::<crate::lifecycle::LifecycleError>()
+                .map(|e| e.code),
+            Some("webhook_secret_invalid")
+        );
+
+        // 4. Confirm sends one HMAC-signed ping over raw secret bytes, returns 200, touches no spool.
+        cfg.capabilities
+            .answer
+            .model
+            .spool
+            .as_mut()
+            .unwrap()
+            .webhook_secret_file = Some(secret_path.clone());
+        let server_task = tokio::spawn(async move {
+            // Serve 200 on first request, 401 on second.
+            for status_line in ["HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (headers, body) = req.split_once("\r\n\r\n").unwrap();
+                let sig_line = headers
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("x-agmi-signature:"))
+                    .unwrap();
+                let sig_val = sig_line.split_once(':').unwrap().1.trim();
+                let ts_str = sig_val
+                    .split(',')
+                    .find_map(|p| p.strip_prefix("t="))
+                    .unwrap();
+                let ts: i64 = ts_str.parse().unwrap();
+                let expected = sign_webhook_body(secret_bytes, ts, body.as_bytes());
+                assert_eq!(sig_val, expected, "signature must match raw secret bytes");
+                let parsed_body: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(parsed_body["event"], "agmi.webhook.ping");
+                assert_eq!(parsed_body["lane"], "answer");
+                assert_eq!(parsed_body["ping"], true);
+                let resp =
+                    format!("{status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let ok_res = test_configured_webhook(&cfg_path, &cfg, LaneId::Answer, true)
+            .await
+            .unwrap();
+        assert_eq!(ok_res["confirmed"], true);
+        assert_eq!(ok_res["sent"], true);
+        assert_eq!(ok_res["accepted"], true);
+        assert_eq!(ok_res["http_status"], 200);
+        assert!(!ok_res.to_string().contains("SECRET_QUERY"));
+        assert!(
+            !spool_dir.exists(),
+            "webhook-test must never create or touch spool"
+        );
+
+        let unauth_res = test_configured_webhook(&cfg_path, &cfg, LaneId::Answer, true)
+            .await
+            .unwrap();
+        assert_eq!(unauth_res["confirmed"], true);
+        assert_eq!(unauth_res["sent"], true);
+        assert_eq!(unauth_res["accepted"], false);
+        assert_eq!(unauth_res["http_status"], 401);
+        assert_eq!(unauth_res["error"], "http_non_2xx");
+
+        server_task.await.unwrap();
     }
 }

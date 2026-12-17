@@ -2870,3 +2870,162 @@ fn w4_first_run_clarity_state_dir_untrusted_origin_and_missing_subcommand() {
         "{err}"
     );
 }
+
+#[test]
+fn w5b_pause_drain_and_lane_webhook_test_cli_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let state_dir = dir.path().join("state");
+    let mut cfg = agmi::config::Config::default();
+    cfg.state_dir = state_dir.clone();
+    cfg.network.chain = format!(
+        "w5b-{}",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "")
+    );
+    cfg.network.address = format!("poa1{}", "1".repeat(32));
+    cfg.network.credential_file = dir.path().join("api.key");
+    fs::write(&cfg.network.credential_file, "pk_test_key_0000000000000000").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            &cfg.network.credential_file,
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    cfg.capabilities.answer.model.harness = agmi::config::Harness::Spool;
+    cfg.capabilities.answer.model.executable = std::path::PathBuf::new();
+    cfg.capabilities.answer.model.provider = None;
+    cfg.capabilities.answer.model.model = "worker/default".into();
+    cfg.capabilities.answer.model.reasoning = "off".into();
+    cfg.capabilities.answer.model.spool = Some(agmi::config::SpoolConfig {
+        dir: dir.path().join("spool"),
+        webhook_url: Some("https://hook.example.test/agmi?token=HIDE_ME".into()),
+        webhook_secret_file: Some(dir.path().join("missing-on-preview.secret")),
+        webhook_retry_seconds: 75,
+        webhook_max_attempts: 2,
+        context_isolation: agmi::spool::ContextIsolation::Procedural,
+        tool_isolation: agmi::spool::ToolIsolation::TransportOnly,
+        credential_separation: agmi::spool::CredentialSeparation::None,
+    });
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+    // 1. CLI bounds on pause --drain-seconds.
+    assert!(
+        !binary()
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "pause",
+                "--drain-seconds",
+                "0"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 2. lane webhook-test preview exits 0 without reading missing secret and redacts query string.
+    let preview = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "lane",
+            "webhook-test",
+            "answer",
+        ])
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let pv: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(pv["ok"], true);
+    assert_eq!(pv["data"]["confirmed"], false);
+    assert_eq!(pv["data"]["endpoint"], "https://hook.example.test/agmi");
+    assert!(!pv.to_string().contains("HIDE_ME"));
+
+    // 3. Switch to native harness for real SQLite drain tests (no /tmp spool rejection).
+    cfg.capabilities.answer.model.harness = agmi::config::Harness::Omp;
+    cfg.capabilities.answer.model.executable = std::path::PathBuf::from("omp");
+    cfg.capabilities.answer.model.spool = None;
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+    // Initialize journal paused via plain pause, then unpause in SQLite.
+    let init = binary()
+        .args(["--config", cfg_path.to_str().unwrap(), "--json", "pause"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    // Seed an active loop_active operation -> pause --drain-seconds 1 commits pause but exits non-zero.
+    let db = rusqlite::Connection::open(state_dir.join("state.sqlite3")).unwrap();
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute(
+        "INSERT INTO operations(kind,work_key,state,request,generation,revision,created_at,updated_at)
+         VALUES('answer','214:active','loop_active','{}',1,'rev',1700000000,1700000000)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let timed_out = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "pause",
+            "--drain-seconds",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !timed_out.status.success(),
+        "active loop_active must fail closed on drain timeout: {timed_out:?}"
+    );
+    let tv: serde_json::Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(tv["ok"], false);
+    assert_eq!(tv["data"]["paused"], true);
+    assert_eq!(tv["data"]["drained"], false);
+    assert_eq!(tv["data"]["timed_out"], true);
+    assert_eq!(tv["data"]["active_answerloops"], 1);
+
+    // Clear active op in background after 300ms -> pause --drain-seconds 5 drains and exits 0.
+    let db_path = state_dir.join("state.sqlite3");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    drop(db);
+    let finisher = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "UPDATE operations SET state='confirmed' WHERE work_key='214:active'",
+            [],
+        )
+        .unwrap();
+    });
+    let drained = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "pause",
+            "--drain-seconds",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    finisher.join().unwrap();
+    assert!(drained.status.success(), "{drained:?}");
+    let dv: serde_json::Value = serde_json::from_slice(&drained.stdout).unwrap();
+    assert_eq!(dv["ok"], true);
+    assert_eq!(dv["data"]["paused"], true);
+    assert_eq!(dv["data"]["drained"], true);
+    assert_eq!(dv["data"]["active_answerloops"], 0);
+}

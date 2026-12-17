@@ -2660,6 +2660,42 @@ impl Store {
         }
     }
 
+    pub(crate) fn drain_snapshot(&self, config: &Config) -> Result<DrainJournalSnapshot> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let (database_id, _) = self.database_identity()?;
+        let control = self.control()?;
+        let active_answerloops: u64 = self.db.query_row(
+            "SELECT COUNT(*) FROM operations WHERE state = 'loop_active'",
+            [],
+            |r| r.get(0),
+        )?;
+        let generating_ops: u64 = self.db.query_row(
+            "SELECT COUNT(*) FROM operations WHERE state = 'generating'",
+            [],
+            |r| r.get(0),
+        )?;
+        let dispatching_ops: u64 = self.db.query_row(
+            "SELECT COUNT(*) FROM operations WHERE state = 'dispatching'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut dirs: std::collections::BTreeSet<PathBuf> =
+            config.configured_spool_dirs().into_iter().collect();
+        if let Some(applied) = self.applied_policy_config(config)? {
+            dirs.extend(applied.configured_spool_dirs());
+        }
+        drop(snapshot);
+        Ok(DrainJournalSnapshot {
+            database_id,
+            paused: control.paused,
+            generation: control.generation,
+            active_answerloops,
+            generating_ops,
+            dispatching_ops,
+            spool_dirs: dirs.into_iter().collect(),
+        })
+    }
+
     /// Reconstruct the last captured applied runtime policy for this journal, if present and
     /// schema-complete. Shared by `status`, `uncertainty_triage`, and `routing_busy` so
     /// unapplied on-disk policy edits can never diverge across classification or routing gates.

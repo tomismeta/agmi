@@ -444,6 +444,211 @@ pub fn pause(config: &Config) -> Result<()> {
     let gate = AccountAdmissionGuard::for_control(config)?;
     AccountLock::control_store(config, &gate)?.set_paused(true, &gate)
 }
+
+pub async fn test_lane_webhook(
+    config_path: &Path,
+    config: &Config,
+    lane: LaneId,
+    confirm: bool,
+) -> Result<Value> {
+    crate::solver::test_configured_webhook(config_path, config, lane, confirm).await
+}
+
+#[derive(Clone, Debug, Default)]
+struct DrainProbeReport {
+    database_id: Option<String>,
+    paused: bool,
+    generation: i64,
+    active_answerloops: u64,
+    generating_ops: u64,
+    dispatching_ops: u64,
+    spool_active_requests: u64,
+    spool_held_slots: u64,
+    spool_corrupt_entries: u64,
+    spools_checked: u64,
+    indeterminate: bool,
+}
+
+impl DrainProbeReport {
+    fn is_idle(&self) -> bool {
+        !self.indeterminate
+            && self.active_answerloops == 0
+            && self.generating_ops == 0
+            && self.dispatching_ops == 0
+            && self.spool_active_requests == 0
+            && self.spool_held_slots == 0
+            && self.spool_corrupt_entries == 0
+    }
+}
+
+fn probe_drain_once(config: &Config, expected_db_id: &str) -> DrainProbeReport {
+    let mut report = DrainProbeReport::default();
+    let Ok(Some(store)) = Store::read_only(config) else {
+        report.indeterminate = true;
+        return report;
+    };
+    let Ok(snap) = store.drain_snapshot(config) else {
+        report.indeterminate = true;
+        return report;
+    };
+    if snap.database_id != expected_db_id {
+        report.indeterminate = true;
+        return report;
+    }
+    report.database_id = Some(snap.database_id);
+    report.paused = snap.paused;
+    report.generation = snap.generation;
+    report.active_answerloops = snap.active_answerloops;
+    report.generating_ops = snap.generating_ops;
+    report.dispatching_ops = snap.dispatching_ops;
+    #[cfg(unix)]
+    {
+        for dir in &snap.spool_dirs {
+            report.spools_checked += 1;
+            let opened = {
+                #[cfg(test)]
+                {
+                    crate::spool::SpoolDir::open_for_test(dir)
+                }
+                #[cfg(not(test))]
+                {
+                    crate::spool::SpoolDir::open(dir)
+                }
+            };
+            match opened.and_then(|s| s.drain_probe()) {
+                Ok(sp) => {
+                    report.spool_active_requests = report
+                        .spool_active_requests
+                        .saturating_add(sp.active_requests as u64);
+                    report.spool_held_slots =
+                        report.spool_held_slots.saturating_add(sp.held_slots as u64);
+                    report.spool_corrupt_entries = report
+                        .spool_corrupt_entries
+                        .saturating_add(sp.corrupt_entries as u64);
+                    if sp.corrupt_entries > 0 {
+                        report.indeterminate = true;
+                    }
+                }
+                Err(_) => {
+                    report.indeterminate = true;
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Gracefully drain active AnswerLoop, native, and spool work before committing durable
+/// `paused = true`, without holding outer managed/config locks across the drain sleep.
+pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<Value> {
+    let initial_config = Config::load_metadata(config_path)?;
+    let existing = Store::read_only(&initial_config)?;
+    let Some(store) = existing else {
+        // Journal not yet initialized: commit pause immediately under canonical lock order.
+        let mut managed = crate::lifecycle::guard_managed_mutation(config_path)?;
+        let _cfg_lock = crate::admin::lock_config_directory(config_path)?;
+        let fresh_config = Config::load_metadata(config_path)?;
+        crate::store::set_paused_with_guard(&fresh_config, true, managed.as_mut())?;
+        return Ok(json!({
+            "paused": true,
+            "drained": true,
+            "drain_seconds": drain_seconds,
+            "timed_out": false,
+            "indeterminate": false,
+            "concurrent_resume": false,
+            "active_answerloops": 0,
+            "generating_ops": 0,
+            "dispatching_ops": 0,
+            "spool_active_requests": 0,
+            "spool_held_slots": 0,
+            "spool_corrupt_entries": 0,
+            "spools_checked": 0,
+            "intent": "pause",
+            "controller_started": false,
+            "server_auto_mining": "not_controlled",
+        }));
+    };
+    let initial_snap = store.drain_snapshot(&initial_config)?;
+    let expected_db_id = initial_snap.database_id.clone();
+    drop(store);
+
+    // Phase 1: hold shared UpdateDrainFence so new AnswerLoop launches wait while any
+    // in-flight AnswerLoop run finishes cleanly without a premature generation bump.
+    let fence = crate::lifecycle::acquire_update_drain_fence(&initial_config.state_dir)?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(drain_seconds);
+
+    loop {
+        let probe = probe_drain_once(&initial_config, &expected_db_id);
+        if probe.is_idle() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
+    }
+
+    // Phase 2: commit durable `paused = true` under canonical lock order, then drop all
+    // mutation/config locks and the temporary drain fence immediately.
+    let paused_generation = {
+        let mut managed = crate::lifecycle::guard_managed_mutation(config_path)?;
+        let _cfg_lock = crate::admin::lock_config_directory(config_path)?;
+        let fresh_config = Config::load_metadata(config_path)?;
+        crate::store::set_paused_with_guard(&fresh_config, true, managed.as_mut())?;
+        let post = Store::read_only(&fresh_config)?
+            .context("bound journal missing immediately after pause")?;
+        let post_snap = post.drain_snapshot(&fresh_config)?;
+        anyhow::ensure!(
+            post_snap.database_id == expected_db_id && post_snap.paused,
+            "pause state could not be verified after commit"
+        );
+        post_snap.generation
+    };
+    drop(fence);
+
+    // Phase 3: verify zero residual in-flight work while continuously checking
+    // database identity, `paused == true`, and unchanged `generation`.
+    let verify_config = Config::load_metadata(config_path)?;
+    let mut final_probe;
+    let mut concurrent_resume = false;
+    let mut drained = false;
+    loop {
+        final_probe = probe_drain_once(&verify_config, &expected_db_id);
+        if !final_probe.indeterminate
+            && (!final_probe.paused || final_probe.generation != paused_generation)
+        {
+            concurrent_resume = true;
+            break;
+        }
+        if final_probe.is_idle() {
+            drained = true;
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
+    }
+
+    let timed_out = !drained && !concurrent_resume && tokio::time::Instant::now() >= deadline;
+    Ok(json!({
+        "paused": !concurrent_resume && final_probe.paused,
+        "drained": drained,
+        "drain_seconds": drain_seconds,
+        "timed_out": timed_out,
+        "indeterminate": final_probe.indeterminate,
+        "concurrent_resume": concurrent_resume,
+        "active_answerloops": final_probe.active_answerloops,
+        "generating_ops": final_probe.generating_ops,
+        "dispatching_ops": final_probe.dispatching_ops,
+        "spool_active_requests": final_probe.spool_active_requests,
+        "spool_held_slots": final_probe.spool_held_slots,
+        "spool_corrupt_entries": final_probe.spool_corrupt_entries,
+        "spools_checked": final_probe.spools_checked,
+        "intent": "pause",
+        "controller_started": false,
+        "server_auto_mining": "not_controlled",
+    }))
+}
 pub fn resume(config: &Config) -> Result<()> {
     config.validate()?;
     if config.network.address.is_empty() || config.network.credential_file.as_os_str().is_empty() {
