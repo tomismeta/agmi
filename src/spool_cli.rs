@@ -204,7 +204,7 @@ fn parse_slot_on_timeout(s: &str) -> Result<SlotOnTimeout, SpoolError> {
     }
 }
 
-fn read_response_file(path: &PathBuf) -> Result<String, SpoolError> {
+fn read_response_file(path: &PathBuf, spool_root: &Path) -> Result<String, SpoolError> {
     let mut buf = Vec::new();
     let max_read = (MAX_ARTIFACT_BYTES as u64).saturating_add(1);
     if path.as_os_str() == "-" {
@@ -213,6 +213,13 @@ fn read_response_file(path: &PathBuf) -> Result<String, SpoolError> {
             .read_to_end(&mut buf)
             .map_err(|e| SpoolError::internal("spool_stdin_failed", format!("read stdin: {e}")))?;
     } else {
+        if agmi::spool::is_protected_worker_path(path, Some(spool_root)) {
+            return Err(SpoolError::new(
+                SpoolExit::Conflict,
+                "spool_response_file_protected",
+                "refusing to read a protected controller, spool, or lock artifact path as --response-file",
+            ));
+        }
         let f = std::fs::File::open(path).map_err(|e| {
             SpoolError::invalid(
                 "spool_response_file_unreadable",
@@ -504,7 +511,8 @@ fn run_unix(
         } => {
             let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
-            let artifact = read_response_file(response_file)?;
+            spool.verify_claim(id, claim_file)?;
+            let artifact = read_response_file(response_file, &dir)?;
             let record = spool.respond(id, claim_file, artifact, *tools_used, run_id.clone())?;
             if json_mode {
                 Ok(write_json_envelope(

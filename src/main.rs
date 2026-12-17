@@ -1111,18 +1111,49 @@ fn update_consequences(data: &Value) -> std::io::Result<()> {
     }
 }
 
+fn resolve_root_dir(raw: &Path) -> std::result::Result<PathBuf, &'static str> {
+    if raw.as_os_str().is_empty() {
+        return Err("--root path cannot be empty.");
+    }
+    if raw.to_str().is_none() {
+        return Err("--root path must be valid UTF-8.");
+    }
+    let abs = std::path::absolute(raw).map_err(|_| "Cannot resolve --root path.")?;
+    let resolved = agmi::fs_util::canonicalize_existing_prefix(&abs);
+    if resolved
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Cannot resolve --root path unambiguously.");
+    }
+    if resolved.to_str().is_none() {
+        return Err("Resolved --root path must be valid UTF-8.");
+    }
+    Ok(resolved)
+}
+
+fn validate_config_selector(raw: &Path) -> std::result::Result<(), &'static str> {
+    if raw.as_os_str().is_empty() {
+        return Err("--config path cannot be empty.");
+    }
+    if raw.to_str().is_none() {
+        return Err("--config path must be valid UTF-8.");
+    }
+    let abs = std::path::absolute(raw).map_err(|_| "Cannot resolve --config path.")?;
+    if abs.to_str().is_none() {
+        return Err("Resolved --config path must be valid UTF-8.");
+    }
+    Ok(())
+}
+
 fn explicit_action_config(cli: &Cli) -> Option<PathBuf> {
     if let Some(path) = cli.config.as_deref() {
         return Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     }
     cli.root
         .as_deref()
-        .filter(|r| !r.as_os_str().is_empty())
-        .map(|root| {
-            std::path::absolute(root)
-                .unwrap_or_else(|_| root.to_path_buf())
-                .join("config.toml")
-        })
+        .and_then(|root| resolve_root_dir(root).ok())
+        .map(|root| root.join("config.toml"))
 }
 
 fn compact_status_or_health(data: &mut Value) {
@@ -1137,12 +1168,12 @@ fn compact_status_or_health(data: &mut Value) {
 
 fn config_path(cli: &Cli) -> Result<PathBuf> {
     if let Some(path) = &cli.config {
-        anyhow::ensure!(!path.as_os_str().is_empty(), "empty --config path");
+        validate_config_selector(path).map_err(anyhow::Error::msg)?;
         return Ok(std::path::absolute(path)?);
     }
     if let Some(root) = &cli.root {
-        anyhow::ensure!(!root.as_os_str().is_empty(), "empty --root path");
-        return Ok(std::path::absolute(root)?.join("config.toml"));
+        let resolved = resolve_root_dir(root).map_err(anyhow::Error::msg)?;
+        return Ok(resolved.join("config.toml"));
     }
     Ok(std::path::absolute(
         dirs::home_dir()
@@ -1195,6 +1226,13 @@ fn initialize(
     portable_root: bool,
     guard: Option<&mut lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
+    if path.to_str().is_none() {
+        return Err(cli_error::BoundaryError(
+            "invalid_arguments",
+            "Configuration path must be valid UTF-8.",
+        )
+        .into());
+    }
     let abs_path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1573,11 +1611,6 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     } else {
                         Vec::new()
                     };
-                    let root_state_dir = cli.root.as_deref().map(|root| {
-                        std::path::absolute(root)
-                            .unwrap_or_else(|_| root.to_path_buf())
-                            .join("state")
-                    });
                     Ok((
                         "identity_create",
                         registration::create_with_guard(
@@ -1600,7 +1633,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                                 http_seconds: *http_seconds,
                                 expected_pow_algo: expected_pow_algo.clone(),
                                 retry_rejected: *retry_rejected,
-                                state_dir: root_state_dir,
+                                portable_root: cli.root.is_some(),
                             },
                             *confirm,
                             managed_control.as_mut(),
@@ -1610,18 +1643,16 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 }
                 IdentityCommand::Status => Ok((
                     "identity_status",
-                    if let Some(root) = cli.root.as_deref() {
-                        let root_state = std::path::absolute(root)
-                            .unwrap_or_else(|_| root.to_path_buf())
-                            .join("state");
-                        registration::status_with_state_dir(&path, Some(&root_state))?
-                    } else {
-                        registration::status(&path)?
-                    },
+                    registration::status_with_portable_root(&path, cli.root.is_some())?,
                 )),
                 IdentityCommand::Resume { confirm } => Ok((
                     "identity_resume",
-                    registration::resume_with_guard(&path, *confirm, managed_control.as_mut())?,
+                    registration::resume_with_guard_and_root(
+                        &path,
+                        *confirm,
+                        cli.root.is_some(),
+                        managed_control.as_mut(),
+                    )?,
                 )),
             };
         }
@@ -2992,7 +3023,7 @@ fn simulate_answer_cli_ok(data: &Value) -> bool {
 async fn main() {
     let arguments: Vec<_> = std::env::args_os().collect();
     let json_requested = arguments.iter().any(|argument| argument == "--json");
-    let parser_config = arguments
+    let raw_config_arg = arguments
         .windows(2)
         .find(|pair| pair[0] == "--config" && !pair[1].to_string_lossy().starts_with('-'))
         .map(|pair| PathBuf::from(&pair[1]))
@@ -3004,7 +3035,25 @@ async fn main() {
                     .map(PathBuf::from)
             })
         });
-    let cli = match Cli::try_parse_from(&arguments) {
+    let raw_root_arg = arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--root" && !pair[1].to_string_lossy().starts_with('-'))
+        .map(|pair| PathBuf::from(&pair[1]))
+        .or_else(|| {
+            arguments.iter().find_map(|argument| {
+                argument
+                    .to_str()
+                    .and_then(|value| value.strip_prefix("--root="))
+                    .map(PathBuf::from)
+            })
+        });
+    let parser_config = match (raw_config_arg, raw_root_arg) {
+        (Some(_), Some(_)) => None,
+        (Some(cfg), None) => cfg.to_str().is_some().then_some(cfg),
+        (None, Some(root)) => resolve_root_dir(&root).ok().map(|r| r.join("config.toml")),
+        (None, None) => None,
+    };
+    let mut cli = match Cli::try_parse_from(&arguments) {
         Ok(cli) => cli,
         Err(error)
             if matches!(
@@ -3027,6 +3076,31 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    let exit_usage_error = |error: Value| -> ! {
+        if cli.json {
+            eprintln!(
+                "{}",
+                json!({"schema":SCHEMA,"ok":false,"type":"error","error":error})
+            );
+        } else {
+            cli_error::human_error(&error);
+        }
+        std::process::exit(2);
+    };
+    if cli.config.is_some() && cli.root.is_some() {
+        exit_usage_error(cli_error::conflicting_selectors(&arguments));
+    }
+    if let Some(cfg) = cli.config.as_deref()
+        && let Err(msg) = validate_config_selector(cfg)
+    {
+        exit_usage_error(cli_error::invalid_selector("--config", msg, &arguments));
+    }
+    if let Some(root) = cli.root.as_deref() {
+        match resolve_root_dir(root) {
+            Ok(resolved) => cli.root = Some(resolved),
+            Err(msg) => exit_usage_error(cli_error::invalid_selector("--root", msg, &arguments)),
+        }
+    }
     if matches!(cli.command, Command::BuildInfo { manifest: true, .. }) {
         if let Err(err) =
             cli_error::ui::write_stdout_safe(include_str!(env!("AGMI_BUILD_MANIFEST_PATH")))
@@ -3077,18 +3151,7 @@ async fn main() {
         return;
     }
     if let Command::Spool { command } = &cli.command {
-        let root_spool = match cli.root.as_deref() {
-            Some(r) if r.as_os_str().is_empty() => {
-                eprintln!("agmi spool: --root path cannot be empty [spool_invalid_arg]");
-                std::process::exit(2);
-            }
-            Some(r) => Some(
-                std::path::absolute(r)
-                    .unwrap_or_else(|_| r.to_path_buf())
-                    .join("spool"),
-            ),
-            None => None,
-        };
+        let root_spool = cli.root.as_deref().map(|r| r.join("spool"));
         let code = spool_cli::run(command, cli.json, root_spool.as_deref());
         if code != 0 {
             std::process::exit(code);

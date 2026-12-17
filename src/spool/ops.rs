@@ -163,8 +163,69 @@ pub struct SpoolDir {
     meta: SpoolMeta,
 }
 
+pub fn is_protected_worker_path(path: &Path, spool_root: Option<&Path>) -> bool {
+    let resolved = crate::fs_util::canonicalize_existing_prefix(path);
+    if crate::fs_util::is_reserved_system_namespace(path)
+        || crate::fs_util::is_reserved_system_namespace(&resolved)
+    {
+        return true;
+    }
+    if let Some(root) = spool_root {
+        let canon_root = crate::fs_util::canonicalize_existing_prefix(root);
+        if resolved == canon_root || resolved.starts_with(&canon_root) {
+            return true;
+        }
+    }
+    for candidate in [path, resolved.as_path()] {
+        let Some(name) = candidate.file_name() else {
+            continue;
+        };
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "config.toml"
+                | "credential"
+                | "registration.json"
+                | "network.toml"
+                | "spool.json"
+                | "webhook.secret"
+                | "state.sqlite3"
+                | "state.sqlite3-wal"
+                | "state.sqlite3-shm"
+                | "state.sqlite3-journal"
+                | "core-guidance.md"
+                | "user-guidance.md"
+        ) || lower.ends_with(".origins.toml")
+            || lower.ends_with(".binding")
+            || lower.ends_with(".sqlite3")
+            || lower.ends_with(".sqlite3-wal")
+            || lower.ends_with(".sqlite3-shm")
+            || lower.ends_with(".sqlite3-journal")
+            || lower.ends_with(".rebind-intent")
+            || lower.ends_with(".lock")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult<()> {
     let abs = expand_spool_dir(path)?;
+    let resolved = crate::fs_util::canonicalize_existing_prefix(&abs);
+    if resolved
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(SpoolError::invalid(
+            "spool_invalid_path",
+            format!(
+                "spool directory '{}' could not be safely resolved",
+                abs.display()
+            ),
+        ));
+    }
+    let candidates = [&abs, &resolved];
     for forbidden in [
         Path::new("/tmp"),
         Path::new("/private/tmp"),
@@ -172,15 +233,17 @@ pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult
         Path::new("/private/var/tmp"),
         Path::new("/dev/shm"),
     ] {
-        if abs == forbidden || abs.starts_with(forbidden) {
-            return Err(SpoolError::invalid(
-                "spool_ephemeral_path",
-                format!(
-                    "spool directory '{}' must be on persistent local storage (never {})",
-                    abs.display(),
-                    forbidden.display()
-                ),
-            ));
+        for candidate in candidates {
+            if candidate == forbidden || candidate.starts_with(forbidden) {
+                return Err(SpoolError::invalid(
+                    "spool_ephemeral_path",
+                    format!(
+                        "spool directory '{}' must be on persistent local storage (never {})",
+                        abs.display(),
+                        forbidden.display()
+                    ),
+                ));
+            }
         }
     }
     if check_tmpdir_env
@@ -189,15 +252,22 @@ pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult
     {
         let td = PathBuf::from(tmpdir);
         let td_abs = std::path::absolute(&td).unwrap_or(td);
-        if abs == td_abs || abs.starts_with(&td_abs) {
-            return Err(SpoolError::invalid(
-                "spool_ephemeral_path",
-                format!(
-                    "spool directory '{}' must not reside inside TMPDIR ({})",
-                    abs.display(),
-                    td_abs.display()
-                ),
-            ));
+        let td_resolved = crate::fs_util::canonicalize_existing_prefix(&td_abs);
+        for candidate in candidates {
+            if candidate == &td_abs
+                || candidate.starts_with(&td_abs)
+                || candidate == &td_resolved
+                || candidate.starts_with(&td_resolved)
+            {
+                return Err(SpoolError::invalid(
+                    "spool_ephemeral_path",
+                    format!(
+                        "spool directory '{}' must not reside inside TMPDIR ({})",
+                        abs.display(),
+                        td_abs.display()
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -1255,6 +1325,13 @@ impl SpoolDir {
             ));
         }
         let claim_path = expand_spool_dir(claim_file)?;
+        if is_protected_worker_path(&claim_path, Some(&self.path)) {
+            return Err(SpoolError::new(
+                SpoolExit::Conflict,
+                "spool_claim_file_protected",
+                "refusing to use a protected controller, spool, or lock artifact path as --claim-file",
+            ));
+        }
 
         let lock = self.lock_meta()?;
         let now_ms = now_unix_ms();
@@ -1419,24 +1496,60 @@ impl SpoolDir {
             ));
         }
 
-        // Refuse overwriting a `--claim-file` that already proves a DIFFERENT live active claim.
-        if let Ok(existing) = read_private_claim_file(&claim_path) {
-            let existing_hash = sha256_hex(existing.trim().as_bytes());
-            for other_id in self.list_live_request_ids()? {
-                if other_id == target_id {
-                    continue;
+        // Never overwrite an existing non-claim file or a `--claim-file` proving another active claim.
+        // Only a brand-new path (published create-only via `rename_noreplace_in_dir`) or a verified
+        // stale 64-hex `0600` prior claim file (checked by inode identity before replace) may be used.
+        let replace_stale_identity = match fs::symlink_metadata(&claim_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(SpoolError::internal(
+                    "spool_claim_file_failed",
+                    format!("inspect claim file '{}': {e}", claim_path.display()),
+                ));
+            }
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(SpoolError::new(
+                        SpoolExit::Conflict,
+                        "spool_claim_file_exists",
+                        "refusing to overwrite existing non-regular entry at --claim-file",
+                    ));
                 }
-                if let ArbiterState::Claim(info) = self.read_arbiter(&other_id)?
-                    && ct_eq(existing_hash.as_bytes(), info.claim_hash.as_bytes())
+                let existing = read_private_claim_file(&claim_path).map_err(|_| {
+                    SpoolError::new(
+                        SpoolExit::Conflict,
+                        "spool_claim_file_exists",
+                        "refusing to overwrite existing non-claim file at --claim-file",
+                    )
+                })?;
+                let trimmed = existing.trim_end_matches('\n');
+                if !crate::fs_util::is_lower_hex(trimmed, 64)
+                    || (existing.len() != 64 && existing.len() != 65)
                 {
                     return Err(SpoolError::new(
                         SpoolExit::Conflict,
-                        "spool_claim_file_in_use",
-                        "claim file already proves another active claim; pass a distinct --claim-file",
+                        "spool_claim_file_exists",
+                        "existing --claim-file does not contain a valid spool claim token; refusing to overwrite",
                     ));
                 }
+                let existing_hash = sha256_hex(trimmed.as_bytes());
+                for other_id in self.list_live_request_ids()? {
+                    if other_id == target_id {
+                        continue;
+                    }
+                    if let ArbiterState::Claim(info) = self.read_arbiter(&other_id)?
+                        && ct_eq(existing_hash.as_bytes(), info.claim_hash.as_bytes())
+                    {
+                        return Err(SpoolError::new(
+                            SpoolExit::Conflict,
+                            "spool_claim_file_in_use",
+                            "claim file already proves another active claim; pass a distinct --claim-file",
+                        ));
+                    }
+                }
+                Some((meta.dev(), meta.ino()))
             }
-        }
+        };
 
         // Generate 32-byte random secret and durably write + fsync `--claim-file` BEFORE
         // publishing `claims/<id>` so a crash or ENOSPC never strands an un-provable claim.
@@ -1446,7 +1559,7 @@ impl SpoolDir {
         let secret_hex = Zeroizing::new(hex_lower(&*raw_secret));
         let claim_hash = sha256_hex(secret_hex.as_bytes());
 
-        write_private_claim_file(&claim_path, secret_hex.as_bytes())?;
+        write_private_claim_file(&claim_path, secret_hex.as_bytes(), replace_stale_identity)?;
 
         let claim_rec = ArbiterRecord::Claim {
             worker: worker.to_owned(),
@@ -1573,6 +1686,13 @@ impl SpoolDir {
                 "waiter process is no longer alive",
             ));
         }
+        Ok(())
+    }
+
+    /// Validate UUID + `--claim-file` ownership before reading caller-supplied response data.
+    pub fn verify_claim(&self, id: &str, claim_file: &Path) -> SpoolResult<()> {
+        validate_uuid_v4(id)?;
+        let _ = self.verify_claim_ownership(id, claim_file)?;
         Ok(())
     }
 
@@ -2386,7 +2506,11 @@ fn list_dir_names(dir: &Path) -> SpoolResult<Vec<String>> {
 }
 
 #[cfg(unix)]
-fn write_private_claim_file(path: &Path, secret: &[u8]) -> SpoolResult<()> {
+fn write_private_claim_file(
+    path: &Path,
+    secret: &[u8],
+    replace_stale_identity: Option<(u64, u64)>,
+) -> SpoolResult<()> {
     let abs = expand_spool_dir(path)?;
     let parent = abs.parent().ok_or_else(|| {
         SpoolError::invalid("spool_claim_file_invalid", "claim file needs a parent dir")
@@ -2395,10 +2519,7 @@ fn write_private_claim_file(path: &Path, secret: &[u8]) -> SpoolResult<()> {
         SpoolError::invalid("spool_claim_file_invalid", "claim file needs a filename")
     })?;
     if !parent.as_os_str().is_empty() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        builder.mode(0o700);
-        builder.create(parent).map_err(|e| {
+        create_missing_parents_private(parent).map_err(|e| {
             SpoolError::internal(
                 "spool_claim_file_failed",
                 format!("create claim dir '{}': {e}", parent.display()),
@@ -2436,8 +2557,32 @@ fn write_private_claim_file(path: &Path, secret: &[u8]) -> SpoolResult<()> {
         ));
     }
     drop(f);
-    if let Err(e) = crate::os::files::rename_in_dir(&parent_fd, OsStr::new(&tmp_name), name) {
+    let publish_res = if let Some(expected_id) = replace_stale_identity {
+        match crate::os::files::fstatat_identity_nofollow(&parent_fd, name) {
+            Ok(actual_id) if actual_id == expected_id => {
+                crate::os::files::rename_in_dir(&parent_fd, OsStr::new(&tmp_name), name)
+            }
+            _ => {
+                let _ = crate::os::files::unlink_in_dir(&parent_fd, OsStr::new(&tmp_name), false);
+                return Err(SpoolError::new(
+                    SpoolExit::Conflict,
+                    "spool_claim_file_exists",
+                    "claim file changed before publication; pass a fresh --claim-file",
+                ));
+            }
+        }
+    } else {
+        crate::os::files::rename_noreplace_in_dir(&parent_fd, OsStr::new(&tmp_name), name)
+    };
+    if let Err(e) = publish_res {
         let _ = crate::os::files::unlink_in_dir(&parent_fd, OsStr::new(&tmp_name), false);
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            return Err(SpoolError::new(
+                SpoolExit::Conflict,
+                "spool_claim_file_exists",
+                "claim file already exists; pass a fresh --claim-file",
+            ));
+        }
         return Err(SpoolError::internal(
             "spool_claim_file_failed",
             format!("publish claim file: {e}"),

@@ -607,10 +607,27 @@ pub struct InitOptions<'a> {
 }
 
 fn relativize_under(base: &Path, path: &Path) -> PathBuf {
-    match path.strip_prefix(base) {
-        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
-        _ => path.to_path_buf(),
+    let norm_base = crate::fs_util::canonicalize_existing_prefix(base);
+    let norm_path = crate::fs_util::canonicalize_existing_prefix(path);
+    if norm_base
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || norm_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return path.to_path_buf();
     }
+    if let Ok(rel) = norm_path.strip_prefix(&norm_base)
+        && !rel.as_os_str().is_empty()
+        && !rel.starts_with("~")
+        && rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return rel.to_path_buf();
+    }
+    norm_path
 }
 
 pub async fn init(path: &Path, options: InitOptions<'_>) -> Result<Value> {
@@ -676,6 +693,13 @@ async fn init_inner(
     mut guard: Option<&mut ManagedMutationGuard>,
 ) -> Result<Value> {
     let path = absolute(path)?;
+    if path.to_str().is_none() {
+        return Err(LifecycleError {
+            code: "initialization_invalid",
+            message: "Configuration path must be valid UTF-8.",
+        }
+        .into());
+    }
     let companion_path = crate::fs_util::origins_companion_path(&path);
     if crate::fs_util::is_reserved_system_namespace(&path)
         || crate::fs_util::is_reserved_system_namespace(&companion_path)
@@ -971,6 +995,10 @@ async fn init_inner(
         } else {
             toml::to_string_pretty(&config)?
         };
+        Config::parse_bytes(&path, config_toml.as_bytes(), false).map_err(|_| LifecycleError {
+            code: "initialization_invalid",
+            message: "Generated configuration failed validation before publication.",
+        })?;
         _directory.check_not_reserved(&path)?;
         if companion_bytes.is_some() && !existing_companion {
             _directory.check_not_reserved(&companion_path)?;
@@ -2161,7 +2189,7 @@ mod repair_tests {
     async fn w5e_init_portable_root_writes_relative_paths_and_preserves_external_key() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let address = format!("poa1{}", "4".repeat(32));
+        let address = format!("poa1{}", "1".repeat(32));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let addr_clone = address.clone();
@@ -2269,9 +2297,9 @@ mod repair_tests {
         .unwrap();
         let raw2 = fs::read_to_string(&cfg2).unwrap();
         assert!(raw2.contains("state_dir = \"state\""), "{raw2}");
-        let abs_ext = absolute(&ext_cred).unwrap();
+        let canon_ext = crate::fs_util::canonicalize_existing_prefix(&ext_cred);
         assert!(
-            raw2.contains(&format!("credential_file = \"{}\"", abs_ext.display())),
+            raw2.contains(&format!("credential_file = \"{}\"", canon_ext.display())),
             "{raw2}"
         );
         assert!(
@@ -2279,5 +2307,33 @@ mod repair_tests {
             "{raw2}"
         );
         let _ = server.await;
+    }
+
+    #[test]
+    fn w5e_r1_relativize_under_enforces_containment_and_forbids_tilde_or_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("box");
+        fs::create_dir_all(&root).unwrap();
+        let canon_root = crate::fs_util::canonicalize_existing_prefix(&root);
+
+        // External sibling passed via `..` under root stays canonical absolute (never `../external.key`).
+        let ext = root.join("../external.key");
+        let rel_ext = relativize_under(&root, &ext);
+        assert!(rel_ext.is_absolute(), "{}", rel_ext.display());
+        assert_eq!(rel_ext, canon_root.parent().unwrap().join("external.key"));
+
+        // Leading literal `~` child under root stays absolute (never invalid `~/state`).
+        let tilde_state = root.join("~/state");
+        let rel_tilde = relativize_under(&root, &tilde_state);
+        assert!(rel_tilde.is_absolute(), "{}", rel_tilde.display());
+        assert!(!rel_tilde.starts_with("~"));
+        assert_eq!(rel_tilde, canon_root.join("~/state"));
+
+        // Non-canonical internal path (`./sub/api.key`) cleanly relativizes to `sub/api.key`.
+        let inner = root.join("./sub/api.key");
+        assert_eq!(
+            relativize_under(&root, &inner),
+            PathBuf::from("sub/api.key")
+        );
     }
 }

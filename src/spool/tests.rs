@@ -672,7 +672,7 @@ fn w5b_drain_probe_tracks_held_slot_and_live_request_without_double_counting() {
 
     // Published and claimed request reports active_requests=1, held_slots=0 (no claim double-count).
     let req_id = new_uuid_v4().unwrap();
-    let req = test_payload(&req_id, SpoolTask::Answer, 120_000, 60_000);
+    let req = test_payload(&req_id, SpoolTask::Answer, 900_000, 60_000);
     let (waiter, idx) = sp.publish_request(slot, &req).unwrap();
     let claim_path = dir.path().join("claim.tmp");
     sp.claim(ClaimSelector::Id(req.request_id.clone()), &claim_path, "w1")
@@ -700,4 +700,94 @@ fn w5b_drain_probe_tracks_held_slot_and_live_request_without_double_counting() {
     assert_eq!(done.active_requests, 0);
     assert_eq!(done.held_slots, 0);
     assert_eq!(done.corrupt_entries, 0);
+}
+
+#[test]
+fn w5e_r1_claim_refuses_protected_and_existing_non_claim_files_and_reuses_stale_claim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, sp) = make_spool(SpoolPreset::Polling);
+    let slot = sp.preflight_reserve().unwrap();
+    let req_id = new_uuid_v4().unwrap();
+    let req = test_payload(&req_id, SpoolTask::Answer, 900_000, 60_000);
+    let (waiter, idx) = sp.publish_request(slot, &req).unwrap();
+
+    // 1. Protected controller artifact (`config.toml`) is refused and preserved byte-for-byte.
+    let cfg_path = dir.path().join("config.toml");
+    let cfg_bytes = b"# precious controller config\nstate_dir = \"state\"\n";
+    std::fs::write(&cfg_path, cfg_bytes).unwrap();
+    let err = sp
+        .claim(ClaimSelector::Next { task: None }, &cfg_path, "worker-a")
+        .unwrap_err();
+    assert_eq!(err.exit, SpoolExit::Conflict);
+    assert_eq!(err.reason, "spool_claim_file_protected");
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes);
+
+    // 2. Arbitrary existing non-claim regular file (even 0600) is refused and preserved byte-for-byte.
+    let notes_path = dir.path().join("notes.txt");
+    let notes_bytes = b"not a 64-char hex claim secret\n";
+    std::fs::write(&notes_path, notes_bytes).unwrap();
+    std::fs::set_permissions(&notes_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let err = sp
+        .claim(ClaimSelector::Next { task: None }, &notes_path, "worker-a")
+        .unwrap_err();
+    assert_eq!(err.exit, SpoolExit::Conflict);
+    assert_eq!(err.reason, "spool_claim_file_exists");
+    assert_eq!(std::fs::read(&notes_path).unwrap(), notes_bytes);
+
+    // 3. Normal fresh claim succeeds, responds, terminalizes; stale valid 64-hex 0600 claim file is reusable.
+    let claim_path = dir.path().join("worker.claim");
+    let first = sp
+        .claim(ClaimSelector::Id(req_id.clone()), &claim_path, "worker-a")
+        .unwrap();
+    assert_eq!(first.request_id, req_id);
+    sp.respond(&req_id, &claim_path, "answer one".into(), false, None)
+        .unwrap();
+    assert!(
+        sp.waiter_try_collect_response(&waiter, &idx)
+            .unwrap()
+            .is_some()
+    );
+    // Post-tombstone idempotent replay still succeeds with verify_claim + respond.
+    assert!(sp.verify_claim(&req_id, &claim_path).is_ok());
+    assert!(
+        sp.respond(&req_id, &claim_path, "answer one".into(), false, None)
+            .is_ok()
+    );
+
+    // Stale claim file can now be cleanly reused for a subsequent request.
+    let slot2 = sp.preflight_reserve().unwrap();
+    let req_id2 = new_uuid_v4().unwrap();
+    let req2 = test_payload(&req_id2, SpoolTask::Answer, 900_000, 60_000);
+    let (_waiter2, _idx2) = sp.publish_request(slot2, &req2).unwrap();
+    let second = sp
+        .claim(ClaimSelector::Id(req_id2.clone()), &claim_path, "worker-a")
+        .unwrap();
+    assert_eq!(second.request_id, req_id2);
+}
+
+#[test]
+fn w5e_r1_reject_ephemeral_path_blocks_symlinks_and_parent_traversal_into_tmp() {
+    use std::os::unix::fs::symlink;
+
+    let persistent = persistent_test_dir();
+    let tmp_target = tempfile::Builder::new()
+        .prefix("agmi-w5e-ephemeral-target-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let link_box = persistent.path().join("box-link");
+    symlink(tmp_target.path(), &link_box).unwrap();
+
+    let err = init_spool(&link_box.join("spool"), SpoolPreset::Polling.defaults()).unwrap_err();
+    assert_eq!(err.exit, SpoolExit::Invalid);
+    assert_eq!(err.reason, "spool_ephemeral_path");
+    assert!(!tmp_target.path().join("spool").exists());
+
+    // Parent traversal resolving into /tmp is also blocked.
+    let dotdot = persistent
+        .path()
+        .join("../../../../../../tmp/agmi-w5e-dotdot-spool");
+    let err2 = reject_ephemeral_path(&dotdot, false).unwrap_err();
+    assert_eq!(err2.exit, SpoolExit::Invalid);
+    assert_eq!(err2.reason, "spool_ephemeral_path");
 }

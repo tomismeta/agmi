@@ -19,7 +19,7 @@ fn options() -> CreateOptions {
         emit_failover_notice: false,
         connect_timeout_seconds: None,
         read_attempt_seconds: None,
-        state_dir: None,
+        portable_root: false,
     }
 }
 fn fixture(paths: &Paths, body: Value, status: u16, header_delay: Option<u64>) -> Saved {
@@ -841,7 +841,7 @@ async fn registration_default_mirror_preserves_n_minus_1_retained_binding_and_ke
         emit_failover_notice: false,
         connect_timeout_seconds: None,
         read_attempt_seconds: None,
-        state_dir: None,
+        portable_root: false,
     };
 
     // 1. Fresh MinePOA registration applies the new dual-origin default.
@@ -1075,6 +1075,78 @@ async fn registration_default_mirror_preserves_n_minus_1_retained_binding_and_ke
         .unwrap_err();
     assert_eq!(
         error_details(&no_mirror_conflict).unwrap().0,
+        "registration_conflict"
+    );
+}
+
+#[tokio::test]
+async fn w5e_r1_portable_root_registration_normalizes_state_and_preserves_root_continuations() {
+    let dir = private_root();
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let non_norm_cfg = sub.join("../box/config.toml");
+    let mut opts = options();
+    opts.portable_root = true;
+
+    // 1. Fresh plan under non-normalized path `sub/../box/config.toml` binds canonical `.../box/state`.
+    let paths = Paths::new(&non_norm_cfg).unwrap();
+    let plan = prepare_registration_plan(&paths, &opts, None).unwrap();
+    let expected_state = paths.parent.join("state");
+    assert_eq!(plan.binding.state_dir, expected_state);
+    assert!(
+        !plan
+            .binding
+            .state_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    );
+
+    // 2. Both `init_action` and `resume_action` preserve `--root <parent>` for portable bindings.
+    let addr = format!("poa1{}", "1".repeat(32));
+    let saved = Saved {
+        intent: Intent {
+            schema: 1,
+            attempt: 1,
+            created_at: 100,
+            binding: plan.binding,
+            challenge: "c".into(),
+            nonce: "1".into(),
+            bits: 3,
+            expires_ts: 200,
+            algo: "fixture-sha256-bits".into(),
+        },
+        intent_hash: "a".repeat(64),
+        capture: None,
+        capture_staged: false,
+    };
+    let init_act = init_action(&saved, &addr);
+    assert_eq!(init_act["argv"][1], "--root");
+    assert_eq!(init_act["argv"][2], json!(paths.parent));
+    assert_eq!(init_act["argv"][3], "init");
+    let resume_act = resume_action(&paths, &saved);
+    assert_eq!(resume_act["argv"][1], "--root");
+    assert_eq!(resume_act["argv"][2], json!(paths.parent));
+    assert_eq!(resume_act["argv"][3], "identity");
+
+    // 3. Unconfirmed `identity resume` under portable root checks `<root>/state` for existing journals.
+    let box_dir = dir.path().join("existing-box");
+    let box_state = box_dir.join("state");
+    fs::create_dir_all(&box_state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&box_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(box_state.join("state.sqlite3"), b"sqlite-placeholder").unwrap();
+    let box_cfg = box_dir.join("config.toml");
+    let status_err = status_with_portable_root(&box_cfg, true).unwrap_err();
+    assert_eq!(
+        error_details(&status_err).unwrap().0,
+        "registration_conflict"
+    );
+    let resume_err = resume_with_guard_and_root(&box_cfg, false, true, None).unwrap_err();
+    assert_eq!(
+        error_details(&resume_err).unwrap().0,
         "registration_conflict"
     );
 }

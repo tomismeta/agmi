@@ -44,7 +44,7 @@ pub struct CreateOptions {
     pub emit_failover_notice: bool,
     pub connect_timeout_seconds: Option<u64>,
     pub read_attempt_seconds: Option<u64>,
-    pub state_dir: Option<PathBuf>,
+    pub portable_root: bool,
 }
 
 #[derive(Debug)]
@@ -1015,23 +1015,22 @@ fn prepare_registration_plan(
     options: &CreateOptions,
     retained: Option<&Saved>,
 ) -> Result<PreparedRegistration> {
+    let portable_state = paths.parent.join("state");
     let state_dir = if let Some(saved) = retained {
-        if let Some(requested) = &options.state_dir
-            && requested != &saved.intent.binding.state_dir
-        {
+        if options.portable_root && saved.intent.binding.state_dir != portable_state {
             return Err(conflict());
         }
         saved.intent.binding.state_dir.clone()
-    } else if let Some(requested) = &options.state_dir {
-        if crate::fs_util::is_reserved_system_namespace(requested)
-            || paths.config.starts_with(requested)
-            || paths.credential.starts_with(requested)
-            || paths.metadata.starts_with(requested)
-            || paths.network.starts_with(requested)
+    } else if options.portable_root {
+        if crate::fs_util::is_reserved_system_namespace(&portable_state)
+            || paths.config.starts_with(&portable_state)
+            || paths.credential.starts_with(&portable_state)
+            || paths.metadata.starts_with(&portable_state)
+            || paths.network.starts_with(&portable_state)
         {
             return Err(unsafe_file());
         }
-        requested.clone()
+        portable_state
     } else {
         crate::config::default_state_dir_for_config(&paths.config)
     };
@@ -1224,11 +1223,53 @@ async fn mine(proof: &Proof, options: &CreateOptions) -> Result<String> {
     ))
 }
 
+fn portable_root_parent(binding: &Binding) -> Option<&Path> {
+    let parent = binding.config_file.parent()?;
+    if binding.config_file.file_name() == Some(std::ffi::OsStr::new("config.toml"))
+        && binding.state_dir == parent.join("state")
+    {
+        Some(parent)
+    } else {
+        None
+    }
+}
+
 fn init_action(saved: &Saved, address: &str) -> Value {
     let binding = &saved.intent.binding;
+    if let Some(root_dir) = portable_root_parent(binding) {
+        return json!({
+            "kind": "command",
+            "authorization_required": true,
+            "argv": [
+                "agmi",
+                "--root",
+                root_dir,
+                "init",
+                "--network-config",
+                root_dir.join("network.toml"),
+                "--account",
+                address,
+                "--chain",
+                binding.chain,
+                "--base-url",
+                binding.base_url,
+                "--api-key-file",
+                binding.credential_file
+            ],
+            "description": "Verify the saved hosted credential and initialize a paused local configuration; no additional registration."
+        });
+    }
     json!({"kind":"command","authorization_required":true,"argv":["agmi","--config",binding.config_file,"init","--network-config",binding.config_file.parent().map(|parent| parent.join("network.toml")),"--account",address,"--chain",binding.chain,"--base-url",binding.base_url,"--api-key-file",binding.credential_file,"--state-dir",binding.state_dir],"description":"Verify the saved hosted credential and initialize a paused local configuration; no additional registration."})
 }
-fn resume_action(paths: &Paths) -> Value {
+fn resume_action(paths: &Paths, saved: &Saved) -> Value {
+    if let Some(root_dir) = portable_root_parent(&saved.intent.binding) {
+        return json!({
+            "kind": "command",
+            "authorization_required": true,
+            "argv": ["agmi", "--root", root_dir, "identity", "resume", "--confirm"],
+            "description": "Validate the retained successful response and finish create-only local publication; no network requests or new registration."
+        });
+    }
     json!({"kind":"command","authorization_required":true,"argv":["agmi","--config",paths.config,"identity","resume","--confirm"],"description":"Validate the retained successful response and finish create-only local publication; no network requests or new registration."})
 }
 fn summary(
@@ -1355,7 +1396,7 @@ fn summary(
                 "The complete response is retained privately. Confirm identity resume to finish local-only publication from retained evidence; no registration is resent."
             };
             Ok(
-                json!({"stage":stage,"attempt":saved.intent.attempt,"created":true,"credential_saved":credential_saved,"current_credential_matches_registration":if publish_identity { Some(true) } else { credential_matches_capture },"current_credential_verified":false,"metadata_saved":publish_identity || existing_metadata.is_some(),"network_config_saved":publish_identity || existing_network.is_some(),"network_config_file":paths.network,"account":address,"chain":saved.intent.binding.chain,"base_url":saved.intent.binding.base_url,"credential_file":paths.credential,"identity_verified":false,"ready_for_participation":false,"next_actions":if !complete && credential_matches_capture != Some(false) { vec![resume_action(paths)] } else if complete && config.is_none() { vec![init_action(saved, &address)] } else { Vec::new() },"note":note}),
+                json!({"stage":stage,"attempt":saved.intent.attempt,"created":true,"credential_saved":credential_saved,"current_credential_matches_registration":if publish_identity { Some(true) } else { credential_matches_capture },"current_credential_verified":false,"metadata_saved":publish_identity || existing_metadata.is_some(),"network_config_saved":publish_identity || existing_network.is_some(),"network_config_file":paths.network,"account":address,"chain":saved.intent.binding.chain,"base_url":saved.intent.binding.base_url,"credential_file":paths.credential,"identity_verified":false,"ready_for_participation":false,"next_actions":if !complete && credential_matches_capture != Some(false) { vec![resume_action(paths, saved)] } else if complete && config.is_none() { vec![init_action(saved, &address)] } else { Vec::new() },"note":note}),
             )
         }
     }
@@ -1363,14 +1404,14 @@ fn summary(
 
 /// Local inspection only: no mkdir, lockfile, network, hashing search or publication.
 pub fn status(config_path: &Path) -> Result<Value> {
-    status_with_state_dir(config_path, None)
+    status_with_portable_root(config_path, false)
 }
 
-pub fn status_with_state_dir(config_path: &Path, state_dir: Option<&Path>) -> Result<Value> {
-    status_inner(config_path, state_dir).map_err(sanitize)
+pub fn status_with_portable_root(config_path: &Path, portable_root: bool) -> Result<Value> {
+    status_inner(config_path, portable_root).map_err(sanitize)
 }
 
-fn status_inner(config_path: &Path, state_dir: Option<&Path>) -> Result<Value> {
+fn status_inner(config_path: &Path, portable_root: bool) -> Result<Value> {
     let paths = Paths::new(config_path)?;
     let saved = last_attempt(&paths)?;
     if let Some(saved) = saved.as_ref() {
@@ -1387,15 +1428,17 @@ fn status_inner(config_path: &Path, state_dir: Option<&Path>) -> Result<Value> {
     ] {
         ensure_absent(path)?;
     }
-    let check_state = state_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::config::default_state_dir_for_config(&paths.config));
+    let check_state = if portable_root {
+        paths.parent.join("state")
+    } else {
+        crate::config::default_state_dir_for_config(&paths.config)
+    };
     ensure_no_journal(&check_state)?;
     Ok(json!({"stage":"clean","created":false,"credential_saved":false}))
 }
 
 pub fn resume(config_path: &Path, confirm: bool) -> Result<Value> {
-    resume_with_guard(config_path, confirm, None)
+    resume_with_guard_and_root(config_path, confirm, false, None)
 }
 
 pub fn resume_with_guard(
@@ -1403,16 +1446,26 @@ pub fn resume_with_guard(
     confirm: bool,
     guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
-    resume_inner(config_path, confirm, guard).map_err(sanitize)
+    resume_with_guard_and_root(config_path, confirm, false, guard)
+}
+
+pub fn resume_with_guard_and_root(
+    config_path: &Path,
+    confirm: bool,
+    portable_root: bool,
+    guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
+) -> Result<Value> {
+    resume_inner(config_path, confirm, portable_root, guard).map_err(sanitize)
 }
 
 fn resume_inner(
     config_path: &Path,
     confirm: bool,
+    portable_root: bool,
     mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     if !confirm {
-        let status = status_inner(config_path, None)?;
+        let status = status_inner(config_path, portable_root)?;
         if status["current_credential_matches_registration"] == false {
             return Err(conflict());
         }
@@ -1499,7 +1552,7 @@ async fn create_inner(
             );
         }
         return Ok(
-            json!({"stage":"plan","confirmed":false,"created":false,"credential_saved":false,"risk":RISK,"status":status_inner(config_path, options.state_dir.as_deref())?,"chain":initial_plan.binding.chain,"base_url":initial_plan.binding.base_url,"trusted_origins":initial_plan.binding.trusted_origins,"fallback_origins":initial_plan.validated_fallback_strings,"credential_file":paths.credential,"max_pow_bits":options.max_pow_bits,"max_pow_hashes":options.max_pow_hashes,"pow_seconds":options.pow_seconds,"http_seconds":options.http_seconds,"expected_pow_algo":options.expected_pow_algo,"effects":["one challenge GET and bounded SHA256 search","private durable intent before at most one registration POST per attempt","private complete response capture before parsing","create-only credential and identity metadata; no init or participation"]}),
+            json!({"stage":"plan","confirmed":false,"created":false,"credential_saved":false,"risk":RISK,"status":status_inner(config_path, options.portable_root)?,"chain":initial_plan.binding.chain,"base_url":initial_plan.binding.base_url,"trusted_origins":initial_plan.binding.trusted_origins,"fallback_origins":initial_plan.validated_fallback_strings,"credential_file":paths.credential,"max_pow_bits":options.max_pow_bits,"max_pow_hashes":options.max_pow_hashes,"pow_seconds":options.pow_seconds,"http_seconds":options.http_seconds,"expected_pow_algo":options.expected_pow_algo,"effects":["one challenge GET and bounded SHA256 search","private durable intent before at most one registration POST per attempt","private complete response capture before parsing","create-only credential and identity metadata; no init or participation"]}),
         );
     }
     if !parent_exists(&paths)? {

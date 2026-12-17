@@ -384,3 +384,118 @@ fn spool_cli_end_to_end_exit_codes_stdin_and_zero_config_touch() {
     assert_eq!(health["data"]["active_requests"], 0);
     assert_eq!(health["data"]["corrupt_entries"], 0);
 }
+
+#[test]
+fn w5e_r1_root_spool_claim_preserves_config_and_respond_verifies_claim_before_reading_file() {
+    let cache_base = dirs::home_dir().unwrap().join(".cache");
+    std::fs::create_dir_all(&cache_base).unwrap();
+    let temp = tempfile::Builder::new()
+        .prefix("agmi-spool-w5e-r1-")
+        .tempdir_in(&cache_base)
+        .unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let root = temp.path().join("box");
+    let root_str = root.to_str().unwrap();
+
+    // Initialize both config.toml and spool under `--root $R`.
+    let out = run_spool(
+        &home,
+        &["--root", root_str, "config", "init", "--no-mirror"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let cfg_path = root.join("config.toml");
+    let orig_cfg = std::fs::read(&cfg_path).unwrap();
+
+    let out = run_spool(
+        &home,
+        &["--root", root_str, "spool", "init", "--preset", "polling"],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    // Publish one live request and retain waiter.
+    let spool = SpoolDir::open(&root.join("spool")).unwrap();
+    let slot = spool.preflight_reserve().unwrap();
+    let req_id = "44444444-4444-4444-8444-444444444444";
+    let (waiter, _idx) = spool
+        .publish_request(slot, &sample_request(req_id, now_unix_ms(), 900_000))
+        .unwrap();
+
+    // 1. Exact W5E-02 repro: `agmi --root "$R" spool claim --next --claim-file "$R/config.toml"`
+    //    MUST refuse (exit 14) and preserve `config.toml` byte-for-byte.
+    let bad_claim = run_spool(
+        &home,
+        &[
+            "--root",
+            root_str,
+            "--json",
+            "spool",
+            "claim",
+            "--next",
+            "--claim-file",
+            cfg_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad_claim.status.code(), Some(14), "{bad_claim:?}");
+    let bv: Value = serde_json::from_slice(&bad_claim.stderr).unwrap();
+    assert_eq!(bv["error"]["code"], "spool_claim_file_protected");
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), orig_cfg);
+
+    // 2. `respond` with bad claim file MUST fail claim validation (exit 14) BEFORE opening `--response-file`.
+    let wrong_claim = temp.path().join("missing.claim");
+    let missing_resp = temp.path().join("does-not-exist.txt");
+    let bad_resp = run_spool(
+        &home,
+        &[
+            "--root",
+            root_str,
+            "--json",
+            "spool",
+            "respond",
+            req_id,
+            "--claim-file",
+            wrong_claim.to_str().unwrap(),
+            "--response-file",
+            missing_resp.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad_resp.status.code(), Some(14), "{bad_resp:?}");
+    let brv: Value = serde_json::from_slice(&bad_resp.stderr).unwrap();
+    assert_eq!(brv["error"]["code"], "spool_claim_file_unreadable");
+
+    // 3. Even with a valid claim, passing `config.toml` as `--response-file` is refused (exit 14).
+    let good_claim = temp.path().join("worker.claim");
+    let ok_claim = run_spool(
+        &home,
+        &[
+            "--root",
+            root_str,
+            "spool",
+            "claim",
+            req_id,
+            "--claim-file",
+            good_claim.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_claim.status.success(), "{ok_claim:?}");
+    let protected_resp = run_spool(
+        &home,
+        &[
+            "--root",
+            root_str,
+            "--json",
+            "spool",
+            "respond",
+            req_id,
+            "--claim-file",
+            good_claim.to_str().unwrap(),
+            "--response-file",
+            cfg_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(protected_resp.status.code(), Some(14), "{protected_resp:?}");
+    let prv: Value = serde_json::from_slice(&protected_resp.stderr).unwrap();
+    assert_eq!(prv["error"]["code"], "spool_response_file_protected");
+
+    drop(waiter);
+}

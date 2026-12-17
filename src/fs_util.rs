@@ -1269,7 +1269,7 @@ pub(crate) fn is_companion_target_reserved(
 /// Resolve symlinks component-by-component before collapsing `..` (including missing tails),
 /// anchoring relative paths to `current_dir()`. Prevents `/dir/symlink/../file` bypasses of
 /// path-overlap checks and resolves platform aliases like macOS `/var` -> `/private/var`.
-pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+pub fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     fn walk(path: &Path, resolved: &mut PathBuf, links: &mut usize) -> bool {
         for component in path.components() {
             match component {

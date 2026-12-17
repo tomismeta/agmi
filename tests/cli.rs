@@ -3761,3 +3761,156 @@ fn w5e_portable_root_flag_end_to_end_config_spool_rebind_and_guards() {
     assert_eq!(dv["data"]["paused"], true);
     cleanup();
 }
+
+#[test]
+fn w5e_r1_selector_exclusivity_symlink_root_ephemeral_utf8_and_parser_diagnostics() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. W5E-01: Cross-level `--root` + `--config` mutual exclusion (both orderings + spool).
+    let root_a = tmp.path().join("A");
+    let cfg_b = tmp.path().join("B.toml");
+    let cross1 = binary()
+        .args([
+            "--root",
+            root_a.to_str().unwrap(),
+            "--json",
+            "config",
+            "init",
+            "--config",
+            cfg_b.to_str().unwrap(),
+            "--no-mirror",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cross1.status.code(), Some(2), "{cross1:?}");
+    assert!(!cfg_b.exists());
+    assert!(!root_a.exists());
+    let c1v: serde_json::Value = serde_json::from_slice(&cross1.stderr).unwrap();
+    assert_eq!(c1v["error"]["details"]["reason"], "conflicting_fields");
+
+    let cross2 = binary()
+        .args([
+            "--config",
+            cfg_b.to_str().unwrap(),
+            "--json",
+            "spool",
+            "--root",
+            root_a.to_str().unwrap(),
+            "health",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cross2.status.code(), Some(2), "{cross2:?}");
+    let c2v: serde_json::Value = serde_json::from_slice(&cross2.stderr).unwrap();
+    assert_eq!(c2v["error"]["details"]["reason"], "conflicting_fields");
+
+    // 2. W5E-03: Symlink followed by `..` resolves consistently across config init and state-path.
+    let real_leaf = tmp.path().join("real/leaf");
+    let real_box_state = tmp.path().join("real/box/state");
+    fs::create_dir_all(&real_leaf).unwrap();
+    fs::create_dir_all(&real_box_state).unwrap();
+    symlink("real/leaf", tmp.path().join("link")).unwrap();
+    let symlink_root = tmp.path().join("link/../box");
+    let init_out = binary()
+        .args([
+            "--root",
+            symlink_root.to_str().unwrap(),
+            "config",
+            "init",
+            "--no-mirror",
+        ])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "{init_out:?}");
+    assert!(tmp.path().join("real/box/config.toml").exists());
+    let sp_out = binary()
+        .args([
+            "--root",
+            symlink_root.to_str().unwrap(),
+            "config",
+            "state-path",
+        ])
+        .output()
+        .unwrap();
+    assert!(sp_out.status.success(), "{sp_out:?}");
+    let reported = std::path::PathBuf::from(String::from_utf8_lossy(&sp_out.stdout).trim());
+    assert_eq!(
+        fs::canonicalize(&reported).unwrap(),
+        fs::canonicalize(&real_box_state).unwrap()
+    );
+
+    // 3. W5E-07: Root symlink pointing into /tmp is rejected with `spool_ephemeral_path`.
+    let cache_base = dirs::home_dir().unwrap().join(".cache");
+    fs::create_dir_all(&cache_base).unwrap();
+    let persistent = tempfile::Builder::new()
+        .prefix("agmi-w5e-r1-link-")
+        .tempdir_in(&cache_base)
+        .unwrap();
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("agmi-w5e-r1-tmp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let box_link = persistent.path().join("box");
+    symlink(tmp_dir.path(), &box_link).unwrap();
+    let eph = binary()
+        .args([
+            "--root",
+            box_link.to_str().unwrap(),
+            "--json",
+            "spool",
+            "init",
+            "--preset",
+            "polling",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(eph.status.code(), Some(2), "{eph:?}");
+    let ev: serde_json::Value = serde_json::from_slice(&eph.stderr).unwrap();
+    assert_eq!(ev["error"]["code"], "spool_ephemeral_path");
+    assert!(!tmp_dir.path().join("spool").exists());
+
+    // 4. W5E-08: Non-UTF-8 `--root` fails cleanly (exit 2, no panic, zero files created).
+    let mut bad_bytes = tmp.path().as_os_str().as_encoded_bytes().to_vec();
+    bad_bytes.extend_from_slice(b"/nonutf8-\xff");
+    let bad_root = OsString::from_vec(bad_bytes);
+    let non_utf8 = binary()
+        .arg("--root")
+        .arg(&bad_root)
+        .args(["--json", "config", "init", "--no-mirror"])
+        .output()
+        .unwrap();
+    assert_eq!(non_utf8.status.code(), Some(2), "{non_utf8:?}");
+    let nuv: serde_json::Value = serde_json::from_slice(&non_utf8.stderr).unwrap();
+    assert_eq!(nuv["error"]["code"], "invalid_arguments");
+    assert_eq!(
+        nuv["error"]["details"]["fields"],
+        serde_json::json!(["--root"])
+    );
+    assert!(!std::path::Path::new(&bad_root).exists());
+
+    // 5. W5E-09: Parser diagnostics skip `--root DIR` and `--root=DIR` when computing expected subcommands.
+    let op_diag = binary()
+        .args(["--root", "/box", "--json", "operations"])
+        .output()
+        .unwrap();
+    assert_eq!(op_diag.status.code(), Some(2), "{op_diag:?}");
+    let odv: serde_json::Value = serde_json::from_slice(&op_diag.stderr).unwrap();
+    assert_eq!(
+        odv["error"]["details"]["expected_subcommands"],
+        serde_json::json!(["list"])
+    );
+    let op_diag_eq = binary()
+        .args(["--root=/box", "--json", "operations"])
+        .output()
+        .unwrap();
+    assert_eq!(op_diag_eq.status.code(), Some(2), "{op_diag_eq:?}");
+    let odve: serde_json::Value = serde_json::from_slice(&op_diag_eq.stderr).unwrap();
+    assert_eq!(
+        odve["error"]["details"]["expected_subcommands"],
+        serde_json::json!(["list"])
+    );
+}

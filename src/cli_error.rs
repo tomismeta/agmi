@@ -103,11 +103,11 @@ fn recognized_help_subcommand_path(
         if text == "--" {
             break;
         }
-        if text == "--config" {
+        if text == "--config" || text == "--root" {
             skip_next = true;
             continue;
         }
-        if text == "--json" || text.starts_with("--config=") {
+        if text == "--json" || text.starts_with("--config=") || text.starts_with("--root=") {
             continue;
         }
         if text.starts_with('-') {
@@ -140,11 +140,11 @@ fn expected_subcommands_for_args(args: &[std::ffi::OsString], root: &clap::Comma
         if text == "--" {
             break;
         }
-        if text == "--config" {
+        if text == "--config" || text == "--root" {
             skip_next = true;
             continue;
         }
-        if text == "--json" || text.starts_with("--config=") {
+        if text == "--json" || text.starts_with("--config=") || text.starts_with("--root=") {
             continue;
         }
         if text.starts_with('-') {
@@ -237,6 +237,46 @@ pub(crate) fn parser(
         "code": "invalid_arguments",
         "message": "Invalid command arguments.",
         "details": details,
+        "next_actions": [help]
+    })
+}
+
+pub(crate) fn conflicting_selectors(args: &[std::ffi::OsString]) -> Value {
+    let root = super::Cli::command();
+    let mut help_path = recognized_help_subcommand_path(args, &root);
+    help_path.push("--help".to_owned());
+    let help_refs: Vec<&str> = help_path.iter().map(String::as_str).collect();
+    let help = action(None, &help_refs, false);
+    json!({
+        "code": "invalid_arguments",
+        "message": "Invalid command arguments: --config and --root cannot be used together.",
+        "details": {
+            "reason": "conflicting_fields",
+            "fields": ["--config", "--root"],
+            "missing_fields": []
+        },
+        "next_actions": [help]
+    })
+}
+
+pub(crate) fn invalid_selector(
+    field: &'static str,
+    message: &'static str,
+    args: &[std::ffi::OsString],
+) -> Value {
+    let root = super::Cli::command();
+    let mut help_path = recognized_help_subcommand_path(args, &root);
+    help_path.push("--help".to_owned());
+    let help_refs: Vec<&str> = help_path.iter().map(String::as_str).collect();
+    let help = action(None, &help_refs, false);
+    json!({
+        "code": "invalid_arguments",
+        "message": message,
+        "details": {
+            "reason": "invalid_field_value",
+            "fields": [field],
+            "missing_fields": []
+        },
         "next_actions": [help]
     })
 }
