@@ -1742,6 +1742,9 @@ pub fn summary_report(report: &Value) -> Value {
         "controller": {
             "state": controller_state,
             "component_state": report["components"]["controller"]["state"],
+            "owner": report["intervention"]["controller"]["owner"],
+            "process_state": report["process_observation"]["state"],
+            "runtime_revision": report["effective_runtime"]["revision"],
             "heartbeat_age_seconds": report["heartbeat_age_seconds"],
             "state_free_mib": report["state_free_mib"],
             "reload_blocked": reload_blocked,

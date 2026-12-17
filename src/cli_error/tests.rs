@@ -3502,3 +3502,145 @@ fn wave5_r1_w5_07_current_work_outcome_unresolved_routes_identically_to_recover_
     assert_eq!(data["work"]["answer"]["next_actions"][0]["argv"], expected);
     assert_eq!(data["next_actions"][0]["argv"], expected);
 }
+
+#[test]
+fn w5a_lane_control_errors_distinguish_continuity_from_stale_token() {
+    use agmi::store::LaneControlError;
+    let conflict = execution(&anyhow::Error::new(LaneControlError::Conflict), None);
+    assert_eq!(conflict["code"], "lane_control_conflict");
+    assert!(
+        conflict["next_actions"]
+            .to_string()
+            .contains("desired.control_token")
+    );
+
+    for (variant, expected_code) in [
+        (LaneControlError::MissingState, "lane_control_state_missing"),
+        (LaneControlError::Continuity, "lane_control_continuity"),
+    ] {
+        let rendered = execution(&anyhow::Error::new(variant), None);
+        assert_eq!(rendered["code"], expected_code);
+        let text = rendered["next_actions"].to_string();
+        assert!(
+            !text.contains("desired.control_token"),
+            "{expected_code} must not recommend lane token reread: {text}"
+        );
+        assert!(text.contains(".agmi-account-locks"), "{text}");
+        assert!(text.contains("never delete"), "{text}");
+    }
+}
+
+#[test]
+fn w5a_status_brief_and_passive_runtime_revision_rendering() {
+    let ui = super::ui::Ui::fixed(1_700_000_100);
+    let data = json!({
+        "initialized": true,
+        "paused": false,
+        "heartbeat_age_seconds": 4,
+        "sampled_at": 1_700_000_100_i64,
+        "operational": {"status": "clear"},
+        "current_epoch": {"epoch": 214, "status": "answered"},
+        "effective_runtime": {
+            "revision": "abcdef0123456789abcdef0123456789",
+            "reload_blocked": false
+        },
+        "components": {
+            "controller": {"state": "ok"},
+            "answer": {"state": "ok", "mode": "active"},
+            "judge": {"state": "ok", "mode": "active"},
+            "mine": {"state": "ok", "mode": "active"}
+        },
+        "work": {
+            "answer": {
+                "progress": "complete",
+                "intent": {"effective_mode": "active"},
+                "answerloop": {
+                    "operation_id": 2594,
+                    "operation_state": "confirmed",
+                    "epoch": 214
+                }
+            },
+            "judge": {
+                "progress": "idle",
+                "last_progress_at": 1_700_000_040_i64,
+                "intent": {"effective_mode": "active"}
+            },
+            "mine": {
+                "progress": "complete",
+                "intent": {"effective_mode": "active"}
+            }
+        }
+    });
+    let full = render_human("status", &data, &ui);
+    assert!(
+        full.contains(
+            "Runtime revision: abcdef012345 (compare with `agmi config check`; reload=ok)"
+        ),
+        "{full}"
+    );
+    let brief = render_human("status_brief", &data, &ui);
+    assert!(brief.contains("Status: [clear] paused=false"), "{brief}");
+    assert!(brief.contains("rev abcdef012345"), "{brief}");
+    assert!(brief.contains("op #2594 (confirmed, epoch 214)"), "{brief}");
+    assert!(brief.contains("last progress 1m ago"), "{brief}");
+    assert!(brief.lines().count() <= 5, "{brief}");
+}
+
+#[test]
+fn w5a_health_summary_unmanaged_controller_and_initial_warmup_wording() {
+    let ui = super::ui::Ui::fixed(1_700_000_100);
+    let summary = json!({
+        "healthy": false,
+        "attention_required": true,
+        "sampled_at": 1_700_000_100_i64,
+        "current_epoch": {"epoch": 214, "status": "answered"},
+        "controller": {
+            "state": "unknown",
+            "component_state": "ok",
+            "owner": "unmanaged",
+            "process_state": "unmanaged",
+            "runtime_revision": "11223344556677889900",
+            "heartbeat_age_seconds": 3,
+            "state_free_mib": 5000,
+            "reload_blocked": false
+        },
+        "participation": {
+            "status": "blocked",
+            "paused": false,
+            "hosted_identity": "verified",
+            "lanes": {
+                "answer": {"state": "unknown", "progress": "waiting", "intervention": "automatic_recovery", "next_at": 1_700_000_125_i64},
+                "judge": {"state": "unknown", "progress": "undetermined"},
+                "mine": {"state": "unknown", "progress": "waiting", "intervention": "automatic_recovery", "next_at": 1_700_000_119_i64}
+            }
+        },
+        "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+        "issues": ["challenge_observation_stale", "work_evidence_unavailable"],
+        "warnings": [],
+        "next_actions": []
+    });
+    let rendered = render_human("health_summary", &summary, &ui);
+    assert!(
+        rendered.contains("Health summary: warming up"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Initial reads in progress"), "{rendered}");
+    assert!(
+        rendered.contains("unmanaged installation · process unverified · heartbeat 3s ago"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("· rev 112233445566"), "{rendered}");
+
+    // Any paused or blocked lane must NOT be masked as warmup.
+    let mut blocked = summary.clone();
+    blocked["participation"]["lanes"]["answer"]["state"] = json!("blocked");
+    let rendered_blocked = render_human("health_summary", &blocked, &ui);
+    assert!(
+        rendered_blocked.contains("attention required"),
+        "{rendered_blocked}"
+    );
+    assert!(
+        !rendered_blocked.contains("warming up"),
+        "{rendered_blocked}"
+    );
+}

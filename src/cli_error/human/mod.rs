@@ -25,6 +25,7 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         "doctor" => doctor::render_doctor(&mut out, data, ui, false),
         "doctor_verbose" => doctor::render_doctor(&mut out, data, ui, true),
         "status" => health::render_status(&mut out, data, ui),
+        "status_brief" => health::render_status_brief(&mut out, data, ui),
         "init" => {
             let _ = writeln!(
                 out,

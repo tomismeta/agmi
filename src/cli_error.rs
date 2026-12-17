@@ -251,14 +251,67 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
         });
     }
     if let Some(err) = error.downcast_ref::<agmi::store::LaneControlError>() {
+        use agmi::store::LaneControlError;
+        let next_actions = match err {
+            LaneControlError::Conflict => vec![
+                action(config, &["lane", "--help"], false),
+                instr(
+                    "Reread lane show for the selected lane before retrying with its current desired.control_token. Preserve dispatch uncertainty; neither resume nor a fence acknowledgement authorizes replay.",
+                    false,
+                ),
+            ],
+            LaneControlError::NotInitialized => vec![
+                action(config, &["init", "--help"], false),
+                action(config, &["run", "--help"], false),
+                instr(
+                    "Initialize the account configuration and journal before managing lane control.",
+                    false,
+                ),
+            ],
+            LaneControlError::UnsupportedFormat => vec![
+                action(config, &["config", "migrate", "--help"], false),
+                instr(
+                    "Run explicit stopped migration before attempting lane control on an older journal format.",
+                    true,
+                ),
+            ],
+            LaneControlError::MissingState => vec![
+                action(config, &["health"], false),
+                action(config, &["recover", "--help"], false),
+                instr(
+                    "Required ~/.agmi-account-locks gate or lane control state is missing (often after VM or host replacement). Preserve existing journal and lock files—never delete state or locks—and inspect health/recovery before proceeding.",
+                    false,
+                ),
+            ],
+            LaneControlError::Continuity => vec![
+                action(config, &["health"], false),
+                action(config, &["recover", "--help"], false),
+                instr(
+                    "Account, journal, witness, or lane gate continuity could not be verified (for example after relocating state_dir or replacing ~/.agmi-account-locks). Preserve existing journal and lock files—never delete state or locks—and inspect health/recovery before proceeding.",
+                    false,
+                ),
+            ],
+            LaneControlError::Busy => vec![
+                action(config, &["status"], false),
+                instr(
+                    "Admission gate is currently busy; wait for the active operation to settle and inspect status before retrying.",
+                    false,
+                ),
+            ],
+            LaneControlError::CommitUncertain => vec![
+                action(config, &["status"], false),
+                action(config, &["lane", "--help"], false),
+                instr(
+                    "Lane control commit outcome was not acknowledged. Reread lane show and status before retrying; never replay uncertain submissions.",
+                    false,
+                ),
+            ],
+        };
         return json!({
             "code": err.code(),
             "message": err.message(),
             "details": {},
-            "next_actions": [
-                action(config, &["lane", "--help"], false),
-                instr("Reread lane show for the selected lane before retrying with its current desired.control_token. Preserve dispatch uncertainty; neither resume nor a fence acknowledgement authorizes replay.", false)
-            ]
+            "next_actions": next_actions
         });
     }
     if let Some(err) = error.downcast_ref::<agmi::store::migration::MigrationError>() {

@@ -10,6 +10,18 @@ use agmi::capability::LaneId;
 use serde_json::Value;
 use std::fmt::Write as _;
 
+fn short_revision(rev: &str) -> Option<&str> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let end = trimmed
+        .char_indices()
+        .nth(12)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    Some(&trimmed[..end])
+}
+
 pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
     let view: StatusView = views::from_value(data);
     let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
@@ -64,7 +76,108 @@ pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
     {
         let _ = writeln!(out, "Disposition: {disp}");
     }
+    if let Some(rev) = view
+        .diag
+        .effective_runtime
+        .revision
+        .as_deref()
+        .and_then(short_revision)
+    {
+        let reload = match view.diag.effective_runtime.reload_blocked {
+            Some(true) => ui.warn("blocked"),
+            Some(false) => ui.ok("ok"),
+            None => ui.dim("unknown"),
+        };
+        let _ = writeln!(
+            out,
+            "Runtime revision: {rev} (compare with `agmi config check`; reload={reload})"
+        );
+    }
     render_diagnostic_tail(out, &view.diag, ui, None, false);
+}
+
+pub(super) fn render_status_brief(out: &mut String, data: &Value, ui: &Ui) {
+    let view: StatusView = views::from_value(data);
+    let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
+    let op_status = view.diag.operational.status.as_deref().unwrap_or("unknown");
+    let hb = view.heartbeat_age_seconds.map_or_else(
+        || "unknown".to_owned(),
+        |s| format!("{} ago", Ui::format_duration(s)),
+    );
+    let rev_part = view
+        .diag
+        .effective_runtime
+        .revision
+        .as_deref()
+        .and_then(short_revision)
+        .map_or_else(String::new, |r| format!(" · rev {r}"));
+    if view.initialized == Some(false) {
+        let _ = writeln!(
+            out,
+            "{} [{}] paused={} · journal not initialized",
+            ui.bold("Status:"),
+            ui.status_badge(op_status),
+            fmt_opt_bool(view.paused)
+        );
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "{} [{}] paused={}{} · heartbeat {hb}{rev_part}",
+        ui.bold("Status:"),
+        ui.status_badge(op_status),
+        fmt_opt_bool(view.paused),
+        epoch_label(&view.diag.current_epoch, "unknown"),
+    );
+    for lane in LaneId::NAMES {
+        let comp = view.diag.components.component(lane);
+        let work = view.diag.work.lane(lane);
+        let mode = work
+            .intent
+            .effective_mode
+            .as_deref()
+            .or_else(|| {
+                view.diag
+                    .effective_capabilities
+                    .get(lane)
+                    .and_then(|c| c.mode.as_deref())
+            })
+            .or(comp.mode.as_deref())
+            .unwrap_or("?");
+        let state = comp.state.as_deref().unwrap_or("?");
+        let progress = work.progress.as_deref().unwrap_or("?");
+        let mut detail = String::new();
+        if lane == "answer"
+            && let Some(al) = &work.answerloop
+            && let Some(op_id) = al.operation_id
+        {
+            let op_state = al.operation_state.as_deref().unwrap_or("unknown");
+            let ep = al
+                .epoch
+                .map_or_else(String::new, |e| format!(", epoch {e}"));
+            let _ = write!(detail, " · op #{op_id} ({op_state}{ep})");
+        } else if let Some(ts) = work.last_progress_at
+            && ui.now_unix >= ts
+        {
+            let _ = write!(
+                detail,
+                " · last progress {} ago",
+                Ui::format_duration((ui.now_unix - ts) as u64)
+            );
+        } else if let Some(next_at) = work.intervention.next_at
+            && next_at > ui.now_unix
+        {
+            let _ = write!(detail, " · next {}", ui.format_ts(next_at));
+        }
+        let _ = writeln!(
+            out,
+            "  {lane:<6} {mode:<9} {}/{progress}{detail}",
+            ui.status_badge(state)
+        );
+    }
+    if let Some(list) = join_slice(&view.diag.issues, ", ") {
+        let _ = writeln!(out, "Issues: {}", ui.err(&list));
+    }
 }
 
 pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
@@ -140,6 +253,15 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         ui.bold("Local:"),
         ui.status_badge(ctrl_state)
     );
+    if let Some(rev) = view
+        .diag
+        .effective_runtime
+        .revision
+        .as_deref()
+        .and_then(short_revision)
+    {
+        let _ = write!(out, " · revision={rev}");
+    }
     if let Some(fault) = view
         .diag
         .work
@@ -440,6 +562,39 @@ fn summary_wait_deadline(view: &HealthSummaryView, ui: &Ui) -> Option<i64> {
         })
 }
 
+fn is_initial_read_warmup(view: &HealthSummaryView, ui: &Ui) -> bool {
+    if view.healthy != Some(false)
+        || view.participation.paused == Some(true)
+        || view.controller.reload_blocked == Some(true)
+        || view.controller.component_state.as_deref() != Some("ok")
+        || view.controller.heartbeat_age_seconds.is_none()
+        || view.issues.is_empty()
+    {
+        return false;
+    }
+    if !view.issues.iter().all(|i| {
+        matches!(
+            i.as_str(),
+            "challenge_unobserved"
+                | "challenge_observation_stale"
+                | "work_evidence_unavailable"
+                | "hosted_identity_unobserved"
+        )
+    }) {
+        return false;
+    }
+    if view
+        .participation
+        .lanes
+        .values()
+        .any(|l| matches!(l.state.as_deref(), Some("blocked" | "error")))
+    {
+        return false;
+    }
+    summary_wait_deadline(view, ui)
+        .is_some_and(|ts| ts > ui.now_unix && ts.saturating_sub(ui.now_unix) <= 120)
+}
+
 pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String {
     if view.healthy == Some(true) {
         return if view.historical_reconciliation.status.as_deref() == Some("needs_triage") {
@@ -453,6 +608,15 @@ pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String 
     }
     if view.healthy.is_none() {
         return "Evidence unknown · inspect host".to_owned();
+    }
+    if is_initial_read_warmup(view, ui) {
+        return match summary_wait_deadline(view, ui) {
+            Some(ts) => format!(
+                "Initial reads in progress · next {} · no operator action",
+                ui.format_ts(ts)
+            ),
+            None => "Initial reads in progress · no operator action".to_owned(),
+        };
     }
     if is_automatic_policy_retry_wait(view) {
         return match summary_wait_deadline(view, ui) {
@@ -506,6 +670,7 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     let degraded = upstream_degraded_kind(&view);
     let verdict = match view.healthy {
         Some(true) => ui.ok("healthy"),
+        Some(false) if is_initial_read_warmup(&view, ui) => ui.warn("warming up"),
         Some(false)
             if is_automatic_policy_retry_wait(&view) || is_automatic_upstream_wait(&view) =>
         {
@@ -538,11 +703,31 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         .controller
         .state_free_mib
         .map_or_else(|| "not_assessed".to_owned(), |m| format!("{m} MiB free"));
+    let ctrl_state = view.controller.state.as_deref().unwrap_or("unknown");
+    let ctrl_badge = if ctrl_state == "unknown"
+        && view.controller.component_state.as_deref() == Some("ok")
+        && view.controller.heartbeat_age_seconds.is_some()
+    {
+        if view.controller.process_state.as_deref() == Some("unmanaged")
+            || view.controller.owner.as_deref() == Some("unmanaged")
+        {
+            ui.warn("unmanaged installation · process unverified")
+        } else {
+            ui.warn("process unverified")
+        }
+    } else {
+        ui.status_badge(ctrl_state)
+    };
+    let rev_part = view
+        .controller
+        .runtime_revision
+        .as_deref()
+        .and_then(short_revision)
+        .map_or_else(String::new, |r| format!(" · rev {r}"));
     let _ = writeln!(
         out,
-        "  {}   {} · heartbeat {hb} · disk {disk}",
+        "  {}   {ctrl_badge} · heartbeat {hb} · disk {disk}{rev_part}",
         ui.bold("Controller:"),
-        ui.status_badge(view.controller.state.as_deref().unwrap_or("unknown"))
     );
     let lane_bits: Vec<String> = LaneId::NAMES
         .iter()

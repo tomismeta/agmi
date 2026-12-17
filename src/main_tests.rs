@@ -345,6 +345,20 @@ fn operator_cli_flags_validate_bounds_and_conflicts() {
         cli_after.command,
         Command::Status { watch: true, .. }
     ));
+    // status --brief conflicts with --verbose and --watch
+    let cli_brief = Cli::try_parse_from(["agmi", "status", "--brief"]).unwrap();
+    assert!(matches!(
+        cli_brief.command,
+        Command::Status {
+            brief: true,
+            verbose: false,
+            watch: false,
+            ..
+        }
+    ));
+    assert!(Cli::try_parse_from(["agmi", "status", "--brief", "--verbose"]).is_err());
+    assert!(Cli::try_parse_from(["agmi", "status", "--brief", "--watch"]).is_err());
+
     // interval bounds
     assert!(Cli::try_parse_from(["agmi", "status", "--watch", "--interval", "0"]).is_err());
     assert!(Cli::try_parse_from(["agmi", "status", "--watch", "--interval", "301"]).is_err());

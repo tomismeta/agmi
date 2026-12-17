@@ -203,10 +203,13 @@ enum Command {
     )]
     Status {
         /// Include bounded retained diagnostic evidence (use --json --verbose for complete arrays).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "brief")]
         verbose: bool,
+        /// Show a compact multi-line summary (one headline plus one line per lane; no private txids).
+        #[arg(long, conflicts_with_all = ["verbose", "watch"])]
+        brief: bool,
         /// Refresh local status periodically (read-only SQLite, no network/model calls).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "brief")]
         watch: bool,
         /// Refresh interval in seconds for --watch (1..=300).
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=300))]
@@ -2972,6 +2975,7 @@ async fn main() {
     let action_config = explicit_action_config(&cli);
     if let Command::Status {
         verbose,
+        brief: _,
         watch: true,
         interval,
     } = cli.command
@@ -3154,6 +3158,10 @@ async fn main() {
             } else {
                 let human_kind = if health_summary && kind == "health" {
                     "health_summary"
+                } else if matches!(cli.command, Command::Status { brief: true, .. })
+                    && kind == "status"
+                {
+                    "status_brief"
                 } else if matches!(cli.command, Command::Reads { all: true }) && kind == "reads" {
                     "reads_all"
                 } else if matches!(cli.command, Command::Logs { reverse: true, .. })

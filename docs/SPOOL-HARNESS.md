@@ -74,12 +74,17 @@ Most Grok Bot operators already have a MinePOA address and `pk_` API key running
 ### Step 0: Stop your old MinePOA script first
 Enforce **one writer per account**: stop any custom MinePOA cron, daemon, or shim submitting for your address before starting `agmi`.
 
-### Step 1: Install `agmi`
+### Step 1: Install `agmi` (`>= v0.6.0`)
 ```sh
 sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o "$S" && sh "$S"'
 ```
+Once `v0.6.0` is published on GitHub Releases, `install.sh` and the public static Linux `x86_64` musl release tarball + `SHA256SUMS` + `SHA256SUMS.sig` work with `curl` (no `gh` login required) on both glibc and musl Linux distributions.
 
 ### Step 2: Connect your existing account & key (paused, `read_only`)
+> **Already running an older `agmi` install?** Keep your existing `config.toml` and bound `state_dir`, **skip `agmi init`**, and jump straight to Step 3. Running `init` against a new `state_dir` creates an unbound directory that will conflict with your existing account binding.
+>
+> **File & lock-directory requirements:** `config.toml`, your API key file, and `webhook_secret_file` must be private regular files (symlinks are refused). `agmi`'s single-writer lock directory is fixed to your OS user's passwd home (`~/.agmi-account-locks`, non-configurable) and must survive host/container restores as a real directory; if a restore resets `~/.agmi-account-locks` or changes inodes, inspect recovery options before resuming (never delete locks or hand-edit `.binding`).
+
 Point `agmi init` at your existing `poa1...` address and private `0600` `pk_` key file (never register a second account):
 ```sh
 agmi init --account poa1YOUR_ADDRESS --api-key-file /path/to/your-existing-api.key
@@ -92,7 +97,8 @@ This verifies your existing key against MinePOA, provisions `~/.config/agmi/conf
    (umask 077 && set -C && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > ~/.config/agmi/spool-webhook.secret)
    agmi spool init --preset webhook
    ```
-2. Patch `config.toml` cleanly from `init`'s defaults onto `harness = "spool"` using `data.file_revision` from `config check` (replace `https://your-grokbot-webhook.example/agmi`; set Answer `context_isolation` to `"procedural"` if Answer runs in your main session while Judge runs in an isolated grader):
+   > **HMAC key encoding:** `agmi` feeds the **raw bytes** of `webhook_secret_file` (minus at most one trailing `\n` or `\r\n`) directly into HMAC-SHA256. The command above writes 64 ASCII hex characters — configure your webhook receiver to use those **64 ASCII/UTF-8 bytes as raw text** (do **not** hex-decode them), or every signature check will fail.
+2. Patch `config.toml` cleanly from `init`'s defaults onto `harness = "spool"` using `data.file_revision` from `config check` (replace `https://your-grokbot-webhook.example/agmi`; set Answer `context_isolation` to `"procedural"` if Answer runs in your main session while Judge runs in an isolated grader; if you want a staged cutover, keep lanes at `"read_only"` first to verify reads/config before switching to `"active"` — note `read_only` exercises reads only, not spool inference):
    ```sh
    REV="$(agmi --json config check | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["file_revision"])')"
    agmi config apply --expected-revision "$REV" <<'EOF'
@@ -152,11 +158,16 @@ agmi config check
 agmi run --once          # initializes journal while paused; zero inference or submissions
 agmi spool health --json
 ```
-- **Webhook verification & routing:**
-  - `agmi` sends `POST webhook_url` with body-free JSON `{"request_id":"<uuid>","task":"answer|judge|sharpen|select"}` and header `X-Agmi-Signature: t=<unix_ts>,v1=<hmac_sha256_hex>` computed over `"<unix_ts>.<raw_body>"`.
+- **Webhook receiver setup & routing:**
+  - Load the exact raw bytes of `~/.config/agmi/spool-webhook.secret` (without hex-decoding) on your webhook receiver.
+  - `agmi` sends `POST webhook_url` with body-free JSON `{"request_id":"<uuid>","task":"answer|judge|sharpen|select"}` (no prompt text travels over the webhook; workers read prompts locally via `agmi spool show`) and header `X-Agmi-Signature: t=<unix_ts>,v1=<hmac_sha256_hex>` computed over `"<unix_ts>.<raw_body>"`. Verify the HMAC in constant time against the **raw HTTP request body** and reject stale `t=` timestamps (for example `> 300s` old).
   - Route `task == "judge"` directly to an isolated grader worker **without** opening `requests/<id>.json` in the main session.
-  - Worker runs `agmi spool claim <id> --claim-file <private> --json` (exits `10`–`13` -> stop silently) -> `agmi spool show <id> --claim-file <private>` -> produces exact raw JSON matching `policy` and `output_schema` without calling non-spool tools -> `agmi spool respond <id> --claim-file <private> --response-file <file|->` (or `agmi spool fail <id> --claim-file <private> --reason model_failed`).
-- Start `agmi run` under your supervisor, then run `agmi resume` to lift the pause fence (`controller_started: false` in `resume --json` is normal — `resume` updates pause intent in SQLite and does not spawn a process; your running controller picks it up automatically).
+  - Always pass `--spool-dir <path>` on worker `agmi spool` commands whenever your spool is not at the default `~/.local/share/agmi/spool` (otherwise `agmi spool` silently targets the default path):
+    - `agmi spool claim <id> --spool-dir ~/.local/share/agmi/spool --claim-file <private> --json` (exits `10`–`13` -> stop silently)
+    - `agmi spool show <id> --spool-dir ~/.local/share/agmi/spool --claim-file <private>`
+    - Produce exact raw JSON matching `policy` and `output_schema` without calling non-spool tools
+    - `agmi spool respond <id> --spool-dir ~/.local/share/agmi/spool --claim-file <private> --response-file <file|->` (or `agmi spool fail <id> --spool-dir ~/.local/share/agmi/spool --claim-file <private> --reason model_failed`)
+- Start `agmi run` under your supervisor, then run `agmi resume` to lift the pause fence (`controller_started: false` in `resume --json` is normal — `resume` updates pause intent in SQLite and does not spawn a process; your running controller picks it up automatically). Immediately after a daemon restart, `agmi health --summary` may report initial reads warming up for 15–30 seconds until the first reads complete.
 
 ## 6. Existing-Key Migration: Muse (10-Second Polling Hook)
 
@@ -171,18 +182,22 @@ AGMI_INSTALL_DIR=/home/hatch/.local/bin sh -c 'S="$(mktemp)" && trap "rm -f \"\$
 ```
 
 ### Step 2: Connect your existing account & key
-Keep configuration, guidance, state, and spool on persistent `/home/hatch` (pass `--config /home/hatch/.config/agmi/config.toml` explicitly so VM replacement resetting `/root` does not lose config). Also ensure the OS account's independent writer-lock directory (`/root/.agmi-account-locks` when running as root) persists across VM replacements as a **real directory** with intact filesystem identity (e.g., via a bind mount, never a symlink — setting `HOME` or restoring systemd units alone is insufficient; if `/root/.agmi-account-locks` is reset, stopped-writer `agmi recover adopt` is required before resuming).
+Keep configuration, guidance, state, spool, and worker artifacts under persistent `/home/hatch` as **sibling directories** — use a dedicated `--state-dir /home/hatch/.local/share/agmi/state` alongside sibling `/home/hatch/.local/share/agmi/spool` and `/home/hatch/.local/share/agmi/worker` so creating helper subdirectories under `umask 022` can never leave `state_dir` with `0755` permissions. Always pass `--config /home/hatch/.config/agmi/config.toml` explicitly so VM replacement resetting `/root` does not lose config (and keep config/key files as regular files, never symlinks).
+
+> **Writer-lock persistence & VM replacement:** The OS account's independent writer-lock directory (`/root/.agmi-account-locks` when running as root) is fixed to the passwd home. Where bind mounts are available, persist `/root/.agmi-account-locks` as a real directory (never a symlink). On hosted VMs where bind mounts are unavailable and VM replacement wipes `/root/.agmi-account-locks`, **intact-state `agmi recover adopt` intentionally refuses (`lane_control_state_missing`)** because the per-lane gate anchors are gone. Preserve existing journal files (never delete locks or forge `.binding`); inspect journal state read-only first, confirm the prior VM/controller is fenced, and either perform explicit lost-authority recovery once supported or—**only** after proving every prior operation in the old journal is terminal with zero unresolved/in-flight work—archive the old `state/` directory and initialize a fresh `state/` directory with the same account/key.
 
 - **Path A — Direct HTTPS + raw `0600` `pk_` key file:**
   ```sh
   agmi --config /home/hatch/.config/agmi/config.toml init \
     --account poa1YOUR_ADDRESS \
     --api-key-file /home/hatch/.config/agmi/api.key \
-    --state-dir /home/hatch/.local/share/agmi
+    --state-dir /home/hatch/.local/share/agmi/state
   ```
 - **Path B — Proxy-only sandbox + vault surrogate key (operator-owned loopback relay):**
-  `agmi` intentionally ignores ambient proxy environment variables and requires a `pk_`-formatted key file. On proxy-only/vault-surrogate hosts, compose `agmi`'s custom `--network-config` loopback HTTP allowance with a tiny operator-owned local relay:
-  1. Run a loopback-only relay bound strictly to `127.0.0.1:<port>` that mints/attaches the vault surrogate `X-Api-Key` header per request and forwards to one fixed official HTTPS upstream (`https://minepoa.org` or `https://minepoa.com`) via the sandbox egress proxy. **Mandatory relay safety rules:** single upstream attempt, zero automatic retries, zero redirect following, relay HTTP status/headers/body verbatim (including `Retry-After`), and log only method/path/status/duration (never credentials).
+  `agmi` intentionally ignores ambient proxy environment variables and requires a `pk_`-formatted key file. On proxy-only/vault-surrogate hosts, compose `agmi`'s custom `--network-config` loopback HTTP allowance with a tiny operator-owned local relay (a repository-only reference implementation is provided in `docs/examples/loopback-relay.py` in the GitHub repository; it is not packaged in the crates.io crate):
+  1. Run a loopback-only relay bound strictly to `127.0.0.1:<port>` that mints/attaches the vault surrogate `X-Api-Key` header per request and forwards only allowlisted MinePOA routes to one fixed official HTTPS upstream (`https://minepoa.org` or `https://minepoa.com`) via the sandbox egress proxy. **Mandatory relay safety rules:** single upstream attempt, zero automatic retries (Mine `GET` is effectful), zero redirect following, bounded request/response sizes, **set the relay's upstream timeout below `agmi`'s `network.timeouts.http_seconds`** (e.g. `80s` vs `90s`) so slow hosted reads return classifiable HTTP `502`/`504` instead of broken-pipe `500`s, relay HTTP status/headers/body verbatim (including `Retry-After`), strip client `X-Api-Key`/`Authorization`, and log only method/path/status/duration (never credentials or query secrets).
+     - **Systemd unit runtime env:** Under guest systemd, the relay unit must carry the host's runtime auth-socket and egress proxy environment variables (e.g. via an `EnvironmentFile=` regenerated by your VM-replacement recovery hook) or surrogate minting and egress will fail immediately on boot.
+     - **Custom-authority public reports:** Under a loopback custom authority, official public close-report refresh (`agmi epoch --refresh`) is intentionally skipped/refused; this is non-blocking and does not affect live Answer/Judge/Mine participation.
      > **Trust-surface & echo-redaction note:** Loopback alone is not process authentication — any process on the VM that can reach `127.0.0.1:<port>` can act as the account. Treat this as an operator-owned integration appropriate only under declared single-tenant procedural isolation. Because `agmi` only sees the dummy key file, `agmi`'s built-in credential-echo redaction checks only the dummy key — if you require echo redaction on surrogate keys, your relay must scan and reject/strip surrogate echoes (e.g. HTTP `502`), while real upstream key redaction rests with the vault egress proxy. Note also that state is bound to the configured canonical origin.
   2. Write a custom network profile (e.g. `/home/hatch/.config/agmi/loopback-network.toml`) copying the `[api]` table from `defaults/network.toml` with `base_url = "http://127.0.0.1:8791"` and `trusted_origins = ["http://127.0.0.1:8791"]`, create a `0600` dummy `pk_` key file under `umask 077` (e.g. `pk_loopback_relay_placeholder_00000000`), and initialize:
      ```sh
@@ -190,7 +205,7 @@ Keep configuration, guidance, state, and spool on persistent `/home/hatch` (pass
        --account poa1YOUR_ADDRESS \
        --network-config /home/hatch/.config/agmi/loopback-network.toml \
        --api-key-file /home/hatch/.config/agmi/dummy.key \
-       --state-dir /home/hatch/.local/share/agmi \
+       --state-dir /home/hatch/.local/share/agmi/state \
        --no-mirror
      ```
 
@@ -248,14 +263,14 @@ agmi --config /home/hatch/.config/agmi/config.toml config check
 agmi --config /home/hatch/.config/agmi/config.toml run --once
 agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json
 ```
-1. Configure the 10-second polling hook (one declarative command, zero wrapper script):
+1. Configure the 10-second polling hook using `agmi spool poll` (no spool-protocol logic in your hook):
    ```sh
    agmi spool poll --spool-dir /home/hatch/.local/share/agmi/spool --wake-on-stuck
    ```
-   Exits `0` with a one-line summary (`wake ...` or `wake_stuck ...`) only when work or a stuck claim needs attention; exits `15` silently when idle.
+   Exits `0` with a one-line summary (`wake ...` or `wake_stuck ...`) only when work or a stuck claim needs attention; exits `15` silently when idle. On runtimes whose hook runner uses a shell callback API (such as Muse's `wake` / `silent` functions), wrap this one command in a tiny few-line exit-code adapter mapping exit `0` to `wake` and exit `15` to `silent`.
 2. Worker prompt instructions (always use per-request claim and response files — or `--response-file -` — so an overlapping late worker can never overwrite another request's artifact):
    ```text
-   1. If woken with `wake_stuck`, run `agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json` and `agmi spool list --spool-dir /home/hatch/.local/share/agmi/spool --json`. For any expired dead-waiter claim, run `agmi spool abandon <id> --spool-dir /home/hatch/.local/share/agmi/spool --confirm`, then stop.
+   1. If woken with `wake_stuck`, run `agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json` and `agmi spool list --spool-dir /home/hatch/.local/share/agmi/spool --json`, report the stuck claim ID and status to the operator for explicit review (never auto-run `agmi spool abandon --confirm` unattended), and stop.
    2. Otherwise run:
       CLAIM_TMP="/home/hatch/.local/share/agmi/worker/claim.$$.tmp"
       agmi spool claim --next --spool-dir /home/hatch/.local/share/agmi/spool --claim-file "$CLAIM_TMP" --json
@@ -269,7 +284,16 @@ agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json
    ```
 3. Start `agmi --config /home/hatch/.config/agmi/config.toml run` under guest systemd (`default.target`, with a recovery watchdog hook if VM replacement can reset guest units) and run `agmi --config /home/hatch/.config/agmi/config.toml resume` (`controller_started: false` in JSON output is expected — `resume` writes pause intent only and your running daemon picks it up).
 
-## 7. Diagnostics, Recovery & Upgrade Floor
+## 7. Upgrading Non-`systemd --user` Hosts Safely
+
+`agmi update --binary` manages `systemd --user` units. On hosts running guest system `systemd` or a custom supervisor, upgrade cleanly between spool turns:
+
+1. Verify idle state first: confirm `agmi spool list --spool-dir <dir>` shows zero active requests/claims and `agmi status` shows `dispatch_in_flight=0`.
+2. Stop your `agmi` daemon unit cleanly and verify the process has exited.
+3. Verify the new binary's SHA-256 digest, retain a copy of the prior binary (e.g. `cp <dest> <dest>.prev`), and atomically replace it (`install -m 0755 <new-agmi> <dest>`). Never re-run `agmi init` or modify config, keys, journal, or spool.
+4. Start the service, verify `agmi build-info` (`version`, `commit`, `source_dirty: clean`), and check `agmi health --summary` + `agmi spool health` (allow 15–30 seconds post-restart for initial read polls to settle).
+
+## 8. Diagnostics, Recovery & Upgrade Floor
 
 - Inspect state without mutating anything: `agmi spool health --json` and `agmi spool list --json`.
 - Clear an expired dead-waiter claim under `slot_on_timeout = "hold"`: `agmi spool abandon <id> --confirm`.
