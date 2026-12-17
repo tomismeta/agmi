@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod cli_error;
+mod spool_cli;
 
 use agmi::{
     admin,
@@ -345,6 +346,11 @@ enum Command {
     Simulate {
         #[command(subcommand)]
         command: SimulateCommand,
+    },
+    /// Manage a local POSIX spool for external async agents (zero SQLite, network, or key access).
+    Spool {
+        #[command(subcommand)]
+        command: spool_cli::SpoolCommand,
     },
     /// Discover commands and their effects.
     Commands,
@@ -1343,6 +1349,7 @@ fn discovery() -> Value {
         json!({"name":"completions","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"print Bash, Zsh or Fish completions from command definitions; never installs shell files"}),
         json!({"name":"agents","network_reads":false,"network_writes":false,"local_writes":false,"model_calls":false,"purpose":"independent desired answer/judge harness, model and guidance references; mine has no model route; not effective or native-reported evidence"}),
         json!({"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"purpose":"read-only historical AnswerLoop simulation against --operation ID or --epochs START-END (max 20); supports --user-guidance-file and --max-total-calls N; never submits to MinePOA or mutates production state.sqlite3"}),
+        json!({"name":"spool","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"spool directory only (never opens SQLite or MinePOA credentials)","purpose":"standalone POSIX spool worker/operator CLI: init, list, poll, claim, show, needed, respond, fail, abandon, repair, gc, health"}),
         json!({"name":"commands","network_writes":false,"local_writes":false}),
     ];
     for command in &mut commands {
@@ -2347,6 +2354,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         | Command::Service { .. }
         | Command::Releases { .. }
         | Command::Run { .. }
+        | Command::Spool { .. }
         | Command::Commands
         | Command::Completions { .. }
         | Command::Logs { follow: true, .. }
@@ -2947,6 +2955,13 @@ async fn main() {
         {
             eprintln!("agmi: cannot write completion output");
             std::process::exit(1);
+        }
+        return;
+    }
+    if let Command::Spool { command } = &cli.command {
+        let code = spool_cli::run(command, cli.json);
+        if code != 0 {
+            std::process::exit(code);
         }
         return;
     }

@@ -1,0 +1,477 @@
+use super::*;
+use serde_json::json;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Barrier};
+
+fn test_payload(id: &str, task: SpoolTask, ttl_ms: u64, claim_margin_ms: u64) -> RequestPayload {
+    let now = now_unix_ms();
+    let expires = now.saturating_add(ttl_ms);
+    let claim_deadline = expires.saturating_sub(claim_margin_ms);
+    RequestPayload {
+        request_id: id.to_owned(),
+        task,
+        expires_unix_ms: expires,
+        claim_deadline_unix_ms: claim_deadline,
+        policy: "strict policy".to_owned(),
+        prompt: "untrusted prompt body".to_owned(),
+        output_schema: OutputSchemaPayload {
+            name: "answer".to_owned(),
+            schema: json!({"type": "object"}),
+        },
+    }
+}
+
+fn make_spool(preset: SpoolPreset) -> (tempfile::TempDir, SpoolDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("spool");
+    init_spool_for_test(&dir, preset.defaults()).unwrap();
+    let spool = SpoolDir::open_for_test(&dir).unwrap();
+    (tmp, spool)
+}
+
+#[test]
+fn ephemeral_paths_and_malformed_uuids_are_rejected() {
+    assert_eq!(
+        reject_ephemeral_path(Path::new("/tmp/agmi-spool"), true)
+            .unwrap_err()
+            .exit,
+        SpoolExit::Invalid
+    );
+    assert_eq!(
+        reject_ephemeral_path(Path::new("/var/tmp/agmi-spool"), true)
+            .unwrap_err()
+            .exit,
+        SpoolExit::Invalid
+    );
+    assert_eq!(
+        reject_ephemeral_path(Path::new("/dev/shm/agmi-spool"), true)
+            .unwrap_err()
+            .exit,
+        SpoolExit::Invalid
+    );
+
+    assert!(is_strict_uuid_v4(&new_uuid_v4().unwrap()));
+    for bad in [
+        "../../etc/passwd",
+        "not-a-uuid",
+        "550E8400-E29B-41D4-A716-446655440000", // uppercase
+        "550e8400-e29b-11d4-a716-446655440000", // v1, not v4
+        "550e8400-e29b-41d4-0716-446655440000", // invalid variant
+    ] {
+        assert!(!is_strict_uuid_v4(bad), "should reject {bad}");
+    }
+}
+
+#[test]
+fn init_is_idempotent_on_match_and_refuses_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("spool");
+    let first = init_spool_for_test(&dir, SpoolPreset::Webhook.defaults()).unwrap();
+    let second = init_spool_for_test(&dir, SpoolPreset::Webhook.defaults()).unwrap();
+    assert_eq!(first, second);
+
+    let err = init_spool_for_test(&dir, SpoolPreset::Polling.defaults()).unwrap_err();
+    assert_eq!(err.exit, SpoolExit::Conflict);
+}
+
+#[test]
+fn full_happy_path_claim_file_show_needed_respond_and_idempotency() {
+    let (tmp, spool) = make_spool(SpoolPreset::Webhook);
+    let claim_file = tmp.path().join("worker/claim");
+
+    // Idle poll returns exit 15.
+    let (exit, report) = spool.poll(false).unwrap();
+    assert_eq!(exit, SpoolExit::Idle);
+    assert_eq!(report.action, "silent");
+    assert_eq!(report.reason.as_deref(), Some("idle"));
+
+    // Reserve slot, publish, verify slot released only after publish.
+    let slot = spool.preflight_reserve().unwrap();
+    let id = new_uuid_v4().unwrap();
+    let payload = test_payload(&id, SpoolTask::Judge, 300_000, 60_000);
+    let (waiter, index) = spool.publish_request(slot, &payload).unwrap();
+
+    // Body-free list exposes task & remaining_ms without reading prompt body.
+    let listed = spool.list().unwrap();
+    assert_eq!(listed.active_claimed, 0);
+    assert_eq!(listed.requests.len(), 1);
+    assert_eq!(listed.requests[0].task, SpoolTask::Judge);
+    assert_eq!(listed.requests[0].state, "unclaimed");
+
+    // Poll wakes with exit 0.
+    let (exit, wake) = spool.poll(false).unwrap();
+    assert_eq!(exit, SpoolExit::Ok);
+    assert_eq!(wake.action, "wake");
+    assert_eq!(wake.request_id.as_deref(), Some(id.as_str()));
+
+    // Show before claim fails with Conflict.
+    assert_eq!(
+        spool.show(&id, &claim_file).unwrap_err().exit,
+        SpoolExit::Conflict
+    );
+
+    // Claim writes 0600 --claim-file before publishing claims/<id>.
+    let claimed = spool
+        .claim(
+            ClaimSelector::Next {
+                task: Some(SpoolTask::Judge),
+            },
+            &claim_file,
+            "worker-a",
+        )
+        .unwrap();
+    assert_eq!(claimed.request_id, id);
+    let mode = fs::metadata(&claim_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Second claim gets Lost (10).
+    let other_claim = tmp.path().join("worker/claim2");
+    assert_eq!(
+        spool
+            .claim(ClaimSelector::Id(id.clone()), &other_claim, "worker-b")
+            .unwrap_err()
+            .exit,
+        SpoolExit::Lost
+    );
+    assert!(!other_claim.exists());
+
+    // Show succeeds with valid claim file and matches exact payload bytes.
+    let shown = spool.show(&id, &claim_file).unwrap();
+    let decoded: RequestPayload = serde_json::from_slice(&shown).unwrap();
+    assert_eq!(decoded.prompt, "untrusted prompt body");
+
+    // Needed returns Ok while waiter is alive.
+    spool.needed(&id).unwrap();
+
+    // Respond publishes response; replay with same artifact (different timestamp!) is idempotent (0).
+    let first_resp = spool
+        .respond(&id, &claim_file, r#"{"score":3}"#.into(), false, None)
+        .unwrap();
+    let replay_resp = spool
+        .respond(&id, &claim_file, r#"{"score":3}"#.into(), false, None)
+        .unwrap();
+    assert_eq!(first_resp.response_sha256, replay_resp.response_sha256);
+
+    // Conflicting replay returns Conflict (14).
+    assert_eq!(
+        spool
+            .respond(&id, &claim_file, r#"{"score":0}"#.into(), false, None)
+            .unwrap_err()
+            .exit,
+        SpoolExit::Conflict
+    );
+
+    // Waiter collects response and terminalizes Done (preserving response_sha256 in tombstone).
+    let collected = spool
+        .waiter_try_collect_response(&waiter, &index)
+        .unwrap()
+        .expect("response collected");
+    assert_eq!(collected.artifact.as_deref(), Some(r#"{"score":3}"#));
+    assert!(
+        !spool
+            .path()
+            .join("requests")
+            .join(format!("{id}.json"))
+            .exists()
+    );
+    assert!(spool.path().join("tombstones").join(&id).exists());
+
+    // Post-terminalization idempotent replay STILL returns Ok (0), NOT Void (12)!
+    let post_tomb = spool
+        .respond(&id, &claim_file, r#"{"score":3}"#.into(), false, None)
+        .unwrap();
+    assert_eq!(post_tomb.response_sha256, first_resp.response_sha256);
+
+    // Different bytes post-terminalization return Conflict (14).
+    assert_eq!(
+        spool
+            .respond(&id, &claim_file, r#"{"score":1}"#.into(), false, None)
+            .unwrap_err()
+            .exit,
+        SpoolExit::Conflict
+    );
+    drop(waiter);
+}
+
+#[test]
+fn sixteen_way_preflight_slot_race_never_exceeds_single_slot() {
+    let (_tmp, spool) = make_spool(SpoolPreset::Polling);
+    let path = spool.path().to_path_buf();
+    let barrier = Arc::new(Barrier::new(16));
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let p = path.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let s = SpoolDir::open_for_test(&p).unwrap();
+            b.wait();
+            let guard = s.preflight_reserve();
+            // Hold guard briefly so all 16 threads overlap in preflight.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            guard.is_ok()
+        }));
+    }
+    let winners = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|&ok| ok)
+        .count();
+    assert_eq!(winners, 1, "strictly 1 of 16 racers may reserve slot 0");
+}
+
+#[test]
+fn dead_waiter_claim_writes_void_caller_gone_and_returns_exit_13() {
+    let (tmp, spool) = make_spool(SpoolPreset::Webhook);
+    let claim_file = tmp.path().join("worker/claim");
+    let slot = spool.preflight_reserve().unwrap();
+    let id = new_uuid_v4().unwrap();
+    let payload = test_payload(&id, SpoolTask::Answer, 300_000, 60_000);
+    let (waiter, _idx) = spool.publish_request(slot, &payload).unwrap();
+
+    // Simulate agmi SIGKILL by dropping WaiterGuard.
+    drop(waiter);
+
+    let err = spool
+        .claim(ClaimSelector::Id(id.clone()), &claim_file, "worker-a")
+        .unwrap_err();
+    assert_eq!(err.exit, SpoolExit::Gone);
+    assert!(!claim_file.exists());
+    assert!(
+        !spool
+            .path()
+            .join("requests")
+            .join(format!("{id}.json"))
+            .exists()
+    );
+    let arbiter: ArbiterRecord =
+        serde_json::from_slice(&fs::read(spool.path().join("claims").join(&id)).unwrap()).unwrap();
+    assert!(matches!(
+        arbiter,
+        ArbiterRecord::Void {
+            reason: VoidReason::CallerGone,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn respond_fsync_then_waiter_sigkill_pre_tombstone_frees_slot_under_both_policies() {
+    for preset in [SpoolPreset::Webhook, SpoolPreset::Polling] {
+        let (tmp, spool) = make_spool(preset);
+        let claim_file = tmp.path().join("worker/claim");
+        let slot = spool.preflight_reserve().unwrap();
+        let id = new_uuid_v4().unwrap();
+        let payload = test_payload(&id, SpoolTask::Answer, 1_800_000, 300_000);
+        let (waiter, _idx) = spool.publish_request(slot, &payload).unwrap();
+
+        spool
+            .claim(ClaimSelector::Id(id.clone()), &claim_file, "worker-a")
+            .unwrap();
+        // Respond while waiter is alive -> respond trusts waiter to write Done tombstone.
+        spool
+            .respond(&id, &claim_file, "valid answer".into(), false, None)
+            .unwrap();
+        assert!(
+            spool
+                .path()
+                .join("requests")
+                .join(format!("{id}.json"))
+                .exists()
+        );
+        assert!(!spool.path().join("tombstones").join(&id).exists());
+
+        // Waiter SIGKILLed BEFORE writing Done tombstone!
+        drop(waiter);
+
+        // Next preflight sweep MUST terminalize the orphan response and free the slot
+        // under BOTH `free` and `hold` policies!
+        let next_slot = spool.preflight_reserve().unwrap();
+        drop(next_slot);
+        assert!(
+            !spool
+                .path()
+                .join("requests")
+                .join(format!("{id}.json"))
+                .exists()
+        );
+        let tomb: TombstoneRecord =
+            serde_json::from_slice(&fs::read(spool.path().join("tombstones").join(&id)).unwrap())
+                .unwrap();
+        assert_eq!(tomb.status, TombstoneStatus::Late);
+        assert!(tomb.response_sha256.is_some());
+    }
+}
+
+#[test]
+fn slot_on_timeout_free_vs_hold_and_corrupt_claim_abandon() {
+    // 1. Webhook (`free`): expired claim with dead waiter is swept automatically.
+    {
+        let (tmp, spool) = make_spool(SpoolPreset::Webhook);
+        let claim_file = tmp.path().join("worker/claim");
+        let slot = spool.preflight_reserve().unwrap();
+        let id = new_uuid_v4().unwrap();
+        let payload = test_payload(&id, SpoolTask::Answer, 300_000, 60_000);
+        let (waiter, _idx) = spool.publish_request(slot, &payload).unwrap();
+        spool
+            .claim(ClaimSelector::Id(id.clone()), &claim_file, "worker-a")
+            .unwrap();
+        // Force index expiry into the past and kill waiter.
+        let idx_path = spool.path().join("index").join(format!("{id}.json"));
+        let mut idx: IndexEntry = serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
+        idx.expires_unix_ms = 1;
+        fs::write(&idx_path, serde_json::to_vec(&idx).unwrap()).unwrap();
+        drop(waiter);
+
+        let next_slot = spool.preflight_reserve().unwrap();
+        drop(next_slot);
+        assert!(
+            !spool
+                .path()
+                .join("requests")
+                .join(format!("{id}.json"))
+                .exists()
+        );
+    }
+
+    // 2. Polling (`hold`): expired claim stays held, surfaces stuck_claims + wake_on_stuck,
+    //    and clears cleanly via abandon --confirm (even if claim file is corrupted).
+    {
+        let (tmp, spool) = make_spool(SpoolPreset::Polling);
+        let claim_file = tmp.path().join("worker/claim");
+        let slot = spool.preflight_reserve().unwrap();
+        let id = new_uuid_v4().unwrap();
+        let payload = test_payload(&id, SpoolTask::Answer, 1_800_000, 300_000);
+        let (waiter, _idx) = spool.publish_request(slot, &payload).unwrap();
+        spool
+            .claim(ClaimSelector::Id(id.clone()), &claim_file, "worker-a")
+            .unwrap();
+        let idx_path = spool.path().join("index").join(format!("{id}.json"));
+        let mut idx: IndexEntry = serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
+        idx.expires_unix_ms = 1;
+        fs::write(&idx_path, serde_json::to_vec(&idx).unwrap()).unwrap();
+        drop(waiter);
+
+        assert_eq!(spool.preflight_reserve().unwrap_err().reason, "spool_busy");
+        let (exit_silent, rep_silent) = spool.poll(false).unwrap();
+        assert_eq!(exit_silent, SpoolExit::Idle);
+        assert_eq!(rep_silent.reason.as_deref(), Some("stuck_claim"));
+        assert_eq!(rep_silent.stuck_claims, 1);
+
+        let (exit_wake, rep_wake) = spool.poll(true).unwrap();
+        assert_eq!(exit_wake, SpoolExit::Ok);
+        assert_eq!(rep_wake.action, "wake_stuck");
+
+        // Corrupt the claim file and verify health reports corrupt_entries & abandon still works.
+        fs::write(spool.path().join("claims").join(&id), b"{corrupt").unwrap();
+        let h = spool.health().unwrap();
+        assert_eq!(h.corrupt_entries, 1);
+        assert_eq!(
+            spool.abandon(&id, false).unwrap_err().exit,
+            SpoolExit::Invalid
+        );
+        spool.abandon(&id, true).unwrap();
+        let next_slot = spool.preflight_reserve().unwrap();
+        drop(next_slot);
+    }
+}
+
+#[test]
+fn claim_cutoff_enforces_too_late_and_symlink_responses_are_rejected() {
+    let (tmp, spool) = make_spool(SpoolPreset::Webhook);
+    let claim_file = tmp.path().join("worker/claim");
+    let slot = spool.preflight_reserve().unwrap();
+    let id = new_uuid_v4().unwrap();
+    // Only 10s left (< 60s min_claim_seconds).
+    let payload = test_payload(&id, SpoolTask::Answer, 10_000, 1_000);
+    let (waiter, index) = spool.publish_request(slot, &payload).unwrap();
+
+    assert_eq!(
+        spool
+            .claim(ClaimSelector::Id(id.clone()), &claim_file, "worker-a")
+            .unwrap_err()
+            .exit,
+        SpoolExit::TooLate
+    );
+
+    // Waiter can cleanly Void the unclaimed request.
+    assert!(
+        spool
+            .waiter_try_void(&waiter, &index, VoidReason::ExpiredUnclaimed)
+            .unwrap()
+    );
+    drop(waiter);
+
+    // Symlink placed in responses/ must be rejected via O_NOFOLLOW.
+    let slot2 = spool.preflight_reserve().unwrap();
+    let id2 = new_uuid_v4().unwrap();
+    let payload2 = test_payload(&id2, SpoolTask::Answer, 300_000, 60_000);
+    let (waiter2, index2) = spool.publish_request(slot2, &payload2).unwrap();
+    let secret_target = tmp.path().join("secret.txt");
+    fs::write(&secret_target, b"TOP_SECRET").unwrap();
+    std::os::unix::fs::symlink(
+        &secret_target,
+        spool.path().join("responses").join(format!("{id2}.json")),
+    )
+    .unwrap();
+    assert!(
+        spool
+            .waiter_try_collect_response(&waiter2, &index2)
+            .is_err()
+    );
+    drop(waiter2);
+}
+
+#[test]
+fn reverse_order_gc_and_active_scan_stays_fast_with_history() {
+    let (_tmp, spool) = make_spool(SpoolPreset::Webhook);
+    // Seed 50 old terminalized IDs with claims, responses, waiters, and old tombstones.
+    let mut old_ids = Vec::new();
+    for _ in 0..50 {
+        let id = new_uuid_v4().unwrap();
+        fs::write(spool.path().join("claims").join(&id), b"{}").unwrap();
+        fs::write(
+            spool.path().join("responses").join(format!("{id}.json")),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(spool.path().join("waiters").join(format!("{id}.lock")), b"").unwrap();
+        let tomb = TombstoneRecord {
+            status: TombstoneStatus::Done,
+            task: SpoolTask::Answer,
+            payload_sha256: "0".repeat(64),
+            response_sha256: Some("1".repeat(64)),
+            created_at_ms: 1,
+            terminalized_at_ms: 1,
+        };
+        fs::write(
+            spool.path().join("tombstones").join(&id),
+            serde_json::to_vec(&tomb).unwrap(),
+        )
+        .unwrap();
+        old_ids.push(id);
+    }
+
+    // Active scan only touches requests/ (0 files -> sub-millisecond even with history).
+    let start = std::time::Instant::now();
+    let h = spool.health().unwrap();
+    assert_eq!(h.active_requests, 0);
+    assert!(start.elapsed() < std::time::Duration::from_millis(50));
+
+    // GC retaining newest 10 prunes 40 old IDs completely across responses/claims/waiters/tombstones.
+    let gc = spool.gc(30, 10, 3_600).unwrap();
+    assert_eq!(gc.pruned_ids, 40);
+    assert_eq!(gc.retained_tombstones, 10);
+
+    // Remaining 40 pruned IDs have ZERO leftover claim/response/waiter/tombstone files.
+    let leftover_claims = fs::read_dir(spool.path().join("claims")).unwrap().count();
+    let leftover_resps = fs::read_dir(spool.path().join("responses"))
+        .unwrap()
+        .count();
+    let leftover_tombs = fs::read_dir(spool.path().join("tombstones"))
+        .unwrap()
+        .count();
+    assert_eq!(leftover_claims, 10);
+    assert_eq!(leftover_resps, 10);
+    assert_eq!(leftover_tombs, 10);
+}

@@ -47,6 +47,8 @@ pub mod runtime;
 pub mod simulate;
 mod solver;
 #[doc(hidden)]
+pub mod spool;
+#[doc(hidden)]
 pub mod store;
 #[doc(hidden)]
 pub mod update;

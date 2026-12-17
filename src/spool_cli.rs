@@ -1,0 +1,610 @@
+//! Standalone `agmi spool` CLI handler.
+//!
+//! Dispatched directly from `main()` BEFORE `config.toml`, SQLite, `Protocol`,
+//! or MinePOA credentials are ever loaded.
+
+use crate::SCHEMA;
+use agmi::spool::{
+    self, ClaimSelector, ContextIsolation, CredentialSeparation, DEFAULT_TOMBSTONE_MAX_RETAINED,
+    DEFAULT_TOMBSTONE_RETENTION_DAYS, InitSettings, MAX_ARTIFACT_BYTES, SlotOnTimeout, SpoolDir,
+    SpoolError, SpoolExit, SpoolPreset, SpoolTask, TMP_GC_MIN_AGE_SECONDS, ToolIsolation,
+};
+use clap::Subcommand;
+use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+
+#[derive(Subcommand)]
+pub(crate) enum SpoolCommand {
+    /// Initialize a persistent local spool directory and immutable spool.json metadata.
+    Init {
+        /// Persistent local spool directory (default ~/.local/share/agmi/spool).
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+        /// Declarative default preset (`webhook` or `polling`).
+        #[arg(long, value_parser = ["webhook", "polling"])]
+        preset: Option<String>,
+        /// Maximum concurrent in-flight slots (1..=64).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+        slots: Option<u32>,
+        /// Minimum viable attempt budget in seconds.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        min_budget_seconds: Option<u64>,
+        /// Minimum remaining time in seconds required to claim a request.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        min_claim_seconds: Option<u64>,
+        /// Declared context isolation (`isolated` or `procedural`).
+        #[arg(long, value_parser = ["isolated", "procedural"])]
+        context_isolation: Option<String>,
+        /// Declared tool isolation (`disabled`, `transport_only`, or `none`).
+        #[arg(long, value_parser = ["disabled", "transport_only", "none"])]
+        tool_isolation: Option<String>,
+        /// Declared credential separation (`os_enforced` or `none`).
+        #[arg(long, value_parser = ["os_enforced", "none"])]
+        credential_separation: Option<String>,
+        /// Slot behavior on claim timeout (`free` or `hold`).
+        #[arg(long, value_parser = ["free", "hold"])]
+        slot_on_timeout: Option<String>,
+    },
+    /// List active spool requests from body-free index metadata (never opens prompt bodies).
+    List {
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Perform a single non-looping wake check (exits 0 when work is ready, 15 when idle).
+    Poll {
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+        /// Exit 0 with `wake_stuck` if an expired dead-waiter claim is holding a slot.
+        #[arg(long)]
+        wake_on_stuck: bool,
+    },
+    /// Atomically claim a request and write its private 0600 proof to --claim-file.
+    Claim {
+        /// Specific canonical UUIDv4 request ID (mutually exclusive with --next).
+        #[arg(conflicts_with = "next", required_unless_present = "next")]
+        id: Option<String>,
+        /// Claim the earliest-deadline eligible request.
+        #[arg(long, conflicts_with = "id", required_unless_present = "id")]
+        next: bool,
+        /// Optional task filter when using --next (`answer`, `judge`, `sharpen`, `select`).
+        #[arg(long, requires = "next", value_parser = ["answer", "judge", "sharpen", "select"])]
+        task: Option<String>,
+        /// Private 0600 file to store the claim proof (never printed to stdout or argv).
+        #[arg(long)]
+        claim_file: PathBuf,
+        /// Optional worker provenance label recorded in claims/<id>.
+        #[arg(long, default_value = "worker")]
+        worker: String,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Print immutable request JSON only after verifying ownership via --claim-file.
+    Show {
+        id: String,
+        #[arg(long)]
+        claim_file: PathBuf,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Check whether agmi is still waiting on this request (exits 0 iff active and wanted).
+    Needed {
+        id: String,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Publish a write-once artifact response (idempotent on canonical semantic replay).
+    Respond {
+        id: String,
+        #[arg(long)]
+        claim_file: PathBuf,
+        /// File containing the exact raw model output, or `-` to read from stdin.
+        #[arg(long)]
+        response_file: PathBuf,
+        /// Declare whether inference-time tools (excluding `agmi spool`) were invoked.
+        #[arg(long)]
+        tools_used: bool,
+        /// Optional safe run identifier reported by the worker.
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Publish a write-once typed failure response and release the slot cleanly.
+    Fail {
+        id: String,
+        #[arg(long)]
+        claim_file: PathBuf,
+        #[arg(long, default_value = "model_failed")]
+        reason: String,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Explicitly abandon a stuck or corrupt claim and free its slot (requires --confirm).
+    Abandon {
+        id: String,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Reconcile orphan responses, dead-waiter unclaimed requests, and expired freeable claims.
+    Repair {
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Prune expired tombstones and retired artifacts in safe reverse order.
+    Gc {
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+    /// Inspect passive read-only spool health and metadata.
+    Health {
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+}
+
+fn resolve_dir(explicit: Option<&PathBuf>) -> Result<PathBuf, SpoolError> {
+    match explicit {
+        Some(p) => spool::expand_spool_dir(p),
+        None => spool::default_spool_dir(),
+    }
+}
+
+fn parse_context_isolation(s: &str) -> Result<ContextIsolation, SpoolError> {
+    match s {
+        "isolated" => Ok(ContextIsolation::Isolated),
+        "procedural" => Ok(ContextIsolation::Procedural),
+        _ => Err(SpoolError::invalid(
+            "spool_invalid_arg",
+            "invalid context_isolation",
+        )),
+    }
+}
+
+fn parse_tool_isolation(s: &str) -> Result<ToolIsolation, SpoolError> {
+    match s {
+        "disabled" => Ok(ToolIsolation::Disabled),
+        "transport_only" => Ok(ToolIsolation::TransportOnly),
+        "none" => Ok(ToolIsolation::None),
+        _ => Err(SpoolError::invalid(
+            "spool_invalid_arg",
+            "invalid tool_isolation",
+        )),
+    }
+}
+
+fn parse_credential_separation(s: &str) -> Result<CredentialSeparation, SpoolError> {
+    match s {
+        "os_enforced" => Ok(CredentialSeparation::OsEnforced),
+        "none" => Ok(CredentialSeparation::None),
+        _ => Err(SpoolError::invalid(
+            "spool_invalid_arg",
+            "invalid credential_separation",
+        )),
+    }
+}
+
+fn parse_slot_on_timeout(s: &str) -> Result<SlotOnTimeout, SpoolError> {
+    match s {
+        "free" => Ok(SlotOnTimeout::Free),
+        "hold" => Ok(SlotOnTimeout::Hold),
+        _ => Err(SpoolError::invalid(
+            "spool_invalid_arg",
+            "invalid slot_on_timeout",
+        )),
+    }
+}
+
+fn read_response_file(path: &PathBuf) -> Result<String, SpoolError> {
+    let mut buf = Vec::new();
+    let max_read = (MAX_ARTIFACT_BYTES as u64).saturating_add(1);
+    if path.as_os_str() == "-" {
+        io::stdin()
+            .take(max_read)
+            .read_to_end(&mut buf)
+            .map_err(|e| SpoolError::internal("spool_stdin_failed", format!("read stdin: {e}")))?;
+    } else {
+        let f = std::fs::File::open(path).map_err(|e| {
+            SpoolError::invalid(
+                "spool_response_file_unreadable",
+                format!("cannot open response file '{}': {e}", path.display()),
+            )
+        })?;
+        f.take(max_read).read_to_end(&mut buf).map_err(|e| {
+            SpoolError::internal("spool_read_failed", format!("read response: {e}"))
+        })?;
+    }
+    if buf.len() > MAX_ARTIFACT_BYTES {
+        return Err(SpoolError::invalid(
+            "spool_artifact_too_large",
+            format!("response exceeds {MAX_ARTIFACT_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        SpoolError::invalid(
+            "spool_response_not_utf8",
+            "response content must be valid UTF-8",
+        )
+    })
+}
+
+fn write_json_envelope(kind: &str, ok: bool, data: Value) -> i32 {
+    let out = json!({"schema": SCHEMA, "ok": ok, "type": kind, "data": data});
+    if let Err(err) = writeln!(io::stdout().lock(), "{out}")
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("stdout write failed: {err}");
+        return SpoolExit::Internal.code();
+    }
+    SpoolExit::Ok.code()
+}
+
+fn emit_error(err: &SpoolError, json_mode: bool) -> i32 {
+    if json_mode {
+        let payload = json!({
+            "schema": SCHEMA,
+            "ok": false,
+            "type": "error",
+            "error": {
+                "code": err.reason,
+                "exit": err.exit.label(),
+                "exit_code": err.exit.code(),
+                "message": err.message,
+            }
+        });
+        let _ = writeln!(io::stderr().lock(), "{payload}");
+    } else {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "agmi spool: {} [{}]",
+            err.message,
+            err.reason
+        );
+    }
+    err.exit.code()
+}
+
+pub(crate) fn run(command: &SpoolCommand, json_mode: bool) -> i32 {
+    #[cfg(not(unix))]
+    {
+        let _ = (command, json_mode);
+        let err = SpoolError::invalid("spool_unsupported_os", "spool requires Unix POSIX locking");
+        return emit_error(&err, json_mode);
+    }
+    #[cfg(unix)]
+    match run_unix(command, json_mode) {
+        Ok(code) => code,
+        Err(err) => emit_error(&err, json_mode),
+    }
+}
+
+#[cfg(unix)]
+fn run_unix(command: &SpoolCommand, json_mode: bool) -> Result<i32, SpoolError> {
+    match command {
+        SpoolCommand::Init {
+            spool_dir,
+            preset,
+            slots,
+            min_budget_seconds,
+            min_claim_seconds,
+            context_isolation,
+            tool_isolation,
+            credential_separation,
+            slot_on_timeout,
+        } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let mut settings = match preset.as_deref() {
+                Some(raw) => SpoolPreset::parse(raw)
+                    .ok_or_else(|| SpoolError::invalid("spool_invalid_preset", "invalid preset"))?
+                    .defaults(),
+                None => InitSettings::default(),
+            };
+            if let Some(n) = slots {
+                settings.slots = NonZeroU32::new(*n).ok_or_else(|| {
+                    SpoolError::invalid("spool_invalid_arg", "slots must be >= 1")
+                })?;
+            }
+            if let Some(s) = min_budget_seconds {
+                settings.min_budget_seconds = *s;
+            }
+            if let Some(s) = min_claim_seconds {
+                settings.min_claim_seconds = *s;
+            }
+            if let Some(raw) = context_isolation.as_deref() {
+                settings.context_isolation = parse_context_isolation(raw)?;
+            }
+            if let Some(raw) = tool_isolation.as_deref() {
+                settings.tool_isolation = parse_tool_isolation(raw)?;
+            }
+            if let Some(raw) = credential_separation.as_deref() {
+                settings.credential_separation = parse_credential_separation(raw)?;
+            }
+            if let Some(raw) = slot_on_timeout.as_deref() {
+                settings.slot_on_timeout = parse_slot_on_timeout(raw)?;
+            }
+            let meta = spool::init_spool(&dir, settings)?;
+            if json_mode {
+                Ok(write_json_envelope(
+                    "spool_init",
+                    true,
+                    json!({"spool_dir": dir, "meta": meta}),
+                ))
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "Initialized spool at {} (spool_id={}, slots={}, slot_on_timeout={})",
+                    dir.display(),
+                    meta.spool_id,
+                    meta.slots,
+                    meta.slot_on_timeout.as_str()
+                );
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::List { spool_dir } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let report = spool.list()?;
+            if json_mode {
+                Ok(write_json_envelope("spool_list", true, json!(report)))
+            } else {
+                let mut out = io::stdout().lock();
+                if report.requests.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "No active spool requests (claimed={}/{}).",
+                        report.active_claimed, report.slots
+                    );
+                } else {
+                    for item in &report.requests {
+                        let _ = writeln!(
+                            out,
+                            "{}  {:<7}  {:<18}  remaining={}s",
+                            item.request_id,
+                            item.task.as_str(),
+                            item.state,
+                            item.remaining_ms / 1000
+                        );
+                    }
+                }
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Poll {
+            spool_dir,
+            wake_on_stuck,
+        } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let (exit, report) = spool.poll(*wake_on_stuck)?;
+            if json_mode {
+                let _ = write_json_envelope("spool_poll", exit == SpoolExit::Ok, json!(report));
+            } else if exit == SpoolExit::Ok {
+                let mut out = io::stdout().lock();
+                if report.action == "wake" {
+                    let _ = writeln!(
+                        out,
+                        "wake request_id={} task={} remaining_ms={}",
+                        report.request_id.as_deref().unwrap_or(""),
+                        report.task.map_or("unknown", SpoolTask::as_str),
+                        report.remaining_ms.unwrap_or(0)
+                    );
+                } else {
+                    let _ = writeln!(out, "wake_stuck stuck_claims={}", report.stuck_claims);
+                }
+            }
+            Ok(exit.code())
+        }
+        SpoolCommand::Claim {
+            id,
+            next,
+            task,
+            claim_file,
+            worker,
+            spool_dir,
+        } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let selector = if *next {
+                let parsed_task = match task.as_deref() {
+                    Some(t) => Some(SpoolTask::parse(t).ok_or_else(|| {
+                        SpoolError::invalid("spool_invalid_task", "invalid task filter")
+                    })?),
+                    None => None,
+                };
+                ClaimSelector::Next { task: parsed_task }
+            } else {
+                ClaimSelector::Id(id.clone().ok_or_else(|| {
+                    SpoolError::invalid("spool_invalid_arg", "either <id> or --next is required")
+                })?)
+            };
+            let report = spool.claim(selector, claim_file, worker)?;
+            if json_mode {
+                Ok(write_json_envelope("spool_claim", true, json!(report)))
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_default()
+                );
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Show {
+            id,
+            claim_file,
+            spool_dir,
+        } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let bytes = spool.show(id, claim_file)?;
+            let mut out = io::stdout().lock();
+            if json_mode {
+                let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    SpoolError::internal("spool_request_corrupt", format!("parse request: {e}"))
+                })?;
+                Ok(write_json_envelope("spool_show", true, val))
+            } else {
+                out.write_all(&bytes)
+                    .and_then(|()| out.write_all(b"\n"))
+                    .map_err(|e| {
+                        SpoolError::internal("spool_stdout_failed", format!("write stdout: {e}"))
+                    })?;
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Needed { id, spool_dir } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            spool.needed(id)?;
+            if json_mode {
+                Ok(write_json_envelope(
+                    "spool_needed",
+                    true,
+                    json!({"request_id": id, "needed": true}),
+                ))
+            } else {
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Respond {
+            id,
+            claim_file,
+            response_file,
+            tools_used,
+            run_id,
+            spool_dir,
+        } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let artifact = read_response_file(response_file)?;
+            let record = spool.respond(id, claim_file, artifact, *tools_used, run_id.clone())?;
+            if json_mode {
+                Ok(write_json_envelope(
+                    "spool_respond",
+                    true,
+                    json!({
+                        "request_id": record.request_id,
+                        "payload_sha256": record.payload_sha256,
+                        "response_sha256": record.response_sha256,
+                        "tools_used": record.tools_used,
+                    }),
+                ))
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "Recorded response for {} (sha256={})",
+                    record.request_id,
+                    record.response_sha256
+                );
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Fail {
+            id,
+            claim_file,
+            reason,
+            spool_dir,
+        } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let record = spool.fail(id, claim_file, reason.clone())?;
+            if json_mode {
+                Ok(write_json_envelope(
+                    "spool_fail",
+                    true,
+                    json!({
+                        "request_id": record.request_id,
+                        "fail_reason": record.fail_reason,
+                        "response_sha256": record.response_sha256,
+                    }),
+                ))
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "Recorded failure for {} (reason={})",
+                    record.request_id,
+                    record.fail_reason.as_deref().unwrap_or("")
+                );
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Abandon {
+            id,
+            confirm,
+            spool_dir,
+        } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let tomb = spool.abandon(id, *confirm)?;
+            if json_mode {
+                Ok(write_json_envelope("spool_abandon", true, json!(tomb)))
+            } else {
+                let _ = writeln!(io::stdout().lock(), "Abandoned spool request {id}.");
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Repair { spool_dir } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let report = spool.repair()?;
+            if json_mode {
+                Ok(write_json_envelope("spool_repair", true, json!(report)))
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "Spool repair complete (responses={}, voids={}, unclaimed={}, abandoned={}).",
+                    report.terminalized_responses,
+                    report.terminalized_voids,
+                    report.voided_unclaimed,
+                    report.expired_abandoned
+                );
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Gc { spool_dir } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let report = spool.gc(
+                DEFAULT_TOMBSTONE_RETENTION_DAYS,
+                DEFAULT_TOMBSTONE_MAX_RETAINED,
+                TMP_GC_MIN_AGE_SECONDS,
+            )?;
+            if json_mode {
+                Ok(write_json_envelope("spool_gc", true, json!(report)))
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "Spool GC complete (pruned_ids={}, pruned_tmp={}, retained_tombstones={}).",
+                    report.pruned_ids,
+                    report.pruned_tmp,
+                    report.retained_tombstones
+                );
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+        SpoolCommand::Health { spool_dir } => {
+            let dir = resolve_dir(spool_dir.as_ref())?;
+            let spool = SpoolDir::open(&dir)?;
+            let report = spool.health()?;
+            if json_mode {
+                Ok(write_json_envelope("spool_health", true, json!(report)))
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "Spool {} (slots={}, active_requests={}, active_claims={}, stuck_claims={}, corrupt={})",
+                    report.spool_id,
+                    report.slots,
+                    report.active_requests,
+                    report.active_claims,
+                    report.stuck_claims,
+                    report.corrupt_entries
+                );
+                Ok(SpoolExit::Ok.code())
+            }
+        }
+    }
+}

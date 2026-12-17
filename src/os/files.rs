@@ -222,6 +222,149 @@ pub(crate) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
+pub(crate) fn try_lock_shared(file: &File) -> io::Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn lock_exclusive_blocking(file: &File) -> io::Result<()> {
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn openat_rdwr_nofollow(
+    dir: &File,
+    name: &OsStr,
+    create_mode: Option<u32>,
+) -> io::Result<File> {
+    let cname = c_os(name)?;
+    let mut flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mode = if let Some(m) = create_mode {
+        flags |= libc::O_CREAT;
+        m as libc::c_uint
+    } else {
+        0
+    };
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+pub(crate) fn fchmod_fd(file: &File, mode: u32) -> io::Result<()> {
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn rename_noreplace_across_dirs(
+    from_dir: &File,
+    from: &OsStr,
+    to_dir: &File,
+    to: &OsStr,
+) -> io::Result<()> {
+    let cfrom = c_os(from)?;
+    let cto = c_os(to)?;
+    let ffd = from_dir.as_raw_fd();
+    let tfd = to_dir.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            ffd,
+            cfrom.as_ptr(),
+            tfd,
+            cto.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renameatx_np(ffd, cfrom.as_ptr(), tfd, cto.as_ptr(), libc::RENAME_EXCL)
+            as libc::c_long
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let rc: libc::c_long = {
+        let _ = (ffd, tfd);
+        -1
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    let fallback = matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+    );
+    if !fallback {
+        return Err(err);
+    }
+    if unsafe { libc::linkat(ffd, cfrom.as_ptr(), tfd, cto.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = unsafe { libc::unlinkat(ffd, cfrom.as_ptr(), 0) };
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn is_local_persistent_fs(dir: &File) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let f_type = unsafe { st.assume_init().f_type } as u64;
+        // Local persistent filesystems allowlist (ext2/3/4, xfs, btrfs, f2fs, zfs, overlayfs).
+        Ok(matches!(
+            f_type,
+            0xEF53 | 0x5846_5342 | 0x9123_683E | 0xF2F5_2010 | 0x2FC1_2FC1 | 0x794C_7630
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let st = unsafe { st.assume_init() };
+        let name_bytes: Vec<u8> = st
+            .f_fstypename
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        Ok(matches!(name_bytes.as_slice(), b"apfs" | b"hfs"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn dup_cloexec(fd: RawFd, min_fd: i32) -> io::Result<File> {
     let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min_fd) };
     if dup < 0 {
