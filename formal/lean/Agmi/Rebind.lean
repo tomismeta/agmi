@@ -1,6 +1,10 @@
 /-
   Kernel 8: Pure authority-rebind classification, explicit lost-witness risk gating,
   and crash-recoverable publication state machine (`agmi recover rebind`).
+
+  Runtime refinement contract: pre-commit phases never place a recorded anchor
+  identity at an authoritative pathname (newly created replacement anchors are
+  staged under a temp name and verified non-colliding before publication).
 -/
 namespace Agmi.Rebind
 
@@ -145,7 +149,11 @@ def classify (obs : RebindObservation) : Classification :=
             some .oldLocationNotAbsent
           else
             none
-        | .absent => none
+        | .absent =>
+          if !obs.intentIsLostWitness then
+            some .intentDiverged
+          else
+            none
       match bindingOk with
       | some r => .refuse r
       | none =>
@@ -165,9 +173,15 @@ def classify (obs : RebindObservation) : Classification :=
         | .presentValid | .presentLegacyUnanchored =>
           if obs.journalDispatchSeq < obs.bindingDispatchSeq then
             some .witnessAheadOfJournal
+          else if obs.location == .movedOldPresentOrUncertain then
+            some .oldLocationNotAbsent
           else
             none
-        | .absent => none
+        | .absent =>
+          if !obs.intentIsLostWitness then
+            some .intentDiverged
+          else
+            none
       match bindingOk with
       | some r => .refuse r
       | none =>
@@ -264,7 +278,8 @@ def isMutatingStep (step : RebindStep) : Bool :=
   | .commitJournal
   | .publishBinding
   | .markWriter
-  | .verifyAndClearIntent => true
+  | .verifyAndClearIntent
+  | .complete => true
   | _ => false
 
 def decideStep
@@ -382,7 +397,46 @@ def protocolStep
         .outcomeUncertain
     | .complete => .advanced s
 
-/-! ### Safety, Authorization, Crash-Recovery & Termination Theorems (16) -/
+/-! ### Safety, Authorization, Crash-Recovery & Termination Theorems (18) -/
+
+theorem absent_binding_never_mutates_without_ack
+    (obs : RebindObservation) (approval anchorsSynced bindingMatches writerMarked : Bool)
+    (verifyOk : Option Bool)
+    (habs : obs.binding = .absent) :
+    isMutatingStep (decideStep obs approval false anchorsSynced bindingMatches writerMarked verifyOk) = false := by
+  have hcls : classify obs = .lostWitness ∨ (classify obs = .interruptedRebind ∧ obs.intentIsLostWitness = true) ∨ ∃ r, classify obs = .refuse r := by
+    unfold classify
+    cases obs.journalValid
+    · exact Or.inr (Or.inr ⟨.journalInvalidOrUnsupported, by simp⟩)
+    · cases obs.controllerStopped
+      · exact Or.inr (Or.inr ⟨.controllerActiveOrPendingUpdate, by simp⟩)
+      · cases obs.pendingManagedUpdate
+        · cases obs.intent <;> cases obs.anchors <;>
+            cases obs.intentIsLostWitness <;> cases obs.incrementsSafe <;>
+            cases obs.bindingSizeSafe <;> simp [habs]
+        · exact Or.inr (Or.inr ⟨.controllerActiveOrPendingUpdate, by simp⟩)
+  unfold decideStep
+  rcases hcls with hlw | ⟨hir, hflag⟩ | ⟨r, hr⟩
+  · cases approval <;> simp [hlw, requiresLostWitnessAck, isMutatingStep]
+  · cases approval <;> simp [hir, hflag, requiresLostWitnessAck, isMutatingStep]
+  · simp [hr, isMutatingStep]
+
+theorem old_location_present_blocks_interrupted_commit
+    (obs : RebindObservation)
+    (hi : obs.intent = .matchingPreCommit ∨ obs.intent = .matchingCommitted)
+    (hb : obs.binding = .presentValid ∨ obs.binding = .presentLegacyUnanchored)
+    (hl : obs.location = .movedOldPresentOrUncertain) :
+    ∃ r, classify obs = .refuse r := by
+  unfold classify
+  cases obs.journalValid
+  · exact ⟨.journalInvalidOrUnsupported, by simp⟩
+  · cases obs.controllerStopped
+    · exact ⟨.controllerActiveOrPendingUpdate, by simp⟩
+    · cases obs.pendingManagedUpdate
+      · rcases hi with h | h <;> cases obs.anchors <;> rcases hb with hb' | hb' <;>
+          by_cases hseq : obs.journalDispatchSeq < obs.bindingDispatchSeq <;>
+          simp [h, hb', hl, hseq]
+      · exact ⟨.controllerActiveOrPendingUpdate, by simp⟩
 
 theorem lost_witness_requires_ack
     (obs : RebindObservation) (approval anchorsSynced bindingMatches writerMarked : Bool)
@@ -479,17 +533,19 @@ theorem relocation_requires_old_location_absent
     all_goals
       cases hb : obs.binding <;> simp [hb] at hrel
       all_goals
-        cases hl : obs.location <;> cases hinc : obs.incrementsSafe <;>
+        cases hl : obs.location <;> cases hlw : obs.intentIsLostWitness <;>
+          cases hinc : obs.incrementsSafe <;>
           cases hsz : obs.bindingSizeSafe <;>
           by_cases hseq : obs.journalDispatchSeq < obs.bindingDispatchSeq <;>
-          simp [hl, hinc, hsz, hseq] at hrel
+          simp [hl, hlw, hinc, hsz, hseq] at hrel
   · cases ha : obs.anchors <;> simp [ha] at hrel
     all_goals
       cases hb : obs.binding <;> simp [hb] at hrel
       all_goals
-        cases hsz : obs.bindingSizeSafe <;>
+        cases hl : obs.location <;> cases hlw : obs.intentIsLostWitness <;>
+          cases hsz : obs.bindingSizeSafe <;>
           by_cases hseq : obs.journalDispatchSeq < obs.bindingDispatchSeq <;>
-          simp [hsz, hseq] at hrel
+          simp [hl, hlw, hsz, hseq] at hrel
   · cases ha : obs.anchors <;> simp [ha] at hrel
     all_goals
       cases hb : obs.binding <;> simp [hb] at hrel

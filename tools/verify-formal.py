@@ -150,7 +150,9 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.OriginRouting.ordinary_mirror_success_preserves_state",
     "Agmi.OriginRouting.stale_generation_ignored",
     "Agmi.OriginRouting.probe_success_restores_primary",
-    # Rebind (16)
+    # Rebind (18)
+    "Agmi.Rebind.absent_binding_never_mutates_without_ack",
+    "Agmi.Rebind.old_location_present_blocks_interrupted_commit",
     "Agmi.Rebind.lost_witness_requires_ack",
     "Agmi.Rebind.approval_mismatch_never_mutates",
     "Agmi.Rebind.controller_active_or_pending_update_refuses",

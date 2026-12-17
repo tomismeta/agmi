@@ -997,6 +997,9 @@ mode = "off"
                         prod.send_signal(signal.SIGKILL)
                         prod.wait(timeout=10)
 
+                    # W5C-14: capture launch count immediately after SIGKILL (before refused open / rebind).
+                    launches_at_kill = count_launches()
+
                     con = sqlite3.connect(al_state / "state.sqlite3")
                     op_row = con.execute(
                         "SELECT id, state FROM operations WHERE kind='answer' AND work_key LIKE ? ORDER BY id DESC LIMIT 1",
@@ -1056,6 +1059,10 @@ mode = "off"
                         con.close()
                         check(post_rb_op == ("loop_active",), f"rebind mutated op state: {post_rb_op}")
                         check(post_rb_sh == ("reserved", "pending", sharpen_launch_at), f"rebind mutated sharpen slot: {post_rb_sh}")
+                        check(
+                            count_launches() == launches_at_kill,
+                            f"forbidden model launch during refused open / rebind! at_kill={launches_at_kill} after={count_launches()}",
+                        )
                         paused_recovery = True
 
                     st_mid = run_json(consumer, ["--config", str(al_cfg), "status"], expect_ok=True)
@@ -1120,8 +1127,8 @@ mode = "off"
                         f"forbidden POST during interrupted recovery! before={writes_before} after={al_srv_state['writes']}",
                     )
                     check(
-                        count_launches() == launches_before_recover,
-                        f"forbidden extra model launch during interrupted recovery! before={launches_before_recover} after={count_launches()}",
+                        count_launches() == launches_at_kill and count_launches() == launches_before_recover,
+                        f"forbidden extra model launch during interrupted recovery! at_kill={launches_at_kill} before_recover={launches_before_recover} after={count_launches()}",
                     )
 
                 run_interrupted_sharpen(304, cand, prior, c_lbl, p_lbl, paused_recovery=False)

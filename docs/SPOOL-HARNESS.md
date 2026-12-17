@@ -304,7 +304,7 @@ agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json
   1. Drain and stop the old controller (`agmi pause --drain-seconds 300`, stop the service/supervisor, and confirm zero running processes on the old host).
   2. Move the entire journal atomically — `state.sqlite3` **together with any `state.sqlite3-wal`, `state.sqlite3-shm`, and `state.sqlite3-journal` sidecars** — into the private (`0700`) destination `state_dir`, ensuring no database or sidecar remains at the old path.
   3. Supply the target `config.toml` pointing at the new `state_dir` with **unchanged immutable network identity** (`chain`, `address`, `base_url`, `credential_file`) and matching `[network.api]` routing (remember relative paths inside `config.toml` resolve relative to `config.toml`).
-  4. Preview (strictly read-only; creates zero locks or files), then apply while stopped:
+  4. Preview (creates no account-lock artifacts and mutates no journal data or schema; SQLite WAL read-only open may touch `-shm` per SQLite WAL §5), then apply while stopped:
      ```sh
      # 1. Read-only preview (inspects journal, locks, old-location absence, and work summary)
      agmi --config /path/to/config.toml recover rebind

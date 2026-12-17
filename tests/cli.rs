@@ -3160,9 +3160,28 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
         .unwrap();
     assert!(init_pause.status.success(), "{init_pause:?}");
 
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap();
+    // W5C-15: resolve real OS passwd home (never `$HOME`) via libc::getpwuid_r.
+    let home = {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+        let uid = unsafe { libc::geteuid() };
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = vec![0u8; 4096];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        assert_eq!(rc, 0, "getpwuid_r failed");
+        assert!(!res.is_null(), "passwd entry missing for euid {uid}");
+        let pw_dir = unsafe { CStr::from_ptr((*res).pw_dir) };
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(pw_dir.to_bytes()))
+    };
     let lock_dir = home.join(".agmi-account-locks");
     let key = {
         use sha2::{Digest, Sha256};
@@ -3181,8 +3200,12 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     };
     cleanup_locks();
 
-    // 4. Bare preview in human mode surfaces LOST WITNESS warning & apply command.
+    // 4. Bare preview in human mode surfaces LOST WITNESS warning & apply command preserving `--config`.
+    // Also override `$HOME` to prove production resolves `~/.agmi-account-locks` from passwd, not `$HOME` (W5C-15).
+    let fake_home = dir.path().join("fake-home");
+    fs::create_dir_all(&fake_home).unwrap();
     let prev_human = binary()
+        .env("HOME", &fake_home)
         .args(["--config", cfg_path.to_str().unwrap(), "recover", "rebind"])
         .output()
         .unwrap();
@@ -3193,9 +3216,15 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
         prev_human_s.contains("--acknowledge-lost-witness"),
         "{prev_human_s}"
     );
+    assert!(
+        prev_human_s.contains(&format!("--config {}", cfg_path.display())),
+        "preview Apply command must preserve --config: {prev_human_s}"
+    );
+    assert!(!fake_home.join(".agmi-account-locks").exists());
 
     // 5. JSON preview returns preview_token and creates zero account lock files.
     let prev_json = binary()
+        .env("HOME", &fake_home)
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -3211,12 +3240,17 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     assert_eq!(pv["data"]["classification"], "lost_witness");
     assert_eq!(pv["data"]["requires_acknowledge_lost_witness"], true);
     assert_eq!(pv["data"]["read_only_preview"], true);
+    assert_eq!(
+        pv["data"]["postconditions"]["binding_format"],
+        "anchored_v1"
+    );
     let token = pv["data"]["preview_token"].as_str().unwrap().to_owned();
     assert!(!lock_dir.join(format!("{key}.binding")).exists());
     assert!(!lock_dir.join(format!("{key}.writer")).exists());
 
     // 6. Apply without `--acknowledge-lost-witness` fails with dedicated error code.
     let unacked = binary()
+        .env("HOME", &fake_home)
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -3232,8 +3266,10 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     let uv: serde_json::Value = serde_json::from_slice(&unacked.stderr).unwrap();
     assert_eq!(uv["error"]["code"], "rebind_lost_witness_ack_required");
 
-    // 7. Apply with `--acknowledge-lost-witness` succeeds, keeps paused, and restores ordinary status.
+    // 7. Apply with `--acknowledge-lost-witness` succeeds, emits clean non-stale envelope,
+    //    writes locks under passwd home (NOT fake `$HOME`), keeps paused, and restores ordinary status.
     let applied = binary()
+        .env("HOME", &fake_home)
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -3249,8 +3285,55 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     assert!(applied.status.success(), "{applied:?}");
     let av: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
     assert_eq!(av["data"]["rebound"], true);
-    assert_eq!(av["data"]["paused"], true);
+    assert_eq!(av["data"]["classification"], "rebound");
+    assert_eq!(av["data"]["scenario"], "lost_witness");
+    assert_eq!(av["data"]["eligible"], false);
+    assert!(av["data"]["preview_token"].is_null());
+    assert_eq!(av["data"]["lost_witness"], false);
+    assert_eq!(av["data"]["requires_acknowledge_lost_witness"], false);
     assert_eq!(av["data"]["lost_witness_acknowledged"], true);
+    assert_eq!(av["data"]["sqlite_data_mutated"], true);
+    assert_eq!(av["data"]["paused"], true);
+    assert!(lock_dir.join(format!("{key}.binding")).exists());
+    assert!(!fake_home.join(".agmi-account-locks").exists());
+
+    // 8. Human-mode apply output must NOT print stale LOST WITNESS warning (W5C-12).
+    cleanup_locks();
+    let prev2 = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "recover",
+            "rebind",
+        ])
+        .output()
+        .unwrap();
+    assert!(prev2.status.success(), "{prev2:?}");
+    let pv2: serde_json::Value = serde_json::from_slice(&prev2.stdout).unwrap();
+    let tok2 = pv2["data"]["preview_token"].as_str().unwrap().to_owned();
+    let applied_human = binary()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "recover",
+            "rebind",
+            "--apply",
+            &tok2,
+            "--acknowledge-lost-witness",
+        ])
+        .output()
+        .unwrap();
+    assert!(applied_human.status.success(), "{applied_human:?}");
+    let applied_human_s = String::from_utf8_lossy(&applied_human.stdout);
+    assert!(
+        applied_human_s.contains("Authority rebind applied:"),
+        "{applied_human_s}"
+    );
+    assert!(
+        !applied_human_s.contains("LOST WITNESS"),
+        "human apply output must not repeat stale LOST WITNESS warning: {applied_human_s}"
+    );
 
     let st = binary()
         .args(["--config", cfg_path.to_str().unwrap(), "--json", "status"])

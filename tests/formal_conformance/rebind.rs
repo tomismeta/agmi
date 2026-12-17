@@ -667,8 +667,91 @@ pub(crate) fn push_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Cover
         }
     }
 
+    // Explicit W5C-02 & W5C-13 counterexample vectors (committed relocation with old location
+    // reappearing; contradictory absent binding with intent_is_lost_witness=false).
+    let w5c_counterexamples = [
+        RebindObservation {
+            journal_valid: true,
+            controller_stopped: true,
+            pending_managed_update: false,
+            journal_dispatch_seq: 10,
+            binding_dispatch_seq: 10,
+            binding: BindingState::Absent,
+            anchors: AnchorState::InodesChangedOrMissing,
+            location: LocationRelation::Same,
+            intent: IntentState::MatchingCommitted,
+            intent_is_lost_witness: false,
+            increments_safe: true,
+            binding_size_safe: true,
+        },
+        RebindObservation {
+            journal_valid: true,
+            controller_stopped: true,
+            pending_managed_update: false,
+            journal_dispatch_seq: 10,
+            binding_dispatch_seq: 10,
+            binding: BindingState::PresentValid,
+            anchors: AnchorState::AllExact,
+            location: LocationRelation::MovedOldPresentOrUncertain,
+            intent: IntentState::MatchingCommitted,
+            intent_is_lost_witness: false,
+            increments_safe: true,
+            binding_size_safe: true,
+        },
+    ];
+    for (ci, obs) in w5c_counterexamples.into_iter().enumerate() {
+        push_classify(sink, cov, format!("rb.cex.cls.{ci}"), obs);
+        push_decide(
+            sink,
+            cov,
+            format!("rb.cex.dec.{ci}"),
+            obs,
+            DecideInput {
+                approval: true,
+                acked: false,
+                anchors_synced: true,
+                binding_matches: false,
+                writer_marked: false,
+                verify_ok: None,
+            },
+        );
+    }
+
     // Randomized coverage across arbitrary ProtocolState and RebindObservation tuples.
     for i in 0..250 {
+        let robs = RebindObservation {
+            journal_valid: rng.next_bool(),
+            controller_stopped: rng.next_bool(),
+            pending_managed_update: rng.next_bool(),
+            journal_dispatch_seq: rng.next_u64() % 16,
+            binding_dispatch_seq: rng.next_u64() % 16,
+            binding: bindings[(rng.next_u64() as usize) % bindings.len()],
+            anchors: anchors[(rng.next_u64() as usize) % anchors.len()],
+            location: locations[(rng.next_u64() as usize) % locations.len()],
+            intent: intents[(rng.next_u64() as usize) % intents.len()],
+            intent_is_lost_witness: rng.next_bool(),
+            increments_safe: rng.next_bool(),
+            binding_size_safe: rng.next_bool(),
+        };
+        push_classify(sink, cov, format!("rb.rcls.{i}"), robs);
+        push_decide(
+            sink,
+            cov,
+            format!("rb.rdec.{i}"),
+            robs,
+            DecideInput {
+                approval: rng.next_bool(),
+                acked: rng.next_bool(),
+                anchors_synced: rng.next_bool(),
+                binding_matches: rng.next_bool(),
+                writer_marked: rng.next_bool(),
+                verify_ok: match rng.next_u64() % 3 {
+                    0 => None,
+                    1 => Some(true),
+                    _ => Some(false),
+                },
+            },
+        );
         let st = ProtocolState {
             phase: phases[(rng.next_u64() as usize) % phases.len()],
             journal_paused: rng.next_bool(),

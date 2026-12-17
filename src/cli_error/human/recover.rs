@@ -751,17 +751,19 @@ pub(super) fn render_recovery_rebind(out: &mut String, data: &Value, ui: &Ui) {
         if ws.is_object() {
             let _ = writeln!(
                 out,
-                "  Work:      dispatching={} · unresolved_effects={} · unresolved_model={} · loop_active={} (preserved untouched)",
+                "  Work:      dispatching={} (liveness not assessed) · unresolved_effects={} · unresolved_model={} · preparing={} (loop_active={}) · sealed={} (preserved untouched)",
                 ws["raw_dispatching"].as_i64().unwrap_or(0),
                 ws["unresolved_effects"].as_i64().unwrap_or(0),
                 ws["unresolved_model_attempts"].as_i64().unwrap_or(0),
+                ws["active_preparation"].as_i64().unwrap_or(0),
                 ws["loop_active"].as_i64().unwrap_or(0),
+                ws["sealed_candidates"].as_i64().unwrap_or(0),
             );
         }
     } else if let Some(jreason) = data["journal"]["reason"].as_str() {
         let _ = writeln!(out, "  Journal:   invalid ({jreason})");
     }
-    if data["lost_witness"] == true {
+    if !applied && data["lost_witness"] == true {
         let _ = writeln!(
             out,
             "  {} Independent dispatch witness (.binding) is absent. Confirm externally that all prior controllers are stopped and this journal+WAL is the latest copy.",
@@ -769,15 +771,19 @@ pub(super) fn render_recovery_rebind(out: &mut String, data: &Value, ui: &Ui) {
         );
     }
     if !applied && let Some(token) = data["preview_token"].as_str() {
-        let ack_flag = if data["requires_acknowledge_lost_witness"] == true {
-            " --acknowledge-lost-witness"
+        if let Some(cmd) = data["apply_command"].as_str() {
+            let _ = writeln!(out, "  Apply:     {cmd}");
         } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "  Apply:     agmi recover rebind --apply {token}{ack_flag}"
-        );
+            let ack_flag = if data["requires_acknowledge_lost_witness"] == true {
+                " --acknowledge-lost-witness"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  Apply:     agmi recover rebind --apply {token}{ack_flag}"
+            );
+        }
     }
     if let Some(hint) = data["next_hint"].as_str() {
         let _ = writeln!(out, "  Next:      {}", ui.dim(hint));

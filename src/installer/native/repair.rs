@@ -237,9 +237,56 @@ pub(super) fn require_runtime_replay_fence(executable: &File) -> Result<()> {
     Ok(())
 }
 
-pub(in super::super) fn verify_managed_stopped(
+pub(in super::super) fn managed_overlap_config_path(
     config_path: &Path,
+    config: &crate::config::Config,
+) -> Result<Option<PathBuf>> {
+    if managed_root(config_path)?.is_some() {
+        return Ok(Some(config_path.to_path_buf()));
+    }
+    let home = crate::store::account_home()?;
+    let canonical_cfg = home.join(".config/agmi/config.toml");
+    if managed_root(&canonical_cfg)?.is_none() {
+        return Ok(None);
+    }
+    let canon = match crate::config::Config::load_metadata(&canonical_cfg) {
+        Ok(c) => c,
+        // Ambiguous canonical managed config fails closed by enforcing managed overlap.
+        Err(_) => return Ok(Some(canonical_cfg)),
+    };
+    let same_account = canon.network.chain == config.network.chain
+        && canon.network.address == config.network.address;
+    let same_state = resolve_missing(&canon.state_dir)
+        .ok()
+        .zip(resolve_missing(&config.state_dir).ok())
+        .is_some_and(|(a, b)| a == b);
+    if same_account || same_state {
+        Ok(Some(canonical_cfg))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(in super::super) fn verify_managed_stopped_for_config(
+    config_path: &Path,
+    config: &crate::config::Config,
 ) -> crate::installer::ManagedStopEvidence {
+    match managed_overlap_config_path(config_path, config) {
+        Ok(Some(effective_cfg)) => verify_managed_stopped(&effective_cfg),
+        Ok(None) => crate::installer::ManagedStopEvidence {
+            managed_installation: false,
+            controller_stopped: true,
+            pending_update: false,
+        },
+        Err(_) => crate::installer::ManagedStopEvidence {
+            managed_installation: true,
+            controller_stopped: false,
+            pending_update: true,
+        },
+    }
+}
+
+fn verify_managed_stopped(config_path: &Path) -> crate::installer::ManagedStopEvidence {
     let root = match managed_root(config_path) {
         Ok(Some(root)) => root,
         Ok(None) => {

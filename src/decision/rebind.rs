@@ -6,7 +6,7 @@
 //! Mirrored 1-to-1 by `formal/lean/Agmi/Rebind.lean` and verified by Kani proofs
 //! (`formal/kani/`) and Rust-vs-Lean lockstep conformance (`tests/formal_conformance/rebind.rs`).
 
-/// Maximum serialized `.binding` size enforced by both N-1 (`v0.5.1`) and current readers.
+/// Maximum serialized `.binding` size enforced by both N-1 and current readers.
 pub(crate) const MAX_BINDING_BYTES: usize = 4096;
 
 /// Reserve headroom (64 bytes) so future `dispatch_sequence` growth never pushes
@@ -177,7 +177,11 @@ pub(crate) fn classify(obs: RebindObservation) -> Classification {
                         return Classification::Refuse(RefuseReason::OldLocationNotAbsent);
                     }
                 }
-                BindingState::Absent => {}
+                BindingState::Absent => {
+                    if !obs.intent_is_lost_witness {
+                        return Classification::Refuse(RefuseReason::IntentDiverged);
+                    }
+                }
             }
             if !obs.increments_safe {
                 return Classification::Refuse(RefuseReason::IntegerOverflow);
@@ -200,8 +204,15 @@ pub(crate) fn classify(obs: RebindObservation) -> Classification {
                     if obs.journal_dispatch_seq < obs.binding_dispatch_seq {
                         return Classification::Refuse(RefuseReason::WitnessAheadOfJournal);
                     }
+                    if obs.location == LocationRelation::MovedOldPresentOrUncertain {
+                        return Classification::Refuse(RefuseReason::OldLocationNotAbsent);
+                    }
                 }
-                BindingState::Absent => {}
+                BindingState::Absent => {
+                    if !obs.intent_is_lost_witness {
+                        return Classification::Refuse(RefuseReason::IntentDiverged);
+                    }
+                }
             }
             if !obs.binding_size_safe {
                 return Classification::Refuse(RefuseReason::BindingSizeExceeded);
@@ -653,6 +664,7 @@ mod kani_proofs {
                 | RebindStep::PublishBinding
                 | RebindStep::MarkWriter
                 | RebindStep::VerifyAndClearIntent
+                | RebindStep::Complete
         )
     }
 
@@ -668,7 +680,7 @@ mod kani_proofs {
             _ => Some(false),
         };
 
-        // Approval mismatch never mutates.
+        // Approval mismatch never mutates (including intent deletion on Complete).
         let unapproved = decide_step(
             obs,
             false,
@@ -680,7 +692,22 @@ mod kani_proofs {
         );
         assert!(!is_mutating_step(unapproved));
 
-        // Lost witness (fresh or interrupted) without explicit ack never mutates.
+        // Direct evidence gate (W5C-13): whenever `.binding` is absent, no mutating step
+        // (including Complete) is permitted without explicit `--acknowledge-lost-witness`.
+        if obs.binding == BindingState::Absent {
+            let unacked_absent = decide_step(
+                obs,
+                kani::any(),
+                false,
+                anchors_synced,
+                binding_matches,
+                writer_marked,
+                verify_ok,
+            );
+            assert!(!is_mutating_step(unacked_absent));
+        }
+
+        // Lost witness (fresh or interrupted) without explicit ack always refuses.
         if requires_lost_witness_ack(obs) {
             let unacked = decide_step(
                 obs,
@@ -740,6 +767,19 @@ mod kani_proofs {
             assert_eq!(obs.location, LocationRelation::MovedOldAbsent);
             assert!(obs.increments_safe);
             assert!(obs.binding_size_safe);
+        }
+
+        // W5C-02: renewed presence/uncertainty at the old location refuses both
+        // pre-commit AND committed interrupted relocations before binding publication.
+        if matches!(
+            obs.intent,
+            IntentState::MatchingPreCommit | IntentState::MatchingCommitted
+        ) && matches!(
+            obs.binding,
+            BindingState::PresentValid | BindingState::PresentLegacyUnanchored
+        ) && obs.location == LocationRelation::MovedOldPresentOrUncertain
+        {
+            assert!(matches!(class, Classification::Refuse(_)));
         }
 
         if matches!(

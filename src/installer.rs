@@ -214,19 +214,37 @@ pub(crate) struct ManagedStopEvidence {
     pub(crate) pending_update: bool,
 }
 
-pub(crate) fn verify_managed_stopped(config_path: &Path) -> ManagedStopEvidence {
+pub(crate) fn verify_managed_stopped_for_config(
+    config_path: &Path,
+    config: &crate::config::Config,
+) -> ManagedStopEvidence {
     #[cfg(unix)]
     {
-        native::verify_managed_stopped(config_path)
+        native::verify_managed_stopped_for_config(config_path, config)
     }
     #[cfg(not(unix))]
     {
-        let _ = config_path;
+        let _ = (config_path, config);
         ManagedStopEvidence {
             managed_installation: false,
             controller_stopped: true,
             pending_update: false,
         }
+    }
+}
+
+pub(crate) fn managed_overlap_config_path(
+    config_path: &Path,
+    config: &crate::config::Config,
+) -> Result<Option<std::path::PathBuf>> {
+    #[cfg(unix)]
+    {
+        native::managed_overlap_config_path(config_path, config)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config_path, config);
+        Ok(None)
     }
 }
 
