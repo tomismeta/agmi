@@ -40,6 +40,7 @@ include = [
     "/examples/spool/polling.json",
     "/examples/spool/worker.md",
     "/examples/spool/grader.md",
+    "/examples/spool/run-loop.sh",
     "/docs/HOSTED-AGENTS.md",
     "/docs/OPERATIONS.md",
     "/docs/SPOOL-HARNESS.md",

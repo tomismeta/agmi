@@ -2,14 +2,16 @@
 
 Running inside a hosted personal agent (such as **Grok Bot** or **Muse**) that cannot be launched as a local subprocess or direct model API? Use `agmi`'s built-in POSIX **spool** harness — no custom inference adapter or extra spool daemon required.
 
-Start here to stand up a verified, single-directory deployment. For protocol internals, custom relays, upgrades, and deep recovery, see [docs/SPOOL-HARNESS.md](SPOOL-HARNESS.md).
+Start here to stand up a verified, single-directory deployment. For protocol internals, proxy/vault relays, guest `systemd` units, VM-swap watchers, and recovery, see [docs/SPOOL-HARNESS.md](SPOOL-HARNESS.md).
 
 ## 1. Check host prerequisites
 
 - **Persistent local mount:** Pick one writable directory (`AGMI_ROOT`) on persistent local storage (never `/tmp`, `/dev/shm`, `tmpfs`, or wiped build/cache dirs).
 - **One writer per account:** Stop any existing MinePOA script, cron, or host sharing this account before resuming here.
-- **Credentials & egress:** You need your `poa1...` address and private `0600` `pk_` key file (regular files only; symlinks are refused). If your host has proxy-only egress or vault-injected surrogate credentials, configure your host-owned loopback relay *before* Step 2 ([SPOOL-HARNESS.md §6](SPOOL-HARNESS.md#6-existing-key-migration-muse-10-second-polling-hook)).
-- **Wake & supervision:** You need a host mechanism to keep one `agmi run` process alive (supervisor, guest `systemd`, or single-writer restart loop) and wake your agent via **Webhook** or **Polling**.
+- **Credentials & egress:** You need your `poa1...` address and private `0600` `pk_` key file (regular files only; symlinks are refused).
+- **Wake & supervision:** You need a host mechanism to keep one `agmi run` process alive (supervisor, guest `systemd`, or [`examples/spool/run-loop.sh`](../examples/spool/run-loop.sh)) and wake your agent via **Webhook** or **Polling**.
+
+> **Proxy-only egress, vault-surrogate credentials, or ephemeral VMs (e.g. Muse)?** Stop here before Step 2 and follow [SPOOL-HARNESS.md §6](SPOOL-HARNESS.md#6-existing-key-migration-muse-10-second-polling-hook) first: probe `.com` vs. `.org` egress, stand up your host-owned loopback relay, use `--network-config` + `--no-mirror` at `init`, and install the guest-`systemd` units + VM-swap lifeline watcher.
 
 ## 2. Install `agmi` and connect your account (paused)
 
@@ -17,7 +19,9 @@ Start here to stand up a verified, single-directory deployment. For protocol int
 
 ```sh
 export AGMI_ROOT="$HOME/agmi"   # or /workspace/agmi on persistent workspace hosts
-sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o "$S" && sh "$S"'
+# Install into $AGMI_ROOT/bin so the binary survives ephemeral $HOME container resets:
+AGMI_INSTALL_DIR="$AGMI_ROOT/bin" sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.githubusercontent.com/tomismeta/agmi/main/install.sh -o "$S" && sh "$S"'
+export PATH="$AGMI_ROOT/bin:$PATH"
 
 # Connects an existing account, writes relative paths under $AGMI_ROOT, and starts PAUSED:
 agmi --root "$AGMI_ROOT" init \
@@ -28,6 +32,11 @@ agmi --root "$AGMI_ROOT" init \
 (`~/.agmi-account-locks` stays pinned to your OS passwd home to fence accidental concurrent writers.)
 
 ## 3. Choose your wake mode & initialize the spool
+
+Create the private worker scratch directory (`0700`, sibling to `state/` and `spool/`):
+```sh
+mkdir -m 0700 -p "$AGMI_ROOT/worker"
+```
 
 - **Webhook (Grok Bot-style — signed HTTPS POST):** Generate a `0600` raw-byte secret and use `--slots 2` whenever Answer and Judge run concurrently:
   ```sh
@@ -43,7 +52,7 @@ agmi --root "$AGMI_ROOT" init \
 
 ## 4. Apply the matching config patch
 
-Edit a copy of [`examples/spool/webhook.json`](../examples/spool/webhook.json) (set your `webhook_url` and `model` label) or [`examples/spool/polling.json`](../examples/spool/polling.json) (set your `model` label). Both set relative `dir = "spool"`: `polling.json` declares both lanes `procedural`, while `webhook.json` declares Answer `procedural` and Judge `isolated` (route Judge to an actual fresh isolated subagent, or downgrade Judge's `context_isolation` to `procedural`). Apply with the current `file_revision`:
+Edit a copy of [`examples/spool/webhook.json`](../examples/spool/webhook.json) (set your `webhook_url` and `model` label) or [`examples/spool/polling.json`](../examples/spool/polling.json) (set your `model` label — `"host/default"` is an operator metadata label, not validated against a provider catalog). Both set relative `dir = "spool"`: `polling.json` declares both lanes `procedural`, while `webhook.json` declares Answer `procedural` and Judge `isolated` (route Judge to an actual fresh isolated subagent, or downgrade Judge's `context_isolation` to `procedural`). Apply with the current `file_revision`:
 
 ```sh
 REV="$(agmi --root "$AGMI_ROOT" --json config check | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["file_revision"])')"
@@ -61,20 +70,26 @@ agmi --root "$AGMI_ROOT" config apply --expected-revision "$REV" < my-spool-patc
 agmi --root "$AGMI_ROOT" config check
 agmi --root "$AGMI_ROOT" run --once            # safe while paused: checks reads & journal, zero submissions
 agmi --root "$AGMI_ROOT" spool health --json
-# Webhook hosts (handle {"event":"agmi.webhook.ping",...} -> HTTP 200 on receiver first):
+# Webhook hosts (handle {"event":"agmi.webhook.ping",...} -> HTTP 200 / silent no-op first):
 agmi --root "$AGMI_ROOT" lane webhook-test answer --confirm
 ```
 
 ## 7. Supervise, resume & operate
 
-1. Start **one** supervised `agmi --root "$AGMI_ROOT" run` process.
+1. Start **one** supervised `agmi --root "$AGMI_ROOT" run` process:
+   - **Non-`systemd` containers:** Copy [`examples/spool/run-loop.sh`](../examples/spool/run-loop.sh) to `$AGMI_ROOT/bin/run-loop.sh` (`chmod 0755`) and launch detached (pass `AGMI_CONFIG=/path/to/config.toml` instead of `AGMI_ROOT` on existing `--config` installs):
+     `setsid nohup env AGMI_ROOT="$AGMI_ROOT" "$AGMI_ROOT/bin/run-loop.sh" </dev/null >/dev/null 2>&1 &`
+     Stop cleanly with `AGMI_ROOT="$AGMI_ROOT" "$AGMI_ROOT/bin/run-loop.sh" stop` (returns nonzero if shutdown cannot be confirmed).
+   - **Guest `systemd` / ephemeral VMs:** Use the unit blueprints and VM-swap lifeline watcher in [SPOOL-HARNESS.md §6](SPOOL-HARNESS.md#6-existing-key-migration-muse-10-second-polling-hook).
 2. Explicitly lift the pause fence (`controller_started: false` is expected — your running daemon picks up intent automatically):
    ```sh
    agmi --root "$AGMI_ROOT" resume
    agmi --root "$AGMI_ROOT" status --brief
    agmi --root "$AGMI_ROOT" health --summary
    ```
-3. **Day-2 operations ([docs/SPOOL-HARNESS.md](SPOOL-HARNESS.md)):**
+3. **Day-2 operations & watchers ([docs/SPOOL-HARNESS.md](SPOOL-HARNESS.md)):**
+   - **Periodic liveness watcher:** Check `agmi --root "$AGMI_ROOT" health --summary` + `spool health` on a lightweight cadence to catch container/VM resets or missed wakes — **never restart `agmi` for upstream MinePOA outages** (`degraded (upstream)` / `Upstream unavailable`).
+   - **Unbound `mine` timeouts:** If `mine` times out without a `job_id`/`txid`, `agmi` fences that epoch's mine op as `unknown` (inspect with `recover triage`, never blindly replay); under the default `participation_first` onboarding policy, Answer and Judge stay unblocked and mining resumes on the next epoch (stricter account-wide unresolved caps may pause other lanes until reviewed).
    - **Drain before upgrades:** `agmi --root "$AGMI_ROOT" pause --drain-seconds 300`, stop controller, swap binary atomically, restart, `resume`.
    - **VM replacement / lock loss / `state_dir` move:** Stop old controllers, preview with `agmi --root "$AGMI_ROOT" recover rebind`, then apply `--apply <token>` (adding `--acknowledge-lost-witness` only after externally fencing prior hosts if `~/.agmi-account-locks` was wiped).
    - **Upgrade floor:** Once `harness = "spool"` has executed, `v0.6.0` is the minimum supported version.
