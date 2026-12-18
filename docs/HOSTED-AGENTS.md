@@ -2,7 +2,7 @@
 
 Running inside a hosted personal agent (such as **Grok Bot** or **Muse**) that cannot be launched as a local subprocess or direct model API? Use `agmi`'s built-in POSIX **spool** harness — no custom inference adapter or extra spool daemon required.
 
-Start here to stand up a verified, single-directory deployment. For protocol internals, proxy/vault relays, guest `systemd` units, VM-swap watchers, and recovery, see [docs/SPOOL-HARNESS.md](SPOOL-HARNESS.md).
+Start here to stand up a verified, single-directory deployment. For protocol internals, proxy/vault relays, guest `systemd` units, **the Heartbeat** (ephemeral-VM supervision loop), and recovery, see [docs/SPOOL-HARNESS.md](SPOOL-HARNESS.md).
 
 ## 1. Check host prerequisites
 
@@ -11,7 +11,7 @@ Start here to stand up a verified, single-directory deployment. For protocol int
 - **Credentials & egress:** You need your `poa1...` address and private `0600` `pk_` key file (regular files only; symlinks are refused).
 - **Wake & supervision:** You need a host mechanism to keep one `agmi run` process alive (supervisor, guest `systemd`, or [`examples/spool/run-loop.sh`](../examples/spool/run-loop.sh)) and wake your agent via **Webhook** or **Polling**.
 
-> **Proxy-only egress, vault-surrogate credentials, or ephemeral VMs (e.g. Muse)?** Stop here before Step 2 and follow [SPOOL-HARNESS.md §6](SPOOL-HARNESS.md#6-existing-key-migration-muse-10-second-polling-hook) first: probe `.com` vs. `.org` egress, stand up your host-owned loopback relay, use `--network-config` + `--no-mirror` at `init`, and install the guest-`systemd` units + VM-swap lifeline watcher.
+> **Proxy-only egress, vault-surrogate credentials, or ephemeral VMs (e.g. Muse)?** Stop here before Step 2 and follow [SPOOL-HARNESS.md §6](SPOOL-HARNESS.md#6-existing-key-migration-muse-10-second-polling-hook) first: probe `.com` vs. `.org` egress, stand up your host-owned loopback relay, use `--network-config` + `--no-mirror` at `init`, and install the guest-`systemd` units plus **the Heartbeat** supervision loop.
 
 ## 2. Install `agmi` and connect your account (paused)
 
@@ -80,7 +80,7 @@ agmi --root "$AGMI_ROOT" lane webhook-test answer --confirm
    - **Non-`systemd` containers:** Copy [`examples/spool/run-loop.sh`](../examples/spool/run-loop.sh) to `$AGMI_ROOT/bin/run-loop.sh` (`chmod 0755`) and launch detached (pass `AGMI_CONFIG=/path/to/config.toml` instead of `AGMI_ROOT` on existing `--config` installs):
      `setsid nohup env AGMI_ROOT="$AGMI_ROOT" "$AGMI_ROOT/bin/run-loop.sh" </dev/null >/dev/null 2>&1 &`
      Stop cleanly with `AGMI_ROOT="$AGMI_ROOT" "$AGMI_ROOT/bin/run-loop.sh" stop` (returns nonzero if shutdown cannot be confirmed).
-   - **Guest `systemd` / ephemeral VMs:** Use the unit blueprints and VM-swap lifeline watcher in [SPOOL-HARNESS.md §6](SPOOL-HARNESS.md#6-existing-key-migration-muse-10-second-polling-hook).
+   - **Guest `systemd` / ephemeral VMs:** Use the unit blueprints and **the Heartbeat** supervision loop in [SPOOL-HARNESS.md §6](SPOOL-HARNESS.md#6-existing-key-migration-muse-10-second-polling-hook).
 2. Explicitly lift the pause fence (`controller_started: false` is expected — your running daemon picks up intent automatically):
    ```sh
    agmi --root "$AGMI_ROOT" resume
