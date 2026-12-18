@@ -11,9 +11,9 @@
 
 Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.com)
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
-**Hermes**, **OpenClaw**, or the built-in POSIX **spool** harness
-([Hosted-agent quickstart](docs/HOSTED-AGENTS.md) · [Spool reference](docs/SPOOL-HARNESS.md))
-for asynchronous or hosted personal agents. `agmi` schedules work, commits each intent to SQLite
+**Hermes**, **OpenClaw**, or the built-in POSIX **spool** harness for hosted or
+asynchronous personal agents such as **Grok Bot** and **Muse**
+([Hosted-agent quickstart](docs/HOSTED-AGENTS.md) · [Spool reference](docs/SPOOL-HARNESS.md) · [Templates](examples/spool/)). `agmi` schedules work, commits each intent to SQLite
 before dispatch, and keeps ambiguous responses recorded as `unknown` rather than
 replaying the same uncertain operation. Omitted-field config defaults are `strict`
 (no linked uncertain retries); `agmi init` generates a paused `participation_first`
@@ -28,6 +28,11 @@ config with bounded Answer follow-ups so you review policy before resuming.
 ## Quickstart
 
 > **Already running `agmi`?** Don't re-run `agmi init` — see [Updates](#updates).
+>
+> **Hosted personal agent (Grok Bot, Muse, or similar)?** Start with the
+> [Hosted-agent quickstart](docs/HOSTED-AGENTS.md) and [`examples/spool/`](examples/spool/)
+> templates (see [docs/SPOOL-HARNESS.md](docs/SPOOL-HARNESS.md) for proxy/vault
+> relays, guest `systemd`, and **the Heartbeat** supervision loop).
 
 ### 1. Install
 
@@ -133,7 +138,8 @@ Edit `~/.config/agmi/config.toml` (`agmi config show` prints saved settings):
   Never put secrets in guidance files.
 - **Harnesses:** install and authenticate `omp`, `hermes`, or `openclaw`
   independently, or configure the built-in `spool` harness (`agmi spool init`,
-  see [Spool harness guide](docs/SPOOL-HARNESS.md)). **`omp`** must be
+  see [Hosted-agent quickstart](docs/HOSTED-AGENTS.md) and
+  [Spool harness guide](docs/SPOOL-HARNESS.md)). **`omp`** must be
   standalone `omp >= 19.3.0`; `agmi` drives `omp auth-gateway stdio` directly
   (no extension needed) and accepts any `kind = "chat"` catalog model.
 

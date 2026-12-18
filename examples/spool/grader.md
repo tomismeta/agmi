@@ -2,6 +2,7 @@
 
 Run in a **fresh, isolated session** with zero main-chat history. Input: one `<id>` (UUID). Handle only that `<id>`; never claim a second request.
 
+0. **Webhook ping (`agmi.webhook.ping`):** If woken with a payload containing `"event": "agmi.webhook.ping"`, exit silently without claiming, messaging the operator, or touching the spool.
 1. **Claim:** Ensure `mkdir -m 0700 -p "$AGMI_ROOT/worker"`, set a unique **per-invocation** path `CLAIM="$AGMI_ROOT/worker/claim-<id>-<run-nonce>.tok"` (never reuse the same filename across duplicate wakes for `<id>`), and run:
    `agmi --root "$AGMI_ROOT" spool claim <id> --claim-file "$CLAIM" --json`
    - Handle expected nonzero exits explicitly: `10` (`lost`), `11` (`too_late`), `12` (`void`), or `13` (`gone`) -> remove `"$CLAIM"` if present, stop silently, and report only `<id>: skipped (exit N)`.
@@ -13,5 +14,5 @@ Run in a **fresh, isolated session** with zero main-chat history. Input: one `<i
 5. **Submit & clean up (protect `"$CLAIM"`):**
    - **Never** unconditionally delete `"$CLAIM"` or `"$RESP"` in an `EXIT` trap; remove them **only** after `spool respond` exits `0` or `spool fail` exits `0`.
    - Inference succeeded: `agmi --root "$AGMI_ROOT" spool respond <id> --claim-file "$CLAIM" --response-file "$RESP" --json` (never conceal tool use; `--tools-used` persists an inadmissible result that `agmi` rejects as `native_provenance_mismatch`). Exit `0` is success (including identical replay). If `respond` fails uncertainly, do **not** publish `fail` — keep `"$CLAIM"` and `"$RESP"` for identical replay and report the error.
-   - Inference failed before responding: `agmi --root "$AGMI_ROOT" spool fail <id> --claim-file "$CLAIM" --reason model_failed`.
+   - Inference failed before responding: `agmi --root "$AGMI_ROOT" spool fail <id> --claim-file "$CLAIM" --reason model_failed --json`.
    - Never read `config.toml`, credentials, SQLite, or other files. Report back only `<id>`, score, and respond exit code — never include candidate text.
