@@ -336,7 +336,7 @@ agmi spool health --spool-dir /home/hatch/.local/share/agmi/spool --json
    WantedBy=default.target
    ```
    - **The Heartbeat (host-side supervision loop — must live outside `/etc` and `/root`):** Distinct from `agmi`'s internal controller heartbeat shown in `agmi status --brief`, **the Heartbeat** is the external host-side supervision loop that keeps unattended operation running across routine VM replacements while failing closed at operator boundaries:
-     - **Cadence & alert discipline:** Run a fast watchdog pulse (e.g. every 60s via runtime hook or cron) to detect missing `/etc/systemd/system/` units or wiped `/root/.agmi-account-locks`, plus a lightweight periodic watch (e.g. every 15 minutes) checking `status --brief`, `health --summary`, and `spool health` internally — reporting to the operator on a quiet cadence (e.g. hourly) and alerting immediately **only** if an epoch answer is at risk of being missed or a hard stop boundary triggers (avoiding recovered-blip alert fatigue).
+     - **Cadence:** Run a periodic Heartbeat pulse (e.g. every 60s via a host runtime hook or cron) to detect missing `/etc/systemd/system/` units or wiped `/root/.agmi-account-locks`, alerting the operator only when a hard stop boundary triggers or an epoch answer is at risk (avoiding noise on transient recovered blips).
      - **Ordered VM-replacement recovery sequence:**
        1. **Verify the `agmi` binary SHA-256 against the operator's pin before starting anything:** if the hash mismatches, **stop and report** (never self-restore or overwrite blindly).
        2. **Restore missing units, refresh `relay.env` if needed, and start `agmi-relay` only (keep `agmi.service` stopped during continuity checks):**
