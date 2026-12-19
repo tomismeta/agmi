@@ -378,30 +378,10 @@ impl Store {
         lane: LaneId,
         backoff: &ReadBackoff,
     ) -> Result<i64> {
-        let success: Option<i64> = if backoff.failures > 0 {
-            None
+        let (success, persisted_next_at) = if backoff.failures > 0 {
+            (None, 0)
         } else {
-            self.db
-                .query_row(
-                    "SELECT last_success_at FROM read_state
-                WHERE owner=?1 AND purpose='discovery' AND resource=?2 AND retired=0",
-                    params![
-                        lane.as_str(),
-                        if lane == LaneId::Judge {
-                            "assignments"
-                        } else {
-                            "challenge"
-                        }
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten()
-        };
-        let persisted_next_at = if backoff.failures > 0 {
-            0
-        } else {
-            self.next_at(lane)?
+            (self.discovery_last_success_at(lane)?, self.next_at(lane)?)
         };
         let endpoint = if lane == LaneId::Judge {
             Endpoint::Assignments
@@ -814,10 +794,10 @@ impl Store {
         Ok(exists)
     }
 
-    /// Canonical latest-Mine completion check matching `projection.rs:1236-1255`:
-    /// only the latest operation for `epoch` establishes completion (never `mine_epoch_attempted`).
-    pub(crate) fn latest_mine_completed_for_epoch(&self, epoch: u64) -> Result<bool> {
-        let completed_id: Option<i64> = self
+    /// Return the latest Mine operation ID for `epoch` iff its state is completed/confirmed/final.
+    /// Newer failed or uncertain attempts mask earlier completed operations.
+    pub(crate) fn latest_completed_mine_id_for_epoch(&self, epoch: u64) -> Result<Option<i64>> {
+        Ok(self
             .db
             .query_row(
                 "SELECT CASE WHEN state IN ('completed','confirmed','final') THEN id END FROM operations
@@ -826,8 +806,7 @@ impl Store {
                 |row| row.get::<_, Option<i64>>(0),
             )
             .optional()?
-            .flatten();
-        Ok(completed_id.is_some())
+            .flatten())
     }
 
     /// Verify that `runtime_state.lane_participation` for `lane` matches the exact current

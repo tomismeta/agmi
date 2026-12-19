@@ -1249,11 +1249,7 @@ impl Store {
                 || completion_valid_until.is_some_and(|deadline| deadline > at))
             && let Some(epoch) = epoch
         {
-            self.db.query_row(
-                    "SELECT CASE WHEN state IN ('completed','confirmed','final') THEN id END FROM operations
-                     WHERE kind='mine' AND work_key>=?1 AND work_key<?2 ORDER BY id DESC LIMIT 1",
-                    params![format!("{epoch}:"), format!("{epoch};")], |row| row.get::<_, Option<i64>>(0))
-                    .optional()?.flatten()
+            self.latest_completed_mine_id_for_epoch(epoch)?
         } else {
             None
         };

@@ -81,7 +81,7 @@ impl MineLane {
                     return Ok(Some((claim.flight_id, claim.shared_phase_locked, ext)));
                 }
                 services.withdraw_ordinary_idle_extension()?;
-                // W3-03: Report settled ineligible subscriber with 0 grant so phase-locked
+                // Report settled ineligible subscriber with 0 grant so phase-locked
                 // shared arbitration never lets a sibling extend independently.
                 return Ok(Some((claim.flight_id, claim.shared_phase_locked, 0)));
             }

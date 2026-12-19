@@ -240,9 +240,8 @@ impl HostContext {
                             || mine_schedule_changed
                             || old_config.mode(kind) != self.config.mode(kind)
                         {
-                            // FIX 2 (AstraRev5FinalConfirm) + W3-04: withdraw any known idle
-                            // extension back to the recorded unextended base BEFORE clearing the
-                            // anchor (including Mine `each_epoch` / `interval_seconds` changes).
+                            // Withdraw any active idle extension back to the recorded unextended
+                            // base before clearing the anchor (including Mine interval/each_epoch changes).
                             self.withdraw_ordinary_idle_extension(kind)?;
                             self.ordinary_base_deadline
                                 [crate::runtime::registry::lane_index(kind)] = None;
@@ -449,10 +448,7 @@ impl HostContext {
             return Ok(());
         };
         if extension_seconds == 0 {
-            if self.store.next_at(kind)? > base_deadline {
-                self.store.defer_until(kind, base_deadline)?;
-            }
-            return Ok(());
+            return self.withdraw_ordinary_idle_extension(kind);
         }
         let extended =
             base_deadline.saturating_add(crate::decision::pacing::sat_i64(extension_seconds));
@@ -497,9 +493,8 @@ impl HostContext {
                 return Ok(0);
             }
             let remaining = (next_participation - anchor) as u64;
-            // W3-01: Bound the granted extension directly against the actual persisted
-            // `ordinary_base_deadline` (already carrying +1s rounding) so a slow-response
-            // overrun re-anchor can never push `base_deadline + ext` past `participation_next_at`.
+            // Bound the granted extension against the actual persisted `ordinary_base_deadline`
+            // (which already carries +1s rounding) so an overrun re-anchor never exceeds `participation_next_at`.
             let from_base = match self.ordinary_base_deadline
                 [crate::runtime::registry::lane_index(LaneId::Mine)]
             {
@@ -515,7 +510,8 @@ impl HostContext {
                 .lane_participation_stamp_current(LaneId::Mine, &observation.stamp)?
             && self
                 .store
-                .latest_mine_completed_for_epoch(challenge.epoch)?;
+                .latest_completed_mine_id_for_epoch(challenge.epoch)?
+                .is_some();
         let base_delay = self.ordinary_discovery_delay(LaneId::Mine, phase);
         let ext = self.compute_ordinary_idle_extension(
             LaneId::Mine,
@@ -828,29 +824,21 @@ impl HostAccess {
         self.prepass_challenge_completions()?;
         self.ctx.collect_identity()?;
         self.ctx.collect_effect()?;
-        let mut pending_answer_ext: Option<(u64, u64, bool)> = None;
-        let mut pending_mine_ext: Option<(u64, u64, bool)> = None;
-        if let Some((flight_id, phase_locked, ext)) = self
+        let pending_answer = self
             .lanes
             .answer
-            .collect_with_idle_hint(&mut AnswerServices::new(&mut self.ctx))?
-        {
-            pending_answer_ext = Some((flight_id, ext, phase_locked));
-        }
+            .collect_with_idle_hint(&mut AnswerServices::new(&mut self.ctx))?;
         self.lanes
             .judge
             .collect(&mut GradeServices::new(&mut self.ctx))?;
-        if let Some((flight_id, phase_locked, ext)) = self
+        let pending_mine = self
             .lanes
             .mine
-            .collect_with_idle_hint(&mut MineServices::new(&mut self.ctx))?
-        {
-            pending_mine_ext = Some((flight_id, ext, phase_locked));
-        }
-        // Apply completion-time W3 idle extensions, honoring the earlier-safe-deadline
+            .collect_with_idle_hint(&mut MineServices::new(&mut self.ctx))?;
+        // Apply completion-time idle extensions, honoring the earlier-safe-deadline
         // rule for phase-locked shared Answer+Mine flights (never delaying a non-idle sibling).
-        match (pending_answer_ext, pending_mine_ext) {
-            (Some((a_fid, a_ext, true)), Some((m_fid, m_ext, true)))
+        match (pending_answer, pending_mine) {
+            (Some((a_fid, true, a_ext)), Some((m_fid, true, m_ext)))
                 if a_fid == m_fid && self.ctx.answer_mine_phase_locked() =>
             {
                 let shared_ext = a_ext.min(m_ext);
@@ -860,11 +848,11 @@ impl HostAccess {
                     .apply_ordinary_idle_extension(LaneId::Mine, shared_ext)?;
             }
             (answer, mine) => {
-                if let Some((_, a_ext, _)) = answer {
+                if let Some((_, _, a_ext)) = answer {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Answer, a_ext)?;
                 }
-                if let Some((_, m_ext, _)) = mine {
+                if let Some((_, _, m_ext)) = mine {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Mine, m_ext)?;
                 }
