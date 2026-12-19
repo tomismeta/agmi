@@ -2,6 +2,7 @@ use super::*;
 
 pub(in crate::runtime) struct IdentityRead {
     pub(in crate::runtime) flight: ReadFlight,
+    pub(in crate::runtime) superseded: bool,
 }
 pub(in crate::runtime) struct IdentityPermit {
     authority_epoch: u64,
@@ -33,7 +34,9 @@ impl Drop for EffectInFlight {
 
 impl HostContext {
     pub(in crate::runtime) fn refresh_idle_identity(&mut self) -> Result<()> {
-        if !self.identity_nonblocking || !self.store.identity_refresh_needed()? {
+        if !self.identity_nonblocking
+            || (!self.challenge_auth_denied && !self.store.identity_refresh_needed()?)
+        {
             return Ok(());
         }
         for kind in LaneId::ALL {
@@ -80,7 +83,10 @@ impl HostContext {
         {
             self.identity = self
                 .launch_read(kind, ReadKey::Identity, Endpoint::Identity, None, None)?
-                .map(|flight| IdentityRead { flight });
+                .map(|flight| IdentityRead {
+                    flight,
+                    superseded: false,
+                });
         }
         Ok(())
     }
@@ -97,7 +103,7 @@ impl HostContext {
         };
         let read = self.identity.take().expect("ready identity handle");
         let response = self.finish_read(&read.flight, result)?;
-        if !self.observation_current(&read.flight)? || self.reload_blocked {
+        if read.superseded || !self.observation_current(&read.flight)? || self.reload_blocked {
             return Ok(());
         }
         if let Some(response) = response {
@@ -365,8 +371,9 @@ impl HostContext {
         let response = match result {
             Ok(hosted) => {
                 if let Err(error) = self.store.ingest_restrictions(&hosted.restrictions()) {
-                    // Never commit Outcome::Retry without its server Retry-After floor:
-                    // fall through to conservative unknown bookkeeping, then return the error.
+                    // Never commit Outcome::Retry without its server Retry-After floor,
+                    // and keep RetryAdmissionFence fail-closed until restart/recovery.
+                    effect.header_restrictions.poison_fence_on_ingest_failure();
                     deferred_error = Some(error);
                     None
                 } else {
@@ -386,12 +393,16 @@ impl HostContext {
             }
             Err(_) => {
                 let restrictions = effect.header_restrictions.take_evidence();
-                if !restrictions.is_empty()
-                    && let Err(error) = self.store.ingest_restrictions(&restrictions)
-                {
-                    deferred_error = Some(error);
+                if !restrictions.is_empty() {
+                    if let Err(error) = self.store.ingest_restrictions(&restrictions) {
+                        effect.header_restrictions.poison_fence_on_ingest_failure();
+                        deferred_error = Some(error);
+                    } else {
+                        effect.header_restrictions.acknowledge_fence();
+                    }
+                } else {
+                    effect.header_restrictions.acknowledge_fence();
                 }
-                effect.header_restrictions.acknowledge_fence();
                 None
             }
         };

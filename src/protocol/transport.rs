@@ -147,15 +147,10 @@ struct HeaderRestrictionsInner {
     pending_fence: Mutex<Option<Arc<RetryAdmissionFence>>>,
 }
 
-impl Drop for HeaderRestrictionsInner {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.pending_fence.lock()
-            && let Some(fence) = guard.take()
-        {
-            fence.acknowledge_restriction_drained();
-        }
-    }
-}
+// Intentionally no Drop acknowledgment: once a restriction is recorded on the
+// RetryAdmissionFence, only explicit post-persistence `acknowledge_fence()` may
+// release the pending counter. Dropping an un-ingested slot keeps secondary
+// failover fenced fail-closed.
 
 #[derive(Clone, Default)]
 pub(crate) struct HeaderRestrictionsSlot {
@@ -209,6 +204,16 @@ impl HeaderRestrictionsSlot {
             && let Some(fence) = pending.take()
         {
             fence.acknowledge_restriction_drained();
+        }
+    }
+
+    /// Retain/revoke fence ownership fail-closed when durable persistence of recorded
+    /// restriction evidence fails; never decrements `pending_restrictions`.
+    pub(crate) fn poison_fence_on_ingest_failure(&self) {
+        if let Ok(guard) = self.inner.pending_fence.lock()
+            && let Some(fence) = guard.as_ref()
+        {
+            fence.revoke_authority();
         }
     }
 

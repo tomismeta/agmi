@@ -21,7 +21,8 @@ mod mine;
 mod registry;
 mod services;
 use host::{
-    AnswerLoopSlot, AnswerModelSlot, GradeModelSlot, PendingLoopKey, ReadFlight, ReadyEffect,
+    AnswerLoopSlot, AnswerModelSlot, ChallengeClaim, GradeModelSlot, HostContext, PendingLoopKey,
+    PhysicalChallengeOutcome, ReadFlight, ReadyEffect,
 };
 pub use host::{
     apply_recovery_ack_batch, build_info, events, operations_list, operations_list_filtered,

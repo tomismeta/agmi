@@ -2158,4 +2158,68 @@ mod authority_tests {
             assert_eq!(reserialized, legacy);
         }
     }
+
+    #[test]
+    fn header_restrictions_slot_stays_fenced_fail_closed_on_drop_and_poison_until_ack() {
+        use crate::net::origins::RetryAdmissionFence;
+        use std::sync::Arc;
+
+        let evidence = super::observed(
+            Endpoint::Challenge,
+            serde_json::json!({"error":"limited"}),
+            429,
+            Some(45),
+        )
+        .restrictions();
+        assert!(!evidence.is_empty());
+
+        // Dropping an un-acknowledged slot must not fail open: the pending
+        // restriction keeps both stale and newly captured tokens fenced.
+        let fence = Arc::new(RetryAdmissionFence::new());
+        let prior = fence.capture_token();
+        assert!(fence.secondary_attempt_allowed(prior));
+        let slot = HeaderRestrictionsSlot::new();
+        slot.record_with_fence(evidence.clone(), &fence, false);
+        let fresh = fence.capture_token();
+        assert!(!fence.secondary_attempt_allowed(fresh));
+        assert!(!fence.secondary_attempt_allowed(prior));
+        drop(slot);
+        let after_drop = fence.capture_token();
+        assert!(
+            !fence.secondary_attempt_allowed(prior),
+            "stale token must remain vetoed after slot drop"
+        );
+        assert!(
+            !fence.secondary_attempt_allowed(after_drop),
+            "dropping an unacknowledged slot must keep the fence fail-closed"
+        );
+
+        // Poisoning ingest failure revokes authority and leaves both an existing
+        // token and any later capture blocked.
+        let poisoned = Arc::new(RetryAdmissionFence::new());
+        let poisoned_slot = HeaderRestrictionsSlot::new();
+        let before_poison = poisoned.capture_token();
+        assert!(poisoned.secondary_attempt_allowed(before_poison));
+        poisoned_slot.record_with_fence(evidence.clone(), &poisoned, false);
+        poisoned_slot.poison_fence_on_ingest_failure();
+        assert!(!poisoned.secondary_attempt_allowed(before_poison));
+        let after_poison = poisoned.capture_token();
+        assert!(!poisoned.secondary_attempt_allowed(after_poison));
+        drop(poisoned_slot);
+        assert!(!poisoned.secondary_attempt_allowed(poisoned.capture_token()));
+
+        // A clean fence with durable ingestion then explicit acknowledgment restores
+        // secondary admission for a newly captured token, never for a stale token.
+        let clean = Arc::new(RetryAdmissionFence::new());
+        let stale = clean.capture_token();
+        assert!(clean.secondary_attempt_allowed(stale));
+        let clean_slot = HeaderRestrictionsSlot::new();
+        clean_slot.record_with_fence(evidence, &clean, false);
+        assert!(!clean.secondary_attempt_allowed(stale));
+        assert!(!clean_slot.take_evidence().is_empty());
+        clean_slot.acknowledge_fence();
+        assert!(!clean.secondary_attempt_allowed(stale));
+        let restored = clean.capture_token();
+        assert!(clean.secondary_attempt_allowed(restored));
+    }
 }

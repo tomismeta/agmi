@@ -411,3 +411,472 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
         before_reload + 61
     );
 }
+
+async fn wait_challenge_flight_tasks(runtime: &HostAccess) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !runtime.ctx.physical_challenges.is_empty()
+                && runtime
+                    .ctx
+                    .physical_challenges
+                    .iter()
+                    .all(|flight| flight.task.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("physical challenge flights did not finish");
+}
+
+#[tokio::test]
+async fn ordinary_challenge_coalesces_answer_and_mine_into_one_get_and_respects_hot_reload_toggle()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+
+    // fixture_with zeroes jitter; restore the matched 120/120/30 + 30s HTTP deadline contract.
+    let mut tuned = runtime.ctx.config.clone();
+    tuned.capabilities.answer.timeouts.read_http_seconds = 30;
+    tuned.capabilities.mine.timeouts.read_http_seconds = 30;
+    tuned.capabilities.answer.schedule.poll_seconds = 120;
+    tuned
+        .capabilities
+        .answer
+        .schedule
+        .observation_max_age_seconds = 120;
+    tuned.capabilities.answer.schedule.jitter_seconds = 30;
+    tuned.capabilities.mine.schedule.poll_seconds = 120;
+    tuned.capabilities.mine.schedule.observation_max_age_seconds = 120;
+    tuned.capabilities.mine.schedule.jitter_seconds = 30;
+    tuned.runtime.coalesce_discovery = None;
+    std::fs::write(&runtime.ctx.config_path, toml::to_string(&tuned).unwrap()).unwrap();
+    runtime.reload().unwrap();
+    runtime
+        .ctx
+        .store
+        .runtime_state(&runtime.ctx.config, false)
+        .unwrap();
+    assert_eq!(runtime.ctx.config.runtime.coalesce_discovery, None);
+    assert!(runtime.ctx.config.runtime.effective_coalesce_discovery());
+    assert!(runtime.ctx.answer_mine_phase_locked());
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server_hits = Arc::clone(&hits);
+    let server_recorded = Arc::clone(&recorded);
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, request) = accept(&listener).await;
+            server_recorded.lock().unwrap().push(request);
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            reply(stream, 200, None, challenge_response(8, false).body).await;
+        }
+    });
+
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    runtime.plan().unwrap();
+    assert!(runtime.lanes.answer.has_read());
+    assert!(runtime.lanes.mine.has_read());
+    wait_challenge_flight_tasks(&runtime).await;
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    runtime.collect().await.unwrap();
+    assert!(!runtime.lanes.answer.has_read());
+    assert!(!runtime.lanes.mine.has_read());
+    for lane in [LaneId::Answer, LaneId::Mine] {
+        let observation = runtime
+            .ctx
+            .store
+            .lane_observation(lane)
+            .unwrap()
+            .expect("coalesced observation");
+        assert_eq!(observation["epoch"], 8);
+        assert_eq!(observation["answered"], false);
+    }
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    for owner in ["answer", "mine"] {
+        let (in_flight, failures, category, last_success, local_next): (
+            bool,
+            i64,
+            Option<String>,
+            Option<i64>,
+            i64,
+        ) = db
+            .query_row(
+                "SELECT in_flight,failures,failure_category,last_success_at,local_next_at
+                 FROM read_state WHERE owner=?1 AND purpose='discovery'
+                   AND resource='challenge' AND retired=0",
+                [owner],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert!(!in_flight, "{owner}");
+        assert_eq!(failures, 0, "{owner}");
+        assert!(category.is_none(), "{owner}");
+        assert!(last_success.is_some(), "{owner}");
+        assert_eq!(local_next, 0, "{owner}");
+    }
+    let answer_next = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+    let mine_next = runtime.ctx.store.next_at(LaneId::Mine).unwrap();
+    assert_eq!(answer_next, mine_next);
+    assert!(answer_next > now());
+
+    // Asymmetric read_http_seconds must NOT coalesce into one physical GET.
+    let mut asymmetric = runtime.ctx.config.clone();
+    asymmetric.capabilities.answer.timeouts.read_http_seconds = 30;
+    asymmetric.capabilities.mine.timeouts.read_http_seconds = 120;
+    asymmetric
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Bounded(3);
+    asymmetric
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Bounded(3);
+    std::fs::write(
+        &runtime.ctx.config_path,
+        toml::to_string(&asymmetric).unwrap(),
+    )
+    .unwrap();
+    runtime.reload().unwrap();
+    runtime
+        .ctx
+        .store
+        .runtime_state(&runtime.ctx.config, false)
+        .unwrap();
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    let before = hits.load(Ordering::SeqCst);
+    runtime.plan().unwrap();
+    wait_challenge_flight_tasks(&runtime).await;
+    assert_eq!(runtime.ctx.physical_challenges.len(), 2);
+    assert_eq!(hits.load(Ordering::SeqCst) - before, 2);
+    runtime.collect().await.unwrap();
+
+    // Hot-reload disabling coalescing fires two immediate separate GETs without restart.
+    let mut disabled = runtime.ctx.config.clone();
+    disabled.capabilities.mine.timeouts.read_http_seconds = 30;
+    disabled
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Bounded(2);
+    disabled
+        .capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Bounded(2);
+    disabled.runtime.coalesce_discovery = Some(false);
+    std::fs::write(
+        &runtime.ctx.config_path,
+        toml::to_string(&disabled).unwrap(),
+    )
+    .unwrap();
+    runtime.reload().unwrap();
+    runtime
+        .ctx
+        .store
+        .runtime_state(&runtime.ctx.config, false)
+        .unwrap();
+    assert_eq!(runtime.ctx.config.runtime.coalesce_discovery, Some(false));
+    assert!(!runtime.ctx.config.runtime.effective_coalesce_discovery());
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    let before = hits.load(Ordering::SeqCst);
+    runtime.plan().unwrap();
+    wait_challenge_flight_tasks(&runtime).await;
+    assert_eq!(runtime.ctx.physical_challenges.len(), 2);
+    assert_eq!(hits.load(Ordering::SeqCst) - before, 2);
+    runtime.collect().await.unwrap();
+
+    let lines = recorded.lock().unwrap().clone();
+    assert_eq!(lines.len(), 5);
+    for line in lines {
+        assert!(line.starts_with("GET "), "{line}");
+        assert!(line.contains("/api/hosted/challenge"), "{line}");
+    }
+    server.abort();
+    let _ = server.await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn coalesced_challenge_non_last_cancel_preserves_sibling_and_last_cancel_drains_restrictions()
+{
+    use crate::runtime::{AnswerServices, MineServices};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.answer.timeouts.read_http_seconds = 30;
+    config.capabilities.mine.timeouts.read_http_seconds = 30;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    assert!(runtime.ctx.answer_mine_phase_locked());
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    runtime.plan().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert_eq!(runtime.ctx.physical_challenges[0].subscribers.len(), 2);
+    assert!(runtime.lanes.answer.has_read());
+    assert!(runtime.lanes.mine.has_read());
+
+    let (mut stream, request) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("challenge request");
+    assert!(request.starts_with("GET "), "{request}");
+    assert!(request.contains("/api/hosted/challenge"), "{request}");
+    let before = now();
+    stream
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.ctx.physical_challenges[0]
+            .header_restrictions
+            .wait_recorded(),
+    )
+    .await
+    .expect("header restriction was not recorded");
+
+    // Cancel Answer while Mine remains subscribed: only Answer's logical reservation closes.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    {
+        let mut answer_services = AnswerServices::new(&mut runtime.ctx);
+        runtime
+            .lanes
+            .answer
+            .cancel(&mut answer_services, deadline)
+            .await
+            .unwrap();
+    }
+    assert!(!runtime.lanes.answer.has_read());
+    assert!(runtime.lanes.mine.has_read());
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let answer_in_flight: bool = db
+        .query_row(
+            "SELECT in_flight FROM read_state WHERE owner='answer' AND purpose='discovery'
+               AND resource='challenge' AND retired=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!answer_in_flight);
+    assert!(runtime.ctx.any_host_handles());
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert_eq!(
+        runtime.ctx.physical_challenges[0].subscribers,
+        vec![LaneId::Mine]
+    );
+    assert!(!runtime.ctx.physical_challenges[0].restrictions_settled);
+
+    // Cancelling the last subscriber aborts the flight and persists Retry-After durably.
+    let mine_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    {
+        let mut mine_services = MineServices::new(&mut runtime.ctx);
+        runtime
+            .lanes
+            .mine
+            .cancel(&mut mine_services, mine_deadline)
+            .await
+            .unwrap();
+    }
+    drop(stream);
+    assert!(!runtime.ctx.any_host_handles());
+    assert!(!runtime.any_handles());
+    assert!(runtime.ctx.physical_challenges.is_empty());
+    let mine_in_flight: bool = db
+        .query_row(
+            "SELECT in_flight FROM read_state WHERE owner='mine' AND purpose='discovery'
+               AND resource='challenge' AND retired=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!mine_in_flight);
+    let (minimum, not_before, basis): (Option<u64>, i64, String) = db
+        .query_row(
+            "SELECT server_minimum_seconds,not_before,basis FROM request_restrictions
+             WHERE scope='account_authenticated' AND basis='server_retry_after'
+             ORDER BY not_before DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(minimum, Some(45));
+    assert_eq!(basis, "server_retry_after");
+    assert!(not_before >= before + 45);
+    assert!(
+        runtime
+            .ctx
+            .store
+            .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
+            .unwrap()
+            >= before + 45
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn challenge_401_supersedes_racing_identity_and_credential_rotation_clears_denial() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let address = runtime.ctx.config.network.address.clone();
+    let chain = runtime.ctx.config.network.chain.clone();
+
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.start_identity(LaneId::Answer).unwrap();
+    let (identity_stream, identity_request) = accept(&listener).await;
+    assert!(identity_request.starts_with("GET "), "{identity_request}");
+    assert!(
+        identity_request.contains("/api/hosted/me"),
+        "{identity_request}"
+    );
+    runtime.plan().unwrap();
+    let (challenge_stream, challenge_request) = accept(&listener).await;
+    assert!(challenge_request.starts_with("GET "), "{challenge_request}");
+    assert!(
+        challenge_request.contains("/api/hosted/challenge"),
+        "{challenge_request}"
+    );
+
+    reply(
+        identity_stream,
+        200,
+        None,
+        json!({"address":address,"chain_id":chain}),
+    )
+    .await;
+    reply(challenge_stream, 401, None, json!({"error":"unauthorized"})).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let identity_done = runtime
+                .ctx
+                .identity
+                .as_ref()
+                .is_some_and(|read| read.flight.task.is_finished());
+            let challenge_done = !runtime.ctx.physical_challenges.is_empty()
+                && runtime
+                    .ctx
+                    .physical_challenges
+                    .iter()
+                    .all(|flight| flight.task.is_finished());
+            if identity_done && challenge_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("racing identity and challenge reads did not finish");
+
+    runtime.collect().await.unwrap();
+    assert!(
+        runtime.ctx.permit.is_none(),
+        "401 challenge must supersede racing identity 200"
+    );
+    assert!(runtime.ctx.challenge_auth_denied);
+    assert!(runtime.ctx.identity.is_none());
+    assert!(!runtime.permit_current().unwrap());
+    assert!(!runtime.lanes.answer.has_read());
+
+    let debug = format!("{:?}", runtime.ctx.challenge_coalesce_key(LaneId::Answer));
+    let credential_path = runtime
+        .ctx
+        .config
+        .network
+        .credential_file
+        .to_string_lossy()
+        .into_owned();
+    assert!(debug.contains("ChallengeCoalesceKey"), "{debug}");
+    assert!(!debug.contains(&address), "{debug}");
+    assert!(!debug.contains(&credential_path), "{debug}");
+    assert!(!debug.contains("credential_reference"), "{debug}");
+    assert!(!debug.contains("address"), "{debug}");
+
+    // Whitespace-only credential churn preserves parsed credential identity and denial.
+    let credential_file = runtime.ctx.config.network.credential_file.clone();
+    let original = std::fs::read_to_string(&credential_file).unwrap();
+    std::fs::write(&credential_file, format!("{original}\n")).unwrap();
+    let epoch = runtime.ctx.authority_epoch;
+    runtime.reload().unwrap();
+    assert_eq!(runtime.ctx.authority_epoch, epoch);
+    assert!(runtime.ctx.challenge_auth_denied);
+    assert!(runtime.ctx.permit.is_none());
+
+    // Replacing the actual key bytes clears denial while still requiring /identity verification.
+    std::fs::write(&credential_file, "pk_test_rotated_key").unwrap();
+    runtime.reload().unwrap();
+    assert_ne!(runtime.ctx.authority_epoch, epoch);
+    assert!(!runtime.ctx.challenge_auth_denied);
+    assert!(runtime.ctx.permit.is_none());
+
+    runtime.start_identity(LaneId::Answer).unwrap();
+    let (refresh_stream, refresh_request) = accept(&listener).await;
+    assert!(
+        refresh_request.contains("/api/hosted/me"),
+        "{refresh_request}"
+    );
+    reply(
+        refresh_stream,
+        200,
+        None,
+        json!({"address":address,"chain_id":chain}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime
+                .ctx
+                .identity
+                .as_ref()
+                .is_some_and(|read| read.flight.task.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("refresh identity read did not finish");
+    runtime.collect().await.unwrap();
+    assert!(runtime.permit_current().unwrap());
+    assert!(!runtime.ctx.challenge_auth_denied);
+    runtime.shutdown().await.unwrap();
+}

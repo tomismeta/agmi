@@ -77,6 +77,9 @@ impl HostAccess {
                 last_wait: std::array::from_fn(|_| None),
                 spool_busy_streak: [0; LaneId::COUNT],
                 ordinary_base_deadline: [None; LaneId::COUNT],
+                staged_ordinary_challenge: Vec::new(),
+                physical_challenges: Vec::new(),
+                next_physical_challenge_id: 1,
             },
             lanes: NativeLanes::default(),
         })
@@ -209,7 +212,16 @@ impl HostContext {
                     self.permit = None;
                 }
                 if let Some(protocol) = protocol {
+                    let prev_instance = self.protocol.credential_instance();
+                    let prev_ref = self.protocol.credential_reference().to_owned();
+                    let replaced_credential = protocol.credential_instance() != prev_instance
+                        || protocol.credential_reference() != prev_ref;
                     self.protocol = Arc::new(protocol);
+                    // Only clear challenge_auth_denied when the parsed credential/instance
+                    // was actually replaced (never on raw file whitespace/digest churn).
+                    if replaced_credential {
+                        self.challenge_auth_denied = false;
+                    }
                 }
                 if origin_changed {
                     self.origin_policy_revision = origin_policy.effective_revision;
@@ -360,14 +372,31 @@ impl HostContext {
         kind: LaneId,
         applied_at: i64,
     ) -> Result<()> {
+        let phase = format!("{}:poll", kind.as_str());
+        self.record_ordinary_discovery_applied_with_phase(kind, applied_at, &phase)
+    }
+
+    pub(in crate::runtime) fn record_ordinary_discovery_applied_with_phase(
+        &mut self,
+        kind: LaneId,
+        applied_at: i64,
+        phase: &str,
+    ) -> Result<()> {
         let idx = crate::runtime::registry::lane_index(kind);
         if let Some(base_deadline) = self.ordinary_base_deadline[idx]
             && applied_at >= base_deadline
         {
-            let phase = format!("{}:poll", kind.as_str());
-            let _ = self.persist_ordinary_discovery_base(kind, applied_at, &phase)?;
+            let _ = self.persist_ordinary_discovery_base(kind, applied_at, phase)?;
         }
         Ok(())
+    }
+
+    pub(in crate::runtime) fn stage_ordinary_challenge(&mut self, kind: LaneId) {
+        if matches!(kind, LaneId::Answer | LaneId::Mine)
+            && !self.staged_ordinary_challenge.contains(&kind)
+        {
+            self.staged_ordinary_challenge.push(kind);
+        }
     }
 
     pub(in crate::runtime) fn model_allowed(&self, kind: LaneId) -> bool {
@@ -618,6 +647,7 @@ impl HostContext {
     pub(in crate::runtime) fn any_host_handles(&self) -> bool {
         self.identity.is_some()
             || self.effect.is_some()
+            || !self.physical_challenges.is_empty()
             || self
                 .recovery
                 .iter()
@@ -632,12 +662,209 @@ impl HostAccess {
     pub(in crate::runtime) fn any_handles(&self) -> bool {
         self.ctx.any_host_handles() || self.lanes.busy()
     }
+    fn prepass_challenge_completions(&mut self) -> Result<()> {
+        self.ctx.collect_physical_challenge_flights()?;
+        self.lanes.answer.prepass_targeted_challenge(&mut self.ctx);
+        self.lanes.mine.prepass_targeted_challenge(&mut self.ctx);
+        Ok(())
+    }
+
     pub(in crate::runtime) async fn collect(&mut self) -> Result<()> {
+        // Settle physical ordinary `/challenge` flights and poll lane-owned targeted
+        // `/challenge` completions BEFORE `collect_identity()` so any same-turn
+        // current-credential `401` marks a racing `/identity` read `superseded` first.
+        self.prepass_challenge_completions()?;
         self.ctx.collect_identity()?;
         self.ctx.collect_effect()?;
         self.lanes
             .iter_mut()
             .try_for_each(|mut lane| lane.collect(&mut self.ctx))
+    }
+
+    /// Flush Answer/Mine ordinary `/challenge` intents staged during Pass 1 into sealed
+    /// 1-or-2 subscriber physical flights before Pass 2 reconciliation begins.
+    fn flush_staged_ordinary_challenge(&mut self) -> Result<()> {
+        let staged = std::mem::take(&mut self.ctx.staged_ordinary_challenge);
+        if staged.is_empty() || self.ctx.stopping() || self.ctx.reload_blocked {
+            return Ok(());
+        }
+        let coalesce_enabled = self.ctx.config.runtime.effective_coalesce_discovery();
+        let phase_locked = self.ctx.answer_mine_phase_locked();
+
+        struct PreparedCandidate {
+            lane: LaneId,
+            coalesce_key: ChallengeCoalesceKey,
+            deadline: crate::protocol::ReadDeadline,
+            control: Control,
+            lane_stamp: AdmissionStampSnapshot,
+            sequence: u64,
+            base_deadline: i64,
+            shared_phase_locked: bool,
+        }
+
+        let launch_at = now();
+        let eligibility_cutoff = self.ctx.deadline_now();
+        let mut prepared: Vec<PreparedCandidate> = Vec::with_capacity(staged.len());
+
+        for lane in staged {
+            let lane_has_read = match lane {
+                LaneId::Answer => self.lanes.answer.has_read(),
+                LaneId::Mine => self.lanes.mine.has_read(),
+                LaneId::Judge => true,
+            };
+            if lane_has_read
+                || self.ctx.config.mode(lane) == Mode::Off
+                || !self.ctx.discovery_allowed(lane)?
+            {
+                continue;
+            }
+            let read_http_seconds = self.ctx.config.timeouts(lane).read_http_seconds;
+            let deadline = crate::protocol::ReadDeadline::seconds(read_http_seconds)?;
+            let coalesce_key = self.ctx.challenge_coalesce_key(lane);
+            let control = self.ctx.store.control()?;
+            let lane_stamp = self.ctx.admission_stamp(lane)?;
+            self.ctx.sequence = self
+                .ctx
+                .sequence
+                .checked_add(1)
+                .context("request sequence exhausted")?;
+            let sequence = self.ctx.sequence;
+            let phase = if phase_locked {
+                "challenge:poll".to_owned()
+            } else {
+                format!("{}:poll", lane.as_str())
+            };
+            let delay = self.ctx.ordinary_discovery_delay(lane, &phase);
+            let base_deadline = launch_at
+                .saturating_add(crate::decision::pacing::sat_i64(delay))
+                .saturating_add(1);
+            prepared.push(PreparedCandidate {
+                lane,
+                coalesce_key,
+                deadline,
+                control,
+                lane_stamp,
+                sequence,
+                base_deadline,
+                shared_phase_locked: phase_locked,
+            });
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+
+        // Partition prepared candidates into sealed physical groups (size 1 or 2).
+        let mut groups: Vec<Vec<PreparedCandidate>> = Vec::new();
+        for cand in prepared {
+            if coalesce_enabled
+                && let Some(group) = groups
+                    .iter_mut()
+                    .find(|g| g[0].coalesce_key == cand.coalesce_key)
+            {
+                group.push(cand);
+            } else {
+                groups.push(vec![cand]);
+            }
+        }
+
+        for group in groups {
+            // Prepare all fallible metadata and heartbeat BEFORE committing SQLite reservation.
+            let physical_meta = if group.len() == 1 {
+                let single_lane = group[0].lane;
+                let single_key = HostContext::discovery_key(single_lane);
+                self.ctx
+                    .meta(Some(single_lane), Some(&single_key), None, None)?
+            } else {
+                self.ctx.meta(None, None, None, None)?
+            };
+            self.ctx.heartbeat()?;
+
+            let batch_inputs: Vec<(LaneId, i64, AdmissionStampSnapshot, i64)> = group
+                .iter()
+                .map(|c| {
+                    (
+                        c.lane,
+                        c.base_deadline,
+                        c.lane_stamp.clone(),
+                        self.ctx.authority_epoch as i64,
+                    )
+                })
+                .collect();
+            let admitted = self.ctx.store.reserve_ordinary_challenge_batch(
+                &self.ctx.config,
+                &batch_inputs,
+                launch_at,
+                eligibility_cutoff,
+            )?;
+            if admitted.is_empty() {
+                continue;
+            }
+
+            // ZERO fallible operations after SQLite commit!
+            let protocol = Arc::clone(&self.ctx.protocol);
+            let wake = Arc::clone(&self.ctx.wake);
+            let fence_token = protocol.capture_fence_token();
+            let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
+            let header_slot = header_restrictions.clone();
+            let (sender, completion) = oneshot::channel();
+            let deadline = group[0].deadline;
+            let flight_id = self.ctx.next_physical_challenge_id;
+            self.ctx.next_physical_challenge_id =
+                self.ctx.next_physical_challenge_id.saturating_add(1);
+            let task = tokio::spawn(async move {
+                let result = protocol
+                    .get_with_header_slot_and_token(
+                        Endpoint::Challenge,
+                        None,
+                        deadline,
+                        physical_meta,
+                        header_slot,
+                        fence_token,
+                    )
+                    .await;
+                let _ = sender.send((Instant::now(), result));
+                wake.notify_one();
+            });
+
+            let mut subscribers = Vec::with_capacity(admitted.len());
+            for (lane, base_deadline) in admitted {
+                let cand = group
+                    .iter()
+                    .find(|c| c.lane == lane)
+                    .expect("admitted lane came from group");
+                subscribers.push(lane);
+                self.ctx.ordinary_base_deadline[crate::runtime::registry::lane_index(lane)] =
+                    Some(base_deadline);
+                self.ctx.consume_once_discovery(lane);
+                let claim = ChallengeClaim {
+                    flight_id,
+                    key: HostContext::discovery_key(lane),
+                    control: cand.control,
+                    authority_epoch: self.ctx.authority_epoch,
+                    lane_stamp: cand.lane_stamp.clone(),
+                    sequence: cand.sequence,
+                    shared_phase_locked: cand.shared_phase_locked,
+                };
+                match lane {
+                    LaneId::Answer => self.lanes.answer.install_ordinary_challenge(claim),
+                    LaneId::Mine => self.lanes.mine.install_ordinary_challenge(claim),
+                    LaneId::Judge => unreachable!("judge does not stage /challenge"),
+                }
+            }
+
+            self.ctx.physical_challenges.push(PhysicalChallengeFlight {
+                id: flight_id,
+                authority_epoch: self.ctx.authority_epoch,
+                subscribers,
+                task,
+                completion,
+                header_restrictions,
+                restrictions_settled: false,
+                settled: None,
+                cancelled: false,
+            });
+        }
+        Ok(())
     }
     pub(in crate::runtime) fn plan(&mut self) -> Result<()> {
         self.ctx.refresh_idle_identity()?;
@@ -673,9 +900,11 @@ impl HostAccess {
         // completes before background reconciliation opens a shared pass stamp, preventing
         // cross-lane foreground writes from invalidating historical decay/retirement checks.
         self.ctx.reconciliation_pass = Default::default();
+        self.ctx.staged_ordinary_challenge.clear();
         self.lanes
             .iter_mut()
             .try_for_each(|mut lane| lane.advance(&mut self.ctx))?;
+        self.flush_staged_ordinary_challenge()?;
         self.ctx.reconciliation_pass = Default::default();
         let result = LaneId::ALL
             .into_iter()
@@ -886,6 +1115,11 @@ impl HostAccess {
             }
         };
         record(self.collect().await);
+        // Stop lanes first (so any racing challenge 401 marks `identity.superseded`
+        // before shutdown collects or cancels the in-flight identity read).
+        for mut lane in self.lanes.iter_mut() {
+            record(lane.stop(&mut self.ctx, deadline).await);
+        }
         if let Some(read) = self.identity.as_mut() {
             read.flight.abort(deadline).await;
         }
@@ -894,9 +1128,6 @@ impl HostAccess {
             record(self.ctx.cancel_read_flight(&read.flight));
         }
         self.permit = None;
-        for mut lane in self.lanes.iter_mut() {
-            record(lane.stop(&mut self.ctx, deadline).await);
-        }
         // Only an already-sent effect needs a drain window. Unrelated reads and
         // model work have been cancelled without releasing its admission gates.
         while self.effect.is_some() {

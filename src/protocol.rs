@@ -495,6 +495,10 @@ impl Protocol {
         self.credential_instance
     }
 
+    pub(crate) fn credential_reference(&self) -> &str {
+        &self.credential_reference
+    }
+
     pub(crate) fn delivery_snapshot(&self) -> OriginDeliverySnapshot {
         self.router.delivery_snapshot()
     }

@@ -705,6 +705,7 @@ fn defaults() -> Value {
         value["capabilities"][lane]["preparation"]["max_uncertain_replacements_per_work"] =
             json!(1);
     }
+    value["runtime"]["coalesce_discovery"] = Value::Null;
     value["identity"]["permit_ttl_seconds"] = Value::Null;
     value["capabilities"]["answer"]["preparation"]["answer_loop"] = Value::Null;
     value
@@ -793,6 +794,7 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         {
             "object|null"
         }
+        Value::Null if path == "runtime.coalesce_discovery" => "boolean|null",
         Value::Null
             if path.ends_with(".schedule.discovery_retry_seconds")
                 || path.ends_with(".schedule.discovery_backoff_max_seconds")
@@ -839,6 +841,11 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
     if path.ends_with(".max_uncertain_replacements_per_work") {
         setting["minimum"] = json!(0);
         setting["maximum"] = json!(8);
+    }
+    if path == "runtime.coalesce_discovery" {
+        setting["description"] = json!(
+            "Coalesce simultaneous ordinary background /challenge discovery across eligible Answer and Mine lanes into one physical GET when their cadence and timeout contracts match (defaults to true when omitted; hot-reloaded on next planning turn)."
+        );
     }
     if path == "identity.permit_ttl_seconds" {
         setting["minimum"] = json!(1);

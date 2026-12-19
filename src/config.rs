@@ -1158,11 +1158,19 @@ pub struct MineConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimePolicy {
     pub shutdown_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_discovery: Option<bool>,
+}
+impl RuntimePolicy {
+    pub fn effective_coalesce_discovery(&self) -> bool {
+        self.coalesce_discovery.unwrap_or(true)
+    }
 }
 impl Default for RuntimePolicy {
     fn default() -> Self {
         Self {
             shutdown_seconds: 30,
+            coalesce_discovery: None,
         }
     }
 }

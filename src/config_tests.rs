@@ -1425,6 +1425,40 @@ fn identity_permit_ttl_defaults_rollback_safely_and_validates_independently() {
 }
 
 #[test]
+fn coalesce_discovery_defaults_omitted_for_rollback_and_roundtrips_explicit_values() {
+    let mut config = Config::default();
+    assert_eq!(config.runtime.coalesce_discovery, None);
+    assert!(config.runtime.effective_coalesce_discovery());
+    // Rollback-safe: omitted when None so N-1 releases with deny_unknown_fields load unmodified configs.
+    let serialized = toml::to_string(&config).unwrap();
+    assert!(!serialized.contains("coalesce_discovery"));
+
+    let schema = crate::admin::schema();
+    let setting = schema["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|setting| setting["path"] == "runtime.coalesce_discovery")
+        .expect("runtime.coalesce_discovery must be exposed in admin schema");
+    assert_eq!(setting["type"], "boolean|null");
+    assert!(setting["default"].is_null());
+
+    for value in [false, true] {
+        config.runtime.coalesce_discovery = Some(value);
+        assert_eq!(config.runtime.effective_coalesce_discovery(), value);
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(
+            serialized.contains(&format!("coalesce_discovery = {value}")),
+            "{serialized}"
+        );
+        let roundtripped: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtripped.runtime.coalesce_discovery, Some(value));
+        assert_eq!(roundtripped.runtime.effective_coalesce_discovery(), value);
+        roundtripped.validate().unwrap();
+    }
+}
+
+#[test]
 fn load_enforces_strictest_role_rules_across_aliased_guidance_files() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.toml");

@@ -629,6 +629,58 @@ impl Store {
         Ok(started)
     }
 
+    /// Atomically revalidate durable ordinary `/challenge` eligibility and reserve
+    /// independent `read_state` rows plus base `schedule.next_at` deadlines for a sealed
+    /// 1-or-2 lane batch inside one SQLite immediate transaction.
+    pub(crate) fn reserve_ordinary_challenge_batch(
+        &self,
+        config: &Config,
+        candidates: &[(LaneId, i64, crate::store::AdmissionStampSnapshot, i64)],
+        launch_at: i64,
+        eligibility_cutoff: i64,
+    ) -> Result<Vec<(LaneId, i64)>> {
+        self.continuity()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let control = self.control()?;
+        let endpoint_floor = self.request_not_before(config, Endpoint::Challenge, None)?;
+        if endpoint_floor > eligibility_cutoff {
+            return Ok(Vec::new());
+        }
+        let mut admitted = Vec::with_capacity(candidates.len());
+        for (lane, base_deadline, expected_stamp, expected_authority_epoch) in candidates {
+            if control.generation != expected_stamp.account_generation
+                || self.lane_control(*lane)?.control_revision
+                    != expected_stamp.lane_control_revision
+                || expected_stamp.authority_epoch != (*expected_authority_epoch as u64)
+            {
+                continue;
+            }
+            let key = ReadKey::Discovery {
+                lane: *lane,
+                source: DiscoverySource::Challenge,
+            };
+            let backoff = self.read_backoff(&key)?;
+            if self.discovery_next_at(config, *lane, &backoff)? > eligibility_cutoff {
+                continue;
+            }
+            if !self.start_read_in(&key, launch_at)? {
+                continue;
+            }
+            self.invalidate_untracked_flight(&key)?;
+            self.db.execute(
+                "INSERT INTO schedule(kind,next_at) VALUES (?1,?2)
+                 ON CONFLICT(kind) DO UPDATE SET next_at=excluded.next_at",
+                params![lane.as_str(), base_deadline],
+            )?;
+            admitted.push((*lane, *base_deadline));
+        }
+        tx.commit()?;
+        Ok(admitted)
+    }
+
     fn start_read_in(&self, key: &ReadKey, at: i64) -> Result<bool> {
         if !self.ensure_read_row(key)? || self.read_backoff(key)?.next_at > at {
             return Ok(false);

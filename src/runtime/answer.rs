@@ -20,9 +20,14 @@ enum Target {
     Prepared(Box<Operation>),
     Pending(PendingWorkKey),
 }
-struct ChallengeRead {
+struct TargetedChallengeRead {
     flight: ReadFlight,
-    target: Option<Target>,
+    target: Target,
+    buffered: Option<Result<crate::protocol::HostedResponse>>,
+}
+enum ChallengeReadSlot {
+    Targeted(Box<TargetedChallengeRead>),
+    Ordinary(ChallengeClaim),
 }
 /// Retained challenge hint for discovery and single-shot preflight revalidation.
 /// Deliberately type-distinct from `FreshSubmissionProof` so cached observations
@@ -39,7 +44,7 @@ struct FreshSubmissionProof {
 }
 #[derive(Default)]
 pub(super) struct AnswerLane {
-    read: Option<ChallengeRead>,
+    read: Option<ChallengeReadSlot>,
     observed: Option<CachedChallengeHint>,
     model: AnswerModelSlot,
     answerloop: AnswerLoopSlot,
@@ -61,9 +66,40 @@ impl AnswerLane {
         self.answerloop.occupied()
     }
 
+    pub(super) fn has_read(&self) -> bool {
+        self.read.is_some()
+    }
+
+    pub(super) fn install_ordinary_challenge(&mut self, claim: ChallengeClaim) {
+        debug_assert!(self.read.is_none());
+        self.read = Some(ChallengeReadSlot::Ordinary(claim));
+    }
+
+    /// Poll a lane-owned targeted `/challenge` oneshot at most once before
+    /// `collect_identity()` runs, buffering the result on the lane and running
+    /// unified current-credential `401` denial immediately.
+    pub(super) fn prepass_targeted_challenge(&mut self, host: &mut HostContext) {
+        if let Some(ChallengeReadSlot::Targeted(slot)) = self.read.as_mut()
+            && slot.buffered.is_none()
+            && let Some(result) = slot.flight.take()
+        {
+            if let Ok(hosted) = &result {
+                host.handle_challenge_auth_denial(
+                    slot.flight.authority_epoch,
+                    &hosted.context,
+                    hosted.response.status,
+                );
+            }
+            slot.buffered = Some(result);
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn read_sequence(&self) -> Option<u64> {
-        self.read.as_ref().map(|r| r.flight.sequence)
+        self.read.as_ref().map(|r| match r {
+            ChallengeReadSlot::Targeted(slot) => slot.flight.sequence,
+            ChallengeReadSlot::Ordinary(claim) => claim.sequence,
+        })
     }
 
     #[cfg(test)]
@@ -87,27 +123,60 @@ impl AnswerLane {
         services.collect_reconciliation()?;
         services.collect_model(&mut self.model)?;
         services.collect_answerloop(&mut self.answerloop)?;
-        let Some(read) = self.read.as_mut() else {
+        match self.read.as_mut() {
+            None => return Ok(()),
+            Some(ChallengeReadSlot::Ordinary(claim)) => {
+                let Some(outcome) = services.take_settled_ordinary_challenge(claim) else {
+                    return Ok(());
+                };
+                let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.take() else {
+                    unreachable!("ordinary challenge slot");
+                };
+                if let Some((challenge, observation)) =
+                    services.finish_ordinary_challenge(&claim, &outcome)?
+                {
+                    if self.answerloop.occupied() {
+                        services.observe_answerloop_challenge(&mut self.answerloop, &challenge)?;
+                    }
+                    self.observed = Some(CachedChallengeHint {
+                        challenge,
+                        observation,
+                    });
+                }
+                return Ok(());
+            }
+            Some(ChallengeReadSlot::Targeted(slot)) => {
+                if slot.buffered.is_none() {
+                    let Some(result) = slot.flight.take() else {
+                        return Ok(());
+                    };
+                    slot.buffered = Some(result);
+                }
+            }
+        }
+        let Some(ChallengeReadSlot::Targeted(slot)) = self.read.take() else {
+            unreachable!("targeted challenge slot");
+        };
+        let TargetedChallengeRead {
+            flight,
+            target,
+            buffered,
+        } = *slot;
+        let result = buffered.expect("buffered targeted challenge result");
+        let Some(response) = services.finish_read(&flight, result)? else {
             return Ok(());
         };
-        let Some(result) = read.flight.take() else {
+        let Some(challenge) = services.observe_challenge(&flight, &response)? else {
             return Ok(());
         };
-        let read = self.read.take().expect("answer read completion");
-        let Some(response) = services.finish_read(&read.flight, result)? else {
-            return Ok(());
-        };
-        let Some(challenge) = services.observe_challenge(&read.flight, &response)? else {
-            return Ok(());
-        };
-        let observation = services.observation(&read.flight)?;
-        services.participation(&observation, &json!({"source":"validated_challenge","observed_at":read.flight.completed_at,
+        let observation = services.observation(&flight)?;
+        services.participation(&observation, &json!({"source":"validated_challenge","observed_at":flight.completed_at,
             "valid_until":observation.admit_before_unix,
             "completeness":"single_challenge","observed_opportunities":1,
             "locally_eligible":!challenge.answered,"exclusion_reason":if challenge.answered {Some("already_answered")} else {None},
             "assessment_creates_model_work":false,"outcome":"unobserved"}))?;
-        match read.target {
-            Some(Target::Prepared(op)) => {
+        match target {
+            Target::Prepared(op) => {
                 // M1: Always refresh or invalidate the cached preparation hint on every
                 // accepted targeted response so an epoch rollover or `answered=true`
                 // cannot leave a stale `self.observed` that restarts obsolete work.
@@ -130,7 +199,7 @@ impl AnswerLane {
                 };
                 self.emit_ready_from_proof(services, &op, proof)?;
             }
-            Some(Target::Pending(key)) => {
+            Target::Pending(key) => {
                 self.revalidate_pending(services, &challenge, observation.clone(), Some(&key))?;
                 if services.observation_current(&observation)? {
                     self.observed = Some(CachedChallengeHint {
@@ -138,16 +207,6 @@ impl AnswerLane {
                         observation,
                     });
                 }
-            }
-            None => {
-                services.record_ordinary_discovery_applied()?;
-                if self.answerloop.occupied() {
-                    services.observe_answerloop_challenge(&mut self.answerloop, &challenge)?;
-                }
-                self.observed = Some(CachedChallengeHint {
-                    challenge,
-                    observation,
-                });
             }
         }
         Ok(())
@@ -305,16 +364,19 @@ impl AnswerLane {
                     if services.can_fresh(
                         key.operation.operation_id,
                         crate::runtime::host::FreshTarget::Pending,
-                    ) && let Some(flight) = services.begin_discovery()?
+                    ) && let Some(flight) = services.begin_targeted_discovery()?
                     {
                         services.consume_fresh(
                             key.operation.operation_id,
                             crate::runtime::host::FreshTarget::Pending,
                         );
-                        self.read = Some(ChallengeRead {
-                            flight,
-                            target: Some(Target::Pending(key)),
-                        });
+                        self.read = Some(ChallengeReadSlot::Targeted(Box::new(
+                            TargetedChallengeRead {
+                                flight,
+                                target: Target::Pending(key),
+                                buffered: None,
+                            },
+                        )));
                         services.start_identity()?;
                     }
                 }
@@ -331,13 +393,16 @@ impl AnswerLane {
                 services.record_wait_transition(op.id, "prepared_awaiting_operation_backoff");
             } else if self.read.is_none()
                 && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
-                && let Some(flight) = services.begin_discovery()?
+                && let Some(flight) = services.begin_targeted_discovery()?
             {
                 services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
-                self.read = Some(ChallengeRead {
-                    flight,
-                    target: Some(Target::Prepared(Box::new(op))),
-                });
+                self.read = Some(ChallengeReadSlot::Targeted(Box::new(
+                    TargetedChallengeRead {
+                        flight,
+                        target: Target::Prepared(Box::new(op)),
+                        buffered: None,
+                    },
+                )));
                 services.start_identity()?;
             } else if self.read.is_none() && services.discovery_backed_off()? {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
@@ -345,15 +410,8 @@ impl AnswerLane {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
             }
         }
-        if self.read.is_none()
-            && services.discovery_allowed()?
-            && let Some(flight) = services.begin_discovery()?
-        {
-            services.discovered()?;
-            self.read = Some(ChallengeRead {
-                flight,
-                target: None,
-            });
+        if self.read.is_none() && services.discovery_allowed()? {
+            services.stage_ordinary_discovery();
         }
         if self.model.occupied()
             || self.answerloop.occupied()
@@ -454,13 +512,36 @@ impl AnswerLane {
                 first_error = Some(error);
             }
         };
-        if let Some(read) = self.read.as_mut() {
-            read.flight.abort(deadline).await;
+        match self.read.take() {
+            Some(ChallengeReadSlot::Ordinary(claim)) => {
+                match services.cancel_ordinary_challenge(claim, deadline).await {
+                    Ok(Some((challenge, observation))) => {
+                        if self.answerloop.occupied() {
+                            record(
+                                services
+                                    .observe_answerloop_challenge(&mut self.answerloop, &challenge),
+                            );
+                        }
+                        self.observed = Some(CachedChallengeHint {
+                            challenge,
+                            observation,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => record(Err(err)),
+                }
+            }
+            Some(ChallengeReadSlot::Targeted(mut slot)) => {
+                slot.flight.abort(deadline).await;
+                self.read = Some(ChallengeReadSlot::Targeted(slot));
+                record(self.collect(services));
+                if let Some(ChallengeReadSlot::Targeted(slot)) = self.read.take() {
+                    record(services.cancel_read(&slot.flight));
+                }
+            }
+            None => {}
         }
         record(self.collect(services));
-        if let Some(read) = self.read.take() {
-            record(services.cancel_read(&read.flight));
-        }
         record(services.cancel_reconciliation(deadline).await);
         record(services.cancel_model(&mut self.model, deadline).await);
         record(
@@ -719,8 +800,9 @@ mod tests {
         answer.plan(&mut AnswerServices::new(&mut runtime)).unwrap();
         assert!(answer.ready.is_none());
         assert!(matches!(
-            answer.read.as_ref().and_then(|read| read.target.as_ref()),
-            Some(Target::Prepared(current)) if current.id == op.id
+            answer.read.as_ref(),
+            Some(ChallengeReadSlot::Targeted(slot))
+                if matches!(&slot.target, Target::Prepared(current) if current.id == op.id)
         ));
     }
 

@@ -37,8 +37,8 @@ pub(super) use coordinator::ReadyEffect;
 use coordinator::{EffectInFlight, IdentityPermit, IdentityRead};
 pub(super) use driver::FreshTarget;
 use driver::OncePlan;
-pub(super) use io::ReadFlight;
-use io::Recovery;
+pub(super) use io::{ChallengeClaim, PhysicalChallengeOutcome, ReadFlight};
+use io::{ChallengeCoalesceKey, PhysicalChallengeFlight, Recovery};
 pub(super) use model::{AnswerModelSlot, GradeModelSlot};
 
 pub fn build_info() -> Value {
@@ -874,6 +874,9 @@ pub(super) struct HostContext {
     last_wait: [Option<(i64, &'static str)>; LaneId::COUNT],
     spool_busy_streak: [u32; LaneId::COUNT],
     ordinary_base_deadline: [Option<i64>; LaneId::COUNT],
+    staged_ordinary_challenge: Vec<LaneId>,
+    physical_challenges: Vec<PhysicalChallengeFlight>,
+    next_physical_challenge_id: u64,
 }
 
 /// Top-level runtime owner separating shared host context from per-lane actors

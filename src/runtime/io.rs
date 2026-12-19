@@ -55,9 +55,75 @@ impl ReadFlight {
     pub(in crate::runtime) fn acknowledge_header_fence(&self) {
         self.header_restrictions.acknowledge_fence();
     }
+    pub(in crate::runtime) fn poison_header_fence_on_ingest_failure(&self) {
+        self.header_restrictions.poison_fence_on_ingest_failure();
+    }
     #[cfg(test)]
     pub(in crate::runtime) async fn wait_header_restrictions(&self) {
         self.header_restrictions.wait_recorded().await;
+    }
+}
+
+/// Partition key for sealing simultaneous ordinary background `/challenge` requests
+/// into one physical GET. Deliberately excludes `lane_config_revision` and
+/// `observation_max_age_seconds` so each subscriber validates its own lane stamp and TTL.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::runtime) struct ChallengeCoalesceKey {
+    pub base_url: String,
+    pub chain: String,
+    pub address: String,
+    pub credential_reference: String,
+    pub credential_instance: u64,
+    pub authority_epoch: u64,
+    pub origin_policy_revision: String,
+    pub origin_membership_fingerprint: String,
+    pub read_http_seconds: u64,
+}
+
+// Redacted Debug: never print credential paths or account addresses.
+impl std::fmt::Debug for ChallengeCoalesceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChallengeCoalesceKey")
+            .field("authority_epoch", &self.authority_epoch)
+            .field("credential_instance", &self.credential_instance)
+            .field("read_http_seconds", &self.read_http_seconds)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::runtime) struct PhysicalChallengeOutcome {
+    pub completed_instant: Instant,
+    pub started_at: i64,
+    pub completed_at: i64,
+    pub response: std::result::Result<Response, String>,
+}
+
+pub(in crate::runtime) struct ChallengeClaim {
+    pub flight_id: u64,
+    pub key: ReadKey,
+    pub control: Control,
+    pub authority_epoch: u64,
+    pub lane_stamp: AdmissionStampSnapshot,
+    pub sequence: u64,
+    pub shared_phase_locked: bool,
+}
+
+pub(in crate::runtime) struct PhysicalChallengeFlight {
+    pub id: u64,
+    pub authority_epoch: u64,
+    pub subscribers: Vec<LaneId>,
+    pub task: tokio::task::JoinHandle<()>,
+    pub completion: oneshot::Receiver<(Instant, Result<HostedResponse>)>,
+    pub header_restrictions: crate::protocol::HeaderRestrictionsSlot,
+    pub restrictions_settled: bool,
+    pub settled: Option<PhysicalChallengeOutcome>,
+    pub cancelled: bool,
+}
+
+impl Drop for PhysicalChallengeFlight {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -386,7 +452,11 @@ impl HostContext {
         } else {
             Ok(())
         };
-        flight.acknowledge_header_fence();
+        if ingest_result.is_ok() {
+            flight.acknowledge_header_fence();
+        } else {
+            flight.poison_header_fence_on_ingest_failure();
+        }
         let cancel_result = if matches!(flight.key, ReadKey::Operation { .. }) {
             self.store
                 .cancel_reconciliation_read(&flight.key, flight.authority_epoch, flight.sequence)
@@ -414,6 +484,29 @@ impl HostContext {
         }
     }
 
+    /// Unified current-credential `401` denial handler invoked BEFORE per-lane
+    /// `observation_current()` checks for every authenticated `/challenge` completion
+    /// (both coalesced ordinary flights and unshared targeted preflights).
+    pub(in crate::runtime) fn handle_challenge_auth_denial(
+        &mut self,
+        flight_authority_epoch: u64,
+        context: &crate::protocol::RequestContext,
+        status: u16,
+    ) {
+        if status == 401
+            && context.endpoint == Endpoint::Challenge
+            && flight_authority_epoch == self.authority_epoch
+            && context.credential_instance == self.protocol.credential_instance()
+            && context.credential_reference == self.protocol.credential_reference()
+        {
+            self.permit = None;
+            self.challenge_auth_denied = true;
+            if let Some(identity) = self.identity.as_mut() {
+                identity.superseded = true;
+            }
+        }
+    }
+
     pub(in crate::runtime) fn finish_read(
         &mut self,
         flight: &ReadFlight,
@@ -424,9 +517,17 @@ impl HostContext {
                 let reconciliation = matches!(flight.key, ReadKey::Operation { .. });
                 let restrictions = hosted.restrictions();
                 if !reconciliation {
-                    self.store.ingest_restrictions(&restrictions)?;
+                    if let Err(error) = self.store.ingest_restrictions(&restrictions) {
+                        flight.poison_header_fence_on_ingest_failure();
+                        return Err(error);
+                    }
                     let _ = flight.take_header_restrictions_evidence();
                     flight.acknowledge_header_fence();
+                    self.handle_challenge_auth_denial(
+                        flight.authority_epoch,
+                        &hosted.context,
+                        hosted.response.status,
+                    );
                     if !self.observation_current(flight)? {
                         self.store.cancel_read(&flight.key)?;
                         return Ok(None);
@@ -542,28 +643,16 @@ impl HostContext {
                         Some(hosted.response.status),
                         category,
                     )?;
-                    // M6: An explicit HTTP 401 credential denial on `/challenge` invalidates
-                    // the cached identity permit and suspends new mid-run AnswerLoop spend
-                    // until `/identity` re-verifies (distinct from 503/network outages).
-                    if hosted.response.status == 401
-                        && matches!(
-                            flight.key,
-                            ReadKey::Discovery {
-                                lane: LaneId::Answer | LaneId::Mine,
-                                ..
-                            }
-                        )
-                    {
-                        self.permit = None;
-                        self.challenge_auth_denied = true;
-                    }
                 }
                 Ok(Some(hosted.response))
             }
             Err(error) => {
                 let header_evidence = flight.take_header_restrictions_evidence();
-                if !header_evidence.is_empty() {
-                    self.store.ingest_restrictions(&header_evidence)?;
+                if !header_evidence.is_empty()
+                    && let Err(ingest_err) = self.store.ingest_restrictions(&header_evidence)
+                {
+                    flight.poison_header_fence_on_ingest_failure();
+                    return Err(ingest_err);
                 }
                 flight.acknowledge_header_fence();
                 if !matches!(flight.key, ReadKey::Operation { .. })
@@ -673,6 +762,396 @@ impl HostContext {
                 }
                 None => true,
             })
+    }
+
+    pub(in crate::runtime) fn claim_observation_current(
+        &self,
+        lane: LaneId,
+        claim: &ChallengeClaim,
+    ) -> Result<bool> {
+        Ok(claim.authority_epoch == self.authority_epoch
+            && claim.control == self.store.control()?
+            && claim.lane_stamp == self.admission_stamp(lane)?)
+    }
+
+    /// Settle every ready physical ordinary `/challenge` flight once (persisting restrictions
+    /// and running unified `401` credential-denial handling before `collect_identity()`).
+    pub(in crate::runtime) fn collect_physical_challenge_flights(&mut self) -> Result<()> {
+        let mut first_error: Option<anyhow::Error> = None;
+        for idx in 0..self.physical_challenges.len() {
+            if self.physical_challenges[idx].settled.is_some() {
+                continue;
+            }
+            let recv = match self.physical_challenges[idx].completion.try_recv() {
+                Ok(pair) => Some(Ok(pair)),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+                Err(oneshot::error::TryRecvError::Closed) => Some(Err(())),
+            };
+            let Some(recv) = recv else {
+                continue;
+            };
+            match recv {
+                Ok((completed_instant, Ok(hosted))) => {
+                    let restrictions = hosted.restrictions();
+                    if let Err(error) = self.store.ingest_restrictions(&restrictions) {
+                        self.physical_challenges[idx]
+                            .header_restrictions
+                            .poison_fence_on_ingest_failure();
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                        self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
+                            completed_instant,
+                            started_at: hosted.context.started_at,
+                            completed_at: hosted.completed_at,
+                            response: Err("restriction_ingest_failed".to_owned()),
+                        });
+                        continue;
+                    }
+                    let _ = self.physical_challenges[idx]
+                        .header_restrictions
+                        .take_evidence();
+                    self.physical_challenges[idx]
+                        .header_restrictions
+                        .acknowledge_fence();
+                    self.physical_challenges[idx].restrictions_settled = true;
+                    let flight_epoch = self.physical_challenges[idx].authority_epoch;
+                    self.handle_challenge_auth_denial(
+                        flight_epoch,
+                        &hosted.context,
+                        hosted.response.status,
+                    );
+                    self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
+                        completed_instant,
+                        started_at: hosted.context.started_at,
+                        completed_at: hosted.completed_at,
+                        response: Ok(hosted.response),
+                    });
+                }
+                Ok((completed_instant, Err(error))) => {
+                    let header_evidence = self.physical_challenges[idx]
+                        .header_restrictions
+                        .take_evidence();
+                    if !header_evidence.is_empty()
+                        && let Err(ingest_err) = self.store.ingest_restrictions(&header_evidence)
+                    {
+                        self.physical_challenges[idx]
+                            .header_restrictions
+                            .poison_fence_on_ingest_failure();
+                        if first_error.is_none() {
+                            first_error = Some(ingest_err);
+                        }
+                        self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
+                            completed_instant,
+                            started_at: now(),
+                            completed_at: now(),
+                            response: Err(transport_failure(&error).as_str().to_owned()),
+                        });
+                        continue;
+                    }
+                    self.physical_challenges[idx]
+                        .header_restrictions
+                        .acknowledge_fence();
+                    self.physical_challenges[idx].restrictions_settled = true;
+                    self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
+                        completed_instant,
+                        started_at: now(),
+                        completed_at: now(),
+                        response: Err(transport_failure(&error).as_str().to_owned()),
+                    });
+                }
+                Err(()) => {
+                    // Task panicked or channel closed unexpectedly: drain any retained
+                    // header restrictions and settle as error so subscribers never wedge busy.
+                    let header_evidence = self.physical_challenges[idx]
+                        .header_restrictions
+                        .take_evidence();
+                    if !header_evidence.is_empty() {
+                        if let Err(ingest_err) = self.store.ingest_restrictions(&header_evidence) {
+                            self.physical_challenges[idx]
+                                .header_restrictions
+                                .poison_fence_on_ingest_failure();
+                            if first_error.is_none() {
+                                first_error = Some(ingest_err);
+                            }
+                        } else {
+                            self.physical_challenges[idx]
+                                .header_restrictions
+                                .acknowledge_fence();
+                            self.physical_challenges[idx].restrictions_settled = true;
+                        }
+                    } else {
+                        self.physical_challenges[idx]
+                            .header_restrictions
+                            .acknowledge_fence();
+                        self.physical_challenges[idx].restrictions_settled = true;
+                    }
+                    let ts = now();
+                    self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
+                        completed_instant: Instant::now(),
+                        started_at: ts,
+                        completed_at: ts,
+                        response: Err("request_failed".to_owned()),
+                    });
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn take_settled_challenge_claim(
+        &mut self,
+        lane: LaneId,
+        claim: &ChallengeClaim,
+    ) -> Option<PhysicalChallengeOutcome> {
+        let pos = self
+            .physical_challenges
+            .iter()
+            .position(|f| f.id == claim.flight_id)?;
+        let outcome = self.physical_challenges[pos].settled.clone()?;
+        self.physical_challenges[pos]
+            .subscribers
+            .retain(|sub| *sub != lane);
+        if self.physical_challenges[pos].subscribers.is_empty() {
+            self.physical_challenges.swap_remove(pos);
+        }
+        Some(outcome)
+    }
+
+    pub(in crate::runtime) fn finish_ordinary_challenge_claim(
+        &mut self,
+        lane: LaneId,
+        claim: &ChallengeClaim,
+        outcome: &PhysicalChallengeOutcome,
+    ) -> Result<Option<(Challenge, Observation)>> {
+        if !self.claim_observation_current(lane, claim)? {
+            self.store.cancel_read(&claim.key)?;
+            return Ok(None);
+        }
+        match &outcome.response {
+            Ok(response) => {
+                let category = crate::protocol::failure_category(response);
+                self.store
+                    .read_finished(&claim.key, Some(response.status), category)?;
+                let Ok(challenge) = parse_challenge(response) else {
+                    self.evaluate_read(&claim.key, false)?;
+                    return Ok(None);
+                };
+                let applied = self.store.observe_lane(
+                    lane,
+                    LaneObservationStamp {
+                        authority_epoch: claim.authority_epoch,
+                        generation: claim.control.generation,
+                        request_sequence: claim.sequence,
+                        started_at: outcome.started_at,
+                        completed_at: outcome.completed_at,
+                    },
+                    LaneObservation {
+                        epoch: challenge.epoch,
+                        answered: challenge.answered,
+                        fingerprint: &challenge.fingerprint,
+                        challenge: &response.body,
+                    },
+                    &claim.lane_stamp,
+                )?;
+                self.evaluate_read(&claim.key, applied)?;
+                if !applied {
+                    return Ok(None);
+                }
+                let budget =
+                    Duration::from_secs(self.config.schedule(lane).observation_max_age_seconds);
+                let observation = Observation {
+                    stamp: claim.lane_stamp.clone(),
+                    admit_before: outcome.completed_instant + budget,
+                    admit_before_unix: outcome
+                        .completed_at
+                        .saturating_add(i64::try_from(budget.as_secs()).unwrap_or(i64::MAX)),
+                };
+                self.record_participation(
+                    lane,
+                    &observation,
+                    &json!({
+                        "source":"validated_challenge","observed_at":outcome.completed_at,
+                        "valid_until":observation.admit_before_unix,"completeness":"single_challenge",
+                        "observed_opportunities": if lane == LaneId::Answer { Some(1) } else { None },
+                        "locally_eligible": if lane == LaneId::Answer { Some(!challenge.answered) } else { None },
+                        "exclusion_reason": if lane == LaneId::Answer && challenge.answered { Some("already_answered") } else { None },
+                        "assessment_creates_model_work":false,"outcome":"unobserved"
+                    }),
+                )?;
+                let phase = if claim.shared_phase_locked {
+                    "challenge:poll".to_owned()
+                } else {
+                    format!("{}:poll", lane.as_str())
+                };
+                self.record_ordinary_discovery_applied_with_phase(lane, now(), &phase)?;
+                Ok(Some((challenge, observation)))
+            }
+            Err(category) => {
+                self.store
+                    .read_finished(&claim.key, None, Some(category.as_str()))?;
+                self.evaluate_read(&claim.key, false)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// 6-step fail-closed cancellation for a subscriber's ordinary `/challenge` claim:
+    /// 1) Preserve any already-assembled physical result before discarding logical claim.
+    /// 2) Non-last detach cancels only this lane's `read_state`; sibling flight keeps running.
+    /// 3) Last detach aborts the task up to `deadline` and retains flight ownership if producer
+    ///    hasn't stopped before `deadline`.
+    /// 4) Resolve any racing response + `401` denial, or drain retained header restrictions.
+    /// 5) Acknowledge fence ONLY after successful SQLite ingestion (poison on failure).
+    /// 6) Finalize this lane's durable `read_state` reservation cleanly.
+    pub(in crate::runtime) async fn cancel_ordinary_challenge_claim(
+        &mut self,
+        lane: LaneId,
+        claim: ChallengeClaim,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<(Challenge, Observation)>> {
+        // Step 1: Check for an already-ready physical outcome before cancelling.
+        let mut first_error: Option<anyhow::Error> = None;
+        if let Err(err) = self.collect_physical_challenge_flights() {
+            first_error = Some(err);
+        }
+        if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
+            let applied = self.finish_ordinary_challenge_claim(lane, &claim, &outcome);
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            return applied;
+        }
+
+        let Some(pos) = self
+            .physical_challenges
+            .iter()
+            .position(|f| f.id == claim.flight_id)
+        else {
+            self.store.cancel_read(&claim.key)?;
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            return Ok(None);
+        };
+
+        // Step 2: Non-last subscriber detaches without aborting the sibling's flight.
+        if self.physical_challenges[pos].subscribers.len() > 1 {
+            self.physical_challenges[pos]
+                .subscribers
+                .retain(|sub| *sub != lane);
+            self.store.cancel_read(&claim.key)?;
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            return Ok(None);
+        }
+
+        // Step 3: Last subscriber aborts the physical task and awaits bounded termination.
+        self.physical_challenges[pos].cancelled = true;
+        self.physical_challenges[pos].task.abort();
+        let stopped = tokio::time::timeout_at(deadline, &mut self.physical_challenges[pos].task)
+            .await
+            .is_ok();
+
+        // Step 4: Resolve any racing response that completed before abort stopped it.
+        if let Err(err) = self.collect_physical_challenge_flights()
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+        if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
+            let applied = self.finish_ordinary_challenge_claim(lane, &claim, &outcome);
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            return applied;
+        }
+
+        // Otherwise drain retained header restrictions and acknowledge ONLY on Ok ingest.
+        let mut ingest_ok = true;
+        if let Some(pos) = self
+            .physical_challenges
+            .iter()
+            .position(|f| f.id == claim.flight_id)
+        {
+            if !self.physical_challenges[pos].restrictions_settled {
+                let restrictions = self.physical_challenges[pos]
+                    .header_restrictions
+                    .take_evidence();
+                if !restrictions.is_empty() {
+                    if let Err(err) = self.store.ingest_restrictions(&restrictions) {
+                        self.physical_challenges[pos]
+                            .header_restrictions
+                            .poison_fence_on_ingest_failure();
+                        ingest_ok = false;
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    } else if stopped {
+                        self.physical_challenges[pos]
+                            .header_restrictions
+                            .acknowledge_fence();
+                        self.physical_challenges[pos].restrictions_settled = true;
+                    } else {
+                        self.physical_challenges[pos]
+                            .header_restrictions
+                            .poison_fence_on_ingest_failure();
+                    }
+                } else if stopped {
+                    self.physical_challenges[pos]
+                        .header_restrictions
+                        .acknowledge_fence();
+                    self.physical_challenges[pos].restrictions_settled = true;
+                }
+            }
+            self.physical_challenges[pos]
+                .subscribers
+                .retain(|sub| *sub != lane);
+            // Retain the flight if the producer did not stop before deadline or ingest failed,
+            // so fence ownership stays fail-closed rather than silently dropped.
+            if stopped && ingest_ok && self.physical_challenges[pos].subscribers.is_empty() {
+                self.physical_challenges.swap_remove(pos);
+            }
+        }
+
+        // Step 6: Finalize logical reservation.
+        let cancel_res = self.store.cancel_read(&claim.key);
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        cancel_res?;
+        Ok(None)
+    }
+
+    pub(in crate::runtime) fn challenge_coalesce_key(&self, lane: LaneId) -> ChallengeCoalesceKey {
+        ChallengeCoalesceKey {
+            base_url: self.config.network.base_url.clone(),
+            chain: self.config.network.chain.clone(),
+            address: self.config.network.address.clone(),
+            credential_reference: self.protocol.credential_reference().to_owned(),
+            credential_instance: self.protocol.credential_instance(),
+            authority_epoch: self.authority_epoch,
+            origin_policy_revision: self.origin_policy_revision.clone(),
+            origin_membership_fingerprint: self.origin_membership_fingerprint.clone(),
+            read_http_seconds: self.config.timeouts(lane).read_http_seconds,
+        }
+    }
+
+    pub(in crate::runtime) fn answer_mine_phase_locked(&self) -> bool {
+        if !self.config.runtime.effective_coalesce_discovery() {
+            return false;
+        }
+        let a_sched = self.config.schedule(LaneId::Answer);
+        let m_sched = self.config.schedule(LaneId::Mine);
+        a_sched.poll_seconds == m_sched.poll_seconds
+            && a_sched.observation_max_age_seconds == m_sched.observation_max_age_seconds
+            && a_sched.jitter_seconds == m_sched.jitter_seconds
+            && self.config.timeouts(LaneId::Answer).read_http_seconds
+                == self.config.timeouts(LaneId::Mine).read_http_seconds
     }
 
     pub(in crate::runtime) fn observe_challenge(
