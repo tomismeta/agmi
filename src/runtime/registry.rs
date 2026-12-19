@@ -47,13 +47,6 @@ pub(super) enum NativeLane<'a> {
 }
 
 impl NativeLane<'_> {
-    pub(super) fn collect(&mut self, host: &mut HostContext) -> Result<()> {
-        match self {
-            Self::Answer(lane) => lane.collect(&mut AnswerServices::new(host)),
-            Self::Judge(lane) => lane.collect(&mut GradeServices::new(host)),
-            Self::Mine(lane) => lane.collect(&mut MineServices::new(host)),
-        }
-    }
     pub(super) fn advance(&mut self, host: &mut HostContext) -> Result<()> {
         match self {
             Self::Answer(lane) => lane.plan(&mut AnswerServices::new(host)),

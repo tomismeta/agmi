@@ -236,6 +236,10 @@ impl HostContext {
                         if old_config.schedule(kind) != self.config.schedule(kind)
                             || old_config.mode(kind) != self.config.mode(kind)
                         {
+                            // FIX 2 (AstraRev5FinalConfirm): withdraw any known idle extension
+                            // back to the recorded unextended base BEFORE clearing the anchor,
+                            // without lengthening an earlier deadline or touching retry floors.
+                            self.withdraw_ordinary_idle_extension(kind)?;
                             self.ordinary_base_deadline
                                 [crate::runtime::registry::lane_index(kind)] = None;
                         }
@@ -389,6 +393,140 @@ impl HostContext {
             let _ = self.persist_ordinary_discovery_base(kind, applied_at, phase)?;
         }
         Ok(())
+    }
+
+    /// Withdraw any active W3 idle extension back to the known unextended base deadline
+    /// without lengthening an earlier persisted schedule and without rebasing from `now()`.
+    pub(in crate::runtime) fn withdraw_ordinary_idle_extension(
+        &mut self,
+        kind: LaneId,
+    ) -> Result<()> {
+        let idx = crate::runtime::registry::lane_index(kind);
+        if let Some(base_deadline) = self.ordinary_base_deadline[idx]
+            && self.store.next_at(kind)? > base_deadline
+        {
+            self.store.defer_until(kind, base_deadline)?;
+        }
+        Ok(())
+    }
+
+    /// Compute the eligible W3 optional idle extension (0..=15s) for `kind` using strictly
+    /// stamped positive completion evidence. Does not persist; callers apply or phase-lock.
+    pub(in crate::runtime) fn compute_ordinary_idle_extension(
+        &self,
+        kind: LaneId,
+        base_delay: u64,
+        participation_remaining: Option<u64>,
+        eligible: bool,
+    ) -> Result<u64> {
+        if !eligible || self.config.mode(kind) != Mode::Active {
+            return Ok(0);
+        }
+        if matches!(kind, LaneId::Answer | LaneId::Mine) && self.challenge_auth_denied {
+            return Ok(0);
+        }
+        let key = Self::discovery_key(kind);
+        let backoff = self.store.read_backoff(&key)?;
+        if backoff.failures > 0 || self.store.discovery_last_success_at(kind)?.is_none() {
+            return Ok(0);
+        }
+        if self.has_preparation(kind)? {
+            return Ok(0);
+        }
+        Ok(self
+            .config
+            .ordinary_idle_extension_cap(kind, base_delay, participation_remaining, true))
+    }
+
+    pub(in crate::runtime) fn apply_ordinary_idle_extension(
+        &mut self,
+        kind: LaneId,
+        extension_seconds: u64,
+    ) -> Result<()> {
+        let idx = crate::runtime::registry::lane_index(kind);
+        let Some(base_deadline) = self.ordinary_base_deadline[idx] else {
+            return Ok(());
+        };
+        if extension_seconds == 0 {
+            if self.store.next_at(kind)? > base_deadline {
+                self.store.defer_until(kind, base_deadline)?;
+            }
+            return Ok(());
+        }
+        let extended =
+            base_deadline.saturating_add(crate::decision::pacing::sat_i64(extension_seconds));
+        self.store.defer_until(kind, extended)?;
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn evaluate_answer_idle_extension(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        phase: &str,
+        model_or_loop_occupied: bool,
+    ) -> Result<u64> {
+        let eligible = !model_or_loop_occupied
+            && challenge.answered
+            && self.scoped_observation_current(LaneId::Answer, observation)?
+            && self
+                .store
+                .lane_participation_stamp_current(LaneId::Answer, &observation.stamp)?
+            && !self
+                .store
+                .lane_has_non_terminal_operations(LaneId::Answer, Some(challenge.epoch))?;
+        let base_delay = self.ordinary_discovery_delay(LaneId::Answer, phase);
+        self.compute_ordinary_idle_extension(LaneId::Answer, base_delay, None, eligible)
+    }
+
+    pub(in crate::runtime) fn evaluate_mine_idle_extension(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        phase: &str,
+        completed_at: i64,
+    ) -> Result<u64> {
+        let each_epoch = self.config.capabilities.mine.schedule.each_epoch;
+        let participation_remaining = if each_epoch {
+            None
+        } else {
+            let next_participation = self.store.participation_next_at(LaneId::Mine)?;
+            if next_participation <= completed_at {
+                return Ok(0);
+            }
+            Some((next_participation - completed_at) as u64)
+        };
+        let eligible = self.scoped_observation_current(LaneId::Mine, observation)?
+            && self
+                .store
+                .lane_participation_stamp_current(LaneId::Mine, &observation.stamp)?
+            && self
+                .store
+                .latest_mine_completed_for_epoch(challenge.epoch)?;
+        let base_delay = self.ordinary_discovery_delay(LaneId::Mine, phase);
+        self.compute_ordinary_idle_extension(
+            LaneId::Mine,
+            base_delay,
+            participation_remaining,
+            eligible,
+        )
+    }
+
+    pub(in crate::runtime) fn lane_has_non_terminal_operations(
+        &self,
+        kind: LaneId,
+    ) -> Result<bool> {
+        self.store.lane_has_non_terminal_operations(kind, None)
+    }
+
+    pub(in crate::runtime) fn evaluate_and_apply_judge_idle_extension(
+        &mut self,
+        eligible: bool,
+    ) -> Result<()> {
+        let base_delay = self.ordinary_discovery_delay(LaneId::Judge, "judge:poll");
+        let ext =
+            self.compute_ordinary_idle_extension(LaneId::Judge, base_delay, None, eligible)?;
+        self.apply_ordinary_idle_extension(LaneId::Judge, ext)
     }
 
     pub(in crate::runtime) fn stage_ordinary_challenge(&mut self, kind: LaneId) {
@@ -676,9 +814,49 @@ impl HostAccess {
         self.prepass_challenge_completions()?;
         self.ctx.collect_identity()?;
         self.ctx.collect_effect()?;
+        let mut pending_answer_ext: Option<(u64, u64, bool)> = None;
+        let mut pending_mine_ext: Option<(u64, u64, bool)> = None;
+        if let Some((flight_id, phase_locked, ext)) = self
+            .lanes
+            .answer
+            .collect_with_idle_hint(&mut AnswerServices::new(&mut self.ctx))?
+        {
+            pending_answer_ext = Some((flight_id, ext, phase_locked));
+        }
         self.lanes
-            .iter_mut()
-            .try_for_each(|mut lane| lane.collect(&mut self.ctx))
+            .judge
+            .collect(&mut GradeServices::new(&mut self.ctx))?;
+        if let Some((flight_id, phase_locked, ext)) = self
+            .lanes
+            .mine
+            .collect_with_idle_hint(&mut MineServices::new(&mut self.ctx))?
+        {
+            pending_mine_ext = Some((flight_id, ext, phase_locked));
+        }
+        // Apply completion-time W3 idle extensions, honoring the earlier-safe-deadline
+        // rule for phase-locked shared Answer+Mine flights (never delaying a non-idle sibling).
+        match (pending_answer_ext, pending_mine_ext) {
+            (Some((a_fid, a_ext, true)), Some((m_fid, m_ext, true)))
+                if a_fid == m_fid && self.ctx.answer_mine_phase_locked() =>
+            {
+                let shared_ext = a_ext.min(m_ext);
+                self.ctx
+                    .apply_ordinary_idle_extension(LaneId::Answer, shared_ext)?;
+                self.ctx
+                    .apply_ordinary_idle_extension(LaneId::Mine, shared_ext)?;
+            }
+            (answer, mine) => {
+                if let Some((_, a_ext, _)) = answer {
+                    self.ctx
+                        .apply_ordinary_idle_extension(LaneId::Answer, a_ext)?;
+                }
+                if let Some((_, m_ext, _)) = mine {
+                    self.ctx
+                        .apply_ordinary_idle_extension(LaneId::Mine, m_ext)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Flush Answer/Mine ordinary `/challenge` intents staged during Pass 1 into sealed

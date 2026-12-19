@@ -303,7 +303,7 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
-- **Rollback-safe `v0.5.1 <-> v0.6.0` (native harnesses only):** stays on journal
+- **Rollback-safe `v0.6.0 <-> v0.7.0` (default/omitted overrides):** stays on journal
   format `5` with zero schema migration; `--drain-seconds` drains active
   AnswerLoop runs cleanly before restarting the controller. **Spool upgrade
   floor:** once a host has executed `harness = "spool"`, downgrading below
@@ -335,13 +335,13 @@ agmi update --migrate            # optional: when a format migration runs, stay 
   parsing manifests; `install.sh` and `<= v0.4.4` network updates verify
   `SHA256SUMS` over HTTPS only
   ([key custody & rotation](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
-- **Formal decision kernels:** Eight `#![forbid(unsafe_code)]`, dependency-free
+- **Formal decision kernels:** Nine `#![forbid(unsafe_code)]`, dependency-free
   policy kernels (`outcome`, `lifecycle`, `answer_loop`, `reconciliation`,
-  `fairness`, `update_policy`, `origin_routing`, `rebind`) are verified with pinned
-  Lean 4 (`v4.36.0`), a differential Rust/Lean lockstep oracle, and Kani
-  (`0.68.0`) bounded harnesses
+  `fairness`, `update_policy`, `origin_routing`, `rebind`, `pacing`) are verified
+  with pinned Lean 4 (`v4.36.0`), a differential Rust/Lean lockstep oracle, and
+  Kani (`0.68.0`) bounded harnesses with CI-checked `kani::cover!` non-vacuity
   ([`tools/verify-formal.py`](tools/verify-formal.py)).
-- **Runtime TCB:** Proofs cover only the eight pure kernels under stated bounds;
+- **Runtime TCB:** Proofs cover only the nine pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
   external harnesses, and operational key custody remain outside the proofs
   ([TCB & trust boundaries](SECURITY.md#formal-verification-tcb-boundaries)).

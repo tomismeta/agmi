@@ -1475,6 +1475,28 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       maxCeilingSeconds := maxCeilingSeconds
     }
     pure (encodeI64 res)
+  | "P.extension_cap" =>
+    if args.size != 8 then
+      throw "P.extension_cap expects 8 arguments"
+    let poll ← parseU64 args[0]!
+    let maxAge ← parseU64 args[1]!
+    let jitter ← parseU64 args[2]!
+    let configuredCap ← parseU64 args[3]!
+    let baseDelay ← parseU64 args[4]!
+    let cycleFloorCap ← parseU64 args[5]!
+    let participationRemaining ← parseOption parseU64 args[6]!
+    let eligible ← parseBool args[7]!
+    let res := Agmi.Pacing.optionalExtensionCap {
+      poll := poll,
+      maxAge := maxAge,
+      jitter := jitter,
+      configuredCap := configuredCap,
+      baseDelay := baseDelay,
+      cycleFloorCap := cycleFloorCap,
+      participationRemaining := participationRemaining,
+      eligible := eligible
+    }
+    pure (Json.str (toString res.val))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

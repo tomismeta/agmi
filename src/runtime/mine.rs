@@ -47,12 +47,20 @@ impl MineLane {
         }
     }
     pub(super) fn collect(&mut self, services: &mut MineServices<'_>) -> Result<()> {
+        let _ = self.collect_with_idle_hint(services)?;
+        Ok(())
+    }
+
+    pub(super) fn collect_with_idle_hint(
+        &mut self,
+        services: &mut MineServices<'_>,
+    ) -> Result<Option<(u64, bool, u64)>> {
         services.collect_reconciliation()?;
         match self.read.as_mut() {
-            None => return Ok(()),
+            None => return Ok(None),
             Some(ChallengeReadSlot::Ordinary(claim)) => {
                 let Some(outcome) = services.take_settled_ordinary_challenge(claim) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.take() else {
                     unreachable!("ordinary mine challenge slot");
@@ -60,17 +68,25 @@ impl MineLane {
                 if let Some((challenge, observation)) =
                     services.finish_ordinary_challenge(&claim, &outcome)?
                 {
+                    let ext = services.evaluate_mine_idle_extension(
+                        &challenge,
+                        &observation,
+                        claim.shared_phase_locked,
+                        outcome.completed_at,
+                    )?;
                     self.observed = Some(ObservedChallenge {
                         challenge,
                         observation,
                     });
+                    return Ok(Some((claim.flight_id, claim.shared_phase_locked, ext)));
                 }
-                return Ok(());
+                services.withdraw_ordinary_idle_extension()?;
+                return Ok(None);
             }
             Some(ChallengeReadSlot::Targeted(slot)) => {
                 if slot.buffered.is_none() {
                     let Some(result) = slot.flight.take() else {
-                        return Ok(());
+                        return Ok(None);
                     };
                     slot.buffered = Some(result);
                 }
@@ -86,11 +102,13 @@ impl MineLane {
         } = *slot;
         let result = buffered.expect("buffered targeted mine challenge result");
         let Some(response) = services.finish_read(&flight, result)? else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(challenge) = services.observe_challenge(&flight, &response)? else {
-            return Ok(());
+            return Ok(None);
         };
+        // Targeted read may withdraw active idle relaxation (never grant or rebase).
+        services.withdraw_ordinary_idle_extension()?;
         let observation = services.observation(&flight)?;
         services.participation(
             &observation,
@@ -102,7 +120,7 @@ impl MineLane {
         )?;
         let binding = services.binding(&op)?;
         if !services.draft_current(&binding)? {
-            return Ok(());
+            return Ok(None);
         }
         let expected_prefix = format!("{}:", challenge.epoch);
         let supersession_detail =
@@ -134,7 +152,7 @@ impl MineLane {
                 supersession_detail,
             )?;
         }
-        Ok(())
+        Ok(None)
     }
     pub(super) fn plan(&mut self, services: &mut MineServices<'_>) -> Result<()> {
         if let Some(ready) = self.ready.as_ref()

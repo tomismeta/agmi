@@ -3514,6 +3514,157 @@ mode = "manual"
                 f"PASS [15/15]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
                 f"(origin_delivery_windows + legacy origin_delivery, binding-scoped retired_404 ack, supersession/timeout metadata, operational_disposition & --outstanding/--recent parity)"
             )
+
+            # Case 16: Bidirectional v0.6.0 <-> v0.7.0 pacing & relaxed-schedule rollback matrix.
+            # Verifies all 5 schedule/restriction admission cases on candidate-written format-5 state:
+            #   (1) relaxed schedule.next_at with intact last_success_at -> prior clamps safely to at+61,
+            #   (2) intervening targeted read advancing last_success_at -> both versions stay bounded,
+            #   (3) failed targeted read after relaxed schedule -> failure backoff dominates on both,
+            #   (4) missing last_success_at (post-rebind) with future schedule -> candidate grants no
+            #       new extension and neither version stalls unexpectedly,
+            #   (5) retained server restriction floor preserved verbatim across candidate <-> prior.
+            # Use active `mine` lane (configured active in Case 15 with default 120/120/30 schedule),
+            # unpaused with cleared Case 15 restrictions/participation so discovery clamping projects directly.
+            t16_base = int(time.time())
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute("UPDATE control SET paused=0 WHERE singleton=1")
+            con.execute("UPDATE lane_control SET paused=0 WHERE lane='mine'")
+            con.execute(
+                "UPDATE runtime_state SET observed_at=?, controller_stopped=0 WHERE singleton=1",
+                (t16_base,),
+            )
+            con.execute("DELETE FROM request_restrictions")
+            con.execute("DELETE FROM operations WHERE kind='mine'")
+            con.execute("DELETE FROM schedule WHERE kind='mine:participation'")
+            # Subcase 1: relaxed schedule.next_at (at + 105) with intact last_success_at (at)
+            con.execute(
+                "INSERT OR REPLACE INTO schedule(kind, next_at) VALUES ('mine', ?)",
+                (t16_base + 105,),
+            )
+            con.execute(
+                """INSERT OR REPLACE INTO read_state(owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, last_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
+                   VALUES ('mine', 'discovery', 'challenge', NULL, NULL, 0, 0, 0, ?, ?, ?, 200, 0, 0, 0)""",
+                (t16_base, t16_base, t16_base),
+            )
+            con.commit()
+            con.close()
+            st16_cand = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            st16_prior = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            cand_mine_next = st16_cand["work"]["mine"]["next_at"]
+            prior_mine_next = st16_prior["work"]["mine"]["next_at"]
+            check(
+                cand_mine_next is not None and cand_mine_next == t16_base + 105,
+                f"case 16.1 candidate mine next_at mismatch: {cand_mine_next} vs {t16_base + 105} (work={st16_cand['work']['mine']})",
+            )
+            check(
+                prior_mine_next is not None and prior_mine_next == t16_base + 61,
+                f"case 16.1 prior failed to clamp relaxed schedule to half-age+1: {prior_mine_next} vs {t16_base + 61} (work={st16_prior['work']['mine']})",
+            )
+
+            # Real admission verification: with last_success_at = now - 70 and relaxed schedule.next_at = now + 35,
+            # candidate keeps discovery deferred (within M+E=105), while prior clamps to now - 9 (overdue -> dispatches 1 GET!).
+            t16_adm = int(time.time())
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute(
+                "INSERT OR REPLACE INTO schedule(kind, next_at) VALUES ('mine', ?)",
+                (t16_adm + 35,),
+            )
+            con.execute(
+                "UPDATE read_state SET last_success_at=?, in_flight=0, failures=0, local_next_at=0 WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
+                (t16_adm - 70,),
+            )
+            con.commit()
+            con.close()
+            st16_adm_c = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            st16_adm_p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            check(
+                st16_adm_c["work"]["mine"]["next_at"] == t16_adm + 35
+                and st16_adm_p["work"]["mine"]["next_at"] <= t16_adm + 2,
+                f"case 16.1b admission parity mismatch: c={st16_adm_c['work']['mine']} p={st16_adm_p['work']['mine']}",
+            )
+            # Restore Subcase 1 state for Subcases 2-5
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute(
+                "INSERT OR REPLACE INTO schedule(kind, next_at) VALUES ('mine', ?)",
+                (t16_base + 105,),
+            )
+            con.execute(
+                "UPDATE read_state SET last_success_at=? WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
+                (t16_base,),
+            )
+            con.commit()
+            con.close()
+
+            # Subcase 2: intervening targeted read advances last_success_at by +20s -> both bounded
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute(
+                "UPDATE read_state SET last_success_at=? WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
+                (t16_base + 20,),
+            )
+            con.commit()
+            con.close()
+            st16_2c = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            st16_2p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            check(
+                st16_2c["work"]["mine"]["next_at"] == t16_base + 105
+                and st16_2p["work"]["mine"]["next_at"] == t16_base + 81,
+                f"case 16.2 intervening targeted read bounds violated: c={st16_2c['work']['mine']} p={st16_2p['work']['mine']}",
+            )
+
+            # Subcase 3: failed read after relaxed schedule -> failure backoff dominates on both
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute(
+                "UPDATE read_state SET failures=1, local_next_at=? WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
+                (t16_base + 240,),
+            )
+            con.commit()
+            con.close()
+            st16_3c = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            st16_3p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            check(
+                st16_3c["work"]["mine"]["next_at"] >= t16_base + 240
+                and st16_3p["work"]["mine"]["next_at"] >= t16_base + 240,
+                f"case 16.3 failure backoff did not dominate: c={st16_3c['work']['mine']} p={st16_3p['work']['mine']}",
+            )
+
+            # Subcase 4: missing last_success_at (post-rebind) with future schedule -> preserved without error on both
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute(
+                "UPDATE read_state SET failures=0, local_next_at=0, last_success_at=NULL WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO schedule(kind, next_at) VALUES ('mine', ?)",
+                (t16_base + 75,),
+            )
+            con.commit()
+            con.close()
+            st16_4c = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            st16_4p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            check(
+                st16_4c["work"]["mine"]["next_at"] == t16_base + 75
+                and st16_4p["work"]["mine"]["next_at"] == t16_base + 75,
+                f"case 16.4 post-rebind missing last_success_at altered schedule: c={st16_4c['work']['mine']} p={st16_4p['work']['mine']}",
+            )
+
+            # Subcase 5: retained conservative/server floor preserved verbatim on both versions
+            con = sqlite3.connect(pos_state / "state.sqlite3")
+            con.execute(
+                "UPDATE read_state SET last_success_at=?, retained_conservative_floor=? WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
+                (t16_base, t16_base + 300),
+            )
+            con.commit()
+            con.close()
+            st16_5c = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            st16_5p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            check(
+                st16_5c["work"]["mine"]["next_at"] == t16_base + 300
+                and st16_5p["work"]["mine"]["next_at"] == t16_base + 300,
+                f"case 16.5 retained floor not preserved: c={st16_5c['work']['mine']} p={st16_5p['work']['mine']}",
+            )
+            print(
+                f"PASS [16/16]: bidirectional {c_lbl}<->{p_lbl} pacing & relaxed-schedule rollback matrix "
+                f"(relaxed clamp, targeted advance, failure backoff dominance, missing last_success_at post-rebind, retained floor parity)"
+            )
         finally:
             fb_srv_a.shutdown()
             fb_srv_b.shutdown()

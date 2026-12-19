@@ -8,6 +8,8 @@ def i64Bias : Nat := 2 ^ 63
 def i64MaxInt : Int := (2 ^ 63 : Int) - 1
 def i64MinInt : Int := -(2 ^ 63 : Int)
 def u64Max : Nat := 2 ^ 64 - 1
+def maxIdleExtensionSeconds : U64 := ⟨15, by decide⟩
+def freshnessMarginSeconds : U64 := ⟨15, by decide⟩
 
 def i64ToInt (x : I64) : Int :=
   (x.val : Int) - (i64Bias : Int)
@@ -71,6 +73,31 @@ structure DurableDeadlineInput where
   serverNotBefore : I64
   maxCeilingSeconds : U64
   deriving DecidableEq, Repr
+
+structure ExtensionCapInput where
+  poll : U64
+  maxAge : U64
+  jitter : U64
+  configuredCap : U64
+  baseDelay : U64
+  cycleFloorCap : U64
+  participationRemaining : Option U64
+  eligible : Bool
+  deriving DecidableEq, Repr
+
+def optionalExtensionCap (input : ExtensionCapInput) : U64 :=
+  if !input.eligible then
+    ⟨0, by decide⟩
+  else
+    let hard := u64Min input.configuredCap maxIdleExtensionSeconds
+    let pollJitter := u64SatSub (u64SatAdd input.poll input.jitter) input.baseDelay
+    let freshness := u64SatSub (u64SatSub (u64SatSub input.maxAge freshnessMarginSeconds) ⟨1, by decide⟩) input.baseDelay
+    let cycleFloor := u64SatSub input.cycleFloorCap input.baseDelay
+    let participation :=
+      match input.participationRemaining with
+      | none => ⟨u64Max, by decide⟩
+      | some rem => u64SatSub (u64SatSub rem ⟨1, by decide⟩) input.baseDelay
+    u64Min (u64Min (u64Min hard pollJitter) (u64Min freshness cycleFloor)) participation
 
 def ordinarySpreadWindow (poll maxAge jitter : U64) : U64 :=
   let half := halfAgeCap maxAge
@@ -268,6 +295,144 @@ theorem healthy_in_range_preserves_schedule
     rw [i64ToInt_le_iff] at hb
     dsimp only
     rw [i64MaxVal_val, i64MaxVal_val, i64MinVal_val]
+    omega
+
+private def partBoundNat (baseDelay : U64) : Option U64 → Nat
+  | none => u64Max
+  | some rem => rem.val - 1 - baseDelay.val
+
+private theorem optionalExtensionCap_val_eligible
+    (input : ExtensionCapInput)
+    (hel : input.eligible = true) :
+    (optionalExtensionCap input).val =
+      min (min (min (min input.configuredCap.val maxIdleExtensionSeconds.val)
+            (min (input.poll.val + input.jitter.val) u64Max - input.baseDelay.val))
+          (min (input.maxAge.val - freshnessMarginSeconds.val - 1 - input.baseDelay.val)
+            (input.cycleFloorCap.val - input.baseDelay.val)))
+        (partBoundNat input.baseDelay input.participationRemaining) := by
+  unfold optionalExtensionCap
+  simp only [hel, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  rw [u64Min_val, u64Min_val, u64Min_val, u64Min_val, u64Min_val,
+      u64SatSub_val, u64SatAdd_val, u64SatSub_val, u64SatSub_val, u64SatSub_val, u64SatSub_val]
+  cases input.participationRemaining with
+  | none => rfl
+  | some rem => rfl
+
+theorem extension_zero_when_ineligible_or_zero_cap
+    (input : ExtensionCapInput)
+    (h : input.eligible = false ∨ input.configuredCap.val = 0) :
+    (optionalExtensionCap input).val = 0 := by
+  cases h with
+  | inl hel =>
+    unfold optionalExtensionCap
+    simp [hel]
+  | inr hcap =>
+    cases hel : input.eligible with
+    | false =>
+      unfold optionalExtensionCap
+      simp [hel]
+    | true =>
+      rw [optionalExtensionCap_val_eligible input hel]
+      omega
+
+theorem extension_respects_all_caps (input : ExtensionCapInput) :
+    let ext := optionalExtensionCap input
+    ext.val ≤ min input.configuredCap.val maxIdleExtensionSeconds.val ∧
+    (ext.val > 0 →
+      input.baseDelay.val + ext.val ≤ input.poll.val + input.jitter.val ∧
+      input.baseDelay.val + ext.val + 1 + freshnessMarginSeconds.val ≤ input.maxAge.val ∧
+      input.baseDelay.val + ext.val ≤ input.cycleFloorCap.val ∧
+      (∀ rem, input.participationRemaining = some rem → input.baseDelay.val + ext.val + 1 ≤ rem.val)) := by
+  dsimp
+  cases hel : input.eligible with
+  | false =>
+    have hz : (optionalExtensionCap input).val = 0 :=
+      extension_zero_when_ineligible_or_zero_cap input (Or.inl hel)
+    omega
+  | true =>
+    have hv := optionalExtensionCap_val_eligible input hel
+    refine ⟨by omega, ?_⟩
+    intro hpos
+    refine ⟨by omega, by omega, by omega, ?_⟩
+    intro rem hrem
+    rw [hrem] at hv
+    dsimp [partBoundNat] at hv
+    omega
+
+theorem extension_bounded_by_policy_ceiling
+    (poll maxAge jitter configuredCap cycleFloorCap d m : U64)
+    (participationRemaining : Option U64)
+    (eligible : Bool)
+    (hdm : d.val ≤ m.val) :
+    d.val + (optionalExtensionCap {
+      poll := poll,
+      maxAge := maxAge,
+      jitter := jitter,
+      configuredCap := configuredCap,
+      baseDelay := d,
+      cycleFloorCap := cycleFloorCap,
+      participationRemaining := participationRemaining,
+      eligible := eligible
+    }).val ≤
+    m.val + (optionalExtensionCap {
+      poll := poll,
+      maxAge := maxAge,
+      jitter := jitter,
+      configuredCap := configuredCap,
+      baseDelay := m,
+      cycleFloorCap := cycleFloorCap,
+      participationRemaining := none,
+      eligible := true
+    }).val := by
+  let rhsIn : ExtensionCapInput := {
+    poll := poll,
+    maxAge := maxAge,
+    jitter := jitter,
+    configuredCap := configuredCap,
+    baseDelay := m,
+    cycleFloorCap := cycleFloorCap,
+    participationRemaining := none,
+    eligible := true
+  }
+  have hrhs := optionalExtensionCap_val_eligible rhsIn rfl
+  cases eligible with
+  | false =>
+    have hlhs : (optionalExtensionCap {
+      poll := poll,
+      maxAge := maxAge,
+      jitter := jitter,
+      configuredCap := configuredCap,
+      baseDelay := d,
+      cycleFloorCap := cycleFloorCap,
+      participationRemaining := participationRemaining,
+      eligible := false
+    }).val = 0 := by
+      unfold optionalExtensionCap
+      rfl
+    omega
+  | true =>
+    let lhsIn : ExtensionCapInput := {
+      poll := poll,
+      maxAge := maxAge,
+      jitter := jitter,
+      configuredCap := configuredCap,
+      baseDelay := d,
+      cycleFloorCap := cycleFloorCap,
+      participationRemaining := participationRemaining,
+      eligible := true
+    }
+    have hlhs := optionalExtensionCap_val_eligible lhsIn rfl
+    have hpart : partBoundNat d participationRemaining ≤ u64Max := by
+      cases participationRemaining with
+      | none => exact Nat.le_refl _
+      | some rem =>
+        dsimp [partBoundNat, u64Max]
+        have hlt := rem.isLt
+        omega
+    dsimp [lhsIn, partBoundNat] at hlhs
+    dsimp [rhsIn, partBoundNat] at hrhs
+    change d.val + (optionalExtensionCap lhsIn).val ≤ m.val + (optionalExtensionCap rhsIn).val
+    rw [hlhs, hrhs]
     omega
 
 end Agmi.Pacing

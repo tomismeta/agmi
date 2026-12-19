@@ -471,6 +471,29 @@ impl JudgeLane {
                 // the sweep's origin observation expiry.
                 if active_target.is_none() && self.sweep.is_none() {
                     services.record_ordinary_discovery_applied()?;
+                    // Derive W3 Judge idle eligibility directly from this completed ordinary
+                    // offset-0 atomic raw-empty inventory before dropping or reusing it.
+                    let atomic_empty = offset == 0
+                        && rows_empty
+                        && page_complete
+                        && !self.model.occupied()
+                        && self.target_cursor.is_none()
+                        && services.inventory_offset()? == 0
+                        && self
+                            .inventory
+                            .as_ref()
+                            .is_some_and(|inv| !inv.more && inv.ids.is_empty())
+                        && self
+                            .inventory
+                            .as_ref()
+                            .map(|inv| inv.atomic_complete_snapshot(services))
+                            .transpose()?
+                            .unwrap_or(false)
+                        && !services.has_non_terminal_judge_operations()?;
+                    services.evaluate_and_apply_judge_idle_extension(atomic_empty)?;
+                } else if active_target.is_some() && !rows_empty {
+                    // Targeted read observing work withdraws any active ordinary idle extension.
+                    services.withdraw_ordinary_idle_extension()?;
                 }
                 if let Some(selected) = self.selected.as_ref()
                     && services.observation_current(&selected.observation)?

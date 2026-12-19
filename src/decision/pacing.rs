@@ -1,9 +1,24 @@
 #![forbid(unsafe_code)]
 
+pub(crate) const MAX_IDLE_EXTENSION_SECONDS: u64 = 15;
+pub(crate) const FRESHNESS_MARGIN_SECONDS: u64 = 15;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadPurpose {
     Ordinary,
     Targeted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtensionCapInput {
+    pub poll: u64,
+    pub max_age: u64,
+    pub jitter: u64,
+    pub configured_cap: u64,
+    pub base_delay: u64,
+    pub cycle_floor_cap: u64,
+    pub participation_remaining: Option<u64>,
+    pub eligible: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +105,31 @@ pub(crate) const fn base_cadence(
     }
 }
 
+pub(crate) const fn optional_extension_cap(input: ExtensionCapInput) -> u64 {
+    if !input.eligible {
+        return 0;
+    }
+    let hard = min_u64(input.configured_cap, MAX_IDLE_EXTENSION_SECONDS);
+    let poll_jitter = input
+        .poll
+        .saturating_add(input.jitter)
+        .saturating_sub(input.base_delay);
+    let freshness = input
+        .max_age
+        .saturating_sub(FRESHNESS_MARGIN_SECONDS)
+        .saturating_sub(1)
+        .saturating_sub(input.base_delay);
+    let cycle_floor = input.cycle_floor_cap.saturating_sub(input.base_delay);
+    let participation = match input.participation_remaining {
+        None => u64::MAX,
+        Some(rem) => rem.saturating_sub(1).saturating_sub(input.base_delay),
+    };
+    min_u64(
+        min_u64(min_u64(hard, poll_jitter), min_u64(freshness, cycle_floor)),
+        participation,
+    )
+}
+
 pub(crate) const fn clamp_durable_deadline(input: DurableDeadlineInput) -> i64 {
     let local = if input.backoff_failures > 0 {
         input.backoff_next_at
@@ -110,8 +150,9 @@ pub(crate) const fn clamp_durable_deadline(input: DurableDeadlineInput) -> i64 {
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        DurableDeadlineInput, ReadPurpose, base_cadence, clamp_durable_deadline,
-        ordinary_spread_window, sat_i64,
+        DurableDeadlineInput, ExtensionCapInput, FRESHNESS_MARGIN_SECONDS,
+        MAX_IDLE_EXTENSION_SECONDS, ReadPurpose, base_cadence, clamp_durable_deadline,
+        optional_extension_cap, ordinary_spread_window, sat_i64,
     };
 
     #[kani::proof]
@@ -226,6 +267,67 @@ mod kani_proofs {
         );
         kani::cover!(max_ceiling_seconds > i64::MAX as u64);
     }
+
+    #[kani::proof]
+    fn p_extension_caps_and_policy_ceiling() {
+        let poll: u64 = kani::any();
+        let max_age: u64 = kani::any();
+        let jitter: u64 = kani::any();
+        let configured_cap: u64 = kani::any();
+        let raw_stagger: u64 = kani::any();
+        let cycle_floor_cap: u64 = kani::any();
+        let participation_remaining: Option<u64> =
+            if kani::any() { Some(kani::any()) } else { None };
+        let eligible: bool = kani::any();
+
+        let ord = base_cadence(poll, max_age, jitter, ReadPurpose::Ordinary, raw_stagger);
+        let d = ord.delay;
+        let m = ord.max_delay;
+        let ext = optional_extension_cap(ExtensionCapInput {
+            poll,
+            max_age,
+            jitter,
+            configured_cap,
+            base_delay: d,
+            cycle_floor_cap,
+            participation_remaining,
+            eligible,
+        });
+        let policy_e = optional_extension_cap(ExtensionCapInput {
+            poll,
+            max_age,
+            jitter,
+            configured_cap,
+            base_delay: m,
+            cycle_floor_cap,
+            participation_remaining: None,
+            eligible: true,
+        });
+
+        if !eligible || configured_cap == 0 {
+            assert_eq!(ext, 0);
+        }
+        assert!(ext <= configured_cap.min(MAX_IDLE_EXTENSION_SECONDS));
+        if ext > 0 {
+            assert!((d as u128) + (ext as u128) <= (poll as u128) + (jitter as u128));
+            assert!(
+                (d as u128) + (ext as u128) + 1 + (FRESHNESS_MARGIN_SECONDS as u128)
+                    <= max_age as u128
+            );
+            assert!((d as u128) + (ext as u128) <= cycle_floor_cap as u128);
+            if let Some(rem) = participation_remaining {
+                assert!((d as u128) + (ext as u128) + 1 <= rem as u128);
+            }
+        }
+        // Composition theorem: relaxed delay at any legal D <= M never exceeds M + E(M).
+        assert!((d as u128) + (ext as u128) <= (m as u128) + (policy_e as u128));
+
+        kani::cover!(!eligible && ext == 0);
+        kani::cover!(eligible && configured_cap == 0 && ext == 0);
+        kani::cover!(eligible && ext > 0 && ext == MAX_IDLE_EXTENSION_SECONDS);
+        kani::cover!(eligible && ext > 0 && ext < configured_cap.min(MAX_IDLE_EXTENSION_SECONDS));
+        kani::cover!(eligible && participation_remaining.is_some() && ext > 0);
+    }
 }
 
 #[cfg(test)]
@@ -328,5 +430,78 @@ mod tests {
             max_ceiling_seconds: 60,
         });
         assert_eq!(no_success, 2_500);
+    }
+
+    #[test]
+    fn optional_extension_defaults_composition_and_tiny_ages() {
+        // Defaults 120/120/30: D=90 gets max 14s (90+14+1=105 <= 120-15), D=60 gets 15s (76 <= 105).
+        let e_at_m = optional_extension_cap(ExtensionCapInput {
+            poll: 120,
+            max_age: 120,
+            jitter: 30,
+            configured_cap: 15,
+            base_delay: 90,
+            cycle_floor_cap: 271,
+            participation_remaining: None,
+            eligible: true,
+        });
+        assert_eq!(e_at_m, 14);
+        let e_at_60 = optional_extension_cap(ExtensionCapInput {
+            poll: 120,
+            max_age: 120,
+            jitter: 30,
+            configured_cap: 15,
+            base_delay: 60,
+            cycle_floor_cap: 271,
+            participation_remaining: None,
+            eligible: true,
+        });
+        assert_eq!(e_at_60, 15);
+        assert!(60 + e_at_60 <= 90 + e_at_m);
+
+        // Zero cap or ineligible returns 0; tiny max_age saturates cleanly to 0.
+        assert_eq!(
+            optional_extension_cap(ExtensionCapInput {
+                poll: 120,
+                max_age: 120,
+                jitter: 30,
+                configured_cap: 0,
+                base_delay: 60,
+                cycle_floor_cap: 271,
+                participation_remaining: None,
+                eligible: true,
+            }),
+            0
+        );
+        for tiny_age in [0u64, 1, 10, 30] {
+            let ord = base_cadence(120, tiny_age, 30, ReadPurpose::Ordinary, 0);
+            assert_eq!(
+                optional_extension_cap(ExtensionCapInput {
+                    poll: 120,
+                    max_age: tiny_age,
+                    jitter: 30,
+                    configured_cap: 15,
+                    base_delay: ord.delay,
+                    cycle_floor_cap: 271,
+                    participation_remaining: None,
+                    eligible: true,
+                }),
+                0
+            );
+        }
+        // Participation remaining cap honors +1s rounding.
+        assert_eq!(
+            optional_extension_cap(ExtensionCapInput {
+                poll: 120,
+                max_age: 120,
+                jitter: 30,
+                configured_cap: 15,
+                base_delay: 60,
+                cycle_floor_cap: 271,
+                participation_remaining: Some(66),
+                eligible: true,
+            }),
+            5
+        );
     }
 }

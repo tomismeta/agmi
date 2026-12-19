@@ -768,6 +768,95 @@ impl Store {
         self.read_backoff(key)
     }
 
+    pub(crate) fn discovery_last_success_at(&self, lane: LaneId) -> Result<Option<i64>> {
+        let resource = if lane == LaneId::Judge {
+            "assignments"
+        } else {
+            "challenge"
+        };
+        Ok(self
+            .db
+            .query_row(
+                "SELECT last_success_at FROM read_state
+                 WHERE owner=?1 AND purpose='discovery' AND resource=?2 AND retired=0",
+                params![lane.as_str(), resource],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub(crate) fn lane_has_non_terminal_operations(
+        &self,
+        lane: LaneId,
+        epoch_prefix: Option<u64>,
+    ) -> Result<bool> {
+        let in_list = crate::store::state::OperationState::NON_TERMINAL_SQL_IN_LIST;
+        let exists: bool = if let Some(epoch) = epoch_prefix {
+            self.db.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM operations
+                     WHERE kind=?1 AND work_key>=?2 AND work_key<?3 AND state IN ({in_list}))"
+                ),
+                params![lane.as_str(), format!("{epoch}:"), format!("{epoch};")],
+                |row| row.get(0),
+            )?
+        } else {
+            self.db.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM operations
+                     WHERE kind=?1 AND state IN ({in_list}))"
+                ),
+                [lane.as_str()],
+                |row| row.get(0),
+            )?
+        };
+        Ok(exists)
+    }
+
+    /// Canonical latest-Mine completion check matching `projection.rs:1236-1255`:
+    /// only the latest operation for `epoch` establishes completion (never `mine_epoch_attempted`).
+    pub(crate) fn latest_mine_completed_for_epoch(&self, epoch: u64) -> Result<bool> {
+        let completed_id: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT CASE WHEN state IN ('completed','confirmed','final') THEN id END FROM operations
+                 WHERE kind='mine' AND work_key>=?1 AND work_key<?2 ORDER BY id DESC LIMIT 1",
+                params![format!("{epoch}:"), format!("{epoch};")],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(completed_id.is_some())
+    }
+
+    /// Verify that `runtime_state.lane_participation` for `lane` matches the exact current
+    /// admission stamp (`observation_stamp_matches`) before granting idle relaxation.
+    pub(crate) fn lane_participation_stamp_current(
+        &self,
+        lane: LaneId,
+        stamp: &crate::store::AdmissionStampSnapshot,
+    ) -> Result<bool> {
+        if !Self::observation_stamp_matches(&self.db, lane, stamp)? {
+            return Ok(false);
+        }
+        let stored: Option<String> = self
+            .db
+            .query_row(
+                "SELECT lane_participation FROM runtime_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(raw) = stored else {
+            return Ok(false);
+        };
+        let parsed: Value = serde_json::from_str(&raw)?;
+        let expected = serde_json::to_value(stamp)?;
+        Ok(parsed[lane.as_str()]["stamp"] == expected)
+    }
+
     pub(crate) fn reset_read(&self, key: &ReadKey) -> Result<()> {
         self.continuity()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;

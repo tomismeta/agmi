@@ -42,6 +42,9 @@ macro_rules! common_services {
             pub(super) fn discovery_allowed(&self) -> Result<bool> {
                 self.host.discovery_allowed(LaneId::$lane)
             }
+            pub(super) fn withdraw_ordinary_idle_extension(&mut self) -> Result<()> {
+                self.host.withdraw_ordinary_idle_extension(LaneId::$lane)
+            }
             pub(super) fn finish_read(
                 &mut self,
                 flight: &ReadFlight,
@@ -159,6 +162,25 @@ impl AnswerServices<'_> {
         self.host
             .cancel_ordinary_challenge_claim(LaneId::Answer, claim, deadline)
             .await
+    }
+    pub(super) fn evaluate_answer_idle_extension(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        shared_phase_locked: bool,
+        model_or_loop_occupied: bool,
+    ) -> Result<u64> {
+        let phase = if shared_phase_locked {
+            "challenge:poll"
+        } else {
+            "answer:poll"
+        };
+        self.host.evaluate_answer_idle_extension(
+            challenge,
+            observation,
+            phase,
+            model_or_loop_occupied,
+        )
     }
     pub(super) fn observe_challenge(
         &mut self,
@@ -299,6 +321,12 @@ impl GradeServices<'_> {
         self.host
             .record_ordinary_discovery_applied(LaneId::Judge, crate::store::now())
     }
+    pub(super) fn evaluate_and_apply_judge_idle_extension(&mut self, eligible: bool) -> Result<()> {
+        self.host.evaluate_and_apply_judge_idle_extension(eligible)
+    }
+    pub(super) fn has_non_terminal_judge_operations(&self) -> Result<bool> {
+        self.host.lane_has_non_terminal_operations(LaneId::Judge)
+    }
     pub(super) fn pace_fresh(&mut self, id: i64, target: crate::runtime::host::FreshTarget) {
         self.host.pace_fresh(LaneId::Judge, id, target)
     }
@@ -431,6 +459,21 @@ impl MineServices<'_> {
         self.host
             .cancel_ordinary_challenge_claim(LaneId::Mine, claim, deadline)
             .await
+    }
+    pub(super) fn evaluate_mine_idle_extension(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        shared_phase_locked: bool,
+        completed_at: i64,
+    ) -> Result<u64> {
+        let phase = if shared_phase_locked {
+            "challenge:poll"
+        } else {
+            "mine:poll"
+        };
+        self.host
+            .evaluate_mine_idle_extension(challenge, observation, phase, completed_at)
     }
     pub(super) fn observe_challenge(
         &mut self,

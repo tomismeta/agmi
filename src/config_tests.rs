@@ -283,7 +283,8 @@ fn observation_freshness_is_independent_and_refresh_caps_include_jitter() {
         assert_eq!(config.ordinary_discovery_spread_window(kind), 30);
         assert_eq!(config.ordinary_discovery_cadence(kind, 0).delay, 60);
         assert_eq!(config.ordinary_discovery_cadence(kind, 30).delay, 90);
-        assert_eq!(config.ordinary_discovery_max_ceiling_seconds(kind), 90);
+        // Default policy ceiling = M (90) + E(M=90) (14) = 104.
+        assert_eq!(config.ordinary_discovery_max_ceiling_seconds(kind), 104);
     }
     config.capabilities.answer.timeouts.read_http_seconds = 1;
     config.capabilities.answer.schedule.poll_seconds = 30;
@@ -1432,6 +1433,42 @@ fn coalesce_discovery_defaults_omitted_for_rollback_and_roundtrips_explicit_valu
     // Rollback-safe: omitted when None so N-1 releases with deny_unknown_fields load unmodified configs.
     let serialized = toml::to_string(&config).unwrap();
     assert!(!serialized.contains("coalesce_discovery"));
+    assert!(!serialized.contains("idle_extension_seconds"));
+    for kind in LaneId::ALL {
+        assert_eq!(config.schedule(kind).idle_extension_seconds, None);
+        assert_eq!(config.schedule(kind).effective_idle_extension_seconds(), 15);
+    }
+    let mut custom = config.clone();
+    custom.capabilities.answer.schedule.idle_extension_seconds = Some(0);
+    custom.capabilities.judge.schedule.idle_extension_seconds = Some(7);
+    custom.capabilities.mine.schedule.idle_extension_seconds = Some(15);
+    let custom_toml = toml::to_string(&custom).unwrap();
+    let reparsed: Config = toml::from_str(&custom_toml).unwrap();
+    assert_eq!(
+        reparsed
+            .schedule(LaneId::Answer)
+            .effective_idle_extension_seconds(),
+        0
+    );
+    assert_eq!(
+        reparsed
+            .schedule(LaneId::Judge)
+            .effective_idle_extension_seconds(),
+        7
+    );
+    assert_eq!(
+        reparsed
+            .schedule(LaneId::Mine)
+            .effective_idle_extension_seconds(),
+        15
+    );
+    assert_eq!(
+        reparsed.ordinary_discovery_max_ceiling_seconds(LaneId::Answer),
+        90
+    );
+    let mut invalid = custom.clone();
+    invalid.capabilities.mine.schedule.idle_extension_seconds = Some(16);
+    assert!(invalid.validate().is_err());
 
     let schema = crate::admin::schema();
     let setting = schema["settings"]

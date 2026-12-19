@@ -906,3 +906,403 @@ async fn challenge_401_supersedes_racing_identity_and_credential_rotation_clears
     assert!(!runtime.ctx.challenge_auth_denied);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdraws_without_rebasing()
+ {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.answer.timeouts.read_http_seconds = 30;
+    config.capabilities.mine.timeouts.read_http_seconds = 30;
+    config.capabilities.answer.schedule.poll_seconds = 120;
+    config
+        .capabilities
+        .answer
+        .schedule
+        .observation_max_age_seconds = 120;
+    config.capabilities.answer.schedule.jitter_seconds = 0;
+    config.capabilities.mine.schedule.poll_seconds = 120;
+    config
+        .capabilities
+        .mine
+        .schedule
+        .observation_max_age_seconds = 120;
+    config.capabilities.mine.schedule.jitter_seconds = 0;
+    config.capabilities.mine.schedule.each_epoch = true;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    assert!(runtime.ctx.answer_mine_phase_locked());
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let address = runtime.ctx.config.network.address.clone();
+    let chain = runtime.ctx.config.network.chain.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, request) = accept(&listener).await;
+            if request.contains("/api/hosted/me") {
+                reply(
+                    stream,
+                    200,
+                    None,
+                    json!({"address":address,"chain_id":chain}),
+                )
+                .await;
+                continue;
+            }
+            assert!(request.contains("/api/hosted/challenge"), "{request}");
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            reply(stream, 200, None, challenge_response(12, true).body).await;
+        }
+    });
+
+    // First coalesced ordinary discovery: Answer is positively idle (answered=true and no
+    // non-terminal ops), but Mine has no completed operation for epoch 12 yet. The earlier
+    // safe-deadline rule keeps BOTH lanes at the unextended launch-anchored base deadline.
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    let launch = now();
+    runtime.plan().unwrap();
+    wait_challenge_flight_tasks(&runtime).await;
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    runtime.collect().await.unwrap();
+    assert!(!runtime.lanes.answer.has_read());
+    assert!(!runtime.lanes.mine.has_read());
+    let answer_first = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+    let mine_first = runtime.ctx.store.next_at(LaneId::Mine).unwrap();
+    assert_eq!(answer_first, mine_first);
+    assert!(
+        answer_first >= launch + 61 && answer_first <= launch + 63,
+        "first deadline {answer_first} must stay at unextended base near {}",
+        launch + 61
+    );
+
+    // Seed one completed Mine operation for epoch 12 so latest-Mine completion is positive.
+    let revision = runtime.ctx.config.lane_revision(LaneId::Mine).unwrap();
+    let control = runtime.ctx.store.control().unwrap();
+    let mine_op = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "12:mine-done",
+            "prepared",
+            &json!({}),
+            control,
+            &revision,
+        )
+        .unwrap();
+    {
+        let db =
+            rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE operations SET state='completed' WHERE id=?1",
+            [mine_op.id],
+        )
+        .unwrap();
+    }
+
+    // Second coalesced ordinary discovery: both Answer and Mine are positively idle, so both
+    // receive the +15s extension over their unextended base deadline.
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    let launch = now();
+    runtime.plan().unwrap();
+    wait_challenge_flight_tasks(&runtime).await;
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    runtime.collect().await.unwrap();
+    let answer_extended = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+    let mine_extended = runtime.ctx.store.next_at(LaneId::Mine).unwrap();
+    assert_eq!(answer_extended, mine_extended);
+    assert!(
+        answer_extended >= launch + 75 && answer_extended <= launch + 77,
+        "extended deadline {answer_extended} must be base+15 near {}",
+        launch + 76
+    );
+    let base = answer_extended - 15;
+    assert!(base >= launch + 60 && base <= launch + 62, "{base}");
+
+    // Hot-reload Answer idle extension to 0: Answer's persisted deadline is withdrawn
+    // immediately to its recorded unextended base (never rebased from now), while Mine
+    // retains its relaxed deadline because its schedule did not change.
+    let mut tuned = runtime.ctx.config.clone();
+    tuned.capabilities.answer.schedule.idle_extension_seconds = Some(0);
+    std::fs::write(&runtime.ctx.config_path, toml::to_string(&tuned).unwrap()).unwrap();
+    runtime.reload().unwrap();
+    assert_eq!(
+        runtime
+            .ctx
+            .config
+            .capabilities
+            .answer
+            .schedule
+            .idle_extension_seconds,
+        Some(0)
+    );
+    assert_eq!(runtime.ctx.store.next_at(LaneId::Answer).unwrap(), base);
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Mine).unwrap(),
+        mine_extended
+    );
+
+    server.abort();
+    let _ = server.await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn judge_idle_extension_grants_only_on_atomic_empty_offset_zero_and_rejects_nonempty_or_resumed_cursor()
+ {
+    let judge_config = |base_url: String| {
+        let mut config = Config::default();
+        config.network.base_url = base_url;
+        config.capabilities.judge.mode = Mode::Active;
+        config.capabilities.answer.mode = Mode::Off;
+        config.capabilities.mine.mode = Mode::Off;
+        config.capabilities.judge.timeouts.read_http_seconds = 30;
+        config.capabilities.judge.schedule.poll_seconds = 120;
+        config
+            .capabilities
+            .judge
+            .schedule
+            .observation_max_age_seconds = 120;
+        config.capabilities.judge.schedule.jitter_seconds = 0;
+        config
+    };
+
+    // Subcase A: non-empty offset-0 page must NOT grant an idle extension.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = judge_config(format!("http://{}", listener.local_addr().unwrap()));
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        let body = json!({
+            "assignments": [{
+                "answer_txid": format!("{:064x}", 1),
+                "answer_epoch": 12,
+                "answer": "hello w",
+                "words": ["w"],
+                "min_chars": 4,
+                "max_chars": 50,
+            }],
+            "has_more": false,
+            "offset": 0,
+        });
+        let server = tokio::spawn(async move {
+            let (stream, request) = accept(&listener).await;
+            assert!(request.contains("/api/hosted/assignments"), "{request}");
+            assert!(request.contains("offset=0"), "{request}");
+            reply(stream, 200, None, body).await;
+        });
+        let launch = now();
+        runtime.plan().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                runtime.collect().await.unwrap();
+                if !runtime.lanes.judge.busy() && runtime.ctx.identity.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let next = runtime.ctx.store.next_at(LaneId::Judge).unwrap();
+        assert!(
+            next <= launch + 62,
+            "non-empty page must not extend: {next}"
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    // Subcase B: atomic raw-empty offset-0 inventory DOES extend by +15s.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = judge_config(format!("http://{}", listener.local_addr().unwrap()));
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        let body = json!({"assignments":[],"has_more":false,"offset":0});
+        let server = tokio::spawn(async move {
+            let (stream, request) = accept(&listener).await;
+            assert!(request.contains("/api/hosted/assignments"), "{request}");
+            assert!(request.contains("offset=0"), "{request}");
+            reply(stream, 200, None, body).await;
+        });
+        let launch = now();
+        runtime.plan().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                runtime.collect().await.unwrap();
+                if !runtime.lanes.judge.busy() && runtime.ctx.identity.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let next = runtime.ctx.store.next_at(LaneId::Judge).unwrap();
+        assert!(
+            next >= launch + 75 && next <= launch + 77,
+            "atomic empty offset-0 should extend by 15s: {next}"
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    // Subcase C: resumed cursor > 0 with empty page must NOT grant an extension.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = judge_config(format!("http://{}", listener.local_addr().unwrap()));
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        runtime.ctx.store.set_judge_inventory_offset(100).unwrap();
+        let body = json!({"assignments":[],"has_more":false,"offset":100});
+        let server = tokio::spawn(async move {
+            let (stream, request) = accept(&listener).await;
+            assert!(request.contains("/api/hosted/assignments"), "{request}");
+            assert!(request.contains("offset=100"), "{request}");
+            reply(stream, 200, None, body).await;
+        });
+        let launch = now();
+        runtime.plan().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                runtime.collect().await.unwrap();
+                if !runtime.lanes.judge.busy() && runtime.ctx.identity.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let next = runtime.ctx.store.next_at(LaneId::Judge).unwrap();
+        assert!(
+            next <= launch + 62,
+            "resumed cursor > 0 must not extend: {next}"
+        );
+        runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn targeted_read_withdraws_active_idle_extension_without_granting_one() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.answer.timeouts.read_http_seconds = 30;
+    config.capabilities.answer.schedule.poll_seconds = 120;
+    config
+        .capabilities
+        .answer
+        .schedule
+        .observation_max_age_seconds = 120;
+    config.capabilities.answer.schedule.jitter_seconds = 0;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let address = runtime.ctx.config.network.address.clone();
+    let chain = runtime.ctx.config.network.chain.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, request) = accept(&listener).await;
+            if request.contains("/api/hosted/me") {
+                reply(
+                    stream,
+                    200,
+                    None,
+                    json!({"address":address,"chain_id":chain}),
+                )
+                .await;
+            } else if request.contains("/api/hosted/challenge") {
+                let index = server_hits.fetch_add(1, Ordering::SeqCst);
+                let response = if index == 0 {
+                    challenge_response(12, true)
+                } else {
+                    challenge_response(13, false)
+                };
+                reply(stream, 200, None, response.body).await;
+            } else {
+                reply(stream, 404, None, json!({"error":"unexpected"})).await;
+            }
+        }
+    });
+
+    // Ordinary answered=true poll grants the +15s idle extension.
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    let launch = now();
+    runtime.plan().unwrap();
+    wait_challenge_flight_tasks(&runtime).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    runtime.collect().await.unwrap();
+    let extended = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+    assert!(
+        extended >= launch + 75 && extended <= launch + 77,
+        "ordinary idle poll should extend: {extended}"
+    );
+    let base = extended - 15;
+
+    // A prepared draft triggers a real targeted /challenge read for epoch 13.
+    let epoch13 = parse_challenge(&challenge_response(13, false)).unwrap();
+    let input =
+        serde_json::to_value(runtime.challenge_input(LaneId::Answer, &epoch13).unwrap()).unwrap();
+    let revision = runtime.ctx.config.lane_revision(LaneId::Answer).unwrap();
+    runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Answer,
+            "13:draft",
+            "prepared",
+            &input,
+            runtime.ctx.store.control().unwrap(),
+            &revision,
+        )
+        .unwrap();
+    runtime.plan().unwrap();
+    assert!(runtime.lanes.answer.has_read());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            runtime.collect().await.unwrap();
+            if !runtime.lanes.answer.has_read() && runtime.ctx.identity.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
+        base,
+        "targeted answered=false must withdraw to the base deadline without rebasing"
+    );
+    let observation = runtime
+        .ctx
+        .store
+        .lane_observation(LaneId::Answer)
+        .unwrap()
+        .expect("targeted observation");
+    assert_eq!(observation["epoch"], 13);
+    assert_eq!(observation["answered"], false);
+
+    server.abort();
+    let _ = server.await;
+    runtime.shutdown().await.unwrap();
+}

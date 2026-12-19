@@ -504,6 +504,8 @@ impl HostContext {
             if let Some(identity) = self.identity.as_mut() {
                 identity.superseded = true;
             }
+            let _ = self.withdraw_ordinary_idle_extension(LaneId::Answer);
+            let _ = self.withdraw_ordinary_idle_extension(LaneId::Mine);
         }
     }
 
@@ -1159,6 +1161,8 @@ impl HostContext {
         a_sched.poll_seconds == m_sched.poll_seconds
             && a_sched.observation_max_age_seconds == m_sched.observation_max_age_seconds
             && a_sched.jitter_seconds == m_sched.jitter_seconds
+            && a_sched.effective_idle_extension_seconds()
+                == m_sched.effective_idle_extension_seconds()
             && self.config.timeouts(LaneId::Answer).read_http_seconds
                 == self.config.timeouts(LaneId::Mine).read_http_seconds
     }

@@ -120,14 +120,22 @@ impl AnswerLane {
     }
 
     pub(super) fn collect(&mut self, services: &mut AnswerServices<'_>) -> Result<()> {
+        let _ = self.collect_with_idle_hint(services)?;
+        Ok(())
+    }
+
+    pub(super) fn collect_with_idle_hint(
+        &mut self,
+        services: &mut AnswerServices<'_>,
+    ) -> Result<Option<(u64, bool, u64)>> {
         services.collect_reconciliation()?;
         services.collect_model(&mut self.model)?;
         services.collect_answerloop(&mut self.answerloop)?;
         match self.read.as_mut() {
-            None => return Ok(()),
+            None => return Ok(None),
             Some(ChallengeReadSlot::Ordinary(claim)) => {
                 let Some(outcome) = services.take_settled_ordinary_challenge(claim) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.take() else {
                     unreachable!("ordinary challenge slot");
@@ -138,17 +146,25 @@ impl AnswerLane {
                     if self.answerloop.occupied() {
                         services.observe_answerloop_challenge(&mut self.answerloop, &challenge)?;
                     }
+                    let ext = services.evaluate_answer_idle_extension(
+                        &challenge,
+                        &observation,
+                        claim.shared_phase_locked,
+                        self.model.occupied() || self.answerloop.occupied(),
+                    )?;
                     self.observed = Some(CachedChallengeHint {
                         challenge,
                         observation,
                     });
+                    return Ok(Some((claim.flight_id, claim.shared_phase_locked, ext)));
                 }
-                return Ok(());
+                services.withdraw_ordinary_idle_extension()?;
+                return Ok(None);
             }
             Some(ChallengeReadSlot::Targeted(slot)) => {
                 if slot.buffered.is_none() {
                     let Some(result) = slot.flight.take() else {
-                        return Ok(());
+                        return Ok(None);
                     };
                     slot.buffered = Some(result);
                 }
@@ -164,11 +180,16 @@ impl AnswerLane {
         } = *slot;
         let result = buffered.expect("buffered targeted challenge result");
         let Some(response) = services.finish_read(&flight, result)? else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(challenge) = services.observe_challenge(&flight, &response)? else {
-            return Ok(());
+            return Ok(None);
         };
+        // Targeted read evidence never grants or rebases ordinary cadence, but an
+        // unanswered challenge may withdraw any active ordinary idle extension immediately.
+        if !challenge.answered {
+            services.withdraw_ordinary_idle_extension()?;
+        }
         let observation = services.observation(&flight)?;
         services.participation(&observation, &json!({"source":"validated_challenge","observed_at":flight.completed_at,
             "valid_until":observation.admit_before_unix,
@@ -209,7 +230,7 @@ impl AnswerLane {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn emit_ready_from_proof(

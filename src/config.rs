@@ -1251,6 +1251,14 @@ pub struct Schedule {
     pub discovery_backoff_max_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) queued_job_polling: Option<QueuedJobPolling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_extension_seconds: Option<u64>,
+}
+impl Schedule {
+    pub fn effective_idle_extension_seconds(&self) -> u64 {
+        self.idle_extension_seconds
+            .unwrap_or(crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS)
+    }
 }
 impl Default for Schedule {
     fn default() -> Self {
@@ -1263,6 +1271,7 @@ impl Default for Schedule {
             discovery_retry_seconds: None,
             discovery_backoff_max_seconds: None,
             queued_job_polling: None,
+            idle_extension_seconds: None,
         }
     }
 }
@@ -1281,8 +1290,16 @@ pub struct MineSchedule {
     pub discovery_backoff_max_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) queued_job_polling: Option<QueuedJobPolling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_extension_seconds: Option<u64>,
     pub interval_seconds: u64,
     pub each_epoch: bool,
+}
+impl MineSchedule {
+    pub fn effective_idle_extension_seconds(&self) -> u64 {
+        self.idle_extension_seconds
+            .unwrap_or(crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS)
+    }
 }
 impl Default for MineSchedule {
     fn default() -> Self {
@@ -1295,6 +1312,7 @@ impl Default for MineSchedule {
             discovery_retry_seconds: None,
             discovery_backoff_max_seconds: None,
             queued_job_polling: None,
+            idle_extension_seconds: None,
             interval_seconds: 86400,
             each_epoch: false,
         }
@@ -2470,6 +2488,16 @@ impl Config {
                     )
                 );
             }
+            if let Some(ext) = schedule.idle_extension_seconds {
+                ensure!(
+                    ext <= crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS,
+                    ConfigDiagnostic::model(
+                        kind,
+                        "schedule.idle_extension_seconds",
+                        "Idle extension must be between 0 and 15 seconds."
+                    )
+                );
+            }
             for (field, seconds, allow_zero) in [
                 ("timeouts.http_seconds", timeouts.http_seconds, false),
                 (
@@ -2951,6 +2979,7 @@ impl Config {
                     discovery_retry_seconds: mine.discovery_retry_seconds,
                     discovery_backoff_max_seconds: mine.discovery_backoff_max_seconds,
                     queued_job_polling: mine.queued_job_polling,
+                    idle_extension_seconds: mine.idle_extension_seconds,
                 }
             }
         }
@@ -2991,8 +3020,44 @@ impl Config {
         )
     }
 
+    pub(crate) fn lane_cycle_floor_seconds(&self, kind: LaneId) -> u64 {
+        let schedule = self.schedule(kind);
+        let timeouts = self.timeouts(kind);
+        timeouts
+            .http_seconds
+            .max(timeouts.read_http_seconds)
+            .saturating_add(schedule.poll_seconds)
+            .saturating_add(schedule.jitter_seconds)
+            .saturating_add(self.runtime.shutdown_seconds)
+            .saturating_add(1)
+    }
+
+    pub(crate) fn ordinary_idle_extension_cap(
+        &self,
+        kind: LaneId,
+        base_delay: u64,
+        participation_remaining: Option<u64>,
+        eligible: bool,
+    ) -> u64 {
+        let schedule = self.schedule(kind);
+        crate::decision::pacing::optional_extension_cap(
+            crate::decision::pacing::ExtensionCapInput {
+                poll: schedule.poll_seconds,
+                max_age: schedule.observation_max_age_seconds,
+                jitter: schedule.jitter_seconds,
+                configured_cap: schedule.effective_idle_extension_seconds(),
+                base_delay,
+                cycle_floor_cap: self.lane_cycle_floor_seconds(kind),
+                participation_remaining,
+                eligible,
+            },
+        )
+    }
+
     pub(crate) fn ordinary_discovery_max_ceiling_seconds(&self, kind: LaneId) -> u64 {
-        self.ordinary_discovery_cadence(kind, 0).max_delay
+        let max_delay = self.ordinary_discovery_cadence(kind, 0).max_delay;
+        let max_ext = self.ordinary_idle_extension_cap(kind, max_delay, None, true);
+        max_delay.saturating_add(max_ext)
     }
     pub(crate) fn preparation(&self, kind: LaneId) -> Option<Preparation> {
         match kind {

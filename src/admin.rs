@@ -690,6 +690,7 @@ fn defaults() -> Value {
         schedule["discovery_retry_seconds"] = Value::Null;
         schedule["discovery_backoff_max_seconds"] = Value::Null;
         schedule["queued_job_polling"] = Value::Null;
+        schedule["idle_extension_seconds"] = Value::Null;
     }
     for lane in crate::capability::DESCRIPTORS
         .iter()
@@ -798,6 +799,7 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         Value::Null
             if path.ends_with(".schedule.discovery_retry_seconds")
                 || path.ends_with(".schedule.discovery_backoff_max_seconds")
+                || path.ends_with(".schedule.idle_extension_seconds")
                 || path == "identity.permit_ttl_seconds" =>
         {
             "integer|null"
@@ -857,6 +859,13 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
         setting["minimum"] = json!(1);
         setting["description"] = json!(
             "Maximum discovery evidence age from original read completion, independent of HTTP deadlines. Targeted revalidation clamps to half this age; ordinary background discovery starts at up to half this age plus bounded deterministic spread within nominal freshness headroom; retry floors still apply."
+        );
+    }
+    if path.ends_with(".schedule.idle_extension_seconds") {
+        setting["minimum"] = json!(0);
+        setting["maximum"] = json!(crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS);
+        setting["description"] = json!(
+            "Optional bounded idle extension (0..=15s, defaults to 15 when omitted) added to ordinary background discovery only after positive completion proof and within nominal freshness headroom; set to 0 to disable live via hot-reload."
         );
     }
     if path.starts_with("network.api.") {

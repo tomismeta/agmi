@@ -1,7 +1,8 @@
 use crate::decision::pacing::{
-    BaseCadence, DurableDeadlineInput, ReadPurpose, base_cadence, clamp_durable_deadline,
+    BaseCadence, DurableDeadlineInput, ExtensionCapInput, ReadPurpose, base_cadence,
+    clamp_durable_deadline, optional_extension_cap,
 };
-use crate::{Rng, VectorSink, encode_i64, encode_u8, encode_u32, encode_u64};
+use crate::{Rng, VectorSink, encode_i64, encode_opt_u64, encode_u8, encode_u32, encode_u64};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -18,6 +19,11 @@ pub(crate) struct Coverage {
     clamp_healthy_unclamped: usize,
     clamp_healthy_server_wins: usize,
     clamp_healthy_backoff_wins: usize,
+    ext_ineligible_zero: usize,
+    ext_zero_cap: usize,
+    ext_full_hard_cap: usize,
+    ext_headroom_clamped: usize,
+    ext_participation_clamped: usize,
 }
 
 impl Coverage {
@@ -34,6 +40,11 @@ impl Coverage {
         assert!(self.clamp_healthy_unclamped > 0);
         assert!(self.clamp_healthy_server_wins > 0);
         assert!(self.clamp_healthy_backoff_wins > 0);
+        assert!(self.ext_ineligible_zero > 0);
+        assert!(self.ext_zero_cap > 0);
+        assert!(self.ext_full_hard_cap > 0);
+        assert!(self.ext_headroom_clamped > 0);
+        assert!(self.ext_participation_clamped > 0);
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -49,6 +60,11 @@ impl Coverage {
             + self.clamp_healthy_unclamped
             + self.clamp_healthy_server_wins
             + self.clamp_healthy_backoff_wins
+            + self.ext_ineligible_zero
+            + self.ext_zero_cap
+            + self.ext_full_hard_cap
+            + self.ext_headroom_clamped
+            + self.ext_participation_clamped
     }
 }
 
@@ -260,6 +276,94 @@ pub(crate) fn push_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Cover
             backoff_next_at: backoff,
             server_not_before: server,
             max_ceiling_seconds: ceiling,
+        });
+    }
+
+    let mut push_ext = |input: ExtensionCapInput| {
+        let out = optional_extension_cap(input);
+        if !input.eligible {
+            cov.ext_ineligible_zero += 1;
+        } else if input.configured_cap == 0 {
+            cov.ext_zero_cap += 1;
+        } else if out == crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS {
+            cov.ext_full_hard_cap += 1;
+        } else if input.participation_remaining.is_some()
+            && out
+                == input
+                    .participation_remaining
+                    .unwrap()
+                    .saturating_sub(1)
+                    .saturating_sub(input.base_delay)
+        {
+            cov.ext_participation_clamped += 1;
+        } else {
+            cov.ext_headroom_clamped += 1;
+        }
+        let id = format!("P.ext.{seq}");
+        seq += 1;
+        let req = json!([
+            1,
+            id,
+            "P.extension_cap",
+            [
+                encode_u64(input.poll),
+                encode_u64(input.max_age),
+                encode_u64(input.jitter),
+                encode_u64(input.configured_cap),
+                encode_u64(input.base_delay),
+                encode_u64(input.cycle_floor_cap),
+                encode_opt_u64(input.participation_remaining),
+                input.eligible
+            ]
+        ])
+        .to_string();
+        sink.push(id, req, encode_u64(out));
+    };
+
+    for &poll in &[0u64, 60, 120, u64::MAX] {
+        for &max_age in &[0u64, 10, 30, 120, 300, u64::MAX] {
+            for &configured_cap in &[0u64, 5, 15, 30] {
+                for &base_delay in &[0u64, 60, 90, 110] {
+                    for &participation in &[None, Some(66u64), Some(200u64)] {
+                        for eligible in [false, true] {
+                            push_ext(ExtensionCapInput {
+                                poll,
+                                max_age,
+                                jitter: 30,
+                                configured_cap,
+                                base_delay,
+                                cycle_floor_cap: 271,
+                                participation_remaining: participation,
+                                eligible,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..300 {
+        let poll = rng.next_u64() % 400;
+        let max_age = rng.next_u64() % 400;
+        let jitter = rng.next_u64() % 100;
+        let configured_cap = rng.next_u64() % 25;
+        let base_delay = rng.next_u64() % 150;
+        let cycle_floor_cap = rng.next_u64() % 400;
+        let participation = if rng.next_bool() {
+            Some(rng.next_u64() % 200)
+        } else {
+            None
+        };
+        let eligible = rng.next_bool();
+        push_ext(ExtensionCapInput {
+            poll,
+            max_age,
+            jitter,
+            configured_cap,
+            base_delay,
+            cycle_floor_cap,
+            participation_remaining: participation,
+            eligible,
         });
     }
 }
