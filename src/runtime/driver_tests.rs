@@ -324,18 +324,19 @@ async fn observation_age_uses_original_completion_and_not_transport_timeout() {
 async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_rebasing_targeted() {
     // Verify distinct accounts actually spread across [60, 90] at defaults (120/120/30)
     // instead of collapsing to 60s.
+    let (_spread_temp, mut spread_runtime, _spread_stop) = fixture_with(Config::default());
+    spread_runtime.ctx.config.network.chain = "minepoa-mainnet".into();
+    spread_runtime
+        .ctx
+        .config
+        .capabilities
+        .answer
+        .schedule
+        .jitter_seconds = 30;
     let mut observed_delays = std::collections::BTreeSet::new();
     for i in 0u8..16 {
-        let (_temp, mut runtime, _stop) = fixture_with(Config::default());
-        runtime.ctx.config.network.address = format!("poa1{:032x}", i);
-        runtime
-            .ctx
-            .config
-            .capabilities
-            .answer
-            .schedule
-            .jitter_seconds = 30;
-        let d = runtime.ordinary_discovery_delay(LaneId::Answer, "answer:poll");
+        spread_runtime.ctx.config.network.address = format!("poa1{:032x}", i);
+        let d = spread_runtime.ordinary_discovery_delay(LaneId::Answer, "answer:poll");
         assert!((60..=90).contains(&d), "delay {d} outside [60, 90]");
         observed_delays.insert(d);
     }
@@ -390,5 +391,23 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
     assert_eq!(
         runtime.ctx.store.status(&runtime.ctx.config).unwrap()["work"]["answer"]["next_at"],
         durable
+    );
+
+    // W1-04: Reloading an unrelated lane (Judge) preserves Answer's in-flight overrun anchor.
+    let before_reload = now();
+    let overdue_base = runtime
+        .persist_ordinary_discovery_base(LaneId::Answer, before_reload - 70, "answer:poll")
+        .unwrap();
+    assert_eq!(overdue_base, before_reload - 9);
+    let mut updated = runtime.ctx.config.clone();
+    updated.capabilities.judge.schedule.poll_seconds = 121;
+    std::fs::write(&runtime.ctx.config_path, toml::to_string(&updated).unwrap()).unwrap();
+    runtime.reload().unwrap();
+    runtime
+        .record_ordinary_discovery_applied(LaneId::Answer, before_reload)
+        .unwrap();
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
+        before_reload + 61
     );
 }

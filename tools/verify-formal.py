@@ -169,7 +169,7 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.Rebind.protocol_step_preserves_supported_and_decreases_rank",
     "Agmi.Rebind.verification_failure_is_uncertain",
     "Agmi.Rebind.supported_ready_reaches_complete_in_five_steps",
-    # Pacing (7)
+    # Pacing (8)
     "Agmi.Pacing.targeted_matches_half_age_cap",
     "Agmi.Pacing.ordinary_delay_bounded_by_max_delay",
     "Agmi.Pacing.ordinary_preserves_nominal_headroom",
@@ -177,6 +177,7 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.Pacing.backoff_floor_always_dominates",
     "Agmi.Pacing.failure_backoff_ignores_schedule",
     "Agmi.Pacing.healthy_success_bounded_above",
+    "Agmi.Pacing.healthy_in_range_preserves_schedule",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).

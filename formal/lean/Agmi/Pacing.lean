@@ -245,4 +245,29 @@ theorem healthy_success_bounded_above
   rw [i64MaxVal_val, i64MaxVal_val, i64MinVal_val]
   omega
 
+theorem healthy_in_range_preserves_schedule
+    (input : DurableDeadlineInput)
+    (hHealthy : input.backoffFailures.val = 0)
+    (hBackoff : i64ToInt input.backoffNextAt ≤ i64ToInt input.persistedNextAt)
+    (hServer : i64ToInt input.serverNotBefore ≤ i64ToInt input.persistedNextAt)
+    (hBound : ∀ atTs, input.lastSuccessAt = some atTs →
+      i64ToInt input.persistedNextAt ≤
+        i64ToInt (i64SatAdd (i64SatAdd atTs (satI64 input.maxCeilingSeconds)) i64One)) :
+    clampDurableDeadline input = input.persistedNextAt := by
+  rw [i64ToInt_le_iff] at hBackoff hServer
+  apply Fin.ext
+  unfold clampDurableDeadline
+  simp only [hHealthy, Nat.lt_irrefl, ↓reduceIte]
+  cases hs : input.lastSuccessAt with
+  | none =>
+    dsimp only
+    rw [i64MaxVal_val, i64MaxVal_val]
+    omega
+  | some atTs =>
+    have hb := hBound atTs hs
+    rw [i64ToInt_le_iff] at hb
+    dsimp only
+    rw [i64MaxVal_val, i64MaxVal_val, i64MinVal_val]
+    omega
+
 end Agmi.Pacing

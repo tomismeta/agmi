@@ -193,6 +193,14 @@ mod kani_proofs {
             if backoff_next_at <= bound && server_not_before <= bound {
                 assert!(out <= bound);
             }
+            if persisted_next_at <= bound
+                && backoff_next_at <= persisted_next_at
+                && server_not_before <= persisted_next_at
+            {
+                assert_eq!(out, persisted_next_at);
+            }
+        } else if backoff_next_at <= persisted_next_at && server_not_before <= persisted_next_at {
+            assert_eq!(out, persisted_next_at);
         }
 
         kani::cover!(
@@ -202,11 +210,19 @@ mod kani_proofs {
             backoff_failures > 0 && out == backoff_next_at && backoff_next_at > server_not_before
         );
         kani::cover!(
-            backoff_failures == 0 && last_success_at.is_none() && out == persisted_next_at
+            backoff_failures == 0
+                && last_success_at.is_none()
+                && backoff_next_at < persisted_next_at
+                && server_not_before < persisted_next_at
+                && out == persisted_next_at
         );
         kani::cover!(backoff_failures == 0 && last_success_at.is_some() && out < persisted_next_at);
         kani::cover!(
-            backoff_failures == 0 && last_success_at.is_some() && out == persisted_next_at
+            backoff_failures == 0
+                && last_success_at.is_some()
+                && backoff_next_at < persisted_next_at
+                && server_not_before < persisted_next_at
+                && out == persisted_next_at
         );
         kani::cover!(max_ceiling_seconds > i64::MAX as u64);
     }

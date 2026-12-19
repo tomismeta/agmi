@@ -437,9 +437,6 @@ impl JudgeLane {
                     inventory.more = false;
                     self.clear_target_cursor();
                 }
-                if active_target.is_none() {
-                    services.record_ordinary_discovery_applied()?;
-                }
                 if active_target.is_none()
                     && let Some(inventory) = self.inventory.as_ref()
                 {
@@ -468,6 +465,12 @@ impl JudgeLane {
                     } else {
                         self.sweep = None;
                     }
+                }
+                // Only re-anchor an overrun ordinary launch once no active multi-window
+                // sweep remains in progress so page-4 continuation windows aren't pushed past
+                // the sweep's origin observation expiry.
+                if active_target.is_none() && self.sweep.is_none() {
+                    services.record_ordinary_discovery_applied()?;
                 }
                 if let Some(selected) = self.selected.as_ref()
                     && services.observation_current(&selected.observation)?

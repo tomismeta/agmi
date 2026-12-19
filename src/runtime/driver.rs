@@ -219,14 +219,21 @@ impl HostContext {
                 self.credential_digest = credential_digest;
                 if changed {
                     let was_loop = self.config.effective_answer_loop().is_some();
-                    self.config = config;
+                    let old_config = std::mem::replace(&mut self.config, config);
+                    for kind in LaneId::ALL {
+                        if old_config.schedule(kind) != self.config.schedule(kind)
+                            || old_config.mode(kind) != self.config.mode(kind)
+                        {
+                            self.ordinary_base_deadline
+                                [crate::runtime::registry::lane_index(kind)] = None;
+                        }
+                    }
                     if self.config.effective_answer_loop().is_some() {
                         self.answerloop_prune_needed = true;
                     } else if was_loop {
                         self.store
                             .retire_answerloop_runs(&self.config, "answerloop_disabled")?;
                     }
-                    self.ordinary_base_deadline = [None; LaneId::COUNT];
                     self.store.reschedule_all_reads(&self.config)?;
                     self.store.event("config_reloaded", None)?;
                 } else if origin_changed {
