@@ -55,9 +55,6 @@ impl ReadFlight {
     pub(in crate::runtime) fn acknowledge_header_fence(&self) {
         self.header_restrictions.acknowledge_fence();
     }
-    pub(in crate::runtime) fn poison_header_fence_on_ingest_failure(&self) {
-        self.header_restrictions.poison_fence_on_ingest_failure();
-    }
     #[cfg(test)]
     pub(in crate::runtime) async fn wait_header_restrictions(&self) {
         self.header_restrictions.wait_recorded().await;
@@ -80,23 +77,19 @@ pub(in crate::runtime) struct ChallengeCoalesceKey {
     pub read_http_seconds: u64,
 }
 
-// Redacted Debug: never print credential paths or account addresses.
-impl std::fmt::Debug for ChallengeCoalesceKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChallengeCoalesceKey")
-            .field("authority_epoch", &self.authority_epoch)
-            .field("credential_instance", &self.credential_instance)
-            .field("read_http_seconds", &self.read_http_seconds)
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Clone)]
 pub(in crate::runtime) struct PhysicalChallengeOutcome {
     pub completed_instant: Instant,
     pub started_at: i64,
     pub completed_at: i64,
     pub response: std::result::Result<Response, String>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct OrdinaryIdleHint {
+    pub flight_id: u64,
+    pub shared_phase_locked: bool,
+    pub extension_seconds: u64,
 }
 
 pub(in crate::runtime) struct ChallengeClaim {
@@ -107,6 +100,100 @@ pub(in crate::runtime) struct ChallengeClaim {
     pub lane_stamp: AdmissionStampSnapshot,
     pub sequence: u64,
     pub shared_phase_locked: bool,
+}
+
+pub(in crate::runtime) struct TargetedChallengeRead<T> {
+    pub flight: ReadFlight,
+    pub target: T,
+    pub buffered: Option<Result<HostedResponse>>,
+}
+
+pub(in crate::runtime) enum ChallengeReadSlot<T> {
+    Targeted(Box<TargetedChallengeRead<T>>),
+    Ordinary(ChallengeClaim),
+}
+
+impl<T> ChallengeReadSlot<T> {
+    pub(in crate::runtime) fn targeted(flight: ReadFlight, target: T) -> Self {
+        Self::Targeted(Box::new(TargetedChallengeRead {
+            flight,
+            target,
+            buffered: None,
+        }))
+    }
+
+    pub(in crate::runtime) fn prepass_targeted(&mut self, host: &mut HostContext) {
+        if let Self::Targeted(slot) = self
+            && slot.buffered.is_none()
+            && let Some(result) = slot.flight.take()
+        {
+            if let Ok(hosted) = &result {
+                host.handle_challenge_auth_denial(
+                    slot.flight.authority_epoch,
+                    &hosted.context,
+                    hosted.response.status,
+                );
+            }
+            slot.buffered = Some(result);
+        }
+    }
+
+    pub(in crate::runtime) fn take_ready_targeted(
+        slot: &mut Option<Self>,
+    ) -> Option<(ReadFlight, T, Result<HostedResponse>)> {
+        if let Some(Self::Targeted(targeted)) = slot.as_mut() {
+            if targeted.buffered.is_none() {
+                let result = targeted.flight.take()?;
+                targeted.buffered = Some(result);
+            }
+            let Some(Self::Targeted(targeted)) = slot.take() else {
+                unreachable!("targeted challenge slot");
+            };
+            let TargetedChallengeRead {
+                flight,
+                target,
+                buffered,
+            } = *targeted;
+            return Some((
+                flight,
+                target,
+                buffered.expect("buffered targeted challenge"),
+            ));
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn sequence(&self) -> u64 {
+        match self {
+            Self::Targeted(slot) => slot.flight.sequence,
+            Self::Ordinary(claim) => claim.sequence,
+        }
+    }
+}
+
+pub(in crate::runtime) fn challenge_participation_assessment(
+    lane: LaneId,
+    completed_at: i64,
+    valid_until: i64,
+    answered: bool,
+) -> Value {
+    if lane == LaneId::Answer {
+        json!({
+            "source":"validated_challenge","observed_at":completed_at,
+            "valid_until":valid_until,"completeness":"single_challenge",
+            "observed_opportunities":1,
+            "locally_eligible":!answered,
+            "exclusion_reason":if answered { Some("already_answered") } else { None },
+            "assessment_creates_model_work":false,"outcome":"unobserved"
+        })
+    } else {
+        json!({
+            "source":"validated_challenge","observed_at":completed_at,
+            "valid_until":valid_until,"completeness":"single_challenge",
+            "assessment_creates_model_work":false,"outcome":"unobserved"
+        })
+    }
 }
 
 pub(in crate::runtime) struct PhysicalChallengeFlight {
@@ -442,21 +529,37 @@ impl HostContext {
         })
     }
 
+    /// Persist header restriction evidence and settle `slot`'s `RetryAdmissionFence`
+    /// fail-closed: acknowledge only on `Ok` ingest when `acknowledge` is true; otherwise
+    /// poison the fence on ingest failure (or when `acknowledge` is false with non-empty evidence).
+    pub(in crate::runtime) fn settle_header_restrictions(
+        &self,
+        slot: &crate::protocol::HeaderRestrictionsSlot,
+        evidence: &[crate::protocol::RestrictionEvidence],
+        acknowledge: bool,
+    ) -> Result<()> {
+        if !evidence.is_empty()
+            && let Err(error) = self.store.ingest_restrictions(evidence)
+        {
+            slot.poison_fence_on_ingest_failure();
+            return Err(error);
+        }
+        let _ = slot.take_evidence();
+        if acknowledge {
+            slot.acknowledge_fence();
+        } else if !evidence.is_empty() {
+            slot.poison_fence_on_ingest_failure();
+        }
+        Ok(())
+    }
+
     /// Drain any retained header restriction evidence from an aborted/cancelled read flight,
     /// persist it to the store (releasing the `RetryAdmissionFence` pending counter), and
     /// cancel the matching ordinary or reconciliation flight.
     pub(in crate::runtime) fn cancel_read_flight(&mut self, flight: &ReadFlight) -> Result<()> {
         let restrictions = flight.take_header_restrictions_evidence();
-        let ingest_result = if !restrictions.is_empty() {
-            self.store.ingest_restrictions(&restrictions)
-        } else {
-            Ok(())
-        };
-        if ingest_result.is_ok() {
-            flight.acknowledge_header_fence();
-        } else {
-            flight.poison_header_fence_on_ingest_failure();
-        }
+        let ingest_result =
+            self.settle_header_restrictions(&flight.header_restrictions, &restrictions, true);
         let cancel_result = if matches!(flight.key, ReadKey::Operation { .. }) {
             self.store
                 .cancel_reconciliation_read(&flight.key, flight.authority_epoch, flight.sequence)
@@ -519,12 +622,11 @@ impl HostContext {
                 let reconciliation = matches!(flight.key, ReadKey::Operation { .. });
                 let restrictions = hosted.restrictions();
                 if !reconciliation {
-                    if let Err(error) = self.store.ingest_restrictions(&restrictions) {
-                        flight.poison_header_fence_on_ingest_failure();
-                        return Err(error);
-                    }
-                    let _ = flight.take_header_restrictions_evidence();
-                    flight.acknowledge_header_fence();
+                    self.settle_header_restrictions(
+                        &flight.header_restrictions,
+                        &restrictions,
+                        true,
+                    )?;
                     self.handle_challenge_auth_denial(
                         flight.authority_epoch,
                         &hosted.context,
@@ -650,13 +752,11 @@ impl HostContext {
             }
             Err(error) => {
                 let header_evidence = flight.take_header_restrictions_evidence();
-                if !header_evidence.is_empty()
-                    && let Err(ingest_err) = self.store.ingest_restrictions(&header_evidence)
-                {
-                    flight.poison_header_fence_on_ingest_failure();
-                    return Err(ingest_err);
-                }
-                flight.acknowledge_header_fence();
+                self.settle_header_restrictions(
+                    &flight.header_restrictions,
+                    &header_evidence,
+                    true,
+                )?;
                 if !matches!(flight.key, ReadKey::Operation { .. })
                     && !self.observation_current(flight)?
                 {
@@ -797,103 +897,60 @@ impl HostContext {
             let Some(recv) = recv else {
                 continue;
             };
+            let slot = self.physical_challenges[idx].header_restrictions.clone();
             match recv {
                 Ok((completed_instant, Ok(hosted))) => {
                     let restrictions = hosted.restrictions();
-                    if let Err(error) = self.store.ingest_restrictions(&restrictions) {
-                        self.physical_challenges[idx]
-                            .header_restrictions
-                            .poison_fence_on_ingest_failure();
-                        if first_error.is_none() {
-                            first_error = Some(error);
+                    let outcome = match self.settle_header_restrictions(&slot, &restrictions, true)
+                    {
+                        Ok(()) => {
+                            self.physical_challenges[idx].restrictions_settled = true;
+                            let flight_epoch = self.physical_challenges[idx].authority_epoch;
+                            self.handle_challenge_auth_denial(
+                                flight_epoch,
+                                &hosted.context,
+                                hosted.response.status,
+                            );
+                            Ok(hosted.response)
                         }
-                        self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
-                            completed_instant,
-                            started_at: hosted.context.started_at,
-                            completed_at: hosted.completed_at,
-                            response: Err("restriction_ingest_failed".to_owned()),
-                        });
-                        continue;
-                    }
-                    let _ = self.physical_challenges[idx]
-                        .header_restrictions
-                        .take_evidence();
-                    self.physical_challenges[idx]
-                        .header_restrictions
-                        .acknowledge_fence();
-                    self.physical_challenges[idx].restrictions_settled = true;
-                    let flight_epoch = self.physical_challenges[idx].authority_epoch;
-                    self.handle_challenge_auth_denial(
-                        flight_epoch,
-                        &hosted.context,
-                        hosted.response.status,
-                    );
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                            Err("restriction_ingest_failed".to_owned())
+                        }
+                    };
                     self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
                         completed_instant,
                         started_at: hosted.context.started_at,
                         completed_at: hosted.completed_at,
-                        response: Ok(hosted.response),
+                        response: outcome,
                     });
                 }
                 Ok((completed_instant, Err(error))) => {
-                    let header_evidence = self.physical_challenges[idx]
-                        .header_restrictions
-                        .take_evidence();
-                    if !header_evidence.is_empty()
-                        && let Err(ingest_err) = self.store.ingest_restrictions(&header_evidence)
-                    {
-                        self.physical_challenges[idx]
-                            .header_restrictions
-                            .poison_fence_on_ingest_failure();
-                        if first_error.is_none() {
-                            first_error = Some(ingest_err);
+                    let evidence = slot.take_evidence();
+                    match self.settle_header_restrictions(&slot, &evidence, true) {
+                        Ok(()) => self.physical_challenges[idx].restrictions_settled = true,
+                        Err(ingest_err) => {
+                            first_error.get_or_insert(ingest_err);
                         }
-                        self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
-                            completed_instant,
-                            started_at: now(),
-                            completed_at: now(),
-                            response: Err(transport_failure(&error).as_str().to_owned()),
-                        });
-                        continue;
                     }
-                    self.physical_challenges[idx]
-                        .header_restrictions
-                        .acknowledge_fence();
-                    self.physical_challenges[idx].restrictions_settled = true;
+                    let ts = now();
                     self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
                         completed_instant,
-                        started_at: now(),
-                        completed_at: now(),
+                        started_at: ts,
+                        completed_at: ts,
                         response: Err(transport_failure(&error).as_str().to_owned()),
                     });
                 }
                 Err(()) => {
-                    // Intentional abort/cancellation closes the sender cleanly: drain any
-                    // retained header restrictions without charging a synthetic failure backoff.
-                    // Unexpected task panic/closure (cancelled == false) settles as error so
+                    // Intentional abort/cancellation drains retained restrictions without charging
+                    // a synthetic failure backoff; unexpected task closure settles as error so
                     // attached subscribers never wedge busy.
-                    let header_evidence = self.physical_challenges[idx]
-                        .header_restrictions
-                        .take_evidence();
-                    if !header_evidence.is_empty() {
-                        if let Err(ingest_err) = self.store.ingest_restrictions(&header_evidence) {
-                            self.physical_challenges[idx]
-                                .header_restrictions
-                                .poison_fence_on_ingest_failure();
-                            if first_error.is_none() {
-                                first_error = Some(ingest_err);
-                            }
-                        } else {
-                            self.physical_challenges[idx]
-                                .header_restrictions
-                                .acknowledge_fence();
-                            self.physical_challenges[idx].restrictions_settled = true;
+                    let evidence = slot.take_evidence();
+                    match self.settle_header_restrictions(&slot, &evidence, true) {
+                        Ok(()) => self.physical_challenges[idx].restrictions_settled = true,
+                        Err(ingest_err) => {
+                            first_error.get_or_insert(ingest_err);
                         }
-                    } else {
-                        self.physical_challenges[idx]
-                            .header_restrictions
-                            .acknowledge_fence();
-                        self.physical_challenges[idx].restrictions_settled = true;
                     }
                     if !self.physical_challenges[idx].cancelled {
                         let ts = now();
@@ -907,10 +964,7 @@ impl HostContext {
                 }
             }
         }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     pub(in crate::runtime) fn take_settled_challenge_claim(
@@ -932,6 +986,34 @@ impl HostContext {
         Some(outcome)
     }
 
+    fn observe_validated_challenge(
+        &self,
+        lane: LaneId,
+        key: &ReadKey,
+        stamp: LaneObservationStamp,
+        admission: &AdmissionStampSnapshot,
+        response: &Response,
+    ) -> Result<Option<Challenge>> {
+        let Ok(challenge) = parse_challenge(response) else {
+            self.evaluate_read(key, false)?;
+            return Ok(None);
+        };
+        let applied = self.store.observe_lane(
+            lane,
+            stamp,
+            LaneObservation {
+                epoch: challenge.epoch,
+                answered: challenge.answered,
+                fingerprint: &challenge.fingerprint,
+                challenge: &response.body,
+            },
+            admission,
+        )?;
+        // Valid JSON with a regressed epoch is NOT usable; apply conservative read backoff.
+        self.evaluate_read(key, applied)?;
+        Ok(applied.then_some(challenge))
+    }
+
     pub(in crate::runtime) fn finish_ordinary_challenge_claim(
         &mut self,
         lane: LaneId,
@@ -947,12 +1029,9 @@ impl HostContext {
                 let category = crate::protocol::failure_category(response);
                 self.store
                     .read_finished(&claim.key, Some(response.status), category)?;
-                let Ok(challenge) = parse_challenge(response) else {
-                    self.evaluate_read(&claim.key, false)?;
-                    return Ok(None);
-                };
-                let applied = self.store.observe_lane(
+                let Some(challenge) = self.observe_validated_challenge(
                     lane,
+                    &claim.key,
                     LaneObservationStamp {
                         authority_epoch: claim.authority_epoch,
                         generation: claim.control.generation,
@@ -960,43 +1039,24 @@ impl HostContext {
                         started_at: outcome.started_at,
                         completed_at: outcome.completed_at,
                     },
-                    LaneObservation {
-                        epoch: challenge.epoch,
-                        answered: challenge.answered,
-                        fingerprint: &challenge.fingerprint,
-                        challenge: &response.body,
-                    },
                     &claim.lane_stamp,
-                )?;
-                self.evaluate_read(&claim.key, applied)?;
-                if !applied {
+                    response,
+                )?
+                else {
                     return Ok(None);
-                }
-                let budget =
-                    Duration::from_secs(self.config.schedule(lane).observation_max_age_seconds);
-                let observation = Observation {
-                    stamp: claim.lane_stamp.clone(),
-                    admit_before: outcome.completed_instant + budget,
-                    admit_before_unix: outcome
-                        .completed_at
-                        .saturating_add(i64::try_from(budget.as_secs()).unwrap_or(i64::MAX)),
                 };
-                let assessment = if lane == LaneId::Answer {
-                    json!({
-                        "source":"validated_challenge","observed_at":outcome.completed_at,
-                        "valid_until":observation.admit_before_unix,"completeness":"single_challenge",
-                        "observed_opportunities":1,
-                        "locally_eligible":!challenge.answered,
-                        "exclusion_reason":if challenge.answered { Some("already_answered") } else { None },
-                        "assessment_creates_model_work":false,"outcome":"unobserved"
-                    })
-                } else {
-                    json!({
-                        "source":"validated_challenge","observed_at":outcome.completed_at,
-                        "valid_until":observation.admit_before_unix,"completeness":"single_challenge",
-                        "assessment_creates_model_work":false,"outcome":"unobserved"
-                    })
-                };
+                let observation = self.build_observation(
+                    lane,
+                    claim.lane_stamp.clone(),
+                    outcome.completed_instant,
+                    outcome.completed_at,
+                );
+                let assessment = challenge_participation_assessment(
+                    lane,
+                    outcome.completed_at,
+                    observation.admit_before_unix,
+                    challenge.answered,
+                );
                 self.record_participation(lane, &observation, &assessment)?;
                 let phase = if claim.shared_phase_locked {
                     "challenge:poll".to_owned()
@@ -1015,132 +1075,82 @@ impl HostContext {
         }
     }
 
-    /// 6-step fail-closed cancellation for a subscriber's ordinary `/challenge` claim:
-    /// 1) Preserve any already-assembled physical result before discarding logical claim.
-    /// 2) Non-last detach cancels only this lane's `read_state`; sibling flight keeps running.
-    /// 3) Last detach aborts the task up to `deadline` and retains flight ownership if producer
-    ///    hasn't stopped before `deadline`.
-    /// 4) Resolve any racing response + `401` denial, or drain retained header restrictions.
-    /// 5) Acknowledge fence ONLY after successful SQLite ingestion (poison on failure).
-    /// 6) Finalize this lane's durable `read_state` reservation cleanly.
+    /// Fail-closed cancellation for a subscriber's ordinary `/challenge` claim: preserve any
+    /// already-assembled result, detach non-last subscribers without aborting siblings, abort
+    /// the last subscriber up to `deadline` (retaining the flight if not stopped or ingest fails),
+    /// settle header restrictions fail-closed, and finalize this lane's `read_state` reservation.
     pub(in crate::runtime) async fn cancel_ordinary_challenge_claim(
         &mut self,
         lane: LaneId,
         claim: ChallengeClaim,
         deadline: tokio::time::Instant,
     ) -> Result<Option<(Challenge, Observation)>> {
-        // Step 1: Check for an already-ready physical outcome before cancelling.
         let mut first_error: Option<anyhow::Error> = None;
         if let Err(err) = self.collect_physical_challenge_flights() {
             first_error = Some(err);
         }
-        if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
-            let applied = self.finish_ordinary_challenge_claim(lane, &claim, &outcome);
-            if let Some(err) = first_error {
-                return Err(err);
-            }
-            return applied;
-        }
-
-        let Some(pos) = self
-            .physical_challenges
-            .iter()
-            .position(|f| f.id == claim.flight_id)
-        else {
-            self.store.cancel_read(&claim.key)?;
-            if let Some(err) = first_error {
-                return Err(err);
-            }
-            return Ok(None);
-        };
-
-        // Step 2: Non-last subscriber detaches without aborting the sibling's flight.
-        if self.physical_challenges[pos].subscribers.len() > 1 {
-            self.physical_challenges[pos]
-                .subscribers
-                .retain(|sub| *sub != lane);
-            self.store.cancel_read(&claim.key)?;
-            if let Some(err) = first_error {
-                return Err(err);
-            }
-            return Ok(None);
-        }
-
-        // Step 3: Last subscriber aborts the physical task and awaits bounded termination.
-        self.physical_challenges[pos].cancelled = true;
-        self.physical_challenges[pos].task.abort();
-        let stopped = tokio::time::timeout_at(deadline, &mut self.physical_challenges[pos].task)
-            .await
-            .is_ok();
-
-        // Step 4: Resolve any racing response that completed before abort stopped it.
-        if let Err(err) = self.collect_physical_challenge_flights()
-            && first_error.is_none()
-        {
-            first_error = Some(err);
-        }
-        if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
-            let applied = self.finish_ordinary_challenge_claim(lane, &claim, &outcome);
-            if let Some(err) = first_error {
-                return Err(err);
-            }
-            return applied;
-        }
-
-        // Otherwise drain retained header restrictions and acknowledge ONLY on Ok ingest.
-        let mut ingest_ok = true;
-        if let Some(pos) = self
+        let result = if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
+            self.finish_ordinary_challenge_claim(lane, &claim, &outcome)
+        } else if let Some(pos) = self
             .physical_challenges
             .iter()
             .position(|f| f.id == claim.flight_id)
         {
-            if !self.physical_challenges[pos].restrictions_settled {
-                let restrictions = self.physical_challenges[pos]
-                    .header_restrictions
-                    .take_evidence();
-                if !restrictions.is_empty() {
-                    if let Err(err) = self.store.ingest_restrictions(&restrictions) {
-                        self.physical_challenges[pos]
-                            .header_restrictions
-                            .poison_fence_on_ingest_failure();
-                        ingest_ok = false;
-                        if first_error.is_none() {
-                            first_error = Some(err);
+            if self.physical_challenges[pos].subscribers.len() > 1 {
+                self.physical_challenges[pos]
+                    .subscribers
+                    .retain(|sub| *sub != lane);
+                self.store.cancel_read(&claim.key).map(|()| None)
+            } else {
+                self.physical_challenges[pos].cancelled = true;
+                self.physical_challenges[pos].task.abort();
+                let stopped =
+                    tokio::time::timeout_at(deadline, &mut self.physical_challenges[pos].task)
+                        .await
+                        .is_ok();
+                if let Err(err) = self.collect_physical_challenge_flights() {
+                    first_error.get_or_insert(err);
+                }
+                if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
+                    self.finish_ordinary_challenge_claim(lane, &claim, &outcome)
+                } else {
+                    if let Some(pos) = self
+                        .physical_challenges
+                        .iter()
+                        .position(|f| f.id == claim.flight_id)
+                    {
+                        let mut ingest_ok = true;
+                        if !self.physical_challenges[pos].restrictions_settled {
+                            let slot = self.physical_challenges[pos].header_restrictions.clone();
+                            let evidence = slot.take_evidence();
+                            match self.settle_header_restrictions(&slot, &evidence, stopped) {
+                                Ok(()) if stopped => {
+                                    self.physical_challenges[pos].restrictions_settled = true;
+                                }
+                                Ok(()) => {}
+                                Err(err) => {
+                                    ingest_ok = false;
+                                    first_error.get_or_insert(err);
+                                }
+                            }
                         }
-                    } else if stopped {
                         self.physical_challenges[pos]
-                            .header_restrictions
-                            .acknowledge_fence();
-                        self.physical_challenges[pos].restrictions_settled = true;
-                    } else {
-                        self.physical_challenges[pos]
-                            .header_restrictions
-                            .poison_fence_on_ingest_failure();
+                            .subscribers
+                            .retain(|sub| *sub != lane);
+                        if stopped
+                            && ingest_ok
+                            && self.physical_challenges[pos].subscribers.is_empty()
+                        {
+                            self.physical_challenges.swap_remove(pos);
+                        }
                     }
-                } else if stopped {
-                    self.physical_challenges[pos]
-                        .header_restrictions
-                        .acknowledge_fence();
-                    self.physical_challenges[pos].restrictions_settled = true;
+                    self.store.cancel_read(&claim.key).map(|()| None)
                 }
             }
-            self.physical_challenges[pos]
-                .subscribers
-                .retain(|sub| *sub != lane);
-            // Retain the flight if the producer did not stop before deadline or ingest failed,
-            // so fence ownership stays fail-closed rather than silently dropped.
-            if stopped && ingest_ok && self.physical_challenges[pos].subscribers.is_empty() {
-                self.physical_challenges.swap_remove(pos);
-            }
-        }
-
-        // Step 6: Finalize logical reservation.
-        let cancel_res = self.store.cancel_read(&claim.key);
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-        cancel_res?;
-        Ok(None)
+        } else {
+            self.store.cancel_read(&claim.key).map(|()| None)
+        };
+        first_error.map_or(result, Err)
     }
 
     pub(in crate::runtime) fn challenge_coalesce_key(&self, lane: LaneId) -> ChallengeCoalesceKey {
@@ -1178,16 +1188,16 @@ impl HostContext {
         flight: &ReadFlight,
         response: &Response,
     ) -> Result<Option<Challenge>> {
-        let parsed = parse_challenge(response).ok();
         if !self.observation_current(flight)? {
             return Ok(None);
         }
-        let Some(challenge) = parsed else {
-            self.evaluate_read(&flight.key, false)?;
-            return Ok(None);
-        };
-        let applied = self.store.observe_lane(
+        let admission = flight
+            .lane_stamp
+            .as_ref()
+            .context("lane observation admission stamp missing")?;
+        self.observe_validated_challenge(
             kind,
+            &flight.key,
             LaneObservationStamp {
                 authority_epoch: flight.authority_epoch,
                 generation: flight.control.generation,
@@ -1195,24 +1205,9 @@ impl HostContext {
                 started_at: flight.started_at,
                 completed_at: flight.completed_at,
             },
-            LaneObservation {
-                epoch: challenge.epoch,
-                answered: challenge.answered,
-                fingerprint: &challenge.fingerprint,
-                challenge: &response.body,
-            },
-            flight
-                .lane_stamp
-                .as_ref()
-                .context("lane observation admission stamp missing")?,
-        )?;
-        // M2: Valid JSON with a regressed epoch is NOT usable; apply conservative read
-        // backoff instead of resetting local backoff and spinning tight targeted GETs.
-        self.evaluate_read(&flight.key, applied)?;
-        if !applied {
-            return Ok(None);
-        }
-        Ok(Some(challenge))
+            admission,
+            response,
+        )
     }
 
     pub(in crate::runtime) fn queued_job_next_at(

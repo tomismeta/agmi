@@ -126,24 +126,32 @@ impl HostContext {
         anyhow::ensure!(owned, "read flight is not owned by lane");
         Ok(())
     }
+    pub(in crate::runtime) fn build_observation(
+        &self,
+        lane: LaneId,
+        stamp: AdmissionStampSnapshot,
+        completed: Instant,
+        completed_at: i64,
+    ) -> Observation {
+        let budget = Duration::from_secs(self.config.schedule(lane).observation_max_age_seconds);
+        Observation {
+            stamp,
+            admit_before: completed + budget,
+            admit_before_unix: completed_at
+                .saturating_add(i64::try_from(budget.as_secs()).unwrap_or(i64::MAX)),
+        }
+    }
     pub(in crate::runtime) fn read_observation(
         &self,
         lane: LaneId,
         flight: &ReadFlight,
     ) -> Result<Observation> {
         self.validate_read(lane, flight)?;
-        let completed = flight.completed()?;
-        let budget = Duration::from_secs(self.config.schedule(lane).observation_max_age_seconds);
-        Ok(Observation {
-            stamp: flight
-                .lane_stamp
-                .clone()
-                .context("lane observation stamp missing")?,
-            admit_before: completed + budget,
-            admit_before_unix: flight
-                .completed_at
-                .saturating_add(i64::try_from(budget.as_secs()).unwrap_or(i64::MAX)),
-        })
+        let stamp = flight
+            .lane_stamp
+            .clone()
+            .context("lane observation stamp missing")?;
+        Ok(self.build_observation(lane, stamp, flight.completed()?, flight.completed_at))
     }
     pub(in crate::runtime) fn scoped_observation_current(
         &self,

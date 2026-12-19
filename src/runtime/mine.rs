@@ -1,22 +1,13 @@
 use super::answer::challenge_matches;
 use super::*;
 
-struct TargetedChallengeRead {
-    flight: ReadFlight,
-    target: Operation,
-    buffered: Option<Result<crate::protocol::HostedResponse>>,
-}
-enum ChallengeReadSlot {
-    Targeted(Box<TargetedChallengeRead>),
-    Ordinary(ChallengeClaim),
-}
 struct ObservedChallenge {
     challenge: Challenge,
     observation: Observation,
 }
 #[derive(Default)]
 pub(super) struct MineLane {
-    read: Option<ChallengeReadSlot>,
+    read: Option<ChallengeReadSlot<Operation>>,
     observed: Option<ObservedChallenge>,
     pub(super) ready: Option<ReadyEffect>,
 }
@@ -32,18 +23,8 @@ impl MineLane {
         self.read = Some(ChallengeReadSlot::Ordinary(claim));
     }
     pub(super) fn prepass_targeted_challenge(&mut self, host: &mut HostContext) {
-        if let Some(ChallengeReadSlot::Targeted(slot)) = self.read.as_mut()
-            && slot.buffered.is_none()
-            && let Some(result) = slot.flight.take()
-        {
-            if let Ok(hosted) = &result {
-                host.handle_challenge_auth_denial(
-                    slot.flight.authority_epoch,
-                    &hosted.context,
-                    hosted.response.status,
-                );
-            }
-            slot.buffered = Some(result);
+        if let Some(slot) = self.read.as_mut() {
+            slot.prepass_targeted(host);
         }
     }
     pub(super) fn collect(&mut self, services: &mut MineServices<'_>) -> Result<()> {
@@ -54,55 +35,43 @@ impl MineLane {
     pub(super) fn collect_with_idle_hint(
         &mut self,
         services: &mut MineServices<'_>,
-    ) -> Result<Option<(u64, bool, u64)>> {
+    ) -> Result<Option<OrdinaryIdleHint>> {
         services.collect_reconciliation()?;
-        match self.read.as_mut() {
-            None => return Ok(None),
-            Some(ChallengeReadSlot::Ordinary(claim)) => {
-                let Some(outcome) = services.take_settled_ordinary_challenge(claim) else {
-                    return Ok(None);
-                };
-                let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.take() else {
-                    unreachable!("ordinary mine challenge slot");
-                };
-                if let Some((challenge, observation)) =
-                    services.finish_ordinary_challenge(&claim, &outcome)?
-                {
-                    let ext = services.evaluate_mine_idle_extension(
-                        &challenge,
-                        &observation,
-                        claim.shared_phase_locked,
-                        outcome.completed_at,
-                    )?;
-                    self.observed = Some(ObservedChallenge {
-                        challenge,
-                        observation,
-                    });
-                    return Ok(Some((claim.flight_id, claim.shared_phase_locked, ext)));
-                }
+        if let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.as_ref() {
+            let Some(outcome) = services.take_settled_ordinary_challenge(claim) else {
+                return Ok(None);
+            };
+            let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.take() else {
+                unreachable!("ordinary mine challenge slot");
+            };
+            let extension_seconds = if let Some((challenge, observation)) =
+                services.finish_ordinary_challenge(&claim, &outcome)?
+            {
+                let ext = services.evaluate_mine_idle_extension(
+                    &challenge,
+                    &observation,
+                    claim.shared_phase_locked,
+                    outcome.completed_at,
+                )?;
+                self.observed = Some(ObservedChallenge {
+                    challenge,
+                    observation,
+                });
+                ext
+            } else {
                 services.withdraw_ordinary_idle_extension()?;
-                // Report settled ineligible subscriber with 0 grant so phase-locked
-                // shared arbitration never lets a sibling extend independently.
-                return Ok(Some((claim.flight_id, claim.shared_phase_locked, 0)));
-            }
-            Some(ChallengeReadSlot::Targeted(slot)) => {
-                if slot.buffered.is_none() {
-                    let Some(result) = slot.flight.take() else {
-                        return Ok(None);
-                    };
-                    slot.buffered = Some(result);
-                }
-            }
+                0
+            };
+            return Ok(Some(OrdinaryIdleHint {
+                flight_id: claim.flight_id,
+                shared_phase_locked: claim.shared_phase_locked,
+                extension_seconds,
+            }));
         }
-        let Some(ChallengeReadSlot::Targeted(slot)) = self.read.take() else {
-            unreachable!("targeted mine challenge slot");
+        let Some((flight, op, result)) = ChallengeReadSlot::take_ready_targeted(&mut self.read)
+        else {
+            return Ok(None);
         };
-        let TargetedChallengeRead {
-            flight,
-            target: op,
-            buffered,
-        } = *slot;
-        let result = buffered.expect("buffered targeted mine challenge result");
         let Some(response) = services.finish_read(&flight, result)? else {
             return Ok(None);
         };
@@ -112,14 +81,13 @@ impl MineLane {
         // Targeted read may withdraw active idle relaxation (never grant or rebase).
         services.withdraw_ordinary_idle_extension()?;
         let observation = services.observation(&flight)?;
-        services.participation(
-            &observation,
-            &json!({
-                "source":"validated_challenge","observed_at":flight.completed_at,
-                "valid_until":observation.admit_before_unix,"completeness":"single_challenge",
-                "assessment_creates_model_work":false,"outcome":"unobserved"
-            }),
-        )?;
+        let assessment = challenge_participation_assessment(
+            LaneId::Mine,
+            flight.completed_at,
+            observation.admit_before_unix,
+            challenge.answered,
+        );
+        services.participation(&observation, &assessment)?;
         let binding = services.binding(&op)?;
         if !services.draft_current(&binding)? {
             return Ok(None);
@@ -173,13 +141,7 @@ impl MineLane {
                 && let Some(flight) = services.begin_targeted_discovery()?
             {
                 services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
-                self.read = Some(ChallengeReadSlot::Targeted(Box::new(
-                    TargetedChallengeRead {
-                        flight,
-                        target: op,
-                        buffered: None,
-                    },
-                )));
+                self.read = Some(ChallengeReadSlot::targeted(flight, op));
                 services.start_identity()?;
             } else if self.read.is_none() && services.discovery_backed_off()? {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");

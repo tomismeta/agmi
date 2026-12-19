@@ -119,9 +119,53 @@ macro_rules! common_services {
         }
     };
 }
+macro_rules! challenge_services {
+    ($service:ident, $lane:ident) => {
+        impl $service<'_> {
+            pub(super) fn begin_targeted_discovery(&mut self) -> Result<Option<ReadFlight>> {
+                self.host.begin_challenge(LaneId::$lane)
+            }
+            pub(super) fn stage_ordinary_discovery(&mut self) {
+                self.host.stage_ordinary_challenge(LaneId::$lane);
+            }
+            pub(super) fn take_settled_ordinary_challenge(
+                &mut self,
+                claim: &ChallengeClaim,
+            ) -> Option<PhysicalChallengeOutcome> {
+                self.host.take_settled_challenge_claim(LaneId::$lane, claim)
+            }
+            pub(super) fn finish_ordinary_challenge(
+                &mut self,
+                claim: &ChallengeClaim,
+                outcome: &PhysicalChallengeOutcome,
+            ) -> Result<Option<(Challenge, Observation)>> {
+                self.host
+                    .finish_ordinary_challenge_claim(LaneId::$lane, claim, outcome)
+            }
+            pub(super) async fn cancel_ordinary_challenge(
+                &mut self,
+                claim: ChallengeClaim,
+                deadline: tokio::time::Instant,
+            ) -> Result<Option<(Challenge, Observation)>> {
+                self.host
+                    .cancel_ordinary_challenge_claim(LaneId::$lane, claim, deadline)
+                    .await
+            }
+            pub(super) fn observe_challenge(
+                &mut self,
+                flight: &ReadFlight,
+                response: &Response,
+            ) -> Result<Option<Challenge>> {
+                self.host.observe_challenge(LaneId::$lane, flight, response)
+            }
+        }
+    };
+}
 common_services!(AnswerServices, Answer);
 common_services!(GradeServices, Judge);
 common_services!(MineServices, Mine);
+challenge_services!(AnswerServices, Answer);
+challenge_services!(MineServices, Mine);
 
 impl AnswerServices<'_> {
     pub(super) fn config(&self) -> &AnswerConfig {
@@ -132,36 +176,6 @@ impl AnswerServices<'_> {
     }
     pub(super) fn effect_busy(&self) -> bool {
         self.host.effect_busy()
-    }
-    pub(super) fn begin_targeted_discovery(&mut self) -> Result<Option<ReadFlight>> {
-        self.host.begin_challenge(LaneId::Answer)
-    }
-    pub(super) fn stage_ordinary_discovery(&mut self) {
-        self.host.stage_ordinary_challenge(LaneId::Answer);
-    }
-    pub(super) fn take_settled_ordinary_challenge(
-        &mut self,
-        claim: &ChallengeClaim,
-    ) -> Option<PhysicalChallengeOutcome> {
-        self.host
-            .take_settled_challenge_claim(LaneId::Answer, claim)
-    }
-    pub(super) fn finish_ordinary_challenge(
-        &mut self,
-        claim: &ChallengeClaim,
-        outcome: &PhysicalChallengeOutcome,
-    ) -> Result<Option<(Challenge, Observation)>> {
-        self.host
-            .finish_ordinary_challenge_claim(LaneId::Answer, claim, outcome)
-    }
-    pub(super) async fn cancel_ordinary_challenge(
-        &mut self,
-        claim: ChallengeClaim,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<(Challenge, Observation)>> {
-        self.host
-            .cancel_ordinary_challenge_claim(LaneId::Answer, claim, deadline)
-            .await
     }
     pub(super) fn evaluate_answer_idle_extension(
         &self,
@@ -181,14 +195,6 @@ impl AnswerServices<'_> {
             phase,
             model_or_loop_occupied,
         )
-    }
-    pub(super) fn observe_challenge(
-        &mut self,
-        flight: &ReadFlight,
-        response: &Response,
-    ) -> Result<Option<Challenge>> {
-        self.host
-            .observe_challenge(LaneId::Answer, flight, response)
     }
     pub(super) fn emit_ready(
         &self,
@@ -318,14 +324,14 @@ impl GradeServices<'_> {
         self.host.discovered(LaneId::Judge)
     }
     pub(super) fn record_ordinary_discovery_applied(&mut self) -> Result<()> {
-        self.host
-            .record_ordinary_discovery_applied(LaneId::Judge, crate::store::now())
+        self.host.record_ordinary_discovery_applied_with_phase(
+            LaneId::Judge,
+            crate::store::now(),
+            "judge:poll",
+        )
     }
     pub(super) fn evaluate_and_apply_judge_idle_extension(&mut self, eligible: bool) -> Result<()> {
         self.host.evaluate_and_apply_judge_idle_extension(eligible)
-    }
-    pub(super) fn has_non_terminal_judge_operations(&self) -> Result<bool> {
-        self.host.lane_has_non_terminal_operations(LaneId::Judge)
     }
     pub(super) fn pace_fresh(&mut self, id: i64, target: crate::runtime::host::FreshTarget) {
         self.host.pace_fresh(LaneId::Judge, id, target)
@@ -431,35 +437,6 @@ impl MineServices<'_> {
     pub(super) fn effect_allowed(&self) -> bool {
         self.host.effect_allowed(LaneId::Mine)
     }
-    pub(super) fn begin_targeted_discovery(&mut self) -> Result<Option<ReadFlight>> {
-        self.host.begin_challenge(LaneId::Mine)
-    }
-    pub(super) fn stage_ordinary_discovery(&mut self) {
-        self.host.stage_ordinary_challenge(LaneId::Mine);
-    }
-    pub(super) fn take_settled_ordinary_challenge(
-        &mut self,
-        claim: &ChallengeClaim,
-    ) -> Option<PhysicalChallengeOutcome> {
-        self.host.take_settled_challenge_claim(LaneId::Mine, claim)
-    }
-    pub(super) fn finish_ordinary_challenge(
-        &mut self,
-        claim: &ChallengeClaim,
-        outcome: &PhysicalChallengeOutcome,
-    ) -> Result<Option<(Challenge, Observation)>> {
-        self.host
-            .finish_ordinary_challenge_claim(LaneId::Mine, claim, outcome)
-    }
-    pub(super) async fn cancel_ordinary_challenge(
-        &mut self,
-        claim: ChallengeClaim,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<(Challenge, Observation)>> {
-        self.host
-            .cancel_ordinary_challenge_claim(LaneId::Mine, claim, deadline)
-            .await
-    }
     pub(super) fn evaluate_mine_idle_extension(
         &self,
         challenge: &Challenge,
@@ -474,13 +451,6 @@ impl MineServices<'_> {
         };
         self.host
             .evaluate_mine_idle_extension(challenge, observation, phase, completed_at)
-    }
-    pub(super) fn observe_challenge(
-        &mut self,
-        flight: &ReadFlight,
-        response: &Response,
-    ) -> Result<Option<Challenge>> {
-        self.host.observe_challenge(LaneId::Mine, flight, response)
     }
     pub(super) fn emit_ready(
         &self,

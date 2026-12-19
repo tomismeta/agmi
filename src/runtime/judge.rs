@@ -485,8 +485,7 @@ impl JudgeLane {
                         && !self.model.occupied()
                         && self.target_cursor.is_none()
                         && services.inventory_offset()? == 0
-                        && inventory_atomic_empty
-                        && !services.has_non_terminal_judge_operations()?;
+                        && inventory_atomic_empty;
                     services.evaluate_and_apply_judge_idle_extension(atomic_empty)?;
                 } else if active_target.is_some() && !rows_empty {
                     // Targeted read observing work withdraws any active ordinary idle extension.

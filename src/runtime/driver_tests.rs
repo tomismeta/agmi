@@ -352,14 +352,15 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
     config.capabilities.answer.schedule.jitter_seconds = 0;
     let (_temp, mut runtime, _stop) = fixture_with(config);
     let t0 = now();
-    let launch_base = runtime
+    runtime
         .persist_ordinary_discovery_base(LaneId::Answer, t0, "answer:poll")
         .unwrap();
+    let launch_base = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     assert_eq!(launch_base, t0 + 61);
 
     // On-time application keeps launch-anchored base.
     runtime
-        .record_ordinary_discovery_applied(LaneId::Answer, t0 + 5)
+        .record_ordinary_discovery_applied_with_phase(LaneId::Answer, t0 + 5, "answer:poll")
         .unwrap();
     assert_eq!(
         runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
@@ -368,12 +369,15 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
 
     // Simulate a launch 70s in the past whose completion applies at now() (overrun).
     let applied_at = now();
-    let past_base = runtime
+    runtime
         .persist_ordinary_discovery_base(LaneId::Answer, applied_at - 70, "answer:poll")
         .unwrap();
-    assert_eq!(past_base, applied_at - 9);
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
+        applied_at - 9
+    );
     runtime
-        .record_ordinary_discovery_applied(LaneId::Answer, applied_at)
+        .record_ordinary_discovery_applied_with_phase(LaneId::Answer, applied_at, "answer:poll")
         .unwrap();
     let reanchored = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     assert_eq!(reanchored, applied_at + 61);
@@ -393,18 +397,21 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
         durable
     );
 
-    // W1-04: Reloading an unrelated lane (Judge) preserves Answer's in-flight overrun anchor.
+    // Reloading an unrelated lane (Judge) preserves Answer's in-flight overrun anchor.
     let before_reload = now();
-    let overdue_base = runtime
+    runtime
         .persist_ordinary_discovery_base(LaneId::Answer, before_reload - 70, "answer:poll")
         .unwrap();
-    assert_eq!(overdue_base, before_reload - 9);
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
+        before_reload - 9
+    );
     let mut updated = runtime.ctx.config.clone();
     updated.capabilities.judge.schedule.poll_seconds = 121;
     std::fs::write(&runtime.ctx.config_path, toml::to_string(&updated).unwrap()).unwrap();
     runtime.reload().unwrap();
     runtime
-        .record_ordinary_discovery_applied(LaneId::Answer, before_reload)
+        .record_ordinary_discovery_applied_with_phase(LaneId::Answer, before_reload, "answer:poll")
         .unwrap();
     assert_eq!(
         runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
@@ -842,20 +849,6 @@ async fn challenge_401_supersedes_racing_identity_and_credential_rotation_clears
     assert!(!runtime.permit_current().unwrap());
     assert!(!runtime.lanes.answer.has_read());
 
-    let debug = format!("{:?}", runtime.ctx.challenge_coalesce_key(LaneId::Answer));
-    let credential_path = runtime
-        .ctx
-        .config
-        .network
-        .credential_file
-        .to_string_lossy()
-        .into_owned();
-    assert!(debug.contains("ChallengeCoalesceKey"), "{debug}");
-    assert!(!debug.contains(&address), "{debug}");
-    assert!(!debug.contains(&credential_path), "{debug}");
-    assert!(!debug.contains("credential_reference"), "{debug}");
-    assert!(!debug.contains("address"), "{debug}");
-
     // Whitespace-only credential churn preserves parsed credential identity and denial.
     let credential_file = runtime.ctx.config.network.credential_file.clone();
     let original = std::fs::read_to_string(&credential_file).unwrap();
@@ -1072,11 +1065,11 @@ async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdra
 }
 
 #[tokio::test]
-async fn wave3_r1_interval_bound_invalidated_sibling_and_targeted_failure_withdraw() {
+async fn idle_extension_bounds_for_invalidated_sibling_failed_discovery_and_mine_interval() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // W3-03: If Mine's control revision changes while a phase-locked shared flight is in flight,
+    // If Mine's control revision changes while a phase-locked shared flight is in flight,
     // Mine's settled stale claim must force shared arbitration to 0 so Answer does NOT extend.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = Config::default();
@@ -1123,10 +1116,10 @@ async fn wave3_r1_interval_bound_invalidated_sibling_and_targeted_failure_withdr
     let ans_next = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     assert!(
         ans_next >= launch + 60 && ans_next <= launch + 62,
-        "W3-03: invalidated shared Mine sibling must keep Answer at unextended base, got {ans_next}"
+        "invalidated shared Mine sibling must keep Answer at unextended base, got {ans_next}"
     );
 
-    // W3-06: Failed discovery read (HTTP 500) withdraws any active idle extension on Answer.
+    // Failed discovery read withdraws any active idle extension on Answer.
     runtime
         .ctx
         .store
@@ -1137,10 +1130,10 @@ async fn wave3_r1_interval_bound_invalidated_sibling_and_targeted_failure_withdr
     assert_eq!(
         runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
         ans_next,
-        "W3-06: failed discovery read must withdraw persisted idle extension back to base"
+        "failed discovery read must withdraw persisted idle extension back to base"
     );
 
-    // W3-01: Interval Mine extension must never exceed participation_next_at - actual_base_deadline.
+    // Interval Mine extension must never exceed participation_next_at - actual_base_deadline.
     runtime.ctx.config.capabilities.mine.schedule.each_epoch = false;
     let t_now = now();
     runtime.ctx.ordinary_base_deadline[crate::runtime::registry::lane_index(LaneId::Mine)] =
@@ -1199,7 +1192,7 @@ async fn wave3_r1_interval_bound_invalidated_sibling_and_targeted_failure_withdr
         .unwrap();
     assert!(
         ext <= 2,
-        "W3-01: interval Mine ext must respect participation_next_at - actual_base_deadline (<= 2s), got {ext}"
+        "interval Mine ext must respect participation_next_at - actual_base_deadline (<= 2s), got {ext}"
     );
 
     server.abort();

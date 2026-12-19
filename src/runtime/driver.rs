@@ -354,35 +354,25 @@ impl HostContext {
         kind: LaneId,
         anchor_at: i64,
         phase: &str,
-    ) -> Result<i64> {
+    ) -> Result<()> {
         let delay = self.ordinary_discovery_delay(kind, phase);
         let deadline = anchor_at
             .saturating_add(crate::decision::pacing::sat_i64(delay))
             .saturating_add(1);
         self.store.defer_until(kind, deadline)?;
         self.ordinary_base_deadline[crate::runtime::registry::lane_index(kind)] = Some(deadline);
-        Ok(deadline)
+        Ok(())
     }
 
     pub(in crate::runtime) fn discovered(&mut self, kind: LaneId) -> Result<()> {
         self.consume_once_discovery(kind);
         let phase = format!("{}:poll", kind.as_str());
-        let _ = self.persist_ordinary_discovery_base(kind, now(), &phase)?;
-        Ok(())
+        self.persist_ordinary_discovery_base(kind, now(), &phase)
     }
 
     /// Re-anchor ordinary cadence when a slow ordinary discovery response or delayed
     /// collection finishes on or after its launch-anchored base deadline, preventing an
     /// immediate tight re-poll while leaving targeted reads untouched.
-    pub(in crate::runtime) fn record_ordinary_discovery_applied(
-        &mut self,
-        kind: LaneId,
-        applied_at: i64,
-    ) -> Result<()> {
-        let phase = format!("{}:poll", kind.as_str());
-        self.record_ordinary_discovery_applied_with_phase(kind, applied_at, &phase)
-    }
-
     pub(in crate::runtime) fn record_ordinary_discovery_applied_with_phase(
         &mut self,
         kind: LaneId,
@@ -393,7 +383,7 @@ impl HostContext {
         if let Some(base_deadline) = self.ordinary_base_deadline[idx]
             && applied_at >= base_deadline
         {
-            let _ = self.persist_ordinary_discovery_base(kind, applied_at, phase)?;
+            self.persist_ordinary_discovery_base(kind, applied_at, phase)?;
         }
         Ok(())
     }
@@ -435,7 +425,7 @@ impl HostContext {
         }
         Ok(self
             .config
-            .ordinary_idle_extension_cap(kind, base_delay, participation_remaining, true))
+            .ordinary_idle_extension_cap(kind, base_delay, participation_remaining))
     }
 
     pub(in crate::runtime) fn apply_ordinary_idle_extension(
@@ -522,17 +512,14 @@ impl HostContext {
         Ok(ext.min(participation_headroom_from_base))
     }
 
-    pub(in crate::runtime) fn lane_has_non_terminal_operations(
-        &self,
-        kind: LaneId,
-    ) -> Result<bool> {
-        self.store.lane_has_non_terminal_operations(kind, None)
-    }
-
     pub(in crate::runtime) fn evaluate_and_apply_judge_idle_extension(
         &mut self,
         eligible: bool,
     ) -> Result<()> {
+        let eligible = eligible
+            && !self
+                .store
+                .lane_has_non_terminal_operations(LaneId::Judge, None)?;
         let base_delay = self.ordinary_discovery_delay(LaneId::Judge, "judge:poll");
         let ext =
             self.compute_ordinary_idle_extension(LaneId::Judge, base_delay, None, eligible)?;
@@ -838,23 +825,26 @@ impl HostAccess {
         // Apply completion-time idle extensions, honoring the earlier-safe-deadline
         // rule for phase-locked shared Answer+Mine flights (never delaying a non-idle sibling).
         match (pending_answer, pending_mine) {
-            (Some((a_fid, true, a_ext)), Some((m_fid, true, m_ext)))
-                if a_fid == m_fid && self.ctx.answer_mine_phase_locked() =>
+            (Some(a), Some(m))
+                if a.shared_phase_locked
+                    && m.shared_phase_locked
+                    && a.flight_id == m.flight_id
+                    && self.ctx.answer_mine_phase_locked() =>
             {
-                let shared_ext = a_ext.min(m_ext);
+                let shared_ext = a.extension_seconds.min(m.extension_seconds);
                 self.ctx
                     .apply_ordinary_idle_extension(LaneId::Answer, shared_ext)?;
                 self.ctx
                     .apply_ordinary_idle_extension(LaneId::Mine, shared_ext)?;
             }
             (answer, mine) => {
-                if let Some((_, _, a_ext)) = answer {
+                if let Some(hint) = answer {
                     self.ctx
-                        .apply_ordinary_idle_extension(LaneId::Answer, a_ext)?;
+                        .apply_ordinary_idle_extension(LaneId::Answer, hint.extension_seconds)?;
                 }
-                if let Some((_, _, m_ext)) = mine {
+                if let Some(hint) = mine {
                     self.ctx
-                        .apply_ordinary_idle_extension(LaneId::Mine, m_ext)?;
+                        .apply_ordinary_idle_extension(LaneId::Mine, hint.extension_seconds)?;
                 }
             }
         }

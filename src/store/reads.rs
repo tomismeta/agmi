@@ -772,25 +772,17 @@ impl Store {
         epoch_prefix: Option<u64>,
     ) -> Result<bool> {
         let in_list = crate::store::state::OperationState::NON_TERMINAL_SQL_IN_LIST;
-        let exists: bool = if let Some(epoch) = epoch_prefix {
-            self.db.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM operations
-                     WHERE kind=?1 AND work_key>=?2 AND work_key<?3 AND state IN ({in_list}))"
-                ),
-                params![lane.as_str(), format!("{epoch}:"), format!("{epoch};")],
-                |row| row.get(0),
-            )?
-        } else {
-            self.db.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM operations
-                     WHERE kind=?1 AND state IN ({in_list}))"
-                ),
-                [lane.as_str()],
-                |row| row.get(0),
-            )?
-        };
+        let (lo, hi) = epoch_prefix
+            .map(|epoch| (Some(format!("{epoch}:")), Some(format!("{epoch};"))))
+            .unwrap_or((None, None));
+        let exists: bool = self.db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM operations
+                 WHERE kind=?1 AND (?2 IS NULL OR (work_key>=?2 AND work_key<?3)) AND state IN ({in_list}))"
+            ),
+            params![lane.as_str(), lo, hi],
+            |row| row.get(0),
+        )?;
         Ok(exists)
     }
 

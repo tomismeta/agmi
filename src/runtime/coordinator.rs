@@ -370,38 +370,33 @@ impl HostContext {
         let mut deferred_error: Option<anyhow::Error> = None;
         let response = match result {
             Ok(hosted) => {
-                if let Err(error) = self.store.ingest_restrictions(&hosted.restrictions()) {
-                    // Never commit Outcome::Retry without its server Retry-After floor,
-                    // and keep RetryAdmissionFence fail-closed until restart/recovery.
-                    effect.header_restrictions.poison_fence_on_ingest_failure();
+                let restrictions = hosted.restrictions();
+                if let Err(error) = self.settle_header_restrictions(
+                    &effect.header_restrictions,
+                    &restrictions,
+                    true,
+                ) {
                     deferred_error = Some(error);
                     None
+                } else if hosted.context.meta.dispatch_sequence
+                    != Some(effect.dispatch_sequence as u64)
+                {
+                    deferred_error = Some(anyhow::anyhow!(
+                        "effect response dispatch identity mismatch"
+                    ));
+                    None
                 } else {
-                    let _ = effect.header_restrictions.take_evidence();
-                    effect.header_restrictions.acknowledge_fence();
-                    if hosted.context.meta.dispatch_sequence
-                        != Some(effect.dispatch_sequence as u64)
-                    {
-                        deferred_error = Some(anyhow::anyhow!(
-                            "effect response dispatch identity mismatch"
-                        ));
-                        None
-                    } else {
-                        Some(hosted.response)
-                    }
+                    Some(hosted.response)
                 }
             }
             Err(_) => {
                 let restrictions = effect.header_restrictions.take_evidence();
-                if !restrictions.is_empty() {
-                    if let Err(error) = self.store.ingest_restrictions(&restrictions) {
-                        effect.header_restrictions.poison_fence_on_ingest_failure();
-                        deferred_error = Some(error);
-                    } else {
-                        effect.header_restrictions.acknowledge_fence();
-                    }
-                } else {
-                    effect.header_restrictions.acknowledge_fence();
+                if let Err(error) = self.settle_header_restrictions(
+                    &effect.header_restrictions,
+                    &restrictions,
+                    true,
+                ) {
+                    deferred_error = Some(error);
                 }
                 None
             }

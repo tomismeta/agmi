@@ -37,7 +37,10 @@ pub(super) use coordinator::ReadyEffect;
 use coordinator::{EffectInFlight, IdentityPermit, IdentityRead};
 pub(super) use driver::FreshTarget;
 use driver::OncePlan;
-pub(super) use io::{ChallengeClaim, PhysicalChallengeOutcome, ReadFlight};
+pub(super) use io::{
+    ChallengeClaim, ChallengeReadSlot, OrdinaryIdleHint, PhysicalChallengeOutcome, ReadFlight,
+    challenge_participation_assessment,
+};
 use io::{ChallengeCoalesceKey, PhysicalChallengeFlight, Recovery};
 pub(super) use model::{AnswerModelSlot, GradeModelSlot};
 
