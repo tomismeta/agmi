@@ -747,6 +747,11 @@ impl HostContext {
             }
         };
         self.store.fail_read(key, base, cap, jitter, None)?;
+        // W3-06: Failed targeted or ordinary discovery reads withdraw any known
+        // ordinary idle extension so a subsequent targeted reset cannot re-expose it.
+        if let ReadKey::Discovery { lane, .. } = key {
+            self.withdraw_ordinary_idle_extension(*lane)?;
+        }
         Ok(())
     }
 

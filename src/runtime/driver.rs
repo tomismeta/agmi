@@ -233,12 +233,16 @@ impl HostContext {
                     let was_loop = self.config.effective_answer_loop().is_some();
                     let old_config = std::mem::replace(&mut self.config, config);
                     for kind in LaneId::ALL {
+                        let mine_schedule_changed = kind == LaneId::Mine
+                            && old_config.capabilities.mine.schedule
+                                != self.config.capabilities.mine.schedule;
                         if old_config.schedule(kind) != self.config.schedule(kind)
+                            || mine_schedule_changed
                             || old_config.mode(kind) != self.config.mode(kind)
                         {
-                            // FIX 2 (AstraRev5FinalConfirm): withdraw any known idle extension
-                            // back to the recorded unextended base BEFORE clearing the anchor,
-                            // without lengthening an earlier deadline or touching retry floors.
+                            // FIX 2 (AstraRev5FinalConfirm) + W3-04: withdraw any known idle
+                            // extension back to the recorded unextended base BEFORE clearing the
+                            // anchor (including Mine `each_epoch` / `interval_seconds` changes).
                             self.withdraw_ordinary_idle_extension(kind)?;
                             self.ordinary_base_deadline
                                 [crate::runtime::registry::lane_index(kind)] = None;
@@ -397,10 +401,7 @@ impl HostContext {
 
     /// Withdraw any active W3 idle extension back to the known unextended base deadline
     /// without lengthening an earlier persisted schedule and without rebasing from `now()`.
-    pub(in crate::runtime) fn withdraw_ordinary_idle_extension(
-        &mut self,
-        kind: LaneId,
-    ) -> Result<()> {
+    pub(in crate::runtime) fn withdraw_ordinary_idle_extension(&self, kind: LaneId) -> Result<()> {
         let idx = crate::runtime::registry::lane_index(kind);
         if let Some(base_deadline) = self.ordinary_base_deadline[idx]
             && self.store.next_at(kind)? > base_deadline
@@ -487,14 +488,26 @@ impl HostContext {
         completed_at: i64,
     ) -> Result<u64> {
         let each_epoch = self.config.capabilities.mine.schedule.each_epoch;
-        let participation_remaining = if each_epoch {
-            None
+        let (participation_remaining, participation_headroom_from_base) = if each_epoch {
+            (None, u64::MAX)
         } else {
             let next_participation = self.store.participation_next_at(LaneId::Mine)?;
-            if next_participation <= completed_at {
+            let anchor = completed_at.max(now());
+            if next_participation <= anchor {
                 return Ok(0);
             }
-            Some((next_participation - completed_at) as u64)
+            let remaining = (next_participation - anchor) as u64;
+            // W3-01: Bound the granted extension directly against the actual persisted
+            // `ordinary_base_deadline` (already carrying +1s rounding) so a slow-response
+            // overrun re-anchor can never push `base_deadline + ext` past `participation_next_at`.
+            let from_base = match self.ordinary_base_deadline
+                [crate::runtime::registry::lane_index(LaneId::Mine)]
+            {
+                Some(base_deadline) if next_participation <= base_deadline => return Ok(0),
+                Some(base_deadline) => (next_participation - base_deadline) as u64,
+                None => remaining,
+            };
+            (Some(remaining), from_base)
         };
         let eligible = self.scoped_observation_current(LaneId::Mine, observation)?
             && self
@@ -504,12 +517,13 @@ impl HostContext {
                 .store
                 .latest_mine_completed_for_epoch(challenge.epoch)?;
         let base_delay = self.ordinary_discovery_delay(LaneId::Mine, phase);
-        self.compute_ordinary_idle_extension(
+        let ext = self.compute_ordinary_idle_extension(
             LaneId::Mine,
             base_delay,
             participation_remaining,
             eligible,
-        )
+        )?;
+        Ok(ext.min(participation_headroom_from_base))
     }
 
     pub(in crate::runtime) fn lane_has_non_terminal_operations(

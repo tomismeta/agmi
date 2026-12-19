@@ -1053,6 +1053,155 @@ async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdra
         mine_extended
     );
 
+    // W3-04: Hot-reloading Mine `each_epoch` (true -> false) must withdraw Mine's
+    // existing idle extension back to its unextended base without touching Answer.
+    let mut mine_toggled = runtime.ctx.config.clone();
+    mine_toggled.capabilities.mine.schedule.each_epoch = false;
+    std::fs::write(
+        &runtime.ctx.config_path,
+        toml::to_string(&mine_toggled).unwrap(),
+    )
+    .unwrap();
+    runtime.reload().unwrap();
+    assert_eq!(runtime.ctx.store.next_at(LaneId::Mine).unwrap(), base);
+    assert_eq!(runtime.ctx.store.next_at(LaneId::Answer).unwrap(), base);
+
+    server.abort();
+    let _ = server.await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wave3_r1_interval_bound_invalidated_sibling_and_targeted_failure_withdraw() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // W3-03: If Mine's control revision changes while a phase-locked shared flight is in flight,
+    // Mine's settled stale claim must force shared arbitration to 0 so Answer does NOT extend.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.answer.timeouts.read_http_seconds = 30;
+    config.capabilities.mine.timeouts.read_http_seconds = 30;
+    config.capabilities.mine.schedule.each_epoch = true;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, request) = accept(&listener).await;
+            if request.contains("/api/hosted/challenge") {
+                let n = server_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    reply(stream, 500, None, json!({"error": "upstream"})).await;
+                } else {
+                    reply(stream, 200, None, challenge_response(14, true).body).await;
+                }
+            }
+        }
+    });
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    let launch = now();
+    runtime.plan().unwrap();
+    wait_challenge_flight_tasks(&runtime).await;
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    // Invalidate Mine's lane control revision before collection.
+    {
+        let db =
+            rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE lane_control SET control_revision=control_revision+1 WHERE lane='mine'",
+            [],
+        )
+        .unwrap();
+    }
+    runtime.collect().await.unwrap();
+    let ans_next = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+    assert!(
+        ans_next >= launch + 60 && ans_next <= launch + 62,
+        "W3-03: invalidated shared Mine sibling must keep Answer at unextended base, got {ans_next}"
+    );
+
+    // W3-06: Failed discovery read (HTTP 500) withdraws any active idle extension on Answer.
+    runtime
+        .ctx
+        .store
+        .defer_until(LaneId::Answer, ans_next + 15)
+        .unwrap();
+    let ans_key = HostContext::discovery_key(LaneId::Answer);
+    runtime.ctx.evaluate_read(&ans_key, false).unwrap();
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
+        ans_next,
+        "W3-06: failed discovery read must withdraw persisted idle extension back to base"
+    );
+
+    // W3-01: Interval Mine extension must never exceed participation_next_at - actual_base_deadline.
+    runtime.ctx.config.capabilities.mine.schedule.each_epoch = false;
+    let t_now = now();
+    runtime.ctx.ordinary_base_deadline[crate::runtime::registry::lane_index(LaneId::Mine)] =
+        Some(t_now + 61);
+    {
+        let db =
+            rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO schedule(kind, next_at) VALUES ('mine:participation', ?1)",
+            [t_now + 63],
+        )
+        .unwrap();
+        let revision = runtime.ctx.config.lane_revision(LaneId::Mine).unwrap();
+        let op = runtime
+            .ctx
+            .store
+            .seed_operation_for_test(
+                LaneId::Mine,
+                "14:done",
+                "prepared",
+                &json!({"solver":{"kind":"mine","epoch":14}}),
+                runtime.ctx.store.control().unwrap(),
+                &revision,
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE operations SET state='completed' WHERE id=?1",
+            [op.id],
+        )
+        .unwrap();
+        let stamp = runtime.ctx.admission_stamp(LaneId::Mine).unwrap();
+        runtime
+            .ctx
+            .store
+            .record_lane_participation(
+                LaneId::Mine,
+                &stamp,
+                &json!({"source":"validated_challenge","observed_at":t_now,"valid_until":t_now + 120}),
+            )
+            .unwrap();
+        runtime
+            .ctx
+            .store
+            .reset_read(&HostContext::discovery_key(LaneId::Mine))
+            .unwrap();
+    }
+    let ch14 = parse_challenge(&challenge_response(14, true)).unwrap();
+    let obs = Observation {
+        stamp: runtime.ctx.admission_stamp(LaneId::Mine).unwrap(),
+        admit_before: Instant::now() + Duration::from_secs(120),
+        admit_before_unix: t_now + 120,
+    };
+    let ext = runtime
+        .ctx
+        .evaluate_mine_idle_extension(&ch14, &obs, "mine:poll", t_now - 3)
+        .unwrap();
+    assert!(
+        ext <= 2,
+        "W3-01: interval Mine ext must respect participation_next_at - actual_base_deadline (<= 2s), got {ext}"
+    );
+
     server.abort();
     let _ = server.await;
     runtime.shutdown().await.unwrap();

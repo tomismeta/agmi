@@ -3561,8 +3561,8 @@ mode = "manual"
                 f"case 16.1 prior failed to clamp relaxed schedule to half-age+1: {prior_mine_next} vs {t16_base + 61} (work={st16_prior['work']['mine']})",
             )
 
-            # Real admission verification: with last_success_at = now - 70 and relaxed schedule.next_at = now + 35,
-            # candidate keeps discovery deferred (within M+E=105), while prior clamps to now - 9 (overdue -> dispatches 1 GET!).
+            # Admission projection parity: with last_success_at = now - 70 and relaxed schedule.next_at = now + 35,
+            # candidate keeps discovery deferred (within M+E=105), while prior clamps to now - 9 (projected as due now).
             t16_adm = int(time.time())
             con = sqlite3.connect(pos_state / "state.sqlite3")
             con.execute(
@@ -3577,10 +3577,11 @@ mode = "manual"
             con.close()
             st16_adm_c = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
             st16_adm_p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
+            t16_adm_after = int(time.time())
             check(
                 st16_adm_c["work"]["mine"]["next_at"] == t16_adm + 35
-                and st16_adm_p["work"]["mine"]["next_at"] <= t16_adm + 2,
-                f"case 16.1b admission parity mismatch: c={st16_adm_c['work']['mine']} p={st16_adm_p['work']['mine']}",
+                and st16_adm_p["work"]["mine"]["next_at"] <= t16_adm_after + 1,
+                f"case 16.1b admission projection parity mismatch: c={st16_adm_c['work']['mine']} p={st16_adm_p['work']['mine']}",
             )
             # Restore Subcase 1 state for Subcases 2-5
             con = sqlite3.connect(pos_state / "state.sqlite3")

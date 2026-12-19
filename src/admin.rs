@@ -846,7 +846,7 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
     }
     if path == "runtime.coalesce_discovery" {
         setting["description"] = json!(
-            "Coalesce simultaneous ordinary background /challenge discovery across eligible Answer and Mine lanes into one physical GET when their identity, origin, authority, and read_http_seconds contracts match, with phase-locked cadence when poll/max_age/jitter also match (defaults to true when omitted; hot-reloaded on next planning turn)."
+            "Coalesce simultaneous ordinary background /challenge discovery across eligible Answer and Mine lanes into one physical GET when their identity, origin, authority, and read_http_seconds contracts match, with phase-locked cadence when poll/max_age/jitter and effective idle_extension_seconds also match (defaults to true when omitted; hot-reloaded on next planning turn)."
         );
     }
     if path == "identity.permit_ttl_seconds" {
