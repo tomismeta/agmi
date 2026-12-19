@@ -979,7 +979,12 @@ impl HostContext {
         self.physical_challenges[pos]
             .subscribers
             .retain(|sub| *sub != lane);
-        if self.physical_challenges[pos].subscribers.is_empty() {
+        if self.physical_challenges[pos].subscribers.is_empty()
+            && self.physical_challenges[pos].restrictions_settled
+            && !self.physical_challenges[pos]
+                .header_restrictions
+                .ingest_failed()
+        {
             self.physical_challenges.swap_remove(pos);
         }
         Some(outcome)

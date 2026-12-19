@@ -1533,6 +1533,76 @@ async fn cancel_ordinary_challenge_ingest_failure_keeps_fence_poisoned_and_retai
 }
 
 #[tokio::test]
+async fn cancel_ordinary_challenge_assembled_429_ingest_failure_retains_flight_and_poisoned_fence()
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let fence = Arc::clone(runtime.ctx.protocol.origin_router().fence());
+    let initial_token = fence.capture_token();
+
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.plan().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+
+    // Deliver a complete assembled HTTP 429 response so the task finishes before cancel runs.
+    let (stream, _request) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("challenge request");
+    reply(stream, 429, Some(45), json!({"error": "rate_limited"})).await;
+    wait_challenge_flight_tasks(&runtime).await;
+
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_restriction_ingest_assembled BEFORE INSERT ON request_restrictions
+         BEGIN SELECT RAISE(ABORT, 'injected assembled restriction ingest failure'); END;",
+    )
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let cancel_err = {
+        let mut answer_services = AnswerServices::new(&mut runtime.ctx);
+        runtime
+            .lanes
+            .answer
+            .cancel(&mut answer_services, deadline)
+            .await
+    };
+    assert!(
+        cancel_err.is_err(),
+        "cancel on assembled 429 with failed restriction ingest must return error"
+    );
+    assert_eq!(
+        runtime.ctx.physical_challenges.len(),
+        1,
+        "flight ownership must be retained when assembled restriction ingest fails"
+    );
+    assert!(!runtime.ctx.physical_challenges[0].restrictions_settled);
+    assert!(
+        runtime.ctx.physical_challenges[0]
+            .header_restrictions
+            .ingest_failed()
+    );
+    assert!(
+        !fence.secondary_attempt_allowed(initial_token),
+        "fence must remain poisoned for prior tokens"
+    );
+    assert!(
+        !fence.secondary_attempt_allowed(fence.capture_token()),
+        "fence must remain unacknowledged for fresh tokens"
+    );
+
+    db.execute_batch("DROP TRIGGER reject_restriction_ingest_assembled;")
+        .unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn drain_and_settle_unstopped_producer_never_acknowledges_fence_or_discards_late_evidence() {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
