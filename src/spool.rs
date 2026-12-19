@@ -263,6 +263,15 @@ impl SpoolTask {
             _ => None,
         }
     }
+
+    /// Lower rank = higher wake/claim priority: Answer-lane tasks (`answer`, `sharpen`, `select`)
+    /// beat `judge` because a missed Answer closes the epoch, whereas Judge retries across epochs.
+    pub(crate) fn priority_rank(self) -> u8 {
+        match self {
+            Self::Answer | Self::Sharpen | Self::Select => 0,
+            Self::Judge => 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1672,3 +1672,114 @@ async fn drain_and_settle_unstopped_producer_never_acknowledges_fence_or_discard
     drop(stream);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn phase_locked_answer_and_mine_reconverge_after_independent_backoff_drift() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::ReadOnly;
+    config.capabilities.mine.mode = Mode::ReadOnly;
+    config.capabilities.judge.mode = Mode::Off;
+    // Match Answer and Mine schedules/timeouts so `answer_mine_phase_locked() == true`.
+    config.capabilities.answer.timeouts.read_http_seconds = 90;
+    config.capabilities.mine.timeouts.read_http_seconds = 90;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    assert!(runtime.ctx.answer_mine_phase_locked());
+
+    // Simulate post-outage phase drift: Mine already succeeded cleanly (`last_success_at` set)
+    // and is scheduled 25s ahead; Answer was independently backed off and now becomes due first.
+    let mine_key = HostContext::discovery_key(LaneId::Mine);
+    runtime
+        .ctx
+        .store
+        .read_finished(&mine_key, Some(200), None)
+        .unwrap();
+    runtime.ctx.store.reset_read(&mine_key).unwrap();
+    let mine_target = now() + 25;
+    runtime
+        .ctx
+        .store
+        .defer_until(LaneId::Mine, mine_target)
+        .unwrap();
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+
+    // Answer launches its solo ordinary `/challenge` read and receives HTTP 200.
+    runtime.plan().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert_eq!(
+        runtime.ctx.physical_challenges[0].subscribers,
+        vec![LaneId::Answer]
+    );
+
+    let body = challenge_response(222, true).body;
+    let (stream, _req) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("solo answer request");
+    reply(stream, 200, None, body.clone()).await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !runtime.ctx.physical_challenges.is_empty() && Instant::now() < deadline {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Answer must snap its ordinary deadline down to Mine's exact upcoming tick (not +60..90s away).
+    let answer_next = runtime
+        .ctx
+        .store
+        .discovery_next_at(
+            &runtime.ctx.config,
+            LaneId::Answer,
+            &runtime
+                .ctx
+                .store
+                .read_backoff(&HostContext::discovery_key(LaneId::Answer))
+                .unwrap(),
+        )
+        .unwrap();
+    let mine_next = runtime
+        .ctx
+        .store
+        .discovery_next_at(
+            &runtime.ctx.config,
+            LaneId::Mine,
+            &runtime.ctx.store.read_backoff(&mine_key).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(answer_next, mine_next);
+    assert_eq!(answer_next, mine_target);
+
+    // Negative check: when sibling is in failure backoff, convergence never snaps to sibling's clock.
+    runtime.ctx.store.fail_read(&mine_key, 15, 60, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.plan().unwrap();
+    let (stream2, _req2) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("second solo answer request");
+    reply(stream2, 200, None, body).await;
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while !runtime.ctx.physical_challenges.is_empty() && Instant::now() < deadline2 {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let answer_after_peer_fail = runtime
+        .ctx
+        .store
+        .discovery_next_at(
+            &runtime.ctx.config,
+            LaneId::Answer,
+            &runtime
+                .ctx
+                .store
+                .read_backoff(&HostContext::discovery_key(LaneId::Answer))
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        answer_after_peer_fail >= now() + 50,
+        "must keep own normal cadence when sibling is backed off, got {answer_after_peer_fail}"
+    );
+
+    runtime.shutdown().await.unwrap();
+}

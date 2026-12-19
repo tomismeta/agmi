@@ -446,6 +446,54 @@ impl HostContext {
         Ok(())
     }
 
+    /// Pull a phase-locked Answer/Mine lane back onto its sibling's upcoming ordinary
+    /// `/challenge` tick after independent backoff or restart drift. Strictly shortens
+    /// (never delays beyond `own_effective`, never drops below `now + 1` or retry/server
+    /// floors) so Answer and Mine re-converge onto one physical GET on the next clean cycle.
+    pub(in crate::runtime) fn converge_phase_locked_challenge_deadline(
+        &mut self,
+        kind: LaneId,
+    ) -> Result<()> {
+        if !self.answer_mine_phase_locked() {
+            return Ok(());
+        }
+        let peer = match kind {
+            LaneId::Answer => LaneId::Mine,
+            LaneId::Mine => LaneId::Answer,
+            LaneId::Judge => return Ok(()),
+        };
+        if self.config.mode(kind) == Mode::Off || self.config.mode(peer) == Mode::Off {
+            return Ok(());
+        }
+        let own_backoff = self.store.read_backoff(&Self::discovery_key(kind))?;
+        let peer_backoff = self.store.read_backoff(&Self::discovery_key(peer))?;
+        if own_backoff.failures > 0 || peer_backoff.failures > 0 {
+            return Ok(());
+        }
+        if self.store.discovery_last_success_at(kind)?.is_none()
+            || self.store.discovery_last_success_at(peer)?.is_none()
+        {
+            return Ok(());
+        }
+        let own_effective = self
+            .store
+            .discovery_next_at(&self.config, kind, &own_backoff)?;
+        let peer_effective = self
+            .store
+            .discovery_next_at(&self.config, peer, &peer_backoff)?;
+        let floor_now = now();
+        if peer_effective > floor_now && peer_effective < own_effective {
+            self.store.defer_until(kind, peer_effective)?;
+            let idx = crate::runtime::registry::lane_index(kind);
+            if let Some(base) = self.ordinary_base_deadline[idx].as_mut()
+                && peer_effective < *base
+            {
+                *base = peer_effective;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::runtime) fn evaluate_answer_idle_extension(
         &self,
         challenge: &Challenge,
@@ -838,10 +886,18 @@ impl HostAccess {
                 if let Some(hint) = answer {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Answer, hint.extension_seconds)?;
+                    if hint.shared_phase_locked && !self.lanes.mine.has_read() {
+                        self.ctx
+                            .converge_phase_locked_challenge_deadline(LaneId::Answer)?;
+                    }
                 }
                 if let Some(hint) = mine {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Mine, hint.extension_seconds)?;
+                    if hint.shared_phase_locked && !self.lanes.answer.has_read() {
+                        self.ctx
+                            .converge_phase_locked_challenge_deadline(LaneId::Mine)?;
+                    }
                 }
             }
         }

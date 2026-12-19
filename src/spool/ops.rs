@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -111,6 +112,8 @@ pub struct HealthReport {
     pub active_claims: usize,
     pub stuck_claims: usize,
     pub corrupt_entries: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oldest_unclaimed_age_s: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_webhook_status: Option<Value>,
 }
@@ -1217,7 +1220,7 @@ impl SpoolDir {
         let mut active_claimed = 0usize;
         let mut stuck_claims = 0usize;
         let mut saw_expired = false;
-        let mut best: Option<(u64, IndexEntry)> = None;
+        let mut best: Option<((u8, u64), IndexEntry)> = None;
         let min_claim_ms = self.meta.min_claim_seconds.saturating_mul(1000);
 
         for id in ids {
@@ -1248,9 +1251,12 @@ impl SpoolDir {
                         saw_expired = true;
                         continue;
                     }
+                    let key = (idx.task.priority_rank(), idx.claim_deadline_unix_ms);
                     match &best {
-                        Some((best_dl, _)) if *best_dl <= idx.claim_deadline_unix_ms => {}
-                        _ => best = Some((idx.claim_deadline_unix_ms, idx)),
+                        Some((best_key, best_idx))
+                            if (*best_key, best_idx.request_id.as_str())
+                                <= (key, idx.request_id.as_str()) => {}
+                        _ => best = Some((key, idx)),
                     }
                 }
             }
@@ -1379,7 +1385,13 @@ impl SpoolDir {
                         "all spool slots already have an active claim",
                     ));
                 }
-                candidates.sort_by_key(|c| (c.claim_deadline_unix_ms, c.request_id.clone()));
+                candidates.sort_by_key(|c| {
+                    (
+                        c.task.priority_rank(),
+                        c.claim_deadline_unix_ms,
+                        c.request_id.clone(),
+                    )
+                });
                 match candidates.into_iter().next() {
                     Some(first) => first.request_id,
                     None => {
@@ -2083,6 +2095,8 @@ impl SpoolDir {
         let mut active_claims = 0usize;
         let mut stuck_claims = 0usize;
         let mut corrupt_entries = 0usize;
+        let mut oldest_unclaimed_age_s: BTreeMap<String, u64> = BTreeMap::new();
+        let min_claim_ms = self.meta.min_claim_seconds.saturating_mul(1000);
 
         for id in &ids {
             let idx = self.read_index_entry(id).ok();
@@ -2099,7 +2113,22 @@ impl SpoolDir {
                     active_claims += 1;
                     corrupt_entries += 1;
                 }
-                ArbiterState::Missing | ArbiterState::Void => {}
+                ArbiterState::Missing => {
+                    if let Some(i) = idx.as_ref()
+                        && now_ms < i.claim_deadline_unix_ms
+                        && i.expires_unix_ms.saturating_sub(now_ms) >= min_claim_ms
+                        && self.is_waiter_alive(id)?
+                    {
+                        let age_s = now_ms.saturating_sub(i.created_at_ms) / 1000;
+                        let entry = oldest_unclaimed_age_s
+                            .entry(i.task.as_str().to_owned())
+                            .or_insert(0);
+                        if age_s > *entry {
+                            *entry = age_s;
+                        }
+                    }
+                }
+                ArbiterState::Void => {}
             }
         }
 
@@ -2124,6 +2153,7 @@ impl SpoolDir {
             active_claims,
             stuck_claims,
             corrupt_entries,
+            oldest_unclaimed_age_s,
             last_webhook_status,
         })
     }

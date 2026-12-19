@@ -791,3 +791,89 @@ fn w5e_r1_reject_ephemeral_path_blocks_symlinks_and_parent_traversal_into_tmp() 
     assert_eq!(err2.exit, SpoolExit::Invalid);
     assert_eq!(err2.reason, "spool_ephemeral_path");
 }
+
+#[test]
+fn poll_and_claim_next_prioritize_answer_lane_over_judge_and_health_tracks_oldest_unclaimed_age() {
+    let dir = persistent_test_dir();
+    let spool_dir = dir.path().join("spool");
+    let mut settings = SpoolPreset::Webhook.defaults();
+    settings.slots = NonZeroU32::new(2).unwrap();
+    init_spool(&spool_dir, settings).unwrap();
+    let sp = SpoolDir::open(&spool_dir).unwrap();
+
+    // Publish an older Judge request with an EARLIER claim deadline, then a newer Answer request.
+    let slot_j = sp.preflight_reserve().unwrap();
+    let judge_id = new_uuid_v4().unwrap();
+    let judge_req = test_payload(&judge_id, SpoolTask::Judge, 300_000, 120_000);
+    let (waiter_j, _idx_j) = sp.publish_request(slot_j, &judge_req).unwrap();
+
+    // Backdate judge index `created_at_ms` by 75s to verify per-task oldest_unclaimed_age_s.
+    let judge_index_path = spool_dir.join("index").join(format!("{judge_id}.json"));
+    let mut judge_idx: IndexEntry =
+        serde_json::from_slice(&std::fs::read(&judge_index_path).unwrap()).unwrap();
+    judge_idx.created_at_ms = now_unix_ms().saturating_sub(75_000);
+    std::fs::write(&judge_index_path, serde_json::to_vec(&judge_idx).unwrap()).unwrap();
+
+    let slot_a = sp.preflight_reserve().unwrap();
+    let answer_id = new_uuid_v4().unwrap();
+    let answer_req = test_payload(&answer_id, SpoolTask::Answer, 600_000, 300_000);
+    let (waiter_a, _idx_a) = sp.publish_request(slot_a, &answer_req).unwrap();
+    let answer_index_path = spool_dir.join("index").join(format!("{answer_id}.json"));
+    let mut answer_idx: IndexEntry =
+        serde_json::from_slice(&std::fs::read(&answer_index_path).unwrap()).unwrap();
+    answer_idx.created_at_ms = now_unix_ms().saturating_sub(15_000);
+    std::fs::write(&answer_index_path, serde_json::to_vec(&answer_idx).unwrap()).unwrap();
+
+    // 1. Health reports oldest_unclaimed_age_s per live claimable task.
+    let health = sp.health().unwrap();
+    assert!(
+        health
+            .oldest_unclaimed_age_s
+            .get("judge")
+            .copied()
+            .unwrap_or(0)
+            >= 70,
+        "expected judge age >= 70s, got {:?}",
+        health.oldest_unclaimed_age_s
+    );
+    let answer_age = health
+        .oldest_unclaimed_age_s
+        .get("answer")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        (10..60).contains(&answer_age),
+        "expected answer age in 10..60s, got {:?}",
+        health.oldest_unclaimed_age_s
+    );
+
+    // 2. `poll` selects Answer ahead of Judge even though Judge has an earlier claim deadline.
+    let (exit, polled) = sp.poll(false).unwrap();
+    assert_eq!(exit, SpoolExit::Ok);
+    assert_eq!(polled.request_id.as_deref(), Some(answer_id.as_str()));
+    assert_eq!(polled.task, Some(SpoolTask::Answer));
+
+    // 3. `claim --next` also selects Answer ahead of Judge; claiming removes Answer from oldest_unclaimed_age_s.
+    let claim_a = dir.path().join("claim-a.tok");
+    let claimed = sp
+        .claim(ClaimSelector::Next { task: None }, &claim_a, "worker-a")
+        .unwrap();
+    assert_eq!(claimed.request_id, answer_id);
+
+    let health_after = sp.health().unwrap();
+    assert!(!health_after.oldest_unclaimed_age_s.contains_key("answer"));
+    assert!(health_after.oldest_unclaimed_age_s.contains_key("judge"));
+
+    // 4. Next poll/claim selects Judge once Answer is claimed.
+    let (exit2, polled2) = sp.poll(false).unwrap();
+    assert_eq!(exit2, SpoolExit::Ok);
+    assert_eq!(polled2.request_id.as_deref(), Some(judge_id.as_str()));
+    assert_eq!(polled2.task, Some(SpoolTask::Judge));
+
+    // 5. Dead waiter is excluded from oldest_unclaimed_age_s.
+    drop(waiter_j);
+    let health_dead_waiter = sp.health().unwrap();
+    assert!(health_dead_waiter.oldest_unclaimed_age_s.is_empty());
+
+    drop(waiter_a);
+}

@@ -383,6 +383,7 @@ fn spool_cli_end_to_end_exit_codes_stdin_and_zero_config_touch() {
     let health: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(health["data"]["active_requests"], 0);
     assert_eq!(health["data"]["corrupt_entries"], 0);
+    assert!(health["data"].get("oldest_unclaimed_age_s").is_none());
 }
 
 #[test]

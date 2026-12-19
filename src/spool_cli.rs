@@ -625,15 +625,26 @@ fn run_unix(
             if json_mode {
                 Ok(write_json_envelope("spool_health", true, json!(report)))
             } else {
+                let unclaimed_suffix = if report.oldest_unclaimed_age_s.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> = report
+                        .oldest_unclaimed_age_s
+                        .iter()
+                        .map(|(task, age)| format!("{task}={age}s"))
+                        .collect();
+                    format!(", oldest_unclaimed={}", parts.join(" "))
+                };
                 let _ = writeln!(
                     io::stdout().lock(),
-                    "Spool {} (slots={}, active_requests={}, active_claims={}, stuck_claims={}, corrupt={})",
+                    "Spool {} (slots={}, active_requests={}, active_claims={}, stuck_claims={}, corrupt={}{})",
                     report.spool_id,
                     report.slots,
                     report.active_requests,
                     report.active_claims,
                     report.stuck_claims,
-                    report.corrupt_entries
+                    report.corrupt_entries,
+                    unclaimed_suffix
                 );
                 Ok(SpoolExit::Ok.code())
             }
