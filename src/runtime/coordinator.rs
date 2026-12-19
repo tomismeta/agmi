@@ -113,7 +113,6 @@ impl HostContext {
                 crate::protocol::failure_category(&response),
                 outcome,
                 self.identity_policy(),
-                None,
             )?;
             let completed_at = read.flight.completed()?;
             if outcome == HostedIdentityOutcome::Verified
@@ -371,10 +370,9 @@ impl HostContext {
         let response = match result {
             Ok(hosted) => {
                 let restrictions = hosted.restrictions();
-                if let Err(error) = self.settle_header_restrictions(
+                if let Err(error) = self.settle_assembled_header_restrictions(
                     &effect.header_restrictions,
                     &restrictions,
-                    true,
                 ) {
                     deferred_error = Some(error);
                     None
@@ -390,11 +388,9 @@ impl HostContext {
                 }
             }
             Err(_) => {
-                let restrictions = effect.header_restrictions.take_evidence();
-                if let Err(error) = self.settle_header_restrictions(
+                if let Err(error) = self.drain_and_settle_header_restrictions(
                     &effect.header_restrictions,
-                    &restrictions,
-                    true,
+                    effect.task.is_finished(),
                 ) {
                     deferred_error = Some(error);
                 }

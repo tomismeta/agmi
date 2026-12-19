@@ -379,7 +379,7 @@ async fn lane_observations_are_attributed_and_cannot_roll_answer_epoch_backward(
     let mut mine = runtime
         .launch_read(
             LaneId::Mine,
-            HostAccess::discovery_key(LaneId::Mine),
+            HostContext::discovery_key(LaneId::Mine),
             Endpoint::Challenge,
             None,
             None,
@@ -390,7 +390,7 @@ async fn lane_observations_are_attributed_and_cannot_roll_answer_epoch_backward(
     let mut answer = runtime
         .launch_read(
             LaneId::Answer,
-            HostAccess::discovery_key(LaneId::Answer),
+            HostContext::discovery_key(LaneId::Answer),
             Endpoint::Challenge,
             None,
             None,

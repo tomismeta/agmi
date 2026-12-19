@@ -1256,7 +1256,8 @@ pub struct Schedule {
 }
 impl Schedule {
     pub fn effective_idle_extension_seconds(&self) -> u64 {
-        effective_idle_extension_seconds(self.idle_extension_seconds)
+        self.idle_extension_seconds
+            .unwrap_or(crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS)
     }
 }
 impl Default for Schedule {
@@ -1293,14 +1294,6 @@ pub struct MineSchedule {
     pub idle_extension_seconds: Option<u64>,
     pub interval_seconds: u64,
     pub each_epoch: bool,
-}
-impl MineSchedule {
-    pub fn effective_idle_extension_seconds(&self) -> u64 {
-        effective_idle_extension_seconds(self.idle_extension_seconds)
-    }
-}
-fn effective_idle_extension_seconds(value: Option<u64>) -> u64 {
-    value.unwrap_or(crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS)
 }
 impl Default for MineSchedule {
     fn default() -> Self {

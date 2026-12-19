@@ -136,7 +136,7 @@ fn missing_job_failure_does_not_delay_healthy_same_lane_or_other_lane() {
     store
         .read_finished(&ka, Some(404), Some("not_found"))
         .unwrap();
-    store.fail_read(&ka, 180, 900, 0, None).unwrap();
+    store.fail_read(&ka, 180, 900, 0).unwrap();
     assert_eq!(
         store
             .reconciliation_batch(&config, LaneId::Judge, &mut Default::default())
@@ -156,7 +156,7 @@ fn missing_job_failure_does_not_delay_healthy_same_lane_or_other_lane() {
     store.read_finished(&kb, Some(200), None).unwrap();
     store.reset_read(&kb).unwrap();
     assert_eq!(store.read_backoff(&ka).unwrap().failures, 1);
-    store.fail_read(&ka, 180, 900, 0, None).unwrap();
+    store.fail_read(&ka, 180, 900, 0).unwrap();
     assert_eq!(store.read_backoff(&ka).unwrap().failures, 2);
     assert_eq!(store.read_backoff(&kb).unwrap().failures, 0);
     assert_eq!(
@@ -173,7 +173,7 @@ fn replacing_binding_retires_every_old_completion_clock_and_state() {
     let mut op = unknown(&mut store, &config, LaneId::Judge, 1, Some("j1"));
     let stale = op.clone();
     let old = Store::operation_read_key(&op).unwrap();
-    store.fail_read(&old, 180, 900, 0, None).unwrap();
+    store.fail_read(&old, 180, 900, 0).unwrap();
     op.job_id = None;
     op.state = "retry".into();
     store.save(&op, "bound_job_expired").unwrap();
@@ -186,7 +186,7 @@ fn replacing_binding_retires_every_old_completion_clock_and_state() {
     assert!(current.binding_revision > stale.binding_revision);
     store.read_finished(&old, Some(200), None).unwrap();
     store.reset_read(&old).unwrap();
-    store.fail_read(&old, 900, 900, 0, None).unwrap();
+    store.fail_read(&old, 900, 900, 0).unwrap();
     store.cancel_read(&old).unwrap();
     assert!(!store.read_started(&old).unwrap());
     assert_eq!(store.read_backoff(&fresh).unwrap(), ReadBackoff::default());
@@ -353,8 +353,8 @@ fn reload_retimes_only_original_resource_failure_and_preserves_minima() {
         lane: LaneId::Answer,
         source: DiscoverySource::Challenge,
     };
-    store.fail_read(&key, 300, 900, 0, None).unwrap();
-    store.fail_read(&answer, 300, 900, 0, None).unwrap();
+    store.fail_read(&key, 300, 900, 0).unwrap();
+    store.fail_read(&answer, 300, 900, 0).unwrap();
     let before = store.read_backoff(&answer).unwrap();
     store
         .db

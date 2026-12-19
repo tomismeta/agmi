@@ -791,9 +791,6 @@ impl HostContext {
 }
 
 impl HostAccess {
-    pub(in crate::runtime) fn discovery_key(kind: LaneId) -> ReadKey {
-        HostContext::discovery_key(kind)
-    }
     pub(in crate::runtime) fn any_handles(&self) -> bool {
         self.ctx.any_host_handles() || self.lanes.busy()
     }
@@ -863,7 +860,7 @@ impl HostAccess {
 
         struct PreparedCandidate {
             lane: LaneId,
-            coalesce_key: ChallengeCoalesceKey,
+            read_http_seconds: u64,
             deadline: crate::protocol::ReadDeadline,
             control: Control,
             lane_stamp: AdmissionStampSnapshot,
@@ -890,7 +887,6 @@ impl HostAccess {
             }
             let read_http_seconds = self.ctx.config.timeouts(lane).read_http_seconds;
             let deadline = crate::protocol::ReadDeadline::seconds(read_http_seconds)?;
-            let coalesce_key = self.ctx.challenge_coalesce_key(lane);
             let control = self.ctx.store.control()?;
             let lane_stamp = AdmissionStampSnapshot {
                 account_generation: control.generation,
@@ -915,7 +911,7 @@ impl HostAccess {
                 .saturating_add(1);
             prepared.push(PreparedCandidate {
                 lane,
-                coalesce_key,
+                read_http_seconds,
                 deadline,
                 control,
                 lane_stamp,
@@ -929,12 +925,14 @@ impl HostAccess {
         }
 
         // Partition prepared candidates into sealed physical groups (size 1 or 2).
+        // Within one synchronous flush, network, account, credential, authority epoch,
+        // and origin policy are identical across candidates; only read_http_seconds can differ.
         let mut groups: Vec<Vec<PreparedCandidate>> = Vec::new();
         for cand in prepared {
             if coalesce_enabled
                 && let Some(group) = groups
                     .iter_mut()
-                    .find(|g| g[0].coalesce_key == cand.coalesce_key)
+                    .find(|g| g[0].read_http_seconds == cand.read_http_seconds)
             {
                 group.push(cand);
             } else {
@@ -1365,7 +1363,7 @@ impl OncePlan {
                         kind,
                         &runtime
                             .store
-                            .read_backoff(&HostAccess::discovery_key(kind))?,
+                            .read_backoff(&HostContext::discovery_key(kind))?,
                     )? <= entry_at,
                 model: runtime.config.mode(kind) == Mode::Active,
                 effect: runtime.config.mode(kind) == Mode::Active,

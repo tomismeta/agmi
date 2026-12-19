@@ -1996,7 +1996,6 @@ fn read_diagnostics_distinguish_http_success_from_usable_evidence_and_bound_code
             10,
             30,
             0,
-            None,
         )
         .unwrap();
     let failed = store.reads_projection().unwrap()["reads"].take();
@@ -2356,7 +2355,6 @@ fn uncertain_answer_retry_projection_separates_floors_freshness_and_budget() {
             90,
             300,
             0,
-            None,
         )
         .unwrap();
     drop(store);
@@ -2906,7 +2904,6 @@ fn inventory_selection_is_durable_bounded_evidence_not_admission_or_global_absen
             600,
             900,
             0,
-            None,
         )
         .unwrap();
     let floor = store
@@ -3626,7 +3623,6 @@ fn read_backoff_is_capped_durable_and_independent_of_work_schedule() {
                 10,
                 25,
                 2,
-                None,
             )
             .unwrap();
         assert_eq!(state.failures, failures);
@@ -3655,13 +3651,10 @@ fn read_backoff_is_capped_durable_and_independent_of_work_schedule() {
             10,
             25,
             2,
-            None,
         )
         .unwrap();
     assert!(state.next_at >= before + 27);
-    store
-        .fail_read(&ReadKey::Identity, 10, 25, 2, None)
-        .unwrap();
+    store.fail_read(&ReadKey::Identity, 10, 25, 2).unwrap();
     store.reset_read(&ReadKey::Identity).unwrap();
     assert_eq!(
         store
@@ -3698,7 +3691,6 @@ fn read_backoff_is_capped_durable_and_independent_of_work_schedule() {
             10,
             25,
             2,
-            None,
         )
         .unwrap();
     assert_eq!(restarted.failures, 1);
@@ -3720,7 +3712,6 @@ fn read_backoff_cap_never_shortens_configured_base_delay() {
                 900,
                 100,
                 30,
-                None,
             )
             .unwrap();
         assert_eq!(state.failures, failures);
@@ -3838,7 +3829,6 @@ fn identity_completion_rolls_back_read_evidence_and_retry_floor_together() {
                 None,
                 prior,
                 (10, 60, 0),
-                None,
             )
             .unwrap();
         store.read_started(&ReadKey::Identity).unwrap();
@@ -3860,13 +3850,7 @@ fn identity_completion_rolls_back_read_evidence_and_retry_floor_together() {
             .unwrap();
         assert!(
             store
-                .complete_identity_read(
-                    Some(http),
-                    Some("http_status"),
-                    outcome,
-                    (10, 60, 0),
-                    None,
-                )
+                .complete_identity_read(Some(http), Some("http_status"), outcome, (10, 60, 0),)
                 .is_err()
         );
         drop(store);
@@ -3899,7 +3883,7 @@ fn identity_completion_rolls_back_read_evidence_and_retry_floor_together() {
             .unwrap();
         let started = now();
         store
-            .complete_identity_read(Some(http), Some("http_status"), outcome, (10, 60, 0), None)
+            .complete_identity_read(Some(http), Some("http_status"), outcome, (10, 60, 0))
             .unwrap();
         drop(store);
         let reader = Store::read_only(&config).unwrap().unwrap();
@@ -3978,9 +3962,7 @@ fn legacy_identity_normalization_is_audited_idempotent_and_preserves_other_evide
     store
         .read_finished(&ReadKey::Identity, None, Some("timeout"))
         .unwrap();
-    store
-        .fail_read(&ReadKey::Identity, 30, 120, 0, None)
-        .unwrap();
+    store.fail_read(&ReadKey::Identity, 30, 120, 0).unwrap();
     let op = prepared_epoch(&mut store, LaneId::Judge, 42, "captured");
     let control = store.control().unwrap();
     let operation = store.inspect(op.id).unwrap();
@@ -6276,7 +6258,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
     store
         .read_finished(&op_read_key, Some(503), Some("http_5xx"))
         .unwrap();
-    store.fail_read(&op_read_key, 10, 60, 0, None).unwrap();
+    store.fail_read(&op_read_key, 10, 60, 0).unwrap();
     // Backdate the recorded failure and clear backoff so the subsequent live 200 starts immediately.
     let prior_fail_at = now() - 600;
     store
@@ -6465,7 +6447,7 @@ fn bulk_ack_operations_filters_triage_history_and_prelaunch_storms() {
             [bad_hist.id],
         )
         .unwrap();
-    store.fail_read(&op_read_key, 10, 60, 0, None).unwrap();
+    store.fail_read(&op_read_key, 10, 60, 0).unwrap();
     let prior_fail_at: i64 = store
         .db
         .query_row(

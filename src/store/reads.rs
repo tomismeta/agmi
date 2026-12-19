@@ -620,9 +620,6 @@ impl Store {
         eligibility_cutoff: i64,
     ) -> Result<Vec<(LaneId, i64)>> {
         self.continuity()?;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let endpoint_floor = self.request_not_before(config, Endpoint::Challenge, None)?;
         if endpoint_floor > eligibility_cutoff {
@@ -644,7 +641,6 @@ impl Store {
             if !self.start_read_in(&key, launch_at)? {
                 continue;
             }
-            self.invalidate_untracked_flight(&key)?;
             self.db.execute(
                 "INSERT INTO schedule(kind,next_at) VALUES (?1,?2)
                  ON CONFLICT(kind) DO UPDATE SET next_at=excluded.next_at",
@@ -710,11 +706,10 @@ impl Store {
         base: u64,
         cap: u64,
         jitter: u64,
-        minimum: Option<u64>,
     ) -> Result<ReadBackoff> {
         self.continuity()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let result = self.fail_read_in(&tx, key, base, cap, jitter, minimum)?;
+        let result = self.fail_read_in(&tx, key, base, cap, jitter)?;
         tx.commit()?;
         Ok(result)
     }
@@ -725,7 +720,6 @@ impl Store {
         base: u64,
         cap: u64,
         jitter: u64,
-        minimum: Option<u64>,
     ) -> Result<ReadBackoff> {
         if !self.ensure_read_row(key)? {
             return self.read_backoff(key);
@@ -734,11 +728,6 @@ impl Store {
         let (owner, purpose, resource, _) = self.read_parts(key)?;
         let effective_cap = effective_read_backoff_cap(purpose, failures, cap);
         let local = not_before(read_delay(failures, base, effective_cap, jitter));
-        if minimum.is_some() {
-            bail!(
-                "ingest request-bound restriction evidence before recording a local read failure"
-            );
-        }
         tx.execute(
             "UPDATE read_state SET failures=?4,last_failure_at=?5,local_next_at=?6,
             failure_category=COALESCE(failure_category,'unusable_response')

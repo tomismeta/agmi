@@ -37,8 +37,7 @@ pub(crate) use events::{EventCursorError, JournalEvent};
 pub use rebind::{RebindError, recover_rebind_with_guard};
 pub use recovery::{
     BulkAckBucket, BulkAckPlan, OperationsFilter, TriageFilter, parse_human_duration_seconds,
-    parse_since_timestamp, parse_since_timestamp_now, recovery_refusal,
-    recovery_refusal_with_guard,
+    parse_since_timestamp, parse_since_timestamp_now, recovery_refusal_with_guard,
 };
 pub(crate) use recovery::{
     HistoricalPayloadStatus, SimulationSelectionOverrides, classify_historical_answer_payload,
@@ -3946,7 +3945,6 @@ impl Store {
         category: Option<&str>,
         outcome: HostedIdentityOutcome,
         retry: (u64, u64, u64),
-        minimum: Option<u64>,
     ) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         self.read_finished(&ReadKey::Identity, status, category)?;
@@ -3954,7 +3952,7 @@ impl Store {
         if outcome == HostedIdentityOutcome::Verified {
             self.reset_read_in(&tx, &ReadKey::Identity)?;
         } else {
-            self.fail_read_in(&tx, &ReadKey::Identity, retry.0, retry.1, retry.2, minimum)?;
+            self.fail_read_in(&tx, &ReadKey::Identity, retry.0, retry.1, retry.2)?;
         }
         tx.commit()?;
         Ok(())

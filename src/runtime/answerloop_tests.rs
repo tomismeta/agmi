@@ -2113,7 +2113,6 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
             Some("authentication"),
             HostedIdentityOutcome::AuthenticationFailed,
             id_policy,
-            None,
         )
         .unwrap();
     slot.launch_pending(&mut host).unwrap();
@@ -2127,13 +2126,7 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
     // awaiting_admission telemetry immediately.
     host.ctx
         .store
-        .complete_identity_read(
-            Some(200),
-            None,
-            HostedIdentityOutcome::Verified,
-            id_policy,
-            None,
-        )
+        .complete_identity_read(Some(200), None, HostedIdentityOutcome::Verified, id_policy)
         .unwrap();
     slot.launch_pending(&mut host).unwrap();
     assert!(slot.busy(), "verified identity must allow slot launch");

@@ -246,10 +246,6 @@ impl OriginPlan {
         &self.origins[0]
     }
 
-    pub fn origin_at(&self, index: usize) -> Option<&Url> {
-        self.origins.get(index)
-    }
-
     pub fn has_fallbacks(&self) -> bool {
         self.origins.len() > 1
     }

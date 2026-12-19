@@ -4631,7 +4631,7 @@ fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() 
             )
             .unwrap();
         let before_fail = now();
-        store.fail_read(&key, base, cfg_cap, jitter, None).unwrap();
+        store.fail_read(&key, base, cfg_cap, jitter).unwrap();
         let (live_next_at, last_failure_at, recorded_failures): (i64, i64, u32) = store
             .db
             .query_row(
@@ -4686,7 +4686,7 @@ fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() 
         .discovery_backoff_max_seconds
         .unwrap_or(cfg_cap);
     store
-        .fail_read(&disc_key, disc_base, disc_cap, jitter, None)
+        .fail_read(&disc_key, disc_base, disc_cap, jitter)
         .unwrap();
     store.reschedule_all_reads(&config).unwrap();
     let (disc_next, disc_failed_at): (i64, i64) = store

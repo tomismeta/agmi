@@ -2323,12 +2323,11 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     if *dry_run {
                         Ok((
                             "recovery_ack",
-                            runtime::recovery_ack_bucket(
+                            runtime::preview_recovery_ack_bucket(
                                 &config,
                                 parsed_bucket,
                                 lane_filter,
                                 *older_than,
-                                true,
                             )?,
                         ))
                     } else {

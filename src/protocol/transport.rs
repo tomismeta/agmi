@@ -2,7 +2,10 @@ use super::{Protocol, Response, ResponseSource, project_wallet_facts};
 use crate::{capability::LaneId, endpoints::Endpoint, net::origins::RetryAdmissionFence};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Immutable dispatch cutoffs rechecked before any permitted pre-connect
@@ -143,8 +146,10 @@ pub(crate) struct HostedResponse {
 #[derive(Default)]
 struct HeaderRestrictionsInner {
     slot: Mutex<Vec<RestrictionEvidence>>,
+    #[cfg(test)]
     notify: tokio::sync::Notify,
     pending_fence: Mutex<Option<Arc<RetryAdmissionFence>>>,
+    ingest_failed: AtomicBool,
 }
 
 // Intentionally no Drop acknowledgment: once a restriction is recorded on the
@@ -185,6 +190,7 @@ impl HeaderRestrictionsSlot {
         if let Ok(mut guard) = self.inner.slot.lock() {
             *guard = restrictions;
         }
+        #[cfg(test)]
         self.inner.notify.notify_waiters();
     }
 
@@ -199,7 +205,11 @@ impl HeaderRestrictionsSlot {
     }
 
     /// Release the pending fence counter once retained evidence has been durably ingested.
+    /// Refuses to decrement the fence if this slot has been poisoned by an earlier ingest failure.
     pub(crate) fn acknowledge_fence(&self) {
+        if self.inner.ingest_failed.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut pending) = self.inner.pending_fence.lock()
             && let Some(fence) = pending.take()
         {
@@ -208,13 +218,19 @@ impl HeaderRestrictionsSlot {
     }
 
     /// Retain/revoke fence ownership fail-closed when durable persistence of recorded
-    /// restriction evidence fails; never decrements `pending_restrictions`.
+    /// restriction evidence fails; latches terminal failure so later empty drains cannot
+    /// acknowledge or decrement `pending_restrictions`.
     pub(crate) fn poison_fence_on_ingest_failure(&self) {
+        self.inner.ingest_failed.store(true, Ordering::Release);
         if let Ok(guard) = self.inner.pending_fence.lock()
             && let Some(fence) = guard.as_ref()
         {
             fence.revoke_authority();
         }
+    }
+
+    pub(crate) fn ingest_failed(&self) -> bool {
+        self.inner.ingest_failed.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

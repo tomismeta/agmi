@@ -41,7 +41,7 @@ pub(super) use io::{
     ChallengeClaim, ChallengeReadSlot, OrdinaryIdleHint, PhysicalChallengeOutcome, ReadFlight,
     challenge_participation_assessment,
 };
-use io::{ChallengeCoalesceKey, PhysicalChallengeFlight, Recovery};
+use io::{PhysicalChallengeFlight, Recovery};
 pub(super) use model::{AnswerModelSlot, GradeModelSlot};
 
 pub fn build_info() -> Value {
@@ -99,19 +99,6 @@ pub fn recovery_ack(
     store.acknowledge_uncertain_operation_with_guard(operation, guard)
 }
 
-pub fn preselect_recovery_ack_batch(
-    config: &Config,
-    lane: Option<LaneId>,
-    older_than_seconds: Option<u64>,
-) -> Result<crate::store::BulkAckPlan> {
-    preselect_recovery_ack_bucket(
-        config,
-        crate::store::BulkAckBucket::HistoricalUnboundUnacknowledged,
-        lane,
-        older_than_seconds,
-    )
-}
-
 pub fn preselect_recovery_ack_bucket(
     config: &Config,
     bucket: crate::store::BulkAckBucket,
@@ -138,38 +125,14 @@ pub fn apply_recovery_ack_batch(
     )
 }
 
-pub fn recovery_ack_batch(
-    config: &Config,
-    lane: Option<LaneId>,
-    older_than_seconds: Option<u64>,
-    dry_run: bool,
-) -> Result<Value> {
-    recovery_ack_bucket(
-        config,
-        crate::store::BulkAckBucket::HistoricalUnboundUnacknowledged,
-        lane,
-        older_than_seconds,
-        dry_run,
-    )
-}
-
-pub fn recovery_ack_bucket(
+pub fn preview_recovery_ack_bucket(
     config: &Config,
     bucket: crate::store::BulkAckBucket,
     lane: Option<LaneId>,
     older_than_seconds: Option<u64>,
-    dry_run: bool,
 ) -> Result<Value> {
-    if dry_run {
-        let existing = Store::read_only(config)?.context("journal not initialized")?;
-        return existing.preview_acknowledge_batch(config, bucket, lane, older_than_seconds);
-    }
-    let plan = preselect_recovery_ack_bucket(config, bucket, lane, older_than_seconds)?;
-    apply_recovery_ack_batch(config, lane, older_than_seconds, plan, None)
-}
-
-pub fn recovery_triage(config: &Config) -> Result<Value> {
-    recovery_triage_filtered(config, crate::store::TriageFilter::default())
+    let existing = Store::read_only(config)?.context("journal not initialized")?;
+    existing.preview_acknowledge_batch(config, bucket, lane, older_than_seconds)
 }
 
 pub fn recovery_triage_filtered(
@@ -371,39 +334,6 @@ pub fn reads(config: &Config) -> Result<Value> {
         Some(store) => store.reads_projection(),
         None => Ok(json!({"reads":[],"reads_truncated":false})),
     }
-}
-
-pub fn operations_list(
-    config: &Config,
-    kind: Option<LaneId>,
-    state: Option<&str>,
-    before: Option<i64>,
-    limit: usize,
-) -> Result<Value> {
-    operations_list_filtered(config, kind, state, None, before, limit)
-}
-
-pub fn operations_list_filtered(
-    config: &Config,
-    kind: Option<LaneId>,
-    state: Option<&str>,
-    epoch: Option<u64>,
-    before: Option<i64>,
-    limit: usize,
-) -> Result<Value> {
-    operations_list_query(
-        config,
-        crate::store::OperationsFilter {
-            kind,
-            state,
-            outstanding: false,
-            epoch,
-            since: None,
-            unacknowledged: false,
-            before,
-            limit,
-        },
-    )
 }
 
 pub fn operations_list_query(

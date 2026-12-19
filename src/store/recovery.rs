@@ -335,10 +335,6 @@ struct AckCandidate {
     binding_revision: Option<i64>,
 }
 
-pub fn recovery_refusal(config_path: &Path, operation: i64, apply: Option<&str>) -> Result<Value> {
-    recovery_refusal_with_guard(config_path, operation, apply, None)
-}
-
 pub fn recovery_refusal_with_guard(
     config_path: &Path,
     operation: i64,

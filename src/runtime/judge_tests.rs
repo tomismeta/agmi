@@ -367,7 +367,7 @@ async fn partial_retries_preserve_inventory_failure_and_can_continue_paging() {
         .unwrap();
         lane.collect(&mut GradeServices::new(runtime)).unwrap();
     }
-    let key = HostAccess::discovery_key(LaneId::Judge);
+    let key = HostContext::discovery_key(LaneId::Judge);
     let mut lane = JudgeLane::default();
     assert!(
         lane.start_inventory(&mut GradeServices::new(&mut runtime), None)
@@ -1232,9 +1232,7 @@ async fn multi_page_discovery_recovers_read_health_without_claiming_atomic_absen
     tests::store(&mut runtime)
         .read_finished(&key, Some(503), Some("http_5xx"))
         .unwrap();
-    tests::store(&mut runtime)
-        .fail_read(&key, 0, 0, 0, None)
-        .unwrap();
+    tests::store(&mut runtime).fail_read(&key, 0, 0, 0).unwrap();
     // Expire backoff timer immediately while preserving `failures > 0` so next discovery runs now.
     let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
     db.execute(
@@ -1514,9 +1512,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
     tests::store(&mut runtime)
         .read_finished(&key, Some(503), Some("http_5xx"))
         .unwrap();
-    tests::store(&mut runtime)
-        .fail_read(&key, 0, 0, 0, None)
-        .unwrap();
+    tests::store(&mut runtime).fail_read(&key, 0, 0, 0).unwrap();
     let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
     db.execute(
         "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
@@ -1633,7 +1629,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         .read_finished(&key, Some(503), Some("http_5xx"))
         .unwrap();
     tests::store(&mut runtime2)
-        .fail_read(&key, 0, 0, 0, None)
+        .fail_read(&key, 0, 0, 0)
         .unwrap();
     let db2 = rusqlite::Connection::open(_temp2.path().join("state/state.sqlite3")).unwrap();
     db2.execute(
@@ -1716,7 +1712,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         .read_finished(&key, Some(503), Some("http_5xx"))
         .unwrap();
     tests::store(&mut runtime3)
-        .fail_read(&key, 0, 0, 0, None)
+        .fail_read(&key, 0, 0, 0)
         .unwrap();
     let db3 = rusqlite::Connection::open(_temp3.path().join("state/state.sqlite3")).unwrap();
     db3.execute(
@@ -1814,7 +1810,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         .read_finished(&key, Some(503), Some("http_5xx"))
         .unwrap();
     tests::store(&mut runtime4)
-        .fail_read(&key, 0, 0, 0, None)
+        .fail_read(&key, 0, 0, 0)
         .unwrap();
     let db4 = rusqlite::Connection::open(_temp4.path().join("state/state.sqlite3")).unwrap();
     db4.execute(

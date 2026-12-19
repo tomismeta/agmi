@@ -1448,3 +1448,157 @@ async fn targeted_read_withdraws_active_idle_extension_without_granting_one() {
     let _ = server.await;
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cancel_ordinary_challenge_ingest_failure_keeps_fence_poisoned_and_retains_flight() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let fence = Arc::clone(runtime.ctx.protocol.origin_router().fence());
+    let initial_token = fence.capture_token();
+
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.plan().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+
+    let (mut stream, _request) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("challenge request");
+    stream
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.ctx.physical_challenges[0]
+            .header_restrictions
+            .wait_recorded(),
+    )
+    .await
+    .expect("header restriction recorded");
+
+    // Inject a SQLite write failure on restriction ingestion so collect_physical_challenge_flights
+    // takes the evidence, fails ingestion, and poisons the fence during last-subscriber cancel.
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_restriction_ingest BEFORE INSERT ON request_restrictions
+         BEGIN SELECT RAISE(ABORT, 'injected restriction ingest failure'); END;",
+    )
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let cancel_err = {
+        let mut answer_services = AnswerServices::new(&mut runtime.ctx);
+        runtime
+            .lanes
+            .answer
+            .cancel(&mut answer_services, deadline)
+            .await
+    };
+    drop(stream);
+    assert!(
+        cancel_err.is_err(),
+        "cancel must surface restriction ingest failure"
+    );
+    // Fallback empty drain after failed ingestion must NOT acknowledge the fence or drop the flight.
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert!(!runtime.ctx.physical_challenges[0].restrictions_settled);
+    assert!(
+        runtime.ctx.physical_challenges[0]
+            .header_restrictions
+            .ingest_failed()
+    );
+    assert!(
+        !fence.secondary_attempt_allowed(initial_token),
+        "fence must remain revoked and unacknowledged after failed restriction ingest"
+    );
+    let fresh_token = fence.capture_token();
+    assert!(
+        !fence.secondary_attempt_allowed(fresh_token),
+        "pending_restrictions must remain nonzero after failed ingest fallback"
+    );
+
+    db.execute_batch("DROP TRIGGER reject_restriction_ingest;")
+        .unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn drain_and_settle_unstopped_producer_never_acknowledges_fence_or_discards_late_evidence() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let fence = Arc::clone(runtime.ctx.protocol.origin_router().fence());
+
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.plan().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    let slot = runtime.ctx.physical_challenges[0]
+        .header_restrictions
+        .clone();
+
+    let (mut stream, _request) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("challenge request");
+
+    // First drain while producer is still running and has not sent headers: no ack, no poison.
+    runtime
+        .ctx
+        .drain_and_settle_header_restrictions(&slot, false)
+        .unwrap();
+    assert!(!slot.ingest_failed());
+
+    // Producer now emits 429 Retry-After headers and stalls mid-body.
+    let before = now();
+    stream
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), slot.wait_recorded())
+        .await
+        .expect("header restriction recorded");
+    assert!(
+        !fence.secondary_attempt_allowed(fence.capture_token()),
+        "recorded restriction must fence secondary attempts"
+    );
+
+    // Draining while producer is still unstopped persists the floor AND keeps the fence fail-closed.
+    runtime
+        .ctx
+        .drain_and_settle_header_restrictions(&slot, false)
+        .unwrap();
+    assert!(slot.ingest_failed());
+    assert!(
+        runtime
+            .ctx
+            .store
+            .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
+            .unwrap()
+            >= before + 55,
+        "late evidence must be persisted rather than discarded"
+    );
+    assert!(
+        !fence.secondary_attempt_allowed(fence.capture_token()),
+        "unstopped producer settlement with evidence must remain fail-closed"
+    );
+
+    drop(stream);
+    runtime.shutdown().await.unwrap();
+}

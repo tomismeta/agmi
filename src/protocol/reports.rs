@@ -15,7 +15,6 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime};
 
 pub const ORIGIN: &str = crate::net::MINEPOA_PRIMARY_ORIGIN;
-pub const MIRROR_ORIGIN: &str = crate::net::MINEPOA_MIRROR_ORIGIN;
 pub const MAX_MATCHES: usize = 4096;
 #[derive(Clone)]
 pub struct ReportSource {
@@ -1149,7 +1148,7 @@ mod index_bounds_tests {
         let plan = OriginPlan::validated(
             reqwest::Url::parse(ORIGIN).unwrap(),
             vec![
-                reqwest::Url::parse(MIRROR_ORIGIN).unwrap(),
+                reqwest::Url::parse(crate::net::MINEPOA_MIRROR_ORIGIN).unwrap(),
                 reqwest::Url::parse("https://custom.invalid").unwrap(),
             ],
             None,

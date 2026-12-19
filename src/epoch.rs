@@ -861,11 +861,6 @@ fn render_with_store(
 }
 /// Explicit refresh only. Failures preserve every component's original last-good observation.
 /// Callers must return nonzero when refresh_ok is false, even with retained positive evidence.
-pub async fn refresh(config: &Config, query: EpochQuery, raw: bool) -> Result<Value> {
-    let source = ReportSource::new(config)?;
-    refresh_with_source(config, query, raw, source).await
-}
-
 pub async fn refresh_with_plan(
     config: &Config,
     query: EpochQuery,

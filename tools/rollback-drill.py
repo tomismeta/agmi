@@ -289,7 +289,7 @@ def main():
             code = (untouched_chk.get("error") or {}).get("code")
             check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
-            f"PASS [1a/13]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
+            f"PASS [1a/16]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
         )
 
@@ -310,7 +310,7 @@ def main():
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
-        print(f"PASS [1b/13]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
+        print(f"PASS [1b/16]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
@@ -363,7 +363,7 @@ def main():
         check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
         check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
         check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
-        print(f"PASS [2/13]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
+        print(f"PASS [2/16]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
         check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
@@ -375,12 +375,12 @@ def main():
         check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
         check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
-        print(f"PASS [3/13]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
+        print(f"PASS [3/16]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
         check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
-        print(f"PASS [4/13]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
+        print(f"PASS [4/16]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
         addr_live = "poa1" + ("1" * 32)
@@ -607,7 +607,7 @@ mode = "off"
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
             check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
-            print(f"PASS [5/13]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
+            print(f"PASS [5/16]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET next_at=? WHERE id=20", (int(time.time()) + 3600,))
@@ -692,7 +692,7 @@ mode = "off"
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
             check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
-            print(f"PASS [6/13]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
+            print(f"PASS [6/16]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 22)")
@@ -752,7 +752,7 @@ mode = "off"
             con.close()
             check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
             check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
-            print(f"PASS [7/13]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
+            print(f"PASS [7/16]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -971,7 +971,7 @@ mode = "off"
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
                 run_complete_epoch(303, "long_rationale_2000", cand, prior, c_lbl, p_lbl, 4)
                 print(
-                    f"PASS [8/15]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
+                    f"PASS [8/16]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
                 )
 
                 def run_interrupted_sharpen(
@@ -1190,7 +1190,7 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/13]: bidirectional interrupted launched-Sharpen (active, paused & mid-Sharpen recover rebind) + unlaunched-reserved rollback "
+                    f"PASS [9/16]: bidirectional interrupted launched-Sharpen (active, paused & mid-Sharpen recover rebind) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
@@ -1511,7 +1511,7 @@ mode = "off"
                 f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
             )
             print(
-                f"PASS [10/14]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
+                f"PASS [10/16]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
                 f"real sealed-apply before/after commit auth=0/0, single writer-open before/after commit auth="
                 f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
@@ -1683,7 +1683,7 @@ mode = "off"
                 f"prior retried or mutated candidate unknown capture: res={prior_rev_retry} hits={reg_hits}",
             )
             print(
-                f"PASS [11/14]: bidirectional {p_lbl}<->{c_lbl} duplicate-ok canonical registration capture "
+                f"PASS [11/16]: bidirectional {p_lbl}<->{c_lbl} duplicate-ok canonical registration capture "
                 f"stays fenced as outcome_unknown (bytes unchanged, 0 network hits in both directions)"
             )
         finally:
@@ -2593,7 +2593,7 @@ mode = "manual"
                 f"unexpected final dispatch totals: {sched_state}",
             )
             print(
-                f"PASS [12/13]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
+                f"PASS [12/16]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
                 f"simultaneous 2-lane subset reset (ep401 {winner_401}->{loser_401}, ep402 {winner_402}->{loser_402}, hidden judge=1 preserved), "
                 f"observed bidirectional revoked-grant negative controls, and exact revision/seq/grant conservation (seq=1..7)"
             )
@@ -2602,7 +2602,7 @@ mode = "manual"
 
         if args.allow_rehearsal:
             print(
-                "SKIP [13/13] (rehearsal, unqualified): requires isolated disposable UID "
+                "SKIP [13/16] (rehearsal, unqualified): requires isolated disposable UID "
                 "(AGMI_ROLLBACK_ISOLATED_UID=1 without --allow-rehearsal)"
             )
         else:
@@ -2966,7 +2966,7 @@ mode = "manual"
                 )
                 check(durable_rec.read_bytes() == durable_bytes_c, f"{p_lbl} mutated supplemental signed1-prefixed advisory record")
                 print(
-                    f"PASS [13/14]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
+                    f"PASS [13/16]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
                     f"(both hid unprefixed legacy Good and preserved retry_not_before + unfinished-attempt fence with 0 mutation; "
                     f"{p_lbl} cleanly read real {c_lbl}-serialized format-2 record [reason={parsed_c_real.get('reason')}] "
                     f"and enforced floor while hiding foreign-keyset signed1 Good with 0 mutation)"
@@ -3341,7 +3341,7 @@ mode = "manual"
             )
 
             print(
-                f"PASS [14/15]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
+                f"PASS [14/16]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
                 f"(canonical 429 floor enforced on zero-backoff due read, positive due-read control dispatched cleanly by {p_lbl}, companion preserved and resumed on roll-forward)"
             )
 
@@ -3511,7 +3511,7 @@ mode = "manual"
             rec15 = run_json(cand, ["--config", str(pos_cfg), "epoch", "--recent", "3"], expect_ok=True)["data"]
             check(rec15["recent"] is True and rec15["returned_epochs"] >= 1, f"epoch --recent 3 failed: {rec15}")
             print(
-                f"PASS [15/15]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
+                f"PASS [15/16]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
                 f"(origin_delivery_windows + legacy origin_delivery, binding-scoped retired_404 ack, supersession/timeout metadata, operational_disposition & --outstanding/--recent parity)"
             )
 
@@ -3583,21 +3583,12 @@ mode = "manual"
                 and st16_adm_p["work"]["mine"]["next_at"] <= t16_adm_after + 1,
                 f"case 16.1b admission projection parity mismatch: c={st16_adm_c['work']['mine']} p={st16_adm_p['work']['mine']}",
             )
-            # Restore Subcase 1 state for Subcases 2-5
+            # Subcase 2: restore relaxed schedule + intervening targeted read advances last_success_at by +20s -> both bounded
             con = sqlite3.connect(pos_state / "state.sqlite3")
             con.execute(
                 "INSERT OR REPLACE INTO schedule(kind, next_at) VALUES ('mine', ?)",
                 (t16_base + 105,),
             )
-            con.execute(
-                "UPDATE read_state SET last_success_at=? WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
-                (t16_base,),
-            )
-            con.commit()
-            con.close()
-
-            # Subcase 2: intervening targeted read advances last_success_at by +20s -> both bounded
-            con = sqlite3.connect(pos_state / "state.sqlite3")
             con.execute(
                 "UPDATE read_state SET last_success_at=? WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
                 (t16_base + 20,),

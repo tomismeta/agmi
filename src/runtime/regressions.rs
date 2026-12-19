@@ -118,7 +118,7 @@ async fn missing_and_slow_jobs_never_own_healthy_same_lane_or_other_lane_slots()
             runtime
                 .ctx
                 .store
-                .read_backoff(&HostAccess::discovery_key(LaneId::Answer))
+                .read_backoff(&HostContext::discovery_key(LaneId::Answer))
                 .unwrap()
                 .failures,
             0
@@ -374,8 +374,8 @@ fn lane_error_backoff_and_model_settings_are_independent() {
         .timeouts
         .model_seconds = 17;
     runtime.ctx.config.capabilities.judge.timeouts.model_seconds = 91;
-    let answer = HostAccess::discovery_key(LaneId::Answer);
-    let judge = HostAccess::discovery_key(LaneId::Judge);
+    let answer = HostContext::discovery_key(LaneId::Answer);
+    let judge = HostContext::discovery_key(LaneId::Judge);
     runtime.evaluate_read(&answer, false).unwrap();
     runtime.evaluate_read(&answer, false).unwrap();
     runtime.evaluate_read(&judge, false).unwrap();
@@ -405,7 +405,7 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
         .schedule
         .discovery_backoff_max_seconds = Some(30);
     let (_temp, mut runtime, _stop) = fixture_with(config);
-    let key = HostAccess::discovery_key(LaneId::Answer);
+    let key = HostContext::discovery_key(LaneId::Answer);
     let cadence = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     let mut flight = runtime
         .launch_read(LaneId::Answer, key.clone(), Endpoint::Challenge, None, None)
@@ -542,7 +542,7 @@ async fn prepared_revalidation_projects_retry_and_api_floors_without_ordinary_ca
         .schedule
         .discovery_backoff_max_seconds = Some(60);
     let (_temp, mut runtime, _stop) = fixture_with(config);
-    let key = HostAccess::discovery_key(LaneId::Answer);
+    let key = HostContext::discovery_key(LaneId::Answer);
     let mut flight = runtime
         .launch_read(LaneId::Answer, key.clone(), Endpoint::Challenge, None, None)
         .unwrap()
